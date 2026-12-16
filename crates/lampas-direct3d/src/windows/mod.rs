@@ -39,23 +39,18 @@ mod write;
 pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use d3d11::{
-    VertexOutputOutcome as VertexOutputOutcomeD3d11, profile as profile_d3d11,
-    read_stream_output_vertices as read_stream_output_vertices_d3d11, replay as replay_d3d11,
-    shader_trace as shader_trace_d3d11, vertex_output as vertex_output_d3d11,
+    profile as profile_d3d11, read_stream_output_vertices as read_stream_output_vertices_d3d11,
+    replay as replay_d3d11, shader_trace as shader_trace_d3d11,
 };
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
 pub use reflection::reflect_shader as reflect_d3d12_shader;
-#[cfg(windows)]
-pub use replay::vertex_output;
 pub use replay::{
     Comparison, Profile, ProfilePhase, ValidationReport, profile, replay, shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
-#[cfg(windows)]
-pub use trace::VertexOutputOutcome;
 
 use std::collections::BTreeMap;
 
@@ -249,46 +244,6 @@ pub fn shader_trace(
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 12 shader trace is only available on Windows".to_owned(),
-    ))
-}
-
-#[cfg(not(windows))]
-pub struct VertexOutputOutcome {
-    pub output: lampas_shader::vsout::VertexOutput,
-    pub bytes: Vec<u8>,
-}
-
-#[cfg(not(windows))]
-pub fn vertex_output(
-    _capture: &crate::file::Capture,
-    _frame: u32,
-    _event: u32,
-    _validate: bool,
-    _mapping: &lampas_shader::vsout::VertexMapping,
-    _slots: u64,
-) -> Result<VertexOutputOutcome, crate::file::Error> {
-    Err(crate::file::Error::Windows(
-        "Direct3D 12 vertex output export is only available on Windows".to_owned(),
-    ))
-}
-
-#[cfg(not(windows))]
-pub struct VertexOutputOutcomeD3d11 {
-    pub output: lampas_shader::vsout::VertexOutput,
-    pub bytes: Vec<u8>,
-}
-
-#[cfg(not(windows))]
-pub fn vertex_output_d3d11(
-    _capture: &crate::d3d11::Capture,
-    _frame: u32,
-    _event: u32,
-    _validate: bool,
-    _mapping: &lampas_shader::vsout::VertexMapping,
-    _slots: u64,
-) -> Result<VertexOutputOutcomeD3d11, crate::file::Error> {
-    Err(crate::file::Error::Windows(
-        "Direct3D 11 vertex output export is only available on Windows".to_owned(),
     ))
 }
 

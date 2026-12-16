@@ -23,6 +23,14 @@ pub enum Error {
     #[error("output variable %{variable} pointee type %{type_id} is not a fixed-size array")]
     OutputNotArray { variable: u32, type_id: u32 },
     #[error(
+        "tessellation control output variable %{variable} array length {array_length} disagrees with the {output_vertices} output vertices execution mode"
+    )]
+    ControlVertexCount {
+        variable: u32,
+        array_length: u32,
+        output_vertices: u32,
+    },
+    #[error(
         "array length constant %{length} is a specialization constant without a value override"
     )]
     UnknownArrayLength { length: u32 },

@@ -4,7 +4,6 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub mod sampling;
-pub mod vsout;
 
 pub use crate::adapter::direct3d::fault_report_text;
 pub use constants::constants_text;

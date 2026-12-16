@@ -320,3 +320,65 @@ fn obj_writer_falls_back_to_plain_indices_without_attributes() {
     let obj = mesh.write_obj();
     assert!(obj.contains("f 1 2 3"), "plain face: {obj}");
 }
+
+#[test]
+fn decode_export_cage_assembles_control_point_positions_and_loop_edges() {
+    use lampas_frame::vsgeom::decode_export_cage;
+    use lampas_shader::interface::{MeshBuiltIn, ScalarKind, ScalarType};
+    use lampas_shader::meshout::{LeafKind, OutputLeaf};
+    use lampas_shader::vsout::VertexSlot;
+    let scalar = ScalarType {
+        kind: ScalarKind::Float,
+        width: 32,
+    };
+    let slots = vec![VertexSlot {
+        variable: 30,
+        name: "per_vertex".to_owned(),
+        location: None,
+        component: None,
+        built_in: None,
+        flat: false,
+        offset: 0,
+        leaf: vec![OutputLeaf {
+            path: vec![0],
+            offset: 0,
+            kind: LeafKind::Vector { scalar, count: 4 },
+            member_built_in: Some(MeshBuiltIn::Position),
+        }],
+    }];
+    let stride = 16u32;
+    let patches = 2u32;
+    let output_vertices = 3u32;
+    let total = patches * output_vertices;
+    let mut bytes = vec![0u8; (total * stride) as usize];
+    for index in 0..total {
+        let base = (index * stride) as usize;
+        for (component, value) in [index as f32, 0.0, 0.0, 1.0].iter().enumerate() {
+            bytes[base + component * 4..base + component * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let mesh =
+        decode_export_cage(stride, &slots, &bytes, patches, output_vertices).expect("cage decoded");
+    assert_eq!(mesh.position.len(), total as usize);
+    assert_eq!(mesh.position[2], [2.0, 0.0, 0.0]);
+    let edges: Vec<Vec<u32>> = mesh
+        .primitive
+        .iter()
+        .map(|primitive| primitive.vertex.clone())
+        .collect();
+    assert_eq!(
+        edges,
+        vec![
+            vec![0, 1],
+            vec![1, 2],
+            vec![2, 0],
+            vec![3, 4],
+            vec![4, 5],
+            vec![5, 3]
+        ]
+    );
+    let obj = mesh.write_obj();
+    assert!(obj.contains("l 1 2"), "cage loop edge: {obj}");
+    assert!(obj.contains("l 3 1"), "cage closing edge: {obj}");
+}

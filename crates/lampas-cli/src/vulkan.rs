@@ -103,6 +103,7 @@ pub(crate) fn dispatch(
             first,
             count,
             out,
+            cage,
             force,
             ..
         } => {
@@ -125,6 +126,7 @@ pub(crate) fn dispatch(
                 *first,
                 *count,
                 out.as_deref(),
+                *cage,
                 *force,
             )?))
         }

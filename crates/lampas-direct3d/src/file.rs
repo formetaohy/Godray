@@ -113,8 +113,6 @@ pub enum Error {
     Blocker(String),
     #[error("invalid direct3d override: {0}")]
     InvalidOverride(String),
-    #[error("direct3d capture cannot support: {0}")]
-    UnsupportedCapture(String),
     #[error("direct3d windows: {0}")]
     Windows(String),
 }

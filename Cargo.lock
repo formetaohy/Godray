@@ -653,7 +653,6 @@ dependencies = [
  "lampas-control",
  "lampas-core",
  "lampas-format",
- "lampas-frame",
  "lampas-image",
  "lampas-model",
  "lampas-shader",

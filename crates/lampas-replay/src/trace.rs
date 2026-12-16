@@ -160,6 +160,7 @@ pub fn trace(
         slots: 0,
         prefixes: Vec::new(),
         fill: Some(0xFF),
+        prefill: Vec::new(),
     };
     let trace_instrumentation = TraceInstrumentation {
         pipeline: pipeline_id,

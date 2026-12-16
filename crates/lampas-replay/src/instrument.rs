@@ -25,6 +25,7 @@ pub struct Instrumentation {
     pub slots: u64,
     pub prefixes: Vec<u64>,
     pub fill: Option<u8>,
+    pub prefill: Vec<(u64, Vec<u8>)>,
 }
 
 pub(crate) struct Output {
@@ -42,6 +43,21 @@ pub(crate) fn apply_instrumentation(
     let state = allocate_output(context, instrumentation.size)?;
     if let Some(fill) = instrumentation.fill {
         fill_output(context, &state, fill)?;
+    }
+    for (offset, bytes) in &instrumentation.prefill {
+        let length = (bytes.len() as u64).min(state.bytes.saturating_sub(*offset));
+        if length == 0 {
+            continue;
+        }
+        let pointer = check("vkMapMemory", unsafe {
+            context
+                .device
+                .map_memory(state.memory, *offset, length, vk::MemoryMapFlags::empty())
+        })?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), length as usize);
+            context.device.unmap_memory(state.memory);
+        }
     }
     if !instrumentation.prefixes.is_empty()
         && let Some(output) = &instrumentation.mesh_output

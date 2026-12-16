@@ -683,6 +683,11 @@ enum Command {
             help = "Export the post-transform mesh of the draw as a Wavefront OBJ file"
         )]
         out: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Export the tessellation control output cage instead of the final vertex stage"
+        )]
+        cage: bool,
         #[arg(long, help = "Overwrite an existing export file instead of failing")]
         force: bool,
     },

@@ -28,21 +28,21 @@ pub struct VertexExtraction {
     pub mapping: lampas_shader::vsout::VertexMapping,
 }
 
-struct Sub {
-    sub: u32,
-    vertex_count: u32,
-    index_count: u32,
-    instance_count: u32,
-    first_vertex: u32,
-    first_index: u32,
-    vertex_offset: i32,
-    first_instance: u32,
-    indexed: bool,
-    max_index: u32,
-    stream: Vec<u32>,
+pub(crate) struct Sub {
+    pub(crate) sub: u32,
+    pub(crate) vertex_count: u32,
+    pub(crate) index_count: u32,
+    pub(crate) instance_count: u32,
+    pub(crate) first_vertex: u32,
+    pub(crate) first_index: u32,
+    pub(crate) vertex_offset: i32,
+    pub(crate) first_instance: u32,
+    pub(crate) indexed: bool,
+    pub(crate) max_index: u32,
+    pub(crate) stream: Vec<u32>,
 }
 
-fn expand(
+pub(crate) fn expand(
     index_buffer: Option<ObjectId>,
     call: &DrawCall,
     indexed: bool,
@@ -545,6 +545,7 @@ pub fn extract_vertex(
         slots: total,
         prefixes: Vec::new(),
         fill: Some(0),
+        prefill: Vec::new(),
     };
     let bytes = crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
     let bytes = bytes[..(size.min(bytes.len() as u64)) as usize].to_vec();

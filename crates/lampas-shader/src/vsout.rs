@@ -56,30 +56,6 @@ fn align_up(value: u32, alignment: u32) -> Result<u32> {
         .ok_or(Error::LayoutOverflow)
 }
 
-pub fn pack_slot_offsets(slot: &mut [VertexSlot]) -> Result<u32> {
-    let mut cursor = 0u32;
-    for entry in slot.iter_mut() {
-        let align = entry
-            .leaf
-            .iter()
-            .map(|leaf| leaf.kind.align())
-            .max()
-            .unwrap_or(1);
-        entry.offset = align_up(cursor, align)?;
-        cursor = entry.offset;
-        for leaf in &entry.leaf {
-            cursor = cursor.max(
-                entry
-                    .offset
-                    .checked_add(leaf.offset)
-                    .and_then(|base| base.checked_add(leaf.kind.size()))
-                    .ok_or(Error::LayoutOverflow)?,
-            );
-        }
-    }
-    align_up(cursor, 16).map(|stride| stride.max(16))
-}
-
 fn vertex_entries(edit: &EditModule) -> Vec<Word> {
     edit.module
         .entry_points
@@ -304,11 +280,27 @@ pub fn instrument_vertex(
             variable.pointee,
         ));
     }
-    let mut packed: Vec<VertexSlot> = slot.iter().map(|(entry, _)| entry.clone()).collect();
-    let stride = pack_slot_offsets(&mut packed)?;
-    for ((slot_entry, _), entry) in slot.iter_mut().zip(packed.iter()) {
-        slot_entry.offset = entry.offset;
+    let mut cursor = 0u32;
+    for (entry, _) in slot.iter_mut() {
+        let align = entry
+            .leaf
+            .iter()
+            .map(|leaf| leaf.kind.align())
+            .max()
+            .unwrap_or(1);
+        entry.offset = align_up(cursor, align)?;
+        cursor = entry.offset;
+        for leaf in &entry.leaf {
+            cursor = cursor.max(
+                entry
+                    .offset
+                    .checked_add(leaf.offset)
+                    .and_then(|base| base.checked_add(leaf.kind.size()))
+                    .ok_or(Error::LayoutOverflow)?,
+            );
+        }
     }
+    let stride = align_up(cursor, 16)?.max(16);
     prepare_physical_module(&mut edit);
     let resolved_spec = resolve_instrument_spec_id(&edit, spec_id)?;
     let base_addr = emit_address_spec_constant(&mut edit, resolved_spec);

@@ -11,6 +11,9 @@ pub mod message;
 pub mod metallib;
 pub mod msl;
 mod printf;
+pub mod tcsout;
+pub mod tesout;
+
 pub mod reflect;
 pub mod rewrite;
 pub mod trace;

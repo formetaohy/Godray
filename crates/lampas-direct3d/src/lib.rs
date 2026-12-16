@@ -1,7 +1,6 @@
 pub mod d3d11;
 pub mod file;
 pub mod layout;
-pub mod postvs;
 pub mod windows;
 
 pub const LIBRARY_ENV: &str = "LAMPAS_DIRECT3D_LIBRARY";

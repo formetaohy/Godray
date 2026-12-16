@@ -8125,39 +8125,6 @@ pub fn shader_trace(
     d3d_trace::conclude_trace(&plan, &bytes)
 }
 
-pub fn vertex_output(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-    validate: bool,
-    mapping: &lampas_shader::vsout::VertexMapping,
-    slots: u64,
-) -> Result<d3d_trace::VertexOutputOutcome, Error> {
-    let planned = d3d_trace::plan_vertex_output(capture, frame, event, mapping, slots)?;
-    let frame_ref = capture.check_replayable(frame)?;
-    let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
-    prepare_trace(&mut state, capture, &planned.plan)?;
-    upload_start(&mut state, capture, frame)?;
-    run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
-    let bytes = read_trace(&mut state)?;
-    if let Some(info) = &state.info_queue {
-        let report = collect_validation(info)?;
-        if report.errors > 0 {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 vertex output export raised {} validation error(s): {}",
-                report.errors,
-                report.messages.join("\n")
-            )));
-        }
-    }
-    Ok(d3d_trace::VertexOutputOutcome {
-        output: planned.output,
-        bytes,
-    })
-}
-
 fn plan_profile(
     capture: &Capture,
     frame_entry: &Frame,

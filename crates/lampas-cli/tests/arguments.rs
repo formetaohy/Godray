@@ -126,6 +126,16 @@ fn accepts_each_command_with_key_option_combinations() {
         ],
         &[
             "lampas",
+            "geometry",
+            "capture.lcap",
+            "9",
+            "--out",
+            "cage.obj",
+            "--cage",
+            "--force",
+        ],
+        &[
+            "lampas",
             "acceleration",
             "capture.lcap",
             "--event",

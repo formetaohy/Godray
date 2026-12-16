@@ -186,6 +186,7 @@ pub(crate) fn instrument_pipeline(
         slots,
         prefixes: Vec::new(),
         fill: None,
+        prefill: Vec::new(),
     }))
 }
 

@@ -12,7 +12,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 lampas-core = { workspace = true }
-lampas-frame = { workspace = true }
 lampas-format = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }

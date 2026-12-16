@@ -546,13 +546,10 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         Command::Geometry {
             capture,
             event,
-            validate,
             instance,
             sub,
             first,
             count,
-            out,
-            force,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -560,13 +557,6 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(frame)?;
-            if let Some(out) = out {
-                return Ok(Some(
-                    lampas_query::adapter::direct3d::vsout::export_obj_text(
-                        &data, index, *event, *validate, *instance, out, *force,
-                    )?,
-                ));
-            }
             Ok(Some(lampas_query::adapter::direct3d::geometry_text(
                 &data, index, *event, *instance, *sub, *first, *count,
             )?))

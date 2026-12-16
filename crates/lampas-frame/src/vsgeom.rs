@@ -493,6 +493,80 @@ pub fn columns_of(output: &VertexOutput) -> Vec<VertexColumn> {
     output.slot.iter().map(column_of).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn decode_export_cage(
+    stride: u32,
+    slots: &[lampas_shader::vsout::VertexSlot],
+    bytes: &[u8],
+    patches: u32,
+    output_vertices: u32,
+) -> Result<ExportMesh, Error> {
+    let control_points = output_vertices.max(1);
+    let total = u64::from(patches) * u64::from(control_points);
+    let mut primitive = Vec::new();
+    for patch in 0..patches {
+        let base = u64::from(patch) * u64::from(control_points);
+        for control_point in 0..control_points.saturating_sub(1) {
+            let a = base + u64::from(control_point);
+            primitive.push(Primitive {
+                kind: PrimitiveKind::Line,
+                vertex: vec![a as u32, (a + 1) as u32],
+            });
+        }
+        if control_points > 2 {
+            let last = base + u64::from(control_points) - 1;
+            primitive.push(Primitive {
+                kind: PrimitiveKind::Line,
+                vertex: vec![last as u32, base as u32],
+            });
+        }
+    }
+    let pseudo = VertexOutput {
+        stride,
+        slot: slots.to_vec(),
+        spec_id: 0,
+    };
+    let mut values: Vec<Vec<Vec<f64>>> = Vec::new();
+    for slot in 0..total {
+        values.push(read_vertex_slot(&pseudo, bytes, slot)?);
+    }
+    let position_index = position_column(&pseudo).ok_or(Error::MissingPosition)?;
+    let normal_index = attribute_column(&pseudo, &["normal"]);
+    let uv_index = attribute_column(&pseudo, &["texcoord", "uv"]);
+    let mut position = Vec::new();
+    let mut normal = Vec::new();
+    let mut uv = Vec::new();
+    for row in values.iter() {
+        position.push([
+            channel(row, position_index, 0),
+            channel(row, position_index, 1),
+            channel(row, position_index, 2),
+        ]);
+        if let Some(column) = normal_index {
+            normal.push([
+                channel(row, column, 0),
+                channel(row, column, 1),
+                channel(row, column, 2),
+            ]);
+        }
+        if let Some(column) = uv_index {
+            uv.push([channel(row, column, 0), channel(row, column, 1)]);
+        }
+    }
+    if normal.len() != position.len() {
+        normal.clear();
+    }
+    if uv.len() != position.len() {
+        uv.clear();
+    }
+    Ok(ExportMesh {
+        position,
+        normal,
+        uv,
+        primitive,
+    })
+}
+
 impl ExportMesh {
     pub fn write_obj(&self) -> String {
         let mut out = String::new();

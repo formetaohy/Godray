@@ -961,6 +961,7 @@ fn export_obj_text(
     instance: u32,
     sub: Option<u32>,
     out: &Path,
+    cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
@@ -977,7 +978,34 @@ fn export_obj_text(
         })?;
     let depth = entry.depth;
     let mesh_pipeline = lampas_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
-    let (export, note) = if mesh_pipeline {
+    let tessellation_pipeline = entry
+        .pipeline
+        .and_then(|pipeline| capture.objects.get(pipeline))
+        .is_some_and(|entry| match &entry.object {
+            Object::GraphicsPipeline(pipeline) => pipeline.stages.iter().any(|stage| {
+                stage.stage == lampas_shader::ShaderStage::TessellationEvaluation.vulkan_flag()
+            }),
+            _ => false,
+        });
+    let (export, note) = if cage {
+        let extraction =
+            lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
+        let export = lampas_frame::vsgeom::decode_export_cage(
+            extraction.output.stride,
+            &extraction.output.slot,
+            &extraction.bytes,
+            extraction.patches,
+            extraction.output.output_vertices,
+        )
+        .map_err(|error| Error::UnsupportedQuery(format!("control cage export: {error}")))?;
+        (
+            export,
+            format!(
+                "patches={} controlPoints={} instances={}",
+                extraction.patches, extraction.output.output_vertices, extraction.instances
+            ),
+        )
+    } else if mesh_pipeline {
         let contents = mesh_indirect_contents(capture, frame, event);
         let draws = lampas_replay::mesh::mesh_draws(capture, frame_index, event, &contents)?;
         let chosen = sub.unwrap_or(0);
@@ -1018,6 +1046,38 @@ fn export_obj_text(
         (
             export,
             format!("meshlets={} sub={chosen}", extraction.meshlets),
+        )
+    } else if tessellation_pipeline {
+        let extraction = lampas_replay::posttes::extract_tessellation(
+            capture,
+            event,
+            depth,
+            frame_index,
+            validate,
+        )?;
+        let input = lampas_frame::tessgeom::TessDecodeInput {
+            output: &extraction.output,
+            control: &extraction.control,
+            control_bytes: &extraction.control_bytes,
+            bytes: &extraction.bytes,
+            vertex_base: extraction.vertex_base,
+            patches: extraction.patches,
+            instance,
+            instances: extraction.instances,
+            mode: extraction.mode,
+        };
+        let geometry = lampas_frame::tessgeom::decode_tessellation(&input)
+            .map_err(|error| Error::UnsupportedQuery(format!("tessellation export: {error}")))?;
+        let matched = geometry.matched;
+        let orphans = geometry.orphans;
+        let export = lampas_frame::tessgeom::export_mesh(&geometry, &extraction.output)
+            .map_err(|error| Error::UnsupportedQuery(format!("tessellation export: {error}")))?;
+        (
+            export,
+            format!(
+                "patches={} matched={} unmatchedLattice={orphans}",
+                extraction.patches, matched
+            ),
         )
     } else {
         let extraction =
@@ -1066,6 +1126,7 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     if !frame
@@ -1078,6 +1139,11 @@ pub fn geometry_text(
             event,
         });
     }
+    if cage && out.is_none() {
+        return Err(Error::UnsupportedQuery(
+            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
+        ));
+    }
     if let Some(out) = out {
         return export_obj_text(
             capture,
@@ -1089,6 +1155,7 @@ pub fn geometry_text(
             instance,
             sub,
             out,
+            cage,
             force,
         );
     }
