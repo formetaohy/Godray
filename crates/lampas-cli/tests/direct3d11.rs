@@ -1672,6 +1672,18 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
                 },
             },
         },
+        md::Record::Video {
+            id: id(16),
+            object: md::VideoObject::CryptoSession {
+                crypto_type: [3; 16],
+                decoder_profile: Some([2; 16]),
+                key_exchange_type: [4; 16],
+            },
+        },
+        md::Record::Video {
+            id: id(17),
+            object: md::VideoObject::AuthenticatedChannel { channel_type: 1 },
+        },
         md::Record::FrameBegin(1),
         md::Record::Commands {
             frame: 1,
@@ -1736,6 +1748,57 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
                     buffer_type: 0,
                 },
                 md::Command::VideoDecoderEndFrame { decoder: id(15) },
+                md::Command::VideoProcessorSetOutputHdrMetadata {
+                    processor: id(11),
+                    metadata_type: 1,
+                    data: vec![0; 28],
+                },
+                md::Command::VideoDecoderBeginFrame1 {
+                    decoder: id(15),
+                    output_view: id(14),
+                    content_key: vec![1, 2],
+                    histogram_offsets: vec![0, 256],
+                    histogram_buffers: vec![None, None],
+                },
+                md::Command::VideoDecoderSubmitBuffers1 {
+                    decoder: id(15),
+                    buffers: vec![md::VideoDecoderBuffer1 {
+                        desc: md::VideoDecoderBufferDesc1 {
+                            buffer_type: 0,
+                            data_offset: 0,
+                            data_size: 1,
+                            iv: vec![7, 8],
+                            sub_sample_mapping: vec![md::VideoSubSampleMappingBlock {
+                                clear_size: 16,
+                                encrypted_size: 32,
+                            }],
+                        },
+                        contents: vec![3],
+                    }],
+                },
+                md::Command::VideoDecoderSubmitBuffers2 {
+                    decoder: id(15),
+                    buffers: vec![md::VideoDecoderBuffer2 {
+                        desc: md::VideoDecoderBufferDesc2 {
+                            desc1: md::VideoDecoderBufferDesc1 {
+                                buffer_type: 0,
+                                data_offset: 0,
+                                data_size: 1,
+                                iv: Vec::new(),
+                                sub_sample_mapping: Vec::new(),
+                            },
+                            encrypted_stripe_blocks: 1,
+                            clear_stripe_blocks: 2,
+                        },
+                        contents: vec![4],
+                    }],
+                },
+                md::Command::VideoCryptoEncryptionBlt {
+                    session: id(16),
+                    source: id(1),
+                    destination: id(2),
+                    iv: vec![5, 6],
+                },
             ],
         },
         md::Record::FrameEnd(1),
@@ -1743,7 +1806,7 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
     d3d11::write(&capture, &records).unwrap();
     let summary = run_command(format!("summary {quoted_capture}"));
     assert_eq!(summary.code, 0, "{}", summary.text);
-    assert!(summary.text.contains("video 6"), "{}", summary.text);
+    assert!(summary.text.contains("video 8"), "{}", summary.text);
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     for expected in [
@@ -1754,6 +1817,11 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
         "event 5 video-decoder-submit-buffers 15 count 1 bytes 1",
         "event 6 video-decoder-release-buffer 15 type 0",
         "event 7 video-decoder-end-frame 15",
+        "event 8 video-processor-output-hdr-metadata 11 type 1 bytes 28",
+        "event 9 video-decoder-begin-frame1 15 view 14 key-bytes 2 histograms 2",
+        "event 10 video-decoder-submit-buffers1 15 count 1 bytes 1",
+        "event 11 video-decoder-submit-buffers2 15 count 1 bytes 1",
+        "event 12 video-crypto-encryption-blt 16 1 -> 2 iv-bytes 2",
     ] {
         assert!(
             events.text.contains(expected),
@@ -1773,6 +1841,25 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
     assert_eq!(used.code, 0, "{}", used.text);
     assert!(used.text.contains("resource 1"), "{}", used.text);
     assert!(used.text.contains("resource 2"), "{}", used.text);
+    let crypto = run_command(format!("usage {quoted_capture} 1"));
+    assert_eq!(crypto.code, 0, "{}", crypto.text);
+    assert!(
+        crypto.text.contains("12 read video-crypto-encryption-blt"),
+        "{}",
+        crypto.text
+    );
+    let used_crypto = run_command(format!("resources {quoted_capture} --used-by 12"));
+    assert_eq!(used_crypto.code, 0, "{}", used_crypto.text);
+    assert!(
+        used_crypto.text.contains("resource 1"),
+        "{}",
+        used_crypto.text
+    );
+    assert!(
+        used_crypto.text.contains("resource 2"),
+        "{}",
+        used_crypto.text
+    );
 }
 
 #[test]

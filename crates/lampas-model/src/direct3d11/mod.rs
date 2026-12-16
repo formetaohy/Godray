@@ -27,10 +27,12 @@ pub use resource::{
     BufferDesc, ResourceDesc, ResourceKind, Texture1DDesc, Texture2DDesc, Texture3DDesc,
 };
 pub use video::{
-    EncryptedBlockInfo, Rational, VideoColor, VideoDecoderBuffer, VideoDecoderBufferDesc,
-    VideoDecoderConfig, VideoDecoderDesc, VideoDecoderOutputViewDesc, VideoObject,
-    VideoProcessorContentDesc, VideoProcessorInputViewDesc, VideoProcessorOutputViewDesc,
-    VideoProcessorStream, VideoSize,
+    EncryptedBlockInfo, Rational, VideoColor, VideoDecoderBuffer, VideoDecoderBuffer1,
+    VideoDecoderBuffer2, VideoDecoderBufferDesc, VideoDecoderBufferDesc1, VideoDecoderBufferDesc2,
+    VideoDecoderConfig, VideoDecoderDesc, VideoDecoderExtension, VideoDecoderOutputViewDesc,
+    VideoObject, VideoProcessorContentDesc, VideoProcessorInputViewDesc,
+    VideoProcessorOutputViewDesc, VideoProcessorStream, VideoSampleDesc, VideoSize,
+    VideoSubSampleMappingBlock,
 };
 pub use view::{View, ViewDesc, ViewKind};
 

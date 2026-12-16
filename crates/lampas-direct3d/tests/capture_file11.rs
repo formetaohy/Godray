@@ -315,13 +315,25 @@ fn direct3d11_capture_file_round_trips_video_objects_and_commands() {
                 },
             },
         },
+        md::Record::Video {
+            id: id(66),
+            object: md::VideoObject::CryptoSession {
+                crypto_type: [2; 16],
+                decoder_profile: Some([1; 16]),
+                key_exchange_type: [3; 16],
+            },
+        },
+        md::Record::Video {
+            id: id(67),
+            object: md::VideoObject::AuthenticatedChannel { channel_type: 1 },
+        },
         md::Record::Blocker("video blocker".to_owned()),
     ]);
     d3d11::write(&path, &records).unwrap();
     let capture = Capture::load(&path, Verification::Complete).unwrap();
-    assert_eq!(capture.video_objects.len(), 6);
-    assert!(d3d11::summary(&capture).contains("video 6"));
-    assert!(d3d11::validate_text(&capture).contains("video 6"));
+    assert_eq!(capture.video_objects.len(), 8);
+    assert!(d3d11::summary(&capture).contains("video 8"));
+    assert!(d3d11::validate_text(&capture).contains("video 8"));
 }
 
 #[test]

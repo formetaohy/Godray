@@ -642,6 +642,152 @@ fn sample_commands() -> Vec<md::Command> {
                 future_frames_right: vec![id(69)],
             }],
         },
+        md::Command::VideoDecoderBeginFrame1 {
+            decoder: id(60),
+            output_view: id(61),
+            content_key: vec![1, 2],
+            histogram_offsets: vec![0, 256],
+            histogram_buffers: vec![Some(id(64)), None],
+        },
+        md::Command::VideoDecoderSubmitBuffers1 {
+            decoder: id(60),
+            buffers: vec![md::VideoDecoderBuffer1 {
+                desc: md::VideoDecoderBufferDesc1 {
+                    buffer_type: 1,
+                    data_offset: 2,
+                    data_size: 3,
+                    iv: vec![4, 5],
+                    sub_sample_mapping: vec![md::VideoSubSampleMappingBlock {
+                        clear_size: 6,
+                        encrypted_size: 7,
+                    }],
+                },
+                contents: vec![8, 9],
+            }],
+        },
+        md::Command::VideoDecoderSubmitBuffers2 {
+            decoder: id(60),
+            buffers: vec![md::VideoDecoderBuffer2 {
+                desc: md::VideoDecoderBufferDesc2 {
+                    desc1: md::VideoDecoderBufferDesc1 {
+                        buffer_type: 2,
+                        data_offset: 3,
+                        data_size: 4,
+                        iv: vec![5, 6],
+                        sub_sample_mapping: vec![md::VideoSubSampleMappingBlock {
+                            clear_size: 7,
+                            encrypted_size: 8,
+                        }],
+                    },
+                    encrypted_stripe_blocks: 9,
+                    clear_stripe_blocks: 10,
+                },
+                contents: vec![11, 12],
+            }],
+        },
+        md::Command::VideoDecoderExtension {
+            decoder: id(60),
+            extension: md::VideoDecoderExtension {
+                function: 3,
+                input: vec![4, 5, 6],
+                output_size: 16,
+                resources: vec![Some(id(2)), None],
+            },
+        },
+        md::Command::VideoDecoderEnableDownsampling {
+            decoder: id(60),
+            input_color_space: 12,
+            output: md::VideoSampleDesc {
+                width: 8,
+                height: 4,
+                format: 103,
+                color_space: 13,
+            },
+            reference_frame_count: 4,
+        },
+        md::Command::VideoDecoderUpdateDownsampling {
+            decoder: id(60),
+            output: md::VideoSampleDesc {
+                width: 4,
+                height: 2,
+                format: 103,
+                color_space: 14,
+            },
+        },
+        md::Command::VideoProcessorSetOutputExtension {
+            processor: id(62),
+            guid: [1; 16],
+            data: vec![2, 3],
+        },
+        md::Command::VideoProcessorSetStreamExtension {
+            processor: id(62),
+            stream: 1,
+            guid: [4; 16],
+            data: vec![5, 6],
+        },
+        md::Command::VideoProcessorSetOutputHdrMetadata {
+            processor: id(62),
+            metadata_type: 1,
+            data: vec![7; 28],
+        },
+        md::Command::VideoProcessorSetStreamHdrMetadata {
+            processor: id(62),
+            stream: 2,
+            metadata_type: 2,
+            data: vec![8; 4],
+        },
+        md::Command::VideoCryptoNegotiateKeyExchange {
+            session: id(70),
+            data: vec![1, 2, 3],
+        },
+        md::Command::VideoCryptoEncryptionBlt {
+            session: id(70),
+            source: id(2),
+            destination: id(3),
+            iv: vec![4, 5],
+        },
+        md::Command::VideoCryptoDecryptionBlt {
+            session: id(70),
+            source: id(3),
+            destination: id(2),
+            encrypted_block_info: Some(md::EncryptedBlockInfo {
+                encrypted_bytes_at_beginning: 1,
+                bytes_in_skip_pattern: 2,
+                bytes_in_encrypt_pattern: 3,
+            }),
+            content_key: vec![6, 7],
+            iv: vec![8, 9],
+        },
+        md::Command::VideoCryptoDecryptionBlt {
+            session: id(70),
+            source: id(3),
+            destination: id(2),
+            encrypted_block_info: None,
+            content_key: Vec::new(),
+            iv: Vec::new(),
+        },
+        md::Command::VideoCryptoStartSessionKeyRefresh {
+            session: id(70),
+            random_number_size: 16,
+        },
+        md::Command::VideoCryptoFinishSessionKeyRefresh { session: id(70) },
+        md::Command::VideoCryptoGetEncryptionBltKey {
+            session: id(70),
+            key_size: 32,
+        },
+        md::Command::VideoAuthNegotiateKeyExchange {
+            channel: id(71),
+            data: vec![10, 11],
+        },
+        md::Command::VideoAuthQuery {
+            channel: id(71),
+            input: vec![12, 13],
+            output_size: 24,
+        },
+        md::Command::VideoAuthConfigure {
+            channel: id(71),
+            input: vec![14, 15],
+        },
     ]
 }
 
@@ -1162,6 +1308,17 @@ fn direct3d11_records_round_trip_every_variant() {
                 array_size: 2,
             },
         },
+        md::VideoObject::CryptoSession {
+            crypto_type: [10; 16],
+            decoder_profile: Some([11; 16]),
+            key_exchange_type: [12; 16],
+        },
+        md::VideoObject::CryptoSession {
+            crypto_type: [13; 16],
+            decoder_profile: None,
+            key_exchange_type: [14; 16],
+        },
+        md::VideoObject::AuthenticatedChannel { channel_type: 2 },
     ] {
         round_trip(md::Record::Video { id: id(70), object });
     }

@@ -215,11 +215,30 @@ fn event_kind(command: &md::Command) -> EventKind {
             EventKind::Marker
         }
         md::Command::VideoDecoderBeginFrame { .. }
+        | md::Command::VideoDecoderBeginFrame1 { .. }
         | md::Command::VideoDecoderSubmitBuffers { .. }
+        | md::Command::VideoDecoderSubmitBuffers1 { .. }
+        | md::Command::VideoDecoderSubmitBuffers2 { .. }
         | md::Command::VideoDecoderEndFrame { .. }
-        | md::Command::VideoProcessorBlt { .. } => EventKind::Copy,
+        | md::Command::VideoProcessorBlt { .. }
+        | md::Command::VideoCryptoEncryptionBlt { .. }
+        | md::Command::VideoCryptoDecryptionBlt { .. } => EventKind::Copy,
         md::Command::VideoDecoderGetBuffer { .. }
         | md::Command::VideoDecoderReleaseBuffer { .. }
+        | md::Command::VideoDecoderExtension { .. }
+        | md::Command::VideoDecoderEnableDownsampling { .. }
+        | md::Command::VideoDecoderUpdateDownsampling { .. }
+        | md::Command::VideoProcessorSetOutputExtension { .. }
+        | md::Command::VideoProcessorSetStreamExtension { .. }
+        | md::Command::VideoProcessorSetOutputHdrMetadata { .. }
+        | md::Command::VideoProcessorSetStreamHdrMetadata { .. }
+        | md::Command::VideoCryptoNegotiateKeyExchange { .. }
+        | md::Command::VideoCryptoStartSessionKeyRefresh { .. }
+        | md::Command::VideoCryptoFinishSessionKeyRefresh { .. }
+        | md::Command::VideoCryptoGetEncryptionBltKey { .. }
+        | md::Command::VideoAuthNegotiateKeyExchange { .. }
+        | md::Command::VideoAuthQuery { .. }
+        | md::Command::VideoAuthConfigure { .. }
         | md::Command::VideoProcessorSetOutputTargetRect { .. }
         | md::Command::VideoProcessorSetOutputBackgroundColor { .. }
         | md::Command::VideoProcessorSetOutputColorSpace { .. }
@@ -462,12 +481,39 @@ fn command_accesses(
         | md::Command::ReleaseKeyedMutex { resource, .. } => {
             push_access(&mut out, *resource, Access::State);
         }
-        md::Command::VideoDecoderBeginFrame { output_view, .. } => {
+        md::Command::VideoDecoderBeginFrame { output_view, .. }
+        | md::Command::VideoDecoderBeginFrame1 { output_view, .. } => {
             if let Some(md::VideoObject::DecoderOutputView { resource, .. }) =
                 capture.video_objects.get(output_view)
             {
                 push_access(&mut out, *resource, Access::Write);
             }
+            if let md::Command::VideoDecoderBeginFrame1 {
+                histogram_buffers, ..
+            } = command
+            {
+                for buffer in histogram_buffers.iter().flatten() {
+                    push_access(&mut out, *buffer, Access::Write);
+                }
+            }
+        }
+        md::Command::VideoDecoderExtension { extension, .. } => {
+            for resource in extension.resources.iter().flatten() {
+                push_access(&mut out, *resource, Access::ReadWrite);
+            }
+        }
+        md::Command::VideoCryptoEncryptionBlt {
+            source,
+            destination,
+            ..
+        }
+        | md::Command::VideoCryptoDecryptionBlt {
+            source,
+            destination,
+            ..
+        } => {
+            push_access(&mut out, *source, Access::Read);
+            push_access(&mut out, *destination, Access::Write);
         }
         md::Command::VideoProcessorBlt {
             output_view,

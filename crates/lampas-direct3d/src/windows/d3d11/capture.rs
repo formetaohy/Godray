@@ -151,6 +151,8 @@ enum Kind {
     VideoDecoderOutputView,
     VideoProcessorInputView,
     VideoProcessorOutputView,
+    VideoCryptoSession,
+    VideoAuthenticatedChannel,
 }
 
 impl Kind {
@@ -197,6 +199,8 @@ impl Kind {
             Self::VideoDecoderOutputView => "video decoder output view",
             Self::VideoProcessorInputView => "video processor input view",
             Self::VideoProcessorOutputView => "video processor output view",
+            Self::VideoCryptoSession => "video crypto session",
+            Self::VideoAuthenticatedChannel => "video authenticated channel",
         }
     }
 }
@@ -275,6 +279,7 @@ struct State {
     shared_names: BTreeMap<(u8, Vec<u16>), SharedTarget>,
     keyed_mutex_keys: BTreeMap<u32, u64>,
     decoder_buffers: BTreeMap<(u32, i32), (usize, u32)>,
+    released_decoder_buffers: BTreeMap<(u32, i32), Vec<u8>>,
 }
 
 impl State {
@@ -358,6 +363,7 @@ pub(crate) fn attach() -> Result<(), String> {
         shared_names: BTreeMap::new(),
         keyed_mutex_keys: BTreeMap::new(),
         decoder_buffers: BTreeMap::new(),
+        released_decoder_buffers: BTreeMap::new(),
     };
     STATE
         .set(Mutex::new(initial))
@@ -835,6 +841,12 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             ID3D11DeviceChild::IID,
             ID3D11View::IID,
             ID3D11VideoProcessorOutputView::IID,
+        ],
+        Kind::VideoCryptoSession => vec![unknown, ID3D11DeviceChild::IID, ID3D11CryptoSession::IID],
+        Kind::VideoAuthenticatedChannel => vec![
+            unknown,
+            ID3D11DeviceChild::IID,
+            ID3D11AuthenticatedChannel::IID,
         ],
         Kind::Swapchain => vec![
             unknown,
@@ -1889,6 +1901,10 @@ fn video_device_table() -> Vec<usize> {
         video_create_processor_output_view as *const () as usize;
     table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateVideoProcessorEnumerator) / 8] =
         video_create_processor_enumerator as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateAuthenticatedChannel) / 8] =
+        video_create_authenticated_channel as *const () as usize;
+    table[std::mem::offset_of!(ID3D11VideoDevice_Vtbl, CreateCryptoSession) / 8] =
+        video_create_crypto_session as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -2022,6 +2038,104 @@ unsafe extern "system" fn video_create_processor_enumerator(
             Kind::VideoProcessorEnumerator,
             id,
             table_for(Kind::VideoProcessorEnumerator),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_crypto_session(
+    this: *mut c_void,
+    crypto_type: *const GUID,
+    decoder_profile: *const GUID,
+    key_exchange_type: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let result = unsafe {
+        (vtable.CreateCryptoSession)(
+            wrapper.inner,
+            crypto_type,
+            decoder_profile,
+            key_exchange_type,
+            output,
+        )
+    };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    if crypto_type.is_null() || key_exchange_type.is_null() {
+        abort_capture(
+            "Direct3D 11 CreateCryptoSession received a null crypto or key exchange GUID",
+        );
+    }
+    let object = md::VideoObject::CryptoSession {
+        crypto_type: translate::guid_to_model(unsafe { *crypto_type }),
+        decoder_profile: if decoder_profile.is_null() {
+            None
+        } else {
+            Some(translate::guid_to_model(unsafe { *decoder_profile }))
+        },
+        key_exchange_type: translate::guid_to_model(unsafe { *key_exchange_type }),
+    };
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(&mut guard, object)
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoCryptoSession,
+            id,
+            table_for(Kind::VideoCryptoSession),
+        )
+    };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn video_create_authenticated_channel(
+    this: *mut c_void,
+    channel_type: D3D11_AUTHENTICATED_CHANNEL_TYPE,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoDevice_Vtbl) };
+    let result =
+        unsafe { (vtable.CreateAuthenticatedChannel)(wrapper.inner, channel_type, output) };
+    if result.0 < 0 || output.is_null() || state().finished {
+        return result;
+    }
+    let descriptor = unsafe { *output };
+    if descriptor.is_null() {
+        return result;
+    }
+    let id = {
+        let mut guard = state();
+        if guard.finished {
+            return result;
+        }
+        register_video_object(
+            &mut guard,
+            md::VideoObject::AuthenticatedChannel {
+                channel_type: channel_type.0,
+            },
+        )
+    };
+    let wrapped = unsafe {
+        wrap_object(
+            descriptor,
+            Kind::VideoAuthenticatedChannel,
+            id,
+            table_for(Kind::VideoAuthenticatedChannel),
         )
     };
     unsafe { *output = wrapped };
@@ -2384,6 +2498,85 @@ fn video_context_table() -> Vec<usize> {
             std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamRotation) / 8,
             video_set_stream_rotation as *const () as usize,
         ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetOutputExtension) / 8,
+            video_set_output_extension as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, VideoProcessorSetStreamExtension) / 8,
+            video_set_stream_extension as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, DecoderExtension) / 8,
+            video_decoder_extension as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, SubmitDecoderBuffers1) / 8,
+            video_submit_decoder_buffers1 as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, DecoderEnableDownsampling) / 8,
+            video_decoder_enable_downsampling as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext1_Vtbl, DecoderUpdateDownsampling) / 8,
+            video_decoder_update_downsampling as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext2_Vtbl, VideoProcessorSetOutputHDRMetaData) / 8,
+            video_set_output_hdr_metadata as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext2_Vtbl, VideoProcessorSetStreamHDRMetaData) / 8,
+            video_set_stream_hdr_metadata as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext3_Vtbl, DecoderBeginFrame1) / 8,
+            video_decoder_begin_frame1 as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext3_Vtbl, SubmitDecoderBuffers2) / 8,
+            video_submit_decoder_buffers2 as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, NegotiateCryptoSessionKeyExchange) / 8,
+            video_negotiate_crypto_key_exchange as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, EncryptionBlt) / 8,
+            video_encryption_blt as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, DecryptionBlt) / 8,
+            video_decryption_blt as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, StartSessionKeyRefresh) / 8,
+            video_start_session_key_refresh as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, FinishSessionKeyRefresh) / 8,
+            video_finish_session_key_refresh as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, GetEncryptionBltKey) / 8,
+            video_get_encryption_blt_key as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(
+                ID3D11VideoContext_Vtbl,
+                NegotiateAuthenticatedChannelKeyExchange
+            ) / 8,
+            video_negotiate_auth_key_exchange as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, QueryAuthenticatedChannel) / 8,
+            video_query_authenticated_channel as *const () as usize,
+        ),
+        (
+            std::mem::offset_of!(ID3D11VideoContext_Vtbl, ConfigureAuthenticatedChannel) / 8,
+            video_configure_authenticated_channel as *const () as usize,
+        ),
     ] {
         table[field] = handler;
     }
@@ -2405,9 +2598,9 @@ unsafe fn record_video_decoder_buffer(
     if guard.finished {
         return;
     }
-    guard
-        .decoder_buffers
-        .insert((decoder.raw(), buffer_type), (pointer, size));
+    let key = (decoder.raw(), buffer_type);
+    guard.released_decoder_buffers.remove(&key);
+    guard.decoder_buffers.insert(key, (pointer, size));
 }
 
 unsafe extern "system" fn video_get_decoder_buffer(
@@ -2468,6 +2661,21 @@ unsafe extern "system" fn video_release_decoder_buffer(
         Err(message) => abort_capture(&message),
     };
     let decoder = inner_decoder as *mut c_void;
+    let snapshot = {
+        let guard = state();
+        guard
+            .decoder_buffers
+            .get(&(decoder_id, buffer_type.0))
+            .copied()
+            .map(|(pointer, size)| {
+                if pointer == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(pointer as *const u8, size as usize) }
+                        .to_vec()
+                }
+            })
+    };
     if video_context_result(this) {
         prepare_context(wrapper);
     }
@@ -2479,6 +2687,11 @@ unsafe extern "system" fn video_release_decoder_buffer(
         let mut guard = state();
         if !guard.finished {
             guard.decoder_buffers.remove(&(decoder_id, buffer_type.0));
+            if let Some(data) = snapshot {
+                guard
+                    .released_decoder_buffers
+                    .insert((decoder_id, buffer_type.0), data);
+            }
         }
     }
     append_context_command(
@@ -2527,6 +2740,16 @@ unsafe extern "system" fn video_decoder_begin_frame(
         (vtable.DecoderBeginFrame)(wrapper.inner, decoder, view, content_key_size, content_key)
     };
     if result.0 >= 0 && !state().finished {
+        {
+            let mut guard = state();
+            if !guard.finished {
+                let raw = decoder_id;
+                guard.decoder_buffers.retain(|(id, _), _| *id != raw);
+                guard
+                    .released_decoder_buffers
+                    .retain(|(id, _), _| *id != raw);
+            }
+        }
         append_context_command(
             wrapper,
             md::Command::VideoDecoderBeginFrame {
@@ -2595,22 +2818,7 @@ unsafe extern "system" fn video_submit_decoder_buffers(
         } else {
             Vec::new()
         };
-        let contents = {
-            let guard = state();
-            let Some((pointer, size)) = guard
-                .decoder_buffers
-                .get(&(decoder_id, descriptor.BufferType.0))
-                .copied()
-            else {
-                abort_capture(
-                    "Direct3D 11 SubmitDecoderBuffers used a decoder buffer that was not acquired",
-                );
-            };
-            if pointer == 0 {
-                abort_capture("Direct3D 11 decoder buffer pointer is null");
-            }
-            unsafe { std::slice::from_raw_parts(pointer as *const u8, size as usize) }.to_vec()
-        };
+        let contents = decoder_buffer_contents(decoder_id, descriptor.BufferType.0);
         buffers.push(md::VideoDecoderBuffer {
             desc: md::VideoDecoderBufferDesc {
                 buffer_type: descriptor.BufferType.0,
@@ -3492,6 +3700,984 @@ unsafe extern "system" fn video_set_stream_mirror(
     }
 }
 
+fn copy_video_bytes(pointer: *const c_void, size: u32, what: &str) -> Vec<u8> {
+    if size == 0 {
+        return Vec::new();
+    }
+    if pointer.is_null() {
+        abort_capture(&format!("Direct3D 11 {what} received a null data pointer"));
+    }
+    unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec()
+}
+
+fn decoder_buffer_contents(decoder_id: u32, buffer_type: i32) -> Vec<u8> {
+    let guard = state();
+    if let Some(data) = guard
+        .released_decoder_buffers
+        .get(&(decoder_id, buffer_type))
+    {
+        return data.clone();
+    }
+    let Some((pointer, size)) = guard
+        .decoder_buffers
+        .get(&(decoder_id, buffer_type))
+        .copied()
+    else {
+        abort_capture("Direct3D 11 decoder buffer submission used a buffer that was not acquired");
+    };
+    if pointer == 0 {
+        abort_capture("Direct3D 11 decoder buffer pointer is null");
+    }
+    unsafe { std::slice::from_raw_parts(pointer as *const u8, size as usize) }.to_vec()
+}
+
+fn capture_sub_sample_mappings(
+    pointer: *const D3D11_VIDEO_DECODER_SUB_SAMPLE_MAPPING_BLOCK,
+    count: u32,
+    what: &str,
+) -> Vec<md::VideoSubSampleMappingBlock> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if pointer.is_null() {
+        abort_capture(&format!(
+            "Direct3D 11 {what} received a null sub-sample mapping pointer"
+        ));
+    }
+    unsafe { std::slice::from_raw_parts(pointer, count as usize) }
+        .iter()
+        .map(|block| md::VideoSubSampleMappingBlock {
+            clear_size: block.ClearSize,
+            encrypted_size: block.EncryptedSize,
+        })
+        .collect()
+}
+
+unsafe extern "system" fn video_submit_decoder_buffers1(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    count: u32,
+    descriptors: *const D3D11_VIDEO_DECODER_BUFFER_DESC1,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if count > 0 && descriptors.is_null() {
+        abort_capture("Direct3D 11 SubmitDecoderBuffers1 received a null descriptor array");
+    }
+    let mut buffers = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let descriptor = unsafe { &*descriptors.add(index) };
+        let iv = copy_video_bytes(
+            descriptor.pIV,
+            descriptor.IVSize,
+            "SubmitDecoderBuffers1 IV",
+        );
+        let mappings = capture_sub_sample_mappings(
+            descriptor.pSubSampleMappingBlock,
+            descriptor.SubSampleMappingCount,
+            "SubmitDecoderBuffers1",
+        );
+        let contents = decoder_buffer_contents(decoder_id, descriptor.BufferType.0);
+        buffers.push(md::VideoDecoderBuffer1 {
+            desc: md::VideoDecoderBufferDesc1 {
+                buffer_type: descriptor.BufferType.0,
+                data_offset: descriptor.DataOffset,
+                data_size: descriptor.DataSize,
+                iv,
+                sub_sample_mapping: mappings,
+            },
+            contents,
+        });
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.SubmitDecoderBuffers1)(
+            wrapper.inner,
+            inner_decoder as *mut c_void,
+            count,
+            descriptors,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderSubmitBuffers1 {
+                decoder: ObjectId::from_raw(decoder_id),
+                buffers,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_submit_decoder_buffers2(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    count: u32,
+    descriptors: *const D3D11_VIDEO_DECODER_BUFFER_DESC2,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext3_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if count > 0 && descriptors.is_null() {
+        abort_capture("Direct3D 11 SubmitDecoderBuffers2 received a null descriptor array");
+    }
+    let mut buffers = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let descriptor = unsafe { &*descriptors.add(index) };
+        let iv = copy_video_bytes(
+            descriptor.pIV,
+            descriptor.IVSize,
+            "SubmitDecoderBuffers2 IV",
+        );
+        let mappings = capture_sub_sample_mappings(
+            descriptor.pSubSampleMappingBlock,
+            descriptor.SubSampleMappingCount,
+            "SubmitDecoderBuffers2",
+        );
+        let contents = decoder_buffer_contents(decoder_id, descriptor.BufferType.0);
+        buffers.push(md::VideoDecoderBuffer2 {
+            desc: md::VideoDecoderBufferDesc2 {
+                desc1: md::VideoDecoderBufferDesc1 {
+                    buffer_type: descriptor.BufferType.0,
+                    data_offset: descriptor.DataOffset,
+                    data_size: descriptor.DataSize,
+                    iv,
+                    sub_sample_mapping: mappings,
+                },
+                encrypted_stripe_blocks: descriptor.cBlocksStripeEncrypted,
+                clear_stripe_blocks: descriptor.cBlocksStripeClear,
+            },
+            contents,
+        });
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.SubmitDecoderBuffers2)(
+            wrapper.inner,
+            inner_decoder as *mut c_void,
+            count,
+            descriptors,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderSubmitBuffers2 {
+                decoder: ObjectId::from_raw(decoder_id),
+                buffers,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_decoder_begin_frame1(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    view: *mut c_void,
+    content_key_size: u32,
+    content_key: *const c_void,
+    num_component_histograms: u32,
+    histogram_offsets: *const u32,
+    histogram_buffers: *const *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext3_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_view, view_id) = match resolve_object(view, "video decoder output view") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let key = copy_video_bytes(
+        content_key,
+        content_key_size,
+        "DecoderBeginFrame1 content key",
+    );
+    let offsets = if num_component_histograms == 0 {
+        Vec::new()
+    } else {
+        if histogram_offsets.is_null() {
+            abort_capture("Direct3D 11 DecoderBeginFrame1 received a null histogram offset array");
+        }
+        unsafe { std::slice::from_raw_parts(histogram_offsets, num_component_histograms as usize) }
+            .to_vec()
+    };
+    let mut model_buffers = Vec::with_capacity(num_component_histograms as usize);
+    let mut inner_buffers: Vec<*mut c_void> = Vec::with_capacity(num_component_histograms as usize);
+    if num_component_histograms > 0 {
+        if histogram_buffers.is_null() {
+            abort_capture("Direct3D 11 DecoderBeginFrame1 received a null histogram buffer array");
+        }
+        for index in 0..num_component_histograms as usize {
+            let pointer = unsafe { *histogram_buffers.add(index) };
+            if pointer.is_null() {
+                model_buffers.push(None);
+                inner_buffers.push(std::ptr::null_mut());
+            } else {
+                let (inner, id) = match resolve_object(pointer, "decoder histogram buffer") {
+                    Ok(value) => value,
+                    Err(message) => abort_capture(&message),
+                };
+                model_buffers.push(Some(ObjectId::from_raw(id)));
+                inner_buffers.push(inner as *mut c_void);
+            }
+        }
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.DecoderBeginFrame1)(
+            wrapper.inner,
+            inner_decoder as *mut c_void,
+            inner_view as *mut c_void,
+            content_key_size,
+            content_key,
+            num_component_histograms,
+            if offsets.is_empty() {
+                std::ptr::null()
+            } else {
+                offsets.as_ptr()
+            },
+            if inner_buffers.is_empty() {
+                std::ptr::null()
+            } else {
+                inner_buffers.as_ptr()
+            },
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        {
+            let mut guard = state();
+            if !guard.finished {
+                let raw = decoder_id;
+                guard.decoder_buffers.retain(|(id, _), _| *id != raw);
+                guard
+                    .released_decoder_buffers
+                    .retain(|(id, _), _| *id != raw);
+            }
+        }
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderBeginFrame1 {
+                decoder: ObjectId::from_raw(decoder_id),
+                output_view: ObjectId::from_raw(view_id),
+                content_key: key,
+                histogram_offsets: offsets,
+                histogram_buffers: model_buffers,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_decoder_extension(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    extension: *const D3D11_VIDEO_DECODER_EXTENSION,
+) -> i32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if extension.is_null() {
+        abort_capture("Direct3D 11 DecoderExtension received a null extension descriptor");
+    }
+    let original = unsafe { &*extension };
+    let input = copy_video_bytes(
+        original.pPrivateInputData,
+        original.PrivateInputDataSize,
+        "DecoderExtension private input",
+    );
+    let mut model_resources = Vec::with_capacity(original.ResourceCount as usize);
+    let mut inner_resources: Vec<*mut c_void> = Vec::with_capacity(original.ResourceCount as usize);
+    if original.ResourceCount > 0 {
+        if original.ppResourceList.is_null() {
+            abort_capture("Direct3D 11 DecoderExtension received a null resource list");
+        }
+        let raw_list = original.ppResourceList as *const *mut c_void;
+        for index in 0..original.ResourceCount as usize {
+            let pointer = unsafe { *raw_list.add(index) };
+            if pointer.is_null() {
+                model_resources.push(None);
+                inner_resources.push(std::ptr::null_mut());
+            } else {
+                let (inner, id) = match resolve_object(pointer, "decoder extension resource") {
+                    Ok(value) => value,
+                    Err(message) => abort_capture(&message),
+                };
+                model_resources.push(Some(ObjectId::from_raw(id)));
+                inner_resources.push(inner as *mut c_void);
+            }
+        }
+    }
+    let shadow = D3D11_VIDEO_DECODER_EXTENSION {
+        Function: original.Function,
+        pPrivateInputData: original.pPrivateInputData,
+        PrivateInputDataSize: original.PrivateInputDataSize,
+        pPrivateOutputData: original.pPrivateOutputData,
+        PrivateOutputDataSize: original.PrivateOutputDataSize,
+        ResourceCount: original.ResourceCount,
+        ppResourceList: if inner_resources.is_empty() {
+            original.ppResourceList
+        } else {
+            inner_resources
+                .as_mut_ptr()
+                .cast::<Option<ID3D11Resource>>()
+        },
+    };
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result =
+        unsafe { (vtable.DecoderExtension)(wrapper.inner, inner_decoder as *mut c_void, &shadow) };
+    if result >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderExtension {
+                decoder: ObjectId::from_raw(decoder_id),
+                extension: md::VideoDecoderExtension {
+                    function: original.Function,
+                    input,
+                    output_size: original.PrivateOutputDataSize,
+                    resources: model_resources,
+                },
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_decoder_enable_downsampling(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    input_color_space: windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE,
+    output_desc: *const D3D11_VIDEO_SAMPLE_DESC,
+    reference_frame_count: u32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if output_desc.is_null() {
+        abort_capture("Direct3D 11 DecoderEnableDownsampling received a null output descriptor");
+    }
+    let output = translate::video_sample_desc_from_windows(unsafe { &*output_desc });
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.DecoderEnableDownsampling)(
+            wrapper.inner,
+            inner_decoder as *mut c_void,
+            input_color_space,
+            output_desc,
+            reference_frame_count,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderEnableDownsampling {
+                decoder: ObjectId::from_raw(decoder_id),
+                input_color_space: input_color_space.0,
+                output,
+                reference_frame_count,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_decoder_update_downsampling(
+    this: *mut c_void,
+    decoder: *mut c_void,
+    output_desc: *const D3D11_VIDEO_SAMPLE_DESC,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext1_Vtbl) };
+    let (inner_decoder, decoder_id) = match resolve_object(decoder, "video decoder") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if output_desc.is_null() {
+        abort_capture("Direct3D 11 DecoderUpdateDownsampling received a null output descriptor");
+    }
+    let output = translate::video_sample_desc_from_windows(unsafe { &*output_desc });
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.DecoderUpdateDownsampling)(wrapper.inner, inner_decoder as *mut c_void, output_desc)
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoDecoderUpdateDownsampling {
+                decoder: ObjectId::from_raw(decoder_id),
+                output,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_set_output_extension(
+    this: *mut c_void,
+    processor: *mut c_void,
+    guid: *const GUID,
+    data_size: u32,
+    data: *const c_void,
+) -> i32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if guid.is_null() {
+        abort_capture("Direct3D 11 VideoProcessorSetOutputExtension received a null GUID");
+    }
+    let model_guid = translate::guid_to_model(unsafe { *guid });
+    let model_data = copy_video_bytes(data, data_size, "VideoProcessorSetOutputExtension");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.VideoProcessorSetOutputExtension)(
+            wrapper.inner,
+            inner_processor as *mut c_void,
+            guid,
+            data_size,
+            data,
+        )
+    };
+    if result >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputExtension {
+                processor: ObjectId::from_raw(processor_id),
+                guid: model_guid,
+                data: model_data,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_set_stream_extension(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    guid: *const GUID,
+    data_size: u32,
+    data: *const c_void,
+) -> i32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if guid.is_null() {
+        abort_capture("Direct3D 11 VideoProcessorSetStreamExtension received a null GUID");
+    }
+    let model_guid = translate::guid_to_model(unsafe { *guid });
+    let model_data = copy_video_bytes(data, data_size, "VideoProcessorSetStreamExtension");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.VideoProcessorSetStreamExtension)(
+            wrapper.inner,
+            inner_processor as *mut c_void,
+            stream,
+            guid,
+            data_size,
+            data,
+        )
+    };
+    if result >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamExtension {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                guid: model_guid,
+                data: model_data,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_set_output_hdr_metadata(
+    this: *mut c_void,
+    processor: *mut c_void,
+    metadata_type: windows::Win32::Graphics::Dxgi::DXGI_HDR_METADATA_TYPE,
+    size: u32,
+    data: *const c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext2_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_data = copy_video_bytes(data, size, "VideoProcessorSetOutputHDRMetaData");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetOutputHDRMetaData)(
+            wrapper.inner,
+            inner_processor as *mut c_void,
+            metadata_type,
+            size,
+            data,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetOutputHdrMetadata {
+                processor: ObjectId::from_raw(processor_id),
+                metadata_type: metadata_type.0,
+                data: model_data,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_set_stream_hdr_metadata(
+    this: *mut c_void,
+    processor: *mut c_void,
+    stream: u32,
+    metadata_type: windows::Win32::Graphics::Dxgi::DXGI_HDR_METADATA_TYPE,
+    size: u32,
+    data: *const c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext2_Vtbl) };
+    let (inner_processor, processor_id) = match resolve_object(processor, "video processor") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_data = copy_video_bytes(data, size, "VideoProcessorSetStreamHDRMetaData");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.VideoProcessorSetStreamHDRMetaData)(
+            wrapper.inner,
+            inner_processor as *mut c_void,
+            stream,
+            metadata_type,
+            size,
+            data,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoProcessorSetStreamHdrMetadata {
+                processor: ObjectId::from_raw(processor_id),
+                stream,
+                metadata_type: metadata_type.0,
+                data: model_data,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_negotiate_crypto_key_exchange(
+    this: *mut c_void,
+    session: *mut c_void,
+    data_size: u32,
+    data: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_session, session_id) = match resolve_object(session, "video crypto session") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_data = copy_video_bytes(data, data_size, "NegotiateCryptoSessionKeyExchange");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.NegotiateCryptoSessionKeyExchange)(
+            wrapper.inner,
+            inner_session as *mut c_void,
+            data_size,
+            data,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoCryptoNegotiateKeyExchange {
+                session: ObjectId::from_raw(session_id),
+                data: model_data,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_encryption_blt(
+    this: *mut c_void,
+    session: *mut c_void,
+    source: *mut c_void,
+    destination: *mut c_void,
+    iv_size: u32,
+    iv: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_session, session_id) = match resolve_object(session, "video crypto session") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_source, source_id) = match resolve_object(source, "video encryption source surface")
+    {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_destination, destination_id) =
+        match resolve_object(destination, "video encryption destination surface") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let model_iv = copy_video_bytes(iv, iv_size, "EncryptionBlt IV");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.EncryptionBlt)(
+            wrapper.inner,
+            inner_session as *mut c_void,
+            inner_source as *mut c_void,
+            inner_destination as *mut c_void,
+            iv_size,
+            iv,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoCryptoEncryptionBlt {
+                session: ObjectId::from_raw(session_id),
+                source: ObjectId::from_raw(source_id),
+                destination: ObjectId::from_raw(destination_id),
+                iv: model_iv,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_decryption_blt(
+    this: *mut c_void,
+    session: *mut c_void,
+    source: *mut c_void,
+    destination: *mut c_void,
+    encrypted_block_info: *const D3D11_ENCRYPTED_BLOCK_INFO,
+    content_key_size: u32,
+    content_key: *const c_void,
+    iv_size: u32,
+    iv: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_session, session_id) = match resolve_object(session, "video crypto session") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_source, source_id) = match resolve_object(source, "video decryption source surface")
+    {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let (inner_destination, destination_id) =
+        match resolve_object(destination, "video decryption destination surface") {
+            Ok(value) => value,
+            Err(message) => abort_capture(&message),
+        };
+    let block_info = if encrypted_block_info.is_null() {
+        None
+    } else {
+        Some(translate::encrypted_block_info_from_windows(unsafe {
+            &*encrypted_block_info
+        }))
+    };
+    let model_key = copy_video_bytes(content_key, content_key_size, "DecryptionBlt content key");
+    let model_iv = copy_video_bytes(iv, iv_size, "DecryptionBlt IV");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.DecryptionBlt)(
+            wrapper.inner,
+            inner_session as *mut c_void,
+            inner_source as *mut c_void,
+            inner_destination as *mut c_void,
+            encrypted_block_info,
+            content_key_size,
+            content_key,
+            iv_size,
+            iv,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoCryptoDecryptionBlt {
+                session: ObjectId::from_raw(session_id),
+                source: ObjectId::from_raw(source_id),
+                destination: ObjectId::from_raw(destination_id),
+                encrypted_block_info: block_info,
+                content_key: model_key,
+                iv: model_iv,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_start_session_key_refresh(
+    this: *mut c_void,
+    session: *mut c_void,
+    random_number_size: u32,
+    random_number: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_session, session_id) = match resolve_object(session, "video crypto session") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if random_number_size > 0 && random_number.is_null() {
+        abort_capture("Direct3D 11 StartSessionKeyRefresh received a null random number buffer");
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe {
+        (vtable.StartSessionKeyRefresh)(
+            wrapper.inner,
+            inner_session as *mut c_void,
+            random_number_size,
+            random_number,
+        )
+    };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoCryptoStartSessionKeyRefresh {
+                session: ObjectId::from_raw(session_id),
+                random_number_size,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_finish_session_key_refresh(
+    this: *mut c_void,
+    session: *mut c_void,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_session, session_id) = match resolve_object(session, "video crypto session") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    unsafe { (vtable.FinishSessionKeyRefresh)(wrapper.inner, inner_session as *mut c_void) };
+    if !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoCryptoFinishSessionKeyRefresh {
+                session: ObjectId::from_raw(session_id),
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn video_get_encryption_blt_key(
+    this: *mut c_void,
+    session: *mut c_void,
+    key_size: u32,
+    key: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_session, session_id) = match resolve_object(session, "video crypto session") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    if key_size > 0 && key.is_null() {
+        abort_capture("Direct3D 11 GetEncryptionBltKey received a null key buffer");
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.GetEncryptionBltKey)(wrapper.inner, inner_session as *mut c_void, key_size, key)
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoCryptoGetEncryptionBltKey {
+                session: ObjectId::from_raw(session_id),
+                key_size,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_negotiate_auth_key_exchange(
+    this: *mut c_void,
+    channel: *mut c_void,
+    data_size: u32,
+    data: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_channel, channel_id) = match resolve_object(channel, "video authenticated channel") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_data = copy_video_bytes(data, data_size, "NegotiateAuthenticatedChannelKeyExchange");
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.NegotiateAuthenticatedChannelKeyExchange)(
+            wrapper.inner,
+            inner_channel as *mut c_void,
+            data_size,
+            data,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoAuthNegotiateKeyExchange {
+                channel: ObjectId::from_raw(channel_id),
+                data: model_data,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_query_authenticated_channel(
+    this: *mut c_void,
+    channel: *mut c_void,
+    input_size: u32,
+    input: *const c_void,
+    output_size: u32,
+    output: *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_channel, channel_id) = match resolve_object(channel, "video authenticated channel") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_input = copy_video_bytes(input, input_size, "QueryAuthenticatedChannel input");
+    if output_size > 0 && output.is_null() {
+        abort_capture("Direct3D 11 QueryAuthenticatedChannel received a null output buffer");
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.QueryAuthenticatedChannel)(
+            wrapper.inner,
+            inner_channel as *mut c_void,
+            input_size,
+            input,
+            output_size,
+            output,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoAuthQuery {
+                channel: ObjectId::from_raw(channel_id),
+                input: model_input,
+                output_size,
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "system" fn video_configure_authenticated_channel(
+    this: *mut c_void,
+    channel: *mut c_void,
+    input_size: u32,
+    input: *const c_void,
+    output: *mut D3D11_AUTHENTICATED_CONFIGURE_OUTPUT,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11VideoContext_Vtbl) };
+    let (inner_channel, channel_id) = match resolve_object(channel, "video authenticated channel") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let model_input = copy_video_bytes(input, input_size, "ConfigureAuthenticatedChannel input");
+    if output.is_null() {
+        abort_capture("Direct3D 11 ConfigureAuthenticatedChannel received a null output pointer");
+    }
+    if video_context_result(this) {
+        prepare_context(wrapper);
+    }
+    let result = unsafe {
+        (vtable.ConfigureAuthenticatedChannel)(
+            wrapper.inner,
+            inner_channel as *mut c_void,
+            input_size,
+            input,
+            output,
+        )
+    };
+    if result.0 >= 0 && !state().finished {
+        append_context_command(
+            wrapper,
+            md::Command::VideoAuthConfigure {
+                channel: ObjectId::from_raw(channel_id),
+                input: model_input,
+            },
+        );
+    }
+    result
+}
+
 struct BltStreamViews {
     past: Vec<Option<ID3D11VideoProcessorInputView>>,
     future: Vec<Option<ID3D11VideoProcessorInputView>>,
@@ -3738,6 +4924,12 @@ fn table_for(kind: Kind) -> Vec<usize> {
         }
         Kind::VideoProcessorOutputView => {
             forward_all_table(std::mem::size_of::<ID3D11VideoProcessorOutputView_Vtbl>() / 8)
+        }
+        Kind::VideoCryptoSession => {
+            forward_all_table(std::mem::size_of::<ID3D11CryptoSession_Vtbl>() / 8)
+        }
+        Kind::VideoAuthenticatedChannel => {
+            forward_all_table(std::mem::size_of::<ID3D11AuthenticatedChannel_Vtbl>() / 8)
         }
         Kind::VertexShader => forward_all_table(std::mem::size_of::<ID3D11VertexShader_Vtbl>() / 8),
         Kind::GeometryShader => {
@@ -4065,6 +5257,7 @@ fn finish_frame(
     guard.shared_names.clear();
     guard.keyed_mutex_keys.clear();
     guard.decoder_buffers.clear();
+    guard.released_decoder_buffers.clear();
     Ok(Some((path, records)))
 }
 

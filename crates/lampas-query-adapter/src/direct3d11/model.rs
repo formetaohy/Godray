@@ -666,5 +666,168 @@ pub fn command_description(command: &md::Command) -> String {
             output_view.raw(),
             streams.len()
         ),
+        md::Command::VideoDecoderBeginFrame1 {
+            decoder,
+            output_view,
+            content_key,
+            histogram_offsets,
+            histogram_buffers,
+        } => format!(
+            "video-decoder-begin-frame1 {} view {} key-bytes {} histograms {}",
+            decoder.raw(),
+            output_view.raw(),
+            content_key.len(),
+            histogram_offsets.len().min(histogram_buffers.len())
+        ),
+        md::Command::VideoDecoderSubmitBuffers1 { decoder, buffers } => format!(
+            "video-decoder-submit-buffers1 {} count {} bytes {}",
+            decoder.raw(),
+            buffers.len(),
+            buffers
+                .iter()
+                .map(|buffer| buffer.contents.len())
+                .sum::<usize>()
+        ),
+        md::Command::VideoDecoderSubmitBuffers2 { decoder, buffers } => format!(
+            "video-decoder-submit-buffers2 {} count {} bytes {}",
+            decoder.raw(),
+            buffers.len(),
+            buffers
+                .iter()
+                .map(|buffer| buffer.contents.len())
+                .sum::<usize>()
+        ),
+        md::Command::VideoDecoderExtension { decoder, extension } => format!(
+            "video-decoder-extension {} function {} input-bytes {} resources {}",
+            decoder.raw(),
+            extension.function,
+            extension.input.len(),
+            extension.resources.len()
+        ),
+        md::Command::VideoDecoderEnableDownsampling {
+            decoder,
+            input_color_space,
+            output,
+            reference_frame_count,
+        } => format!(
+            "video-decoder-enable-downsampling {} color-space {input_color_space} output {}x{} format {} color-space {} refs {reference_frame_count}",
+            decoder.raw(),
+            output.width,
+            output.height,
+            output.format,
+            output.color_space
+        ),
+        md::Command::VideoDecoderUpdateDownsampling { decoder, output } => format!(
+            "video-decoder-update-downsampling {} output {}x{} format {} color-space {}",
+            decoder.raw(),
+            output.width,
+            output.height,
+            output.format,
+            output.color_space
+        ),
+        md::Command::VideoProcessorSetOutputExtension {
+            processor,
+            guid,
+            data,
+        } => format!(
+            "video-processor-output-extension {} guid {guid:02x?} bytes {}",
+            processor.raw(),
+            data.len()
+        ),
+        md::Command::VideoProcessorSetStreamExtension {
+            processor,
+            stream,
+            guid,
+            data,
+        } => format!(
+            "video-processor-stream-extension {} stream {stream} guid {guid:02x?} bytes {}",
+            processor.raw(),
+            data.len()
+        ),
+        md::Command::VideoProcessorSetOutputHdrMetadata {
+            processor,
+            metadata_type,
+            data,
+        } => format!(
+            "video-processor-output-hdr-metadata {} type {metadata_type} bytes {}",
+            processor.raw(),
+            data.len()
+        ),
+        md::Command::VideoProcessorSetStreamHdrMetadata {
+            processor,
+            stream,
+            metadata_type,
+            data,
+        } => format!(
+            "video-processor-stream-hdr-metadata {} stream {stream} type {metadata_type} bytes {}",
+            processor.raw(),
+            data.len()
+        ),
+        md::Command::VideoCryptoNegotiateKeyExchange { session, data } => format!(
+            "video-crypto-negotiate-key-exchange {} bytes {}",
+            session.raw(),
+            data.len()
+        ),
+        md::Command::VideoCryptoEncryptionBlt {
+            session,
+            source,
+            destination,
+            iv,
+        } => format!(
+            "video-crypto-encryption-blt {} {} -> {} iv-bytes {}",
+            session.raw(),
+            source.raw(),
+            destination.raw(),
+            iv.len()
+        ),
+        md::Command::VideoCryptoDecryptionBlt {
+            session,
+            source,
+            destination,
+            encrypted_block_info,
+            content_key,
+            iv,
+        } => format!(
+            "video-crypto-decryption-blt {} {} -> {} partial {} key-bytes {} iv-bytes {}",
+            session.raw(),
+            source.raw(),
+            destination.raw(),
+            encrypted_block_info.is_some(),
+            content_key.len(),
+            iv.len()
+        ),
+        md::Command::VideoCryptoStartSessionKeyRefresh {
+            session,
+            random_number_size,
+        } => format!(
+            "video-crypto-start-session-key-refresh {} bytes {random_number_size}",
+            session.raw()
+        ),
+        md::Command::VideoCryptoFinishSessionKeyRefresh { session } => {
+            format!("video-crypto-finish-session-key-refresh {}", session.raw())
+        }
+        md::Command::VideoCryptoGetEncryptionBltKey { session, key_size } => format!(
+            "video-crypto-get-encryption-blt-key {} bytes {key_size}",
+            session.raw()
+        ),
+        md::Command::VideoAuthNegotiateKeyExchange { channel, data } => format!(
+            "video-auth-negotiate-key-exchange {} bytes {}",
+            channel.raw(),
+            data.len()
+        ),
+        md::Command::VideoAuthQuery {
+            channel,
+            input,
+            output_size,
+        } => format!(
+            "video-auth-query {} input-bytes {} output-bytes {output_size}",
+            channel.raw(),
+            input.len()
+        ),
+        md::Command::VideoAuthConfigure { channel, input } => format!(
+            "video-auth-configure {} input-bytes {}",
+            channel.raw(),
+            input.len()
+        ),
     }
 }

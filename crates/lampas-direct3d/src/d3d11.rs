@@ -355,6 +355,8 @@ impl Capture {
                 }
                 md::VideoObject::Decoder { .. } | md::VideoObject::ProcessorEnumerator(_) => {}
                 md::VideoObject::DecoderOutputView { .. } => {}
+                md::VideoObject::CryptoSession { .. }
+                | md::VideoObject::AuthenticatedChannel { .. } => {}
             }
             match object {
                 md::VideoObject::DecoderOutputView { resource, .. }

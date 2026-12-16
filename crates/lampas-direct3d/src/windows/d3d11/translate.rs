@@ -1367,11 +1367,11 @@ pub(super) fn stream_output_from_windows(
     }
 }
 
-fn guid_to_model(guid: windows::core::GUID) -> [u8; 16] {
+pub(super) fn guid_to_model(guid: windows::core::GUID) -> [u8; 16] {
     crate::windows::agility::guid_to_model(guid)
 }
 
-fn guid_from_model(bytes: [u8; 16]) -> windows::core::GUID {
+pub(super) fn guid_from_model(bytes: [u8; 16]) -> windows::core::GUID {
     crate::windows::agility::guid_from_model(bytes)
 }
 
@@ -1611,6 +1611,46 @@ pub(super) fn video_processor_output_view_to_windows(
         };
     }
     result
+}
+
+pub(super) fn video_sample_desc_from_windows(
+    desc: &D3D11_VIDEO_SAMPLE_DESC,
+) -> md::VideoSampleDesc {
+    md::VideoSampleDesc {
+        width: desc.Width,
+        height: desc.Height,
+        format: desc.Format.0 as u32,
+        color_space: desc.ColorSpace.0,
+    }
+}
+
+pub(super) fn video_sample_desc_to_windows(desc: &md::VideoSampleDesc) -> D3D11_VIDEO_SAMPLE_DESC {
+    D3D11_VIDEO_SAMPLE_DESC {
+        Width: desc.width,
+        Height: desc.height,
+        Format: DXGI_FORMAT(desc.format as i32),
+        ColorSpace: windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE(desc.color_space),
+    }
+}
+
+pub(super) fn encrypted_block_info_from_windows(
+    info: &D3D11_ENCRYPTED_BLOCK_INFO,
+) -> md::EncryptedBlockInfo {
+    md::EncryptedBlockInfo {
+        encrypted_bytes_at_beginning: info.NumEncryptedBytesAtBeginning,
+        bytes_in_skip_pattern: info.NumBytesInSkipPattern,
+        bytes_in_encrypt_pattern: info.NumBytesInEncryptPattern,
+    }
+}
+
+pub(super) fn encrypted_block_info_to_windows(
+    info: md::EncryptedBlockInfo,
+) -> D3D11_ENCRYPTED_BLOCK_INFO {
+    D3D11_ENCRYPTED_BLOCK_INFO {
+        NumEncryptedBytesAtBeginning: info.encrypted_bytes_at_beginning,
+        NumBytesInSkipPattern: info.bytes_in_skip_pattern,
+        NumBytesInEncryptPattern: info.bytes_in_encrypt_pattern,
+    }
 }
 
 pub(super) fn video_color_from_windows(color: &D3D11_VIDEO_COLOR, ycbcr: bool) -> md::VideoColor {

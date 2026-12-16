@@ -44,6 +44,185 @@ impl VideoSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoSampleDesc {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub color_space: i32,
+}
+
+impl VideoSampleDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.width);
+        writer.u32(self.height);
+        writer.u32(self.format);
+        writer.i32(self.color_space);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            width: reader.u32()?,
+            height: reader.u32()?,
+            format: reader.u32()?,
+            color_space: reader.i32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoSubSampleMappingBlock {
+    pub clear_size: u32,
+    pub encrypted_size: u32,
+}
+
+impl VideoSubSampleMappingBlock {
+    fn encode(self, writer: &mut Writer) {
+        writer.u32(self.clear_size);
+        writer.u32(self.encrypted_size);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            clear_size: reader.u32()?,
+            encrypted_size: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderBufferDesc1 {
+    pub buffer_type: i32,
+    pub data_offset: u32,
+    pub data_size: u32,
+    pub iv: Vec<u8>,
+    pub sub_sample_mapping: Vec<VideoSubSampleMappingBlock>,
+}
+
+impl VideoDecoderBufferDesc1 {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.i32(self.buffer_type);
+        writer.u32(self.data_offset);
+        writer.u32(self.data_size);
+        writer.count(self.iv.len())?;
+        writer.bytes(&self.iv);
+        writer.count(self.sub_sample_mapping.len())?;
+        for block in &self.sub_sample_mapping {
+            block.encode(writer);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            buffer_type: reader.i32()?,
+            data_offset: reader.u32()?,
+            data_size: reader.u32()?,
+            iv: reader.bytes()?,
+            sub_sample_mapping: crate::codec::get_vec(reader, VideoSubSampleMappingBlock::decode)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderBufferDesc2 {
+    pub desc1: VideoDecoderBufferDesc1,
+    pub encrypted_stripe_blocks: u32,
+    pub clear_stripe_blocks: u32,
+}
+
+impl VideoDecoderBufferDesc2 {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.desc1.encode(writer)?;
+        writer.u32(self.encrypted_stripe_blocks);
+        writer.u32(self.clear_stripe_blocks);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            desc1: VideoDecoderBufferDesc1::decode(reader)?,
+            encrypted_stripe_blocks: reader.u32()?,
+            clear_stripe_blocks: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderBuffer1 {
+    pub desc: VideoDecoderBufferDesc1,
+    pub contents: Vec<u8>,
+}
+
+impl VideoDecoderBuffer1 {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.desc.encode(writer)?;
+        writer.count(self.contents.len())?;
+        writer.bytes(&self.contents);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            desc: VideoDecoderBufferDesc1::decode(reader)?,
+            contents: reader.bytes()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderBuffer2 {
+    pub desc: VideoDecoderBufferDesc2,
+    pub contents: Vec<u8>,
+}
+
+impl VideoDecoderBuffer2 {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.desc.encode(writer)?;
+        writer.count(self.contents.len())?;
+        writer.bytes(&self.contents);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            desc: VideoDecoderBufferDesc2::decode(reader)?,
+            contents: reader.bytes()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderExtension {
+    pub function: u32,
+    pub input: Vec<u8>,
+    pub output_size: u32,
+    pub resources: Vec<Option<ObjectId>>,
+}
+
+impl VideoDecoderExtension {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.function);
+        writer.count(self.input.len())?;
+        writer.bytes(&self.input);
+        writer.u32(self.output_size);
+        writer.count(self.resources.len())?;
+        for resource in &self.resources {
+            put_option(writer, *resource);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            function: reader.u32()?,
+            input: reader.bytes()?,
+            output_size: reader.u32()?,
+            resources: crate::codec::get_vec(reader, get_option)?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoDecoderDesc {
     pub guid: [u8; 16],
@@ -274,6 +453,14 @@ pub enum VideoObject {
         enumerator: ObjectId,
         desc: VideoProcessorOutputViewDesc,
     },
+    CryptoSession {
+        crypto_type: [u8; 16],
+        decoder_profile: Option<[u8; 16]>,
+        key_exchange_type: [u8; 16],
+    },
+    AuthenticatedChannel {
+        channel_type: i32,
+    },
 }
 
 impl VideoObject {
@@ -285,6 +472,8 @@ impl VideoObject {
             Self::DecoderOutputView { .. } => "video decoder output view",
             Self::ProcessorInputView { .. } => "video processor input view",
             Self::ProcessorOutputView { .. } => "video processor output view",
+            Self::CryptoSession { .. } => "video crypto session",
+            Self::AuthenticatedChannel { .. } => "video authenticated channel",
         }
     }
 
@@ -332,6 +521,26 @@ impl VideoObject {
                 writer.u32(enumerator.raw());
                 desc.encode(writer);
             }
+            Self::CryptoSession {
+                crypto_type,
+                decoder_profile,
+                key_exchange_type,
+            } => {
+                writer.u8(6);
+                writer.bytes(crypto_type);
+                match decoder_profile {
+                    Some(profile) => {
+                        writer.bool(true);
+                        writer.bytes(profile);
+                    }
+                    None => writer.bool(false),
+                }
+                writer.bytes(key_exchange_type);
+            }
+            Self::AuthenticatedChannel { channel_type } => {
+                writer.u8(7);
+                writer.i32(*channel_type);
+            }
         }
     }
 
@@ -360,6 +569,23 @@ impl VideoObject {
                 resource: ObjectId::from_raw(reader.u32()?),
                 enumerator: ObjectId::from_raw(reader.u32()?),
                 desc: VideoProcessorOutputViewDesc::decode(reader)?,
+            },
+            6 => {
+                let crypto_type = get_guid(reader)?;
+                let decoder_profile = if reader.bool()? {
+                    Some(get_guid(reader)?)
+                } else {
+                    None
+                };
+                let key_exchange_type = get_guid(reader)?;
+                Self::CryptoSession {
+                    crypto_type,
+                    decoder_profile,
+                    key_exchange_type,
+                }
+            }
+            7 => Self::AuthenticatedChannel {
+                channel_type: reader.i32()?,
             },
             value => {
                 return Err(Error::UnknownTag {
@@ -451,13 +677,13 @@ pub struct EncryptedBlockInfo {
 }
 
 impl EncryptedBlockInfo {
-    fn encode(self, writer: &mut Writer) {
+    pub(crate) fn encode(self, writer: &mut Writer) {
         writer.u32(self.encrypted_bytes_at_beginning);
         writer.u32(self.bytes_in_skip_pattern);
         writer.u32(self.bytes_in_encrypt_pattern);
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             encrypted_bytes_at_beginning: reader.u32()?,
             bytes_in_skip_pattern: reader.u32()?,
@@ -648,6 +874,49 @@ pub fn decode_buffer(reader: &mut Reader<'_>) -> Result<VideoDecoderBuffer> {
 
 pub fn decode_object(reader: &mut Reader<'_>) -> Result<VideoObject> {
     VideoObject::decode(reader)
+}
+
+pub fn encode_sample_desc(writer: &mut Writer, desc: VideoSampleDesc) {
+    desc.encode(writer);
+}
+
+pub fn decode_sample_desc(reader: &mut Reader<'_>) -> Result<VideoSampleDesc> {
+    VideoSampleDesc::decode(reader)
+}
+
+pub fn encode_buffer1(writer: &mut Writer, buffer: &VideoDecoderBuffer1) -> Result<()> {
+    buffer.encode(writer)
+}
+
+pub fn decode_buffer1(reader: &mut Reader<'_>) -> Result<VideoDecoderBuffer1> {
+    VideoDecoderBuffer1::decode(reader)
+}
+
+pub fn encode_buffer2(writer: &mut Writer, buffer: &VideoDecoderBuffer2) -> Result<()> {
+    buffer.encode(writer)
+}
+
+pub fn decode_buffer2(reader: &mut Reader<'_>) -> Result<VideoDecoderBuffer2> {
+    VideoDecoderBuffer2::decode(reader)
+}
+
+pub fn encode_decoder_extension(
+    writer: &mut Writer,
+    extension: &VideoDecoderExtension,
+) -> Result<()> {
+    extension.encode(writer)
+}
+
+pub fn decode_decoder_extension(reader: &mut Reader<'_>) -> Result<VideoDecoderExtension> {
+    VideoDecoderExtension::decode(reader)
+}
+
+pub fn encode_encrypted_block_info(writer: &mut Writer, info: EncryptedBlockInfo) {
+    info.encode(writer);
+}
+
+pub fn decode_encrypted_block_info(reader: &mut Reader<'_>) -> Result<EncryptedBlockInfo> {
+    EncryptedBlockInfo::decode(reader)
 }
 
 pub fn encode_object(writer: &mut Writer, object: &VideoObject) {

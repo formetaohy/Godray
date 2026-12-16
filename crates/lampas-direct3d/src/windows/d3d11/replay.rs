@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
 };
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT};
+use windows::Win32::Graphics::Dxgi::{DXGI_HDR_METADATA_TYPE, IDXGIAdapter};
 use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 
 use super::{content, msaa, translate};
@@ -381,6 +381,8 @@ pub(super) struct Scene {
     video_decoder_views: BTreeMap<ObjectId, ID3D11VideoDecoderOutputView>,
     video_input_views: BTreeMap<ObjectId, ID3D11VideoProcessorInputView>,
     video_output_views: BTreeMap<ObjectId, ID3D11VideoProcessorOutputView>,
+    video_crypto_sessions: BTreeMap<ObjectId, ID3D11CryptoSession>,
+    video_authenticated_channels: BTreeMap<ObjectId, ID3D11AuthenticatedChannel>,
     decoder_buffers: BTreeMap<(u32, i32), (*mut c_void, u32)>,
     info_queue: Option<ID3D11InfoQueue>,
     bound: BoundState,
@@ -455,6 +457,8 @@ impl Scene {
             video_decoder_views: BTreeMap::new(),
             video_input_views: BTreeMap::new(),
             video_output_views: BTreeMap::new(),
+            video_crypto_sessions: BTreeMap::new(),
+            video_authenticated_channels: BTreeMap::new(),
             decoder_buffers: BTreeMap::new(),
             info_queue,
             bound: BoundState::default(),
@@ -1189,6 +1193,26 @@ impl Scene {
             })
     }
 
+    fn resource_buffer(&self, id: ObjectId) -> Result<&ID3D11Buffer, Error> {
+        match self.resources.get(&id) {
+            Some((_, ResourceHandle::Buffer(buffer))) => Ok(buffer),
+            _ => Err(windows_error(format!(
+                "Direct3D 11 buffer {} is missing in replay",
+                id.raw()
+            ))),
+        }
+    }
+
+    fn resource_texture2d(&self, id: ObjectId) -> Result<&ID3D11Texture2D, Error> {
+        match self.resources.get(&id) {
+            Some((_, ResourceHandle::Texture2D(texture))) => Ok(texture),
+            _ => Err(windows_error(format!(
+                "Direct3D 11 texture2d {} is missing in replay",
+                id.raw()
+            ))),
+        }
+    }
+
     fn descriptor(&self, id: ObjectId) -> Result<&md::ResourceDesc, Error> {
         self.resources
             .get(&id)
@@ -1738,6 +1762,43 @@ impl Scene {
                     })?;
                     self.video_decoders.insert(id, created);
                 }
+                md::VideoObject::AuthenticatedChannel { channel_type } => {
+                    let created = unsafe {
+                        device.CreateAuthenticatedChannel(D3D11_AUTHENTICATED_CHANNEL_TYPE(
+                            *channel_type,
+                        ))
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateAuthenticatedChannel for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_authenticated_channels.insert(id, created);
+                }
+                md::VideoObject::CryptoSession {
+                    crypto_type,
+                    decoder_profile,
+                    key_exchange_type,
+                } => {
+                    let crypto = translate::guid_from_model(*crypto_type);
+                    let profile = decoder_profile.map(translate::guid_from_model);
+                    let exchange = translate::guid_from_model(*key_exchange_type);
+                    let created = unsafe {
+                        device.CreateCryptoSession(
+                            &crypto,
+                            profile.as_ref().map(|value| value as *const _),
+                            &exchange,
+                        )
+                    }
+                    .map_err(|error| {
+                        windows_error(format!(
+                            "Direct3D 11 CreateCryptoSession for video object {} failed: {error}",
+                            id.raw()
+                        ))
+                    })?;
+                    self.video_crypto_sessions.insert(id, created);
+                }
                 md::VideoObject::Processor { .. }
                 | md::VideoObject::DecoderOutputView { .. }
                 | md::VideoObject::ProcessorInputView { .. }
@@ -1852,7 +1913,10 @@ impl Scene {
                     })?;
                     self.video_output_views.insert(id, view);
                 }
-                md::VideoObject::ProcessorEnumerator(_) | md::VideoObject::Decoder { .. } => {}
+                md::VideoObject::ProcessorEnumerator(_)
+                | md::VideoObject::Decoder { .. }
+                | md::VideoObject::CryptoSession { .. }
+                | md::VideoObject::AuthenticatedChannel { .. } => {}
             }
         }
         Ok(())
@@ -1912,6 +1976,27 @@ impl Scene {
         })
     }
 
+    fn video_crypto_session(&self, id: ObjectId) -> Result<&ID3D11CryptoSession, Error> {
+        self.video_crypto_sessions.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video crypto session {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
+    fn video_authenticated_channel(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ID3D11AuthenticatedChannel, Error> {
+        self.video_authenticated_channels.get(&id).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 video authenticated channel {} is missing in replay",
+                id.raw()
+            ))
+        })
+    }
+
     fn apply_video_command(
         &mut self,
         context: &ID3D11DeviceContext,
@@ -1928,7 +2013,9 @@ impl Scene {
                 output_view,
                 content_key,
             } => {
+                let decoder_id = decoder.raw();
                 let decoder = self.video_decoder(*decoder)?.clone();
+                self.decoder_buffers.retain(|(id, _), _| *id != decoder_id);
                 let view = self.video_decoder_view(*output_view)?.clone();
                 let key_pointer = if content_key.is_empty() {
                     None
@@ -1970,7 +2057,6 @@ impl Scene {
                 decoder,
                 buffer_type,
             } => {
-                let decoder_id = decoder.raw();
                 let decoder = self.video_decoder(*decoder)?.clone();
                 unsafe {
                     video
@@ -1984,7 +2070,6 @@ impl Scene {
                             ))
                         })?;
                 }
-                self.decoder_buffers.remove(&(decoder_id, *buffer_type));
             }
             md::Command::VideoDecoderSubmitBuffers { decoder, buffers } => {
                 let decoder_id = decoder.raw();
@@ -2533,6 +2618,605 @@ impl Scene {
                 result.map_err(|error| {
                     windows_error(format!("Direct3D 11 VideoProcessorBlt failed: {error}"))
                 })?;
+            }
+            md::Command::VideoDecoderBeginFrame1 {
+                decoder,
+                output_view,
+                content_key,
+                histogram_offsets,
+                histogram_buffers,
+            } => {
+                let decoder_id = decoder.raw();
+                let decoder = self.video_decoder(*decoder)?.clone();
+                self.decoder_buffers.retain(|(id, _), _| *id != decoder_id);
+                let view = self.video_decoder_view(*output_view)?.clone();
+                let video3 = video.cast::<ID3D11VideoContext3>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 DecoderBeginFrame1 requires ID3D11VideoContext3: {error}"
+                    ))
+                })?;
+                let mut buffers = Vec::with_capacity(histogram_buffers.len());
+                for id in histogram_buffers {
+                    match id {
+                        Some(id) => buffers.push(Some(self.resource_buffer(*id)?.clone())),
+                        None => buffers.push(None),
+                    }
+                }
+                let key_pointer = if content_key.is_empty() {
+                    None
+                } else {
+                    Some(content_key.as_ptr().cast::<c_void>())
+                };
+                let offsets = histogram_offsets.as_ptr();
+                let result = unsafe {
+                    video3.DecoderBeginFrame1(
+                        &decoder,
+                        &view,
+                        content_key.len() as u32,
+                        key_pointer,
+                        histogram_offsets.len() as u32,
+                        if histogram_offsets.is_empty() {
+                            None
+                        } else {
+                            Some(offsets)
+                        },
+                        if buffers.is_empty() {
+                            None
+                        } else {
+                            Some(buffers.as_ptr())
+                        },
+                    )
+                };
+                result.map_err(|error| {
+                    windows_error(format!("Direct3D 11 DecoderBeginFrame1 failed: {error}"))
+                })?;
+            }
+            md::Command::VideoDecoderSubmitBuffers1 { decoder, buffers } => {
+                let decoder_id = decoder.raw();
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 SubmitDecoderBuffers1 requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                let mut ivs: Vec<Vec<u8>> = buffers
+                    .iter()
+                    .map(|buffer| buffer.desc.iv.clone())
+                    .collect();
+                let mut mappings: Vec<Vec<D3D11_VIDEO_DECODER_SUB_SAMPLE_MAPPING_BLOCK>> = buffers
+                    .iter()
+                    .map(|buffer| {
+                        buffer
+                            .desc
+                            .sub_sample_mapping
+                            .iter()
+                            .map(|block| D3D11_VIDEO_DECODER_SUB_SAMPLE_MAPPING_BLOCK {
+                                ClearSize: block.clear_size,
+                                EncryptedSize: block.encrypted_size,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut descriptors = Vec::with_capacity(buffers.len());
+                for ((buffer, iv), mapping) in
+                    buffers.iter().zip(ivs.iter_mut()).zip(mappings.iter_mut())
+                {
+                    let Some((pointer, size)) = self
+                        .decoder_buffers
+                        .get(&(decoder_id, buffer.desc.buffer_type))
+                        .copied()
+                    else {
+                        return Err(windows_error(
+                            "Direct3D 11 SubmitDecoderBuffers1 used a buffer that replay has not acquired",
+                        ));
+                    };
+                    if buffer.contents.len() > size as usize {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 decoder buffer carries {} bytes, but hardware buffer holds {size}",
+                            buffer.contents.len()
+                        )));
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buffer.contents.as_ptr(),
+                            pointer.cast::<u8>(),
+                            buffer.contents.len(),
+                        );
+                    }
+                    descriptors.push(D3D11_VIDEO_DECODER_BUFFER_DESC1 {
+                        BufferType: D3D11_VIDEO_DECODER_BUFFER_TYPE(buffer.desc.buffer_type),
+                        DataOffset: buffer.desc.data_offset,
+                        DataSize: buffer.desc.data_size,
+                        pIV: if iv.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            iv.as_mut_ptr().cast::<c_void>()
+                        },
+                        IVSize: iv.len() as u32,
+                        pSubSampleMappingBlock: if mapping.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            mapping.as_mut_ptr()
+                        },
+                        SubSampleMappingCount: mapping.len() as u32,
+                    });
+                }
+                let result = unsafe { video1.SubmitDecoderBuffers1(&decoder, &descriptors) };
+                result.map_err(|error| {
+                    windows_error(format!("Direct3D 11 SubmitDecoderBuffers1 failed: {error}"))
+                })?;
+            }
+            md::Command::VideoDecoderSubmitBuffers2 { decoder, buffers } => {
+                let decoder_id = decoder.raw();
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let video3 = video.cast::<ID3D11VideoContext3>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 SubmitDecoderBuffers2 requires ID3D11VideoContext3: {error}"
+                    ))
+                })?;
+                let mut ivs: Vec<Vec<u8>> = buffers
+                    .iter()
+                    .map(|buffer| buffer.desc.desc1.iv.clone())
+                    .collect();
+                let mut mappings: Vec<Vec<D3D11_VIDEO_DECODER_SUB_SAMPLE_MAPPING_BLOCK>> = buffers
+                    .iter()
+                    .map(|buffer| {
+                        buffer
+                            .desc
+                            .desc1
+                            .sub_sample_mapping
+                            .iter()
+                            .map(|block| D3D11_VIDEO_DECODER_SUB_SAMPLE_MAPPING_BLOCK {
+                                ClearSize: block.clear_size,
+                                EncryptedSize: block.encrypted_size,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut descriptors = Vec::with_capacity(buffers.len());
+                for ((buffer, iv), mapping) in
+                    buffers.iter().zip(ivs.iter_mut()).zip(mappings.iter_mut())
+                {
+                    let desc = &buffer.desc.desc1;
+                    let Some((pointer, size)) = self
+                        .decoder_buffers
+                        .get(&(decoder_id, desc.buffer_type))
+                        .copied()
+                    else {
+                        return Err(windows_error(
+                            "Direct3D 11 SubmitDecoderBuffers2 used a buffer that replay has not acquired",
+                        ));
+                    };
+                    if buffer.contents.len() > size as usize {
+                        return Err(windows_error(format!(
+                            "Direct3D 11 decoder buffer carries {} bytes, but hardware buffer holds {size}",
+                            buffer.contents.len()
+                        )));
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            buffer.contents.as_ptr(),
+                            pointer.cast::<u8>(),
+                            buffer.contents.len(),
+                        );
+                    }
+                    descriptors.push(D3D11_VIDEO_DECODER_BUFFER_DESC2 {
+                        BufferType: D3D11_VIDEO_DECODER_BUFFER_TYPE(desc.buffer_type),
+                        DataOffset: desc.data_offset,
+                        DataSize: desc.data_size,
+                        pIV: if iv.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            iv.as_mut_ptr().cast::<c_void>()
+                        },
+                        IVSize: iv.len() as u32,
+                        pSubSampleMappingBlock: if mapping.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            mapping.as_mut_ptr()
+                        },
+                        SubSampleMappingCount: mapping.len() as u32,
+                        cBlocksStripeEncrypted: buffer.desc.encrypted_stripe_blocks,
+                        cBlocksStripeClear: buffer.desc.clear_stripe_blocks,
+                    });
+                }
+                let result = unsafe { video3.SubmitDecoderBuffers2(&decoder, &descriptors) };
+                result.map_err(|error| {
+                    windows_error(format!("Direct3D 11 SubmitDecoderBuffers2 failed: {error}"))
+                })?;
+            }
+            md::Command::VideoDecoderExtension { decoder, extension } => {
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let raw_video = Interface::as_raw(&video);
+                let vtable = unsafe { &**(raw_video as *const *const ID3D11VideoContext_Vtbl) };
+                let input = extension.input.clone();
+                let mut output = vec![0u8; extension.output_size as usize];
+                let mut resources = Vec::with_capacity(extension.resources.len());
+                for id in &extension.resources {
+                    match id {
+                        Some(id) => resources.push(self.resource_raw(*id)?),
+                        None => resources.push(std::ptr::null_mut()),
+                    }
+                }
+                let shadow = D3D11_VIDEO_DECODER_EXTENSION {
+                    Function: extension.function,
+                    pPrivateInputData: if input.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        input.as_ptr().cast_mut().cast::<c_void>()
+                    },
+                    PrivateInputDataSize: input.len() as u32,
+                    pPrivateOutputData: if output.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        output.as_mut_ptr().cast::<c_void>()
+                    },
+                    PrivateOutputDataSize: output.len() as u32,
+                    ResourceCount: resources.len() as u32,
+                    ppResourceList: if resources.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        resources.as_mut_ptr().cast::<Option<ID3D11Resource>>()
+                    },
+                };
+                let result = unsafe {
+                    (vtable.DecoderExtension)(raw_video, Interface::as_raw(&decoder), &shadow)
+                };
+                if result < 0 {
+                    return Err(windows_error(format!(
+                        "Direct3D 11 DecoderExtension failed with 0x{:08x}",
+                        result
+                    )));
+                }
+            }
+            md::Command::VideoDecoderEnableDownsampling {
+                decoder,
+                input_color_space,
+                output,
+                reference_frame_count,
+            } => {
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 DecoderEnableDownsampling requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                let output = translate::video_sample_desc_to_windows(output);
+                unsafe {
+                    video1
+                        .DecoderEnableDownsampling(
+                            &decoder,
+                            DXGI_COLOR_SPACE_TYPE(*input_color_space),
+                            &output,
+                            *reference_frame_count,
+                        )
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 DecoderEnableDownsampling failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoDecoderUpdateDownsampling { decoder, output } => {
+                let decoder = self.video_decoder(*decoder)?.clone();
+                let video1 = video.cast::<ID3D11VideoContext1>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 DecoderUpdateDownsampling requires ID3D11VideoContext1: {error}"
+                    ))
+                })?;
+                let output = translate::video_sample_desc_to_windows(output);
+                unsafe {
+                    video1
+                        .DecoderUpdateDownsampling(&decoder, &output)
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 DecoderUpdateDownsampling failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoProcessorSetOutputExtension {
+                processor,
+                guid,
+                data,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let guid = translate::guid_from_model(*guid);
+                let pointer = if data.is_empty() {
+                    std::ptr::null()
+                } else {
+                    data.as_ptr().cast::<c_void>()
+                };
+                let result = unsafe {
+                    video.VideoProcessorSetOutputExtension(
+                        &processor,
+                        &guid,
+                        data.len() as u32,
+                        pointer,
+                    )
+                };
+                if result < 0 {
+                    return Err(windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetOutputExtension failed with 0x{:08x}",
+                        result
+                    )));
+                }
+            }
+            md::Command::VideoProcessorSetStreamExtension {
+                processor,
+                stream,
+                guid,
+                data,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let guid = translate::guid_from_model(*guid);
+                let pointer = if data.is_empty() {
+                    std::ptr::null()
+                } else {
+                    data.as_ptr().cast::<c_void>()
+                };
+                let result = unsafe {
+                    video.VideoProcessorSetStreamExtension(
+                        &processor,
+                        *stream,
+                        &guid,
+                        data.len() as u32,
+                        pointer,
+                    )
+                };
+                if result < 0 {
+                    return Err(windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetStreamExtension failed with 0x{:08x}",
+                        result
+                    )));
+                }
+            }
+            md::Command::VideoProcessorSetOutputHdrMetadata {
+                processor,
+                metadata_type,
+                data,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video2 = video.cast::<ID3D11VideoContext2>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetOutputHDRMetaData requires ID3D11VideoContext2: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video2.VideoProcessorSetOutputHDRMetaData(
+                        &processor,
+                        DXGI_HDR_METADATA_TYPE(*metadata_type),
+                        data.len() as u32,
+                        if data.is_empty() {
+                            None
+                        } else {
+                            Some(data.as_ptr().cast::<c_void>())
+                        },
+                    );
+                }
+            }
+            md::Command::VideoProcessorSetStreamHdrMetadata {
+                processor,
+                stream,
+                metadata_type,
+                data,
+            } => {
+                let processor = self.video_processor(*processor)?.clone();
+                let video2 = video.cast::<ID3D11VideoContext2>().map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 VideoProcessorSetStreamHDRMetaData requires ID3D11VideoContext2: {error}"
+                    ))
+                })?;
+                unsafe {
+                    video2.VideoProcessorSetStreamHDRMetaData(
+                        &processor,
+                        *stream,
+                        DXGI_HDR_METADATA_TYPE(*metadata_type),
+                        data.len() as u32,
+                        if data.is_empty() {
+                            None
+                        } else {
+                            Some(data.as_ptr().cast::<c_void>())
+                        },
+                    );
+                }
+            }
+            md::Command::VideoCryptoNegotiateKeyExchange { session, data } => {
+                let session = self.video_crypto_session(*session)?.clone();
+                let mut buffer = data.clone();
+                let pointer = if buffer.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast::<c_void>()
+                };
+                unsafe {
+                    video
+                        .NegotiateCryptoSessionKeyExchange(&session, buffer.len() as u32, pointer)
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 NegotiateCryptoSessionKeyExchange failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoCryptoEncryptionBlt {
+                session,
+                source,
+                destination,
+                iv,
+            } => {
+                let session = self.video_crypto_session(*session)?.clone();
+                let source = self.resource_texture2d(*source)?.clone();
+                let destination = self.resource_texture2d(*destination)?.clone();
+                let mut buffer = iv.clone();
+                let pointer = if buffer.is_empty() {
+                    None
+                } else {
+                    Some(buffer.as_mut_ptr().cast::<c_void>())
+                };
+                unsafe {
+                    video.EncryptionBlt(
+                        &session,
+                        &source,
+                        &destination,
+                        buffer.len() as u32,
+                        pointer,
+                    );
+                }
+            }
+            md::Command::VideoCryptoDecryptionBlt {
+                session,
+                source,
+                destination,
+                encrypted_block_info,
+                content_key,
+                iv,
+            } => {
+                let session = self.video_crypto_session(*session)?.clone();
+                let source = self.resource_texture2d(*source)?.clone();
+                let destination = self.resource_texture2d(*destination)?.clone();
+                let info = encrypted_block_info.map(translate::encrypted_block_info_to_windows);
+                let key = content_key.clone();
+                let mut buffer = iv.clone();
+                let key_pointer = if key.is_empty() {
+                    None
+                } else {
+                    Some(key.as_ptr().cast::<c_void>())
+                };
+                let iv_pointer = if buffer.is_empty() {
+                    None
+                } else {
+                    Some(buffer.as_mut_ptr().cast::<c_void>())
+                };
+                unsafe {
+                    video.DecryptionBlt(
+                        &session,
+                        &source,
+                        &destination,
+                        info.as_ref().map(|value| value as *const _),
+                        key.len() as u32,
+                        key_pointer,
+                        buffer.len() as u32,
+                        iv_pointer,
+                    );
+                }
+            }
+            md::Command::VideoCryptoStartSessionKeyRefresh {
+                session,
+                random_number_size,
+            } => {
+                let session = self.video_crypto_session(*session)?.clone();
+                let mut buffer = vec![0u8; *random_number_size as usize];
+                let pointer = if buffer.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast::<c_void>()
+                };
+                unsafe {
+                    video.StartSessionKeyRefresh(&session, *random_number_size, pointer);
+                }
+            }
+            md::Command::VideoCryptoFinishSessionKeyRefresh { session } => {
+                let session = self.video_crypto_session(*session)?.clone();
+                unsafe {
+                    video.FinishSessionKeyRefresh(&session);
+                }
+            }
+            md::Command::VideoCryptoGetEncryptionBltKey { session, key_size } => {
+                let session = self.video_crypto_session(*session)?.clone();
+                let mut buffer = vec![0u8; *key_size as usize];
+                let pointer = if buffer.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast::<c_void>()
+                };
+                unsafe {
+                    video
+                        .GetEncryptionBltKey(&session, *key_size, pointer)
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 GetEncryptionBltKey failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoAuthNegotiateKeyExchange { channel, data } => {
+                let channel = self.video_authenticated_channel(*channel)?.clone();
+                let mut buffer = data.clone();
+                let pointer = if buffer.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast::<c_void>()
+                };
+                unsafe {
+                    video
+                        .NegotiateAuthenticatedChannelKeyExchange(
+                            &channel,
+                            buffer.len() as u32,
+                            pointer,
+                        )
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 NegotiateAuthenticatedChannelKeyExchange failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoAuthQuery {
+                channel,
+                input,
+                output_size,
+            } => {
+                let channel = self.video_authenticated_channel(*channel)?.clone();
+                let mut output = vec![0u8; *output_size as usize];
+                let input_pointer = if input.is_empty() {
+                    std::ptr::null()
+                } else {
+                    input.as_ptr().cast::<c_void>()
+                };
+                let output_pointer = if output.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    output.as_mut_ptr().cast::<c_void>()
+                };
+                unsafe {
+                    video
+                        .QueryAuthenticatedChannel(
+                            &channel,
+                            input.len() as u32,
+                            input_pointer,
+                            output.len() as u32,
+                            output_pointer,
+                        )
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 QueryAuthenticatedChannel failed: {error}"
+                            ))
+                        })?;
+                }
+            }
+            md::Command::VideoAuthConfigure { channel, input } => {
+                let channel = self.video_authenticated_channel(*channel)?.clone();
+                let input_pointer = if input.is_empty() {
+                    std::ptr::null()
+                } else {
+                    input.as_ptr().cast::<c_void>()
+                };
+                let mut output = D3D11_AUTHENTICATED_CONFIGURE_OUTPUT::default();
+                unsafe {
+                    video
+                        .ConfigureAuthenticatedChannel(
+                            &channel,
+                            input.len() as u32,
+                            input_pointer,
+                            &mut output,
+                        )
+                        .map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 ConfigureAuthenticatedChannel failed: {error}"
+                            ))
+                        })?;
+                }
             }
             _ => {
                 return Err(windows_error(
@@ -4200,7 +4884,26 @@ impl Scene {
                 | md::Command::VideoProcessorSetOutputShaderUsage { .. }
                 | md::Command::VideoProcessorSetStreamColorSpace1 { .. }
                 | md::Command::VideoProcessorSetStreamMirror { .. }
-                | md::Command::VideoProcessorBlt { .. }) => {
+                | md::Command::VideoProcessorBlt { .. }
+                | md::Command::VideoDecoderBeginFrame1 { .. }
+                | md::Command::VideoDecoderSubmitBuffers1 { .. }
+                | md::Command::VideoDecoderSubmitBuffers2 { .. }
+                | md::Command::VideoDecoderExtension { .. }
+                | md::Command::VideoDecoderEnableDownsampling { .. }
+                | md::Command::VideoDecoderUpdateDownsampling { .. }
+                | md::Command::VideoProcessorSetOutputExtension { .. }
+                | md::Command::VideoProcessorSetStreamExtension { .. }
+                | md::Command::VideoProcessorSetOutputHdrMetadata { .. }
+                | md::Command::VideoProcessorSetStreamHdrMetadata { .. }
+                | md::Command::VideoCryptoNegotiateKeyExchange { .. }
+                | md::Command::VideoCryptoEncryptionBlt { .. }
+                | md::Command::VideoCryptoDecryptionBlt { .. }
+                | md::Command::VideoCryptoStartSessionKeyRefresh { .. }
+                | md::Command::VideoCryptoFinishSessionKeyRefresh { .. }
+                | md::Command::VideoCryptoGetEncryptionBltKey { .. }
+                | md::Command::VideoAuthNegotiateKeyExchange { .. }
+                | md::Command::VideoAuthQuery { .. }
+                | md::Command::VideoAuthConfigure { .. }) => {
                     self.apply_video_command(context, command)?;
                 }
             }

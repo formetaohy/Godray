@@ -715,6 +715,99 @@ pub enum Command {
         output_frame: u32,
         streams: Vec<crate::direct3d11::VideoProcessorStream>,
     },
+    VideoDecoderBeginFrame1 {
+        decoder: ObjectId,
+        output_view: ObjectId,
+        content_key: Vec<u8>,
+        histogram_offsets: Vec<u32>,
+        histogram_buffers: Vec<Option<ObjectId>>,
+    },
+    VideoDecoderSubmitBuffers1 {
+        decoder: ObjectId,
+        buffers: Vec<crate::direct3d11::VideoDecoderBuffer1>,
+    },
+    VideoDecoderSubmitBuffers2 {
+        decoder: ObjectId,
+        buffers: Vec<crate::direct3d11::VideoDecoderBuffer2>,
+    },
+    VideoDecoderExtension {
+        decoder: ObjectId,
+        extension: crate::direct3d11::VideoDecoderExtension,
+    },
+    VideoDecoderEnableDownsampling {
+        decoder: ObjectId,
+        input_color_space: i32,
+        output: crate::direct3d11::VideoSampleDesc,
+        reference_frame_count: u32,
+    },
+    VideoDecoderUpdateDownsampling {
+        decoder: ObjectId,
+        output: crate::direct3d11::VideoSampleDesc,
+    },
+    VideoProcessorSetOutputExtension {
+        processor: ObjectId,
+        guid: [u8; 16],
+        data: Vec<u8>,
+    },
+    VideoProcessorSetStreamExtension {
+        processor: ObjectId,
+        stream: u32,
+        guid: [u8; 16],
+        data: Vec<u8>,
+    },
+    VideoProcessorSetOutputHdrMetadata {
+        processor: ObjectId,
+        metadata_type: i32,
+        data: Vec<u8>,
+    },
+    VideoProcessorSetStreamHdrMetadata {
+        processor: ObjectId,
+        stream: u32,
+        metadata_type: i32,
+        data: Vec<u8>,
+    },
+    VideoCryptoNegotiateKeyExchange {
+        session: ObjectId,
+        data: Vec<u8>,
+    },
+    VideoCryptoEncryptionBlt {
+        session: ObjectId,
+        source: ObjectId,
+        destination: ObjectId,
+        iv: Vec<u8>,
+    },
+    VideoCryptoDecryptionBlt {
+        session: ObjectId,
+        source: ObjectId,
+        destination: ObjectId,
+        encrypted_block_info: Option<crate::direct3d11::EncryptedBlockInfo>,
+        content_key: Vec<u8>,
+        iv: Vec<u8>,
+    },
+    VideoCryptoStartSessionKeyRefresh {
+        session: ObjectId,
+        random_number_size: u32,
+    },
+    VideoCryptoFinishSessionKeyRefresh {
+        session: ObjectId,
+    },
+    VideoCryptoGetEncryptionBltKey {
+        session: ObjectId,
+        key_size: u32,
+    },
+    VideoAuthNegotiateKeyExchange {
+        channel: ObjectId,
+        data: Vec<u8>,
+    },
+    VideoAuthQuery {
+        channel: ObjectId,
+        input: Vec<u8>,
+        output_size: u32,
+    },
+    VideoAuthConfigure {
+        channel: ObjectId,
+        input: Vec<u8>,
+    },
 }
 
 fn put_box(writer: &mut Writer, value: Option<Box3D>) {
@@ -1646,6 +1739,188 @@ impl Command {
                     Ok(())
                 })?;
             }
+            Self::VideoDecoderBeginFrame1 {
+                decoder,
+                output_view,
+                content_key,
+                histogram_offsets,
+                histogram_buffers,
+            } => {
+                writer.u8(96);
+                writer.u32(decoder.raw());
+                writer.u32(output_view.raw());
+                writer.count(content_key.len())?;
+                writer.bytes(content_key);
+                put_u32_vec(writer, histogram_offsets);
+                put_object_vec(writer, histogram_buffers);
+            }
+            Self::VideoDecoderSubmitBuffers1 { decoder, buffers } => {
+                writer.u8(97);
+                writer.u32(decoder.raw());
+                crate::codec::put_vec(writer, buffers, |writer, buffer| {
+                    super::video::encode_buffer1(writer, buffer)
+                })?;
+            }
+            Self::VideoDecoderSubmitBuffers2 { decoder, buffers } => {
+                writer.u8(98);
+                writer.u32(decoder.raw());
+                crate::codec::put_vec(writer, buffers, |writer, buffer| {
+                    super::video::encode_buffer2(writer, buffer)
+                })?;
+            }
+            Self::VideoDecoderExtension { decoder, extension } => {
+                writer.u8(99);
+                writer.u32(decoder.raw());
+                super::video::encode_decoder_extension(writer, extension)?;
+            }
+            Self::VideoDecoderEnableDownsampling {
+                decoder,
+                input_color_space,
+                output,
+                reference_frame_count,
+            } => {
+                writer.u8(100);
+                writer.u32(decoder.raw());
+                writer.i32(*input_color_space);
+                super::video::encode_sample_desc(writer, *output);
+                writer.u32(*reference_frame_count);
+            }
+            Self::VideoDecoderUpdateDownsampling { decoder, output } => {
+                writer.u8(101);
+                writer.u32(decoder.raw());
+                super::video::encode_sample_desc(writer, *output);
+            }
+            Self::VideoProcessorSetOutputExtension {
+                processor,
+                guid,
+                data,
+            } => {
+                writer.u8(102);
+                writer.u32(processor.raw());
+                writer.bytes(guid);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::VideoProcessorSetStreamExtension {
+                processor,
+                stream,
+                guid,
+                data,
+            } => {
+                writer.u8(103);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.bytes(guid);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::VideoProcessorSetOutputHdrMetadata {
+                processor,
+                metadata_type,
+                data,
+            } => {
+                writer.u8(104);
+                writer.u32(processor.raw());
+                writer.i32(*metadata_type);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::VideoProcessorSetStreamHdrMetadata {
+                processor,
+                stream,
+                metadata_type,
+                data,
+            } => {
+                writer.u8(105);
+                writer.u32(processor.raw());
+                writer.u32(*stream);
+                writer.i32(*metadata_type);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::VideoCryptoNegotiateKeyExchange { session, data } => {
+                writer.u8(106);
+                writer.u32(session.raw());
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::VideoCryptoEncryptionBlt {
+                session,
+                source,
+                destination,
+                iv,
+            } => {
+                writer.u8(107);
+                writer.u32(session.raw());
+                writer.u32(source.raw());
+                writer.u32(destination.raw());
+                writer.count(iv.len())?;
+                writer.bytes(iv);
+            }
+            Self::VideoCryptoDecryptionBlt {
+                session,
+                source,
+                destination,
+                encrypted_block_info,
+                content_key,
+                iv,
+            } => {
+                writer.u8(108);
+                writer.u32(session.raw());
+                writer.u32(source.raw());
+                writer.u32(destination.raw());
+                match encrypted_block_info {
+                    Some(info) => {
+                        writer.bool(true);
+                        super::video::encode_encrypted_block_info(writer, *info);
+                    }
+                    None => writer.bool(false),
+                }
+                writer.count(content_key.len())?;
+                writer.bytes(content_key);
+                writer.count(iv.len())?;
+                writer.bytes(iv);
+            }
+            Self::VideoCryptoStartSessionKeyRefresh {
+                session,
+                random_number_size,
+            } => {
+                writer.u8(109);
+                writer.u32(session.raw());
+                writer.u32(*random_number_size);
+            }
+            Self::VideoCryptoFinishSessionKeyRefresh { session } => {
+                writer.u8(110);
+                writer.u32(session.raw());
+            }
+            Self::VideoCryptoGetEncryptionBltKey { session, key_size } => {
+                writer.u8(111);
+                writer.u32(session.raw());
+                writer.u32(*key_size);
+            }
+            Self::VideoAuthNegotiateKeyExchange { channel, data } => {
+                writer.u8(112);
+                writer.u32(channel.raw());
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::VideoAuthQuery {
+                channel,
+                input,
+                output_size,
+            } => {
+                writer.u8(113);
+                writer.u32(channel.raw());
+                writer.count(input.len())?;
+                writer.bytes(input);
+                writer.u32(*output_size);
+            }
+            Self::VideoAuthConfigure { channel, input } => {
+                writer.u8(114);
+                writer.u32(channel.raw());
+                writer.count(input.len())?;
+                writer.bytes(input);
+            }
         }
         Ok(())
     }
@@ -2119,6 +2394,116 @@ impl Command {
                 output_view: ObjectId::from_raw(reader.u32()?),
                 output_frame: reader.u32()?,
                 streams: crate::codec::get_vec(reader, super::video::decode_stream)?,
+            }),
+            96 => Ok(Self::VideoDecoderBeginFrame1 {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                output_view: ObjectId::from_raw(reader.u32()?),
+                content_key: reader.bytes()?,
+                histogram_offsets: get_u32_vec(reader)?,
+                histogram_buffers: get_object_vec(reader)?,
+            }),
+            97 => Ok(Self::VideoDecoderSubmitBuffers1 {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                buffers: crate::codec::get_vec(reader, super::video::decode_buffer1)?,
+            }),
+            98 => Ok(Self::VideoDecoderSubmitBuffers2 {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                buffers: crate::codec::get_vec(reader, super::video::decode_buffer2)?,
+            }),
+            99 => Ok(Self::VideoDecoderExtension {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                extension: super::video::decode_decoder_extension(reader)?,
+            }),
+            100 => Ok(Self::VideoDecoderEnableDownsampling {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                input_color_space: reader.i32()?,
+                output: super::video::decode_sample_desc(reader)?,
+                reference_frame_count: reader.u32()?,
+            }),
+            101 => Ok(Self::VideoDecoderUpdateDownsampling {
+                decoder: ObjectId::from_raw(reader.u32()?),
+                output: super::video::decode_sample_desc(reader)?,
+            }),
+            102 => {
+                let processor = ObjectId::from_raw(reader.u32()?);
+                let guid_bytes = reader.slice(16)?.to_vec();
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(&guid_bytes);
+                Ok(Self::VideoProcessorSetOutputExtension {
+                    processor,
+                    guid,
+                    data: reader.bytes()?,
+                })
+            }
+            103 => {
+                let processor = ObjectId::from_raw(reader.u32()?);
+                let stream = reader.u32()?;
+                let guid_bytes = reader.slice(16)?.to_vec();
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(&guid_bytes);
+                Ok(Self::VideoProcessorSetStreamExtension {
+                    processor,
+                    stream,
+                    guid,
+                    data: reader.bytes()?,
+                })
+            }
+            104 => Ok(Self::VideoProcessorSetOutputHdrMetadata {
+                processor: ObjectId::from_raw(reader.u32()?),
+                metadata_type: reader.i32()?,
+                data: reader.bytes()?,
+            }),
+            105 => Ok(Self::VideoProcessorSetStreamHdrMetadata {
+                processor: ObjectId::from_raw(reader.u32()?),
+                stream: reader.u32()?,
+                metadata_type: reader.i32()?,
+                data: reader.bytes()?,
+            }),
+            106 => Ok(Self::VideoCryptoNegotiateKeyExchange {
+                session: ObjectId::from_raw(reader.u32()?),
+                data: reader.bytes()?,
+            }),
+            107 => Ok(Self::VideoCryptoEncryptionBlt {
+                session: ObjectId::from_raw(reader.u32()?),
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+                iv: reader.bytes()?,
+            }),
+            108 => Ok(Self::VideoCryptoDecryptionBlt {
+                session: ObjectId::from_raw(reader.u32()?),
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+                encrypted_block_info: if reader.bool()? {
+                    Some(super::video::decode_encrypted_block_info(reader)?)
+                } else {
+                    None
+                },
+                content_key: reader.bytes()?,
+                iv: reader.bytes()?,
+            }),
+            109 => Ok(Self::VideoCryptoStartSessionKeyRefresh {
+                session: ObjectId::from_raw(reader.u32()?),
+                random_number_size: reader.u32()?,
+            }),
+            110 => Ok(Self::VideoCryptoFinishSessionKeyRefresh {
+                session: ObjectId::from_raw(reader.u32()?),
+            }),
+            111 => Ok(Self::VideoCryptoGetEncryptionBltKey {
+                session: ObjectId::from_raw(reader.u32()?),
+                key_size: reader.u32()?,
+            }),
+            112 => Ok(Self::VideoAuthNegotiateKeyExchange {
+                channel: ObjectId::from_raw(reader.u32()?),
+                data: reader.bytes()?,
+            }),
+            113 => Ok(Self::VideoAuthQuery {
+                channel: ObjectId::from_raw(reader.u32()?),
+                input: reader.bytes()?,
+                output_size: reader.u32()?,
+            }),
+            114 => Ok(Self::VideoAuthConfigure {
+                channel: ObjectId::from_raw(reader.u32()?),
+                input: reader.bytes()?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d11 command",
