@@ -261,6 +261,7 @@ fn decode_export_mesh_assembles_positions_and_primitives() {
         false,
         &draws,
         0,
+        0,
     )
     .expect("decoded mesh");
     assert_eq!(mesh.position.len(), 3);
@@ -269,6 +270,40 @@ fn decode_export_mesh_assembles_positions_and_primitives() {
     assert_eq!(mesh.primitive[0].vertex, vec![0, 1, 2]);
     let obj = mesh.write_obj();
     assert!(obj.contains("f 1 2 3"));
+}
+
+#[test]
+fn patch_list_exports_control_cage_edges_per_patch() {
+    use lampas_frame::vsgeom::{TOPOLOGY_PATCH_LIST, expand_topology_with_patches};
+    let quad =
+        expand_topology_with_patches(TOPOLOGY_PATCH_LIST, &[0, 1, 2, 3, 4, 5, 6, 7], false, 4)
+            .expect("expanded");
+    assert_eq!(
+        quad,
+        vec![
+            vec![0, 1],
+            vec![1, 2],
+            vec![2, 3],
+            vec![4, 5],
+            vec![5, 6],
+            vec![6, 7]
+        ]
+    );
+    let trailing = expand_topology_with_patches(TOPOLOGY_PATCH_LIST, &[0, 1, 2, 3, 4], false, 3)
+        .expect("expanded");
+    assert_eq!(
+        trailing,
+        vec![vec![0, 1], vec![1, 2], vec![3, 4], vec![4, 4]]
+    );
+    let restarted =
+        expand_topology_with_patches(TOPOLOGY_PATCH_LIST, &[0, 1, 2, RESTART, 3, 4, 5], true, 3)
+            .expect("expanded");
+    assert_eq!(
+        restarted,
+        vec![vec![0, 1], vec![1, 2], vec![3, 4], vec![4, 5]]
+    );
+    let zero_points = expand_topology_with_patches(TOPOLOGY_PATCH_LIST, &[0, 1, 2], false, 0);
+    assert!(zero_points.is_err());
 }
 
 #[test]

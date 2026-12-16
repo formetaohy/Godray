@@ -1031,6 +1031,7 @@ fn export_obj_text(
             restart,
             &extraction.draws,
             instance,
+            extraction.patch_control_points,
         )
         .map_err(|error| Error::UnsupportedQuery(format!("vertex export: {error}")))?;
         (

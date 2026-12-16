@@ -180,6 +180,47 @@ pub fn expand_topology(
     stream: &[u32],
     restart: bool,
 ) -> Result<Vec<Vec<u32>>, Error> {
+    expand_topology_with_patches(topology, stream, restart, 0)
+}
+
+pub fn expand_topology_with_patches(
+    topology: u32,
+    stream: &[u32],
+    restart: bool,
+    patch_control_points: u32,
+) -> Result<Vec<Vec<u32>>, Error> {
+    if topology == TOPOLOGY_PATCH_LIST {
+        let points = usize::try_from(patch_control_points).unwrap_or(0);
+        if points < 2 {
+            return Err(Error::UnsupportedTopology(topology));
+        }
+        let mut out = Vec::new();
+        for run in split_runs(stream, restart) {
+            for patch in run.chunks(points) {
+                let corners = if patch.len() < points {
+                    let mut padded = patch.to_vec();
+                    while padded.len() < points {
+                        padded.push(padded[padded.len() - 1]);
+                    }
+                    padded
+                } else {
+                    patch.to_vec()
+                };
+                for edge in corners.windows(2) {
+                    out.push(edge.to_vec());
+                }
+            }
+        }
+        return Ok(out);
+    }
+    expand_topology_inner(topology, stream, restart)
+}
+
+fn expand_topology_inner(
+    topology: u32,
+    stream: &[u32],
+    restart: bool,
+) -> Result<Vec<Vec<u32>>, Error> {
     match topology {
         TOPOLOGY_POINT_LIST => Ok(split_runs(stream, restart)
             .into_iter()
@@ -344,6 +385,7 @@ pub fn decode_export_mesh(
     restart: bool,
     draws: &[VsDraw],
     instance: u32,
+    patch_control_points: u32,
 ) -> Result<ExportMesh, Error> {
     let mut slots: Vec<u32> = Vec::new();
     let mut primitive = Vec::new();
@@ -356,7 +398,12 @@ pub fn decode_export_mesh(
         } else {
             (0..draw.vertex_count).collect()
         };
-        let expanded = expand_topology(topology, &stream, restart && draw.indexed)?;
+        let expanded = expand_topology_with_patches(
+            topology,
+            &stream,
+            restart && draw.indexed,
+            patch_control_points,
+        )?;
         for corners in expanded {
             if corners.contains(&RESTART_SENTINEL) {
                 continue;

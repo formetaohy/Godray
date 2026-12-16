@@ -106,7 +106,79 @@ fn instrument_rejects_non_vertex_modules() {
     let error = instrument_vertex(&words, &mapping(), None).expect_err("compute rejected");
     assert!(matches!(
         error,
-        lampas_shader::Error::NoStageEntry { stage: "vertex" }
+        lampas_shader::Error::NoStageEntry {
+            stage: "vertex or tessellation evaluation"
+        }
+    ));
+}
+
+#[test]
+fn instrument_accepts_tessellation_evaluation_modules() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::TessellationEvaluation as u32, 1];
+    entry.extend(pack_name("main"));
+    entry.extend_from_slice(&[30, 40]);
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(name(30, "position"));
+    words.extend(name(40, "uv"));
+    words.extend(inst(
+        Op::Decorate,
+        &[30, Decoration::BuiltIn as u32, BuiltIn::Position as u32],
+    ));
+    words.extend(inst(Op::Decorate, &[40, Decoration::Location as u32, 0]));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFloat, &[4, 32]));
+    words.extend(inst(Op::TypeVector, &[5, 4, 4]));
+    words.extend(inst(Op::TypeVector, &[6, 4, 2]));
+    words.extend(inst(Op::TypePointer, &[9, STORAGE_OUTPUT, 5]));
+    words.extend(inst(Op::Variable, &[9, 30, STORAGE_OUTPUT]));
+    words.extend(inst(Op::TypePointer, &[11, STORAGE_OUTPUT, 6]));
+    words.extend(inst(Op::Variable, &[11, 40, STORAGE_OUTPUT]));
+    words.extend(inst(Op::TypeFunction, &[15, 2]));
+    words.extend(inst(Op::Constant, &[4, 16, 0]));
+    words.extend(inst(Op::ConstantComposite, &[5, 17, 16, 16, 16, 16]));
+    words.extend(inst(Op::ConstantComposite, &[6, 18, 16, 16]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 15]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Store, &[30, 17]));
+    words.extend(inst(Op::Store, &[40, 18]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    let instrumented = instrument_vertex(&words, &mapping(), None).expect("instrumented");
+    assert_eq!(instrumented.output.slot.len(), 2);
+    let loaded = load_module(&instrumented.spirv).expect("instrumented module parses");
+    let vertex_inputs: Vec<u32> = loaded
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Variable)
+        .filter_map(|instruction| instruction.result_id)
+        .filter(|variable| {
+            loaded.annotations.iter().any(|annotation| {
+                instruction_targets_built_in(annotation, *variable, BuiltIn::VertexIndex)
+            })
+        })
+        .collect();
+    assert_eq!(vertex_inputs.len(), 1, "gl_VertexIndex input was injected");
+}
+
+#[test]
+fn instrument_rejects_geometry_modules() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[Capability::Geometry as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::Geometry as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    let error = instrument_vertex(&words, &mapping(), None).expect_err("geometry rejected");
+    assert!(matches!(
+        error,
+        lampas_shader::Error::NoStageEntry {
+            stage: "vertex or tessellation evaluation"
+        }
     ));
 }
 

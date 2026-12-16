@@ -66,7 +66,10 @@ fn vertex_entries(edit: &EditModule) -> Vec<Word> {
             else {
                 return None;
             };
-            if *model == ExecutionModel::Vertex {
+            if matches!(
+                *model,
+                ExecutionModel::Vertex | ExecutionModel::TessellationEvaluation
+            ) {
                 Some(*function)
             } else {
                 None
@@ -244,7 +247,9 @@ pub fn instrument_vertex(
     let mut edit = EditModule::parse(words)?;
     let entries = vertex_entries(&edit);
     if entries.is_empty() {
-        return Err(Error::NoStageEntry { stage: "vertex" });
+        return Err(Error::NoStageEntry {
+            stage: "vertex or tessellation evaluation",
+        });
     }
     let types = TypeIndex::collect(&edit.module);
     let decorations = DecorationIndex::collect(&edit.module);

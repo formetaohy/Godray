@@ -10,8 +10,6 @@ use crate::replay::{Boundary, Options};
 
 const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
 const STAGE_TASK_EXT: u32 = lampas_shader::ShaderStage::Task.vulkan_flag();
-const STAGE_TESSELLATION_CONTROL: u32 =
-    lampas_shader::ShaderStage::TessellationControl.vulkan_flag();
 const STAGE_TESSELLATION_EVALUATION: u32 =
     lampas_shader::ShaderStage::TessellationEvaluation.vulkan_flag();
 
@@ -25,6 +23,7 @@ pub struct VertexExtraction {
     pub bytes: Vec<u8>,
     pub draws: Vec<lampas_frame::vsgeom::VsDraw>,
     pub topology: u32,
+    pub patch_control_points: u32,
     pub restart: Option<u32>,
     pub mapping: lampas_shader::vsout::VertexMapping,
 }
@@ -280,6 +279,7 @@ struct VertexPlan {
     call: DrawCall,
     indexed: bool,
     topology: u32,
+    patch_control_points: u32,
     restart: Option<u32>,
     index_type: u32,
     index_offset: u64,
@@ -311,20 +311,31 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
             "vertex export applies to mesh pipelines through mesh extraction".to_owned(),
         ));
     }
-    if graphics.stages.iter().any(|stage| {
-        stage.stage == STAGE_TESSELLATION_CONTROL || stage.stage == STAGE_TESSELLATION_EVALUATION
-    }) {
+    let geometry_flag = lampas_shader::ShaderStage::Geometry.vulkan_flag();
+    if graphics
+        .stages
+        .iter()
+        .any(|stage| stage.stage == geometry_flag)
+    {
         return Err(Error::UnsupportedCapture(
-            "vertex export of tessellation pipelines".to_owned(),
+            "vertex export of pipelines with a geometry shader".to_owned(),
         ));
     }
     let vertex_stage_flag = lampas_shader::ShaderStage::Vertex.vulkan_flag();
     let stage = graphics
         .stages
         .iter()
-        .find(|stage| stage.stage == vertex_stage_flag)
+        .find(|stage| stage.stage == STAGE_TESSELLATION_EVALUATION)
+        .or_else(|| {
+            graphics
+                .stages
+                .iter()
+                .find(|stage| stage.stage == vertex_stage_flag)
+        })
         .ok_or_else(|| {
-            Error::UnsupportedCapture("vertex export found no vertex shader stage".to_owned())
+            Error::UnsupportedCapture(
+                "vertex export found no vertex or tessellation evaluation shader stage".to_owned(),
+            )
         })?;
     let state = entry.state.as_ref().ok_or(Error::MissingEvent(event))?;
     let topology = match state.dynamic_gated(graphics, DynamicKind::PrimitiveTopology) {
@@ -383,6 +394,11 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
         }
         _ => {}
     }
+    let patch_control_points = match state.dynamic_gated(graphics, DynamicKind::PatchControlPoints)
+    {
+        Some(DynamicState::PatchControlPoints(points)) => *points,
+        _ => graphics.patch_control_points,
+    };
     Ok(VertexPlan {
         pipeline,
         stage_module: stage.module,
@@ -390,6 +406,7 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
         call,
         indexed,
         topology,
+        patch_control_points,
         restart,
         index_type,
         index_offset,
@@ -551,6 +568,7 @@ pub fn extract_vertex(
         bytes,
         draws,
         topology: plan.topology,
+        patch_control_points: plan.patch_control_points,
         restart: plan.restart,
         mapping,
     })
