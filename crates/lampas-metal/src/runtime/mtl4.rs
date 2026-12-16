@@ -1672,6 +1672,12 @@ fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
     );
     let _ = hook::install_optional(
         encoder,
+        "setObjectThreadgroupMemoryLength:atIndex:",
+        sel!(setObjectThreadgroupMemoryLength:atIndex:),
+        replacement_mtl4_object_threadgroup_memory as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
         "dispatchThreadsPerTile:",
         sel!(dispatchThreadsPerTile:),
         replacement_mtl4_dispatch_tile as *const () as usize,
@@ -2941,6 +2947,30 @@ unsafe extern "C-unwind" fn replacement_mtl4_draw_mesh_indirect(
                     threads_per_mesh.height as u32,
                     threads_per_mesh.depth as u32,
                 ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_object_threadgroup_memory(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    index: usize,
+) {
+    let call = orig!(
+        "setObjectThreadgroupMemoryLength:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, length, index) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetObjectThreadgroupMemoryLength {
+                length: length as u64,
+                index: index as u32,
             },
         );
     });

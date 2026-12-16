@@ -106,7 +106,7 @@ fn records() -> Vec<md::Record> {
         },
         md::Record::RenderPipeline {
             id: id(5),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
                 vertex_descriptor: Some(md::VertexDescriptorDesc {
@@ -154,7 +154,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::Sampler {
             id: id(6),
@@ -525,7 +525,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
         },
         md::Record::RenderPipeline {
             id: id(7),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(6),
                 fragment_function: None,
                 vertex_descriptor: None,
@@ -547,7 +547,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -1178,4 +1178,247 @@ fn metal_capture_rejects_corrupt_records() {
     file::write(&path, &missing).unwrap();
     let error = Capture::load(&path, Verification::Complete).unwrap_err();
     assert!(error.to_string().contains("duplicates resource 1"));
+}
+
+fn mesh_tile_records() -> Vec<md::Record> {
+    let texture = texture_desc();
+    vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: true,
+                data: b"[[object]] void o() {} [[mesh]] void m() {} fragment float4 f() { return float4(1); } kernel void t() {}".to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "o".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(5),
+            function: md::Function {
+                library: id(3),
+                name: "m".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(6),
+            function: md::Function {
+                library: id(3),
+                name: "f".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(7),
+            function: md::Function {
+                library: id(3),
+                name: "t".to_owned(),
+            },
+        },
+        md::Record::Sampler {
+            id: id(8),
+            desc: md::SamplerDesc {
+                min_filter: 1,
+                mag_filter: 1,
+                mip_filter: 1,
+                max_anisotropy: 1,
+                s_address_mode: 1,
+                t_address_mode: 1,
+                r_address_mode: 1,
+                border_color: 1,
+                reduction_mode: 0,
+                normalized_coordinates: true,
+                lod_min_clamp: 0.0,
+                lod_max_clamp: 16.0,
+                lod_average: false,
+                lod_bias: 0.0,
+                compare_function: 0,
+                support_argument_buffers: false,
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(20),
+            pipeline: md::RenderPipelineDesc::Mesh(md::MeshPipelineDesc {
+                object_function: Some(id(4)),
+                mesh_function: Some(id(5)),
+                fragment_function: Some(id(6)),
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_enabled: false,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                alpha_to_one_enabled: false,
+                rasterization_enabled: true,
+                support_indirect_command_buffers: false,
+                payload_memory_length: 64,
+                max_total_threads_per_object_threadgroup: 32,
+                max_total_threads_per_mesh_threadgroup: 64,
+                max_total_threadgroups_per_mesh_grid: 1024,
+                object_threadgroup_size_is_multiple_of_thread_execution_width: false,
+                mesh_threadgroup_size_is_multiple_of_thread_execution_width: false,
+                required_threads_per_object_threadgroup: [0, 0, 0],
+                required_threads_per_mesh_threadgroup: [0, 0, 0],
+            }),
+        },
+        md::Record::RenderPipeline {
+            id: id(21),
+            pipeline: md::RenderPipelineDesc::Tile(md::TilePipelineDesc {
+                tile_function: id(7),
+                color_attachments: vec![Some(70)],
+                sample_count: 1,
+                threadgroup_size_matches_tile_size: false,
+                max_total_threads_per_threadgroup: 256,
+                required_threads_per_threadgroup: [0, 0, 0],
+            }),
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: vec![Some(md::RenderPassAttachment {
+                        texture: id(2),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: 0,
+                        load_action: 2,
+                        store_action: 1,
+                        clear_color: [0.0; 4],
+                        clear_depth: 0.0,
+                        clear_stencil: 0,
+                        resolve_texture: None,
+                        resolve_level: 0,
+                        resolve_slice: 0,
+                        resolve_depth_plane: 0,
+                    })],
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    render_target_width: 2,
+                    render_target_height: 2,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
+                }),
+                md::Command::SetRenderPipelineState(Some(id(20))),
+                md::Command::SetObjectBuffer {
+                    index: 1,
+                    resource: Some(id(1)),
+                    offset: 0,
+                },
+                md::Command::SetMeshBytes {
+                    index: 2,
+                    data: vec![1, 2, 3, 4],
+                },
+                md::Command::SetObjectTexture {
+                    index: 0,
+                    texture: Some(id(2)),
+                },
+                md::Command::SetMeshSampler {
+                    index: 0,
+                    sampler: Some(id(8)),
+                },
+                md::Command::SetObjectThreadgroupMemoryLength {
+                    length: 128,
+                    index: 0,
+                },
+                md::Command::DrawMeshThreadgroups {
+                    threadgroups: [1, 1, 1],
+                    threads_per_object: [4, 1, 1],
+                    threads_per_mesh: [8, 1, 1],
+                },
+                md::Command::SetRenderPipelineState(Some(id(21))),
+                md::Command::SetTileBuffer {
+                    index: 0,
+                    resource: Some(id(1)),
+                    offset: 0,
+                },
+                md::Command::SetTileSampler {
+                    index: 0,
+                    sampler: Some(id(8)),
+                },
+                md::Command::SetRenderThreadgroupMemoryLength {
+                    length: 64,
+                    offset: 0,
+                    index: 0,
+                },
+                md::Command::DispatchThreadsPerTile {
+                    threads_per_tile: [4, 4, 1],
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(2),
+        },
+        md::Record::FrameEnd(1),
+    ]
+}
+
+#[test]
+fn metal_mesh_and_tile_capture_validates_and_rejects_invalid_bindings() {
+    let dir = TempDir::new("mesh-tile");
+    let path = dir.path().join("mesh-tile.lcap");
+    let records = mesh_tile_records();
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.render_pipelines.len(), 2);
+
+    let mut invalid = records.clone();
+    for record in &mut invalid {
+        if let md::Record::Commands { commands, .. } = record {
+            for command in commands {
+                if let md::Command::SetTileBuffer { offset, .. } = command {
+                    *offset = 128;
+                }
+            }
+        }
+    }
+    let bad_path = dir.path().join("bad.lcap");
+    file::write(&bad_path, &invalid).unwrap();
+    assert!(matches!(
+        Capture::load(&bad_path, Verification::Complete),
+        Err(file::Error::Metal(message)) if message.contains("binds buffer")
+    ));
 }

@@ -63,6 +63,46 @@ impl ColorAttachmentDesc {
     }
 }
 
+fn encode_color_attachments(
+    writer: &mut Writer,
+    attachments: &[Option<ColorAttachmentDesc>],
+) -> Result<()> {
+    writer.count(attachments.len())?;
+    for attachment in attachments {
+        match attachment {
+            Some(desc) => {
+                writer.bool(true);
+                desc.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+    }
+    Ok(())
+}
+
+fn decode_color_attachments(reader: &mut Reader<'_>) -> Result<Vec<Option<ColorAttachmentDesc>>> {
+    let count = reader.count()?;
+    let mut attachments = Vec::with_capacity(count.min(1 << 10));
+    for _ in 0..count {
+        attachments.push(if reader.bool()? {
+            Some(ColorAttachmentDesc::decode(reader)?)
+        } else {
+            None
+        });
+    }
+    Ok(attachments)
+}
+
+fn encode_vec3(writer: &mut Writer, values: [u32; 3]) {
+    for value in values {
+        writer.u32(value);
+    }
+}
+
+fn decode_vec3(reader: &mut Reader<'_>) -> Result<[u32; 3]> {
+    Ok([reader.u32()?, reader.u32()?, reader.u32()?])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexAttributeDesc {
     pub format: u32,
@@ -163,7 +203,7 @@ impl VertexDescriptorDesc {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderPipelineDesc {
+pub struct VertexPipelineDesc {
     pub vertex_function: ObjectId,
     pub fragment_function: Option<ObjectId>,
     pub vertex_descriptor: Option<VertexDescriptorDesc>,
@@ -177,8 +217,8 @@ pub struct RenderPipelineDesc {
     pub support_indirect_command_buffers: bool,
 }
 
-impl RenderPipelineDesc {
-    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+impl VertexPipelineDesc {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.vertex_function.raw());
         put_option_object(writer, self.fragment_function);
         match &self.vertex_descriptor {
@@ -188,16 +228,7 @@ impl RenderPipelineDesc {
             }
             None => writer.bool(false),
         }
-        writer.count(self.color_attachments.len())?;
-        for attachment in &self.color_attachments {
-            match attachment {
-                Some(desc) => {
-                    writer.bool(true);
-                    desc.encode(writer);
-                }
-                None => writer.bool(false),
-            }
-        }
+        encode_color_attachments(writer, &self.color_attachments)?;
         put_option_u32(writer, self.depth_attachment_format);
         put_option_u32(writer, self.stencil_attachment_format);
         writer.u32(self.sample_count);
@@ -208,7 +239,7 @@ impl RenderPipelineDesc {
         Ok(())
     }
 
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let vertex_function = ObjectId::from_raw(reader.u32()?);
         let fragment_function = get_option_object(reader)?;
         let vertex_descriptor = if reader.bool()? {
@@ -216,15 +247,7 @@ impl RenderPipelineDesc {
         } else {
             None
         };
-        let count = reader.count()?;
-        let mut color_attachments = Vec::with_capacity(count.min(1 << 10));
-        for _ in 0..count {
-            color_attachments.push(if reader.bool()? {
-                Some(ColorAttachmentDesc::decode(reader)?)
-            } else {
-                None
-            });
-        }
+        let color_attachments = decode_color_attachments(reader)?;
         Ok(Self {
             vertex_function,
             fragment_function,
@@ -238,6 +261,162 @@ impl RenderPipelineDesc {
             input_primitive_topology: reader.u32()?,
             support_indirect_command_buffers: reader.bool()?,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshPipelineDesc {
+    pub object_function: Option<ObjectId>,
+    pub mesh_function: Option<ObjectId>,
+    pub fragment_function: Option<ObjectId>,
+    pub color_attachments: Vec<Option<ColorAttachmentDesc>>,
+    pub depth_attachment_format: Option<u32>,
+    pub stencil_attachment_format: Option<u32>,
+    pub sample_count: u32,
+    pub alpha_to_coverage_enabled: bool,
+    pub alpha_to_one_enabled: bool,
+    pub rasterization_enabled: bool,
+    pub support_indirect_command_buffers: bool,
+    pub payload_memory_length: u32,
+    pub max_total_threads_per_object_threadgroup: u32,
+    pub max_total_threads_per_mesh_threadgroup: u32,
+    pub max_total_threadgroups_per_mesh_grid: u32,
+    pub object_threadgroup_size_is_multiple_of_thread_execution_width: bool,
+    pub mesh_threadgroup_size_is_multiple_of_thread_execution_width: bool,
+    pub required_threads_per_object_threadgroup: [u32; 3],
+    pub required_threads_per_mesh_threadgroup: [u32; 3],
+}
+
+impl MeshPipelineDesc {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_option_object(writer, self.object_function);
+        put_option_object(writer, self.mesh_function);
+        put_option_object(writer, self.fragment_function);
+        encode_color_attachments(writer, &self.color_attachments)?;
+        put_option_u32(writer, self.depth_attachment_format);
+        put_option_u32(writer, self.stencil_attachment_format);
+        writer.u32(self.sample_count);
+        writer.bool(self.alpha_to_coverage_enabled);
+        writer.bool(self.alpha_to_one_enabled);
+        writer.bool(self.rasterization_enabled);
+        writer.bool(self.support_indirect_command_buffers);
+        writer.u32(self.payload_memory_length);
+        writer.u32(self.max_total_threads_per_object_threadgroup);
+        writer.u32(self.max_total_threads_per_mesh_threadgroup);
+        writer.u32(self.max_total_threadgroups_per_mesh_grid);
+        writer.bool(self.object_threadgroup_size_is_multiple_of_thread_execution_width);
+        writer.bool(self.mesh_threadgroup_size_is_multiple_of_thread_execution_width);
+        encode_vec3(writer, self.required_threads_per_object_threadgroup);
+        encode_vec3(writer, self.required_threads_per_mesh_threadgroup);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            object_function: get_option_object(reader)?,
+            mesh_function: get_option_object(reader)?,
+            fragment_function: get_option_object(reader)?,
+            color_attachments: decode_color_attachments(reader)?,
+            depth_attachment_format: get_option_u32(reader)?,
+            stencil_attachment_format: get_option_u32(reader)?,
+            sample_count: reader.u32()?,
+            alpha_to_coverage_enabled: reader.bool()?,
+            alpha_to_one_enabled: reader.bool()?,
+            rasterization_enabled: reader.bool()?,
+            support_indirect_command_buffers: reader.bool()?,
+            payload_memory_length: reader.u32()?,
+            max_total_threads_per_object_threadgroup: reader.u32()?,
+            max_total_threads_per_mesh_threadgroup: reader.u32()?,
+            max_total_threadgroups_per_mesh_grid: reader.u32()?,
+            object_threadgroup_size_is_multiple_of_thread_execution_width: reader.bool()?,
+            mesh_threadgroup_size_is_multiple_of_thread_execution_width: reader.bool()?,
+            required_threads_per_object_threadgroup: decode_vec3(reader)?,
+            required_threads_per_mesh_threadgroup: decode_vec3(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TilePipelineDesc {
+    pub tile_function: ObjectId,
+    pub color_attachments: Vec<Option<u32>>,
+    pub sample_count: u32,
+    pub threadgroup_size_matches_tile_size: bool,
+    pub max_total_threads_per_threadgroup: u32,
+    pub required_threads_per_threadgroup: [u32; 3],
+}
+
+impl TilePipelineDesc {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.tile_function.raw());
+        writer.count(self.color_attachments.len())?;
+        for format in &self.color_attachments {
+            writer.bool(format.is_some());
+            if let Some(format) = format {
+                writer.u32(*format);
+            }
+        }
+        writer.u32(self.sample_count);
+        writer.bool(self.threadgroup_size_matches_tile_size);
+        writer.u32(self.max_total_threads_per_threadgroup);
+        encode_vec3(writer, self.required_threads_per_threadgroup);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let tile_function = ObjectId::from_raw(reader.u32()?);
+        let count = reader.count()?;
+        let mut color_attachments = Vec::with_capacity(count.min(1 << 10));
+        for _ in 0..count {
+            color_attachments.push(if reader.bool()? {
+                Some(reader.u32()?)
+            } else {
+                None
+            });
+        }
+        Ok(Self {
+            tile_function,
+            color_attachments,
+            sample_count: reader.u32()?,
+            threadgroup_size_matches_tile_size: reader.bool()?,
+            max_total_threads_per_threadgroup: reader.u32()?,
+            required_threads_per_threadgroup: decode_vec3(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderPipelineDesc {
+    Vertex(VertexPipelineDesc),
+    Mesh(MeshPipelineDesc),
+    Tile(TilePipelineDesc),
+}
+
+impl RenderPipelineDesc {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Vertex(desc) => {
+                writer.u8(0);
+                desc.encode(writer)
+            }
+            Self::Mesh(desc) => {
+                writer.u8(1);
+                desc.encode(writer)
+            }
+            Self::Tile(desc) => {
+                writer.u8(2);
+                desc.encode(writer)
+            }
+        }
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Vertex(VertexPipelineDesc::decode(reader)?)),
+            1 => Ok(Self::Mesh(MeshPipelineDesc::decode(reader)?)),
+            2 => Ok(Self::Tile(TilePipelineDesc::decode(reader)?)),
+            value => Err(unknown_tag("metal render pipeline", value)),
+        }
     }
 }
 

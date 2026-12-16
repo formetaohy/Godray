@@ -308,7 +308,7 @@ fn records() -> Vec<md::Record> {
         },
         md::Record::RenderPipeline {
             id: id(5),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
                 vertex_descriptor: Some(md::VertexDescriptorDesc {
@@ -359,7 +359,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 1,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::ComputePipeline {
             id: id(6),
@@ -971,4 +971,133 @@ fn metal_vertex_descriptor_tolerates_sparse_attributes() {
     let decoded = md::VertexDescriptorDesc::decode(&mut reader).unwrap();
     assert_eq!(decoded, descriptor);
     reader.finish().unwrap();
+}
+
+#[test]
+fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
+    let mesh = md::Record::RenderPipeline {
+        id: id(70),
+        pipeline: md::RenderPipelineDesc::Mesh(md::MeshPipelineDesc {
+            object_function: Some(id(4)),
+            mesh_function: Some(id(4)),
+            fragment_function: None,
+            color_attachments: vec![
+                Some(md::ColorAttachmentDesc {
+                    pixel_format: 80,
+                    blending_enabled: true,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 2,
+                    rgb_blend_operation: 1,
+                    source_alpha_blend_factor: 3,
+                    destination_alpha_blend_factor: 4,
+                    alpha_blend_operation: 2,
+                    write_mask: 0xf,
+                }),
+                None,
+            ],
+            depth_attachment_format: Some(252),
+            stencil_attachment_format: Some(253),
+            sample_count: 4,
+            alpha_to_coverage_enabled: true,
+            alpha_to_one_enabled: true,
+            rasterization_enabled: false,
+            support_indirect_command_buffers: true,
+            payload_memory_length: 1024,
+            max_total_threads_per_object_threadgroup: 32,
+            max_total_threads_per_mesh_threadgroup: 64,
+            max_total_threadgroups_per_mesh_grid: 128,
+            object_threadgroup_size_is_multiple_of_thread_execution_width: true,
+            mesh_threadgroup_size_is_multiple_of_thread_execution_width: false,
+            required_threads_per_object_threadgroup: [8, 4, 1],
+            required_threads_per_mesh_threadgroup: [16, 8, 1],
+        }),
+    };
+    let tile = md::Record::RenderPipeline {
+        id: id(71),
+        pipeline: md::RenderPipelineDesc::Tile(md::TilePipelineDesc {
+            tile_function: id(4),
+            color_attachments: vec![Some(80), None, Some(90)],
+            sample_count: 2,
+            threadgroup_size_matches_tile_size: true,
+            max_total_threads_per_threadgroup: 256,
+            required_threads_per_threadgroup: [32, 32, 1],
+        }),
+    };
+    for record in [mesh, tile] {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+    }
+    let commands = vec![
+        md::Command::SetObjectBuffer {
+            index: 1,
+            resource: Some(id(30)),
+            offset: 4,
+        },
+        md::Command::SetMeshBuffer {
+            index: 2,
+            resource: None,
+            offset: 8,
+        },
+        md::Command::SetTileBuffer {
+            index: 3,
+            resource: Some(id(31)),
+            offset: 12,
+        },
+        md::Command::SetObjectBytes {
+            index: 4,
+            data: vec![1, 2, 3],
+        },
+        md::Command::SetMeshBytes {
+            index: 5,
+            data: vec![4, 5],
+        },
+        md::Command::SetTileBytes {
+            index: 6,
+            data: vec![6],
+        },
+        md::Command::SetObjectTexture {
+            index: 1,
+            texture: Some(id(10)),
+        },
+        md::Command::SetMeshTexture {
+            index: 2,
+            texture: None,
+        },
+        md::Command::SetTileTexture {
+            index: 3,
+            texture: Some(id(11)),
+        },
+        md::Command::SetObjectSampler {
+            index: 1,
+            sampler: Some(id(40)),
+        },
+        md::Command::SetMeshSampler {
+            index: 2,
+            sampler: None,
+        },
+        md::Command::SetTileSampler {
+            index: 3,
+            sampler: Some(id(41)),
+        },
+        md::Command::SetObjectThreadgroupMemoryLength {
+            length: 128,
+            index: 2,
+        },
+        md::Command::SetRenderThreadgroupMemoryLength {
+            length: 256,
+            offset: 16,
+            index: 3,
+        },
+    ];
+    for command in commands {
+        let mut writer = lampas_core::binary::Writer::new();
+        command.encode(&mut writer).unwrap();
+        let payload = writer.finish();
+        let mut reader = lampas_core::binary::Reader::new(&payload);
+        assert_eq!(md::Command::decode(&mut reader).unwrap(), command);
+        reader.finish().unwrap();
+    }
 }

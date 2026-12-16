@@ -190,6 +190,18 @@ fn install_device(device: *mut AnyObject) {
         sel!(newRenderPipelineStateWithDescriptor:error:),
         replacement_new_render_pipeline as *const () as usize,
     );
+    let _ = install_optional(
+        device,
+        "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
+        sel!(newRenderPipelineStateWithMeshDescriptor:options:reflection:error:),
+        replacement_new_mesh_render_pipeline as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newRenderPipelineStateWithTileDescriptor:options:reflection:error:",
+        sel!(newRenderPipelineStateWithTileDescriptor:options:reflection:error:),
+        replacement_new_tile_render_pipeline as *const () as usize,
+    );
     let _ = install(
         device,
         "newComputePipelineStateWithFunction:error:",
@@ -412,6 +424,116 @@ fn install_render_encoder(encoder: *mut AnyObject) {
         "setFragmentSamplerState:atIndex:",
         sel!(setFragmentSamplerState:atIndex:),
         replacement_set_fragment_sampler as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setObjectBuffer:offset:atIndex:",
+        sel!(setObjectBuffer:offset:atIndex:),
+        replacement_set_object_buffer as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setMeshBuffer:offset:atIndex:",
+        sel!(setMeshBuffer:offset:atIndex:),
+        replacement_set_mesh_buffer as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileBuffer:offset:atIndex:",
+        sel!(setTileBuffer:offset:atIndex:),
+        replacement_set_tile_buffer as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setObjectBytes:length:atIndex:",
+        sel!(setObjectBytes:length:atIndex:),
+        replacement_set_object_bytes as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setMeshBytes:length:atIndex:",
+        sel!(setMeshBytes:length:atIndex:),
+        replacement_set_mesh_bytes as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileBytes:length:atIndex:",
+        sel!(setTileBytes:length:atIndex:),
+        replacement_set_tile_bytes as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setObjectTexture:atIndex:",
+        sel!(setObjectTexture:atIndex:),
+        replacement_set_object_texture as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setMeshTexture:atIndex:",
+        sel!(setMeshTexture:atIndex:),
+        replacement_set_mesh_texture as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileTexture:atIndex:",
+        sel!(setTileTexture:atIndex:),
+        replacement_set_tile_texture as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setObjectSamplerState:atIndex:",
+        sel!(setObjectSamplerState:atIndex:),
+        replacement_set_object_sampler as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setMeshSamplerState:atIndex:",
+        sel!(setMeshSamplerState:atIndex:),
+        replacement_set_mesh_sampler as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileSamplerState:atIndex:",
+        sel!(setTileSamplerState:atIndex:),
+        replacement_set_tile_sampler as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setObjectThreadgroupMemoryLength:atIndex:",
+        sel!(setObjectThreadgroupMemoryLength:atIndex:),
+        replacement_set_object_threadgroup_memory as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setThreadgroupMemoryLength:offset:atIndex:",
+        sel!(setThreadgroupMemoryLength:offset:atIndex:),
+        replacement_set_render_threadgroup_memory as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        sel!(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        replacement_draw_mesh_threadgroups as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        sel!(drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:),
+        replacement_draw_mesh_threads as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        sel!(
+            drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+        ),
+        replacement_draw_mesh_threadgroups_indirect as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "dispatchThreadsPerTile:",
+        sel!(dispatchThreadsPerTile:),
+        replacement_dispatch_threads_per_tile as *const () as usize,
     );
     let _ = install(
         encoder,
@@ -1015,6 +1137,18 @@ pub(super) fn collect_resource_ids(
             resource: Some(resource),
             ..
         }
+        | md::Command::SetObjectBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetMeshBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetTileBuffer {
+            resource: Some(resource),
+            ..
+        }
         | md::Command::SetComputeBuffer {
             resource: Some(resource),
             ..
@@ -1026,6 +1160,18 @@ pub(super) fn collect_resource_ids(
             ..
         }
         | md::Command::SetFragmentTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetObjectTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetMeshTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetTileTexture {
             texture: Some(texture),
             ..
         }
@@ -1569,6 +1715,82 @@ unsafe extern "C-unwind" fn replacement_new_render_pipeline(
                 }
             },
         );
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_mesh_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    options: usize,
+    reflection: *mut *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::mesh_render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    metadata::register_render_pipeline(capturer, result, desc);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal mesh render pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_tile_render_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    options: usize,
+    reflection: *mut *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newRenderPipelineStateWithTileDescriptor:options:reflection:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::tile_render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    metadata::register_render_pipeline(capturer, result, desc);
+                }
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal tile render pipeline is not captured: {message}"
+                    ));
+                }
+            }
+        });
     }
     result
 }
@@ -2776,6 +2998,334 @@ unsafe extern "C-unwind" fn replacement_set_fragment_buffer(
     });
 }
 
+macro_rules! stage_buffer_replacement {
+    ($function:ident, $selector:literal, $label:literal, $variant:ident) => {
+        unsafe extern "C-unwind" fn $function(
+            this: *mut AnyObject,
+            sel: Sel,
+            buffer: *mut AnyObject,
+            offset: usize,
+            index: usize,
+        ) {
+            let call = original!(
+                $selector,
+                this,
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+            );
+            unsafe { call(this, sel, buffer, offset, index) };
+            with_encoder(this, |capturer, owner| {
+                let resource = resource_option(capturer, buffer, ObjectKind::Buffer, $label);
+                push_encoder_command(
+                    capturer,
+                    owner,
+                    md::Command::$variant {
+                        index: index as u32,
+                        resource,
+                        offset: offset as u64,
+                    },
+                );
+            });
+        }
+    };
+}
+
+stage_buffer_replacement!(
+    replacement_set_object_buffer,
+    "setObjectBuffer:offset:atIndex:",
+    "object buffer",
+    SetObjectBuffer
+);
+stage_buffer_replacement!(
+    replacement_set_mesh_buffer,
+    "setMeshBuffer:offset:atIndex:",
+    "mesh buffer",
+    SetMeshBuffer
+);
+stage_buffer_replacement!(
+    replacement_set_tile_buffer,
+    "setTileBuffer:offset:atIndex:",
+    "tile buffer",
+    SetTileBuffer
+);
+
+macro_rules! stage_bytes_replacement {
+    ($function:ident, $selector:literal, $variant:ident) => {
+        unsafe extern "C-unwind" fn $function(
+            this: *mut AnyObject,
+            sel: Sel,
+            bytes: *const c_void,
+            length: usize,
+            index: usize,
+        ) {
+            let call = original!(
+                $selector,
+                this,
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const c_void, usize, usize)
+            );
+            unsafe { call(this, sel, bytes, length, index) };
+            let data = read_bytes(bytes, length);
+            with_encoder(this, |capturer, owner| {
+                push_encoder_command(
+                    capturer,
+                    owner,
+                    md::Command::$variant {
+                        index: index as u32,
+                        data,
+                    },
+                );
+            });
+        }
+    };
+}
+
+stage_bytes_replacement!(
+    replacement_set_object_bytes,
+    "setObjectBytes:length:atIndex:",
+    SetObjectBytes
+);
+stage_bytes_replacement!(
+    replacement_set_mesh_bytes,
+    "setMeshBytes:length:atIndex:",
+    SetMeshBytes
+);
+stage_bytes_replacement!(
+    replacement_set_tile_bytes,
+    "setTileBytes:length:atIndex:",
+    SetTileBytes
+);
+
+unsafe extern "C-unwind" fn replacement_set_object_threadgroup_memory(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setObjectThreadgroupMemoryLength:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, length, index) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetObjectThreadgroupMemoryLength {
+                length: length as u64,
+                index: index as u32,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_render_threadgroup_memory(
+    this: *mut AnyObject,
+    sel: Sel,
+    length: usize,
+    offset: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setThreadgroupMemoryLength:offset:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, length, offset, index) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetRenderThreadgroupMemoryLength {
+                length: length as u64,
+                offset: offset as u64,
+                index: index as u32,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_mesh_threadgroups(
+    this: *mut AnyObject,
+    sel: Sel,
+    threadgroups: objc2_metal::MTLSize,
+    threads_per_object: objc2_metal::MTLSize,
+    threads_per_mesh: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            threadgroups,
+            threads_per_object,
+            threads_per_mesh,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawMeshThreadgroups {
+                threadgroups: [
+                    threadgroups.width as u32,
+                    threadgroups.height as u32,
+                    threadgroups.depth as u32,
+                ],
+                threads_per_object: [
+                    threads_per_object.width as u32,
+                    threads_per_object.height as u32,
+                    threads_per_object.depth as u32,
+                ],
+                threads_per_mesh: [
+                    threads_per_mesh.width as u32,
+                    threads_per_mesh.height as u32,
+                    threads_per_mesh.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_mesh_threads(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads: objc2_metal::MTLSize,
+    threads_per_object: objc2_metal::MTLSize,
+    threads_per_mesh: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe { call(this, sel, threads, threads_per_object, threads_per_mesh) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawMeshThreads {
+                threads: [
+                    threads.width as u32,
+                    threads.height as u32,
+                    threads.depth as u32,
+                ],
+                threads_per_object: [
+                    threads_per_object.width as u32,
+                    threads_per_object.height as u32,
+                    threads_per_object.depth as u32,
+                ],
+                threads_per_mesh: [
+                    threads_per_mesh.width as u32,
+                    threads_per_mesh.height as u32,
+                    threads_per_mesh.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_mesh_threadgroups_indirect(
+    this: *mut AnyObject,
+    sel: Sel,
+    indirect_buffer: *mut AnyObject,
+    indirect_buffer_offset: usize,
+    threads_per_object: objc2_metal::MTLSize,
+    threads_per_mesh: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            objc2_metal::MTLSize,
+            objc2_metal::MTLSize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            indirect_buffer,
+            indirect_buffer_offset,
+            threads_per_object,
+            threads_per_mesh,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let buffer = resource_option(
+            capturer,
+            indirect_buffer,
+            ObjectKind::Buffer,
+            "mesh indirect buffer",
+        );
+        if let Some(buffer) = buffer {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::DrawMeshThreadgroupsIndirect {
+                    indirect_buffer: buffer,
+                    indirect_buffer_offset: indirect_buffer_offset as u64,
+                    threads_per_object: [
+                        threads_per_object.width as u32,
+                        threads_per_object.height as u32,
+                        threads_per_object.depth as u32,
+                    ],
+                    threads_per_mesh: [
+                        threads_per_mesh.width as u32,
+                        threads_per_mesh.height as u32,
+                        threads_per_mesh.depth as u32,
+                    ],
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_dispatch_threads_per_tile(
+    this: *mut AnyObject,
+    sel: Sel,
+    threads_per_tile: objc2_metal::MTLSize,
+) {
+    let call = original!(
+        "dispatchThreadsPerTile:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, objc2_metal::MTLSize)
+    );
+    unsafe { call(this, sel, threads_per_tile) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DispatchThreadsPerTile {
+                threads_per_tile: [
+                    threads_per_tile.width as u32,
+                    threads_per_tile.height as u32,
+                    threads_per_tile.depth as u32,
+                ],
+            },
+        );
+    });
+}
+
 unsafe extern "C-unwind" fn replacement_set_compute_buffer(
     this: *mut AnyObject,
     sel: Sel,
@@ -2942,6 +3492,30 @@ resource_binding_replacement!(
     texture
 );
 resource_binding_replacement!(
+    replacement_set_object_texture,
+    "setObjectTexture:atIndex:",
+    "object texture",
+    Texture,
+    SetObjectTexture,
+    texture
+);
+resource_binding_replacement!(
+    replacement_set_mesh_texture,
+    "setMeshTexture:atIndex:",
+    "mesh texture",
+    Texture,
+    SetMeshTexture,
+    texture
+);
+resource_binding_replacement!(
+    replacement_set_tile_texture,
+    "setTileTexture:atIndex:",
+    "tile texture",
+    Texture,
+    SetTileTexture,
+    texture
+);
+resource_binding_replacement!(
     replacement_set_vertex_sampler,
     "setVertexSamplerState:atIndex:",
     "vertex sampler",
@@ -2963,6 +3537,30 @@ resource_binding_replacement!(
     "compute sampler",
     Sampler,
     SetComputeSampler,
+    sampler
+);
+resource_binding_replacement!(
+    replacement_set_object_sampler,
+    "setObjectSamplerState:atIndex:",
+    "object sampler",
+    Sampler,
+    SetObjectSampler,
+    sampler
+);
+resource_binding_replacement!(
+    replacement_set_mesh_sampler,
+    "setMeshSamplerState:atIndex:",
+    "mesh sampler",
+    Sampler,
+    SetMeshSampler,
+    sampler
+);
+resource_binding_replacement!(
+    replacement_set_tile_sampler,
+    "setTileSamplerState:atIndex:",
+    "tile sampler",
+    Sampler,
+    SetTileSampler,
     sampler
 );
 

@@ -379,6 +379,18 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             resource: Some(resource),
             ..
         }
+        | md::Command::SetObjectBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetMeshBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetTileBuffer {
+            resource: Some(resource),
+            ..
+        }
         | md::Command::SetComputeBuffer {
             resource: Some(resource),
             ..
@@ -388,6 +400,18 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             ..
         }
         | md::Command::SetFragmentTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetObjectTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetMeshTexture {
+            texture: Some(texture),
+            ..
+        }
+        | md::Command::SetTileTexture {
             texture: Some(texture),
             ..
         }
@@ -820,31 +844,64 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         && let Some(pipeline) = capture.render_pipelines.get(&pipeline_id)
     {
         report.pipeline_kind = Some("pipeline-render".to_owned());
-        let vertex = function_label(capture, pipeline.vertex_function);
-        let fragment = pipeline
-            .fragment_function
-            .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
-        let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
-            descriptor.attributes.iter().filter(|a| a.is_some()).count()
-        });
-        let layouts = pipeline
-            .vertex_descriptor
-            .as_ref()
-            .map_or(0, |descriptor| descriptor.layouts.len());
-        let blend_targets = pipeline
-            .color_attachments
-            .iter()
-            .flatten()
-            .filter(|attachment| attachment.blending_enabled)
-            .count();
-        report.pipeline_detail = Some(format!(
-            "vertex={vertex} fragment={fragment} samples={} topology={} colors={} blendTargets={blend_targets} attributes={attributes} layouts={layouts} alphaToCoverage={} raster={}",
-            pipeline.sample_count,
-            pipeline.input_primitive_topology,
-            pipeline.color_attachments.iter().flatten().count(),
-            pipeline.alpha_to_coverage_enabled,
-            pipeline.rasterization_enabled
-        ));
+        match pipeline {
+            md::RenderPipelineDesc::Vertex(pipeline) => {
+                let vertex = function_label(capture, pipeline.vertex_function);
+                let fragment = pipeline
+                    .fragment_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
+                    descriptor.attributes.iter().filter(|a| a.is_some()).count()
+                });
+                let layouts = pipeline
+                    .vertex_descriptor
+                    .as_ref()
+                    .map_or(0, |descriptor| descriptor.layouts.len());
+                let blend_targets = pipeline
+                    .color_attachments
+                    .iter()
+                    .flatten()
+                    .filter(|attachment| attachment.blending_enabled)
+                    .count();
+                report.pipeline_detail = Some(format!(
+                    "vertex={vertex} fragment={fragment} samples={} topology={} colors={} blendTargets={blend_targets} attributes={attributes} layouts={layouts} alphaToCoverage={} raster={}",
+                    pipeline.sample_count,
+                    pipeline.input_primitive_topology,
+                    pipeline.color_attachments.iter().flatten().count(),
+                    pipeline.alpha_to_coverage_enabled,
+                    pipeline.rasterization_enabled
+                ));
+            }
+            md::RenderPipelineDesc::Mesh(pipeline) => {
+                let object = pipeline
+                    .object_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let mesh = pipeline
+                    .mesh_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let fragment = pipeline
+                    .fragment_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                report.pipeline_detail = Some(format!(
+                    "object={object} mesh={mesh} fragment={fragment} samples={} colors={} payload={} alphaToCoverage={} raster={}",
+                    pipeline.sample_count,
+                    pipeline.color_attachments.iter().flatten().count(),
+                    pipeline.payload_memory_length,
+                    pipeline.alpha_to_coverage_enabled,
+                    pipeline.rasterization_enabled
+                ));
+            }
+            md::RenderPipelineDesc::Tile(pipeline) => {
+                let tile = function_label(capture, pipeline.tile_function);
+                report.pipeline_detail = Some(format!(
+                    "tile={tile} samples={} colors={} matchesTile={} maxThreads={}",
+                    pipeline.sample_count,
+                    pipeline.color_attachments.iter().flatten().count(),
+                    pipeline.threadgroup_size_matches_tile_size,
+                    pipeline.max_total_threads_per_threadgroup
+                ));
+            }
+        }
     } else if compute
         && let Some(pipeline) = state.compute_pipeline
         && let Some(desc) = capture.compute_pipelines.get(&pipeline)
@@ -880,7 +937,10 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         _ => state
             .render_pipeline
             .and_then(|id| capture.render_pipelines.get(&id))
-            .map(|pipeline| pipeline.input_primitive_topology),
+            .and_then(|pipeline| match pipeline {
+                md::RenderPipelineDesc::Vertex(pipeline) => Some(pipeline.input_primitive_topology),
+                md::RenderPipelineDesc::Mesh(_) | md::RenderPipelineDesc::Tile(_) => None,
+            }),
     };
     report.viewports = usize::from(state.viewport.is_some());
     report.scissors = usize::from(state.scissor.is_some());
@@ -906,7 +966,10 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     let layout = state
         .render_pipeline
         .and_then(|id| capture.render_pipelines.get(&id))
-        .and_then(|pipeline| pipeline.vertex_descriptor.as_ref());
+        .and_then(|pipeline| match pipeline {
+            md::RenderPipelineDesc::Vertex(pipeline) => pipeline.vertex_descriptor.as_ref(),
+            md::RenderPipelineDesc::Mesh(_) | md::RenderPipelineDesc::Tile(_) => None,
+        });
     for (slot, (resource, offset)) in &state.vertex_buffers {
         let Some(resource) = resource else {
             continue;
@@ -1660,12 +1723,22 @@ fn geometry_input(
             pipeline_id.raw()
         )));
     };
-    let descriptor = pipeline.vertex_descriptor.as_ref().ok_or_else(|| {
-        metal_error(format!(
-            "Metal render pipeline {} has no vertex descriptor",
-            pipeline_id.raw()
-        ))
-    })?;
+    let descriptor = match pipeline {
+        md::RenderPipelineDesc::Vertex(pipeline) => {
+            pipeline.vertex_descriptor.as_ref().ok_or_else(|| {
+                metal_error(format!(
+                    "Metal render pipeline {} has no vertex descriptor",
+                    pipeline_id.raw()
+                ))
+            })?
+        }
+        md::RenderPipelineDesc::Mesh(_) | md::RenderPipelineDesc::Tile(_) => {
+            return Err(metal_error(format!(
+                "Metal render pipeline {} is not a vertex pipeline",
+                pipeline_id.raw()
+            )));
+        }
+    };
     let mut attributes = Vec::new();
     for (location, attribute) in descriptor.attributes.iter().enumerate() {
         let Some(attribute) = attribute else {
@@ -1746,54 +1819,124 @@ fn geometry_input(
 pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     let mut pipelines = Vec::new();
     for (id, pipeline) in &capture.render_pipelines {
-        let vertex = function_label(capture, pipeline.vertex_function);
-        let fragment = pipeline
-            .fragment_function
-            .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
-        let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
-            descriptor.attributes.iter().filter(|a| a.is_some()).count()
-        });
-        let layouts = pipeline
-            .vertex_descriptor
-            .as_ref()
-            .map_or(0, |descriptor| descriptor.layouts.len());
-        let blend_targets = pipeline
-            .color_attachments
-            .iter()
-            .flatten()
-            .filter(|attachment| attachment.blending_enabled)
-            .count();
-        let color_targets = pipeline.color_attachments.iter().flatten().count();
-        let mut fields = vec![
-            ("vertex".to_owned(), vertex),
-            ("fragment".to_owned(), fragment),
-            ("samples".to_owned(), pipeline.sample_count.to_string()),
-            (
-                "topology".to_owned(),
-                pipeline.input_primitive_topology.to_string(),
-            ),
-            ("colors".to_owned(), color_targets.to_string()),
-            ("blendTargets".to_owned(), blend_targets.to_string()),
-            ("attributes".to_owned(), attributes.to_string()),
-            ("layouts".to_owned(), layouts.to_string()),
-            (
-                "alphaToCoverage".to_owned(),
-                pipeline.alpha_to_coverage_enabled.to_string(),
-            ),
-            (
-                "raster".to_owned(),
-                pipeline.rasterization_enabled.to_string(),
-            ),
-        ];
-        if let Some(format) = pipeline.depth_attachment_format {
-            fields.push(("depthFormat".to_owned(), format.to_string()));
-        }
-        if let Some(format) = pipeline.stencil_attachment_format {
-            fields.push(("stencilFormat".to_owned(), format.to_string()));
-        }
+        let (kind, fields) = match pipeline {
+            md::RenderPipelineDesc::Vertex(pipeline) => {
+                let vertex = function_label(capture, pipeline.vertex_function);
+                let fragment = pipeline
+                    .fragment_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let attributes = pipeline.vertex_descriptor.as_ref().map_or(0, |descriptor| {
+                    descriptor.attributes.iter().filter(|a| a.is_some()).count()
+                });
+                let layouts = pipeline
+                    .vertex_descriptor
+                    .as_ref()
+                    .map_or(0, |descriptor| descriptor.layouts.len());
+                let blend_targets = pipeline
+                    .color_attachments
+                    .iter()
+                    .flatten()
+                    .filter(|attachment| attachment.blending_enabled)
+                    .count();
+                let color_targets = pipeline.color_attachments.iter().flatten().count();
+                let mut fields = vec![
+                    ("vertex".to_owned(), vertex),
+                    ("fragment".to_owned(), fragment),
+                    ("samples".to_owned(), pipeline.sample_count.to_string()),
+                    (
+                        "topology".to_owned(),
+                        pipeline.input_primitive_topology.to_string(),
+                    ),
+                    ("colors".to_owned(), color_targets.to_string()),
+                    ("blendTargets".to_owned(), blend_targets.to_string()),
+                    ("attributes".to_owned(), attributes.to_string()),
+                    ("layouts".to_owned(), layouts.to_string()),
+                    (
+                        "alphaToCoverage".to_owned(),
+                        pipeline.alpha_to_coverage_enabled.to_string(),
+                    ),
+                    (
+                        "raster".to_owned(),
+                        pipeline.rasterization_enabled.to_string(),
+                    ),
+                ];
+                if let Some(format) = pipeline.depth_attachment_format {
+                    fields.push(("depthFormat".to_owned(), format.to_string()));
+                }
+                if let Some(format) = pipeline.stencil_attachment_format {
+                    fields.push(("stencilFormat".to_owned(), format.to_string()));
+                }
+                ("render", fields)
+            }
+            md::RenderPipelineDesc::Mesh(pipeline) => {
+                let object = pipeline
+                    .object_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let mesh = pipeline
+                    .mesh_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let fragment = pipeline
+                    .fragment_function
+                    .map_or_else(|| "none".to_owned(), |id| function_label(capture, id));
+                let color_targets = pipeline.color_attachments.iter().flatten().count();
+                let blend_targets = pipeline
+                    .color_attachments
+                    .iter()
+                    .flatten()
+                    .filter(|attachment| attachment.blending_enabled)
+                    .count();
+                let mut fields = vec![
+                    ("object".to_owned(), object),
+                    ("mesh".to_owned(), mesh),
+                    ("fragment".to_owned(), fragment),
+                    ("samples".to_owned(), pipeline.sample_count.to_string()),
+                    ("colors".to_owned(), color_targets.to_string()),
+                    ("blendTargets".to_owned(), blend_targets.to_string()),
+                    (
+                        "payload".to_owned(),
+                        pipeline.payload_memory_length.to_string(),
+                    ),
+                    (
+                        "alphaToCoverage".to_owned(),
+                        pipeline.alpha_to_coverage_enabled.to_string(),
+                    ),
+                    (
+                        "raster".to_owned(),
+                        pipeline.rasterization_enabled.to_string(),
+                    ),
+                ];
+                if let Some(format) = pipeline.depth_attachment_format {
+                    fields.push(("depthFormat".to_owned(), format.to_string()));
+                }
+                if let Some(format) = pipeline.stencil_attachment_format {
+                    fields.push(("stencilFormat".to_owned(), format.to_string()));
+                }
+                ("mesh", fields)
+            }
+            md::RenderPipelineDesc::Tile(pipeline) => {
+                let tile = function_label(capture, pipeline.tile_function);
+                let color_targets = pipeline.color_attachments.iter().flatten().count();
+                (
+                    "tile",
+                    vec![
+                        ("tile".to_owned(), tile),
+                        ("samples".to_owned(), pipeline.sample_count.to_string()),
+                        ("colors".to_owned(), color_targets.to_string()),
+                        (
+                            "matchesTile".to_owned(),
+                            pipeline.threadgroup_size_matches_tile_size.to_string(),
+                        ),
+                        (
+                            "maxThreads".to_owned(),
+                            pipeline.max_total_threads_per_threadgroup.to_string(),
+                        ),
+                    ],
+                )
+            }
+        };
         pipelines.push(PipelineInfo {
             id: *id,
-            kind: "render".to_owned(),
+            kind: kind.to_owned(),
             fields,
         });
     }

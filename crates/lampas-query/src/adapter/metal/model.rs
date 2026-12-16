@@ -337,5 +337,55 @@ pub fn command_description(command: &md::Command) -> String {
             acceleration_structure.raw(),
             buffer.raw()
         ),
+        md::Command::SetObjectBuffer {
+            index,
+            resource,
+            offset,
+        } => format!("object-buffer {index} {}@{offset}", option_id(*resource)),
+        md::Command::SetMeshBuffer {
+            index,
+            resource,
+            offset,
+        } => format!("mesh-buffer {index} {}@{offset}", option_id(*resource)),
+        md::Command::SetTileBuffer {
+            index,
+            resource,
+            offset,
+        } => format!("tile-buffer {index} {}@{offset}", option_id(*resource)),
+        md::Command::SetObjectBytes { index, data } => {
+            format!("object-bytes {index} bytes {}", data.len())
+        }
+        md::Command::SetMeshBytes { index, data } => {
+            format!("mesh-bytes {index} bytes {}", data.len())
+        }
+        md::Command::SetTileBytes { index, data } => {
+            format!("tile-bytes {index} bytes {}", data.len())
+        }
+        md::Command::SetObjectTexture { index, texture } => {
+            format!("object-texture {index} {}", option_id(*texture))
+        }
+        md::Command::SetMeshTexture { index, texture } => {
+            format!("mesh-texture {index} {}", option_id(*texture))
+        }
+        md::Command::SetTileTexture { index, texture } => {
+            format!("tile-texture {index} {}", option_id(*texture))
+        }
+        md::Command::SetObjectSampler { index, sampler } => {
+            format!("object-sampler {index} {}", option_id(*sampler))
+        }
+        md::Command::SetMeshSampler { index, sampler } => {
+            format!("mesh-sampler {index} {}", option_id(*sampler))
+        }
+        md::Command::SetTileSampler { index, sampler } => {
+            format!("tile-sampler {index} {}", option_id(*sampler))
+        }
+        md::Command::SetObjectThreadgroupMemoryLength { length, index } => {
+            format!("object-threadgroup-memory {index} length {length}")
+        }
+        md::Command::SetRenderThreadgroupMemoryLength {
+            length,
+            offset,
+            index,
+        } => format!("threadgroup-memory {index} offset {offset} length {length}"),
     }
 }

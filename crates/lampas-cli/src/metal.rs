@@ -840,10 +840,13 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             match stage {
                 crate::ShaderTraceArg::Vertex
                 | crate::ShaderTraceArg::Fragment
-                | crate::ShaderTraceArg::Compute => {}
+                | crate::ShaderTraceArg::Compute
+                | crate::ShaderTraceArg::Object
+                | crate::ShaderTraceArg::Mesh
+                | crate::ShaderTraceArg::Tile => {}
                 _ => {
                     return Err(metal_error(
-                        "Metal shader trace supports only vertex, fragment and compute stages",
+                        "Metal shader trace supports only vertex, fragment, compute, object, mesh and tile stages",
                     ));
                 }
             }

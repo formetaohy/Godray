@@ -515,3 +515,135 @@ fragment float4 main() {
     );
     assert!(result.source.contains("__lampas_trace_slot * 16u"));
 }
+
+#[test]
+fn object_mesh_and_tile_functions_trace_their_stages() {
+    let object_source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Payload { float values[4]; };
+[[object, max_total_threadgroups_per_mesh_grid(4)]]
+void object_main(device float* values [[buffer(1)]], uint3 gid [[thread_position_in_grid]], object_data Payload& payload [[payload]], mesh_grid_properties grid) {
+    float v = values[gid.x];
+    payload.values[gid.x] = v;
+    grid.set_threadgroups_per_grid(uint3(1));
+}
+"#;
+    let object = instrument(
+        object_source,
+        &TraceConfig {
+            function: "object_main".to_owned(),
+            stage: TraceStage::Object,
+            invocation: Invocation::Object { x: 1, y: 2, z: 0 },
+            capacity: 8,
+            reserved_buffers: vec![0],
+        },
+    )
+    .unwrap();
+    assert_eq!(object.buffer_index, 2);
+    assert!(object.source.contains(
+        "bool __lampas_trace_match = (metal::uint((gid).x) == 1u && metal::uint((gid).y) == 2u && metal::uint((gid).z) == 0u);"
+    ));
+    assert_eq!(object.points.len(), 1);
+    assert_eq!(object.points[0].instruction, "float v = values[gid.x];");
+
+    let mesh_source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Vertex { float4 position [[position]]; };
+using Mesh = metal::mesh<Vertex, void, 3, 1, metal::topology::triangle>;
+[[mesh, max_total_threads_per_threadgroup(8)]]
+void mesh_main(device float* values [[buffer(0)]], Mesh output, uint3 gid [[thread_position_in_grid]]) {
+    float v = values[gid.x];
+    Vertex vertex;
+    vertex.position = float4(v);
+    output.set_vertex(0, vertex);
+}
+"#;
+    let mesh = instrument(
+        mesh_source,
+        &TraceConfig {
+            function: "mesh_main".to_owned(),
+            stage: TraceStage::Mesh,
+            invocation: Invocation::Mesh { x: 3, y: 4, z: 0 },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(mesh.buffer_index, 1);
+    assert!(
+        mesh.source
+            .contains("metal::uint((gid).x) == 3u && metal::uint((gid).y) == 4u")
+    );
+    assert_eq!(mesh.points.len(), 1);
+    assert_eq!(mesh.points[0].instruction, "float v = values[gid.x];");
+
+    let tile_kernel = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void tile_main(device float* values [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    float v = values[gid.x];
+    values[gid.x] = v;
+}
+"#;
+    let tile = instrument(
+        tile_kernel,
+        &TraceConfig {
+            function: "tile_main".to_owned(),
+            stage: TraceStage::Tile,
+            invocation: Invocation::Tile { x: 2, y: 1, z: 0 },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(tile.buffer_index, 1);
+    assert!(
+        tile.source
+            .contains("metal::uint((gid).x) == 2u && metal::uint((gid).y) == 1u")
+    );
+    assert_eq!(tile.points.len(), 1);
+
+    let tile_fragment = r#"
+#include <metal_stdlib>
+using namespace metal;
+fragment float4 tile_frag(device float* values [[buffer(0)]], uint2 position [[pixel_position_in_tile]]) {
+    float v = values[position.x];
+    return float4(v);
+}
+"#;
+    let tile_fragment = instrument(
+        tile_fragment,
+        &TraceConfig {
+            function: "tile_frag".to_owned(),
+            stage: TraceStage::Tile,
+            invocation: Invocation::Tile { x: 3, y: 5, z: 0 },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(
+        tile_fragment
+            .source
+            .contains("metal::uint((position).x) == 3u && metal::uint((position).y) == 5u"),
+        "{}",
+        tile_fragment.source
+    );
+
+    let mismatch = instrument(
+        mesh_source,
+        &TraceConfig {
+            function: "mesh_main".to_owned(),
+            stage: TraceStage::Object,
+            invocation: Invocation::Object { x: 0, y: 0, z: 0 },
+            capacity: 4,
+            reserved_buffers: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        mismatch,
+        Err(Error::MslUnsupported(message)) if message.contains("mesh shader, not object")
+    ));
+}

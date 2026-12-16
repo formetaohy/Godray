@@ -29,16 +29,18 @@ use objc2_metal::{
     MTLIndirectCommandType, MTLIndirectComputeCommand,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLIndirectRenderCommand,
     MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLLoadAction, MTLMatrixLayout,
-    MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveAccelerationStructureDescriptor, MTLPrimitiveTopologyClass, MTLPrimitiveType,
-    MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode,
-    MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation,
-    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLTransformType, MTLTriangleFillMode, MTLVertexAttributeDescriptor,
-    MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
-    MTLViewport, MTLVisibilityResultMode, MTLWinding,
+    MTLMeshRenderPipelineDescriptor, MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin,
+    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
+    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor,
+    MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage, MTLTileRenderPipelineColorAttachmentDescriptorArray,
+    MTLTileRenderPipelineDescriptor, MTLTransformType, MTLTriangleFillMode,
+    MTLVertexAttributeDescriptor, MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor,
+    MTLVertexFormat, MTLVertexStepFunction, MTLViewport, MTLVisibilityResultMode, MTLWinding,
 };
 
 use lampas_model::profile::{ProfileCommand, ProfileSample};
@@ -78,6 +80,52 @@ fn temp_path() -> std::path::PathBuf {
         "lampas-metal-library-{}-{sequence}.metallib",
         std::process::id()
     ))
+}
+
+fn create_indirect_command_buffer(
+    device: &ProtocolObject<dyn MTLDevice>,
+    id: ObjectId,
+    desc: &md::IndirectCommandBufferDesc,
+) -> Result<Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>, file::Error> {
+    let descriptor = MTLIndirectCommandBufferDescriptor::new();
+    descriptor.setCommandTypes(MTLIndirectCommandType(desc.command_types as usize));
+    descriptor.setInheritPipelineState(desc.inherit_pipeline_state);
+    descriptor.setInheritBuffers(desc.inherit_buffers);
+    descriptor.setInheritDepthStencilState(desc.inherit_depth_stencil_state);
+    descriptor.setInheritDepthBias(desc.inherit_depth_bias);
+    descriptor.setInheritDepthClipMode(desc.inherit_depth_clip_mode);
+    descriptor.setInheritCullMode(desc.inherit_cull_mode);
+    descriptor.setInheritFrontFacingWinding(desc.inherit_front_facing_winding);
+    descriptor.setInheritTriangleFillMode(desc.inherit_triangle_fill_mode);
+    descriptor.setMaxVertexBufferBindCount(desc.max_vertex_buffer_bind_count as usize);
+    descriptor.setMaxFragmentBufferBindCount(desc.max_fragment_buffer_bind_count as usize);
+    descriptor.setMaxKernelBufferBindCount(desc.max_kernel_buffer_bind_count as usize);
+    unsafe {
+        descriptor.setMaxKernelThreadgroupMemoryBindCount(
+            desc.max_kernel_threadgroup_memory_bind_count as usize,
+        );
+        descriptor.setMaxObjectBufferBindCount(desc.max_object_buffer_bind_count as usize);
+        descriptor.setMaxMeshBufferBindCount(desc.max_mesh_buffer_bind_count as usize);
+        descriptor.setMaxObjectThreadgroupMemoryBindCount(
+            desc.max_object_threadgroup_memory_bind_count as usize,
+        );
+    }
+    descriptor.setSupportRayTracing(desc.support_ray_tracing);
+    descriptor.setSupportDynamicAttributeStride(desc.support_dynamic_attribute_stride);
+    descriptor.setSupportColorAttachmentMapping(desc.support_color_attachment_mapping);
+    unsafe {
+        device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
+            &descriptor,
+            desc.max_command_count as usize,
+            MTLResourceOptions(desc.options as usize),
+        )
+    }
+    .ok_or_else(|| {
+        metal(format!(
+            "Metal could not recreate indirect command buffer {}",
+            id.raw()
+        ))
+    })
 }
 
 fn configure_stencil(stencil: &MTLStencilDescriptor, desc: &md::StencilDesc) {
@@ -752,12 +800,24 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetComputePipelineState(_)
             | md::Command::SetVertexBuffer { .. }
             | md::Command::SetFragmentBuffer { .. }
+            | md::Command::SetObjectBuffer { .. }
+            | md::Command::SetMeshBuffer { .. }
+            | md::Command::SetTileBuffer { .. }
             | md::Command::SetVertexBytes { .. }
             | md::Command::SetFragmentBytes { .. }
+            | md::Command::SetObjectBytes { .. }
+            | md::Command::SetMeshBytes { .. }
+            | md::Command::SetTileBytes { .. }
             | md::Command::SetVertexTexture { .. }
             | md::Command::SetFragmentTexture { .. }
+            | md::Command::SetObjectTexture { .. }
+            | md::Command::SetMeshTexture { .. }
+            | md::Command::SetTileTexture { .. }
             | md::Command::SetVertexSampler { .. }
             | md::Command::SetFragmentSampler { .. }
+            | md::Command::SetObjectSampler { .. }
+            | md::Command::SetMeshSampler { .. }
+            | md::Command::SetTileSampler { .. }
             | md::Command::SetComputeBuffer { .. }
             | md::Command::SetComputeBytes { .. }
             | md::Command::SetComputeTexture { .. }
@@ -778,6 +838,8 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetStencilFrontBackReferenceValue { .. }
             | md::Command::SetVisibilityResultMode { .. }
             | md::Command::SetThreadgroupMemoryLength { .. }
+            | md::Command::SetObjectThreadgroupMemoryLength { .. }
+            | md::Command::SetRenderThreadgroupMemoryLength { .. }
     )
 }
 
@@ -801,6 +863,7 @@ struct ReplayMtl4 {
 
 struct TraceState {
     event: u32,
+    pipeline: ObjectId,
     stage: TraceStage,
     buffer_index: usize,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -808,6 +871,13 @@ struct TraceState {
     function: Retained<ProtocolObject<dyn MTLFunction>>,
     render_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     compute_pipeline: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    indirect: Option<crate::trace::IndirectTracePlan>,
+}
+
+struct TracedIndirect {
+    buffer_id: ObjectId,
+    event: u32,
+    buffer: Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>,
 }
 
 struct PatchedInstanceBuffer {
@@ -832,6 +902,7 @@ struct Replay {
     samplers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLSamplerState>>>,
     mtl4: RefCell<ReplayMtl4>,
     trace: RefCell<Option<TraceState>>,
+    traced_indirect: RefCell<Option<TracedIndirect>>,
     patched_buffers: RefCell<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
 }
 
@@ -858,6 +929,7 @@ impl Replay {
             samplers: BTreeMap::new(),
             mtl4: RefCell::new(ReplayMtl4::default()),
             trace: RefCell::new(None),
+            traced_indirect: RefCell::new(None),
             patched_buffers: RefCell::new(Vec::new()),
         };
         let device = replay.device.clone();
@@ -940,54 +1012,7 @@ impl Replay {
                     replay.textures.insert(id, texture);
                 }
                 md::ResourceKind::IndirectCommandBuffer(desc) => {
-                    let descriptor = MTLIndirectCommandBufferDescriptor::new();
-                    descriptor.setCommandTypes(MTLIndirectCommandType(desc.command_types as usize));
-                    descriptor.setInheritPipelineState(desc.inherit_pipeline_state);
-                    descriptor.setInheritBuffers(desc.inherit_buffers);
-                    descriptor.setInheritDepthStencilState(desc.inherit_depth_stencil_state);
-                    descriptor.setInheritDepthBias(desc.inherit_depth_bias);
-                    descriptor.setInheritDepthClipMode(desc.inherit_depth_clip_mode);
-                    descriptor.setInheritCullMode(desc.inherit_cull_mode);
-                    descriptor.setInheritFrontFacingWinding(desc.inherit_front_facing_winding);
-                    descriptor.setInheritTriangleFillMode(desc.inherit_triangle_fill_mode);
-                    descriptor
-                        .setMaxVertexBufferBindCount(desc.max_vertex_buffer_bind_count as usize);
-                    descriptor.setMaxFragmentBufferBindCount(
-                        desc.max_fragment_buffer_bind_count as usize,
-                    );
-                    descriptor
-                        .setMaxKernelBufferBindCount(desc.max_kernel_buffer_bind_count as usize);
-                    unsafe {
-                        descriptor.setMaxKernelThreadgroupMemoryBindCount(
-                            desc.max_kernel_threadgroup_memory_bind_count as usize,
-                        );
-                        descriptor.setMaxObjectBufferBindCount(
-                            desc.max_object_buffer_bind_count as usize,
-                        );
-                        descriptor
-                            .setMaxMeshBufferBindCount(desc.max_mesh_buffer_bind_count as usize);
-                        descriptor.setMaxObjectThreadgroupMemoryBindCount(
-                            desc.max_object_threadgroup_memory_bind_count as usize,
-                        );
-                    }
-                    descriptor.setSupportRayTracing(desc.support_ray_tracing);
-                    descriptor
-                        .setSupportDynamicAttributeStride(desc.support_dynamic_attribute_stride);
-                    descriptor
-                        .setSupportColorAttachmentMapping(desc.support_color_attachment_mapping);
-                    let buffer = unsafe {
-                        device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
-                            &descriptor,
-                            desc.max_command_count as usize,
-                            MTLResourceOptions(desc.options as usize),
-                        )
-                    }
-                    .ok_or_else(|| {
-                        metal(format!(
-                            "Metal could not recreate indirect command buffer {}",
-                            id.raw()
-                        ))
-                    })?;
+                    let buffer = create_indirect_command_buffer(&device, id, desc)?;
                     replay.indirect_buffers.insert(id, buffer);
                 }
                 md::ResourceKind::AccelerationStructure(desc) => {
@@ -1010,16 +1035,7 @@ impl Replay {
             }
         }
         for (&id, pipeline) in &capture.render_pipelines {
-            let descriptor = replay.build_render_pipeline_descriptor(id, pipeline, None)?;
-            let created = device
-                .newRenderPipelineStateWithDescriptor_error(&descriptor)
-                .map_err(|error| {
-                    metal(format!(
-                        "Metal render pipeline {} could not be recreated: {}",
-                        id.raw(),
-                        ns_error(&error)
-                    ))
-                })?;
+            let created = replay.create_render_pipeline(id, pipeline, None)?;
             replay.render_pipelines.insert(id, created);
         }
         for (&id, pipeline) in &capture.compute_pipelines {
@@ -1088,53 +1104,78 @@ impl Replay {
         Ok(replay)
     }
 
-    fn build_render_pipeline_descriptor(
+    fn lookup_function(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLFunction>, file::Error> {
+        self.functions
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no function {}", id.raw())))
+    }
+
+    fn create_render_pipeline(
         &self,
         id: ObjectId,
         pipeline: &md::RenderPipelineDesc,
         override_function: Option<(TraceStage, &ProtocolObject<dyn MTLFunction>)>,
-    ) -> Result<Retained<MTLRenderPipelineDescriptor>, file::Error> {
-        let descriptor = MTLRenderPipelineDescriptor::new();
-        match override_function {
-            Some((TraceStage::Vertex, function)) => {
-                descriptor.setVertexFunction(Some(function));
-            }
-            _ => {
-                let vertex = self
-                    .functions
-                    .get(&pipeline.vertex_function)
-                    .ok_or_else(|| {
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, file::Error> {
+        match pipeline {
+            md::RenderPipelineDesc::Vertex(pipeline) => {
+                let descriptor =
+                    self.build_vertex_pipeline_descriptor(id, pipeline, override_function)?;
+                self.device
+                    .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                    .map_err(|error| {
                         metal(format!(
-                            "Metal render pipeline {} references missing vertex function {}",
+                            "Metal render pipeline {} could not be recreated: {}",
                             id.raw(),
-                            pipeline.vertex_function.raw()
+                            ns_error(&error)
                         ))
-                    })?;
-                descriptor.setVertexFunction(Some(&**vertex));
+                    })
             }
-        }
-        match override_function {
-            Some((TraceStage::Fragment, function)) => {
-                descriptor.setFragmentFunction(Some(function));
-            }
-            _ => {
-                if let Some(fragment) = pipeline.fragment_function {
-                    let fragment = self.functions.get(&fragment).ok_or_else(|| {
+            md::RenderPipelineDesc::Mesh(pipeline) => {
+                let descriptor =
+                    self.build_mesh_pipeline_descriptor(pipeline, override_function)?;
+                self.device
+                    .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+                        &descriptor,
+                        MTLPipelineOption::None,
+                        None,
+                    )
+                    .map_err(|error| {
                         metal(format!(
-                            "Metal render pipeline {} references a missing fragment function",
-                            id.raw()
+                            "Metal mesh render pipeline {} could not be recreated: {}",
+                            id.raw(),
+                            ns_error(&error)
                         ))
-                    })?;
-                    descriptor.setFragmentFunction(Some(&**fragment));
-                }
+                    })
+            }
+            md::RenderPipelineDesc::Tile(pipeline) => {
+                let descriptor =
+                    self.build_tile_pipeline_descriptor(id, pipeline, override_function)?;
+                self.device
+                    .newRenderPipelineStateWithTileDescriptor_options_reflection_error(
+                        &descriptor,
+                        MTLPipelineOption::None,
+                        None,
+                    )
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal tile render pipeline {} could not be recreated: {}",
+                            id.raw(),
+                            ns_error(&error)
+                        ))
+                    })
             }
         }
-        if let Some(vertex_descriptor) = &pipeline.vertex_descriptor {
-            let vertex_descriptor = build_vertex_descriptor(vertex_descriptor)?;
-            descriptor.setVertexDescriptor(Some(&vertex_descriptor));
-        }
-        let attachments = descriptor.colorAttachments();
-        for (index, attachment) in pipeline.color_attachments.iter().enumerate() {
+    }
+
+    fn apply_color_attachments(
+        attachments: &MTLRenderPipelineColorAttachmentDescriptorArray,
+        color_attachments: &[Option<md::ColorAttachmentDesc>],
+    ) {
+        for (index, attachment) in color_attachments.iter().enumerate() {
             if let Some(attachment) = attachment {
                 let descriptor_attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
                 descriptor_attachment
@@ -1162,6 +1203,47 @@ impl Replay {
                     .setWriteMask(MTLColorWriteMask(attachment.write_mask as usize));
             }
         }
+    }
+
+    fn build_vertex_pipeline_descriptor(
+        &self,
+        id: ObjectId,
+        pipeline: &md::VertexPipelineDesc,
+        override_function: Option<(TraceStage, &ProtocolObject<dyn MTLFunction>)>,
+    ) -> Result<Retained<MTLRenderPipelineDescriptor>, file::Error> {
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        match override_function {
+            Some((TraceStage::Vertex, function)) => {
+                descriptor.setVertexFunction(Some(function));
+            }
+            Some((stage, _)) => {
+                return Err(metal(format!(
+                    "Metal vertex render pipeline {} cannot trace {} shaders",
+                    id.raw(),
+                    stage.name()
+                )));
+            }
+            None => {
+                let vertex = self.lookup_function(pipeline.vertex_function)?;
+                descriptor.setVertexFunction(Some(vertex));
+            }
+        }
+        match override_function {
+            Some((TraceStage::Fragment, function)) => {
+                descriptor.setFragmentFunction(Some(function));
+            }
+            _ => {
+                if let Some(fragment) = pipeline.fragment_function {
+                    let fragment = self.lookup_function(fragment)?;
+                    descriptor.setFragmentFunction(Some(fragment));
+                }
+            }
+        }
+        if let Some(vertex_descriptor) = &pipeline.vertex_descriptor {
+            let vertex_descriptor = build_vertex_descriptor(vertex_descriptor)?;
+            descriptor.setVertexDescriptor(Some(&vertex_descriptor));
+        }
+        Self::apply_color_attachments(&descriptor.colorAttachments(), &pipeline.color_attachments);
         if let Some(format) = pipeline.depth_attachment_format {
             descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format as usize));
         }
@@ -1177,6 +1259,136 @@ impl Replay {
         descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
         descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
         descriptor.setSupportIndirectCommandBuffers(pipeline.support_indirect_command_buffers);
+        Ok(descriptor)
+    }
+
+    fn build_mesh_pipeline_descriptor(
+        &self,
+        pipeline: &md::MeshPipelineDesc,
+        override_function: Option<(TraceStage, &ProtocolObject<dyn MTLFunction>)>,
+    ) -> Result<Retained<MTLMeshRenderPipelineDescriptor>, file::Error> {
+        let descriptor = MTLMeshRenderPipelineDescriptor::new();
+        match override_function {
+            Some((TraceStage::Object, function)) => unsafe {
+                descriptor.setObjectFunction(Some(function));
+            },
+            _ => {
+                if let Some(object) = pipeline.object_function {
+                    unsafe {
+                        descriptor.setObjectFunction(Some(self.lookup_function(object)?));
+                    }
+                }
+            }
+        }
+        match override_function {
+            Some((TraceStage::Mesh, function)) => unsafe {
+                descriptor.setMeshFunction(Some(function));
+            },
+            _ => {
+                if let Some(mesh) = pipeline.mesh_function {
+                    unsafe {
+                        descriptor.setMeshFunction(Some(self.lookup_function(mesh)?));
+                    }
+                }
+            }
+        }
+        match override_function {
+            Some((TraceStage::Fragment, function)) => unsafe {
+                descriptor.setFragmentFunction(Some(function));
+            },
+            _ => {
+                if let Some(fragment) = pipeline.fragment_function {
+                    let fragment = self.lookup_function(fragment)?;
+                    unsafe {
+                        descriptor.setFragmentFunction(Some(fragment));
+                    }
+                }
+            }
+        }
+        Self::apply_color_attachments(&descriptor.colorAttachments(), &pipeline.color_attachments);
+        if let Some(format) = pipeline.depth_attachment_format {
+            descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format as usize));
+        }
+        if let Some(format) = pipeline.stencil_attachment_format {
+            descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat(format as usize));
+        }
+        unsafe {
+            descriptor.setRasterSampleCount(pipeline.sample_count.max(1) as usize);
+            descriptor.setMaxTotalThreadsPerObjectThreadgroup(
+                pipeline.max_total_threads_per_object_threadgroup as usize,
+            );
+            descriptor.setMaxTotalThreadsPerMeshThreadgroup(
+                pipeline.max_total_threads_per_mesh_threadgroup as usize,
+            );
+            descriptor.setMaxTotalThreadgroupsPerMeshGrid(
+                pipeline.max_total_threadgroups_per_mesh_grid as usize,
+            );
+            descriptor.setRequiredThreadsPerObjectThreadgroup(MTLSize {
+                width: pipeline.required_threads_per_object_threadgroup[0] as usize,
+                height: pipeline.required_threads_per_object_threadgroup[1] as usize,
+                depth: pipeline.required_threads_per_object_threadgroup[2] as usize,
+            });
+            descriptor.setRequiredThreadsPerMeshThreadgroup(MTLSize {
+                width: pipeline.required_threads_per_mesh_threadgroup[0] as usize,
+                height: pipeline.required_threads_per_mesh_threadgroup[1] as usize,
+                depth: pipeline.required_threads_per_mesh_threadgroup[2] as usize,
+            });
+        }
+        descriptor.setPayloadMemoryLength(pipeline.payload_memory_length as usize);
+        descriptor.setObjectThreadgroupSizeIsMultipleOfThreadExecutionWidth(
+            pipeline.object_threadgroup_size_is_multiple_of_thread_execution_width,
+        );
+        descriptor.setMeshThreadgroupSizeIsMultipleOfThreadExecutionWidth(
+            pipeline.mesh_threadgroup_size_is_multiple_of_thread_execution_width,
+        );
+        descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
+        descriptor.setAlphaToOneEnabled(pipeline.alpha_to_one_enabled);
+        descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
+        descriptor.setSupportIndirectCommandBuffers(pipeline.support_indirect_command_buffers);
+        Ok(descriptor)
+    }
+
+    fn build_tile_pipeline_descriptor(
+        &self,
+        id: ObjectId,
+        pipeline: &md::TilePipelineDesc,
+        override_function: Option<(TraceStage, &ProtocolObject<dyn MTLFunction>)>,
+    ) -> Result<Retained<MTLTileRenderPipelineDescriptor>, file::Error> {
+        let descriptor = MTLTileRenderPipelineDescriptor::new();
+        match override_function {
+            Some((TraceStage::Tile, function)) => unsafe {
+                descriptor.setTileFunction(function);
+            },
+            Some((stage, _)) => {
+                return Err(metal(format!(
+                    "Metal tile render pipeline {} cannot trace {} shaders",
+                    id.raw(),
+                    stage.name()
+                )));
+            }
+            None => unsafe {
+                descriptor.setTileFunction(self.lookup_function(pipeline.tile_function)?);
+            },
+        }
+        let attachments: &MTLTileRenderPipelineColorAttachmentDescriptorArray =
+            &descriptor.colorAttachments();
+        for (index, format) in pipeline.color_attachments.iter().enumerate() {
+            if let Some(format) = format {
+                let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+                attachment.setPixelFormat(MTLPixelFormat(*format as usize));
+            }
+        }
+        unsafe {
+            descriptor.setRasterSampleCount(pipeline.sample_count.max(1) as usize);
+        }
+        descriptor.setThreadgroupSizeMatchesTileSize(pipeline.threadgroup_size_matches_tile_size);
+        descriptor
+            .setMaxTotalThreadsPerThreadgroup(pipeline.max_total_threads_per_threadgroup as usize);
+        descriptor.setRequiredThreadsPerThreadgroup(MTLSize {
+            width: pipeline.required_threads_per_threadgroup[0] as usize,
+            height: pipeline.required_threads_per_threadgroup[1] as usize,
+            depth: pipeline.required_threads_per_threadgroup[2] as usize,
+        });
         Ok(descriptor)
     }
 
@@ -1209,7 +1421,11 @@ impl Replay {
             ))
         })?;
         let (render_pipeline, compute_pipeline) = match plan.stage {
-            TraceStage::Vertex | TraceStage::Fragment => {
+            TraceStage::Vertex
+            | TraceStage::Fragment
+            | TraceStage::Object
+            | TraceStage::Mesh
+            | TraceStage::Tile => {
                 let pipeline_desc =
                     capture
                         .render_pipelines
@@ -1220,19 +1436,16 @@ impl Replay {
                                 plan.pipeline.raw()
                             ))
                         })?;
-                let descriptor = self.build_render_pipeline_descriptor(
-                    plan.pipeline,
-                    pipeline_desc,
-                    Some((plan.stage, &*function)),
-                )?;
                 let pipeline = self
-                    .device
-                    .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                    .create_render_pipeline(
+                        plan.pipeline,
+                        pipeline_desc,
+                        Some((plan.stage, &*function)),
+                    )
                     .map_err(|error| {
                         metal(format!(
-                            "Metal shader trace pipeline {} could not be recreated: {}",
-                            plan.pipeline.raw(),
-                            ns_error(&error)
+                            "Metal shader trace pipeline {} could not be recreated: {error}",
+                            plan.pipeline.raw()
                         ))
                     })?;
                 (Some(pipeline), None)
@@ -1278,6 +1491,7 @@ impl Replay {
         }
         *self.trace.borrow_mut() = Some(TraceState {
             event: plan.event,
+            pipeline: plan.pipeline,
             stage: plan.stage,
             buffer_index: plan.buffer_index as usize,
             buffer,
@@ -1285,6 +1499,7 @@ impl Replay {
             function,
             render_pipeline,
             compute_pipeline,
+            indirect: plan.indirect,
         });
         Ok(())
     }
@@ -1303,32 +1518,50 @@ impl Replay {
             return Ok(());
         }
         match (encoder, trace.stage) {
-            (ReplayEncoder::Render(encoder), TraceStage::Vertex) => {
-                let pipeline = trace
-                    .render_pipeline
-                    .as_ref()
-                    .ok_or_else(|| metal("Metal shader trace vertex pipeline is missing"))?;
+            (
+                ReplayEncoder::Render(encoder),
+                TraceStage::Vertex
+                | TraceStage::Fragment
+                | TraceStage::Object
+                | TraceStage::Mesh
+                | TraceStage::Tile,
+            ) => {
+                let pipeline = trace.render_pipeline.as_ref().ok_or_else(|| {
+                    metal(format!(
+                        "Metal shader trace {} pipeline is missing",
+                        trace.stage.name()
+                    ))
+                })?;
                 encoder.setRenderPipelineState(pipeline);
                 unsafe {
-                    encoder.setVertexBuffer_offset_atIndex(
-                        Some(&*trace.buffer),
-                        0,
-                        trace.buffer_index,
-                    );
-                }
-            }
-            (ReplayEncoder::Render(encoder), TraceStage::Fragment) => {
-                let pipeline = trace
-                    .render_pipeline
-                    .as_ref()
-                    .ok_or_else(|| metal("Metal shader trace fragment pipeline is missing"))?;
-                encoder.setRenderPipelineState(pipeline);
-                unsafe {
-                    encoder.setFragmentBuffer_offset_atIndex(
-                        Some(&*trace.buffer),
-                        0,
-                        trace.buffer_index,
-                    );
+                    match trace.stage {
+                        TraceStage::Vertex => encoder.setVertexBuffer_offset_atIndex(
+                            Some(&*trace.buffer),
+                            0,
+                            trace.buffer_index,
+                        ),
+                        TraceStage::Fragment => encoder.setFragmentBuffer_offset_atIndex(
+                            Some(&*trace.buffer),
+                            0,
+                            trace.buffer_index,
+                        ),
+                        TraceStage::Object => encoder.setObjectBuffer_offset_atIndex(
+                            Some(&*trace.buffer),
+                            0,
+                            trace.buffer_index,
+                        ),
+                        TraceStage::Mesh => encoder.setMeshBuffer_offset_atIndex(
+                            Some(&*trace.buffer),
+                            0,
+                            trace.buffer_index,
+                        ),
+                        TraceStage::Tile => encoder.setTileBuffer_offset_atIndex(
+                            Some(&*trace.buffer),
+                            0,
+                            trace.buffer_index,
+                        ),
+                        _ => unreachable!("render trace stage matched above"),
+                    }
                 }
             }
             (ReplayEncoder::Compute(encoder), TraceStage::Compute) => {
@@ -2066,6 +2299,74 @@ impl Replay {
         Ok(buffer)
     }
 
+    fn encode_indirect_slots(
+        &self,
+        buffer: &ProtocolObject<dyn MTLIndirectCommandBuffer>,
+        buffer_id: ObjectId,
+        desc: &md::IndirectCommandBufferDesc,
+        slots: &[Vec<md::IndirectCommand>],
+        trace: Option<&TraceState>,
+        range: Option<(u32, u32)>,
+    ) -> Result<(), file::Error> {
+        for (slot, commands) in slots.iter().enumerate() {
+            if commands.is_empty() {
+                continue;
+            }
+            let slot_index = slot as u32;
+            let targeted = trace.filter(|_| {
+                range.is_some_and(|(start, count)| {
+                    slot_index >= start && slot_index < start.saturating_add(count)
+                })
+            });
+            if desc.compute() {
+                let command = unsafe { buffer.indirectComputeCommandAtIndex(slot) };
+                let mut current_pipeline = if desc.inherit_pipeline_state {
+                    targeted.map(|trace| trace.pipeline)
+                } else {
+                    None
+                };
+                for item in commands {
+                    let md::IndirectCommand::Compute(data) = item else {
+                        return Err(metal(format!(
+                            "Metal replay indirect command buffer {} mixes render commands into a compute buffer",
+                            buffer_id.raw()
+                        )));
+                    };
+                    self.apply_indirect_compute(
+                        &command,
+                        data,
+                        targeted,
+                        desc.inherit_buffers,
+                        &mut current_pipeline,
+                    )?;
+                }
+            } else {
+                let command = unsafe { buffer.indirectRenderCommandAtIndex(slot) };
+                let mut current_pipeline = if desc.inherit_pipeline_state {
+                    targeted.map(|trace| trace.pipeline)
+                } else {
+                    None
+                };
+                for item in commands {
+                    let md::IndirectCommand::Render(data) = item else {
+                        return Err(metal(format!(
+                            "Metal replay indirect command buffer {} mixes compute commands into a render buffer",
+                            buffer_id.raw()
+                        )));
+                    };
+                    self.apply_indirect_render(
+                        &command,
+                        data,
+                        targeted,
+                        desc.inherit_buffers,
+                        &mut current_pipeline,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_indirect_commands(
         &self,
         capture: &file::Capture,
@@ -2074,8 +2375,9 @@ impl Replay {
         let Some(frame_data) = capture.frames.get(&frame) else {
             return Ok(());
         };
+        let trace = self.trace.borrow();
+        let trace = trace.as_ref();
         for (&buffer_id, slots) in &frame_data.indirect_commands {
-            let buffer = self.indirect(buffer_id)?;
             let resource = capture
                 .resource(buffer_id)
                 .map_err(|error| metal(error.to_string()))?;
@@ -2085,49 +2387,81 @@ impl Replay {
                     buffer_id.raw()
                 )));
             };
-            for (slot, commands) in slots.iter().enumerate() {
-                if commands.is_empty() {
-                    continue;
-                }
-                if desc.compute() {
-                    let command = unsafe { buffer.indirectComputeCommandAtIndex(slot) };
-                    for item in commands {
-                        let md::IndirectCommand::Compute(data) = item else {
-                            return Err(metal(format!(
-                                "Metal replay indirect command buffer {} mixes render commands into a compute buffer",
-                                buffer_id.raw()
-                            )));
-                        };
-                        self.apply_indirect_compute(&command, data)?;
-                    }
-                } else {
-                    let command = unsafe { buffer.indirectRenderCommandAtIndex(slot) };
-                    for item in commands {
-                        let md::IndirectCommand::Render(data) = item else {
-                            return Err(metal(format!(
-                                "Metal replay indirect command buffer {} mixes compute commands into a render buffer",
-                                buffer_id.raw()
-                            )));
-                        };
-                        self.apply_indirect_render(&command, data)?;
-                    }
-                }
+            let target = trace.and_then(|trace| {
+                trace.indirect.and_then(|indirect| {
+                    (indirect.buffer == buffer_id).then_some((trace.event, indirect))
+                })
+            });
+            if let Some((event, indirect)) = target {
+                let traced = create_indirect_command_buffer(&self.device, buffer_id, &desc)?;
+                self.encode_indirect_slots(
+                    &traced,
+                    buffer_id,
+                    &desc,
+                    slots,
+                    trace,
+                    Some((indirect.start, indirect.count)),
+                )?;
+                *self.traced_indirect.borrow_mut() = Some(TracedIndirect {
+                    buffer_id,
+                    event,
+                    buffer: traced,
+                });
+            } else {
+                let buffer = self.indirect(buffer_id)?;
+                self.encode_indirect_slots(buffer, buffer_id, &desc, slots, None, None)?;
             }
         }
         Ok(())
+    }
+
+    fn apply_indirect_trace_buffer(
+        trace: &TraceState,
+        command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
+    ) {
+        unsafe {
+            match trace.stage {
+                TraceStage::Vertex => {
+                    command.setVertexBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
+                }
+                TraceStage::Fragment => {
+                    command.setFragmentBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
+                }
+                TraceStage::Object => {
+                    command.setObjectBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
+                }
+                TraceStage::Mesh => {
+                    command.setMeshBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
+                }
+                _ => {}
+            }
+        }
     }
 
     fn apply_indirect_render(
         &self,
         command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
         data: &md::IndirectRenderCommand,
+        trace: Option<&TraceState>,
+        inherit_buffers: bool,
+        current_pipeline: &mut Option<ObjectId>,
     ) -> Result<(), file::Error> {
         match data {
             md::IndirectRenderCommand::SetRenderPipelineState(pipeline) => {
+                *current_pipeline = *pipeline;
                 let pipeline = pipeline.ok_or_else(|| {
                     metal("Metal replay indirect render command binds an uncaptured pipeline")
                 })?;
-                command.setRenderPipelineState(self.render_pipeline(pipeline)?);
+                if let Some(trace) = trace
+                    && pipeline == trace.pipeline
+                {
+                    let traced = trace.render_pipeline.as_ref().ok_or_else(|| {
+                        metal("Metal replay indirect trace is missing its render pipeline")
+                    })?;
+                    command.setRenderPipelineState(traced);
+                } else {
+                    command.setRenderPipelineState(self.render_pipeline(pipeline)?);
+                }
             }
             md::IndirectRenderCommand::SetVertexBuffer {
                 index,
@@ -2200,16 +2534,30 @@ impl Replay {
             md::IndirectRenderCommand::SetObjectThreadgroupMemoryLength { length, index } => unsafe {
                 command.setObjectThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
             },
-            md::IndirectRenderCommand::DrawPrimitives(draw) => unsafe {
-                command.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                    MTLPrimitiveType(draw.primitive_type as usize),
-                    draw.vertex_start as usize,
-                    draw.vertex_count as usize,
-                    draw.instance_count as usize,
-                    draw.base_instance as usize,
-                );
-            },
+            md::IndirectRenderCommand::DrawPrimitives(draw) => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    Self::apply_indirect_trace_buffer(trace, command);
+                }
+                unsafe {
+                    command.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        MTLPrimitiveType(draw.primitive_type as usize),
+                        draw.vertex_start as usize,
+                        draw.vertex_count as usize,
+                        draw.instance_count as usize,
+                        draw.base_instance as usize,
+                    );
+                }
+            }
             md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    Self::apply_indirect_trace_buffer(trace, command);
+                }
                 let buffer = draw.index_buffer.ok_or_else(|| {
                     metal("Metal replay indirect indexed draw has no index buffer")
                 })?;
@@ -2228,6 +2576,12 @@ impl Replay {
                 }
             }
             md::IndirectRenderCommand::DrawPatches(draw) => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    Self::apply_indirect_trace_buffer(trace, command);
+                }
                 let patch_index_buffer = match draw.patch_index_buffer {
                     Some(id) => Some(self.buffer(id)?),
                     None => None,
@@ -2252,6 +2606,12 @@ impl Replay {
                 }
             }
             md::IndirectRenderCommand::DrawIndexedPatches(draw) => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    Self::apply_indirect_trace_buffer(trace, command);
+                }
                 let patch_index_buffer = match draw.patch_index_buffer {
                     Some(id) => Some(self.buffer(id)?),
                     None => None,
@@ -2286,6 +2646,12 @@ impl Replay {
                 threads_per_object,
                 threads_per_mesh,
             } => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    Self::apply_indirect_trace_buffer(trace, command);
+                }
                 command.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                     MTLSize {
                         width: threadgroups[0] as usize,
@@ -2309,6 +2675,12 @@ impl Replay {
                 threads_per_object,
                 threads_per_mesh,
             } => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    Self::apply_indirect_trace_buffer(trace, command);
+                }
                 command.drawMeshThreads_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                     MTLSize {
                         width: threads[0] as usize,
@@ -2364,13 +2736,26 @@ impl Replay {
         &self,
         command: &ProtocolObject<dyn MTLIndirectComputeCommand>,
         data: &md::IndirectComputeCommand,
+        trace: Option<&TraceState>,
+        inherit_buffers: bool,
+        current_pipeline: &mut Option<ObjectId>,
     ) -> Result<(), file::Error> {
         match data {
             md::IndirectComputeCommand::SetComputePipelineState(pipeline) => {
+                *current_pipeline = *pipeline;
                 let pipeline = pipeline.ok_or_else(|| {
                     metal("Metal replay indirect compute command binds an uncaptured pipeline")
                 })?;
-                command.setComputePipelineState(self.compute_pipeline(pipeline)?);
+                if let Some(trace) = trace
+                    && pipeline == trace.pipeline
+                {
+                    let traced = trace.compute_pipeline.as_ref().ok_or_else(|| {
+                        metal("Metal replay indirect trace is missing its compute pipeline")
+                    })?;
+                    command.setComputePipelineState(traced);
+                } else {
+                    command.setComputePipelineState(self.compute_pipeline(pipeline)?);
+                }
             }
             md::IndirectComputeCommand::SetKernelBuffer {
                 index,
@@ -2409,6 +2794,18 @@ impl Replay {
                 groups,
                 threads_per_threadgroup,
             } => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    unsafe {
+                        command.setKernelBuffer_offset_atIndex(
+                            &trace.buffer,
+                            0,
+                            trace.buffer_index,
+                        );
+                    }
+                }
                 command.concurrentDispatchThreadgroups_threadsPerThreadgroup(
                     MTLSize {
                         width: groups[0] as usize,
@@ -2426,6 +2823,18 @@ impl Replay {
                 threads,
                 threads_per_threadgroup,
             } => {
+                if let Some(trace) = trace
+                    && !inherit_buffers
+                    && *current_pipeline == Some(trace.pipeline)
+                {
+                    unsafe {
+                        command.setKernelBuffer_offset_atIndex(
+                            &trace.buffer,
+                            0,
+                            trace.buffer_index,
+                        );
+                    }
+                }
                 command.concurrentDispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width: threads[0] as usize,
@@ -2603,6 +3012,7 @@ impl Replay {
                     match bit {
                         0 => encoder.setVertexBuffer_offset_atIndex(buffer, offset, index),
                         1 => encoder.setFragmentBuffer_offset_atIndex(buffer, offset, index),
+                        2 => encoder.setTileBuffer_offset_atIndex(buffer, offset, index),
                         3 => encoder.setObjectBuffer_offset_atIndex(buffer, offset, index),
                         4 => encoder.setMeshBuffer_offset_atIndex(buffer, offset, index),
                         _ => {}
@@ -2619,6 +3029,7 @@ impl Replay {
                     match bit {
                         0 => encoder.setVertexTexture_atIndex(texture, index),
                         1 => encoder.setFragmentTexture_atIndex(texture, index),
+                        2 => encoder.setTileTexture_atIndex(texture, index),
                         3 => encoder.setObjectTexture_atIndex(texture, index),
                         4 => encoder.setMeshTexture_atIndex(texture, index),
                         _ => {}
@@ -2635,6 +3046,7 @@ impl Replay {
                     match bit {
                         0 => encoder.setVertexSamplerState_atIndex(sampler, index),
                         1 => encoder.setFragmentSamplerState_atIndex(sampler, index),
+                        2 => encoder.setTileSamplerState_atIndex(sampler, index),
                         3 => encoder.setObjectSamplerState_atIndex(sampler, index),
                         4 => encoder.setMeshSamplerState_atIndex(sampler, index),
                         _ => {}
@@ -2851,6 +3263,153 @@ impl Replay {
                     encoder.setFragmentSamplerState_atIndex(sampler, *index as usize);
                 }
             }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetObjectBuffer {
+                    index,
+                    resource,
+                    offset,
+                },
+            ) => {
+                let buffer = match resource {
+                    Some(id) => Some(self.buffer(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setObjectBuffer_offset_atIndex(
+                        buffer,
+                        *offset as usize,
+                        *index as usize,
+                    );
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetMeshBuffer {
+                    index,
+                    resource,
+                    offset,
+                },
+            ) => {
+                let buffer = match resource {
+                    Some(id) => Some(self.buffer(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setMeshBuffer_offset_atIndex(buffer, *offset as usize, *index as usize);
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetTileBuffer {
+                    index,
+                    resource,
+                    offset,
+                },
+            ) => {
+                let buffer = match resource {
+                    Some(id) => Some(self.buffer(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setTileBuffer_offset_atIndex(buffer, *offset as usize, *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetObjectBytes { index, data }) => {
+                let pointer =
+                    NonNull::new(data.as_ptr() as *mut c_void).unwrap_or_else(NonNull::dangling);
+                unsafe {
+                    encoder.setObjectBytes_length_atIndex(pointer, data.len(), *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetMeshBytes { index, data }) => {
+                let pointer =
+                    NonNull::new(data.as_ptr() as *mut c_void).unwrap_or_else(NonNull::dangling);
+                unsafe {
+                    encoder.setMeshBytes_length_atIndex(pointer, data.len(), *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetTileBytes { index, data }) => {
+                let pointer =
+                    NonNull::new(data.as_ptr() as *mut c_void).unwrap_or_else(NonNull::dangling);
+                unsafe {
+                    encoder.setTileBytes_length_atIndex(pointer, data.len(), *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetObjectTexture { index, texture }) => {
+                let texture = match texture {
+                    Some(id) => Some(self.texture(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setObjectTexture_atIndex(texture, *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetMeshTexture { index, texture }) => {
+                let texture = match texture {
+                    Some(id) => Some(self.texture(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setMeshTexture_atIndex(texture, *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetTileTexture { index, texture }) => {
+                let texture = match texture {
+                    Some(id) => Some(self.texture(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setTileTexture_atIndex(texture, *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetObjectSampler { index, sampler }) => {
+                let sampler = match sampler {
+                    Some(id) => Some(self.sampler(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setObjectSamplerState_atIndex(sampler, *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetMeshSampler { index, sampler }) => {
+                let sampler = match sampler {
+                    Some(id) => Some(self.sampler(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setMeshSamplerState_atIndex(sampler, *index as usize);
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetTileSampler { index, sampler }) => {
+                let sampler = match sampler {
+                    Some(id) => Some(self.sampler(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setTileSamplerState_atIndex(sampler, *index as usize);
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetObjectThreadgroupMemoryLength { length, index },
+            ) => unsafe {
+                encoder.setObjectThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
+            },
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetRenderThreadgroupMemoryLength {
+                    length,
+                    offset,
+                    index,
+                },
+            ) => unsafe {
+                encoder.setThreadgroupMemoryLength_offset_atIndex(
+                    *length as usize,
+                    *offset as usize,
+                    *index as usize,
+                );
+            },
             (ReplayEncoder::Render(encoder), md::Command::SetViewport(viewport)) => {
                 encoder.setViewport(MTLViewport {
                     originX: viewport.origin_x,
@@ -3081,11 +3640,17 @@ impl Replay {
                 }
             }
             (ReplayEncoder::Render(encoder), md::Command::ExecuteIndirect { buffer, range }) => {
-                let buffer = self.indirect(*buffer)?;
+                let traced_indirect = self.traced_indirect.borrow();
+                let indirect_buffer = match traced_indirect.as_ref() {
+                    Some(traced) if traced.buffer_id == *buffer && event == Some(traced.event) => {
+                        &*traced.buffer
+                    }
+                    _ => self.indirect(*buffer)?,
+                };
                 match range {
                     md::IndirectRange::Range { location, length } => unsafe {
                         encoder.executeCommandsInBuffer_withRange(
-                            buffer,
+                            indirect_buffer,
                             NSRange {
                                 location: *location as usize,
                                 length: *length as usize,
@@ -3099,7 +3664,7 @@ impl Replay {
                         let range_buffer = self.buffer(*range_buffer)?;
                         unsafe {
                             encoder.executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
-                                buffer,
+                                indirect_buffer,
                                 range_buffer,
                                 *offset as usize,
                             );
@@ -3108,11 +3673,17 @@ impl Replay {
                 }
             }
             (ReplayEncoder::Compute(encoder), md::Command::ExecuteIndirect { buffer, range }) => {
-                let buffer = self.indirect(*buffer)?;
+                let traced_indirect = self.traced_indirect.borrow();
+                let indirect_buffer = match traced_indirect.as_ref() {
+                    Some(traced) if traced.buffer_id == *buffer && event == Some(traced.event) => {
+                        &*traced.buffer
+                    }
+                    _ => self.indirect(*buffer)?,
+                };
                 match range {
                     md::IndirectRange::Range { location, length } => unsafe {
                         encoder.executeCommandsInBuffer_withRange(
-                            buffer,
+                            indirect_buffer,
                             NSRange {
                                 location: *location as usize,
                                 length: *length as usize,
@@ -3126,7 +3697,7 @@ impl Replay {
                         let range_buffer = self.buffer(*range_buffer)?;
                         unsafe {
                             encoder.executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
-                                buffer,
+                                indirect_buffer,
                                 range_buffer,
                                 *offset as usize,
                             );

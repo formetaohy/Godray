@@ -67,7 +67,7 @@ fn write_capture(path: &Path, source: bool) {
         usage: 5,
         options: 0,
     };
-    let pipeline = md::RenderPipelineDesc {
+    let pipeline = md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
         vertex_function: id(2),
         fragment_function: Some(id(3)),
         vertex_descriptor: Some(md::VertexDescriptorDesc {
@@ -96,7 +96,7 @@ fn write_capture(path: &Path, source: bool) {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
-    };
+    });
     let data = if source {
         MSL.as_bytes().to_vec()
     } else {
@@ -391,7 +391,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
         usage: 5,
         options: 0,
     };
-    let pipeline = md::RenderPipelineDesc {
+    let pipeline = md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
         vertex_function: id(2),
         fragment_function: Some(id(2)),
         vertex_descriptor: None,
@@ -403,7 +403,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
-    };
+    });
     let source = "vertex float4 vs() { float x = 1.0; return float4(x); }";
     let records = vec![
         md::Record::Device(md::DeviceInfo {
@@ -488,5 +488,495 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
             4
         ),
         Err(metal_file::Error::Metal(message)) if message.contains("vertex shader, not fragment")
+    ));
+}
+
+fn write_extended_capture(path: &Path) {
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+[[object]] void obj(uint3 gid [[thread_position_in_grid]], device float* data [[buffer(0)]]) { float o = data[gid.x]; }
+[[mesh]] void mesh_fn(uint3 gid [[thread_position_in_grid]], device float* data [[buffer(0)]]) { float m = data[gid.x]; }
+fragment float4 fs(float4 p [[position]]) { float x = p.x; return float4(x); }
+kernel void tile_fn(uint2 gid [[thread_position_in_grid]], device float* data [[buffer(0)]]) { float t = data[gid.x]; }
+kernel void cs(uint3 gid [[thread_position_in_grid]], device float* data [[buffer(0)]]) { float c = data[gid.x]; }
+vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { float a = data[vid]; return float4(a); }
+"#;
+    let color = md::ColorAttachmentDesc {
+        pixel_format: 70,
+        blending_enabled: false,
+        source_rgb_blend_factor: 1,
+        destination_rgb_blend_factor: 0,
+        rgb_blend_operation: 0,
+        source_alpha_blend_factor: 1,
+        destination_alpha_blend_factor: 0,
+        alpha_blend_operation: 0,
+        write_mask: 0xf,
+    };
+    let icb =
+        |command_types: u64, inherit_pipeline_state: bool, inherit_buffers: bool, max: u32| {
+            md::ResourceDesc {
+                name: String::new(),
+                kind: md::ResourceKind::IndirectCommandBuffer(md::IndirectCommandBufferDesc {
+                    command_types,
+                    inherit_pipeline_state,
+                    inherit_buffers,
+                    inherit_depth_stencil_state: false,
+                    inherit_depth_bias: false,
+                    inherit_depth_clip_mode: false,
+                    inherit_cull_mode: false,
+                    inherit_front_facing_winding: false,
+                    inherit_triangle_fill_mode: false,
+                    max_command_count: max,
+                    max_vertex_buffer_bind_count: 4,
+                    max_fragment_buffer_bind_count: 4,
+                    max_kernel_buffer_bind_count: 4,
+                    max_kernel_threadgroup_memory_bind_count: 0,
+                    max_object_buffer_bind_count: 0,
+                    max_mesh_buffer_bind_count: 0,
+                    max_object_threadgroup_memory_bind_count: 0,
+                    support_ray_tracing: false,
+                    support_dynamic_attribute_stride: false,
+                    support_color_attachment_mapping: false,
+                    options: 0,
+                }),
+            }
+        };
+    let render_pass = md::RenderPassDesc {
+        color_attachments: vec![Some(md::RenderPassAttachment {
+            texture: id(8),
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action: 2,
+            store_action: 1,
+            clear_color: [0.0; 4],
+            clear_depth: 0.0,
+            clear_stencil: 0,
+            resolve_texture: None,
+            resolve_level: 0,
+            resolve_slice: 0,
+            resolve_depth_plane: 0,
+        })],
+        depth_attachment: None,
+        stencil_attachment: None,
+        render_target_width: 2,
+        render_target_height: 2,
+        render_target_array_length: 0,
+        default_raster_sample_count: 0,
+    };
+    let draw = || {
+        md::IndirectRenderCommand::DrawPrimitives(md::DrawArguments {
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+            instance_count: 1,
+            base_instance: 0,
+        })
+    };
+    let records = vec![
+        md::Record::Resource {
+            id: id(7),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(8),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::Resource {
+            id: id(20),
+            created: 1,
+            resource: icb(0, false, false, 2),
+        },
+        md::Record::Resource {
+            id: id(21),
+            created: 1,
+            resource: icb(md::INDIRECT_COMMAND_CONCURRENT_DISPATCH, false, false, 1),
+        },
+        md::Record::Resource {
+            id: id(22),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "range".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 8,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Library {
+            id: id(1),
+            library: md::Library {
+                source: true,
+                data: source.as_bytes().to_vec(),
+            },
+        },
+        md::Record::Function {
+            id: id(2),
+            function: md::Function {
+                library: id(1),
+                name: "obj".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(3),
+            function: md::Function {
+                library: id(1),
+                name: "mesh_fn".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(1),
+                name: "fs".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(5),
+            function: md::Function {
+                library: id(1),
+                name: "tile_fn".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(6),
+            function: md::Function {
+                library: id(1),
+                name: "cs".to_owned(),
+            },
+        },
+        md::Record::Function {
+            id: id(9),
+            function: md::Function {
+                library: id(1),
+                name: "vs".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(10),
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
+                vertex_function: id(9),
+                fragment_function: Some(id(4)),
+                vertex_descriptor: Some(md::VertexDescriptorDesc {
+                    attributes: vec![Some(md::VertexAttributeDesc {
+                        format: 31,
+                        offset: 0,
+                        buffer_index: 0,
+                    })],
+                    layouts: vec![md::VertexBufferLayoutDesc::DEFAULT],
+                }),
+                color_attachments: vec![Some(color)],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+                support_indirect_command_buffers: true,
+            }),
+        },
+        md::Record::RenderPipeline {
+            id: id(11),
+            pipeline: md::RenderPipelineDesc::Mesh(md::MeshPipelineDesc {
+                object_function: Some(id(2)),
+                mesh_function: Some(id(3)),
+                fragment_function: Some(id(4)),
+                color_attachments: vec![Some(color)],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                alpha_to_one_enabled: false,
+                rasterization_enabled: true,
+                support_indirect_command_buffers: false,
+                payload_memory_length: 64,
+                max_total_threads_per_object_threadgroup: 32,
+                max_total_threads_per_mesh_threadgroup: 64,
+                max_total_threadgroups_per_mesh_grid: 1024,
+                object_threadgroup_size_is_multiple_of_thread_execution_width: false,
+                mesh_threadgroup_size_is_multiple_of_thread_execution_width: false,
+                required_threads_per_object_threadgroup: [0, 0, 0],
+                required_threads_per_mesh_threadgroup: [0, 0, 0],
+            }),
+        },
+        md::Record::RenderPipeline {
+            id: id(12),
+            pipeline: md::RenderPipelineDesc::Tile(md::TilePipelineDesc {
+                tile_function: id(5),
+                color_attachments: vec![Some(70)],
+                sample_count: 1,
+                threadgroup_size_matches_tile_size: false,
+                max_total_threads_per_threadgroup: 256,
+                required_threads_per_threadgroup: [0, 0, 0],
+            }),
+        },
+        md::Record::ComputePipeline {
+            id: id(13),
+            desc: md::ComputePipelineDesc { function: id(6) },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(render_pass.clone()),
+                md::Command::SetRenderPipelineState(Some(id(11))),
+                md::Command::SetMeshBuffer {
+                    index: 1,
+                    resource: Some(id(7)),
+                    offset: 0,
+                },
+                md::Command::DrawMeshThreadgroups {
+                    threadgroups: [1, 1, 1],
+                    threads_per_object: [4, 1, 1],
+                    threads_per_mesh: [8, 1, 1],
+                },
+                md::Command::SetRenderPipelineState(Some(id(12))),
+                md::Command::SetTileBuffer {
+                    index: 0,
+                    resource: Some(id(7)),
+                    offset: 0,
+                },
+                md::Command::DispatchThreadsPerTile {
+                    threads_per_tile: [4, 4, 1],
+                },
+                md::Command::EndEncoding,
+                md::Command::BeginRenderPass(render_pass),
+                md::Command::ExecuteIndirect {
+                    buffer: id(20),
+                    range: md::IndirectRange::Range {
+                        location: 0,
+                        length: 1,
+                    },
+                },
+                md::Command::ExecuteIndirect {
+                    buffer: id(20),
+                    range: md::IndirectRange::Buffer {
+                        buffer: id(22),
+                        offset: 0,
+                    },
+                },
+                md::Command::EndEncoding,
+                md::Command::BeginCompute,
+                md::Command::SetComputePipelineState(Some(id(13))),
+                md::Command::ExecuteIndirect {
+                    buffer: id(21),
+                    range: md::IndirectRange::Range {
+                        location: 0,
+                        length: 1,
+                    },
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::IndirectCommands {
+            frame: 1,
+            buffer: id(20),
+            slots: vec![
+                vec![
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                        Some(id(10)),
+                    )),
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetVertexBuffer {
+                        index: 1,
+                        resource: Some(id(7)),
+                        offset: 0,
+                    }),
+                    md::IndirectCommand::Render(draw()),
+                ],
+                vec![
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                        Some(id(10)),
+                    )),
+                    md::IndirectCommand::Render(md::IndirectRenderCommand::SetVertexBuffer {
+                        index: 0,
+                        resource: Some(id(7)),
+                        offset: 0,
+                    }),
+                    md::IndirectCommand::Render(draw()),
+                ],
+            ],
+        },
+        md::Record::IndirectCommands {
+            frame: 1,
+            buffer: id(21),
+            slots: vec![vec![
+                md::IndirectCommand::Compute(md::IndirectComputeCommand::SetComputePipelineState(
+                    Some(id(13)),
+                )),
+                md::IndirectCommand::Compute(md::IndirectComputeCommand::SetKernelBuffer {
+                    index: 1,
+                    resource: Some(id(7)),
+                    offset: 0,
+                }),
+                md::IndirectCommand::Compute(md::IndirectComputeCommand::DispatchThreadgroups {
+                    groups: [1, 1, 1],
+                    threads_per_threadgroup: [4, 1, 1],
+                }),
+            ]],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: lampas_model::ContentStage::Start,
+            resource: id(22),
+            data: vec![1, 0, 0, 0, 1, 0, 0, 0],
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn plans_mesh_tile_and_indirect_traces() {
+    let dir = TempDir::new("extended");
+    let path = dir.path().join("extended.lcap");
+    write_extended_capture(&path);
+    let capture = Capture::load(&path, lampas_format::Verification::Complete).unwrap();
+
+    let object = trace::plan(&capture, 1, 4, Invocation::Object { x: 1, y: 2, z: 0 }, 4).unwrap();
+    assert_eq!(object.pipeline, id(11));
+    assert_eq!(object.shader, id(2));
+    assert_eq!(object.stage, TraceStage::Object);
+    assert_eq!(object.buffer_index, 1);
+    assert_eq!(object.points[0].instruction, "float o = data[gid.x];");
+    assert!(object.instrumented_source.contains("(gid).x) == 1u"));
+    assert!(object.indirect.is_none());
+
+    let mesh = trace::plan(&capture, 1, 4, Invocation::Mesh { x: 3, y: 4, z: 0 }, 4).unwrap();
+    assert_eq!(mesh.shader, id(3));
+    assert_eq!(mesh.stage, TraceStage::Mesh);
+    assert!(mesh.instrumented_source.contains("(gid).x) == 3u"));
+
+    let fragment = trace::plan(&capture, 1, 4, Invocation::Fragment { x: 1, y: 0 }, 4).unwrap();
+    assert_eq!(fragment.shader, id(4));
+    assert_eq!(fragment.stage, TraceStage::Fragment);
+    assert!(fragment.instrumented_source.contains("(p).x >= 1.0f"));
+
+    let tile = trace::plan(&capture, 1, 7, Invocation::Tile { x: 2, y: 1, z: 0 }, 4).unwrap();
+    assert_eq!(tile.pipeline, id(12));
+    assert_eq!(tile.shader, id(5));
+    assert_eq!(tile.stage, TraceStage::Tile);
+    assert_eq!(tile.buffer_index, 1);
+    assert!(tile.instrumented_source.contains("(gid).x) == 2u"));
+
+    let vertex_icb = trace::plan(
+        &capture,
+        1,
+        10,
+        Invocation::Vertex {
+            vertex: 1,
+            instance: 0,
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(vertex_icb.pipeline, id(10));
+    assert_eq!(vertex_icb.shader, id(9));
+    assert_eq!(vertex_icb.buffer_index, 2);
+    assert_eq!(
+        vertex_icb.indirect,
+        Some(trace::IndirectTracePlan {
+            buffer: id(20),
+            start: 0,
+            count: 1,
+            inherit_pipeline_state: false,
+            inherit_buffers: false,
+        })
+    );
+
+    let buffered_range = trace::plan(
+        &capture,
+        1,
+        11,
+        Invocation::Vertex {
+            vertex: 1,
+            instance: 0,
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(buffered_range.buffer_index, 1);
+    assert_eq!(
+        buffered_range.indirect,
+        Some(trace::IndirectTracePlan {
+            buffer: id(20),
+            start: 1,
+            count: 1,
+            inherit_pipeline_state: false,
+            inherit_buffers: false,
+        })
+    );
+
+    let compute_icb =
+        trace::plan(&capture, 1, 15, Invocation::Compute { x: 1, y: 2, z: 0 }, 4).unwrap();
+    assert_eq!(compute_icb.pipeline, id(13));
+    assert_eq!(compute_icb.shader, id(6));
+    assert_eq!(compute_icb.buffer_index, 2);
+    assert_eq!(
+        compute_icb.indirect,
+        Some(trace::IndirectTracePlan {
+            buffer: id(21),
+            start: 0,
+            count: 1,
+            inherit_pipeline_state: false,
+            inherit_buffers: false,
+        })
+    );
+
+    assert!(matches!(
+        trace::plan(
+            &capture,
+            1,
+            4,
+            Invocation::Vertex {
+                vertex: 0,
+                instance: 0
+            },
+            4
+        ),
+        Err(metal_file::Error::Metal(message)) if message.contains("not a draw")
+    ));
+    assert!(matches!(
+        trace::plan(
+            &capture,
+            1,
+            4,
+            Invocation::Tile { x: 0, y: 0, z: 0 },
+            4
+        ),
+        Err(metal_file::Error::Metal(message)) if message.contains("not a tile dispatch")
+    ));
+    assert!(matches!(
+        trace::plan(
+            &capture,
+            1,
+            15,
+            Invocation::Fragment { x: 0, y: 0 },
+            4
+        ),
+        Err(metal_file::Error::Metal(message)) if message.contains("compute indirect command buffer")
     ));
 }

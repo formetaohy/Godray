@@ -28,6 +28,8 @@ pub enum TraceStage {
     Compute,
     Task,
     Mesh,
+    Object,
+    Tile,
     RayGeneration,
     Intersection,
     AnyHit,
@@ -47,6 +49,8 @@ impl TraceStage {
             Self::Compute => "compute",
             Self::Task => "task",
             Self::Mesh => "mesh",
+            Self::Object => "object",
+            Self::Tile => "tile",
             Self::RayGeneration => "ray-generation",
             Self::Intersection => "intersection",
             Self::AnyHit => "any-hit",
@@ -66,6 +70,8 @@ impl TraceStage {
             Self::Compute => crate::reflect::ShaderStage::Compute,
             Self::Task => crate::reflect::ShaderStage::Task,
             Self::Mesh => crate::reflect::ShaderStage::Mesh,
+            Self::Object => crate::reflect::ShaderStage::Object,
+            Self::Tile => crate::reflect::ShaderStage::Tile,
             Self::RayGeneration => crate::reflect::ShaderStage::RayGeneration,
             Self::Intersection => crate::reflect::ShaderStage::Intersection,
             Self::AnyHit => crate::reflect::ShaderStage::AnyHit,
@@ -97,6 +103,7 @@ impl TraceStage {
             Self::Compute => &[ExecutionModel::GLCompute],
             Self::Task => &[ExecutionModel::TaskNV, ExecutionModel::TaskEXT],
             Self::Mesh => &[ExecutionModel::MeshNV, ExecutionModel::MeshEXT],
+            Self::Object | Self::Tile => &[],
             Self::RayGeneration => &[ExecutionModel::RayGenerationKHR],
             Self::Intersection => &[ExecutionModel::IntersectionKHR],
             Self::AnyHit => &[ExecutionModel::AnyHitKHR],
@@ -144,6 +151,16 @@ pub enum Invocation {
         y: u32,
         z: u32,
     },
+    Object {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    Tile {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
     Ray {
         stage: TraceStage,
         x: u32,
@@ -163,6 +180,8 @@ impl Invocation {
             Self::Compute { .. } => TraceStage::Compute,
             Self::Task { .. } => TraceStage::Task,
             Self::Mesh { .. } => TraceStage::Mesh,
+            Self::Object { .. } => TraceStage::Object,
+            Self::Tile { .. } => TraceStage::Tile,
             Self::Ray { stage, .. } => stage,
         }
     }
@@ -186,7 +205,11 @@ impl Invocation {
                 invocation,
             } => format!("primitive {primitive} invocation {invocation}"),
             Self::Fragment { x, y } => format!("pixel {x},{y}"),
-            Self::Compute { x, y, z } | Self::Task { x, y, z } | Self::Mesh { x, y, z } => {
+            Self::Compute { x, y, z }
+            | Self::Task { x, y, z }
+            | Self::Mesh { x, y, z }
+            | Self::Object { x, y, z }
+            | Self::Tile { x, y, z } => {
                 format!("global {x},{y},{z}")
             }
             Self::Ray { stage, x, y, z, .. } => format!("{} launch {x},{y},{z}", stage.name()),
@@ -1070,7 +1093,9 @@ fn build_guard(
         }
         Invocation::Compute { x, y, z }
         | Invocation::Task { x, y, z }
-        | Invocation::Mesh { x, y, z } => compare_point(
+        | Invocation::Mesh { x, y, z }
+        | Invocation::Object { x, y, z }
+        | Invocation::Tile { x, y, z } => compare_point(
             edit,
             &mut out,
             types,

@@ -636,6 +636,12 @@ fn build_guard(
             append_compare(&mut out, OP_LT, 1, y as f32);
             append_compare(&mut out, OP_GE, 1, (y as f32) + 1.0);
         }
+        Invocation::Object { .. } | Invocation::Tile { .. } => {
+            return Err(Error::DxbcUnsupported(format!(
+                "stage {} cannot be traced through DXBC",
+                invocation.stage().name()
+            )));
+        }
         Invocation::Compute { x, y, z } => {
             let mut found = None;
             for instruction in instructions {

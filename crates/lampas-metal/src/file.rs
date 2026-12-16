@@ -335,29 +335,56 @@ impl Capture {
             }
         }
         for pipeline in self.render_pipelines.values() {
-            self.require_function(pipeline.vertex_function, "vertex function")?;
-            if let Some(fragment) = pipeline.fragment_function {
-                self.require_function(fragment, "fragment function")?;
-            }
-            if let Some(descriptor) = &pipeline.vertex_descriptor {
-                if descriptor.attributes.len() > 31 || descriptor.layouts.len() > 31 {
-                    return Err(Error::Metal(
-                        "metal render pipeline vertex descriptor exceeds 31 entries".to_owned(),
-                    ));
-                }
-                for attribute in descriptor.attributes.iter().flatten() {
-                    if attribute.format == 0 || attribute.buffer_index >= 31 {
-                        return Err(Error::Metal(
-                            "metal render pipeline vertex attribute is out of range".to_owned(),
-                        ));
+            match pipeline {
+                md::RenderPipelineDesc::Vertex(pipeline) => {
+                    self.require_function(pipeline.vertex_function, "vertex function")?;
+                    if let Some(fragment) = pipeline.fragment_function {
+                        self.require_function(fragment, "fragment function")?;
+                    }
+                    if let Some(descriptor) = &pipeline.vertex_descriptor {
+                        if descriptor.attributes.len() > 31 || descriptor.layouts.len() > 31 {
+                            return Err(Error::Metal(
+                                "metal render pipeline vertex descriptor exceeds 31 entries"
+                                    .to_owned(),
+                            ));
+                        }
+                        for attribute in descriptor.attributes.iter().flatten() {
+                            if attribute.format == 0 || attribute.buffer_index >= 31 {
+                                return Err(Error::Metal(
+                                    "metal render pipeline vertex attribute is out of range"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                        for layout in &descriptor.layouts {
+                            if layout.step_function > 4 {
+                                return Err(Error::Metal(
+                                    "metal render pipeline vertex step function is out of range"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
                     }
                 }
-                for layout in &descriptor.layouts {
-                    if layout.step_function > 4 {
-                        return Err(Error::Metal(
-                            "metal render pipeline vertex step function is out of range".to_owned(),
-                        ));
+                md::RenderPipelineDesc::Mesh(pipeline) => {
+                    if let Some(object) = pipeline.object_function {
+                        self.require_function(object, "object function")?;
                     }
+                    if let Some(mesh) = pipeline.mesh_function {
+                        self.require_function(mesh, "mesh function")?;
+                    }
+                    if let Some(fragment) = pipeline.fragment_function {
+                        self.require_function(fragment, "fragment function")?;
+                    }
+                    if pipeline.payload_memory_length > 16 * 1024 {
+                        return Err(Error::Metal(format!(
+                            "metal mesh render pipeline payload is {} bytes, exceeding the 16384-byte limit",
+                            pipeline.payload_memory_length
+                        )));
+                    }
+                }
+                md::RenderPipelineDesc::Tile(pipeline) => {
+                    self.require_function(pipeline.tile_function, "tile function")?;
                 }
             }
         }
@@ -644,6 +671,21 @@ impl Capture {
                 offset,
                 ..
             }
+            | md::Command::SetObjectBuffer {
+                resource: Some(resource),
+                offset,
+                ..
+            }
+            | md::Command::SetMeshBuffer {
+                resource: Some(resource),
+                offset,
+                ..
+            }
+            | md::Command::SetTileBuffer {
+                resource: Some(resource),
+                offset,
+                ..
+            }
             | md::Command::SetComputeBuffer {
                 resource: Some(resource),
                 offset,
@@ -666,6 +708,18 @@ impl Capture {
                 texture: Some(texture),
                 ..
             }
+            | md::Command::SetObjectTexture {
+                texture: Some(texture),
+                ..
+            }
+            | md::Command::SetMeshTexture {
+                texture: Some(texture),
+                ..
+            }
+            | md::Command::SetTileTexture {
+                texture: Some(texture),
+                ..
+            }
             | md::Command::SetComputeTexture {
                 texture: Some(texture),
                 ..
@@ -677,6 +731,18 @@ impl Capture {
                 ..
             }
             | md::Command::SetFragmentSampler {
+                sampler: Some(sampler),
+                ..
+            }
+            | md::Command::SetObjectSampler {
+                sampler: Some(sampler),
+                ..
+            }
+            | md::Command::SetMeshSampler {
+                sampler: Some(sampler),
+                ..
+            }
+            | md::Command::SetTileSampler {
                 sampler: Some(sampler),
                 ..
             }
@@ -1022,17 +1088,31 @@ impl Capture {
             | md::Command::DrawMeshThreads { .. }
             | md::Command::DispatchThreadsPerTile { .. }
             | md::Command::SetThreadgroupMemoryLength { .. }
+            | md::Command::SetObjectThreadgroupMemoryLength { .. }
+            | md::Command::SetRenderThreadgroupMemoryLength { .. }
             | md::Command::SetVertexBuffer { resource: None, .. }
             | md::Command::SetFragmentBuffer { resource: None, .. }
+            | md::Command::SetObjectBuffer { resource: None, .. }
+            | md::Command::SetMeshBuffer { resource: None, .. }
+            | md::Command::SetTileBuffer { resource: None, .. }
             | md::Command::SetComputeBuffer { resource: None, .. }
             | md::Command::SetVertexTexture { texture: None, .. }
             | md::Command::SetFragmentTexture { texture: None, .. }
+            | md::Command::SetObjectTexture { texture: None, .. }
+            | md::Command::SetMeshTexture { texture: None, .. }
+            | md::Command::SetTileTexture { texture: None, .. }
             | md::Command::SetComputeTexture { texture: None, .. }
             | md::Command::SetVertexSampler { sampler: None, .. }
             | md::Command::SetFragmentSampler { sampler: None, .. }
+            | md::Command::SetObjectSampler { sampler: None, .. }
+            | md::Command::SetMeshSampler { sampler: None, .. }
+            | md::Command::SetTileSampler { sampler: None, .. }
             | md::Command::SetComputeSampler { sampler: None, .. }
             | md::Command::SetVertexBytes { .. }
             | md::Command::SetFragmentBytes { .. }
+            | md::Command::SetObjectBytes { .. }
+            | md::Command::SetMeshBytes { .. }
+            | md::Command::SetTileBytes { .. }
             | md::Command::SetComputeBytes { .. }
             | md::Command::SetViewport(_)
             | md::Command::SetScissorRect(_)

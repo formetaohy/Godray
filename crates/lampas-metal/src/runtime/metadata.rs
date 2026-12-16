@@ -15,8 +15,9 @@ use objc2_metal::{
     MTL4BlendState, MTL4BufferRange, MTL4ComputePipelineDescriptor,
     MTL4IndirectCommandBufferSupportState, MTL4IndirectInstanceAccelerationStructureDescriptor,
     MTL4InstanceAccelerationStructureDescriptor, MTL4LibraryDescriptor,
-    MTL4LibraryFunctionDescriptor, MTL4PrimitiveAccelerationStructureDescriptor,
-    MTL4RenderPassDescriptor, MTL4RenderPipelineDescriptor,
+    MTL4LibraryFunctionDescriptor, MTL4MeshRenderPipelineDescriptor,
+    MTL4PrimitiveAccelerationStructureDescriptor, MTL4RenderPassDescriptor,
+    MTL4RenderPipelineDescriptor, MTL4TileRenderPipelineDescriptor,
     MTLAccelerationStructureBoundingBoxGeometryDescriptor, MTLAccelerationStructureDescriptor,
     MTLAccelerationStructureGeometryDescriptor,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
@@ -24,10 +25,12 @@ use objc2_metal::{
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
     MTLDevice, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
-    MTLPrimitiveAccelerationStructureDescriptor, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
-    MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineDescriptor, MTLResource,
+    MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
+    MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
     MTLResourceID, MTLSamplerDescriptor, MTLSamplerState, MTLStencilDescriptor, MTLTexture,
+    MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
     MTLVertexDescriptor,
 };
 
@@ -1511,27 +1514,9 @@ pub fn sampler_desc(pointer: *mut AnyObject) -> md::SamplerDesc {
     }
 }
 
-pub fn render_pipeline_desc(
-    capturer: &Capturer,
-    pointer: *mut AnyObject,
-) -> Result<md::RenderPipelineDesc, String> {
-    let descriptor = unsafe { render_pipeline_descriptor(pointer) };
-    let vertex_descriptor = descriptor
-        .vertexDescriptor()
-        .map(|descriptor| vertex_descriptor_desc(&descriptor));
-    let vertex = descriptor
-        .vertexFunction()
-        .ok_or_else(|| "render pipeline has no vertex function".to_owned())?;
-    let vertex_function = function_id(capturer, raw_pointer(&*vertex))
-        .ok_or_else(|| "render pipeline vertex function was not captured".to_owned())?;
-    let fragment_function = match descriptor.fragmentFunction() {
-        Some(fragment) => Some(
-            function_id(capturer, raw_pointer(&*fragment))
-                .ok_or_else(|| "render pipeline fragment function was not captured".to_owned())?,
-        ),
-        None => None,
-    };
-    let attachments = descriptor.colorAttachments();
+fn color_attachments_desc(
+    attachments: &MTLRenderPipelineColorAttachmentDescriptorArray,
+) -> Vec<Option<md::ColorAttachmentDesc>> {
     let mut color_attachments = Vec::with_capacity(8);
     for index in 0..8usize {
         let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
@@ -1555,9 +1540,83 @@ pub fn render_pipeline_desc(
     while matches!(color_attachments.last(), Some(None)) {
         color_attachments.pop();
     }
+    color_attachments
+}
+
+fn mtl4_color_attachments_desc(
+    attachments: &objc2_metal::MTL4RenderPipelineColorAttachmentDescriptorArray,
+) -> Vec<Option<md::ColorAttachmentDesc>> {
+    let mut color_attachments = Vec::with_capacity(8);
+    for index in 0..8usize {
+        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+        let pixel_format = attachment.pixelFormat().0 as u32;
+        if pixel_format == 0 {
+            color_attachments.push(None);
+            continue;
+        }
+        color_attachments.push(Some(md::ColorAttachmentDesc {
+            pixel_format,
+            blending_enabled: attachment.blendingState() == MTL4BlendState::Enabled,
+            source_rgb_blend_factor: attachment.sourceRGBBlendFactor().0 as u32,
+            destination_rgb_blend_factor: attachment.destinationRGBBlendFactor().0 as u32,
+            rgb_blend_operation: attachment.rgbBlendOperation().0 as u32,
+            source_alpha_blend_factor: attachment.sourceAlphaBlendFactor().0 as u32,
+            destination_alpha_blend_factor: attachment.destinationAlphaBlendFactor().0 as u32,
+            alpha_blend_operation: attachment.alphaBlendOperation().0 as u32,
+            write_mask: attachment.writeMask().0 as u64,
+        }));
+    }
+    while matches!(color_attachments.last(), Some(None)) {
+        color_attachments.pop();
+    }
+    color_attachments
+}
+
+fn tile_color_attachments_desc(
+    attachments: &MTLTileRenderPipelineColorAttachmentDescriptorArray,
+) -> Vec<Option<u32>> {
+    let mut color_attachments = Vec::with_capacity(8);
+    for index in 0..8usize {
+        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+        let pixel_format = attachment.pixelFormat().0 as u32;
+        color_attachments.push((pixel_format != 0).then_some(pixel_format));
+    }
+    while matches!(color_attachments.last(), Some(None)) {
+        color_attachments.pop();
+    }
+    color_attachments
+}
+
+fn mtl4_pixel_format(pointer: *mut AnyObject, selector: Sel) -> Option<u32> {
+    call_return_usize(pointer, selector)
+        .filter(|value| *value != 0)
+        .and_then(|value| u32::try_from(value).ok())
+}
+
+pub fn render_pipeline_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderPipelineDesc, String> {
+    let descriptor = unsafe { render_pipeline_descriptor(pointer) };
+    let vertex_descriptor = descriptor
+        .vertexDescriptor()
+        .map(|descriptor| vertex_descriptor_desc(&descriptor));
+    let vertex = descriptor
+        .vertexFunction()
+        .ok_or_else(|| "render pipeline has no vertex function".to_owned())?;
+    let vertex_function = function_id(capturer, raw_pointer(&*vertex))
+        .ok_or_else(|| "render pipeline vertex function was not captured".to_owned())?;
+    let fragment_function = match descriptor.fragmentFunction() {
+        Some(fragment) => Some(
+            function_id(capturer, raw_pointer(&*fragment))
+                .ok_or_else(|| "render pipeline fragment function was not captured".to_owned())?,
+        ),
+        None => None,
+    };
+    let color_attachments = color_attachments_desc(&descriptor.colorAttachments());
     let depth_pixel_format = descriptor.depthAttachmentPixelFormat().0 as u32;
     let stencil_pixel_format = descriptor.stencilAttachmentPixelFormat().0 as u32;
-    Ok(md::RenderPipelineDesc {
+    Ok(md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
         vertex_function,
         fragment_function,
         vertex_descriptor,
@@ -1569,7 +1628,95 @@ pub fn render_pipeline_desc(
         rasterization_enabled: descriptor.isRasterizationEnabled(),
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
-    })
+    }))
+}
+
+pub fn mesh_render_pipeline_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderPipelineDesc, String> {
+    let descriptor = unsafe { &*(pointer as *const MTLMeshRenderPipelineDescriptor) };
+    let object_function =
+        match descriptor.objectFunction() {
+            Some(function) => Some(function_id(capturer, raw_pointer(&*function)).ok_or_else(
+                || "mesh render pipeline object function was not captured".to_owned(),
+            )?),
+            None => None,
+        };
+    let mesh_function = match descriptor.meshFunction() {
+        Some(function) => Some(
+            function_id(capturer, raw_pointer(&*function))
+                .ok_or_else(|| "mesh render pipeline mesh function was not captured".to_owned())?,
+        ),
+        None => None,
+    };
+    let fragment_function =
+        match descriptor.fragmentFunction() {
+            Some(function) => Some(function_id(capturer, raw_pointer(&*function)).ok_or_else(
+                || "mesh render pipeline fragment function was not captured".to_owned(),
+            )?),
+            None => None,
+        };
+    let depth_pixel_format = descriptor.depthAttachmentPixelFormat().0 as u32;
+    let stencil_pixel_format = descriptor.stencilAttachmentPixelFormat().0 as u32;
+    let required_object = descriptor.requiredThreadsPerObjectThreadgroup();
+    let required_mesh = descriptor.requiredThreadsPerMeshThreadgroup();
+    Ok(md::RenderPipelineDesc::Mesh(md::MeshPipelineDesc {
+        object_function,
+        mesh_function,
+        fragment_function,
+        color_attachments: color_attachments_desc(&descriptor.colorAttachments()),
+        depth_attachment_format: (depth_pixel_format != 0).then_some(depth_pixel_format),
+        stencil_attachment_format: (stencil_pixel_format != 0).then_some(stencil_pixel_format),
+        sample_count: descriptor.rasterSampleCount() as u32,
+        alpha_to_coverage_enabled: descriptor.isAlphaToCoverageEnabled(),
+        alpha_to_one_enabled: descriptor.isAlphaToOneEnabled(),
+        rasterization_enabled: descriptor.isRasterizationEnabled(),
+        support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
+        payload_memory_length: descriptor.payloadMemoryLength() as u32,
+        max_total_threads_per_object_threadgroup: descriptor.maxTotalThreadsPerObjectThreadgroup()
+            as u32,
+        max_total_threads_per_mesh_threadgroup: descriptor.maxTotalThreadsPerMeshThreadgroup()
+            as u32,
+        max_total_threadgroups_per_mesh_grid: descriptor.maxTotalThreadgroupsPerMeshGrid() as u32,
+        object_threadgroup_size_is_multiple_of_thread_execution_width: descriptor
+            .objectThreadgroupSizeIsMultipleOfThreadExecutionWidth(),
+        mesh_threadgroup_size_is_multiple_of_thread_execution_width: descriptor
+            .meshThreadgroupSizeIsMultipleOfThreadExecutionWidth(),
+        required_threads_per_object_threadgroup: [
+            required_object.width as u32,
+            required_object.height as u32,
+            required_object.depth as u32,
+        ],
+        required_threads_per_mesh_threadgroup: [
+            required_mesh.width as u32,
+            required_mesh.height as u32,
+            required_mesh.depth as u32,
+        ],
+    }))
+}
+
+pub fn tile_render_pipeline_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderPipelineDesc, String> {
+    let descriptor = unsafe { &*(pointer as *const MTLTileRenderPipelineDescriptor) };
+    let tile = descriptor.tileFunction();
+    let tile_function = function_id(capturer, raw_pointer(&*tile))
+        .ok_or_else(|| "tile render pipeline tile function was not captured".to_owned())?;
+    let required = descriptor.requiredThreadsPerThreadgroup();
+    Ok(md::RenderPipelineDesc::Tile(md::TilePipelineDesc {
+        tile_function,
+        color_attachments: tile_color_attachments_desc(&descriptor.colorAttachments()),
+        sample_count: descriptor.rasterSampleCount() as u32,
+        threadgroup_size_matches_tile_size: descriptor.threadgroupSizeMatchesTileSize(),
+        max_total_threads_per_threadgroup: descriptor.maxTotalThreadsPerThreadgroup() as u32,
+        required_threads_per_threadgroup: [
+            required.width as u32,
+            required.height as u32,
+            required.depth as u32,
+        ],
+    }))
 }
 
 fn resolve_texture_id(
@@ -1874,6 +2021,20 @@ pub fn mtl4_render_pipeline_desc(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
 ) -> Result<md::RenderPipelineDesc, String> {
+    if has_selector(
+        pointer,
+        "objectFunctionDescriptor",
+        sel!(objectFunctionDescriptor),
+    ) {
+        return mtl4_mesh_render_pipeline_desc(capturer, pointer);
+    }
+    if has_selector(
+        pointer,
+        "tileFunctionDescriptor",
+        sel!(tileFunctionDescriptor),
+    ) {
+        return mtl4_tile_render_pipeline_desc(capturer, pointer);
+    }
     let descriptor = unsafe { &*(pointer as *const MTL4RenderPipelineDescriptor) };
     let vertex = descriptor
         .vertexFunctionDescriptor()
@@ -1886,37 +2047,10 @@ pub fn mtl4_render_pipeline_desc(
     let vertex_descriptor = descriptor
         .vertexDescriptor()
         .map(|descriptor| vertex_descriptor_desc(&descriptor));
-    let attachments = descriptor.colorAttachments();
-    let mut color_attachments = Vec::with_capacity(8);
-    for index in 0..8usize {
-        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
-        let pixel_format = attachment.pixelFormat().0 as u32;
-        if pixel_format == 0 {
-            color_attachments.push(None);
-            continue;
-        }
-        color_attachments.push(Some(md::ColorAttachmentDesc {
-            pixel_format,
-            blending_enabled: attachment.blendingState() == MTL4BlendState::Enabled,
-            source_rgb_blend_factor: attachment.sourceRGBBlendFactor().0 as u32,
-            destination_rgb_blend_factor: attachment.destinationRGBBlendFactor().0 as u32,
-            rgb_blend_operation: attachment.rgbBlendOperation().0 as u32,
-            source_alpha_blend_factor: attachment.sourceAlphaBlendFactor().0 as u32,
-            destination_alpha_blend_factor: attachment.destinationAlphaBlendFactor().0 as u32,
-            alpha_blend_operation: attachment.alphaBlendOperation().0 as u32,
-            write_mask: attachment.writeMask().0 as u64,
-        }));
-    }
-    while matches!(color_attachments.last(), Some(None)) {
-        color_attachments.pop();
-    }
-    let depth_format = call_return_usize(pointer, sel!(depthAttachmentPixelFormat))
-        .map(|value| value as u32)
-        .filter(|value| *value != 0);
-    let stencil_format = call_return_usize(pointer, sel!(stencilAttachmentPixelFormat))
-        .map(|value| value as u32)
-        .filter(|value| *value != 0);
-    Ok(md::RenderPipelineDesc {
+    let color_attachments = mtl4_color_attachments_desc(&descriptor.colorAttachments());
+    let depth_format = mtl4_pixel_format(pointer, sel!(depthAttachmentPixelFormat));
+    let stencil_format = mtl4_pixel_format(pointer, sel!(stencilAttachmentPixelFormat));
+    Ok(md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
         vertex_function,
         fragment_function,
         vertex_descriptor,
@@ -1930,7 +2064,88 @@ pub fn mtl4_render_pipeline_desc(
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers()
             == MTL4IndirectCommandBufferSupportState::Enabled,
-    })
+    }))
+}
+
+fn mtl4_mesh_render_pipeline_desc(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderPipelineDesc, String> {
+    let descriptor = unsafe { &*(pointer as *const MTL4MeshRenderPipelineDescriptor) };
+    let object_function = match descriptor.objectFunctionDescriptor() {
+        Some(function) => Some(mtl4_function_id(capturer, raw_pointer(&*function))?),
+        None => None,
+    };
+    let mesh_function = match descriptor.meshFunctionDescriptor() {
+        Some(function) => Some(mtl4_function_id(capturer, raw_pointer(&*function))?),
+        None => None,
+    };
+    let fragment_function = match descriptor.fragmentFunctionDescriptor() {
+        Some(function) => Some(mtl4_function_id(capturer, raw_pointer(&*function))?),
+        None => None,
+    };
+    let required_object = descriptor.requiredThreadsPerObjectThreadgroup();
+    let required_mesh = descriptor.requiredThreadsPerMeshThreadgroup();
+    Ok(md::RenderPipelineDesc::Mesh(md::MeshPipelineDesc {
+        object_function,
+        mesh_function,
+        fragment_function,
+        color_attachments: mtl4_color_attachments_desc(&descriptor.colorAttachments()),
+        depth_attachment_format: mtl4_pixel_format(pointer, sel!(depthAttachmentPixelFormat)),
+        stencil_attachment_format: mtl4_pixel_format(pointer, sel!(stencilAttachmentPixelFormat)),
+        sample_count: descriptor.rasterSampleCount() as u32,
+        alpha_to_coverage_enabled: descriptor.alphaToCoverageState()
+            == objc2_metal::MTL4AlphaToCoverageState::Enabled,
+        alpha_to_one_enabled: descriptor.alphaToOneState()
+            == objc2_metal::MTL4AlphaToOneState::Enabled,
+        rasterization_enabled: descriptor.isRasterizationEnabled(),
+        support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers()
+            == MTL4IndirectCommandBufferSupportState::Enabled,
+        payload_memory_length: descriptor.payloadMemoryLength() as u32,
+        max_total_threads_per_object_threadgroup: descriptor.maxTotalThreadsPerObjectThreadgroup()
+            as u32,
+        max_total_threads_per_mesh_threadgroup: descriptor.maxTotalThreadsPerMeshThreadgroup()
+            as u32,
+        max_total_threadgroups_per_mesh_grid: descriptor.maxTotalThreadgroupsPerMeshGrid() as u32,
+        object_threadgroup_size_is_multiple_of_thread_execution_width: descriptor
+            .objectThreadgroupSizeIsMultipleOfThreadExecutionWidth(),
+        mesh_threadgroup_size_is_multiple_of_thread_execution_width: descriptor
+            .meshThreadgroupSizeIsMultipleOfThreadExecutionWidth(),
+        required_threads_per_object_threadgroup: [
+            required_object.width as u32,
+            required_object.height as u32,
+            required_object.depth as u32,
+        ],
+        required_threads_per_mesh_threadgroup: [
+            required_mesh.width as u32,
+            required_mesh.height as u32,
+            required_mesh.depth as u32,
+        ],
+    }))
+}
+
+fn mtl4_tile_render_pipeline_desc(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderPipelineDesc, String> {
+    let descriptor = unsafe { &*(pointer as *const MTL4TileRenderPipelineDescriptor) };
+    let tile = descriptor
+        .tileFunctionDescriptor()
+        .ok_or_else(|| "MTL4 tile render pipeline has no tile function".to_owned())?;
+    let tile_function = mtl4_function_id(capturer, raw_pointer(&*tile))?;
+    let required = descriptor.requiredThreadsPerThreadgroup();
+    Ok(md::RenderPipelineDesc::Tile(md::TilePipelineDesc {
+        tile_function,
+        color_attachments: tile_color_attachments_desc(&descriptor.colorAttachments()),
+        sample_count: descriptor.rasterSampleCount() as u32,
+        threadgroup_size_matches_tile_size: descriptor.threadgroupSizeMatchesTileSize(),
+        max_total_threads_per_threadgroup: descriptor.maxTotalThreadsPerThreadgroup() as u32,
+        required_threads_per_threadgroup: [
+            required.width as u32,
+            required.height as u32,
+            required.depth as u32,
+        ],
+    }))
 }
 
 pub fn mtl4_compute_pipeline_function(

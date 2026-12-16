@@ -589,6 +589,11 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 crate::ShaderTraceArg::Compute => lampas_shader::trace::TraceStage::Compute,
                 crate::ShaderTraceArg::Task => lampas_shader::trace::TraceStage::Task,
                 crate::ShaderTraceArg::Mesh => lampas_shader::trace::TraceStage::Mesh,
+                crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile => {
+                    return Err(Error::ShaderTraceSelection(
+                        "Direct3D 12 shader trace does not support object or tile stages",
+                    ));
+                }
                 crate::ShaderTraceArg::RayGeneration => {
                     lampas_shader::trace::TraceStage::RayGeneration
                 }

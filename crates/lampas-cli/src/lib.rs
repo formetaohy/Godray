@@ -196,6 +196,8 @@ enum ShaderTraceArg {
     Compute,
     Task,
     Mesh,
+    Object,
+    Tile,
     RayGeneration,
     Intersection,
     AnyHit,
@@ -643,7 +645,7 @@ enum Command {
             long,
             num_args = 3,
             value_names = ["X", "Y", "Z"],
-            help = "Compute, mesh, task or ray tracing invocation global id or launch id"
+            help = "Compute, mesh, task, object, tile or ray tracing invocation global id or launch id"
         )]
         invocation: Option<Vec<u32>>,
         #[arg(long, help = "Geometry primitive or tessellation patch index to trace")]
@@ -1633,6 +1635,30 @@ fn trace_invocation(
             )?;
             let [x, y, z] = point(invocation)?;
             Ok(Invocation::Mesh { x, y, z })
+        }
+        ShaderTraceArg::Object => {
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "object tracing selects its invocation with --invocation X Y Z",
+            )?;
+            let [x, y, z] = point(invocation)?;
+            Ok(Invocation::Object { x, y, z })
+        }
+        ShaderTraceArg::Tile => {
+            reject(
+                pixel.is_some()
+                    || vertex.is_some()
+                    || primitive.is_some()
+                    || invocation_index.is_some()
+                    || tess_coord.is_some(),
+                "tile tracing selects its invocation with --invocation X Y Z",
+            )?;
+            let [x, y, z] = point(invocation)?;
+            Ok(Invocation::Tile { x, y, z })
         }
         ShaderTraceArg::Geometry => {
             reject(

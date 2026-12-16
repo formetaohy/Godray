@@ -20,6 +20,8 @@ pub enum ShaderStage {
     Geometry,
     Task,
     Mesh,
+    Object,
+    Tile,
     TessellationControl,
     TessellationEvaluation,
     RayGeneration,
@@ -39,6 +41,8 @@ impl ShaderStage {
             ShaderStage::Geometry => "geometry",
             ShaderStage::Task => "task",
             ShaderStage::Mesh => "mesh",
+            ShaderStage::Object => "object",
+            ShaderStage::Tile => "tile",
             ShaderStage::TessellationControl => "tessellation control",
             ShaderStage::TessellationEvaluation => "tessellation evaluation",
             ShaderStage::RayGeneration => "ray generation",
@@ -60,6 +64,9 @@ impl ShaderStage {
             ShaderStage::Compute => 0x20,
             ShaderStage::Task => 0x40,
             ShaderStage::Mesh => 0x80,
+            ShaderStage::Object | ShaderStage::Tile => {
+                panic!("Metal-only shader stage has no Vulkan stage flag")
+            }
             ShaderStage::RayGeneration => 0x100,
             ShaderStage::AnyHit => 0x200,
             ShaderStage::ClosestHit => 0x400,

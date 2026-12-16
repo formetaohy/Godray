@@ -788,6 +788,7 @@ struct FoundFunction {
     body_close: usize,
     params: Vec<Param>,
     has_void_only: bool,
+    qualifier: TraceStage,
 }
 
 fn stage_for_keyword(text: &str) -> Option<TraceStage> {
@@ -795,8 +796,16 @@ fn stage_for_keyword(text: &str) -> Option<TraceStage> {
         "vertex" => Some(TraceStage::Vertex),
         "fragment" => Some(TraceStage::Fragment),
         "kernel" => Some(TraceStage::Compute),
+        "object" => Some(TraceStage::Object),
+        "mesh" => Some(TraceStage::Mesh),
         _ => None,
     }
+}
+
+fn stage_matches(function_stage: TraceStage, requested: TraceStage) -> bool {
+    function_stage == requested
+        || (requested == TraceStage::Tile
+            && matches!(function_stage, TraceStage::Compute | TraceStage::Fragment))
 }
 
 fn find_function(
@@ -928,7 +937,7 @@ fn find_function(
         let body_close = find_matching(source, tokens, body_open, "{", "}")
             .ok_or(Error::MslMalformed("unterminated function body"))?;
         if name == function {
-            if function_stage != stage {
+            if !stage_matches(function_stage, stage) {
                 wrong_stage = Some(function_stage);
                 index = body_close + 1;
                 continue;
@@ -940,6 +949,7 @@ fn find_function(
                 body_close,
                 params,
                 has_void_only,
+                qualifier: function_stage,
             });
         }
         index = body_close + 1;
@@ -1562,6 +1572,9 @@ fn expect_stage_invocation(stage: TraceStage, invocation: Invocation) -> Result<
         (TraceStage::Vertex, Invocation::Vertex { .. })
             | (TraceStage::Fragment, Invocation::Fragment { .. })
             | (TraceStage::Compute, Invocation::Compute { .. })
+            | (TraceStage::Object, Invocation::Object { .. })
+            | (TraceStage::Mesh, Invocation::Mesh { .. })
+            | (TraceStage::Tile, Invocation::Tile { .. })
     );
     if matches_stage {
         Ok(())
@@ -1570,6 +1583,44 @@ fn expect_stage_invocation(stage: TraceStage, invocation: Invocation) -> Result<
             "shader trace invocation does not match its shader stage".to_owned(),
         ))
     }
+}
+
+fn grid_guard(
+    source: &str,
+    tokens: &[Token],
+    found: &FoundFunction,
+    added_params: &mut Vec<String>,
+    target: [u32; 3],
+) -> String {
+    let (expr, components) = if let Some(param) = found
+        .params
+        .iter()
+        .find(|param| param_has(param, "thread_position_in_grid").is_some())
+    {
+        (
+            param_expression(param),
+            parse_builtin_components(source, tokens, param),
+        )
+    } else {
+        let name = "__lampas_trace_gid".to_owned();
+        added_params.push(format!("metal::uint3 {name} [[thread_position_in_grid]]"));
+        (name, 3)
+    };
+    let letters = ["x", "y", "z"];
+    let mut conditions = Vec::new();
+    for (component, value) in target.iter().enumerate() {
+        if (component as u32) < components {
+            let reference = if components == 1 {
+                expr.clone()
+            } else {
+                format!("({expr}).{}", letters[component])
+            };
+            conditions.push(format!("metal::uint({reference}) == {value}u"));
+        } else if *value != 0 {
+            conditions.push("(1u == 0u)".to_owned());
+        }
+    }
+    format!("({})", conditions.join(" && "))
 }
 
 pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
@@ -1581,7 +1632,12 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
     }
     if !matches!(
         config.stage,
-        TraceStage::Vertex | TraceStage::Fragment | TraceStage::Compute
+        TraceStage::Vertex
+            | TraceStage::Fragment
+            | TraceStage::Compute
+            | TraceStage::Object
+            | TraceStage::Mesh
+            | TraceStage::Tile
     ) {
         return Err(Error::MslUnsupported(format!(
             "Metal shader trace does not support {} shaders",
@@ -1691,36 +1747,40 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
             )
         }
         (Invocation::Compute { x, y, z }, TraceStage::Compute) => {
-            let target = [*x, *y, *z];
-            let (expr, components) = if let Some(param) = found
-                .params
-                .iter()
-                .find(|param| param_has(param, "thread_position_in_grid").is_some())
-            {
-                (
-                    param_expression(param),
-                    parse_builtin_components(source, &tokens, param),
-                )
-            } else {
-                let name = "__lampas_trace_gid".to_owned();
-                added_params.push(format!("metal::uint3 {name} [[thread_position_in_grid]]"));
-                (name, 3)
-            };
-            let letters = ["x", "y", "z"];
-            let mut conditions = Vec::new();
-            for (component, value) in target.iter().enumerate() {
-                if (component as u32) < components {
-                    let reference = if components == 1 {
-                        expr.clone()
-                    } else {
-                        format!("({expr}).{}", letters[component])
-                    };
-                    conditions.push(format!("metal::uint({reference}) == {value}u"));
-                } else if *value != 0 {
+            grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
+        }
+        (Invocation::Object { x, y, z }, TraceStage::Object) => {
+            grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
+        }
+        (Invocation::Mesh { x, y, z }, TraceStage::Mesh) => {
+            grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
+        }
+        (Invocation::Tile { x, y, z }, TraceStage::Tile) => {
+            if found.qualifier == TraceStage::Fragment {
+                let position_expr = match found
+                    .params
+                    .iter()
+                    .find(|param| param_has(param, "pixel_position_in_tile").is_some())
+                {
+                    Some(param) => param_expression(param),
+                    None => {
+                        let name = "__lampas_trace_tile_position".to_owned();
+                        added_params
+                            .push(format!("metal::uint2 {name} [[pixel_position_in_tile]]"));
+                        name
+                    }
+                };
+                let mut conditions = vec![
+                    format!("metal::uint(({position_expr}).x) == {}u", *x),
+                    format!("metal::uint(({position_expr}).y) == {}u", *y),
+                ];
+                if *z != 0 {
                     conditions.push("(1u == 0u)".to_owned());
                 }
+                format!("({})", conditions.join(" && "))
+            } else {
+                grid_guard(source, &tokens, &found, &mut added_params, [*x, *y, *z])
             }
-            format!("({})", conditions.join(" && "))
         }
         _ => {
             return Err(Error::MslUnsupported(

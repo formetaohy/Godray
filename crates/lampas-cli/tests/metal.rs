@@ -140,7 +140,7 @@ fn write_capture(path: &Path) {
         },
         md::Record::RenderPipeline {
             id: id(5),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
                 vertex_descriptor: None,
@@ -162,7 +162,7 @@ fn write_capture(path: &Path) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -512,7 +512,7 @@ fn write_msaa_indirect_capture(path: &Path) {
         },
         md::Record::RenderPipeline {
             id: id(7),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(6),
                 fragment_function: None,
                 vertex_descriptor: None,
@@ -534,7 +534,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -773,7 +773,7 @@ fragment float4 fs(float4 p [[position]]) {
         },
         md::Record::RenderPipeline {
             id: id(6),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(5),
                 fragment_function: Some(id(4)),
                 vertex_descriptor: None,
@@ -795,7 +795,7 @@ fragment float4 fs(float4 p [[position]]) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -867,7 +867,7 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
     assert!(
         unsupported
             .text
-            .contains("supports only vertex, fragment and compute"),
+            .contains("supports only vertex, fragment, compute, object, mesh and tile stages"),
         "{}",
         unsupported.text
     );
@@ -1211,7 +1211,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
         },
         md::Record::RenderPipeline {
             id: id(6),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(5),
                 fragment_function: None,
                 vertex_descriptor: Some(md::VertexDescriptorDesc {
@@ -1244,7 +1244,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
-            },
+            }),
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -2190,7 +2190,7 @@ fn write_mtl4_capture(path: &Path) {
         },
         md::Record::RenderPipeline {
             id: id(5),
-            pipeline: md::RenderPipelineDesc {
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
                 vertex_function: id(4),
                 fragment_function: None,
                 vertex_descriptor: None,
@@ -2212,7 +2212,7 @@ fn write_mtl4_capture(path: &Path) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: true,
-            },
+            }),
         },
         md::Record::ComputePipeline {
             id: id(6),

@@ -449,6 +449,66 @@ pub enum Command {
         offset: u64,
         size_data_type: Option<u64>,
     },
+    SetObjectBuffer {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+    },
+    SetMeshBuffer {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+    },
+    SetTileBuffer {
+        index: u32,
+        resource: Option<ObjectId>,
+        offset: u64,
+    },
+    SetObjectBytes {
+        index: u32,
+        data: Vec<u8>,
+    },
+    SetMeshBytes {
+        index: u32,
+        data: Vec<u8>,
+    },
+    SetTileBytes {
+        index: u32,
+        data: Vec<u8>,
+    },
+    SetObjectTexture {
+        index: u32,
+        texture: Option<ObjectId>,
+    },
+    SetMeshTexture {
+        index: u32,
+        texture: Option<ObjectId>,
+    },
+    SetTileTexture {
+        index: u32,
+        texture: Option<ObjectId>,
+    },
+    SetObjectSampler {
+        index: u32,
+        sampler: Option<ObjectId>,
+    },
+    SetMeshSampler {
+        index: u32,
+        sampler: Option<ObjectId>,
+    },
+    SetTileSampler {
+        index: u32,
+        sampler: Option<ObjectId>,
+    },
+    SetObjectThreadgroupMemoryLength {
+        length: u64,
+        index: u32,
+    },
+    SetRenderThreadgroupMemoryLength {
+        length: u64,
+        offset: u64,
+        index: u32,
+    },
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -849,6 +909,96 @@ impl Command {
                 writer.u64(*offset);
                 encode_optional_u64(writer, *size_data_type)?;
             }
+            Self::SetObjectBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                writer.u8(55);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+            }
+            Self::SetMeshBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                writer.u8(56);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+            }
+            Self::SetTileBuffer {
+                index,
+                resource,
+                offset,
+            } => {
+                writer.u8(57);
+                writer.u32(*index);
+                encode_option_object(writer, *resource);
+                writer.u64(*offset);
+            }
+            Self::SetObjectBytes { index, data } => {
+                writer.u8(58);
+                writer.u32(*index);
+                put_bytes(writer, data)?;
+            }
+            Self::SetMeshBytes { index, data } => {
+                writer.u8(59);
+                writer.u32(*index);
+                put_bytes(writer, data)?;
+            }
+            Self::SetTileBytes { index, data } => {
+                writer.u8(60);
+                writer.u32(*index);
+                put_bytes(writer, data)?;
+            }
+            Self::SetObjectTexture { index, texture } => {
+                writer.u8(61);
+                writer.u32(*index);
+                encode_option_object(writer, *texture);
+            }
+            Self::SetMeshTexture { index, texture } => {
+                writer.u8(62);
+                writer.u32(*index);
+                encode_option_object(writer, *texture);
+            }
+            Self::SetTileTexture { index, texture } => {
+                writer.u8(63);
+                writer.u32(*index);
+                encode_option_object(writer, *texture);
+            }
+            Self::SetObjectSampler { index, sampler } => {
+                writer.u8(64);
+                writer.u32(*index);
+                encode_option_object(writer, *sampler);
+            }
+            Self::SetMeshSampler { index, sampler } => {
+                writer.u8(65);
+                writer.u32(*index);
+                encode_option_object(writer, *sampler);
+            }
+            Self::SetTileSampler { index, sampler } => {
+                writer.u8(66);
+                writer.u32(*index);
+                encode_option_object(writer, *sampler);
+            }
+            Self::SetObjectThreadgroupMemoryLength { length, index } => {
+                writer.u8(67);
+                writer.u64(*length);
+                writer.u32(*index);
+            }
+            Self::SetRenderThreadgroupMemoryLength {
+                length,
+                offset,
+                index,
+            } => {
+                writer.u8(68);
+                writer.u64(*length);
+                writer.u64(*offset);
+                writer.u32(*index);
+            }
         }
         Ok(())
     }
@@ -1059,6 +1209,66 @@ impl Command {
                 buffer: ObjectId::from_raw(reader.u32()?),
                 offset: reader.u64()?,
                 size_data_type: decode_optional_u64(reader)?,
+            },
+            55 => Self::SetObjectBuffer {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+            },
+            56 => Self::SetMeshBuffer {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+            },
+            57 => Self::SetTileBuffer {
+                index: reader.u32()?,
+                resource: decode_option_object(reader)?,
+                offset: reader.u64()?,
+            },
+            58 => Self::SetObjectBytes {
+                index: reader.u32()?,
+                data: reader.bytes()?,
+            },
+            59 => Self::SetMeshBytes {
+                index: reader.u32()?,
+                data: reader.bytes()?,
+            },
+            60 => Self::SetTileBytes {
+                index: reader.u32()?,
+                data: reader.bytes()?,
+            },
+            61 => Self::SetObjectTexture {
+                index: reader.u32()?,
+                texture: decode_option_object(reader)?,
+            },
+            62 => Self::SetMeshTexture {
+                index: reader.u32()?,
+                texture: decode_option_object(reader)?,
+            },
+            63 => Self::SetTileTexture {
+                index: reader.u32()?,
+                texture: decode_option_object(reader)?,
+            },
+            64 => Self::SetObjectSampler {
+                index: reader.u32()?,
+                sampler: decode_option_object(reader)?,
+            },
+            65 => Self::SetMeshSampler {
+                index: reader.u32()?,
+                sampler: decode_option_object(reader)?,
+            },
+            66 => Self::SetTileSampler {
+                index: reader.u32()?,
+                sampler: decode_option_object(reader)?,
+            },
+            67 => Self::SetObjectThreadgroupMemoryLength {
+                length: reader.u64()?,
+                index: reader.u32()?,
+            },
+            68 => Self::SetRenderThreadgroupMemoryLength {
+                length: reader.u64()?,
+                offset: reader.u64()?,
+                index: reader.u32()?,
             },
             value => return Err(unknown_tag("metal command", value)),
         };

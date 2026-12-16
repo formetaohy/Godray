@@ -28,8 +28,9 @@ pub use indirect::{
     PatchDrawArguments,
 };
 pub use pipeline::{
-    ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, RenderPipelineDesc, SamplerDesc,
-    StencilDesc, VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc,
+    ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, MeshPipelineDesc,
+    RenderPipelineDesc, SamplerDesc, StencilDesc, TilePipelineDesc, VertexAttributeDesc,
+    VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc,
 };
 pub use resource::{
     ArgumentTableDesc, BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
