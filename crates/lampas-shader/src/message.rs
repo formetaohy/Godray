@@ -7,6 +7,7 @@ use rspirv::spirv::{
 };
 
 use crate::error::{Error, Result};
+use crate::printf;
 use crate::reflect::ShaderStage;
 use crate::rewrite::{
     DecorationIndex, EditModule, TypeIndex, TypeNode, emit_address_spec_constant, inst,
@@ -1224,195 +1225,64 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from(read_u32(bytes, offset)) | (u64::from(read_u32(bytes, offset + 4)) << 32)
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FormatKind {
-    Signed,
-    Unsigned,
-    Octal,
-    HexLower,
-    HexUpper,
-    LongSigned,
-    LongUnsigned,
-    LongHexLower,
-    LongHexUpper,
-    FixedLower,
-    FixedUpper,
-    ExpLower,
-    ExpUpper,
-    GeneralLower,
-    GeneralUpper,
-    HexFloatLower,
-    HexFloatUpper,
-    Pointer,
-}
-
-#[derive(Clone, Copy)]
-struct Directive {
-    zero: bool,
-    width: Option<usize>,
-    precision: Option<usize>,
-    vector: Option<usize>,
-    kind: FormatKind,
-}
-
 const MAX_FIELD: usize = 4096;
 
-fn parse_digits(chars: &[char], index: &mut usize) -> Option<usize> {
-    let start = *index;
-    let mut value = 0usize;
-    while let Some(digit) = chars
-        .get(*index)
-        .and_then(|character| character.to_digit(10))
-    {
-        value = value.checked_mul(10)?.checked_add(digit as usize)?;
-        if value > MAX_FIELD {
-            return None;
+fn parse_directive(bytes: &[u8], index: &mut usize) -> Result<printf::Specifier> {
+    match printf::parse_specifier(bytes, *index, MAX_FIELD) {
+        printf::ParsedSpecifier::Valid {
+            end,
+            spec,
+            exceeded_limit,
+        } => {
+            if exceeded_limit {
+                return Err(Error::MessageFormat(
+                    "format field is above the supported limit".to_owned(),
+                ));
+            }
+            if spec.conversion == printf::Conversion::Pointer && spec.components > 1 {
+                return Err(Error::MessageFormat(
+                    "vector pointer specifiers are not supported".to_owned(),
+                ));
+            }
+            *index = end;
+            Ok(spec)
         }
-        *index += 1;
-    }
-    if *index == start { None } else { Some(value) }
-}
-
-fn parse_kind(chars: &[char], index: &mut usize) -> Result<FormatKind> {
-    let Some(&current) = chars.get(*index) else {
-        return Err(Error::MessageFormat(
+        printf::ParsedSpecifier::Incomplete { .. } => Err(Error::MessageFormat(
             "format string ends inside a specifier".to_owned(),
-        ));
-    };
-    if current == 'u' && chars.get(*index + 1) == Some(&'l') {
-        *index += 2;
-        return Ok(FormatKind::LongHexLower);
+        )),
+        printf::ParsedSpecifier::Unsupported { .. } => Err(Error::MessageFormat(
+            "unsupported format specifier".to_owned(),
+        )),
     }
-    if current == 'l' {
-        *index += 1;
-        let Some(&next) = chars.get(*index) else {
-            return Err(Error::MessageFormat(
-                "format string ends inside a length modifier".to_owned(),
-            ));
-        };
-        *index += 1;
-        return match next {
-            'u' => Ok(FormatKind::LongUnsigned),
-            'd' => Ok(FormatKind::LongSigned),
-            'x' => Ok(FormatKind::LongHexLower),
-            'X' => Ok(FormatKind::LongHexUpper),
-            _ => Err(Error::MessageFormat(format!(
-                "unsupported length specifier l{next}"
-            ))),
-        };
-    }
-    *index += 1;
-    match current {
-        'd' | 'i' => Ok(FormatKind::Signed),
-        'u' => Ok(FormatKind::Unsigned),
-        'o' => Ok(FormatKind::Octal),
-        'x' => Ok(FormatKind::HexLower),
-        'X' => Ok(FormatKind::HexUpper),
-        'f' => Ok(FormatKind::FixedLower),
-        'F' => Ok(FormatKind::FixedUpper),
-        'e' => Ok(FormatKind::ExpLower),
-        'E' => Ok(FormatKind::ExpUpper),
-        'g' => Ok(FormatKind::GeneralLower),
-        'G' => Ok(FormatKind::GeneralUpper),
-        'a' => Ok(FormatKind::HexFloatLower),
-        'A' => Ok(FormatKind::HexFloatUpper),
-        'p' => Ok(FormatKind::Pointer),
-        _ => Err(Error::MessageFormat(format!(
-            "unsupported specifier %{current}"
-        ))),
-    }
-}
-
-fn parse_directive(chars: &[char], index: &mut usize) -> Result<Directive> {
-    let zero = chars.get(*index) == Some(&'0');
-    if zero {
-        *index += 1;
-    }
-    let width = parse_digits(chars, index);
-    let precision = if chars.get(*index) == Some(&'.') {
-        *index += 1;
-        match parse_digits(chars, index) {
-            Some(value) => Some(value),
-            None => {
-                if chars
-                    .get(*index)
-                    .and_then(|character| character.to_digit(10))
-                    .is_none()
-                    && chars
-                        .get(*index)
-                        .is_some_and(|character| character.is_ascii_digit())
-                {
-                    return Err(Error::MessageFormat(
-                        "format precision is above the supported limit".to_owned(),
-                    ));
-                }
-                Some(0)
-            }
-        }
-    } else {
-        None
-    };
-    let vector = if chars.get(*index) == Some(&'v') {
-        *index += 1;
-        let Some(component) = chars.get(*index) else {
-            return Err(Error::MessageFormat(
-                "format string ends inside a vector specifier".to_owned(),
-            ));
-        };
-        let count = match component {
-            '2' => 2,
-            '3' => 3,
-            '4' => 4,
-            _ => {
-                return Err(Error::MessageFormat(format!(
-                    "unsupported vector width {component}"
-                )));
-            }
-        };
-        *index += 1;
-        Some(count)
-    } else {
-        None
-    };
-    let kind = parse_kind(chars, index)?;
-    if matches!(kind, FormatKind::Pointer) && vector.is_some() {
-        return Err(Error::MessageFormat(
-            "vector pointer specifiers are not supported".to_owned(),
-        ));
-    }
-    Ok(Directive {
-        zero,
-        width,
-        precision,
-        vector,
-        kind,
-    })
 }
 
 pub fn format_message(format: &str, arguments: &[MessageArgumentValue]) -> Result<String> {
-    let chars: Vec<char> = format.chars().collect();
+    let bytes = format.as_bytes();
     let mut out = String::new();
     let mut index = 0usize;
     let mut next_argument = 0usize;
-    while index < chars.len() {
-        let character = chars[index];
-        if character != '%' {
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            let character = format[index..]
+                .chars()
+                .next()
+                .expect("format index is on a character boundary");
             out.push(character);
-            index += 1;
+            index += character.len_utf8();
             continue;
         }
         index += 1;
-        if chars.get(index) == Some(&'%') {
+        if bytes.get(index) == Some(&b'%') {
             out.push('%');
             index += 1;
             continue;
         }
-        let directive = parse_directive(&chars, &mut index)?;
+        let spec = parse_directive(bytes, &mut index)?;
         let argument = arguments.get(next_argument).ok_or_else(|| {
             Error::MessageFormat("format string needs more arguments than were captured".to_owned())
         })?;
         next_argument += 1;
-        let expected = directive.vector.unwrap_or(1);
+        let expected = spec.components;
         if argument.values.len() != expected {
             return Err(Error::MessageFormat(format!(
                 "format expects a value of {expected} component(s), but the argument has {}",
@@ -1421,85 +1291,30 @@ pub fn format_message(format: &str, arguments: &[MessageArgumentValue]) -> Resul
         }
         let mut rendered = Vec::with_capacity(expected);
         for value in &argument.values {
-            rendered.push(format_scalar(&directive, *value)?);
+            rendered.push(format_scalar(&spec, *value)?);
         }
         out.push_str(&rendered.join(", "));
     }
     Ok(out)
 }
 
-fn format_scalar(directive: &Directive, value: ScalarValue) -> Result<String> {
-    let width = directive.width;
-    let zero = directive.zero;
-    let text = match directive.kind {
-        FormatKind::Signed | FormatKind::LongSigned => {
-            let number = signed_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let negative = number < 0;
-            let magnitude = number.unsigned_abs();
-            let mut digits = magnitude.to_string();
-            apply_integer_precision(&mut digits, directive.precision);
-            let sign = if negative { "-" } else { "" };
-            pad_number(sign, &digits, width, zero && directive.precision.is_none())
-        }
-        FormatKind::Unsigned
-        | FormatKind::LongUnsigned
-        | FormatKind::Octal
-        | FormatKind::HexLower
-        | FormatKind::HexUpper
-        | FormatKind::LongHexLower
-        | FormatKind::LongHexUpper => {
-            let number = unsigned_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let mut digits = match directive.kind {
-                FormatKind::Octal => format!("{number:o}"),
-                FormatKind::HexLower | FormatKind::LongHexLower => format!("{number:x}"),
-                FormatKind::HexUpper | FormatKind::LongHexUpper => format!("{number:X}"),
-                _ => number.to_string(),
-            };
-            apply_integer_precision(&mut digits, directive.precision);
-            pad_number("", &digits, width, zero && directive.precision.is_none())
-        }
-        FormatKind::Pointer => {
-            let number = unsigned_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let digits = format!("{number:x}");
-            pad_number("0x", &digits, width, zero)
-        }
-        FormatKind::FixedLower | FormatKind::FixedUpper => {
-            let number = float_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let precision = directive.precision.unwrap_or(6);
-            let mut text = format!("{number:.precision$}");
-            if matches!(directive.kind, FormatKind::FixedUpper) {
-                text = text.to_uppercase();
-            }
-            pad_float(text, width, zero)
-        }
-        FormatKind::ExpLower | FormatKind::ExpUpper => {
-            let number = float_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let precision = directive.precision.unwrap_or(6);
-            let uppercase = matches!(directive.kind, FormatKind::ExpUpper);
-            let text = format_exponential(number, precision, uppercase);
-            pad_float(text, width, zero)
-        }
-        FormatKind::GeneralLower | FormatKind::GeneralUpper => {
-            let number = float_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let precision = directive.precision.unwrap_or(6);
-            let uppercase = matches!(directive.kind, FormatKind::GeneralUpper);
-            let text = format_general(number, precision, uppercase);
-            pad_float(text, width, zero)
-        }
-        FormatKind::HexFloatLower | FormatKind::HexFloatUpper => {
-            let number = float_value(value).ok_or_else(|| type_mismatch(directive, value))?;
-            let uppercase = matches!(directive.kind, FormatKind::HexFloatUpper);
-            let text = format_hex_float(number, directive.precision, uppercase);
-            pad_float(text, width, zero)
-        }
-    };
-    Ok(text)
+fn format_scalar(spec: &printf::Specifier, value: ScalarValue) -> Result<String> {
+    if spec.conversion.is_float() {
+        let number = float_value(value).ok_or_else(|| type_mismatch(spec, value))?;
+        Ok(printf::format_float(spec, number))
+    } else if spec.conversion.is_signed() {
+        let number = signed_value(value).ok_or_else(|| type_mismatch(spec, value))?;
+        Ok(printf::format_signed(spec, number))
+    } else {
+        let number = unsigned_value(value).ok_or_else(|| type_mismatch(spec, value))?;
+        Ok(printf::format_unsigned(spec, number))
+    }
 }
 
-fn type_mismatch(directive: &Directive, value: ScalarValue) -> Error {
+fn type_mismatch(spec: &printf::Specifier, value: ScalarValue) -> Error {
     Error::MessageFormat(format!(
-        "format specifier requires a different argument type than {value:?} (kind {:?})",
-        directive.kind
+        "format specifier requires a different argument type than {value:?} (conversion {:?})",
+        spec.conversion
     ))
 }
 
@@ -1531,166 +1346,6 @@ fn float_value(value: ScalarValue) -> Option<f64> {
         ScalarValue::Float64(value) => Some(value),
         _ => None,
     }
-}
-
-fn apply_integer_precision(digits: &mut String, precision: Option<usize>) {
-    if let Some(precision) = precision
-        && digits.len() < precision
-    {
-        let padding = precision - digits.len();
-        *digits = format!("{}{digits}", "0".repeat(padding));
-    }
-}
-
-fn pad_number(sign: &str, digits: &str, width: Option<usize>, zero: bool) -> String {
-    let width = width.unwrap_or(0);
-    let length = sign.len() + digits.len();
-    if length >= width {
-        return format!("{sign}{digits}");
-    }
-    let padding = width - length;
-    if zero {
-        format!("{sign}{}{digits}", "0".repeat(padding))
-    } else {
-        format!("{}{sign}{digits}", " ".repeat(padding))
-    }
-}
-
-fn pad_float(text: String, width: Option<usize>, zero: bool) -> String {
-    let width = width.unwrap_or(0);
-    let length = text.len();
-    if length >= width {
-        return text;
-    }
-    let padding = width - length;
-    if zero && (text.starts_with('-') || text.starts_with('+')) {
-        let sign = &text[..1];
-        format!("{sign}{}{}", "0".repeat(padding), &text[1..])
-    } else if zero {
-        format!("{}{text}", "0".repeat(padding))
-    } else {
-        format!("{}{text}", " ".repeat(padding))
-    }
-}
-
-fn format_exponential(value: f64, precision: usize, uppercase: bool) -> String {
-    if !value.is_finite() {
-        return if uppercase {
-            value.to_string().to_uppercase()
-        } else {
-            value.to_string()
-        };
-    }
-    let raw = format!("{value:.precision$e}");
-    let Some((mantissa, exponent)) = raw.split_once('e') else {
-        return if uppercase { raw.to_uppercase() } else { raw };
-    };
-    let Ok(exponent) = exponent.parse::<i32>() else {
-        return raw;
-    };
-    let marker = if uppercase { 'E' } else { 'e' };
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}{marker}{sign}{:02}", exponent.unsigned_abs())
-}
-
-fn trim_decimal(text: String) -> String {
-    if !text.contains('.') {
-        return text;
-    }
-    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_owned()
-}
-
-fn format_general(value: f64, precision: usize, uppercase: bool) -> String {
-    if !value.is_finite() {
-        return if uppercase {
-            value.to_string().to_uppercase()
-        } else {
-            value.to_string()
-        };
-    }
-    let precision = precision.max(1);
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0".to_owned()
-        } else {
-            "0".to_owned()
-        };
-    }
-    let exponent = value.abs().log10().floor() as i32;
-    if exponent < -4 || exponent >= precision as i32 {
-        let raw = format_exponential(value, precision - 1, uppercase);
-        let (mantissa, exponent) = raw
-            .split_once(if uppercase { 'E' } else { 'e' })
-            .expect("exponential format has an exponent marker");
-        let mantissa = trim_decimal(mantissa.to_owned());
-        format!("{mantissa}{}{exponent}", if uppercase { 'E' } else { 'e' })
-    } else {
-        let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
-        let raw = format!("{value:.decimals$}");
-        trim_decimal(raw)
-    }
-}
-
-fn format_hex_float(value: f64, precision: Option<usize>, uppercase: bool) -> String {
-    if !value.is_finite() {
-        return if uppercase {
-            value.to_string().to_uppercase()
-        } else {
-            value.to_string()
-        };
-    }
-    let bits = value.to_bits();
-    let negative = (bits >> 63) != 0;
-    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1u64 << 52) - 1);
-    let (sign, mut exponent, fraction) = if exponent_bits == 0 {
-        if fraction == 0 {
-            (if negative { "-" } else { "" }, 0, 0)
-        } else {
-            let mut exponent = -1022;
-            let mut fraction = fraction;
-            while (fraction & (1u64 << 52)) == 0 {
-                fraction <<= 1;
-                exponent -= 1;
-            }
-            fraction &= (1u64 << 52) - 1;
-            (if negative { "-" } else { "" }, exponent, fraction)
-        }
-    } else {
-        (
-            if negative { "-" } else { "" },
-            exponent_bits - 1023,
-            fraction,
-        )
-    };
-    let mut digits = format!("{fraction:013x}");
-    if let Some(precision) = precision {
-        if precision < digits.len() {
-            digits.truncate(precision);
-        } else {
-            digits.push_str(&"0".repeat(precision - digits.len()));
-        }
-    } else {
-        digits = digits.trim_end_matches('0').to_owned();
-    }
-    if uppercase {
-        digits = digits.to_uppercase();
-    }
-    let prefix = if uppercase { "0X" } else { "0x" };
-    let fraction = if digits.is_empty() {
-        String::new()
-    } else {
-        format!(".{digits}")
-    };
-    let marker = if uppercase { 'P' } else { 'p' };
-    let sign_exponent = if exponent < 0 {
-        exponent = -exponent;
-        '-'
-    } else {
-        '+'
-    };
-    format!("{sign}{prefix}1{fraction}{marker}{sign_exponent}{exponent}")
 }
 
 #[cfg(test)]

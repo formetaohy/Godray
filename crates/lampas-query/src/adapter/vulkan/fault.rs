@@ -52,24 +52,7 @@ fn address_type_name(value: u32) -> &'static str {
 }
 
 pub fn abort_messages(data: &[u8]) -> Vec<&[u8]> {
-    let mut messages = Vec::new();
-    let mut offset = 0usize;
-    while let Some(header) = data.get(offset..offset + 8) {
-        let size = u64::from_le_bytes(header.try_into().expect("eight header bytes")) as usize;
-        let start = offset + 8;
-        let Some(end) = start.checked_add(size) else {
-            break;
-        };
-        let Some(payload) = data.get(start..end) else {
-            break;
-        };
-        messages.push(payload);
-        let Some(next) = end.checked_add(7) else {
-            break;
-        };
-        offset = next & !7;
-    }
-    messages
+    lampas_shader::abort::messages(data)
 }
 
 fn address_line(out: &mut String, prefix: &str, index: usize, address: &FaultAddress) {
@@ -156,10 +139,11 @@ fn event_text(out: &mut String, index: usize, event: &DeviceFaultEvent) {
         }
     }
     for (position, message) in abort_messages(&event.abort_message).iter().enumerate() {
+        let text = lampas_shader::abort::format(message);
         out.push_str(&format!(
             "abort-message fault={index} index={position} bytes={} text={}\n",
             message.len(),
-            quote(&String::from_utf8_lossy(message))
+            quote(&text)
         ));
     }
     for (position, frame) in event.call_stack.frames.iter().enumerate() {
@@ -287,6 +271,43 @@ mod tests {
         assert_eq!(
             fault_text(&Capture::blank(GraphicsApi::Vulkan)),
             "faults 0\n"
+        );
+    }
+
+    #[test]
+    fn fault_text_decodes_printf_style_abort_messages() {
+        let mut payload = b"bad index: %u at %f".to_vec();
+        payload.push(0);
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        payload.extend_from_slice(&7u32.to_le_bytes());
+        payload.extend_from_slice(&2.5f32.to_bits().to_le_bytes());
+        let mut data = Vec::new();
+        data.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        data.extend_from_slice(&payload);
+        while !data.len().is_multiple_of(8) {
+            data.push(0);
+        }
+        data.extend_from_slice(&4u64.to_le_bytes());
+        data.extend_from_slice(b"done");
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.device_faults.push(DeviceFaultEvent {
+            query: QUERY_KHR_DEBUG_INFO,
+            result: 0,
+            abort_message: data,
+            ..Default::default()
+        });
+        let text = fault_text(&capture);
+        assert!(
+            text.contains(
+                "abort-message fault=0 index=0 bytes=28 text=\"bad index: 7 at 2.500000\""
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("abort-message fault=0 index=1 bytes=4 text=done"),
+            "{text}"
         );
     }
 }

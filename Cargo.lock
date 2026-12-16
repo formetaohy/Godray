@@ -744,6 +744,7 @@ dependencies = [
  "lampas-metal",
  "lampas-model",
  "lampas-replay",
+ "lampas-shader",
  "thiserror",
 ]
 

@@ -569,7 +569,16 @@ fn probe_extension_properties(
         unsafe { get_properties2(physical_device, (&raw mut properties).cast()) };
         record_extension_properties(physical_device, (&raw mut push).cast::<c_void>());
     }
-    crate::instrumentation::fetch_metrics(physical_device);
+    if unsafe {
+        crate::translate::device_extension_supported(
+            instance.get_instance_proc_addr,
+            instance.instance,
+            physical_device,
+            c"VK_ARM_shader_instrumentation",
+        )
+    } {
+        crate::instrumentation::fetch_metrics(physical_device);
+    }
 }
 
 fn record_identity_chain(physical_device: vk::PhysicalDevice, chain: *mut c_void) {
