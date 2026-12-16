@@ -53,6 +53,9 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
             structure.instances.len(),
             triangle_count(structure),
         );
+        if let Some(source) = structure.source {
+            let _ = writeln!(out, "source {}@{}", source.id.raw(), source.offset);
+        }
         for (index, geometry) in structure.geometries.iter().enumerate() {
             match geometry {
                 Geometry::Triangles(triangles) => {

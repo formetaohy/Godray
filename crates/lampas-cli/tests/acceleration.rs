@@ -242,6 +242,162 @@ fn write_direct3d_capture(path: &Path) {
 }
 
 #[test]
+fn direct3d_acceleration_tracks_update_builds_and_source() {
+    let dir = TempDir::new("d3d12-update");
+    let capture = dir.path().join("capture.lcap");
+    let vertex = id(1);
+    let blas = id(4);
+    let queue = id(10);
+    let records = vec![
+        md::Record::Resource {
+            id: vertex,
+            created: 1,
+            resource: buffer(36, 0),
+        },
+        md::Record::Resource {
+            id: blas,
+            created: 1,
+            resource: buffer(1024, md::RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE),
+        },
+        md::Record::BufferAddress {
+            resource: blas,
+            address: 0x5000,
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: md::BufferAddress {
+                                resource: blas,
+                                offset: 0,
+                            },
+                            inputs: md::AccelerationStructureInputs::BottomLevel {
+                                flags: 1,
+                                descs_layout: 0,
+                                geometries: vec![md::AccelerationStructureGeometry::Triangles {
+                                    flags: 1,
+                                    triangles: md::TrianglesGeometry {
+                                        transform: None,
+                                        index_format: 0,
+                                        vertex_format: 6,
+                                        index_count: 0,
+                                        vertex_count: 3,
+                                        index_buffer: None,
+                                        vertex_buffer: Some(md::BufferStride {
+                                            address: md::BufferAddress {
+                                                resource: vertex,
+                                                offset: 0,
+                                            },
+                                            stride: 12,
+                                        }),
+                                    },
+                                }],
+                            },
+                            source: None,
+                            scratch: None,
+                            postbuild: Vec::new(),
+                        },
+                    },
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: md::BufferAddress {
+                                resource: blas,
+                                offset: 0,
+                            },
+                            inputs: md::AccelerationStructureInputs::BottomLevel {
+                                flags: 33,
+                                descs_layout: 0,
+                                geometries: vec![md::AccelerationStructureGeometry::Triangles {
+                                    flags: 1,
+                                    triangles: md::TrianglesGeometry {
+                                        transform: None,
+                                        index_format: 0,
+                                        vertex_format: 6,
+                                        index_count: 0,
+                                        vertex_count: 3,
+                                        index_buffer: None,
+                                        vertex_buffer: Some(md::BufferStride {
+                                            address: md::BufferAddress {
+                                                resource: vertex,
+                                                offset: 0,
+                                            },
+                                            stride: 12,
+                                        }),
+                                    },
+                                }],
+                            },
+                            source: Some(md::BufferAddress {
+                                resource: blas,
+                                offset: 0,
+                            }),
+                            scratch: None,
+                            postbuild: Vec::new(),
+                        },
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: vertex,
+            data: floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("acceleration {quoted_capture} --frame 1"));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(
+        reply.text.starts_with("frame 1 structures 2\n"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("structure 4 offset 0 kind bottom flags 1 event 1"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("structure 4 offset 0 kind bottom flags 33 event 2"),
+        "{}",
+        reply.text
+    );
+    assert!(reply.text.contains("source 4@0\n"), "{}", reply.text);
+    let first = run_command(format!("acceleration {quoted_capture} --frame 1 --event 1"));
+    assert_eq!(first.code, 0, "{}", first.text);
+    assert!(
+        first.text.starts_with("frame 1 structures 1\n"),
+        "{}",
+        first.text
+    );
+    assert!(!first.text.contains("source 4@0"), "{}", first.text);
+    let second = run_command(format!("acceleration {quoted_capture} --frame 1 --event 2"));
+    assert_eq!(second.code, 0, "{}", second.text);
+    assert!(second.text.contains("event 2"), "{}", second.text);
+    assert!(second.text.contains("source 4@0"), "{}", second.text);
+}
+
+#[test]
 fn direct3d_acceleration_reports_structures_instances_and_exports_obj() {
     let dir = TempDir::new("d3d12");
     let capture = dir.path().join("capture.lcap");

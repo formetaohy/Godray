@@ -253,6 +253,7 @@ fn structure_input(
         flags: build.flags,
         geometries,
         instances,
+        source: build.source.map(|id| StructureKey { id, offset: 0 }),
     })
 }
 
@@ -325,7 +326,7 @@ fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
         }
     }
     let builds = event_builds(capture, frame)?;
-    let mut structures: BTreeMap<StructureKey, StructureInput> = BTreeMap::new();
+    let mut structures: BTreeMap<StructureKey, Vec<StructureInput>> = BTreeMap::new();
     for event in &frame.events {
         let Some(command) = event.command else {
             continue;
@@ -335,10 +336,10 @@ fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
         };
         for build in batch {
             let structure = structure_input(capture, event.id.raw(), build)?;
-            structures.insert(structure.key, structure);
+            structures.entry(structure.key).or_default().push(structure);
         }
     }
-    input.structures = structures.into_values().collect();
+    input.structures = structures.into_values().flatten().collect();
     Ok(input)
 }
 

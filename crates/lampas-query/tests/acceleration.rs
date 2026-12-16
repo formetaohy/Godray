@@ -101,6 +101,7 @@ fn decodes_indexed_triangles_with_range_semantics_and_transform() {
                 indirect: false,
             })],
             instances: None,
+            source: None,
         }],
         address_space: Vec::new(),
         references: BTreeMap::new(),
@@ -173,6 +174,7 @@ fn decodes_two_component_and_normalized_vertex_formats() {
                 }),
             ],
             instances: None,
+            source: None,
         }],
         ..Input::default()
     };
@@ -229,6 +231,7 @@ fn decodes_aabbs_with_stride_and_offset() {
                 indirect: false,
             })],
             instances: None,
+            source: None,
         }],
         ..Input::default()
     };
@@ -301,6 +304,7 @@ fn decodes_direct_and_reference_resolved_instances() {
                 array_of_pointers: false,
                 indirect: false,
             }),
+            source: None,
         }],
         address_space: vec![AddressRange {
             base: 0x2000,
@@ -378,6 +382,7 @@ fn decodes_instance_pointer_arrays_and_offset_instances() {
                 array_of_pointers: true,
                 indirect: false,
             }),
+            source: None,
         }],
         address_space: vec![AddressRange {
             base: 0x5000,
@@ -406,6 +411,65 @@ fn decodes_instance_pointer_arrays_and_offset_instances() {
 }
 
 #[test]
+fn decodes_update_builds_and_selects_latest_structure() {
+    let mut contents = BTreeMap::new();
+    contents.insert(
+        id(1),
+        floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    );
+    let geometry = |first_vertex: u32| {
+        GeometryInput::Triangles(TriangleGeometryInput {
+            flags: 1,
+            vertex: Some(BufferStride {
+                buffer: id(1),
+                offset: 0,
+                stride: 12,
+            }),
+            vertex_format: PixelFormat::R32G32B32Sfloat,
+            index: None,
+            transform: None,
+            primitive_count: 1,
+            primitive_offset: 0,
+            first_vertex,
+            transform_offset: 0,
+            indirect: false,
+        })
+    };
+    let input = Input {
+        structures: vec![
+            StructureInput {
+                event: 1,
+                key: key(5, 0),
+                kind: StructureKind::BottomLevel,
+                flags: 1,
+                geometries: vec![geometry(0)],
+                instances: None,
+                source: None,
+            },
+            StructureInput {
+                event: 2,
+                key: key(5, 0),
+                kind: StructureKind::BottomLevel,
+                flags: 33,
+                geometries: vec![geometry(0)],
+                instances: None,
+                source: Some(key(5, 0)),
+            },
+        ],
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    assert_eq!(scene.structures.len(), 2);
+    assert_eq!(scene.structures[0].event, 1);
+    assert_eq!(scene.structures[0].source, None);
+    assert_eq!(scene.structures[1].event, 2);
+    assert_eq!(scene.structures[1].source, Some(key(5, 0)));
+    let latest = scene.structure(key(5, 0)).unwrap();
+    assert_eq!(latest.event, 2);
+    assert_eq!(latest.flags, 33);
+}
+
+#[test]
 fn reports_missing_content_bounds_stride_and_format_errors() {
     let base = Input {
         structures: vec![StructureInput {
@@ -430,6 +494,7 @@ fn reports_missing_content_bounds_stride_and_format_errors() {
                 indirect: false,
             })],
             instances: None,
+            source: None,
         }],
         ..Input::default()
     };

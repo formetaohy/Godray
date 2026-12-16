@@ -112,6 +112,10 @@ fn structure_input(
     key: StructureKey,
     build: &md::AccelerationStructureBuild,
 ) -> Result<StructureInput, Error> {
+    let source = build.source.map(|address| StructureKey {
+        id: address.resource,
+        offset: address.offset,
+    });
     match &build.inputs {
         md::AccelerationStructureInputs::TopLevel {
             flags,
@@ -142,6 +146,7 @@ fn structure_input(
                     array_of_pointers: *descs_layout == ELEMENTS_LAYOUT_ARRAY_OF_POINTERS,
                     indirect: false,
                 }),
+                source,
             })
         }
         md::AccelerationStructureInputs::BottomLevel {
@@ -158,6 +163,7 @@ fn structure_input(
                 flags: *flags,
                 geometries: converted,
                 instances: None,
+                source,
             })
         }
     }
@@ -183,7 +189,7 @@ fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
     let Some(entry) = capture.frames.get(&frame) else {
         return Ok(input);
     };
-    let mut structures: BTreeMap<StructureKey, StructureInput> = BTreeMap::new();
+    let mut structures: BTreeMap<StructureKey, Vec<StructureInput>> = BTreeMap::new();
     for (index, command) in entry.commands().enumerate() {
         let md::Command::BuildRaytracingAccelerationStructure { build } = command else {
             continue;
@@ -200,9 +206,12 @@ fn scene_input(capture: &Capture, frame: u32) -> Result<Input, Error> {
         let event = u32::try_from(index + 1).map_err(|_| {
             Error::AccelerationQuery(lampas_query::acceleration::Error::OffsetOverflow)
         })?;
-        structures.insert(key, structure_input(event, key, build)?);
+        structures
+            .entry(key)
+            .or_default()
+            .push(structure_input(event, key, build)?);
     }
-    input.structures = structures.into_values().collect();
+    input.structures = structures.into_values().flatten().collect();
     Ok(input)
 }
 

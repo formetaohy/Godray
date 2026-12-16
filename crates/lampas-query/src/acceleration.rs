@@ -123,6 +123,7 @@ pub struct StructureInput {
     pub flags: u32,
     pub geometries: Vec<GeometryInput>,
     pub instances: Option<InstancesInput>,
+    pub source: Option<StructureKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +234,7 @@ pub struct Structure {
     pub flags: u32,
     pub geometries: Vec<Geometry>,
     pub instances: Vec<Instance>,
+    pub source: Option<StructureKey>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -245,6 +247,7 @@ impl Scene {
     pub fn structure(&self, key: StructureKey) -> Option<&Structure> {
         self.structures
             .iter()
+            .rev()
             .find(|structure| structure.key == key)
     }
 }
@@ -485,6 +488,7 @@ impl<C: Contents> Decoder<'_, C> {
             flags: input.flags,
             geometries,
             instances,
+            source: input.source,
         })
     }
 

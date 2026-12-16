@@ -10,6 +10,8 @@ mod capture;
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
+mod dxc;
+#[cfg(windows)]
 mod export;
 #[cfg(windows)]
 mod multisample;

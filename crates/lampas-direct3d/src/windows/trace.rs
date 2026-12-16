@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use lampas_core::ObjectId;
 use lampas_model::direct3d as md;
 use lampas_shader::dxbc::trace as dxbc_trace;
-use lampas_shader::trace::{Invocation, Trace, TraceStage, decode_records};
+use lampas_shader::trace::{Invocation, Trace, TracePoint, TraceStage, decode_records};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -14,6 +14,14 @@ fn windows_error(message: impl Into<String>) -> Error {
     Error::Windows(message.into())
 }
 
+pub(super) struct TracedShader {
+    pub bytecode: Vec<u8>,
+    pub points: Vec<TracePoint>,
+    pub uav_slot: u32,
+    pub buffer_bytes: u64,
+    pub counter_offset: Option<u64>,
+}
+
 pub(super) struct TracePlan {
     pub event: u32,
     pub stage: TraceStage,
@@ -21,38 +29,8 @@ pub(super) struct TracePlan {
     pub root_signature: ObjectId,
     pub invocation: Invocation,
     pub capacity: u32,
-    pub instrumented: dxbc_trace::Instrumented,
+    pub instrumented: TracedShader,
     pub root_parameter: u32,
-}
-
-fn container_chunks(code: &[u8]) -> Option<Vec<[u8; 4]>> {
-    if code.len() < 32 || &code[..4] != b"DXBC" {
-        return None;
-    }
-    let count = u32::from_le_bytes(code[28..32].try_into().ok()?) as usize;
-    if count == 0 || count > 64 {
-        return None;
-    }
-    let mut chunks = Vec::with_capacity(count);
-    for index in 0..count {
-        let offset =
-            u32::from_le_bytes(code.get(32 + index * 4..36 + index * 4)?.try_into().ok()?) as usize;
-        let fourcc = code.get(offset..offset.checked_add(4)?)?;
-        chunks.push([fourcc[0], fourcc[1], fourcc[2], fourcc[3]]);
-    }
-    Some(chunks)
-}
-
-fn reject_dxil(bytecode: &[u8], stage: TraceStage) -> Result<(), Error> {
-    if let Some(chunks) = container_chunks(bytecode)
-        && chunks.iter().any(|chunk| chunk == b"DXIL")
-    {
-        return Err(windows_error(format!(
-            "Direct3D 12 {} shader trace requires DXBC shaders; DXIL instrumentation is not available",
-            stage.name()
-        )));
-    }
-    Ok(())
 }
 
 fn supports_dxbc_stage(stage: TraceStage) -> bool {
@@ -256,7 +234,6 @@ pub(super) fn plan_trace(
             pipeline: pipeline.raw(),
         })?;
     let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc)?;
-    reject_dxil(&bytecode, stage)?;
     let root = capture
         .root_signatures
         .get(&root_signature)
@@ -270,10 +247,34 @@ pub(super) fn plan_trace(
         )));
     }
     let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
-    let instrumented = dxbc_trace::instrument_reserved(&bytecode, invocation, capacity, occupied)
-        .map_err(|error| {
-        windows_error(format!("Direct3D 12 shader trace instrumentation: {error}"))
-    })?;
+    let instrumented = if lampas_shader::dxil::is_dxil_container(&bytecode) {
+        let ir = super::dxc::disassemble_ir(&bytecode).map_err(windows_error)?;
+        let instrumented =
+            lampas_shader::dxil::trace::instrument(&ir, invocation, capacity, occupied).map_err(
+                |error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")),
+            )?;
+        let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+        TracedShader {
+            bytecode: assembled,
+            points: instrumented.points,
+            uav_slot: instrumented.uav_slot,
+            buffer_bytes: instrumented.buffer_bytes,
+            counter_offset: Some(instrumented.counter_offset),
+        }
+    } else {
+        let instrumented =
+            dxbc_trace::instrument_reserved(&bytecode, invocation, capacity, occupied).map_err(
+                |error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")),
+            )?;
+        TracedShader {
+            bytecode: instrumented.bytecode,
+            points: instrumented.points,
+            uav_slot: instrumented.uav_slot,
+            buffer_bytes: (u64::from(capacity) + 1)
+                * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES),
+            counter_offset: None,
+        }
+    };
     Ok(TracePlan {
         event,
         stage,

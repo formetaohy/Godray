@@ -3673,7 +3673,7 @@ fn prepare_trace(
         }
         _ => unreachable!("traced pipeline kind matches its trace stage"),
     };
-    let size = (u64::from(plan.capacity) + 1) * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES);
+    let size = plan.instrumented.buffer_bytes;
     let properties = resource::heap_properties(md::HeapType::Default);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -3714,7 +3714,17 @@ fn prepare_trace(
     let length = usize::try_from(size).map_err(|_| {
         Error::Windows("Direct3D 12 trace buffer size does not fit this host".to_owned())
     })?;
-    map_write(&upload, &vec![0xffu8; length])?;
+    let mut initial = vec![0xffu8; length];
+    if let Some(offset) = plan.instrumented.counter_offset {
+        let start = usize::try_from(offset).map_err(|_| {
+            Error::Windows("Direct3D 12 trace counter offset does not fit this host".to_owned())
+        })?;
+        let counter = initial.get_mut(start..start + 4).ok_or_else(|| {
+            Error::Windows("Direct3D 12 trace counter lies outside the trace buffer".to_owned())
+        })?;
+        counter.fill(0);
+    }
+    map_write(&upload, &initial)?;
     state.trace = Some(TraceState {
         event: plan.event,
         compute,

@@ -68,6 +68,10 @@ pub enum Error {
     DxbcMalformed(&'static str),
     #[error("dxbc instrumentation cannot handle {0}")]
     DxbcUnsupported(String),
+    #[error("dxil module text is malformed: {0}")]
+    DxilMalformed(&'static str),
+    #[error("dxil instrumentation cannot handle {0}")]
+    DxilUnsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

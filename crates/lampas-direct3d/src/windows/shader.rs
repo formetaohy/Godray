@@ -41,6 +41,9 @@ pub fn disassemble_dxil(code: &[u8]) -> Result<String, String> {
     if code.is_empty() {
         return Err("Direct3D 12 shader bytecode is empty".to_owned());
     }
+    if lampas_shader::dxil::is_dxil_container(code) {
+        return super::dxc::disassemble_ir(code);
+    }
     let function = disassemble_function()?;
     let mut blob: *mut c_void = std::ptr::null_mut();
     let result = unsafe {
