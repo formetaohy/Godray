@@ -2468,29 +2468,16 @@ pub fn timing_text(capture: &Capture, frame: u32) -> String {
 }
 
 pub fn profile_text(profile: &Profile) -> String {
-    use std::fmt::Write as _;
-    let mut out = format!("profile frame {}\n", profile.frame);
-    for phase in &profile.phases {
-        let _ = writeln!(
-            out,
-            "phase {} {}",
-            phase.name,
-            crate::adapter::format::duration(phase.nanos)
-        );
-    }
-    let _ = writeln!(
-        out,
-        "total {}",
-        crate::adapter::format::duration(profile.total_nanos)
-    );
-    let _ = writeln!(out, "commands {}", profile.commands);
-    let _ = writeln!(out, "resources {}", profile.resources);
-    let _ = writeln!(out, "submissions {}", profile.submissions);
-    if let Some(validation) = &profile.validation {
-        let _ = writeln!(out, "validation errors {}", validation.errors);
-        for message in &validation.messages {
-            let _ = writeln!(out, "validation {message}");
-        }
-    }
-    out
+    crate::adapter::query_report::replay_profile_text(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|report| (report.errors, report.messages.as_slice())),
+    )
 }

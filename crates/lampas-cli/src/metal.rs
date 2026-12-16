@@ -488,13 +488,57 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            if event.is_some() {
-                return Err(metal_error("Metal replay does not support --event yet"));
-            }
             let content_overrides = crate::parse_content_files(content)?;
             let mut data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(*frame)?;
             data.check_replayable(index)?;
+            let boundary = match event {
+                Some(event) => {
+                    let count = data
+                        .frames
+                        .get(&index)
+                        .map(|entry| entry.commands.len() as u32)
+                        .unwrap_or(0);
+                    if *event == 0 || *event > count {
+                        return Err(Error::MissingEvent {
+                            path: capture.clone(),
+                            event: *event,
+                        });
+                    }
+                    if !edit.is_empty() {
+                        return Err(Error::Metal(FileError::InvalidOverride(
+                            "content edits by event cannot be combined with a replay boundary"
+                                .to_owned(),
+                        )));
+                    }
+                    Some(*event)
+                }
+                None => None,
+            };
+            let target = match image {
+                Some(id) => {
+                    let resource = ObjectId::from_raw(*id);
+                    if !data.resources.contains_key(&resource) {
+                        return Err(Error::MissingResource {
+                            path: capture.clone(),
+                            resource: *id,
+                        });
+                    }
+                    Some(resource)
+                }
+                None => match boundary {
+                    Some(event) => lampas_query::adapter::metal::event_image(&data, index, event)?
+                        .or_else(|| data.presented_image(index)),
+                    None if out.is_some() => data.presented_image(index),
+                    None => None,
+                },
+            };
+            if out.is_some() && target.is_none() {
+                return Err(match boundary {
+                    Some(event) => Error::MissingEventTarget { event },
+                    None => Error::NoPresentedImage(capture.clone()),
+                });
+            }
             let mut override_lines = Vec::new();
             for spec in shader {
                 let (id, path) =
@@ -523,9 +567,17 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                     id.raw()
                 ));
             }
-            let compare = !*skip_compare && override_lines.is_empty();
-            let target = image.map(ObjectId::from_raw);
-            let output = lampas_metal::replay(&data, index, compare, *validate, target)?;
+            let compare = boundary.is_none() && !*skip_compare && override_lines.is_empty();
+            let output = lampas_metal::replay(
+                &data,
+                index,
+                &lampas_metal::ReplayOptions {
+                    compare,
+                    validate: *validate,
+                    boundary,
+                    target,
+                },
+            )?;
             if let Some(path) = out.as_ref() {
                 let rendered = output.image.as_ref().ok_or_else(|| {
                     metal_error(
@@ -546,13 +598,27 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
                 }
             }
             let comparison = &output.comparison;
-            let mut text = format!(
-                "replay {}\napi Metal\nframe {index}\nresources {}\nbytes {}\n",
-                capture.display(),
-                comparison.resources,
-                comparison.bytes
-            );
-            if *skip_compare {
+            let mut text = format!("replay {}\napi Metal\nframe {index}\n", capture.display());
+            if let Some(event) = boundary {
+                text.push_str(&format!("boundary {event}\n"));
+            }
+            if let (Some(image), Some(target)) = (&output.image, output.target) {
+                text.push_str(&format!(
+                    "image {} {}x{} {} {}\n",
+                    target.raw(),
+                    image.width,
+                    image.height,
+                    image.format.name(),
+                    image.aspect.name()
+                ));
+            }
+            text.push_str(&format!(
+                "resources {}\nbytes {}\n",
+                comparison.resources, comparison.bytes
+            ));
+            if boundary.is_some() {
+                text.push_str("compare notApplicable boundary\n");
+            } else if *skip_compare {
                 text.push_str("compare skipped\n");
             } else if !override_lines.is_empty() {
                 text.push_str("compare skipped\n");
@@ -570,6 +636,9 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             for line in &override_lines {
                 text.push_str(line);
+            }
+            if let Some(path) = out {
+                text.push_str(&format!("output {}\n", path.display()));
             }
             for warning in &comparison.warnings {
                 text.push_str(&format!("warning {warning}\n"));
@@ -722,7 +791,28 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             let _ = data.select_frame(*frame)?;
             Ok(Some(lampas_query::adapter::metal::timing_text()))
         }
-        Command::Profile { capture, .. } => unsupported_if_metal(capture, "profile"),
+        Command::Profile {
+            capture,
+            validate,
+            frame,
+        } => {
+            if !is_metal(capture)? {
+                return Ok(None);
+            }
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(*frame)?;
+            let profile = lampas_metal::profile(&data, index, *validate)?;
+            let text = lampas_query::adapter::metal::profile_text(&profile);
+            if let Some(validation) = &profile.validation
+                && validation.errors > 0
+            {
+                return Err(Error::MetalValidation {
+                    count: validation.errors,
+                    messages: validation.messages.join("\n"),
+                });
+            }
+            Ok(Some(text))
+        }
         Command::ShaderTrace { capture, .. } => unsupported_if_metal(capture, "shader-trace"),
         Command::Acceleration {
             capture,

@@ -516,6 +516,7 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
 }
 
 struct MetalState {
+    render_pass_active: bool,
     render_targets: Vec<Option<ObjectId>>,
     depth_target: Option<ObjectId>,
     stencil_target: Option<ObjectId>,
@@ -601,6 +602,7 @@ fn metal_state(
         });
     }
     let mut state = MetalState {
+        render_pass_active: false,
         render_targets: Vec::new(),
         depth_target: None,
         stencil_target: None,
@@ -626,6 +628,7 @@ fn metal_state(
     for command in commands.iter().take(event as usize) {
         match command {
             md::Command::BeginRenderPass(desc) => {
+                state.render_pass_active = true;
                 state.render_targets = desc
                     .color_attachments
                     .iter()
@@ -654,6 +657,7 @@ fn metal_state(
                 state.refresh_argument_buffers();
             }
             md::Command::BeginCompute => {
+                state.render_pass_active = false;
                 state.compute_pipeline = None;
                 state.compute_buffers.clear();
                 state.compute_bytes.clear();
@@ -661,10 +665,16 @@ fn metal_state(
                 state.refresh_argument_buffers();
             }
             md::Command::BeginBlit => {
+                state.render_pass_active = false;
                 state.compute_argument = None;
                 state.refresh_argument_buffers();
             }
-            md::Command::BeginAccelerationStructure => {}
+            md::Command::BeginAccelerationStructure => {
+                state.render_pass_active = false;
+            }
+            md::Command::EndEncoding => {
+                state.render_pass_active = false;
+            }
             md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
             md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
             md::Command::SetDepthStencilState(value) => state.depth_stencil_state = *value,
@@ -727,6 +737,21 @@ fn metal_state(
         }
     }
     Ok((state, commands[event as usize - 1]))
+}
+
+pub fn event_image(capture: &Capture, frame: u32, event: u32) -> Result<Option<ObjectId>, Error> {
+    let (state, _) = metal_state(capture, frame, event)?;
+    if !state.render_pass_active {
+        return Ok(None);
+    }
+    Ok(state
+        .render_targets
+        .iter()
+        .flatten()
+        .next()
+        .copied()
+        .or(state.depth_target)
+        .or(state.stencil_target))
 }
 
 pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
@@ -963,7 +988,16 @@ pub fn history_text(
     crate::adapter::history::populate_unprobed(&mut history, events_limit);
     let mut out = crate::adapter::query_report::history_text(&history);
     if validate {
-        let output = lampas_metal::replay(capture, frame, false, true, None)?;
+        let output = lampas_metal::replay(
+            capture,
+            frame,
+            &lampas_metal::ReplayOptions {
+                compare: false,
+                validate: true,
+                boundary: None,
+                target: None,
+            },
+        )?;
         if let Some(validation) = output.comparison.validation {
             use std::fmt::Write as _;
             let _ = writeln!(out, "validation errors {}", validation.errors);
@@ -1763,4 +1797,19 @@ pub fn submissions_text(capture: &Capture, frame: u32) -> String {
 
 pub fn timing_text() -> String {
     crate::adapter::query_report::timing_text(None)
+}
+
+pub fn profile_text(profile: &lampas_metal::Profile) -> String {
+    crate::adapter::query_report::replay_profile_text(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|report| (report.errors, report.messages.as_slice())),
+    )
 }

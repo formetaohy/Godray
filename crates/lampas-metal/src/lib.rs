@@ -103,26 +103,67 @@ pub struct ReplayOutput {
     pub target: Option<ObjectId>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayOptions {
+    pub compare: bool,
+    pub validate: bool,
+    pub boundary: Option<u32>,
+    pub target: Option<ObjectId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfilePhase {
+    pub name: &'static str,
+    pub nanos: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub frame: u32,
+    pub phases: Vec<ProfilePhase>,
+    pub commands: usize,
+    pub resources: usize,
+    pub submissions: usize,
+    pub total_nanos: u64,
+    pub validation: Option<ValidationReport>,
+}
+
 #[cfg(target_os = "macos")]
 pub fn replay(
     capture: &file::Capture,
     frame: u32,
-    compare: bool,
-    validate: bool,
-    target: Option<ObjectId>,
+    options: &ReplayOptions,
 ) -> Result<ReplayOutput, file::Error> {
-    runtime::replay(capture, frame, compare, validate, target)
+    runtime::replay(capture, frame, options)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn replay(
     _capture: &file::Capture,
     _frame: u32,
-    _compare: bool,
-    _validate: bool,
-    _target: Option<ObjectId>,
+    _options: &ReplayOptions,
 ) -> Result<ReplayOutput, file::Error> {
     Err(file::Error::Metal(
         "Metal replay is only available on macOS".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub fn profile(
+    capture: &file::Capture,
+    frame: u32,
+    validate: bool,
+) -> Result<Profile, file::Error> {
+    runtime::profile(capture, frame, validate)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn profile(
+    _capture: &file::Capture,
+    _frame: u32,
+    _validate: bool,
+) -> Result<Profile, file::Error> {
+    Err(file::Error::Metal(
+        "Metal profile is only available on macOS".to_owned(),
     ))
 }

@@ -800,6 +800,58 @@ fn metal_acceleration_structure_capture_validates_and_rejects_corruption() {
 }
 
 #[test]
+fn metal_mtl4_acceleration_commands_validate_inside_compute_encoder() {
+    let dir = TempDir::new("mtl4-acceleration");
+    let path = dir.path().join("metal.lcap");
+    let mut records = acceleration_records();
+    if let Some(md::Record::Commands { commands, .. }) = records
+        .iter_mut()
+        .find(|record| matches!(record, md::Record::Commands { .. }))
+    {
+        commands[0] = md::Command::BeginCompute;
+        commands.insert(
+            2,
+            md::Command::WriteCompactedAccelerationStructureSize {
+                acceleration_structure: id(4),
+                buffer: id(3),
+                offset: 16,
+                size_data_type: None,
+            },
+        );
+        commands.insert(
+            3,
+            md::Command::CopyAccelerationStructure {
+                source: id(4),
+                destination: id(5),
+            },
+        );
+    }
+    records.insert(
+        6,
+        md::Record::Resource {
+            id: id(5),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "compact".to_owned(),
+                kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                    size: 512,
+                    descriptor: None,
+                }),
+            },
+        },
+    );
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let frame = &capture.frames[&1];
+    assert_eq!(frame.commands.first(), Some(&md::Command::BeginCompute));
+    assert!(matches!(
+        frame.commands.get(2),
+        Some(md::Command::WriteCompactedAccelerationStructureSize { .. })
+    ));
+    assert!(file::summary(&capture).contains("frame 1 commands 5"));
+}
+
+#[test]
 fn metal_capture_validates_indirect_command_buffers() {
     let dir = TempDir::new("indirect");
     let path = dir.path().join("capture.lcap");

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
@@ -36,7 +37,9 @@ use objc2_metal::{
 
 use crate::file;
 use crate::layout;
-use crate::{Comparison, ReplayImage, ReplayOutput, ValidationReport};
+use crate::{
+    Comparison, Profile, ProfilePhase, ReplayImage, ReplayOptions, ReplayOutput, ValidationReport,
+};
 
 const ALIGNMENT: u64 = 256;
 
@@ -467,6 +470,17 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetStencilFrontBackReferenceValue { .. }
             | md::Command::SetVisibilityResultMode { .. }
             | md::Command::SetThreadgroupMemoryLength { .. }
+    )
+}
+
+fn is_acceleration_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::BuildAccelerationStructure { .. }
+            | md::Command::RefitAccelerationStructure { .. }
+            | md::Command::CopyAccelerationStructure { .. }
+            | md::Command::CopyAndCompactAccelerationStructure { .. }
+            | md::Command::WriteCompactedAccelerationStructureSize { .. }
     )
 }
 
@@ -2594,7 +2608,20 @@ impl Replay {
         capture: &file::Capture,
         frame: u32,
         commands: &[md::Command],
+        boundary: Option<u32>,
     ) -> Result<(), file::Error> {
+        let limit = match boundary {
+            Some(event) => {
+                if event == 0 || event as usize > commands.len() {
+                    return Err(file::Error::InvalidOverride(format!(
+                        "event {event} does not exist in frame {frame} with {} event(s)",
+                        commands.len()
+                    )));
+                }
+                event as usize
+            }
+            None => commands.len(),
+        };
         let mut edits_by_event: BTreeMap<u32, Vec<(ObjectId, &[u8])>> = BTreeMap::new();
         for ((edit_frame, event, resource), data) in &capture.event_edits {
             if *edit_frame != frame {
@@ -2632,7 +2659,7 @@ impl Replay {
         let mut current: Option<ReplayEncoder> = None;
         let mut context: Option<(EncoderKind, Vec<md::Command>, usize)> = None;
         let mut dirty = false;
-        for (index, command) in commands.iter().enumerate() {
+        for (index, command) in commands[..limit].iter().enumerate() {
             let event = index as u32 + 1;
             if let Some(edits) = edits_by_event.get(&event) {
                 if let Some(encoder) = current.take() {
@@ -2702,9 +2729,10 @@ impl Replay {
                         return Err(metal("Metal replay saw a nested encoder"));
                     }
                     let end_index = encoder_end(index);
-                    let preserve_store = edit_indices
-                        .iter()
-                        .any(|candidate| *candidate > index && *candidate <= end_index);
+                    let preserve_store = boundary.is_some()
+                        || edit_indices
+                            .iter()
+                            .any(|candidate| *candidate > index && *candidate <= end_index);
                     let descriptor = self.render_pass_descriptor(pass, false, preserve_store)?;
                     let encoder = command_buffer
                         .renderCommandEncoderWithDescriptor(&descriptor)
@@ -2769,6 +2797,31 @@ impl Replay {
                     continue;
                 }
                 _ => {}
+            }
+            if matches!(current, Some(ReplayEncoder::Compute(_)))
+                && is_acceleration_command(command)
+            {
+                if let Some(encoder) = current.take() {
+                    encoder.end();
+                }
+                let acceleration = command_buffer
+                    .accelerationStructureCommandEncoder()
+                    .ok_or_else(|| {
+                        metal("Metal replay could not create an acceleration structure encoder")
+                    })?;
+                self.apply_command(&ReplayEncoder::Acceleration(acceleration.clone()), command)?;
+                acceleration.endEncoding();
+                let encoder = command_buffer
+                    .computeCommandEncoder()
+                    .ok_or_else(|| metal("Metal replay could not resume a compute encoder"))?;
+                if let Some((_, history, _)) = context.as_ref() {
+                    for setup in history {
+                        self.apply_command(&ReplayEncoder::Compute(encoder.clone()), setup)?;
+                    }
+                }
+                current = Some(ReplayEncoder::Compute(encoder));
+                dirty = true;
+                continue;
             }
             let Some(encoder) = current.as_ref() else {
                 return Err(metal("Metal replay saw a command outside an encoder"));
@@ -2866,10 +2919,18 @@ impl Replay {
 pub fn replay(
     capture: &file::Capture,
     frame: u32,
-    compare: bool,
-    validate: bool,
-    target: Option<ObjectId>,
+    options: &ReplayOptions,
 ) -> Result<ReplayOutput, file::Error> {
+    if options.boundary.is_some()
+        && capture
+            .event_edits
+            .keys()
+            .any(|(edit_frame, _, _)| *edit_frame == frame)
+    {
+        return Err(file::Error::InvalidOverride(
+            "content edits by event cannot be combined with a replay boundary".to_owned(),
+        ));
+    }
     capture.check_replayable(frame)?;
     let frame_data = capture
         .frames
@@ -2878,7 +2939,7 @@ pub fn replay(
     let replay = Replay::create(capture)?;
     replay.upload(capture, frame)?;
     replay.apply_indirect_commands(capture, frame)?;
-    replay.execute(capture, frame, &frame_data.commands)?;
+    replay.execute(capture, frame, &frame_data.commands, options.boundary)?;
     let mut comparison = Comparison {
         resources: 0,
         bytes: 0,
@@ -2888,7 +2949,7 @@ pub fn replay(
         validation: None,
         warnings: capture.warnings.clone(),
     };
-    if compare {
+    if options.compare && options.boundary.is_none() {
         for ((content_frame, resource, stage), expected) in &capture.contents {
             if *content_frame != frame || *stage != ContentStage::End {
                 continue;
@@ -2911,13 +2972,13 @@ pub fn replay(
         }
         comparison.identical = comparison.differing == 0 && comparison.resources > 0;
     }
-    if validate {
+    if options.validate {
         comparison.validation = Some(ValidationReport {
             messages: Vec::new(),
             errors: 0,
         });
     }
-    let image_target = target.or_else(|| capture.presented_image(frame));
+    let image_target = options.target.or_else(|| capture.presented_image(frame));
     let image = match image_target {
         Some(id) => replay.read_image(capture, id).map_err(metal)?,
         None => None,
@@ -2926,5 +2987,61 @@ pub fn replay(
         comparison,
         image,
         target: image_target,
+    })
+}
+
+pub fn profile(
+    capture: &file::Capture,
+    frame: u32,
+    validate: bool,
+) -> Result<Profile, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let total = Instant::now();
+    let phase = Instant::now();
+    let replay = Replay::create(capture)?;
+    let create_nanos = phase.elapsed().as_nanos() as u64;
+    let phase = Instant::now();
+    replay.upload(capture, frame)?;
+    let upload_nanos = phase.elapsed().as_nanos() as u64;
+    let phase = Instant::now();
+    replay.apply_indirect_commands(capture, frame)?;
+    let indirect_nanos = phase.elapsed().as_nanos() as u64;
+    let phase = Instant::now();
+    replay.execute(capture, frame, &frame_data.commands, None)?;
+    let replay_nanos = phase.elapsed().as_nanos() as u64;
+    let total_nanos = total.elapsed().as_nanos() as u64;
+    let validation = validate.then(|| ValidationReport {
+        messages: Vec::new(),
+        errors: 0,
+    });
+    Ok(Profile {
+        frame,
+        phases: vec![
+            ProfilePhase {
+                name: "create",
+                nanos: create_nanos,
+            },
+            ProfilePhase {
+                name: "upload",
+                nanos: upload_nanos,
+            },
+            ProfilePhase {
+                name: "indirect",
+                nanos: indirect_nanos,
+            },
+            ProfilePhase {
+                name: "replay",
+                nanos: replay_nanos,
+            },
+        ],
+        commands: frame_data.commands.len(),
+        resources: capture.resources.len(),
+        submissions: 1,
+        total_nanos,
+        validation,
     })
 }

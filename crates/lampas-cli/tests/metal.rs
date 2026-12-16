@@ -724,7 +724,48 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
     assert!(draw.text.contains("pipeline 5"), "{}", draw.text);
     let event = run_command(format!("replay {quoted_capture} --event 4"));
     assert_eq!(event.code, 1);
-    assert!(event.text.contains("does not support --event"));
+    assert!(
+        !event.text.contains("does not support --event"),
+        "{}",
+        event.text
+    );
+    if !cfg!(target_os = "macos") {
+        assert!(
+            event.text.contains("only available on macOS"),
+            "{}",
+            event.text
+        );
+    }
+    let missing_event = run_command(format!("replay {quoted_capture} --event 0"));
+    assert_eq!(missing_event.code, 1);
+    assert!(
+        missing_event.text.contains("has no event 0"),
+        "{}",
+        missing_event.text
+    );
+    let missing_image = run_command(format!("replay {quoted_capture} --image 99"));
+    assert_eq!(missing_image.code, 1);
+    assert!(
+        missing_image.text.contains("has no resource 99"),
+        "{}",
+        missing_image.text
+    );
+    let bad_profile = run_command(format!("profile {quoted_capture} --frame 9"));
+    assert_eq!(bad_profile.code, 1);
+    assert!(
+        bad_profile.text.contains("frame 9 is missing"),
+        "{}",
+        bad_profile.text
+    );
+    if !cfg!(target_os = "macos") {
+        let profile = run_command(format!("profile {quoted_capture} --frame 1"));
+        assert_eq!(profile.code, 1);
+        assert!(
+            profile.text.contains("only available on macOS"),
+            "{}",
+            profile.text
+        );
+    }
     let bad = dir.path().join("bad.raw");
     std::fs::write(&bad, vec![0u8; 7]).unwrap();
     let override_content = run_command(format!(
@@ -761,6 +802,18 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
     );
     let edit = dir.path().join("edit.raw");
     std::fs::write(&edit, vec![2u8; 8]).unwrap();
+    let boundary_edit = run_command(format!(
+        "replay {quoted_capture} --event 4 --edit 1:1={}",
+        quoted(&edit)
+    ));
+    assert_eq!(boundary_edit.code, 1, "{}", boundary_edit.text);
+    assert!(
+        boundary_edit
+            .text
+            .contains("content edits by event cannot be combined with a replay boundary"),
+        "{}",
+        boundary_edit.text
+    );
     let override_edit = run_command(format!(
         "replay {quoted_capture} --edit 9:1={}",
         quoted(&edit)

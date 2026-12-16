@@ -8,4 +8,4 @@ mod state;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
 
-pub use replay::replay;
+pub use replay::{profile, replay};

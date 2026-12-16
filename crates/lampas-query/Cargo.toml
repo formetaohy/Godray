@@ -16,5 +16,8 @@ lampas-model = { workspace = true }
 lampas-replay = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+lampas-format = { workspace = true }
+
 [lints]
 workspace = true

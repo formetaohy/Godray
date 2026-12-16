@@ -4,7 +4,33 @@ use crate::geometry;
 use crate::{DrawReport, History, PipelineInfo, SubmissionInfo, TimingInfo, Usage};
 use lampas_image::ImageAspect;
 
-use crate::adapter::format::{decimal, flag, quote, short};
+use crate::adapter::format::{decimal, duration, flag, quote, short};
+
+pub(crate) fn replay_profile_text(
+    frame: u32,
+    phases: impl IntoIterator<Item = (&'static str, u64)>,
+    total_nanos: u64,
+    commands: usize,
+    resources: usize,
+    submissions: usize,
+    validation: Option<(usize, &[String])>,
+) -> String {
+    let mut out = format!("profile frame {frame}\n");
+    for (name, nanos) in phases {
+        let _ = writeln!(out, "phase {name} {}", duration(nanos));
+    }
+    let _ = writeln!(out, "total {}", duration(total_nanos));
+    let _ = writeln!(out, "commands {commands}");
+    let _ = writeln!(out, "resources {resources}");
+    let _ = writeln!(out, "submissions {submissions}");
+    if let Some((errors, messages)) = validation {
+        let _ = writeln!(out, "validation errors {errors}");
+        for message in messages {
+            let _ = writeln!(out, "validation {message}");
+        }
+    }
+    out
+}
 
 pub(crate) fn usage_text(usage: &Usage) -> String {
     let name = if usage.resource.name.is_empty() {

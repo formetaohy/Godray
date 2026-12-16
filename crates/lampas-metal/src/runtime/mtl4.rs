@@ -1767,41 +1767,56 @@ fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
         encoder,
         "buildAccelerationStructure:descriptor:scratchBuffer:",
         sel!(buildAccelerationStructure:descriptor:scratchBuffer:),
-        replacement_mtl4_blocked_acceleration as *const () as usize,
+        replacement_mtl4_build_acceleration as *const () as usize,
     );
     let _ = hook::install_optional(
         encoder,
         "refitAccelerationStructure:descriptor:destination:scratchBuffer:",
         sel!(refitAccelerationStructure:descriptor:destination:scratchBuffer:),
-        replacement_mtl4_blocked_refit_acceleration as *const () as usize,
+        replacement_mtl4_refit_acceleration as *const () as usize,
     );
     let _ = hook::install_optional(
         encoder,
         "refitAccelerationStructure:descriptor:destination:scratchBuffer:options:",
         sel!(refitAccelerationStructure:descriptor:destination:scratchBuffer:options:),
-        replacement_mtl4_blocked_refit_acceleration_options as *const () as usize,
+        replacement_mtl4_refit_acceleration_options as *const () as usize,
     );
     let _ = hook::install_optional(
         encoder,
         "copyAccelerationStructure:toAccelerationStructure:",
         sel!(copyAccelerationStructure:toAccelerationStructure:),
-        replacement_mtl4_blocked_acceleration_copy as *const () as usize,
+        replacement_mtl4_acceleration_copy as *const () as usize,
     );
     let _ = hook::install_optional(
         encoder,
         "writeCompactedAccelerationStructureSize:toBuffer:",
         sel!(writeCompactedAccelerationStructureSize:toBuffer:),
-        replacement_mtl4_blocked_acceleration_size as *const () as usize,
+        replacement_mtl4_acceleration_size as *const () as usize,
     );
     let _ = hook::install_optional(
         encoder,
         "copyAndCompactAccelerationStructure:toAccelerationStructure:",
         sel!(copyAndCompactAccelerationStructure:toAccelerationStructure:),
-        replacement_mtl4_blocked_acceleration_copy as *const () as usize,
+        replacement_mtl4_acceleration_copy as *const () as usize,
     );
 }
 
-unsafe extern "C-unwind" fn replacement_mtl4_blocked_acceleration(
+fn required_mtl4_buffer_range(
+    capturer: &mut Capturer,
+    range: MTL4BufferRange,
+    label: &str,
+) -> Option<(ObjectId, u64)> {
+    match metadata::resolve_mtl4_buffer_range(capturer, range, label) {
+        Ok(Some(slice)) => Some((slice.buffer, slice.offset)),
+        Ok(None) => {
+            capturer.note_blocker(format!("Metal 4 {label} address is null"));
+            None
+        }
+        Err(()) => None,
+    }
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_build_acceleration(
     this: *mut AnyObject,
     sel: Sel,
     acceleration_structure: *mut AnyObject,
@@ -1828,15 +1843,39 @@ unsafe extern "C-unwind" fn replacement_mtl4_blocked_acceleration(
             scratch_buffer,
         )
     };
-    state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal 4 acceleration structure commands are not captured yet, so the capture is marked unsupported"
-                .to_owned(),
+    hook::with_encoder(this, |capturer, owner| {
+        let Some(destination) = hook::resource_option(
+            capturer,
+            acceleration_structure,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some((scratch, scratch_offset)) =
+            required_mtl4_buffer_range(capturer, scratch_buffer, "scratch buffer")
+        else {
+            return;
+        };
+        let Some(descriptor) =
+            metadata::mtl4_acceleration_structure_descriptor(capturer, descriptor)
+        else {
+            return;
+        };
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::BuildAccelerationStructure {
+                destination,
+                descriptor,
+                scratch_buffer: scratch,
+                scratch_offset,
+            },
         );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_mtl4_blocked_refit_acceleration(
+unsafe extern "C-unwind" fn replacement_mtl4_refit_acceleration(
     this: *mut AnyObject,
     sel: Sel,
     source: *mut AnyObject,
@@ -1857,15 +1896,10 @@ unsafe extern "C-unwind" fn replacement_mtl4_blocked_refit_acceleration(
         )
     );
     unsafe { call(this, sel, source, descriptor, destination, scratch_buffer) };
-    state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal 4 acceleration structure commands are not captured yet, so the capture is marked unsupported"
-                .to_owned(),
-        );
-    });
+    record_mtl4_refit(this, source, descriptor, destination, scratch_buffer, None);
 }
 
-unsafe extern "C-unwind" fn replacement_mtl4_blocked_refit_acceleration_options(
+unsafe extern "C-unwind" fn replacement_mtl4_refit_acceleration_options(
     this: *mut AnyObject,
     sel: Sel,
     source: *mut AnyObject,
@@ -1898,44 +1932,122 @@ unsafe extern "C-unwind" fn replacement_mtl4_blocked_refit_acceleration_options(
             options,
         )
     };
-    state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal 4 acceleration structure commands are not captured yet, so the capture is marked unsupported"
-                .to_owned(),
+    record_mtl4_refit(
+        this,
+        source,
+        descriptor,
+        destination,
+        scratch_buffer,
+        Some(options as u64),
+    );
+}
+
+fn record_mtl4_refit(
+    this: *mut AnyObject,
+    source: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    destination: *mut AnyObject,
+    scratch_buffer: MTL4BufferRange,
+    options: Option<u64>,
+) {
+    hook::with_encoder(this, |capturer, owner| {
+        let Some(source) = hook::resource_option(
+            capturer,
+            source,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let destination = match hook::nullable_resource(
+            capturer,
+            destination,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) {
+            Ok(destination) => destination,
+            Err(()) => return,
+        };
+        let scratch =
+            match metadata::resolve_mtl4_buffer_range(capturer, scratch_buffer, "scratch buffer") {
+                Ok(scratch) => scratch,
+                Err(()) => return,
+            };
+        let Some(descriptor) =
+            metadata::mtl4_acceleration_structure_descriptor(capturer, descriptor)
+        else {
+            return;
+        };
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::RefitAccelerationStructure {
+                source,
+                descriptor,
+                destination,
+                scratch_buffer: scratch.map(|slice| slice.buffer),
+                scratch_offset: scratch.map_or(0, |slice| slice.offset),
+                options,
+            },
         );
     });
 }
 
-unsafe extern "C-unwind" fn replacement_mtl4_blocked_acceleration_copy(
+unsafe extern "C-unwind" fn replacement_mtl4_acceleration_copy(
     this: *mut AnyObject,
     sel: Sel,
     source: *mut AnyObject,
     destination: *mut AnyObject,
 ) {
-    if sel == sel!(copyAccelerationStructure:toAccelerationStructure:) {
-        let call = orig!(
-            "copyAccelerationStructure:toAccelerationStructure:",
-            this,
-            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
-        );
-        unsafe { call(this, sel, source, destination) };
-    } else {
+    let compact = sel != sel!(copyAccelerationStructure:toAccelerationStructure:);
+    if compact {
         let call = orig!(
             "copyAndCompactAccelerationStructure:toAccelerationStructure:",
             this,
             unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
         );
         unsafe { call(this, sel, source, destination) };
-    }
-    state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal 4 acceleration structure commands are not captured yet, so the capture is marked unsupported"
-                .to_owned(),
+    } else {
+        let call = orig!(
+            "copyAccelerationStructure:toAccelerationStructure:",
+            this,
+            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
         );
+        unsafe { call(this, sel, source, destination) };
+    }
+    hook::with_encoder(this, |capturer, owner| {
+        let Some(source) = hook::resource_option(
+            capturer,
+            source,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some(destination) = hook::resource_option(
+            capturer,
+            destination,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let command = if compact {
+            md::Command::CopyAndCompactAccelerationStructure {
+                source,
+                destination,
+            }
+        } else {
+            md::Command::CopyAccelerationStructure {
+                source,
+                destination,
+            }
+        };
+        hook::push_encoder_command(capturer, owner, command);
     });
 }
 
-unsafe extern "C-unwind" fn replacement_mtl4_blocked_acceleration_size(
+unsafe extern "C-unwind" fn replacement_mtl4_acceleration_size(
     this: *mut AnyObject,
     sel: Sel,
     acceleration_structure: *mut AnyObject,
@@ -1947,10 +2059,29 @@ unsafe extern "C-unwind" fn replacement_mtl4_blocked_acceleration_size(
         unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, MTL4BufferRange)
     );
     unsafe { call(this, sel, acceleration_structure, buffer) };
-    state::observe(|capturer| {
-        capturer.note_blocker(
-            "Metal 4 acceleration structure commands are not captured yet, so the capture is marked unsupported"
-                .to_owned(),
+    hook::with_encoder(this, |capturer, owner| {
+        let Some(acceleration_structure) = hook::resource_option(
+            capturer,
+            acceleration_structure,
+            ObjectKind::AccelerationStructure,
+            "acceleration structure",
+        ) else {
+            return;
+        };
+        let Some((buffer, offset)) =
+            required_mtl4_buffer_range(capturer, buffer, "compacted size buffer")
+        else {
+            return;
+        };
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::WriteCompactedAccelerationStructureSize {
+                acceleration_structure,
+                buffer,
+                offset,
+                size_data_type: None,
+            },
         );
     });
 }
