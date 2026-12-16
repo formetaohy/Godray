@@ -351,24 +351,33 @@ impl ModuleText {
 
     fn entry_stage(&self, entry: &EntryPoint) -> Result<Option<TraceStage>> {
         let fields = self.entry_fields(entry.node)?;
-        let Some(properties) = fields.get(4).and_then(|token| reference_id(token)) else {
-            return Ok(None);
-        };
-        let operands = tuple_operands(self.node(properties)?)?;
-        let mut index = 0;
-        while index + 1 < operands.len() {
-            let Some(tag) = parse_tagged_u32(&operands[index]) else {
-                index += 1;
-                continue;
-            };
-            if tag == 8 {
-                let kind = parse_tagged_u32(&operands[index + 1])
-                    .ok_or(Error::DxilMalformed("shader kind value"))?;
-                return Ok(shader_kind_stage(kind));
+        if let Some(properties) = fields.get(4).and_then(|token| reference_id(token)) {
+            let operands = tuple_operands(self.node(properties)?)?;
+            let mut index = 0;
+            while index + 1 < operands.len() {
+                let Some(tag) = parse_tagged_u32(&operands[index]) else {
+                    index += 1;
+                    continue;
+                };
+                if tag == 8 {
+                    let kind = parse_tagged_u32(&operands[index + 1])
+                        .ok_or(Error::DxilMalformed("shader kind value"))?;
+                    return Ok(shader_kind_stage(kind));
+                }
+                index += 2;
             }
-            index += 2;
         }
-        Ok(None)
+        Ok(match self.profile_name().as_deref() {
+            Some("ps") => Some(TraceStage::Fragment),
+            Some("vs") => Some(TraceStage::Vertex),
+            Some("gs") => Some(TraceStage::Geometry),
+            Some("hs") => Some(TraceStage::TessellationControl),
+            Some("ds") => Some(TraceStage::TessellationEvaluation),
+            Some("cs") => Some(TraceStage::Compute),
+            Some("ms") => Some(TraceStage::Mesh),
+            Some("as") => Some(TraceStage::Task),
+            _ => None,
+        })
     }
 
     fn library_entry(&self, export: &str, stage: TraceStage) -> Result<EntryPoint> {
@@ -654,16 +663,27 @@ impl ModuleText {
         let (major, minor) = self.shader_model();
         let binding = major > 6 || (major == 6 && minor >= 6);
         let resource_id = if library {
-            let resources = self
-                .named_value("dx.resources")
-                .ok_or(Error::DxilMalformed(
-                    "DXIL library has no dx.resources metadata",
-                ))?;
-            let entries = tuple_operands(resources)?;
-            entries
-                .first()
-                .and_then(|token| reference_id(token))
-                .ok_or(Error::DxilMalformed("DXIL library has no resource table"))?
+            match self.named_value("dx.resources") {
+                Some(resources) => {
+                    let entries = tuple_operands(resources)?;
+                    entries
+                        .first()
+                        .and_then(|token| reference_id(token))
+                        .ok_or(Error::DxilMalformed("DXIL library has no resource table"))?
+                }
+                None => {
+                    let id = self.add_node("!{null, null, null, null}".to_owned());
+                    for node in self.entry_node_ids()? {
+                        let fields = self.entry_fields(node)?;
+                        if fields.first().is_some_and(|field| field.trim() == "null") {
+                            self.set_entry_field(node, 3, format!("!{id}"))?;
+                            break;
+                        }
+                    }
+                    self.set_named("dx.resources", format!("!{{!{id}}}"));
+                    id
+                }
+            }
         } else {
             let fields = self.entry_fields(entry_node)?;
             match fields.get(3).and_then(|token| reference_id(token)) {
@@ -883,6 +903,20 @@ impl ModuleText {
         if major > 6 || (major == 6 && minor >= 7) {
             required |= 1u64 << 33;
         }
+        self.ensure_entry_flags(entry_node, required)?;
+        if self.is_library() {
+            for node in self.entry_node_ids()? {
+                let fields = self.entry_fields(node)?;
+                if fields.first().is_some_and(|field| field.trim() == "null") {
+                    self.ensure_entry_flags(node, required)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_entry_flags(&mut self, entry_node: u32, required: u64) -> Result<()> {
         let fields = self.entry_fields(entry_node)?;
         let properties = fields.get(4).cloned().unwrap_or_else(|| "null".to_owned());
         if properties == "null" {
@@ -1820,6 +1854,7 @@ fn shader_kind_stage(kind: u32) -> Option<TraceStage> {
         12 => TraceStage::Callable,
         13 => TraceStage::Mesh,
         14 => TraceStage::Task,
+        15 => TraceStage::Compute,
         _ => return None,
     })
 }
@@ -2484,6 +2519,60 @@ attributes #0 = { nounwind readnone }
         assert!(miss.points.is_empty());
         assert!(!miss.ir.contains("dx.op.bufferStore"));
         assert!(!miss.ir.contains("dx.op.atomicBinOp"));
+    }
+
+    const NODE_IR: &str = r#"target datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+target triple = "dxil-ms-dx"
+
+define void @node_main() {
+  %1 = call i32 @dx.op.threadId.i32(i32 93, i32 0)
+  %2 = add i32 %1, 3
+  ret void
+}
+
+declare i32 @dx.op.threadId.i32(i32, i32) #0
+
+attributes #0 = { nounwind readnone }
+
+!dx.version = !{!0}
+!dx.shaderModel = !{!1}
+!dx.entryPoints = !{!2, !3}
+!0 = !{i32 1, i32 8}
+!1 = !{!"lib", i32 6, i32 8}
+!2 = !{null, !"", null, null, null}
+!3 = !{void ()* @node_main, !"node_main", null, null, !4}
+!4 = !{i32 8, i32 15, i32 4, !5}
+!5 = !{i32 1, i32 1, i32 1}
+"#;
+
+    #[test]
+    fn instruments_work_graph_node_export_as_compute_without_resources() {
+        let exports = library_exports(NODE_IR).expect("node exports");
+        assert_eq!(
+            exports,
+            vec![LibraryExport {
+                name: "node_main".to_owned(),
+                stage: TraceStage::Compute,
+            }]
+        );
+        let result = instrument_library(
+            NODE_IR,
+            "node_main",
+            Invocation::Compute { x: 1, y: 0, z: 0 },
+            8,
+            0,
+        )
+        .expect("instrumented node shader");
+        assert!(result.ir.contains("!dx.resources = !{!"));
+        assert!(
+            result
+                .ir
+                .contains("@lampas.trace = external constant %dx.types.Handle")
+        );
+        assert!(result.ir.contains("%tr.gc0 = icmp eq i32 %tr.gtx, 1"));
+        assert_eq!(result.ir.matches("i64 8589934608").count(), 2);
+        assert_eq!(result.points.len(), 2);
+        assert_eq!(result.points[1].instruction, "%2 = add i32 %1, 3");
     }
 
     #[test]

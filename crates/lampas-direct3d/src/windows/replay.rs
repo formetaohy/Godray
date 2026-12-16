@@ -428,6 +428,14 @@ enum TraceBinding {
         state_object: ID3D12StateObject,
         _keep_alive: Vec<ID3D12StateObject>,
     },
+    WorkGraph {
+        _state_object: ID3D12StateObject,
+        _keep_alive: Vec<ID3D12StateObject>,
+    },
+    GenericProgram {
+        program_identifier: [u64; 4],
+        _keep_alive: Vec<ID3D12StateObject>,
+    },
 }
 
 struct TraceState {
@@ -1516,6 +1524,24 @@ fn object_shader_identifier(object: &ID3D12StateObject, name: &str) -> Result<Ve
     Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 32) }.to_vec())
 }
 
+fn state_object_program_identifier(
+    object: &ID3D12StateObject,
+    name: &str,
+) -> Result<Vec<u8>, Error> {
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    let wide_name = windows::core::PCWSTR(wide.as_ptr());
+    let properties: ID3D12StateObjectProperties1 = object.cast().map_err(|error| {
+        Error::Windows(format!("state object has no program properties: {error}"))
+    })?;
+    let identifier = unsafe { properties.GetProgramIdentifier(wide_name) };
+    let mut data = Vec::with_capacity(32);
+    for word in identifier.OpaqueData {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    Ok(data)
+}
+
 fn replay_identifier(
     state: &ReplayState,
     state_object: ObjectId,
@@ -1523,25 +1549,9 @@ fn replay_identifier(
     name: &str,
 ) -> Result<Vec<u8>, Error> {
     let object = state.state_object(state_object)?;
-    let mut wide: Vec<u16> = name.encode_utf16().collect();
-    wide.push(0);
-    let wide_name = windows::core::PCWSTR(wide.as_ptr());
     match kind {
         md::IdentifierKind::Shader => object_shader_identifier(object, name),
-        md::IdentifierKind::Program => {
-            let properties: ID3D12StateObjectProperties1 = object.cast().map_err(|error| {
-                Error::Windows(format!(
-                    "replay state object {} has no program properties: {error}",
-                    state_object.raw()
-                ))
-            })?;
-            let identifier = unsafe { properties.GetProgramIdentifier(wide_name) };
-            let mut data = Vec::with_capacity(32);
-            for word in identifier.OpaqueData {
-                data.extend_from_slice(&word.to_le_bytes());
-            }
-            Ok(data)
-        }
+        md::IdentifierKind::Program => state_object_program_identifier(object, name),
     }
 }
 
@@ -3624,6 +3634,34 @@ fn apply_trace(
                 list.SetComputeRootUnorderedAccessView(trace.root_parameter, address);
             }
         }
+        TraceBinding::WorkGraph { .. } => unsafe {
+            list.SetComputeRootSignature(&trace.root_signature);
+            apply_compute_root_arguments(list, &state.compute.root_arguments);
+            list.SetComputeRootUnorderedAccessView(trace.root_parameter, address);
+        },
+        TraceBinding::GenericProgram {
+            program_identifier, ..
+        } => {
+            let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
+            })?;
+            let native = D3D12_SET_PROGRAM_DESC {
+                Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
+                Anonymous: D3D12_SET_PROGRAM_DESC_0 {
+                    GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                        ProgramIdentifier: D3D12_PROGRAM_IDENTIFIER {
+                            OpaqueData: *program_identifier,
+                        },
+                    },
+                },
+            };
+            unsafe {
+                list10.SetProgram(&native);
+                list.SetGraphicsRootSignature(&trace.root_signature);
+                apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+                list.SetGraphicsRootUnorderedAccessView(trace.root_parameter, address);
+            }
+        }
     }
     Ok(())
 }
@@ -3851,6 +3889,48 @@ impl TracedStateObjectBuilder<'_> {
     }
 }
 
+fn build_traced_state_object(
+    state: &ReplayState,
+    capture: &Capture,
+    state_object: ObjectId,
+    patches: &BTreeMap<ObjectId, d3d_trace::StateObjectPatch>,
+    root_blob: &[u8],
+    root_node_mask: u32,
+) -> Result<
+    (
+        ID3D12StateObject,
+        ID3D12RootSignature,
+        Vec<ID3D12StateObject>,
+    ),
+    Error,
+> {
+    let root_signature =
+        d3d_trace::create_root_signature_from_blob(&state.device, root_node_mask, root_blob)?;
+    let root_reference = patches.values().find_map(|patch| match &patch.root {
+        Some(d3d_trace::RootSignaturePatch::Reference { root_signature }) => Some(*root_signature),
+        _ => None,
+    });
+    let affected = affected_state_objects(capture, patches);
+    let mut builder = TracedStateObjectBuilder {
+        state,
+        capture,
+        patches,
+        affected,
+        traced_root: root_reference.map(|id| (id, Interface::as_raw(&root_signature))),
+        cache: BTreeMap::new(),
+    };
+    builder.build(state_object, 0)?;
+    let bound = builder.cache.get(&state_object).cloned().ok_or_else(|| {
+        Error::Windows(format!(
+            "Direct3D 12 traced state object {} was not created",
+            state_object.raw()
+        ))
+    })?;
+    let keep_alive = std::mem::take(&mut builder.cache).into_values().collect();
+    drop(builder);
+    Ok((bound, root_signature, keep_alive))
+}
+
 fn prepare_trace(
     state: &mut ReplayState,
     capture: &Capture,
@@ -4074,38 +4154,15 @@ fn prepare_trace(
             root_parameter,
             captured_identifier,
         } => {
-            let root_signature = d3d_trace::create_root_signature_from_blob(
-                &state.device,
-                *root_node_mask,
-                root_blob,
-            )?;
-            let root_reference = patches.values().find_map(|patch| match &patch.root {
-                Some(d3d_trace::RootSignaturePatch::Reference { root_signature }) => {
-                    Some(*root_signature)
-                }
-                _ => None,
-            });
-            let affected = affected_state_objects(capture, patches);
-            let mut builder = TracedStateObjectBuilder {
+            let (bound, root_signature, keep_alive) = build_traced_state_object(
                 state,
                 capture,
+                *state_object,
                 patches,
-                affected,
-                traced_root: root_reference.map(|id| (id, Interface::as_raw(&root_signature))),
-                cache: BTreeMap::new(),
-            };
-            builder.build(*state_object, 0)?;
-            let (bound, traced_identifier) = {
-                let target = builder.cache.get(state_object).ok_or_else(|| {
-                    Error::Windows(format!(
-                        "Direct3D 12 traced state object {} was not created",
-                        state_object.raw()
-                    ))
-                })?;
-                (target.clone(), object_shader_identifier(target, export)?)
-            };
-            let keep_alive = std::mem::take(&mut builder.cache).into_values().collect();
-            drop(builder);
+                root_blob,
+                *root_node_mask,
+            )?;
+            let traced_identifier = object_shader_identifier(&bound, export)?;
             state
                 .relocation
                 .redirect_identifier(captured_identifier, &traced_identifier)?;
@@ -4114,6 +4171,73 @@ fn prepare_trace(
                 root_signature,
                 TraceBinding::Raytracing {
                     state_object: bound,
+                    _keep_alive: keep_alive,
+                },
+            )
+        }
+        d3d_trace::TraceTarget::WorkGraph {
+            state_object,
+            program_name,
+            captured_program_identifier,
+            patches,
+            root_blob,
+            root_node_mask,
+            root_parameter,
+        } => {
+            let (bound, root_signature, keep_alive) = build_traced_state_object(
+                state,
+                capture,
+                *state_object,
+                patches,
+                root_blob,
+                *root_node_mask,
+            )?;
+            let traced_identifier = state_object_program_identifier(&bound, program_name)?;
+            state
+                .relocation
+                .redirect_identifier(captured_program_identifier, &traced_identifier)?;
+            (
+                *root_parameter,
+                root_signature,
+                TraceBinding::WorkGraph {
+                    _state_object: bound,
+                    _keep_alive: keep_alive,
+                },
+            )
+        }
+        d3d_trace::TraceTarget::GenericProgram {
+            state_object,
+            program_name,
+            captured_program_identifier,
+            patches,
+            root_blob,
+            root_node_mask,
+            root_parameter,
+        } => {
+            let (bound, root_signature, keep_alive) = build_traced_state_object(
+                state,
+                capture,
+                *state_object,
+                patches,
+                root_blob,
+                *root_node_mask,
+            )?;
+            let traced_identifier = state_object_program_identifier(&bound, program_name)?;
+            state
+                .relocation
+                .redirect_identifier(captured_program_identifier, &traced_identifier)?;
+            let program_identifier: [u64; 4] = std::array::from_fn(|index| {
+                u64::from_le_bytes(
+                    traced_identifier[index * 8..(index + 1) * 8]
+                        .try_into()
+                        .expect("thirty-two byte program identifier"),
+                )
+            });
+            (
+                *root_parameter,
+                root_signature,
+                TraceBinding::GenericProgram {
+                    program_identifier,
                     _keep_alive: keep_alive,
                 },
             )

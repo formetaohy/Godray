@@ -48,6 +48,24 @@ pub(super) enum TraceTarget {
         root_parameter: u32,
         captured_identifier: Vec<u8>,
     },
+    WorkGraph {
+        state_object: ObjectId,
+        program_name: String,
+        captured_program_identifier: Vec<u8>,
+        patches: BTreeMap<ObjectId, StateObjectPatch>,
+        root_blob: Vec<u8>,
+        root_node_mask: u32,
+        root_parameter: u32,
+    },
+    GenericProgram {
+        state_object: ObjectId,
+        program_name: String,
+        captured_program_identifier: Vec<u8>,
+        patches: BTreeMap<ObjectId, StateObjectPatch>,
+        root_blob: Vec<u8>,
+        root_node_mask: u32,
+        root_parameter: u32,
+    },
 }
 
 #[derive(Default)]
@@ -157,13 +175,54 @@ fn pipeline_bytecode(
     Ok(bytecode.to_vec())
 }
 
+enum ShaderBinding {
+    Pipeline {
+        pipeline: ObjectId,
+        root_signature: ObjectId,
+    },
+    GenericProgram {
+        state_object: ObjectId,
+        program_name: String,
+        program_identifier: md::ProgramIdentifier,
+    },
+}
+
+fn program_identifier_bytes(identifier: &md::ProgramIdentifier) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    for word in identifier.opaque_data {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+fn find_captured_program(
+    capture: &crate::file::Capture,
+    identifier: &md::ProgramIdentifier,
+) -> Result<(ObjectId, String, Vec<u8>), Error> {
+    let bytes = program_identifier_bytes(identifier);
+    capture
+        .state_object_identifiers
+        .iter()
+        .find_map(|((state_object, kind, name), data)| {
+            (*kind == md::IdentifierKind::Program && data.as_slice() == bytes.as_slice())
+                .then(|| (*state_object, name.clone(), data.clone()))
+        })
+        .ok_or_else(|| {
+            windows_error(
+                "Direct3D 12 SetProgram used a program identifier that was not recorded by capture",
+            )
+        })
+}
+
 fn scan_binding(
+    capture: &crate::file::Capture,
     commands: &[&md::Command],
     index: usize,
     stage: TraceStage,
-) -> Result<(ObjectId, ObjectId), Error> {
+) -> Result<ShaderBinding, Error> {
     let mut pipeline = None;
     let mut state_object = None;
+    let mut program = None;
     let mut graphics_root = None;
     let mut compute_root = None;
     for command in &commands[..index] {
@@ -171,16 +230,24 @@ fn scan_binding(
             md::Command::SetPipelineState { pipeline: value } => {
                 pipeline = *value;
                 state_object = None;
+                program = None;
             }
             md::Command::SetStateObject {
                 state_object: value,
             } => {
                 pipeline = None;
                 state_object = *value;
+                program = None;
+            }
+            md::Command::SetProgram {
+                program: md::SetProgram::GenericPipeline { program_identifier },
+            } => {
+                program = Some(*program_identifier);
             }
             md::Command::ClearState { pipeline: value } => {
                 pipeline = *value;
                 state_object = None;
+                program = None;
                 graphics_root = None;
                 compute_root = None;
             }
@@ -193,10 +260,28 @@ fn scan_binding(
             _ => {}
         }
     }
-    if state_object.is_some() {
+    if let Some(identifier) = program {
+        let (program_state_object, program_name, _) = find_captured_program(capture, &identifier)?;
+        if let Some(bound_state_object) = state_object
+            && program_state_object != bound_state_object
+        {
+            return Err(windows_error(format!(
+                "Direct3D 12 generic program {:?} belongs to state object {}, not bound state object {}",
+                program_name,
+                program_state_object.raw(),
+                bound_state_object.raw()
+            )));
+        }
+        return Ok(ShaderBinding::GenericProgram {
+            state_object: program_state_object,
+            program_name,
+            program_identifier: identifier,
+        });
+    }
+    if let Some(bound_state_object) = state_object {
         return Err(windows_error(format!(
-            "Direct3D 12 {} shader trace does not support state objects",
-            stage.name()
+            "Direct3D 12 state object {} shader trace requires SetProgram with a generic program",
+            bound_state_object.raw()
         )));
     }
     let pipeline = pipeline.ok_or_else(|| {
@@ -216,7 +301,10 @@ fn scan_binding(
             stage.name()
         ))
     })?;
-    Ok((pipeline, root_signature))
+    Ok(ShaderBinding::Pipeline {
+        pipeline,
+        root_signature,
+    })
 }
 
 #[derive(Clone)]
@@ -595,6 +683,453 @@ fn find_global_root_signature(
     Ok(None)
 }
 
+struct StateObjectTraceData {
+    patches: BTreeMap<ObjectId, StateObjectPatch>,
+    root_blob: Vec<u8>,
+    root_node_mask: u32,
+    root_parameter: u32,
+    instrumented: TracedShader,
+}
+
+fn prepare_state_object_trace_data(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    candidate: &ExportCandidate,
+    invocation: Invocation,
+    capacity: u32,
+) -> Result<StateObjectTraceData, Error> {
+    let location = find_global_root_signature(capture, state_object, 0)?;
+    let (blob, node_mask, root_patch) = match location {
+        Some(RootLocation::Reference {
+            owner,
+            root_signature,
+        }) => {
+            let root = capture.root_signatures.get(&root_signature).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature.raw(),
+                },
+            )?;
+            if root.library.is_some() {
+                return Err(windows_error(format!(
+                    "Direct3D 12 root signature {} is created from a library and cannot be extended for shader trace",
+                    root_signature.raw()
+                )));
+            }
+            (
+                root.blob.clone(),
+                root.node_mask,
+                (owner, RootSignaturePatch::Reference { root_signature }),
+            )
+        }
+        Some(RootLocation::Serialized {
+            owner,
+            subobject,
+            blob,
+        }) => (
+            blob,
+            0,
+            (
+                owner,
+                RootSignaturePatch::Serialized {
+                    subobject,
+                    blob: Vec::new(),
+                },
+            ),
+        ),
+        None => {
+            return Err(windows_error(format!(
+                "Direct3D 12 state object {} has no global root signature to extend for shader trace",
+                state_object.raw()
+            )));
+        }
+    };
+    let (root_parameter, occupied) = inspect_root_signature(&blob)?;
+    let library = capture
+        .state_objects
+        .get(&candidate.owner)
+        .and_then(|object| object.desc.subobjects.get(candidate.subobject))
+        .and_then(|subobject| match subobject {
+            md::StateSubobject::DxilLibrary { library, .. } => Some(library.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 state object {} library subobject {} is missing",
+                candidate.owner.raw(),
+                candidate.subobject
+            ))
+        })?;
+    let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
+    let instrumented = lampas_shader::dxil::trace::instrument_library(
+        &ir,
+        &candidate.original_name,
+        invocation,
+        capacity,
+        occupied,
+    )
+    .map_err(|error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")))?;
+    let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+    let extended_blob = materialize_root_signature(&blob, instrumented.uav_slot)?;
+    let root_patch = match root_patch {
+        (owner, RootSignaturePatch::Serialized { subobject, .. }) => (
+            owner,
+            RootSignaturePatch::Serialized {
+                subobject,
+                blob: extended_blob.clone(),
+            },
+        ),
+        (owner, patch) => (owner, patch),
+    };
+    let mut patches: BTreeMap<ObjectId, StateObjectPatch> = BTreeMap::new();
+    patches.entry(candidate.owner).or_default().library = Some(LibraryPatch {
+        subobject: candidate.subobject,
+        bytes: assembled,
+    });
+    patches.entry(root_patch.0).or_default().root = Some(root_patch.1);
+    Ok(StateObjectTraceData {
+        patches,
+        root_blob: extended_blob,
+        root_node_mask: node_mask,
+        root_parameter,
+        instrumented: TracedShader {
+            bytecode: Vec::new(),
+            points: instrumented.points,
+            uav_slot: instrumented.uav_slot,
+            buffer_bytes: instrumented.buffer_bytes,
+            counter_offset: Some(instrumented.counter_offset),
+        },
+    })
+}
+
+fn find_work_graph(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+    depth: usize,
+) -> Result<Option<Vec<md::WorkGraphNode>>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader trace",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::WorkGraph {
+            program_name: name,
+            nodes,
+            ..
+        } = subobject
+            && name == program_name
+        {
+            return Ok(Some(nodes.clone()));
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(nodes) = find_work_graph(capture, base, program_name, depth + 1)?
+    {
+        return Ok(Some(nodes));
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(nodes) = find_work_graph(capture, *collection, program_name, depth + 1)?
+        {
+            return Ok(Some(nodes));
+        }
+    }
+    Ok(None)
+}
+
+fn find_generic_program(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+    depth: usize,
+) -> Result<Option<Vec<String>>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader trace",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::GenericProgram {
+            program_name: name,
+            exports,
+            ..
+        } = subobject
+            && name == program_name
+        {
+            return Ok(Some(exports.clone()));
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(exports) = find_generic_program(capture, base, program_name, depth + 1)?
+    {
+        return Ok(Some(exports));
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(exports) =
+                find_generic_program(capture, *collection, program_name, depth + 1)?
+        {
+            return Ok(Some(exports));
+        }
+    }
+    Ok(None)
+}
+
+fn select_named_export(
+    context: &str,
+    state_object: ObjectId,
+    candidates: &[ExportCandidate],
+    eligible: impl Fn(&ExportCandidate) -> bool,
+    stage: TraceStage,
+    export: Option<&str>,
+) -> Result<ExportCandidate, Error> {
+    if let Some(name) = export {
+        let matching: Vec<&ExportCandidate> = candidates
+            .iter()
+            .filter(|candidate| eligible(candidate) && candidate.export_name == name)
+            .collect();
+        return match matching.as_slice() {
+            [candidate] => {
+                if candidate.stage != stage {
+                    Err(windows_error(format!(
+                        "Direct3D 12 {context} state object {} export {name:?} is a {} shader, not {}",
+                        state_object.raw(),
+                        candidate.stage.name(),
+                        stage.name()
+                    )))
+                } else {
+                    Ok((*candidate).clone())
+                }
+            }
+            [] => Err(windows_error(format!(
+                "Direct3D 12 {context} state object {} has no export {name:?}",
+                state_object.raw()
+            ))),
+            _ => Err(windows_error(format!(
+                "Direct3D 12 {context} state object {} exports {name:?} more than once",
+                state_object.raw()
+            ))),
+        };
+    }
+    let matching: Vec<&ExportCandidate> = candidates
+        .iter()
+        .filter(|candidate| eligible(candidate) && candidate.stage == stage)
+        .collect();
+    match matching.as_slice() {
+        [candidate] => Ok((*candidate).clone()),
+        [] => Err(windows_error(format!(
+            "Direct3D 12 {context} state object {} has no {} shader export",
+            state_object.raw(),
+            stage.name()
+        ))),
+        _ => {
+            let names = matching
+                .iter()
+                .map(|candidate| candidate.export_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(windows_error(format!(
+                "Direct3D 12 {context} state object {} has multiple {} shader exports ({names}); pass --export NAME to select one",
+                state_object.raw(),
+                stage.name()
+            )))
+        }
+    }
+}
+
+fn plan_work_graph_trace(
+    capture: &crate::file::Capture,
+    event: u32,
+    commands: &[&md::Command],
+    index: usize,
+    stage: TraceStage,
+    invocation: Invocation,
+    export: Option<&str>,
+    capacity: u32,
+    input: &md::DispatchGraphInput,
+) -> Result<TracePlan, Error> {
+    if matches!(input, md::DispatchGraphInput::MlirProgram(_)) {
+        return Err(windows_error(
+            "Direct3D 12 work graph shader trace does not support MLIR programs",
+        ));
+    }
+    if stage != TraceStage::Compute {
+        return Err(windows_error(format!(
+            "Direct3D 12 work graph shader trace supports only compute node shaders, not {}",
+            stage.name()
+        )));
+    }
+    let mut identifier = None;
+    for command in &commands[..index] {
+        match command {
+            md::Command::SetProgram {
+                program:
+                    md::SetProgram::WorkGraph {
+                        program_identifier, ..
+                    },
+            } => identifier = Some(*program_identifier),
+            md::Command::SetProgram { .. } => identifier = None,
+            md::Command::ClearState { .. } => identifier = None,
+            _ => {}
+        }
+    }
+    let identifier = identifier.ok_or_else(|| {
+        windows_error(
+            "Direct3D 12 DispatchGraph shader trace requires SetProgram with a work graph program",
+        )
+    })?;
+    let (state_object, program_name, captured_program_identifier) =
+        find_captured_program(capture, &identifier)?;
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    if object.desc.object_type != 4 {
+        return Err(windows_error(format!(
+            "Direct3D 12 work graph program {:?} requires an executable state object, got state object {}",
+            program_name,
+            state_object.raw()
+        )));
+    }
+    let nodes = find_work_graph(capture, state_object, &program_name, 0)?.ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 12 state object {} has no work graph program {program_name:?}",
+            state_object.raw()
+        ))
+    })?;
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let candidate = select_named_export(
+        &format!("work graph {program_name:?}"),
+        state_object,
+        &candidates,
+        |candidate| {
+            nodes.is_empty()
+                || nodes
+                    .iter()
+                    .any(|node| node.shader == candidate.export_name)
+        },
+        stage,
+        export,
+    )?;
+    let data =
+        prepare_state_object_trace_data(capture, state_object, &candidate, invocation, capacity)?;
+    if captured_program_identifier.len() != 32 {
+        return Err(windows_error(format!(
+            "Direct3D 12 work graph program identifier has {} bytes, expected 32",
+            captured_program_identifier.len()
+        )));
+    }
+    Ok(TracePlan {
+        event,
+        stage,
+        pipeline: state_object,
+        invocation,
+        capacity,
+        instrumented: data.instrumented,
+        target: TraceTarget::WorkGraph {
+            state_object,
+            program_name,
+            captured_program_identifier,
+            patches: data.patches,
+            root_blob: data.root_blob,
+            root_node_mask: data.root_node_mask,
+            root_parameter: data.root_parameter,
+        },
+    })
+}
+
+fn plan_generic_program_trace(
+    capture: &crate::file::Capture,
+    event: u32,
+    state_object: ObjectId,
+    program_name: &str,
+    program_identifier: &md::ProgramIdentifier,
+    stage: TraceStage,
+    invocation: Invocation,
+    export: Option<&str>,
+    capacity: u32,
+) -> Result<TracePlan, Error> {
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    if object.desc.object_type != 4 {
+        return Err(windows_error(format!(
+            "Direct3D 12 generic program {program_name:?} requires an executable state object, got state object {}",
+            state_object.raw()
+        )));
+    }
+    let exports =
+        find_generic_program(capture, state_object, program_name, 0)?.ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 state object {} has no generic program {program_name:?}",
+                state_object.raw()
+            ))
+        })?;
+    let (_, _, captured_program_identifier) = find_captured_program(capture, program_identifier)?;
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let candidate = select_named_export(
+        &format!("generic program {program_name:?}"),
+        state_object,
+        &candidates,
+        |candidate| exports.iter().any(|name| name == &candidate.export_name),
+        stage,
+        export,
+    )?;
+    let data =
+        prepare_state_object_trace_data(capture, state_object, &candidate, invocation, capacity)?;
+    if captured_program_identifier.len() != 32 {
+        return Err(windows_error(format!(
+            "Direct3D 12 generic program identifier has {} bytes, expected 32",
+            captured_program_identifier.len()
+        )));
+    }
+    Ok(TracePlan {
+        event,
+        stage,
+        pipeline: state_object,
+        invocation,
+        capacity,
+        instrumented: data.instrumented,
+        target: TraceTarget::GenericProgram {
+            state_object,
+            program_name: program_name.to_owned(),
+            captured_program_identifier,
+            patches: data.patches,
+            root_blob: data.root_blob,
+            root_node_mask: data.root_node_mask,
+            root_parameter: data.root_parameter,
+        },
+    })
+}
+
 pub(super) fn plan_trace(
     capture: &crate::file::Capture,
     frame: u32,
@@ -609,11 +1144,6 @@ pub(super) fn plan_trace(
             "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute, task, mesh and ray tracing stages, not {}",
             stage.name()
         )));
-    }
-    if export.is_some() && !supports_ray_stage(stage) {
-        return Err(windows_error(
-            "--export is only supported for Direct3D 12 ray tracing",
-        ));
     }
     if invocation.stage() != stage {
         return Err(windows_error(
@@ -632,6 +1162,19 @@ pub(super) fn plan_trace(
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
     let command = commands[index];
+    if let md::Command::DispatchGraph { input } = command {
+        return plan_work_graph_trace(
+            capture,
+            event,
+            commands.as_slice(),
+            index,
+            stage,
+            invocation,
+            export,
+            capacity,
+            input,
+        );
+    }
     if supports_ray_stage(stage) {
         let md::Command::DispatchRays { desc } = command else {
             return Err(windows_error(format!(
@@ -690,7 +1233,34 @@ pub(super) fn plan_trace(
         }
         _ => {}
     }
-    let (pipeline, root_signature) = scan_binding(&commands, index, stage)?;
+    let (pipeline, root_signature) = match scan_binding(capture, &commands, index, stage)? {
+        ShaderBinding::GenericProgram {
+            state_object,
+            program_name,
+            program_identifier,
+        } => {
+            return plan_generic_program_trace(
+                capture,
+                event,
+                state_object,
+                &program_name,
+                &program_identifier,
+                stage,
+                invocation,
+                export,
+                capacity,
+            );
+        }
+        ShaderBinding::Pipeline {
+            pipeline,
+            root_signature,
+        } => (pipeline, root_signature),
+    };
+    if export.is_some() {
+        return Err(windows_error(
+            "--export requires a Direct3D 12 state object or work graph event",
+        ));
+    }
     let pipeline_desc = capture
         .pipelines
         .get(&pipeline)
@@ -790,94 +1360,15 @@ fn plan_raytracing_trace(
         stage,
         export,
     )?;
-    let location = find_global_root_signature(capture, state_object, 0)?;
-    let (blob, node_mask, root_patch) = match location {
-        Some(RootLocation::Reference {
-            owner,
-            root_signature,
-        }) => {
-            let root = capture.root_signatures.get(&root_signature).ok_or(
-                Error::MissingRootSignature {
-                    root_signature: root_signature.raw(),
-                },
-            )?;
-            if root.library.is_some() {
-                return Err(windows_error(format!(
-                    "Direct3D 12 root signature {} is created from a library and cannot be extended for shader trace",
-                    root_signature.raw()
-                )));
-            }
-            (
-                root.blob.clone(),
-                root.node_mask,
-                (owner, RootSignaturePatch::Reference { root_signature }),
-            )
-        }
-        Some(RootLocation::Serialized {
-            owner,
-            subobject,
-            blob,
-        }) => (
-            blob,
-            0,
-            (
-                owner,
-                RootSignaturePatch::Serialized {
-                    subobject,
-                    blob: Vec::new(),
-                },
-            ),
-        ),
-        None => {
-            return Err(windows_error(format!(
-                "Direct3D 12 state object {} has no global root signature to extend for shader trace",
-                state_object.raw()
-            )));
-        }
-    };
-    let (root_parameter, occupied) = inspect_root_signature(&blob)?;
-    let library = capture
-        .state_objects
-        .get(&candidate.owner)
-        .and_then(|object| object.desc.subobjects.get(candidate.subobject))
-        .and_then(|subobject| match subobject {
-            md::StateSubobject::DxilLibrary { library, .. } => Some(library.as_slice()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            windows_error(format!(
-                "Direct3D 12 state object {} library subobject {} is missing",
-                candidate.owner.raw(),
-                candidate.subobject
-            ))
-        })?;
-    let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
-    let instrumented = lampas_shader::dxil::trace::instrument_library(
-        &ir,
-        &candidate.original_name,
-        invocation,
-        capacity,
-        occupied,
-    )
-    .map_err(|error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")))?;
-    let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-    let extended_blob = materialize_root_signature(&blob, instrumented.uav_slot)?;
-    let root_patch = match root_patch {
-        (owner, RootSignaturePatch::Serialized { subobject, .. }) => (
-            owner,
-            RootSignaturePatch::Serialized {
-                subobject,
-                blob: extended_blob.clone(),
-            },
-        ),
-        (owner, patch) => (owner, patch),
-    };
-    let mut patches: BTreeMap<ObjectId, StateObjectPatch> = BTreeMap::new();
-    patches.entry(candidate.owner).or_default().library = Some(LibraryPatch {
-        subobject: candidate.subobject,
-        bytes: assembled,
-    });
-    patches.entry(root_patch.0).or_default().root = Some(root_patch.1);
+    let data =
+        prepare_state_object_trace_data(capture, state_object, &candidate, invocation, capacity)?;
+    let StateObjectTraceData {
+        patches,
+        root_blob,
+        root_node_mask,
+        root_parameter,
+        instrumented: shader,
+    } = data;
     let captured_identifier = capture
         .state_object_identifiers
         .iter()
@@ -901,13 +1392,6 @@ fn plan_raytracing_trace(
             captured_identifier.len()
         )));
     }
-    let shader = TracedShader {
-        bytecode: Vec::new(),
-        points: instrumented.points,
-        uav_slot: instrumented.uav_slot,
-        buffer_bytes: instrumented.buffer_bytes,
-        counter_offset: Some(instrumented.counter_offset),
-    };
     Ok(TracePlan {
         event,
         stage,
@@ -919,8 +1403,8 @@ fn plan_raytracing_trace(
             state_object,
             export: candidate.export_name,
             patches,
-            root_blob: extended_blob,
-            root_node_mask: node_mask,
+            root_blob,
+            root_node_mask,
             root_parameter,
             captured_identifier,
         },
@@ -1431,4 +1915,339 @@ pub(super) fn create_root_signature_from_blob(
             "Direct3D 12 CreateRootSignature for traced shader failed: {error}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::Capture;
+    use lampas_format::Verification;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn id(raw: u32) -> ObjectId {
+        ObjectId::from_raw(raw)
+    }
+
+    fn program_identifier(bytes: [u8; 32]) -> md::ProgramIdentifier {
+        md::ProgramIdentifier {
+            opaque_data: std::array::from_fn(|index| {
+                u64::from_le_bytes(
+                    bytes[index * 8..(index + 1) * 8]
+                        .try_into()
+                        .expect("program identifier word"),
+                )
+            }),
+        }
+    }
+
+    fn write_capture(
+        name: &str,
+        state_object: md::StateObject,
+        identifier_data: Vec<u8>,
+        commands: Vec<md::Command>,
+    ) -> Capture {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "lampas-direct3d-trace-{name}-{}-{sequence}.lcap",
+            std::process::id()
+        ));
+        let records = vec![
+            md::Record::Queue {
+                id: id(20),
+                queue: md::QueueDesc {
+                    queue_type: 0,
+                    priority: 0,
+                    flags: 0,
+                    node_mask: 0,
+                },
+                timestamp_frequency: 1,
+            },
+            md::Record::StateObject {
+                id: id(9),
+                state_object,
+            },
+            md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+                state_object: id(9),
+                kind: md::IdentifierKind::Program,
+                name: "main".to_owned(),
+                data: identifier_data,
+            }),
+            md::Record::FrameBegin(1),
+            md::Record::Submission {
+                frame: 1,
+                submission: md::Submission::Execute {
+                    queue: id(20),
+                    commands,
+                },
+            },
+            md::Record::FrameEnd(1),
+        ];
+        crate::file::write(&path, &records).expect("capture written");
+        let capture = Capture::load(&path, Verification::Complete).expect("capture loaded");
+        let _ = std::fs::remove_file(&path);
+        capture
+    }
+
+    fn executable(subobject: md::StateSubobject) -> md::StateObject {
+        md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 4,
+                roots: vec![0],
+                subobjects: vec![subobject],
+            },
+        }
+    }
+
+    fn work_graph() -> md::StateSubobject {
+        md::StateSubobject::WorkGraph {
+            program_name: "main".to_owned(),
+            flags: 1,
+            entrypoints: Vec::new(),
+            nodes: vec![md::WorkGraphNode {
+                node_type: 0,
+                shader: "node_main".to_owned(),
+                overrides_type: 0,
+                overrides: md::NodeOverrides {
+                    local_root_arguments_table_index: None,
+                    program_entry: None,
+                    new_name: None,
+                    share_input_of: None,
+                    dispatch_grid: None,
+                    max_dispatch_grid: None,
+                    output_overrides: Vec::new(),
+                },
+            }],
+        }
+    }
+
+    fn generic_program() -> md::StateSubobject {
+        md::StateSubobject::GenericProgram {
+            program_name: "main".to_owned(),
+            exports: vec!["VSMain".to_owned(), "PSMain".to_owned()],
+            subobjects: Vec::new(),
+        }
+    }
+
+    fn dispatch_graph(input: md::DispatchGraphInput) -> md::Command {
+        md::Command::DispatchGraph { input }
+    }
+
+    fn node_input() -> md::DispatchGraphInput {
+        md::DispatchGraphInput::NodeCpu(md::NodeCpuInput {
+            entrypoint_index: 0,
+            num_records: 1,
+            record_stride: 0,
+            records: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn work_graph_trace_requires_compute_stage_and_bound_program() {
+        let capture = write_capture(
+            "work-graph",
+            executable(work_graph()),
+            vec![7; 32],
+            vec![dispatch_graph(node_input())],
+        );
+        let invocation = Invocation::Task { x: 0, y: 0, z: 0 };
+        let error = plan_trace(&capture, 1, 1, TraceStage::Task, invocation, None, 16)
+            .err()
+            .expect("trace plan error");
+        assert!(
+            error
+                .to_string()
+                .contains("work graph shader trace supports only compute node shaders"),
+            "{error}"
+        );
+        let invocation = Invocation::Compute { x: 0, y: 0, z: 0 };
+        let error = plan_trace(
+            &capture,
+            1,
+            1,
+            TraceStage::Compute,
+            invocation,
+            Some("node_main"),
+            16,
+        )
+        .err()
+        .expect("trace plan error");
+        assert!(
+            error.to_string().contains(
+                "DispatchGraph shader trace requires SetProgram with a work graph program"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn work_graph_trace_rejects_mlir_and_unrecorded_program_identifier() {
+        let capture = write_capture(
+            "work-graph-mlir",
+            executable(work_graph()),
+            vec![7; 32],
+            vec![dispatch_graph(md::DispatchGraphInput::MlirProgram(
+                Vec::new(),
+            ))],
+        );
+        let invocation = Invocation::Compute { x: 0, y: 0, z: 0 };
+        let error = plan_trace(
+            &capture,
+            1,
+            1,
+            TraceStage::Compute,
+            invocation,
+            Some("node_main"),
+            16,
+        )
+        .err()
+        .expect("trace plan error");
+        assert!(
+            error
+                .to_string()
+                .contains("work graph shader trace does not support MLIR programs"),
+            "{error}"
+        );
+        let capture = write_capture(
+            "work-graph-identifier",
+            executable(work_graph()),
+            vec![7; 32],
+            vec![
+                md::Command::SetProgram {
+                    program: md::SetProgram::WorkGraph {
+                        program_identifier: program_identifier([1; 32]),
+                        flags: 1,
+                        backing_memory: None,
+                        node_local_root_arguments_table: None,
+                    },
+                },
+                dispatch_graph(node_input()),
+            ],
+        );
+        let error = plan_trace(
+            &capture,
+            1,
+            2,
+            TraceStage::Compute,
+            invocation,
+            Some("node_main"),
+            16,
+        )
+        .err()
+        .expect("trace plan error");
+        assert!(
+            error
+                .to_string()
+                .contains("program identifier that was not recorded by capture"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn generic_program_trace_requires_program_binding_and_executable_state_object() {
+        let draw = md::Command::DrawInstanced {
+            vertex_count_per_instance: 3,
+            instance_count: 1,
+            start_vertex_location: 0,
+            start_instance_location: 0,
+        };
+        let capture = write_capture(
+            "generic-binding",
+            executable(generic_program()),
+            vec![7; 32],
+            vec![
+                md::Command::SetStateObject {
+                    state_object: Some(id(9)),
+                },
+                draw.clone(),
+            ],
+        );
+        let invocation = Invocation::Vertex {
+            vertex: 0,
+            instance: 0,
+        };
+        let error = plan_trace(&capture, 1, 2, TraceStage::Vertex, invocation, None, 16)
+            .err()
+            .expect("trace plan error");
+        assert!(
+            error
+                .to_string()
+                .contains("shader trace requires SetProgram with a generic program"),
+            "{error}"
+        );
+        let capture = write_capture(
+            "generic-unrecorded",
+            executable(generic_program()),
+            vec![0; 32],
+            vec![
+                md::Command::SetStateObject {
+                    state_object: Some(id(9)),
+                },
+                md::Command::SetProgram {
+                    program: md::SetProgram::GenericPipeline {
+                        program_identifier: program_identifier([7; 32]),
+                    },
+                },
+                draw.clone(),
+            ],
+        );
+        let error = plan_trace(&capture, 1, 3, TraceStage::Vertex, invocation, None, 16)
+            .err()
+            .expect("trace plan error");
+        assert!(
+            error
+                .to_string()
+                .contains("program identifier that was not recorded by capture"),
+            "{error}"
+        );
+        let mut raytracing = executable(generic_program());
+        raytracing.desc.object_type = 3;
+        let capture = write_capture(
+            "generic-type",
+            raytracing,
+            vec![7; 32],
+            vec![
+                md::Command::SetStateObject {
+                    state_object: Some(id(9)),
+                },
+                md::Command::SetProgram {
+                    program: md::SetProgram::GenericPipeline {
+                        program_identifier: program_identifier([7; 32]),
+                    },
+                },
+                draw.clone(),
+            ],
+        );
+        let error = plan_trace(&capture, 1, 3, TraceStage::Vertex, invocation, None, 16)
+            .err()
+            .expect("trace plan error");
+        assert!(
+            error
+                .to_string()
+                .contains("requires an executable state object"),
+            "{error}"
+        );
+        let capture = write_capture(
+            "generic-program-only",
+            executable(generic_program()),
+            vec![7; 32],
+            vec![
+                md::Command::SetProgram {
+                    program: md::SetProgram::GenericPipeline {
+                        program_identifier: program_identifier([7; 32]),
+                    },
+                },
+                draw,
+            ],
+        );
+        let error = plan_trace(&capture, 1, 2, TraceStage::Vertex, invocation, None, 16)
+            .err()
+            .expect("trace plan error");
+        assert!(
+            error.to_string().contains("has no vertex shader export"),
+            "{error}"
+        );
+    }
 }

@@ -142,6 +142,7 @@ fn create_trace_shader(
     device: &ID3D11Device,
     shader: &md::Shader,
     bytecode: &[u8],
+    linkage: Option<&ID3D11ClassLinkage>,
 ) -> Result<TraceShader, Error> {
     let stage = shader.stage;
     match stage {
@@ -149,7 +150,7 @@ fn create_trace_shader(
             let mut out: Option<ID3D11VertexShader> = None;
             unsafe {
                 device
-                    .CreateVertexShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                    .CreateVertexShader(bytecode, linkage, Some(&mut out))
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 11 instrumented vertex shader creation failed: {error}"
@@ -202,7 +203,7 @@ fn create_trace_shader(
                                 Some(&declaration.strides)
                             },
                             declaration.rasterized_stream,
-                            None::<&ID3D11ClassLinkage>,
+                            linkage,
                             Some(&mut out),
                         )
                         .map_err(|error| {
@@ -214,7 +215,7 @@ fn create_trace_shader(
             } else {
                 unsafe {
                     device
-                        .CreateGeometryShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                        .CreateGeometryShader(bytecode, linkage, Some(&mut out))
                         .map_err(|error| {
                             windows_error(format!(
                                 "Direct3D 11 instrumented geometry shader creation failed: {error}"
@@ -230,7 +231,7 @@ fn create_trace_shader(
             let mut out: Option<ID3D11HullShader> = None;
             unsafe {
                 device
-                    .CreateHullShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                    .CreateHullShader(bytecode, linkage, Some(&mut out))
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 11 instrumented hull shader creation failed: {error}"
@@ -245,7 +246,7 @@ fn create_trace_shader(
             let mut out: Option<ID3D11DomainShader> = None;
             unsafe {
                 device
-                    .CreateDomainShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut out))
+                    .CreateDomainShader(bytecode, linkage, Some(&mut out))
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 11 instrumented domain shader creation failed: {error}"
@@ -260,7 +261,7 @@ fn create_trace_shader(
             let mut shader: Option<ID3D11PixelShader> = None;
             unsafe {
                 device
-                    .CreatePixelShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut shader))
+                    .CreatePixelShader(bytecode, linkage, Some(&mut shader))
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 11 instrumented pixel shader creation failed: {error}"
@@ -275,7 +276,7 @@ fn create_trace_shader(
             let mut shader: Option<ID3D11ComputeShader> = None;
             unsafe {
                 device
-                    .CreateComputeShader(bytecode, None::<&ID3D11ClassLinkage>, Some(&mut shader))
+                    .CreateComputeShader(bytecode, linkage, Some(&mut shader))
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 11 instrumented compute shader creation failed: {error}"
@@ -418,12 +419,6 @@ pub fn shader_trace(
             stage.name()
         )));
     }
-    if shader.class_linkage.is_some() {
-        return Err(windows_error(format!(
-            "Direct3D 11 shader {} uses class linkage, which shader trace does not support",
-            shader_id.raw()
-        )));
-    }
     let instrumented =
         dxbc_trace::instrument(&shader.bytecode, invocation, capacity).map_err(|error| {
             windows_error(format!("Direct3D 11 shader trace instrumentation: {error}"))
@@ -435,7 +430,16 @@ pub fn shader_trace(
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
-    let alternate = create_trace_shader(&scene.device, shader, &instrumented.bytecode)?;
+    let linkage = match shader.class_linkage {
+        Some(id) => Some(scene.class_linkage(id)?),
+        None => None,
+    };
+    let alternate = create_trace_shader(
+        &scene.device,
+        shader,
+        &instrumented.bytecode,
+        linkage.as_ref(),
+    )?;
     let (buffer, uav, staging) = create_trace_buffer(&scene.device, total_bytes)?;
     scene.trace = Some(SceneTrace {
         stage,

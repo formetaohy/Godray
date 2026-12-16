@@ -1538,6 +1538,58 @@ mod tests {
     }
 
     #[test]
+    fn instruments_class_linkage_shader_with_function_tables() {
+        let mut tokens = vec![
+            0x0000_0050,
+            0,
+            0x0100_086a,
+            0x0200_0090,
+            0,
+            0x0200_0090,
+            1,
+            0x0400_0091,
+            0,
+            1,
+            0,
+            0x0400_0091,
+            1,
+            1,
+            1,
+            0x0600_0092,
+            0,
+            1,
+            0x0001_0002,
+            0,
+            1,
+            0x0300_0065,
+            0x1020f2,
+            0,
+            0x0200_0068,
+            1,
+            0x0500_0078,
+            0,
+            0x0021_3000,
+            0,
+            0,
+        ];
+        tokens.extend(mov_literal(0, 1));
+        tokens.extend_from_slice(&[0x0100_003e, 0x0300_002c, 0x0011_1000, 0]);
+        tokens.extend(mov_literal(0, 2));
+        tokens.push(0x0100_003e);
+        tokens.extend_from_slice(&[0x0300_002c, 0x0011_1000, 1]);
+        tokens.extend(mov_literal(0, 3));
+        tokens.push(0x0100_003e);
+        rebuild_length(&mut tokens);
+        let result = instrument(&container(&tokens), Invocation::Fragment { x: 1, y: 2 }, 8)
+            .expect("class linkage instrumentation");
+        assert_eq!(result.points.len(), 3);
+        let rewritten = shex_tokens(&result.bytecode);
+        assert!(rewritten.contains(&0x0500_0078));
+        assert!(rewritten.contains(&0x0400_0091));
+        assert!(rewritten.contains(&0x0600_0092));
+    }
+
+    #[test]
     fn emits_shader_model_5_1_uav_declarations_and_stores() {
         let tokens = stage_program(0x0005_0051, &[mov_literal(0, 7)]);
         let result = instrument(

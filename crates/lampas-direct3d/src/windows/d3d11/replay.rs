@@ -879,7 +879,7 @@ impl Scene {
         Ok(())
     }
 
-    fn class_linkage(&self, id: ObjectId) -> Result<ID3D11ClassLinkage, Error> {
+    pub(super) fn class_linkage(&self, id: ObjectId) -> Result<ID3D11ClassLinkage, Error> {
         self.class_linkages.get(&id).cloned().ok_or_else(|| {
             windows_error(format!(
                 "Direct3D 11 class linkage {} is missing in replay",
@@ -3760,11 +3760,6 @@ impl Scene {
                                 && *stage == trace.stage
                                 && *id == trace.shader
                             {
-                                if !class_instances.is_empty() {
-                                    return Err(windows_error(
-                                        "Direct3D 11 shader trace cannot substitute a class-linked shader",
-                                    ));
-                                }
                                 trace.alternate
                             } else {
                                 self.shader_raw(*id, *stage)?

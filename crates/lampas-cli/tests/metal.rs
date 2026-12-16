@@ -876,9 +876,9 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
     ));
     assert_eq!(export.code, 1);
     assert!(
-        export
-            .text
-            .contains("--export is only supported for Direct3D 12 ray tracing"),
+        export.text.contains(
+            "--export is only supported for Direct3D 12 ray tracing and state object shader traces"
+        ),
         "{}",
         export.text
     );

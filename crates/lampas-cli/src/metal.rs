@@ -834,7 +834,7 @@ pub(crate) fn dispatch(command: &Command) -> Result<Option<String>, Error> {
             }
             if export.is_some() {
                 return Err(Error::ShaderTraceSelection(
-                    "--export is only supported for Direct3D 12 ray tracing",
+                    "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
             match stage {

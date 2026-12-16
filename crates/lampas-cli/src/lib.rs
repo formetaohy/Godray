@@ -662,7 +662,7 @@ enum Command {
         tess_coord: Option<Vec<f32>>,
         #[arg(
             long,
-            help = "Ray tracing shader export name to trace within a Direct3D 12 state object"
+            help = "Shader export name to trace within a Direct3D 12 state object or work graph"
         )]
         export: Option<String>,
         #[arg(
@@ -1276,7 +1276,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => {
             if export.is_some() {
                 return Err(Error::ShaderTraceSelection(
-                    "--export is only supported for Direct3D 12 ray tracing",
+                    "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
             let invocation = trace_invocation(
