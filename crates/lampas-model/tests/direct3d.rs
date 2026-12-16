@@ -1927,6 +1927,10 @@ fn direct3d_agility_records_and_commands_round_trip() {
         object: id(8),
         binding: None,
     });
+    round_trip(md::Record::Runtime(md::RuntimeInfo {
+        sdk_version: 621,
+        library_path: "D3D12\\D3D12Core.dll".to_owned(),
+    }));
     round_trip(md::Record::Pipeline {
         id: id(9),
         pipeline: md::PipelineDesc::Stream(Box::new(md::StreamPipeline {

@@ -4,6 +4,27 @@ use lampas_core::binary::{Reader, Writer};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeInfo {
+    pub sdk_version: u32,
+    pub library_path: String,
+}
+
+impl RuntimeInfo {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.sdk_version);
+        writer.string(&self.library_path)?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            sdk_version: reader.u32()?,
+            library_path: reader.string()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationIdentity {
     pub executable: String,
     pub name: String,

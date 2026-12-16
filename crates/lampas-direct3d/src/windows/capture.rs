@@ -1129,6 +1129,9 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         name: "Direct3D 12 adapter".to_owned(),
         adapter_luid,
     }));
+    if let Some(runtime) = crate::windows::runtime::current_runtime() {
+        guard.records.push(md::Record::Runtime(runtime));
+    }
     drop(guard);
     let slots = agility::DEVICE_SLOTS;
     let mut table = (0..slots).map(blocker).collect::<Vec<_>>();

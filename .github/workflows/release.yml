@@ -91,13 +91,24 @@ jobs:
           name: android
           path: staging/android
 
+      - name: Download Direct3D 12 Agility runtime
+        shell: pwsh
+        run: |
+          $version = '1.621.0'
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$version/microsoft.direct3d.d3d12.$version.nupkg"
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile d3d12-runtime.zip
+          Expand-Archive -Path d3d12-runtime.zip -DestinationPath d3d12-sdk -Force
+          New-Item -ItemType Directory -Force -Path staging/D3D12 | Out-Null
+          Copy-Item d3d12-sdk/build/native/bin/x64/D3D12Core.dll staging/D3D12/D3D12Core.dll
+          Copy-Item d3d12-sdk/build/native/bin/x64/d3d12SDKLayers.dll staging/D3D12/d3d12SDKLayers.dll
+
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
           Copy-Item target/release/lampas.exe, target/release/lampas_capture.dll, target/release/lampas_direct3d.dll, target/release/lampas_metal.dll staging
           & .\staging\lampas.exe layer
-          tar -czf "dist/lampas-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging lampas.exe lampas_capture.dll lampas_direct3d.dll lampas_metal.dll android
+          tar -czf "dist/lampas-${{ needs.version.outputs.version }}-windows-x64.tar.gz" -C staging lampas.exe lampas_capture.dll lampas_direct3d.dll lampas_metal.dll android D3D12
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

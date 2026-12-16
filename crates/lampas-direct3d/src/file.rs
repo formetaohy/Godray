@@ -375,6 +375,7 @@ impl Frame {
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
+    pub runtime: Option<md::RuntimeInfo>,
     pub application_identity: Option<md::ApplicationIdentity>,
     pub state_object_databases: BTreeMap<ObjectId, StateObjectDatabase>,
     pub state_object_database_capture: Option<md::StateObjectDatabaseCapture>,
@@ -429,6 +430,7 @@ impl Capture {
         let mut capture = Self {
             info: None,
             device: None,
+            runtime: None,
             application_identity: None,
             state_object_databases: BTreeMap::new(),
             state_object_database_capture: None,
@@ -483,6 +485,7 @@ impl Capture {
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
+                md::Record::Runtime(runtime) => capture.runtime = Some(runtime),
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
                 }
@@ -2842,6 +2845,9 @@ pub fn summary(capture: &Capture) -> String {
         let _ = writeln!(out, "device {}\n", device.name);
         let _ = writeln!(out, "adapterLuid 0x{:016x}\n", device.adapter_luid);
     }
+    if let Some(runtime) = &capture.runtime {
+        let _ = writeln!(out, "runtimeSdkVersion {}\n", runtime.sdk_version);
+    }
     let database_operations: usize = capture
         .state_object_databases
         .values()
@@ -2922,6 +2928,9 @@ pub fn validate_text(capture: &Capture) -> String {
         "raw {} stored {}\n",
         capture.stats.stream.raw_bytes, capture.stored_bytes
     );
+    if let Some(runtime) = &capture.runtime {
+        let _ = writeln!(out, "runtimeSdkVersion {}\n", runtime.sdk_version);
+    }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
     let _ = writeln!(out, "pipelines {}\n", capture.pipelines.len());

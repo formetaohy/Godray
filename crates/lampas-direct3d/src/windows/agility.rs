@@ -47,6 +47,10 @@ pub const CLSID_STATE_OBJECT_DATABASE_CAPTURE: GUID =
     GUID::from_u128(0x2b6c3e2f_eb8e_4db9_8cf4_1e047e671b7f);
 pub const IID_STATE_OBJECT_DATABASE_CAPTURE: GUID =
     GUID::from_u128(0xd67447bc_4d6c_4ca5_a2a8_deeea4c145c4);
+pub const CLSID_SDK_CONFIGURATION: GUID =
+    GUID::from_u128(0x7cda_6aca_a03e_49c8_9458_0334_d20e_07ce);
+pub const IID_SDK_CONFIGURATION1: GUID = GUID::from_u128(0x8aaf_9303_ad25_48b9_9a57_d9c3_7e00_9d9f);
+pub const IID_DEVICE_FACTORY: GUID = GUID::from_u128(0x61f3_07d3_d34e_4e7c_8374_3ba4_de23_cccb);
 pub const CLSID_DEBUG: GUID = GUID::from_u128(0xf2352aeb_dd84_49fe_b97b_a9dcfdcc1b4f);
 pub const IID_DEBUG: GUID = GUID::from_u128(0x344488b7_6846_474b_b989_f027448245e0);
 pub const IID_DEBUG1: GUID = GUID::from_u128(0xaffaa4ca_63fe_4d8e_b8ad_159000af4304);
@@ -330,6 +334,101 @@ unsafe extern "system" {
 
 pub unsafe fn get_interface(clsid: &GUID, iid: &GUID, output: *mut *mut c_void) -> HRESULT {
     unsafe { D3D12GetInterface(clsid, iid, output) }
+}
+
+pub struct DeviceFactory {
+    raw: *mut c_void,
+}
+
+impl DeviceFactory {
+    pub fn create(sdk_version: u32, sdk_path: &str) -> Result<Self, String> {
+        let path = std::ffi::CString::new(sdk_path)
+            .map_err(|_| "Direct3D 12 SDK runtime path contains a null byte".to_owned())?;
+        let mut config: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            get_interface(
+                &CLSID_SDK_CONFIGURATION,
+                &IID_SDK_CONFIGURATION1,
+                &mut config,
+            )
+        };
+        if result.0 < 0 || config.is_null() {
+            return Err(format!(
+                "D3D12GetInterface for ID3D12SDKConfiguration1 failed: 0x{:08x}",
+                result.0
+            ));
+        }
+        let create: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const std::ffi::c_char,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(config, 4)) };
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            create(
+                config,
+                sdk_version,
+                path.as_ptr(),
+                &IID_DEVICE_FACTORY,
+                &mut factory,
+            )
+        };
+        unsafe { release(config) };
+        if result.0 < 0 || factory.is_null() {
+            return Err(format!(
+                "CreateDeviceFactory for Direct3D 12 SDK version {sdk_version} at {sdk_path:?} failed: 0x{:08x}",
+                result.0
+            ));
+        }
+        Ok(Self { raw: factory })
+    }
+
+    pub fn get_configuration_interface(
+        &self,
+        clsid: &GUID,
+        iid: &GUID,
+    ) -> Result<*mut c_void, String> {
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 7)) };
+        let mut output: *mut c_void = std::ptr::null_mut();
+        let result = unsafe { function(self.raw, clsid, iid, &mut output) };
+        if result.0 < 0 || output.is_null() {
+            return Err(format!(
+                "ID3D12DeviceFactory::GetConfigurationInterface failed: 0x{:08x}",
+                result.0
+            ));
+        }
+        Ok(output)
+    }
+
+    pub unsafe fn create_device(
+        &self,
+        adapter: *mut c_void,
+        feature_level: i32,
+        iid: &GUID,
+        output: *mut *mut c_void,
+    ) -> HRESULT {
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            i32,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 9)) };
+        unsafe { function(self.raw, adapter, feature_level, iid, output) }
+    }
+}
+
+impl Drop for DeviceFactory {
+    fn drop(&mut self) {
+        unsafe { release(self.raw) };
+    }
 }
 
 pub unsafe fn set_application_identity(

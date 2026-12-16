@@ -67,6 +67,10 @@ fn sample_records() -> Vec<md::Record> {
             name: "adapter".to_owned(),
             adapter_luid: 3,
         }),
+        md::Record::Runtime(md::RuntimeInfo {
+            sdk_version: 621,
+            library_path: "D3D12\\D3D12Core.dll".to_owned(),
+        }),
         md::Record::Resource {
             id: id(1),
             created: 1,
@@ -206,6 +210,13 @@ fn capture_file_round_trips_records_and_exposes_queries() {
     assert_eq!(capture.info.as_ref().unwrap().executable, "probe.exe");
     assert_eq!(capture.device.as_ref().unwrap().name, "adapter");
     assert_eq!(capture.device.as_ref().unwrap().adapter_luid, 3);
+    assert_eq!(
+        capture.runtime,
+        Some(md::RuntimeInfo {
+            sdk_version: 621,
+            library_path: "D3D12\\D3D12Core.dll".to_owned(),
+        })
+    );
     assert_eq!(capture.resources.len(), 3);
     let upload = capture.resource(id(1)).unwrap();
     assert_eq!(upload.name, "upload");
@@ -252,6 +263,7 @@ fn capture_file_round_trips_records_and_exposes_queries() {
     let summary = summary(&capture);
     for expected in [
         "graphics Direct3D 12",
+        "runtimeSdkVersion 621",
         "resources 3",
         "rootSignatures 1",
         "pipelines 0",
@@ -262,6 +274,7 @@ fn capture_file_round_trips_records_and_exposes_queries() {
         assert!(summary.contains(expected), "{summary}");
     }
     let validated = validate_text(&capture);
+    assert!(validated.contains("runtimeSdkVersion 621"), "{validated}");
     assert!(validated.contains("descriptors 1"), "{validated}");
     assert!(validated.contains("frames 1"), "{validated}");
 }

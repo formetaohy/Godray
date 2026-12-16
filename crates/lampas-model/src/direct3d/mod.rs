@@ -21,7 +21,9 @@ pub mod video;
 pub mod workgraph;
 
 pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
-pub use agility::{ApplicationIdentity, PsdbBinding, ShaderCacheFileDesc, ShaderCacheSessionDesc};
+pub use agility::{
+    ApplicationIdentity, PsdbBinding, RuntimeInfo, ShaderCacheFileDesc, ShaderCacheSessionDesc,
+};
 pub use command::{
     AtomicCopyDependency, BarrierSubresourceRange, BoundRenderTargetClear, Box3D, BufferFillDesc,
     BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, CopyDescriptorsRange,
@@ -305,6 +307,7 @@ pub enum Record {
         binding: Option<PsdbBinding>,
     },
     ApplicationIdentity(ApplicationIdentity),
+    Runtime(RuntimeInfo),
     StateObjectDatabase {
         id: ObjectId,
         path: String,
@@ -376,6 +379,7 @@ impl Record {
             Self::Video { .. } => ids::D3D_VIDEO,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
+            Self::Runtime(_) => ids::D3D_RUNTIME,
             Self::StateObjectDatabase { .. } => ids::D3D_STATE_OBJECT_DATABASE,
             Self::StateObjectDatabaseOperation { .. } => ids::D3D_STATE_OBJECT_DATABASE_OPERATION,
             Self::StateObjectDatabaseCapture(_) => ids::D3D_STATE_OBJECT_DATABASE_CAPTURE,
@@ -582,6 +586,7 @@ impl Record {
                 }
             }
             Self::ApplicationIdentity(identity) => identity.encode(&mut writer)?,
+            Self::Runtime(runtime) => runtime.encode(&mut writer)?,
             Self::StateObjectDatabase { id, path, desc } => {
                 writer.u32(id.raw());
                 writer.string(path)?;
@@ -818,6 +823,8 @@ impl Record {
             Self::PsdbBinding { object, binding }
         } else if id == ids::D3D_APPLICATION_IDENTITY {
             Self::ApplicationIdentity(ApplicationIdentity::decode(&mut reader)?)
+        } else if id == ids::D3D_RUNTIME {
+            Self::Runtime(RuntimeInfo::decode(&mut reader)?)
         } else if id == ids::D3D_STATE_OBJECT_DATABASE {
             Self::StateObjectDatabase {
                 id: ObjectId::from_raw(reader.u32()?),

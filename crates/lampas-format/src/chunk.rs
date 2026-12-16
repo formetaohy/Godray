@@ -143,6 +143,7 @@ pub mod ids {
     pub const D3D_DUMP_FILE: ChunkId = chunk_id(b"D3DF");
     pub const D3D_VIDEO: ChunkId = chunk_id(b"D3VD");
     pub const D3D_FAULT: ChunkId = chunk_id(b"D3FT");
+    pub const D3D_RUNTIME: ChunkId = chunk_id(b"D3RT");
     pub const D3D11_CAPTURE_INFO: ChunkId = chunk_id(b"D1CI");
     pub const D3D11_DEVICE: ChunkId = chunk_id(b"D1DV");
     pub const D3D11_RESOURCE: ChunkId = chunk_id(b"D1DR");
@@ -192,7 +193,7 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
 
-    pub const KNOWN: [ChunkId; 149] = [
+    pub const KNOWN: [ChunkId; 150] = [
         CAPTURE_INFO,
         INSTANCE,
         PHYSICAL_DEVICE,
@@ -294,6 +295,7 @@ pub mod ids {
         D3D_DUMP_FILE,
         D3D_VIDEO,
         D3D_FAULT,
+        D3D_RUNTIME,
         D3D11_CAPTURE_INFO,
         D3D11_DEVICE,
         D3D11_RESOURCE,

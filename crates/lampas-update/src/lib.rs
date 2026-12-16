@@ -114,6 +114,10 @@ fn installation_files() -> Vec<String> {
     let mut files = installed_files().to_vec();
     files.push("android/arm64-v8a/libVkLayer_LAMPAS_capture.so".to_owned());
     files.push("android/x86_64/libVkLayer_LAMPAS_capture.so".to_owned());
+    if cfg!(windows) {
+        files.push("D3D12/D3D12Core.dll".to_owned());
+        files.push("D3D12/d3d12SDKLayers.dll".to_owned());
+    }
     files
 }
 

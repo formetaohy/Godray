@@ -486,6 +486,7 @@ struct ReplayState {
     info_queue: Option<ID3D12InfoQueue>,
     multisampler: Option<Multisampler>,
     warnings: Vec<String>,
+    _runtime_factory: Option<agility::DeviceFactory>,
 }
 
 fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Error {
@@ -569,11 +570,21 @@ fn create_root_signature(
         .map_err(windows_error("CreateRootSignature"))
 }
 
-fn enable_debug_layer(driver_messages: Option<bool>) -> Result<(), Error> {
+fn enable_debug_layer(
+    factory: Option<&agility::DeviceFactory>,
+    driver_messages: Option<bool>,
+) -> Result<(), Error> {
     let mut debug: Option<ID3D12Debug> = None;
-    unsafe { D3D12GetDebugInterface(&mut debug) }.map_err(|error| {
-        Error::Windows(format!("Direct3D 12 debug layer is unavailable: {error}"))
-    })?;
+    if let Some(factory) = factory {
+        let raw = factory
+            .get_configuration_interface(&agility::CLSID_DEBUG, &agility::IID_DEBUG)
+            .map_err(Error::Windows)?;
+        debug = Some(unsafe { ID3D12Debug::from_raw(raw) });
+    } else {
+        unsafe { D3D12GetDebugInterface(&mut debug) }.map_err(|error| {
+            Error::Windows(format!("Direct3D 12 debug layer is unavailable: {error}"))
+        })?;
+    }
     let debug = debug.ok_or_else(|| {
         Error::Windows("D3D12GetDebugInterface returned no debug layer".to_owned())
     })?;
@@ -722,8 +733,58 @@ unsafe fn resource_option(raw: *mut c_void) -> ManuallyDrop<Option<ID3D12Resourc
     })
 }
 
-fn create_replay_device(capture: &Capture, feature_level: u32) -> Result<ID3D12Device, Error> {
+fn create_replay_device(
+    factory: Option<&agility::DeviceFactory>,
+    capture: &Capture,
+    feature_level: u32,
+) -> Result<ID3D12Device, Error> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    if let Some(factory) = factory {
+        if let Some(info) = &capture.device
+            && let Ok(dxgi) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
+        {
+            let mut index = 0u32;
+            while let Ok(adapter) = unsafe { dxgi.EnumAdapters1(index) } {
+                index += 1;
+                let Ok(description) = (unsafe { adapter.GetDesc1() }) else {
+                    continue;
+                };
+                let luid = (u64::from(description.AdapterLuid.HighPart as u32) << 32)
+                    | u64::from(description.AdapterLuid.LowPart);
+                if luid != info.adapter_luid {
+                    continue;
+                }
+                let mut raw: *mut c_void = std::ptr::null_mut();
+                let result = unsafe {
+                    factory.create_device(
+                        Interface::as_raw(&adapter),
+                        feature_level as i32,
+                        &ID3D12Device::IID,
+                        &mut raw,
+                    )
+                };
+                if result.0 >= 0 && !raw.is_null() {
+                    return Ok(unsafe { ID3D12Device::from_raw(raw) });
+                }
+            }
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            factory.create_device(
+                std::ptr::null_mut(),
+                feature_level as i32,
+                &ID3D12Device::IID,
+                &mut raw,
+            )
+        };
+        if result.0 < 0 || raw.is_null() {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 device creation failed: 0x{:08x}",
+                result.0
+            )));
+        }
+        return Ok(unsafe { ID3D12Device::from_raw(raw) });
+    }
     if let Some(info) = &capture.device
         && let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
     {
@@ -840,17 +901,39 @@ fn apply_default_psdb(
     Ok(())
 }
 
-fn apply_application_identity(identity: Option<&md::ApplicationIdentity>) -> Result<(), Error> {
+fn apply_application_identity(
+    factory: Option<&agility::DeviceFactory>,
+    identity: Option<&md::ApplicationIdentity>,
+) -> Result<(), Error> {
     let Some(identity) = identity else {
         return Ok(());
     };
     let mut raw: *mut c_void = std::ptr::null_mut();
-    let result = unsafe {
-        agility::get_interface(
+    let result = if let Some(factory) = factory {
+        match factory.get_configuration_interface(
             &agility::CLSID_APPLICATION_IDENTITY,
             &agility::IID_APPLICATION_IDENTITY,
-            &mut raw,
-        )
+        ) {
+            Ok(value) => {
+                raw = value;
+                windows::core::HRESULT(0)
+            }
+            Err(_) => unsafe {
+                agility::get_interface(
+                    &agility::CLSID_APPLICATION_IDENTITY,
+                    &agility::IID_APPLICATION_IDENTITY,
+                    &mut raw,
+                )
+            },
+        }
+    } else {
+        unsafe {
+            agility::get_interface(
+                &agility::CLSID_APPLICATION_IDENTITY,
+                &agility::IID_APPLICATION_IDENTITY,
+                &mut raw,
+            )
+        }
     };
     if result.0 < 0 || raw.is_null() {
         return Err(Error::Windows(format!(
@@ -890,15 +973,25 @@ impl ReplayState {
     }
 
     fn create(capture: &Capture, frame: u32, validate: bool) -> Result<Self, Error> {
+        let runtime = crate::windows::runtime::select(
+            capture.runtime.as_ref(),
+            capture.info.as_ref().map(|info| info.executable.as_str()),
+        )
+        .map_err(Error::Windows)?;
+        let factory = runtime
+            .as_ref()
+            .map(|runtime| agility::DeviceFactory::create(runtime.sdk_version, &runtime.directory))
+            .transpose()
+            .map_err(Error::Windows)?;
         if validate {
-            enable_debug_layer(capture.driver_messages)?;
+            enable_debug_layer(factory.as_ref(), capture.driver_messages)?;
         }
-        apply_application_identity(capture.application_identity.as_ref())?;
+        apply_application_identity(factory.as_ref(), capture.application_identity.as_ref())?;
         let feature = capture
             .info
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
-        let device = create_replay_device(capture, feature)?;
+        let device = create_replay_device(factory.as_ref(), capture, feature)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {
@@ -947,6 +1040,7 @@ impl ReplayState {
             info_queue,
             multisampler: None,
             warnings: Vec::new(),
+            _runtime_factory: factory,
         };
         let frame_ref = capture.frames.get(&frame);
         let sessions = create_shader_cache_sessions(&state.device, &capture.shader_cache_sessions)?;

@@ -66,6 +66,12 @@ try {
     $androidDestination = Join-Path $installDir 'android'
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $androidDestination
     Copy-Item -Recurse -Force $androidSource $androidDestination
+    if (Test-Path -PathType Container (Join-Path $unpack 'D3D12')) {
+        $d3d12Source = Join-Path $unpack 'D3D12'
+        $d3d12Destination = Join-Path $installDir 'D3D12'
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $d3d12Destination
+        Copy-Item -Recurse -Force $d3d12Source $d3d12Destination
+    }
 
     $normalized = $installDir.TrimEnd('\')
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
