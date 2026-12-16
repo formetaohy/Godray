@@ -105,6 +105,19 @@ enum Kind {
 }
 
 impl Kind {
+    const fn has_object_name(self) -> bool {
+        !matches!(
+            self,
+            Self::Factory
+                | Self::Swapchain
+                | Self::StateObjectProperties
+                | Self::Debug
+                | Self::ApplicationIdentity
+                | Self::DeviceTools
+                | Self::DeviceDumpFile
+        )
+    }
+
     const fn name(self) -> &'static str {
         match self {
             Self::Device => "device",
@@ -1481,6 +1494,11 @@ unsafe fn wrap_object(
     object_id: u32,
     table: Vec<usize>,
 ) -> *mut c_void {
+    let mut table = table;
+    if kind.has_object_name() {
+        table[std::mem::offset_of!(ID3D12Object_Vtbl, SetName) / 8] =
+            object_set_name as *const () as usize;
+    }
     let interfaces = interface_candidates(kind)
         .into_iter()
         .filter(|iid| unsafe { raw_query_interface(inner, iid) })
@@ -1768,6 +1786,35 @@ unsafe extern "system" fn proxy_command_list_gpu_copy_descriptors_copy(
             ranges: model,
         })
     });
+}
+
+unsafe extern "system" fn object_set_name(
+    this: *mut c_void,
+    name: windows::core::PCWSTR,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(*mut c_void, windows::core::PCWSTR) -> HRESULT = unsafe {
+        std::mem::transmute(*original.add(std::mem::offset_of!(ID3D12Object_Vtbl, SetName) / 8))
+    };
+    let result = unsafe { function(wrapper.inner, name) };
+    if result.0 < 0 || wrapper.object_id == 0 {
+        return result;
+    }
+    let text = if name.0.is_null() {
+        String::new()
+    } else {
+        unsafe { read_wide_name(name) }
+    };
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    guard.records.push(md::Record::ObjectNamed {
+        id: ObjectId::from_raw(wrapper.object_id),
+        name: text,
+    });
+    result
 }
 
 unsafe extern "system" fn wrapper_query_interface(

@@ -886,6 +886,11 @@ unsafe fn wrap_object(
     object_id: u32,
     table: Vec<usize>,
 ) -> *mut c_void {
+    let mut table = table;
+    if !matches!(kind, Kind::Device | Kind::Swapchain) {
+        table[std::mem::offset_of!(ID3D11DeviceChild_Vtbl, SetPrivateData) / 8] =
+            object_set_private_data as *const () as usize;
+    }
     let interfaces = interface_candidates(kind)
         .into_iter()
         .filter(|iid| unsafe { raw_query_interface(inner, iid) })
@@ -920,6 +925,67 @@ fn set_common(table: &mut [usize]) {
 
 unsafe fn wrapper_from(this: *mut c_void) -> &'static Wrapper {
     unsafe { &*(this as *const Wrapper) }
+}
+
+const DEBUG_OBJECT_NAME: GUID = GUID::from_u128(0x429b8c22_9188_4b0c_8742_acb0bf85c200);
+const DEBUG_OBJECT_NAME_W: GUID = GUID::from_u128(0x4cca5fd8_921f_42c8_8566_70caf2a9b741);
+
+unsafe extern "system" fn object_set_private_data(
+    this: *mut c_void,
+    guid: *const GUID,
+    data_size: u32,
+    data: *const c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *const c_void,
+    ) -> HRESULT = unsafe {
+        std::mem::transmute(
+            *original.add(std::mem::offset_of!(ID3D11DeviceChild_Vtbl, SetPrivateData) / 8),
+        )
+    };
+    let result = unsafe { function(wrapper.inner, guid, data_size, data) };
+    if result.0 < 0 || wrapper.object_id == 0 || guid.is_null() {
+        return result;
+    }
+    let guid = unsafe { *guid };
+    let wide = guid == DEBUG_OBJECT_NAME_W;
+    if !wide && guid != DEBUG_OBJECT_NAME {
+        return result;
+    }
+    let bytes = if data.is_null() || data_size == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size as usize) }
+    };
+    let name = if wide {
+        let units = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect::<Vec<_>>();
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_owned()
+    } else {
+        String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .to_owned()
+    };
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    guard.records.push(md::Record::ObjectNamed {
+        id: ObjectId::from_raw(wrapper.object_id),
+        name,
+    });
+    result
 }
 
 unsafe extern "system" fn wrapper_add_ref(this: *mut c_void) -> u32 {

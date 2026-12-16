@@ -188,6 +188,45 @@ fn install_device(device: *mut AnyObject) {
     );
 }
 
+pub(super) fn install_label(pointer: *mut AnyObject) {
+    let _ = install(
+        pointer,
+        "setLabel:",
+        sel!(setLabel:),
+        replacement_set_label as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_set_label(
+    this: *mut AnyObject,
+    sel: Sel,
+    label: *mut AnyObject,
+) {
+    let call = original!(
+        "setLabel:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, label) };
+    let text = if label.is_null() {
+        String::new()
+    } else {
+        unsafe { metadata::nsstring(label) }.to_string()
+    };
+    state::observe(|capturer| {
+        let pointer = this as usize;
+        let Some((id, kind)) = capturer.objects.get(&pointer).copied() else {
+            return;
+        };
+        if matches!(
+            kind,
+            ObjectKind::Buffer | ObjectKind::Texture | ObjectKind::IndirectCommandBuffer
+        ) {
+            capturer.record(md::Record::ObjectNamed { id, name: text });
+        }
+    });
+}
+
 fn install_queue(queue: *mut AnyObject) {
     let _ = install(
         queue,

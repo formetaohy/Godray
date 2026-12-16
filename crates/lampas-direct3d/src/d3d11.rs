@@ -32,6 +32,7 @@ pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
     pub resources: BTreeMap<ObjectId, Resource>,
+    pub names: BTreeMap<ObjectId, String>,
     pub shaders: BTreeMap<ObjectId, md::Shader>,
     pub input_layouts: BTreeMap<ObjectId, md::InputLayout>,
     pub views: BTreeMap<ObjectId, md::View>,
@@ -75,6 +76,7 @@ impl Capture {
             info: None,
             device: None,
             resources: BTreeMap::new(),
+            names: BTreeMap::new(),
             shaders: BTreeMap::new(),
             input_layouts: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -124,6 +126,9 @@ impl Capture {
                             id: id.raw(),
                         });
                     }
+                }
+                md::Record::ObjectNamed { id, name } => {
+                    capture.names.insert(id, name);
                 }
                 md::Record::Shader { id, shader } => {
                     if capture.shaders.insert(id, shader).is_some() {

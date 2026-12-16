@@ -92,7 +92,7 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             ResourceInfo {
                 id: resource.id,
                 kind: resource.resource.kind.kind_name().to_owned(),
-                name: String::new(),
+                name: capture.names.get(&resource.id).cloned().unwrap_or_default(),
                 pixel,
                 unreadable_format,
             },

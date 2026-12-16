@@ -793,11 +793,18 @@ fn resources_text(
         {
             continue;
         }
+        let name = capture
+            .names
+            .get(&resource.id)
+            .filter(|name| !name.is_empty())
+            .map_or_else(String::new, |name| {
+                format!(" name {}", crate::format::quote(name))
+            });
         match &resource.resource.kind {
             md::ResourceKind::Buffer(buffer) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind buffer size {} usage {} bind {:#x}",
+                    "resource {} kind buffer size {} usage {} bind {:#x}{name}",
                     resource.id.raw(),
                     crate::format::bytes(u64::from(buffer.byte_width)),
                     buffer.usage,
@@ -807,7 +814,7 @@ fn resources_text(
             md::ResourceKind::Texture1D(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind texture1d extent {} array {} mips {} format 0x{:x} usage {} bind {:#x}",
+                    "resource {} kind texture1d extent {} array {} mips {} format 0x{:x} usage {} bind {:#x}{name}",
                     resource.id.raw(),
                     texture.width,
                     texture.array_size,
@@ -820,7 +827,7 @@ fn resources_text(
             md::ResourceKind::Texture2D(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind texture2d extent {}x{} array {} mips {} format 0x{:x} usage {} bind {:#x}",
+                    "resource {} kind texture2d extent {}x{} array {} mips {} format 0x{:x} usage {} bind {:#x}{name}",
                     resource.id.raw(),
                     texture.width,
                     texture.height,
@@ -834,7 +841,7 @@ fn resources_text(
             md::ResourceKind::Texture3D(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind texture3d extent {}x{}x{} mips {} format 0x{:x} usage {} bind {:#x}",
+                    "resource {} kind texture3d extent {}x{}x{} mips {} format 0x{:x} usage {} bind {:#x}{name}",
                     resource.id.raw(),
                     texture.width,
                     texture.height,

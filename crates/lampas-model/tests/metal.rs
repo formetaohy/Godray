@@ -556,6 +556,15 @@ fn metal_records_round_trip_every_indirect_command_variant() {
         md::Record::decode(ids::METAL_RESOURCE, &payload).unwrap(),
         resource
     );
+    let named = md::Record::ObjectNamed {
+        id: id(9),
+        name: "icb".to_owned(),
+    };
+    let payload = named.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(ids::OBJECT_NAMED, &payload).unwrap(),
+        named
+    );
 }
 
 #[test]

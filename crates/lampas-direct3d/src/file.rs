@@ -359,6 +359,7 @@ pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
     pub application_identity: Option<md::ApplicationIdentity>,
+    pub names: BTreeMap<ObjectId, String>,
     pub annotation_mode: Option<u32>,
     pub driver_messages: Option<bool>,
     pub dump_file: Option<md::DumpFileConfig>,
@@ -408,6 +409,7 @@ impl Capture {
             info: None,
             device: None,
             application_identity: None,
+            names: BTreeMap::new(),
             annotation_mode: None,
             driver_messages: None,
             dump_file: None,
@@ -457,6 +459,13 @@ impl Capture {
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
+                }
+                md::Record::ObjectNamed { id, name } => {
+                    capture.names.insert(id, name.clone());
+                    if let Some(resource) = capture.resources.get_mut(&id) {
+                        resource.name = name.clone();
+                        resource.resource.name = name;
+                    }
                 }
                 md::Record::AnnotationMode(mode) => capture.annotation_mode = Some(mode),
                 md::Record::DriverReportedMessages(enabled) => {
@@ -1621,7 +1630,8 @@ impl Capture {
             | md::StateSubobject::PrerasterizationOutputLinkageSignature { .. }
             | md::StateSubobject::PrerasterizationShadersPartialProgramFields { .. }
             | md::StateSubobject::PixelShaderPartialProgramFields { .. }
-            | md::StateSubobject::MlirProgram { .. } => {}
+            | md::StateSubobject::MlirProgram { .. }
+            | md::StateSubobject::Graphics(_) => {}
         }
         Ok(())
     }

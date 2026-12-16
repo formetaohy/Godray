@@ -292,6 +292,10 @@ pub enum Record {
         binding: Option<PsdbBinding>,
     },
     ApplicationIdentity(ApplicationIdentity),
+    ObjectNamed {
+        id: ObjectId,
+        name: String,
+    },
     AnnotationMode(u32),
     DriverReportedMessages(bool),
     DumpFile(DumpFileConfig),
@@ -347,6 +351,7 @@ impl Record {
             Self::ShaderCacheSession { .. } => ids::D3D_SHADER_CACHE_SESSION,
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
+            Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::AnnotationMode(_) => ids::D3D_ANNOTATION_MODE,
             Self::DriverReportedMessages(_) => ids::D3D_DRIVER_MESSAGE,
             Self::DumpFile(_) => ids::D3D_DUMP_FILE,
@@ -544,6 +549,10 @@ impl Record {
                 }
             }
             Self::ApplicationIdentity(identity) => identity.encode(&mut writer)?,
+            Self::ObjectNamed { id, name } => {
+                writer.u32(id.raw());
+                writer.string(name)?;
+            }
             Self::AnnotationMode(mode) => writer.u32(*mode),
             Self::DriverReportedMessages(enabled) => writer.bool(*enabled),
             Self::DumpFile(config) => config.encode(&mut writer),
@@ -757,6 +766,11 @@ impl Record {
             Self::PsdbBinding { object, binding }
         } else if id == ids::D3D_APPLICATION_IDENTITY {
             Self::ApplicationIdentity(ApplicationIdentity::decode(&mut reader)?)
+        } else if id == ids::OBJECT_NAMED {
+            Self::ObjectNamed {
+                id: ObjectId::from_raw(reader.u32()?),
+                name: reader.string()?,
+            }
         } else if id == ids::D3D_ANNOTATION_MODE {
             Self::AnnotationMode(reader.u32()?)
         } else if id == ids::D3D_DRIVER_MESSAGE {

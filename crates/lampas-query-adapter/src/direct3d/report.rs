@@ -978,6 +978,161 @@ fn le_qword(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
 }
 
+#[derive(Default)]
+struct GenericProgramGraphics {
+    program_name: String,
+    input_layout: Vec<md::InputElement>,
+    ib_strip_cut_value: u32,
+    primitive_topology: Option<u32>,
+    render_targets: Option<(u32, [u32; 8])>,
+    depth_stencil_format: Option<u32>,
+    sample_desc: Option<(u32, u32)>,
+    sample_mask: Option<u32>,
+    blend: Option<md::BlendDesc>,
+    rasterizer: Option<md::RasterizerDesc>,
+    depth_stencil: Option<md::DepthStencilDesc>,
+}
+
+fn program_identifier_bytes(identifier: &md::ProgramIdentifier) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    for word in identifier.opaque_data {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+fn collect_program_graphics(
+    capture: &Capture,
+    state_object: ObjectId,
+    indices: &[u32],
+    graphics: &mut GenericProgramGraphics,
+    depth: u32,
+) -> Result<(), Error> {
+    if depth > 16 {
+        return Err(d3d12_error(format!(
+            "Direct3D 12 state object {} program {} nests partial programs too deeply",
+            state_object.raw(),
+            graphics.program_name
+        )));
+    }
+    let object = capture.state_objects.get(&state_object).ok_or_else(|| {
+        d3d12_error(format!(
+            "Direct3D 12 state object {} is missing from the capture",
+            state_object.raw()
+        ))
+    })?;
+    for index in indices {
+        let subobject = object.desc.subobjects.get(*index as usize).ok_or_else(|| {
+            d3d12_error(format!(
+                "Direct3D 12 state object {} program {} references subobject {} of {}",
+                state_object.raw(),
+                graphics.program_name,
+                index,
+                object.desc.subobjects.len()
+            ))
+        })?;
+        match subobject {
+            md::StateSubobject::Graphics(graphics_subobject) => match graphics_subobject.as_ref() {
+                md::PipelineSubobject::InputLayout(elements) => {
+                    graphics.input_layout = elements.clone();
+                }
+                md::PipelineSubobject::IbStripCutValue(value) => {
+                    graphics.ib_strip_cut_value = *value;
+                }
+                md::PipelineSubobject::PrimitiveTopology(value) => {
+                    graphics.primitive_topology = Some(*value);
+                }
+                md::PipelineSubobject::RenderTargetFormats {
+                    num_render_targets,
+                    formats,
+                } => {
+                    graphics.render_targets = Some((*num_render_targets, *formats));
+                }
+                md::PipelineSubobject::DepthStencilFormat(value) => {
+                    graphics.depth_stencil_format = Some(*value);
+                }
+                md::PipelineSubobject::SampleDesc { count, quality } => {
+                    graphics.sample_desc = Some((*count, *quality));
+                }
+                md::PipelineSubobject::SampleMask(value) => {
+                    graphics.sample_mask = Some(*value);
+                }
+                md::PipelineSubobject::Blend(blend) => {
+                    graphics.blend = Some(blend.as_ref().clone());
+                }
+                md::PipelineSubobject::Rasterizer(rasterizer) => {
+                    graphics.rasterizer = Some(*rasterizer);
+                }
+                md::PipelineSubobject::DepthStencil(state) => {
+                    graphics.depth_stencil = Some(*state);
+                }
+                _ => {}
+            },
+            md::StateSubobject::PartialGraphicsProgram { subobjects, .. } => {
+                collect_program_graphics(capture, state_object, subobjects, graphics, depth + 1)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn resolve_generic_program(
+    capture: &Capture,
+    state: &D3d12State,
+) -> Result<Option<GenericProgramGraphics>, Error> {
+    let Some(state_object) = state.state_object else {
+        return Ok(None);
+    };
+    let Some(md::SetProgram::GenericPipeline { program_identifier }) = state.program.as_ref()
+    else {
+        return Ok(None);
+    };
+    let identifier = program_identifier_bytes(program_identifier);
+    let Some(name) =
+        capture
+            .state_object_identifiers
+            .iter()
+            .find_map(|((object, kind, name), data)| {
+                (*object == state_object
+                    && *kind == md::IdentifierKind::Program
+                    && *data == identifier)
+                    .then(|| name.clone())
+            })
+    else {
+        return Ok(None);
+    };
+    let Some(object) = capture.state_objects.get(&state_object) else {
+        return Ok(None);
+    };
+    let indices = object
+        .desc
+        .subobjects
+        .iter()
+        .find_map(|subobject| match subobject {
+            md::StateSubobject::GenericProgram {
+                program_name,
+                subobjects,
+                ..
+            }
+            | md::StateSubobject::PartialGraphicsProgram {
+                program_name,
+                subobjects,
+                ..
+            } if *program_name == name => Some(subobjects.clone()),
+            _ => None,
+        });
+    let Some(indices) = indices else {
+        return Ok(None);
+    };
+    let mut graphics = GenericProgramGraphics {
+        program_name: name,
+        ..GenericProgramGraphics::default()
+    };
+    collect_program_graphics(capture, state_object, &indices, &mut graphics, 0)?;
+    Ok(Some(graphics))
+}
+
 fn geometry_input(
     capture: &Capture,
     frame: u32,
@@ -993,22 +1148,38 @@ fn geometry_input(
     }
     let command = commands[event as usize - 1];
     let state = d3d12_state(capture, frame, event)?;
-    if state.state_object.is_some() {
-        return Err(d3d12_error(
-            "geometry cannot resolve Direct3D 12 state objects yet",
-        ));
-    }
-    let pipeline_id = state
-        .pipeline
-        .ok_or_else(|| d3d12_error(format!("event {event} has no graphics pipeline")))?;
-    let Some(md::PipelineDesc::Graphics(graphics)) = capture.pipelines.get(&pipeline_id) else {
+    let program_graphics = if state.pipeline.is_none() && state.state_object.is_some() {
+        resolve_generic_program(capture, &state)?
+    } else {
+        None
+    };
+    let (input_layout, strip_cut_value) = if let Some(pipeline_id) = state.pipeline {
+        let Some(md::PipelineDesc::Graphics(graphics)) = capture.pipelines.get(&pipeline_id) else {
+            return Err(d3d12_error(format!(
+                "event {event} has no graphics pipeline"
+            )));
+        };
+        (
+            graphics.input_layout.as_slice(),
+            graphics.ib_strip_cut_value,
+        )
+    } else if let Some(graphics) = program_graphics.as_ref() {
+        (
+            graphics.input_layout.as_slice(),
+            graphics.ib_strip_cut_value,
+        )
+    } else if state.state_object.is_some() {
+        return Err(d3d12_error(format!(
+            "geometry cannot resolve Direct3D 12 state object event {event} without a bound generic program"
+        )));
+    } else {
         return Err(d3d12_error(format!(
             "event {event} has no graphics pipeline"
         )));
     };
     let mut next_offset: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut attributes = Vec::with_capacity(graphics.input_layout.len());
-    for (location, element) in graphics.input_layout.iter().enumerate() {
+    let mut attributes = Vec::with_capacity(input_layout.len());
+    for (location, element) in input_layout.iter().enumerate() {
         let format = PixelFormat::from_dxgi_code(element.format).ok_or_else(|| {
             d3d12_error(format!(
                 "vertex attribute {location} uses Direct3D 12 format 0x{:x}, which geometry cannot decode",
@@ -1037,12 +1208,10 @@ fn geometry_input(
             buffer: resource,
             offset,
             stride: u64::from(stride),
-            per_instance: graphics
-                .input_layout
+            per_instance: input_layout
                 .iter()
                 .any(|element| element.input_slot == slot && element.input_slot_class == 1),
-            divisor: graphics
-                .input_layout
+            divisor: input_layout
                 .iter()
                 .filter(|element| element.input_slot == slot)
                 .map(|element| element.instance_data_step_rate.max(1))
@@ -1054,8 +1223,8 @@ fn geometry_input(
         .iter()
         .map(|(slot, view)| binding_for(*slot, view.resource, view.offset, view.stride))
         .collect();
-    let restart = if graphics.ib_strip_cut_value != 0 {
-        Some(if graphics.ib_strip_cut_value == 1 {
+    let restart = if strip_cut_value != 0 {
+        Some(if strip_cut_value == 1 {
             0xffff
         } else {
             0xffff_ffff
@@ -1254,6 +1423,7 @@ fn geometry_input(
 struct D3d12State {
     pipeline: Option<ObjectId>,
     state_object: Option<ObjectId>,
+    program: Option<md::SetProgram>,
     graphics_root: Option<ObjectId>,
     compute_root: Option<ObjectId>,
     heaps: Vec<ObjectId>,
@@ -1275,14 +1445,19 @@ impl D3d12State {
             md::Command::SetPipelineState { pipeline } => {
                 self.pipeline = *pipeline;
                 self.state_object = None;
+                self.program = None;
             }
             md::Command::ClearState { pipeline } => {
                 self.pipeline = *pipeline;
                 self.state_object = None;
+                self.program = None;
             }
             md::Command::SetStateObject { state_object } => {
                 self.state_object = *state_object;
                 self.pipeline = None;
+            }
+            md::Command::SetProgram { program } => {
+                self.program = Some(program.clone());
             }
             md::Command::SetGraphicsRootSignature { root_signature } => {
                 self.graphics_root = *root_signature;
@@ -1452,6 +1627,40 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         }
     }
     report.state_object = state.state_object;
+    if state.pipeline.is_none()
+        && let Some(graphics) = resolve_generic_program(capture, &state)?
+    {
+        let render_targets = graphics
+            .render_targets
+            .map_or(0, |(num_render_targets, _)| num_render_targets);
+        let blend_count = graphics.blend.as_ref().map_or(0, |blend| {
+            blend
+                .render_targets
+                .iter()
+                .filter(|target| target.blend_enable)
+                .count()
+        });
+        let (depth_enable, depth_write_mask, depth_func) = graphics
+            .depth_stencil
+            .as_ref()
+            .map_or((false, 0, 0), |state| {
+                (state.depth_enable, state.depth_write_mask, state.depth_func)
+            });
+        let (fill, cull) = graphics.rasterizer.as_ref().map_or((0, 0), |rasterizer| {
+            (rasterizer.fill_mode, rasterizer.cull_mode)
+        });
+        let (sample_count, sample_quality) = graphics.sample_desc.unwrap_or((1, 0));
+        report.pipeline_kind = Some("state-object-program".to_owned());
+        report.pipeline_detail = Some(format!(
+            "program={} topology={} fill={fill} cull={cull} depth={}/{depth_write_mask}/{depth_func} blend={blend_count} samples={sample_count}x{sample_quality} rtvs={render_targets} dsv={:#x} inputs={} sampleMask={:#x}",
+            graphics.program_name,
+            graphics.primitive_topology.unwrap_or(0),
+            u8::from(depth_enable),
+            graphics.depth_stencil_format.unwrap_or(0),
+            graphics.input_layout.len(),
+            graphics.sample_mask.unwrap_or(0)
+        ));
+    }
     report.facts.push(format!(
         "graphics-root {} compute-root {}",
         state

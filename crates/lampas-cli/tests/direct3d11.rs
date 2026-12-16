@@ -170,6 +170,10 @@ fn write_capture(path: &Path) -> Vec<u8> {
                 initial: None,
             },
         },
+        md::Record::ObjectNamed {
+            id: id(1),
+            name: "volume".to_owned(),
+        },
         md::Record::View {
             id: id(5),
             view: md::View {
@@ -355,7 +359,8 @@ fn direct3d11_inspects_dimensions_queries_lists_and_extended_commands() {
     assert!(
         resources
             .text
-            .contains("resource 1 kind texture3d extent 2x2x2"),
+            .contains("resource 1 kind texture3d extent 2x2x2")
+            && resources.text.contains("name volume"),
         "{}",
         resources.text
     );

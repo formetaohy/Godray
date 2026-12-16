@@ -686,7 +686,7 @@ fn stream_subobject_layout(kind: i32) -> Result<(usize, usize), String> {
     Ok(layout)
 }
 
-fn stream_output_from_windows(
+pub(crate) fn stream_output_from_windows(
     desc: &d3d12::D3D12_STREAM_OUTPUT_DESC,
 ) -> Result<md::StreamOutput, String> {
     let mut entries = Vec::new();
@@ -723,7 +723,7 @@ fn stream_output_from_windows(
     })
 }
 
-fn blend_from_windows(desc: &d3d12::D3D12_BLEND_DESC) -> md::BlendDesc {
+pub(crate) fn blend_from_windows(desc: &d3d12::D3D12_BLEND_DESC) -> md::BlendDesc {
     let mut render_targets = [md::RenderTargetBlend {
         blend_enable: false,
         logic_op_enable: false,
@@ -746,7 +746,7 @@ fn blend_from_windows(desc: &d3d12::D3D12_BLEND_DESC) -> md::BlendDesc {
     }
 }
 
-fn blend_to_windows(desc: &md::BlendDesc) -> d3d12::D3D12_BLEND_DESC {
+pub(crate) fn blend_to_windows(desc: &md::BlendDesc) -> d3d12::D3D12_BLEND_DESC {
     let mut render_targets = [d3d12::D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
     for (target, source) in render_targets.iter_mut().zip(desc.render_targets.iter()) {
         *target = render_target_blend_to_windows(*source);
@@ -758,7 +758,7 @@ fn blend_to_windows(desc: &md::BlendDesc) -> d3d12::D3D12_BLEND_DESC {
     }
 }
 
-fn rasterizer_from_windows(desc: &d3d12::D3D12_RASTERIZER_DESC) -> md::RasterizerDesc {
+pub(crate) fn rasterizer_from_windows(desc: &d3d12::D3D12_RASTERIZER_DESC) -> md::RasterizerDesc {
     md::RasterizerDesc {
         fill_mode: desc.FillMode.0 as u32,
         cull_mode: desc.CullMode.0 as u32,
@@ -774,7 +774,7 @@ fn rasterizer_from_windows(desc: &d3d12::D3D12_RASTERIZER_DESC) -> md::Rasterize
     }
 }
 
-fn rasterizer_to_windows(desc: &md::RasterizerDesc) -> d3d12::D3D12_RASTERIZER_DESC {
+pub(crate) fn rasterizer_to_windows(desc: &md::RasterizerDesc) -> d3d12::D3D12_RASTERIZER_DESC {
     d3d12::D3D12_RASTERIZER_DESC {
         FillMode: d3d12::D3D12_FILL_MODE(desc.fill_mode as i32),
         CullMode: d3d12::D3D12_CULL_MODE(desc.cull_mode as i32),
@@ -792,7 +792,9 @@ fn rasterizer_to_windows(desc: &md::RasterizerDesc) -> d3d12::D3D12_RASTERIZER_D
     }
 }
 
-fn depth_stencil_from_windows(desc: &d3d12::D3D12_DEPTH_STENCIL_DESC) -> md::DepthStencilDesc {
+pub(crate) fn depth_stencil_from_windows(
+    desc: &d3d12::D3D12_DEPTH_STENCIL_DESC,
+) -> md::DepthStencilDesc {
     md::DepthStencilDesc {
         depth_enable: desc.DepthEnable.0 != 0,
         depth_write_mask: desc.DepthWriteMask.0 as u32,
@@ -805,7 +807,9 @@ fn depth_stencil_from_windows(desc: &d3d12::D3D12_DEPTH_STENCIL_DESC) -> md::Dep
     }
 }
 
-fn depth_stencil_to_windows(desc: &md::DepthStencilDesc) -> d3d12::D3D12_DEPTH_STENCIL_DESC {
+pub(crate) fn depth_stencil_to_windows(
+    desc: &md::DepthStencilDesc,
+) -> d3d12::D3D12_DEPTH_STENCIL_DESC {
     d3d12::D3D12_DEPTH_STENCIL_DESC {
         DepthEnable: windows::core::BOOL::from(desc.depth_enable),
         DepthWriteMask: d3d12::D3D12_DEPTH_WRITE_MASK(desc.depth_write_mask as i32),
@@ -818,7 +822,9 @@ fn depth_stencil_to_windows(desc: &md::DepthStencilDesc) -> d3d12::D3D12_DEPTH_S
     }
 }
 
-fn depth_stencil_from_windows1(desc: &d3d12::D3D12_DEPTH_STENCIL_DESC1) -> md::DepthStencilDesc1 {
+pub(crate) fn depth_stencil_from_windows1(
+    desc: &d3d12::D3D12_DEPTH_STENCIL_DESC1,
+) -> md::DepthStencilDesc1 {
     md::DepthStencilDesc1 {
         depth_enable: desc.DepthEnable.0 != 0,
         depth_write_mask: desc.DepthWriteMask.0 as u32,
@@ -832,7 +838,9 @@ fn depth_stencil_from_windows1(desc: &d3d12::D3D12_DEPTH_STENCIL_DESC1) -> md::D
     }
 }
 
-fn depth_stencil_to_windows1(desc: &md::DepthStencilDesc1) -> d3d12::D3D12_DEPTH_STENCIL_DESC1 {
+pub(crate) fn depth_stencil_to_windows1(
+    desc: &md::DepthStencilDesc1,
+) -> d3d12::D3D12_DEPTH_STENCIL_DESC1 {
     d3d12::D3D12_DEPTH_STENCIL_DESC1 {
         DepthEnable: windows::core::BOOL::from(desc.depth_enable),
         DepthWriteMask: d3d12::D3D12_DEPTH_WRITE_MASK(desc.depth_write_mask as i32),
@@ -868,7 +876,9 @@ fn depth_op1_to_windows(desc: md::DepthStencilOp1) -> d3d12::D3D12_DEPTH_STENCIL
     }
 }
 
-fn depth_stencil_from_windows2(desc: &d3d12::D3D12_DEPTH_STENCIL_DESC2) -> md::DepthStencilDesc2 {
+pub(crate) fn depth_stencil_from_windows2(
+    desc: &d3d12::D3D12_DEPTH_STENCIL_DESC2,
+) -> md::DepthStencilDesc2 {
     md::DepthStencilDesc2 {
         depth_enable: desc.DepthEnable.0 != 0,
         depth_write_mask: desc.DepthWriteMask.0 as u32,
@@ -880,7 +890,9 @@ fn depth_stencil_from_windows2(desc: &d3d12::D3D12_DEPTH_STENCIL_DESC2) -> md::D
     }
 }
 
-fn depth_stencil_to_windows2(desc: &md::DepthStencilDesc2) -> d3d12::D3D12_DEPTH_STENCIL_DESC2 {
+pub(crate) fn depth_stencil_to_windows2(
+    desc: &md::DepthStencilDesc2,
+) -> d3d12::D3D12_DEPTH_STENCIL_DESC2 {
     d3d12::D3D12_DEPTH_STENCIL_DESC2 {
         DepthEnable: windows::core::BOOL::from(desc.depth_enable),
         DepthWriteMask: d3d12::D3D12_DEPTH_WRITE_MASK(desc.depth_write_mask as i32),
@@ -892,7 +904,7 @@ fn depth_stencil_to_windows2(desc: &md::DepthStencilDesc2) -> d3d12::D3D12_DEPTH
     }
 }
 
-fn input_layout_from_windows(
+pub(crate) fn input_layout_from_windows(
     desc: &d3d12::D3D12_INPUT_LAYOUT_DESC,
 ) -> Result<Vec<md::InputElement>, String> {
     let mut elements = Vec::new();

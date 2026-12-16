@@ -6,7 +6,10 @@ use std::mem::ManuallyDrop;
 use lampas_core::ObjectId;
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{BOOL, Interface, PCWSTR};
+
+use super::pipeline;
 
 fn wide_string(pointer: PCWSTR, what: &str) -> Result<String, String> {
     if pointer.0.is_null() {
@@ -186,6 +189,104 @@ fn read_output_overrides(
         });
     }
     Ok(overrides)
+}
+
+fn parse_graphics_subobject(
+    kind: i32,
+    desc: *const c_void,
+) -> Result<md::PipelineSubobject, String> {
+    if desc.is_null() {
+        return Err(format!(
+            "Direct3D 12 state object subobject type {kind} descriptor is null"
+        ));
+    }
+    let subobject = match kind {
+        14 => md::PipelineSubobject::StreamOutput(pipeline::stream_output_from_windows(unsafe {
+            &*desc.cast::<D3D12_STREAM_OUTPUT_DESC>()
+        })?),
+        15 => md::PipelineSubobject::Blend(Box::new(pipeline::blend_from_windows(unsafe {
+            &*desc.cast::<D3D12_BLEND_DESC>()
+        }))),
+        16 => md::PipelineSubobject::SampleMask(unsafe {
+            (*desc.cast::<D3D12_SAMPLE_MASK>()).SampleMask
+        }),
+        17 => md::PipelineSubobject::Rasterizer(pipeline::rasterizer_from_windows(unsafe {
+            &*desc.cast::<D3D12_RASTERIZER_DESC>()
+        })),
+        18 => md::PipelineSubobject::DepthStencil(pipeline::depth_stencil_from_windows(unsafe {
+            &*desc.cast::<D3D12_DEPTH_STENCIL_DESC>()
+        })),
+        19 => md::PipelineSubobject::InputLayout(pipeline::input_layout_from_windows(unsafe {
+            &*desc.cast::<D3D12_INPUT_LAYOUT_DESC>()
+        })?),
+        20 => md::PipelineSubobject::IbStripCutValue(unsafe {
+            (*desc.cast::<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>()).0 as u32
+        }),
+        21 => md::PipelineSubobject::PrimitiveTopology(unsafe {
+            (*desc.cast::<D3D12_PRIMITIVE_TOPOLOGY_TYPE>()).0 as u32
+        }),
+        22 => {
+            let value = unsafe { &*desc.cast::<D3D12_RT_FORMAT_ARRAY>() };
+            let mut formats = [0u32; 8];
+            for (format, source) in formats.iter_mut().zip(value.RTFormats.iter()) {
+                *format = source.0 as u32;
+            }
+            md::PipelineSubobject::RenderTargetFormats {
+                num_render_targets: value.NumRenderTargets,
+                formats,
+            }
+        }
+        23 => md::PipelineSubobject::DepthStencilFormat(unsafe {
+            (*desc.cast::<D3D12_DEPTH_STENCIL_FORMAT>())
+                .DepthStencilFormat
+                .0 as u32
+        }),
+        24 => {
+            let value = unsafe { &*desc.cast::<DXGI_SAMPLE_DESC>() };
+            md::PipelineSubobject::SampleDesc {
+                count: value.Count,
+                quality: value.Quality,
+            }
+        }
+        27 => md::PipelineSubobject::DepthStencil1(pipeline::depth_stencil_from_windows1(unsafe {
+            &*desc.cast::<D3D12_DEPTH_STENCIL_DESC1>()
+        })),
+        28 => {
+            let value = unsafe { &*desc.cast::<D3D12_VIEW_INSTANCING_DESC>() };
+            let mut locations = Vec::with_capacity(value.ViewInstanceCount as usize);
+            if value.ViewInstanceCount != 0 {
+                if value.pViewInstanceLocations.is_null() {
+                    return Err(
+                        "Direct3D 12 state object view instancing locations are null".to_owned(),
+                    );
+                }
+                for location in unsafe {
+                    std::slice::from_raw_parts(
+                        value.pViewInstanceLocations,
+                        value.ViewInstanceCount as usize,
+                    )
+                } {
+                    locations.push(md::ViewInstanceLocation {
+                        viewport_array_index: location.ViewportArrayIndex,
+                        render_target_array_index: location.RenderTargetArrayIndex,
+                    });
+                }
+            }
+            md::PipelineSubobject::ViewInstancing {
+                locations,
+                flags: value.Flags.0 as u32,
+            }
+        }
+        30 => md::PipelineSubobject::DepthStencil2(pipeline::depth_stencil_from_windows2(unsafe {
+            &*desc.cast::<D3D12_DEPTH_STENCIL_DESC2>()
+        })),
+        _ => {
+            return Err(format!(
+                "Direct3D 12 state graphics subobject type {kind} is not supported"
+            ));
+        }
+    };
+    Ok(subobject)
 }
 
 struct RawNode {
@@ -524,6 +625,9 @@ impl ParseContext<'_> {
                     entrypoints,
                     nodes,
                 }
+            }
+            14..=24 | 27 | 28 | 30 => {
+                md::StateSubobject::Graphics(Box::new(parse_graphics_subobject(kind, desc)?))
             }
             26 => {
                 if desc.is_null() {
@@ -1241,6 +1345,7 @@ fn build_subobject(
             );
             (D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK, value.cast::<c_void>())
         }
+        md::StateSubobject::Graphics(subobject) => build_graphics_subobject(arena, subobject)?,
         md::StateSubobject::Flags { flags } => {
             let value = alloc(arena, *flags);
             (
@@ -1606,6 +1711,183 @@ fn build_subobject(
         }
     };
     Ok((entry.0, entry.1.cast_const()))
+}
+
+fn build_graphics_subobject(
+    arena: &mut Vec<Box<dyn Any>>,
+    subobject: &md::PipelineSubobject,
+) -> Result<(D3D12_STATE_SUBOBJECT_TYPE, *mut c_void), String> {
+    let type_code = subobject.state_object_type().ok_or_else(|| {
+        format!(
+            "Direct3D 12 pipeline subobject {} cannot be used in a state object",
+            subobject.code()
+        )
+    })?;
+    let pointer: *mut c_void = match subobject {
+        md::PipelineSubobject::StreamOutput(output) => {
+            let mut declarations = Vec::with_capacity(output.entries.len());
+            for entry in &output.entries {
+                declarations.push(D3D12_SO_DECLARATION_ENTRY {
+                    Stream: entry.stream,
+                    SemanticName: windows::core::PCSTR(alloc_cstr(arena, &entry.semantic_name)),
+                    SemanticIndex: entry.semantic_index,
+                    StartComponent: entry.start_component as u8,
+                    ComponentCount: entry.component_count as u8,
+                    OutputSlot: entry.output_slot as u8,
+                });
+            }
+            let entry_count = declarations.len() as u32;
+            let entry_pointer = if declarations.is_empty() {
+                std::ptr::null()
+            } else {
+                let data = declarations.into_boxed_slice();
+                let right = data.as_ptr();
+                arena.push(Box::new(data));
+                right
+            };
+            let strides = output.buffer_strides.clone();
+            let stride_count = strides.len() as u32;
+            let stride_pointer = if strides.is_empty() {
+                std::ptr::null()
+            } else {
+                let data = strides.into_boxed_slice();
+                let right = data.as_ptr();
+                arena.push(Box::new(data));
+                right
+            };
+            alloc(
+                arena,
+                D3D12_STREAM_OUTPUT_DESC {
+                    pSODeclaration: entry_pointer,
+                    NumEntries: entry_count,
+                    pBufferStrides: stride_pointer,
+                    NumStrides: stride_count,
+                    RasterizedStream: output.rasterized_stream,
+                },
+            )
+            .cast::<c_void>()
+        }
+        md::PipelineSubobject::Blend(blend) => {
+            alloc(arena, pipeline::blend_to_windows(blend)).cast::<c_void>()
+        }
+        md::PipelineSubobject::SampleMask(mask) => {
+            alloc(arena, D3D12_SAMPLE_MASK { SampleMask: *mask }).cast::<c_void>()
+        }
+        md::PipelineSubobject::Rasterizer(rasterizer) => {
+            alloc(arena, pipeline::rasterizer_to_windows(rasterizer)).cast::<c_void>()
+        }
+        md::PipelineSubobject::DepthStencil(state) => {
+            alloc(arena, pipeline::depth_stencil_to_windows(state)).cast::<c_void>()
+        }
+        md::PipelineSubobject::InputLayout(elements) => {
+            let mut converted = Vec::with_capacity(elements.len());
+            for element in elements {
+                converted.push(D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: windows::core::PCSTR(alloc_cstr(arena, &element.semantic_name)),
+                    SemanticIndex: element.semantic_index,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                        element.format as i32,
+                    ),
+                    InputSlot: element.input_slot,
+                    AlignedByteOffset: element.aligned_byte_offset,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION(element.input_slot_class as i32),
+                    InstanceDataStepRate: element.instance_data_step_rate,
+                });
+            }
+            let count = converted.len() as u32;
+            let pointer = if converted.is_empty() {
+                std::ptr::null()
+            } else {
+                let data = converted.into_boxed_slice();
+                let right = data.as_ptr();
+                arena.push(Box::new(data));
+                right
+            };
+            alloc(
+                arena,
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: pointer,
+                    NumElements: count,
+                },
+            )
+            .cast::<c_void>()
+        }
+        md::PipelineSubobject::IbStripCutValue(value) => {
+            alloc(arena, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(*value as i32)).cast::<c_void>()
+        }
+        md::PipelineSubobject::PrimitiveTopology(value) => {
+            alloc(arena, D3D12_PRIMITIVE_TOPOLOGY_TYPE(*value as i32)).cast::<c_void>()
+        }
+        md::PipelineSubobject::RenderTargetFormats {
+            num_render_targets,
+            formats,
+        } => {
+            let mut values = [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0); 8];
+            for (target, format) in values.iter_mut().zip(formats.iter()) {
+                *target = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(*format as i32);
+            }
+            alloc(
+                arena,
+                D3D12_RT_FORMAT_ARRAY {
+                    RTFormats: values,
+                    NumRenderTargets: *num_render_targets,
+                },
+            )
+            .cast::<c_void>()
+        }
+        md::PipelineSubobject::DepthStencilFormat(format) => alloc(
+            arena,
+            D3D12_DEPTH_STENCIL_FORMAT {
+                DepthStencilFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                    *format as i32,
+                ),
+            },
+        )
+        .cast::<c_void>(),
+        md::PipelineSubobject::SampleDesc { count, quality } => alloc(
+            arena,
+            DXGI_SAMPLE_DESC {
+                Count: *count,
+                Quality: *quality,
+            },
+        )
+        .cast::<c_void>(),
+        md::PipelineSubobject::DepthStencil1(state) => {
+            alloc(arena, pipeline::depth_stencil_to_windows1(state)).cast::<c_void>()
+        }
+        md::PipelineSubobject::ViewInstancing { locations, flags } => {
+            let mut converted = Vec::with_capacity(locations.len());
+            for location in locations {
+                converted.push(D3D12_VIEW_INSTANCE_LOCATION {
+                    ViewportArrayIndex: location.viewport_array_index,
+                    RenderTargetArrayIndex: location.render_target_array_index,
+                });
+            }
+            let count = converted.len() as u32;
+            let locations_pointer = if converted.is_empty() {
+                std::ptr::null()
+            } else {
+                let data = converted.into_boxed_slice();
+                let right = data.as_ptr();
+                arena.push(Box::new(data));
+                right
+            };
+            alloc(
+                arena,
+                D3D12_VIEW_INSTANCING_DESC {
+                    ViewInstanceCount: count,
+                    pViewInstanceLocations: locations_pointer,
+                    Flags: D3D12_VIEW_INSTANCING_FLAGS(*flags as i32),
+                },
+            )
+            .cast::<c_void>()
+        }
+        md::PipelineSubobject::DepthStencil2(state) => {
+            alloc(arena, pipeline::depth_stencil_to_windows2(state)).cast::<c_void>()
+        }
+        _ => unreachable!("state_object_type matched a pipeline-only subobject"),
+    };
+    Ok((D3D12_STATE_SUBOBJECT_TYPE(type_code as i32), pointer))
 }
 
 fn alloc_export_names(arena: &mut Vec<Box<dyn Any>>, names: &[String]) -> (*const PCWSTR, usize) {

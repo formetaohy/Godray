@@ -925,11 +925,16 @@ fn resources_text(
         {
             continue;
         }
+        let name = if resource.resource.name.is_empty() {
+            String::new()
+        } else {
+            format!(" name {}", crate::format::quote(&resource.resource.name))
+        };
         match &resource.resource.kind {
             md::ResourceKind::Buffer(buffer) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind buffer size {} options {:#x}",
+                    "resource {} kind buffer size {} options {:#x}{name}",
                     resource.id.raw(),
                     crate::format::bytes(buffer.length),
                     buffer.options
@@ -943,7 +948,7 @@ fn resources_text(
                 };
                 let _ = writeln!(
                     out,
-                    "resource {} kind {} extent {extent} array {} mips {} samples {} format {} ({:#x}) usage {:#x} options {:#x}",
+                    "resource {} kind {} extent {extent} array {} mips {} samples {} format {} ({:#x}) usage {:#x} options {:#x}{name}",
                     resource.id.raw(),
                     texture_type_name(texture.texture_type),
                     texture.array_length,
@@ -958,7 +963,7 @@ fn resources_text(
             md::ResourceKind::IndirectCommandBuffer(buffer) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind indirect-command-buffer commands {} types {:#x} vertexBinds {} fragmentBinds {} kernelBinds {} threadgroupBinds {} options {:#x}",
+                    "resource {} kind indirect-command-buffer commands {} types {:#x} vertexBinds {} fragmentBinds {} kernelBinds {} threadgroupBinds {} options {:#x}{name}",
                     resource.id.raw(),
                     buffer.max_command_count,
                     buffer.command_types,

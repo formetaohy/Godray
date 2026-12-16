@@ -2385,3 +2385,162 @@ fn direct3d_indirect_rtas_copy_descriptors_mlir_and_partial_program_records_roun
         },
     });
 }
+
+#[test]
+fn direct3d_state_object_graphics_subobjects_round_trip_and_reject_pipeline_only() {
+    let depth_op = md::DepthStencilOp {
+        stencil_fail_op: 1,
+        stencil_depth_fail_op: 2,
+        stencil_pass_op: 3,
+        stencil_func: 4,
+    };
+    let graphics = vec![
+        md::PipelineSubobject::StreamOutput(md::StreamOutput {
+            entries: vec![md::StreamOutputEntry {
+                stream: 0,
+                semantic_name: "SV_Position".to_owned(),
+                semantic_index: 0,
+                start_component: 0,
+                component_count: 4,
+                output_slot: 0,
+            }],
+            buffer_strides: vec![16],
+            rasterized_stream: 1,
+        }),
+        md::PipelineSubobject::Blend(Box::new(md::BlendDesc {
+            alpha_to_coverage_enable: true,
+            independent_blend_enable: false,
+            render_targets: [md::RenderTargetBlend {
+                blend_enable: true,
+                logic_op_enable: false,
+                src_blend: 1,
+                dest_blend: 2,
+                blend_op: 3,
+                src_blend_alpha: 4,
+                dest_blend_alpha: 5,
+                blend_op_alpha: 6,
+                logic_op: 7,
+                render_target_write_mask: 0xf,
+            }; 8],
+        })),
+        md::PipelineSubobject::SampleMask(0xffff_ffff),
+        md::PipelineSubobject::Rasterizer(md::RasterizerDesc {
+            fill_mode: 3,
+            cull_mode: 1,
+            front_counter_clockwise: true,
+            depth_bias: -2,
+            depth_bias_clamp: 1.5,
+            slope_scaled_depth_bias: 0.5,
+            depth_clip_enable: true,
+            multisample_enable: false,
+            antialiased_line_enable: true,
+            forced_sample_count: 2,
+            conservative_raster: 1,
+        }),
+        md::PipelineSubobject::DepthStencil(md::DepthStencilDesc {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            stencil_enable: true,
+            stencil_read_mask: 0x0f,
+            stencil_write_mask: 0xf0,
+            front_face: depth_op,
+            back_face: depth_op,
+        }),
+        md::PipelineSubobject::InputLayout(vec![md::InputElement {
+            semantic_name: "POSITION".to_owned(),
+            semantic_index: 0,
+            format: 16,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }]),
+        md::PipelineSubobject::IbStripCutValue(2),
+        md::PipelineSubobject::PrimitiveTopology(1),
+        md::PipelineSubobject::RenderTargetFormats {
+            num_render_targets: 2,
+            formats: [28, 10, 0, 0, 0, 0, 0, 0],
+        },
+        md::PipelineSubobject::DepthStencilFormat(45),
+        md::PipelineSubobject::SampleDesc {
+            count: 4,
+            quality: 1,
+        },
+        md::PipelineSubobject::DepthStencil1(md::DepthStencilDesc1 {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            stencil_enable: false,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            front_face: depth_op,
+            back_face: depth_op,
+            depth_bounds_test_enable: true,
+        }),
+        md::PipelineSubobject::ViewInstancing {
+            locations: vec![md::ViewInstanceLocation {
+                viewport_array_index: 1,
+                render_target_array_index: 2,
+            }],
+            flags: 1,
+        },
+        md::PipelineSubobject::DepthStencil2(md::DepthStencilDesc2 {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            stencil_enable: true,
+            front_face: md::DepthStencilOp1 {
+                stencil_fail_op: 1,
+                stencil_depth_fail_op: 2,
+                stencil_pass_op: 3,
+                stencil_func: 4,
+                stencil_read_mask: 0x0f,
+                stencil_write_mask: 0xf0,
+            },
+            back_face: md::DepthStencilOp1 {
+                stencil_fail_op: 4,
+                stencil_depth_fail_op: 3,
+                stencil_pass_op: 2,
+                stencil_func: 1,
+                stencil_read_mask: 0xf0,
+                stencil_write_mask: 0x0f,
+            },
+            depth_bounds_test_enable: true,
+        }),
+    ];
+    let subobjects = graphics
+        .into_iter()
+        .map(|subobject| md::StateSubobject::Graphics(Box::new(subobject)))
+        .collect::<Vec<_>>();
+    let roots = (0..subobjects.len() as u32).collect();
+    round_trip(md::Record::StateObject {
+        id: id(41),
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 4,
+                roots,
+                subobjects,
+            },
+        },
+    });
+    round_trip(md::Record::ObjectNamed {
+        id: id(41),
+        name: "graphics-program".to_owned(),
+    });
+    let invalid = md::Record::StateObject {
+        id: id(42),
+        state_object: md::StateObject {
+            base: None,
+            desc: md::StateObjectDesc {
+                object_type: 4,
+                roots: vec![0],
+                subobjects: vec![md::StateSubobject::Graphics(Box::new(
+                    md::PipelineSubobject::VertexShader(vec![1]),
+                ))],
+            },
+        },
+    };
+    assert!(matches!(invalid.encode(), Err(Error::UnknownTag { .. })));
+}

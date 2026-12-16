@@ -912,6 +912,10 @@ fn direct3d11_records_round_trip_every_variant() {
         id: id(1),
         resource: buffer,
     });
+    round_trip(md::Record::ObjectNamed {
+        id: id(1),
+        name: "scene-buffer".to_owned(),
+    });
     round_trip(md::Record::Resource {
         id: id(2),
         resource: texture,

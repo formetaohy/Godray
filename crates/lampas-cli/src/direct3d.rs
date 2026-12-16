@@ -884,11 +884,16 @@ fn resources_text(
         {
             continue;
         }
+        let name = if resource.name.is_empty() {
+            String::new()
+        } else {
+            format!(" name {}", crate::format::quote(&resource.name))
+        };
         match &resource.resource.kind {
             md::ResourceKind::Buffer { size } => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind buffer size {} heap {} state {:#x}",
+                    "resource {} kind buffer size {} heap {} state {:#x}{name}",
                     resource.id.raw(),
                     crate::format::bytes(*size),
                     resource.resource.heap.name(),
@@ -898,7 +903,7 @@ fn resources_text(
             md::ResourceKind::Texture(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind {} extent {}x{}x{} mips {} format 0x{:x} heap {} state {:#x}",
+                    "resource {} kind {} extent {}x{}x{} mips {} format 0x{:x} heap {} state {:#x}{name}",
                     resource.id.raw(),
                     texture.dimension.name(),
                     texture.width,

@@ -205,7 +205,7 @@ impl OutputLinkageElement {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StateSubobject {
     StateObjectConfig {
         flags: u32,
@@ -309,6 +309,7 @@ pub enum StateSubobject {
         program_name: String,
         bytecode: Vec<u8>,
     },
+    Graphics(Box<super::pipeline::PipelineSubobject>),
 }
 
 impl StateSubobject {
@@ -338,6 +339,7 @@ impl StateSubobject {
             Self::PrerasterizationShadersPartialProgramFields { .. } => 21,
             Self::PixelShaderPartialProgramFields { .. } => 22,
             Self::MlirProgram { .. } => 23,
+            Self::Graphics(_) => 24,
         }
     }
 
@@ -499,6 +501,15 @@ impl StateSubobject {
                 writer.count(bytecode.len())?;
                 writer.bytes(bytecode);
             }
+            Self::Graphics(subobject) => {
+                if subobject.state_object_type().is_none() {
+                    return Err(Error::UnknownTag {
+                        kind: "direct3d state graphics subobject",
+                        value: u32::from(subobject.code()),
+                    });
+                }
+                subobject.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -639,6 +650,16 @@ impl StateSubobject {
                 program_name: reader.string()?,
                 bytecode: reader.bytes()?,
             }),
+            24 => {
+                let subobject = super::pipeline::PipelineSubobject::decode(reader)?;
+                if subobject.state_object_type().is_none() {
+                    return Err(Error::UnknownTag {
+                        kind: "direct3d state graphics subobject",
+                        value: u32::from(subobject.code()),
+                    });
+                }
+                Ok(Self::Graphics(Box::new(subobject)))
+            }
             value => Err(Error::UnknownTag {
                 kind: "direct3d state subobject",
                 value: u32::from(value),
@@ -647,7 +668,7 @@ impl StateSubobject {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StateObjectDesc {
     pub object_type: u32,
     pub roots: Vec<u32>,
@@ -688,7 +709,7 @@ impl StateObjectDesc {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StateObject {
     pub base: Option<ObjectId>,
     pub desc: StateObjectDesc,

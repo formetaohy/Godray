@@ -83,6 +83,10 @@ pub enum Record {
         created: u32,
         resource: ResourceDesc,
     },
+    ObjectNamed {
+        id: ObjectId,
+        name: String,
+    },
     Library {
         id: ObjectId,
         library: Library,
@@ -151,6 +155,7 @@ impl Record {
             Self::CaptureInfo(_) => ids::METAL_CAPTURE_INFO,
             Self::Device(_) => ids::METAL_DEVICE,
             Self::Resource { .. } => ids::METAL_RESOURCE,
+            Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::Library { .. } => ids::METAL_LIBRARY,
             Self::Function { .. } => ids::METAL_FUNCTION,
             Self::RenderPipeline { .. } => ids::METAL_RENDER_PIPELINE,
@@ -194,6 +199,10 @@ impl Record {
                 writer.u32(id.raw());
                 writer.u32(*created);
                 resource.encode(&mut writer)?;
+            }
+            Self::ObjectNamed { id, name } => {
+                writer.u32(id.raw());
+                writer.string(name)?;
             }
             Self::Library { id, library } => {
                 writer.u32(id.raw());
@@ -285,6 +294,11 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 created: reader.u32()?,
                 resource: ResourceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::OBJECT_NAMED {
+            Self::ObjectNamed {
+                id: ObjectId::from_raw(reader.u32()?),
+                name: reader.string()?,
             }
         } else if id == ids::METAL_LIBRARY {
             Self::Library {

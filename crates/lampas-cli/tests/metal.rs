@@ -120,6 +120,10 @@ fn write_capture(path: &Path) {
                 kind: md::ResourceKind::Texture(texture),
             },
         },
+        md::Record::ObjectNamed {
+            id: id(2),
+            name: "renamed".to_owned(),
+        },
         md::Record::Library {
             id: id(3),
             library: md::Library {
@@ -277,6 +281,11 @@ fn metal_capture_reports_summary_resources_events_and_validation() {
             .contains("resource 2 kind texture2d extent 2x2")
     );
     assert!(resources.text.contains("R8G8B8A8_UNORM"));
+    assert!(
+        resources.text.contains("name renamed"),
+        "{}",
+        resources.text
+    );
 
     let filtered = run_command(format!("resources {quoted_capture} --used-by 3"));
     assert_eq!(filtered.code, 0, "{}", filtered.text);

@@ -243,6 +243,10 @@ pub enum Record {
         id: ObjectId,
         resource: ResourceDesc,
     },
+    ObjectNamed {
+        id: ObjectId,
+        name: String,
+    },
     Shader {
         id: ObjectId,
         shader: Shader,
@@ -343,6 +347,7 @@ impl Record {
             Self::CaptureInfo(_) => ids::D3D11_CAPTURE_INFO,
             Self::Device(_) => ids::D3D11_DEVICE,
             Self::Resource { .. } => ids::D3D11_RESOURCE,
+            Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::Shader { .. } => ids::D3D11_SHADER,
             Self::InputLayout { .. } => ids::D3D11_INPUT_LAYOUT,
             Self::View { .. } => ids::D3D11_VIEW,
@@ -393,6 +398,10 @@ impl Record {
             Self::Resource { id, resource } => {
                 writer.u32(id.raw());
                 resource.encode(&mut writer)?;
+            }
+            Self::ObjectNamed { id, name } => {
+                writer.u32(id.raw());
+                writer.string(name)?;
             }
             Self::Shader { id, shader } => {
                 writer.u32(id.raw());
@@ -511,6 +520,11 @@ impl Record {
             Self::Resource {
                 id: ObjectId::from_raw(reader.u32()?),
                 resource: ResourceDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::OBJECT_NAMED {
+            Self::ObjectNamed {
+                id: ObjectId::from_raw(reader.u32()?),
+                name: reader.string()?,
             }
         } else if id == ids::D3D11_SHADER {
             Self::Shader {

@@ -313,7 +313,7 @@ fn direct3d_capture_reports_summary_resources_events_and_validation() {
     assert_failure(&replies[2], "direct3d capture frame 9 is missing");
     assert_success(
         &replies[3],
-        "resource 1 kind buffer size 64B heap upload state 0x0",
+        "resource 1 kind buffer size 64B heap upload state 0x0 name upload",
     );
     assert_success(
         &replies[3],
@@ -2678,6 +2678,77 @@ fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas(
 }
 
 #[test]
+fn direct3d_object_named_record_updates_resource_name() {
+    let dir = TempDir::new("object-named");
+    let capture = dir.path().join("named.lcap");
+    let resource = ObjectId::from_raw(1);
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Resource {
+            id: resource,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: String::new(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 8 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::ObjectNamed {
+            id: resource,
+            name: "gbuffer-color".to_owned(),
+        },
+        md::Record::Queue {
+            id: ObjectId::from_raw(10),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(10),
+                commands: Vec::new(),
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let resources = run_command(format!("resources {quoted_capture}"));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    assert!(
+        resources
+            .text
+            .contains("resource 1 kind buffer size 8B heap default state 0x0 name gbuffer-color"),
+        "{}",
+        resources.text
+    );
+}
+
+#[test]
 fn direct3d_stack_reports_event_and_resource_module_offsets() {
     let dir = TempDir::new("stack");
     let capture = dir.path().join("capture.lcap");
@@ -2696,4 +2767,178 @@ fn direct3d_stack_reports_event_and_resource_module_offsets() {
     assert_failure(&missing, "has no event 9");
     let missing = run_command(format!("stack {quoted_capture} --resource 99"));
     assert_failure(&missing, "missing");
+}
+
+#[test]
+fn direct3d_state_object_generic_program_geometry_and_draw_resolution() {
+    let dir = TempDir::new("state-program-geometry");
+    let capture = dir.path().join("state-program.lcap");
+    let queue = ObjectId::from_raw(20);
+    let state_object = ObjectId::from_raw(9);
+    let identifier = md::ProgramIdentifier {
+        opaque_data: [0x0102030405060708, 2, 3, 4],
+    };
+    let mut identifier_bytes = Vec::new();
+    for word in identifier.opaque_data {
+        identifier_bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let mut vertices = Vec::new();
+    for vertex in [[1.0f32, 2.0], [3.0, 4.0], [5.0, 6.0]] {
+        for component in vertex {
+            vertices.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let indices: Vec<u8> = [2u16, 1, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let buffer = |id, size| md::Record::Resource {
+        id: ObjectId::from_raw(id),
+        created: 1,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Buffer { size },
+            placement: md::ResourcePlacement::Committed,
+        },
+    };
+    let records = vec![
+        buffer(1, 24),
+        buffer(2, 6),
+        md::Record::StateObject {
+            id: state_object,
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 4,
+                    roots: vec![2],
+                    subobjects: vec![
+                        md::StateSubobject::Graphics(Box::new(md::PipelineSubobject::InputLayout(
+                            vec![md::InputElement {
+                                semantic_name: "POSITION".to_owned(),
+                                semantic_index: 0,
+                                format: 16,
+                                input_slot: 0,
+                                aligned_byte_offset: 0,
+                                input_slot_class: 0,
+                                instance_data_step_rate: 0,
+                            }],
+                        ))),
+                        md::StateSubobject::Graphics(Box::new(
+                            md::PipelineSubobject::IbStripCutValue(0),
+                        )),
+                        md::StateSubobject::GenericProgram {
+                            program_name: "main".to_owned(),
+                            exports: Vec::new(),
+                            subobjects: vec![0, 1],
+                        },
+                    ],
+                },
+            },
+        },
+        md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+            state_object,
+            kind: md::IdentifierKind::Program,
+            name: "main".to_owned(),
+            data: identifier_bytes,
+        }),
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::IASetVertexBuffers {
+                        start_slot: 0,
+                        views: vec![md::VertexBufferView {
+                            resource: ObjectId::from_raw(1),
+                            offset: 0,
+                            size: 24,
+                            stride: 8,
+                        }],
+                    },
+                    md::Command::IASetIndexBuffer {
+                        view: md::IndexBufferView {
+                            resource: ObjectId::from_raw(2),
+                            offset: 0,
+                            size: 6,
+                            format: 57,
+                        },
+                    },
+                    md::Command::SetStateObject {
+                        state_object: Some(state_object),
+                    },
+                    md::Command::SetProgram {
+                        program: md::SetProgram::GenericPipeline {
+                            program_identifier: identifier,
+                        },
+                    },
+                    md::Command::IASetPrimitiveTopology { topology: 4 },
+                    md::Command::DrawIndexedInstanced {
+                        index_count_per_instance: 3,
+                        instance_count: 1,
+                        start_index_location: 0,
+                        base_vertex_location: 0,
+                        start_instance_location: 0,
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(1),
+            data: vertices,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(2),
+            data: indices,
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let geometry = run_command(format!("geometry {quoted_capture} 6"));
+    assert_eq!(geometry.code, 0, "{}", geometry.text);
+    for expected in [
+        "event 6 draw",
+        "indices elements=3 instances=1 firstInstance=0 firstElement=0 vertexOffset=0 instance=0 shown=3 skipped=0",
+        "column location=0 binding=0 format=R32G32_SFLOAT components=2",
+        "2 2 5,6",
+        "1 1 3,4",
+        "0 0 1,2",
+    ] {
+        assert!(
+            geometry.text.contains(expected),
+            "missing {expected:?} in {}",
+            geometry.text
+        );
+    }
+    let draw = run_command(format!("draw {quoted_capture} 6"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    assert!(
+        draw.text
+            .contains("state-object-program program=main topology=0 fill=0 cull=0 depth=0/0/0 blend=0 samples=1x0 rtvs=0 dsv=0x0 inputs=1 sampleMask=0x0"),
+        "{}",
+        draw.text
+    );
 }

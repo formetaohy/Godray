@@ -12,6 +12,7 @@ use objc2_metal::{
     MTLResource, MTLSamplerDescriptor, MTLStencilDescriptor, MTLTexture, MTLVertexDescriptor,
 };
 
+use super::hook;
 use super::state::{Capturer, ObjectKind, RetainedObject};
 
 pub unsafe fn device<'a>(
@@ -117,6 +118,7 @@ pub fn register_buffer(
     capturer.objects.insert(raw, (id, ObjectKind::Buffer));
     capturer.object_kinds.insert(id, ObjectKind::Buffer);
     retain(capturer, pointer);
+    hook::install_label(pointer);
     let desc = md::BufferDesc { length, options };
     capturer.resource_ptrs.insert(id, raw);
     capturer
@@ -191,6 +193,7 @@ pub fn register_indirect_command_buffer(
         .object_kinds
         .insert(id, ObjectKind::IndirectCommandBuffer);
     retain(capturer, pointer);
+    hook::install_label(pointer);
     capturer.indirect_commands.insert(id, BTreeMap::new());
     let created = capturer.frames_presented.saturating_add(1);
     capturer.record(md::Record::Resource {
@@ -220,6 +223,7 @@ pub fn register_texture(capturer: &mut Capturer, pointer: *mut AnyObject) -> Obj
     capturer.objects.insert(raw, (id, ObjectKind::Texture));
     capturer.object_kinds.insert(id, ObjectKind::Texture);
     retain(capturer, pointer);
+    hook::install_label(pointer);
     let desc = texture_desc(pointer);
     capturer.resource_ptrs.insert(id, raw);
     capturer

@@ -63,6 +63,7 @@ pub struct Capture {
     pub info: Option<md::CaptureInfo>,
     pub device: Option<md::DeviceInfo>,
     pub resources: BTreeMap<ObjectId, Resource>,
+    pub names: BTreeMap<ObjectId, String>,
     pub libraries: BTreeMap<ObjectId, md::Library>,
     pub functions: BTreeMap<ObjectId, md::Function>,
     pub render_pipelines: BTreeMap<ObjectId, md::RenderPipelineDesc>,
@@ -95,6 +96,7 @@ impl Capture {
             info: None,
             device: None,
             resources: BTreeMap::new(),
+            names: BTreeMap::new(),
             libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
@@ -146,6 +148,12 @@ impl Capture {
                             kind: "resource",
                             id: id.raw(),
                         });
+                    }
+                }
+                md::Record::ObjectNamed { id, name } => {
+                    capture.names.insert(id, name.clone());
+                    if let Some(resource) = capture.resources.get_mut(&id) {
+                        resource.resource.name = name;
                     }
                 }
                 md::Record::Library { id, library } => {

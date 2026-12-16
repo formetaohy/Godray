@@ -420,7 +420,27 @@ pub enum PipelineSubobject {
 }
 
 impl PipelineSubobject {
-    fn code(&self) -> u8 {
+    pub const fn state_object_type(&self) -> Option<u32> {
+        Some(match self {
+            Self::StreamOutput(_) => 14,
+            Self::Blend(_) => 15,
+            Self::SampleMask(_) => 16,
+            Self::Rasterizer(_) => 17,
+            Self::DepthStencil(_) => 18,
+            Self::InputLayout(_) => 19,
+            Self::IbStripCutValue(_) => 20,
+            Self::PrimitiveTopology(_) => 21,
+            Self::RenderTargetFormats { .. } => 22,
+            Self::DepthStencilFormat(_) => 23,
+            Self::SampleDesc { .. } => 24,
+            Self::DepthStencil1(_) => 27,
+            Self::ViewInstancing { .. } => 28,
+            Self::DepthStencil2(_) => 30,
+            _ => return None,
+        })
+    }
+
+    pub const fn code(&self) -> u8 {
         match self {
             Self::RootSignature { .. } => 0,
             Self::VertexShader(_) => 1,
@@ -475,7 +495,7 @@ impl StreamPipeline {
 }
 
 impl PipelineSubobject {
-    fn encode(&self, writer: &mut Writer) -> Result<()> {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u8(self.code());
         match self {
             Self::RootSignature { root_signature } => put_option_object(writer, *root_signature),
@@ -605,7 +625,7 @@ impl PipelineSubobject {
         Ok(())
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         match reader.u8()? {
             0 => Ok(Self::RootSignature {
                 root_signature: get_option_object(reader)?,

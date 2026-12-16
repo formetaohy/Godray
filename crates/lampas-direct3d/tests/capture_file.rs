@@ -1241,6 +1241,24 @@ fn capture_file_round_trips_state_objects_stream_pipelines_and_raytracing_comman
                         flags: 0,
                     }],
                 },
+                md::StateSubobject::Graphics(Box::new(md::PipelineSubobject::InputLayout(vec![
+                    md::InputElement {
+                        semantic_name: "POSITION".to_owned(),
+                        semantic_index: 0,
+                        format: 16,
+                        input_slot: 0,
+                        aligned_byte_offset: 0,
+                        input_slot_class: 0,
+                        instance_data_step_rate: 0,
+                    },
+                ]))),
+                md::StateSubobject::Graphics(Box::new(md::PipelineSubobject::IbStripCutValue(1))),
+                md::StateSubobject::Graphics(Box::new(
+                    md::PipelineSubobject::RenderTargetFormats {
+                        num_render_targets: 1,
+                        formats: [28, 0, 0, 0, 0, 0, 0, 0],
+                    },
+                )),
             ],
         },
     };
