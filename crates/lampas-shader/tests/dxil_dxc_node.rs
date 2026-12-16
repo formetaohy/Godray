@@ -3,12 +3,9 @@ use lampas_shader::dxil::reflect;
 #[test]
 fn dxc_workgraph_node_entry_attributes() {
     let code = include_bytes!("fixtures/node_lib68.dxil");
-    let Some((module, metadata)) = reflect::dxil_metadata(code).expect("parse") else {
+    let Some((_module, metadata)) = reflect::dxil_metadata(code).expect("parse") else {
         panic!("work graph library carries no metadata");
     };
-    println!("constants {:?}", module.constants);
-    println!("values {:?}", module.values);
-    println!("types {:?}", module.types);
     assert_eq!(metadata.validator, (1, 9));
     assert_eq!(metadata.shader_model, "lib");
     assert_eq!(metadata.nodes.len(), 1);
