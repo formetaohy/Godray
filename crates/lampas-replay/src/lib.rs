@@ -22,6 +22,7 @@ pub mod object;
 pub mod overrides;
 pub mod patch;
 pub mod pipeline;
+pub mod postvs;
 pub mod profile;
 pub mod realm;
 pub mod replay;

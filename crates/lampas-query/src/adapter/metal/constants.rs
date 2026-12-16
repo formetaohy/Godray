@@ -4,7 +4,6 @@ use lampas_core::ObjectId;
 use lampas_metal::file::Capture;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
-use lampas_shader::msl;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::Error;
@@ -320,30 +319,7 @@ pub fn constants_text(
         let Some(library) = capture.libraries.get(&function.library) else {
             continue;
         };
-        if !library.source {
-            bindings.push(ConstantBinding {
-                stage: stage.name().to_owned(),
-                kind: ConstantKind::ConstantBuffer,
-                set: None,
-                binding: None,
-                bank: None,
-                name: String::new(),
-                resource: None,
-                offset: 0,
-                size: 0,
-                layout: None,
-                bytes: None,
-                issue: Some(
-                    "Metal metallib reflection is not available offline; capture source libraries"
-                        .to_owned(),
-                ),
-            });
-            continue;
-        }
-        let Ok(source) = std::str::from_utf8(&library.data) else {
-            continue;
-        };
-        let reflection = match msl::reflection(source, &function.name) {
+        let reflection = match super::reflection::library_reflection(library, &function.name) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
                 bindings.push(ConstantBinding {
@@ -359,7 +335,7 @@ pub fn constants_text(
                     layout: None,
                     bytes: None,
                     issue: Some(format!(
-                        "Metal shader source has no entry function {}",
+                        "Metal library has no reflection for entry function {}",
                         function.name
                     )),
                 });
@@ -378,7 +354,7 @@ pub fn constants_text(
                     size: 0,
                     layout: None,
                     bytes: None,
-                    issue: Some(error.to_string()),
+                    issue: Some(error),
                 });
                 continue;
             }

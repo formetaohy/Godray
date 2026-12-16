@@ -102,6 +102,8 @@ pub(crate) fn dispatch(
             sub,
             first,
             count,
+            out,
+            force,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -112,8 +114,18 @@ pub(crate) fn dispatch(
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
             Ok(Some(lampas_query::adapter::vulkan::geometry_text(
-                &mut data, capture, &model, index, *event, *validate, *instance, *sub, *first,
+                &mut data,
+                capture,
+                &model,
+                index,
+                *event,
+                *validate,
+                *instance,
+                *sub,
+                *first,
                 *count,
+                out.as_deref(),
+                *force,
             )?))
         }
         Command::Acceleration {

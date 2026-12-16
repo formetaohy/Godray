@@ -951,6 +951,108 @@ fn mesh_geometry_text(
     Ok(Some(mesh_geometry_output(&geometry)))
 }
 
+fn export_obj_text(
+    capture: &mut Capture,
+    path: &Path,
+    frame: &Frame,
+    frame_index: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    out: &Path,
+    force: bool,
+) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    capture.attach_content(path, |frame_id, _, stage| {
+        frame_id == frame_index && stage == ContentStage::Start
+    })?;
+    let entry = frame
+        .events
+        .iter()
+        .find(|candidate| candidate.id.raw() == event)
+        .ok_or_else(|| Error::MissingEvent {
+            path: path.to_path_buf(),
+            event,
+        })?;
+    let depth = entry.depth;
+    let mesh_pipeline = lampas_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
+    let (export, note) = if mesh_pipeline {
+        let contents = mesh_indirect_contents(capture, frame, event);
+        let draws = lampas_replay::mesh::mesh_draws(capture, frame_index, event, &contents)?;
+        let chosen = sub.unwrap_or(0);
+        if chosen as usize >= draws.len() {
+            return Err(lampas_frame::meshgeom::Error::SubDrawOutOfRange {
+                event,
+                count: draws.len() as u32,
+            }
+            .into());
+        }
+        let mesh_draw = &draws[chosen as usize];
+        let slots = mesh_draw.meshlets();
+        let patch = mesh_indirect_patch(capture, frame, event, chosen)?;
+        let extraction = lampas_replay::mesh::extract(
+            capture,
+            event,
+            depth,
+            frame_index,
+            validate,
+            slots,
+            patch.as_ref(),
+        )?;
+        let mesh_output = extraction
+            .mesh_output
+            .as_ref()
+            .ok_or(lampas_frame::meshgeom::Error::NotMesh(event))?;
+        let mut geometry = lampas_frame::meshgeom::decode_mesh(
+            mesh_output,
+            &extraction.bytes,
+            extraction.meshlets,
+        )?;
+        geometry.event = event;
+        let export = lampas_frame::meshgeom::decode_export_mesh(&geometry).ok_or_else(|| {
+            Error::UnsupportedQuery(
+                "the mesh shader exposes no position output to export".to_owned(),
+            )
+        })?;
+        (
+            export,
+            format!("meshlets={} sub={chosen}", extraction.meshlets),
+        )
+    } else {
+        let extraction =
+            lampas_replay::postvs::extract_vertex(capture, event, depth, frame_index, validate)?;
+        let restart = extraction.restart.is_some();
+        let export = lampas_frame::vsgeom::decode_export_mesh(
+            &extraction.output,
+            &extraction.bytes,
+            &extraction.mapping,
+            extraction.topology,
+            restart,
+            &extraction.draws,
+            instance,
+        )
+        .map_err(|error| Error::UnsupportedQuery(format!("vertex export: {error}")))?;
+        (
+            export,
+            format!("draws={} instance={instance}", extraction.draws.len()),
+        )
+    };
+    let text_obj = export.write_obj();
+    crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "wrote {} {} obj vertices={} primitives={} {}",
+        out.display(),
+        crate::adapter::format::bytes(text_obj.len() as u64),
+        export.position.len(),
+        export.primitive.len(),
+        note
+    );
+    Ok(text)
+}
+
 pub fn geometry_text(
     capture: &mut Capture,
     path: &Path,
@@ -962,6 +1064,8 @@ pub fn geometry_text(
     sub: Option<u32>,
     first: u32,
     count: Option<u32>,
+    out: Option<&Path>,
+    force: bool,
 ) -> Result<String, Error> {
     if !frame
         .events
@@ -972,6 +1076,20 @@ pub fn geometry_text(
             path: path.to_path_buf(),
             event,
         });
+    }
+    if let Some(out) = out {
+        return export_obj_text(
+            capture,
+            path,
+            frame,
+            frame_index,
+            event,
+            validate,
+            instance,
+            sub,
+            out,
+            force,
+        );
     }
     if let Some(text) = mesh_geometry_text(capture, path, frame, event, frame_index, validate, sub)?
     {

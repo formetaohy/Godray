@@ -1,8 +1,19 @@
 use lampas_metal::file::Capture;
 use lampas_model::metal as md;
-use lampas_shader::msl;
+use lampas_shader::dxbc::reflect::Reflection as Model;
+use lampas_shader::{metallib, msl};
 
 use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
+
+pub fn library_reflection(library: &md::Library, function: &str) -> Result<Option<Model>, String> {
+    if library.source {
+        let source = std::str::from_utf8(&library.data)
+            .map_err(|_| "Metal shader source is not UTF-8".to_owned())?;
+        msl::reflection(source, function).map_err(|error| error.to_string())
+    } else {
+        metallib::reflection(&library.data, function).map_err(|error| error.to_string())
+    }
+}
 
 fn convert(
     capture: &Capture,
@@ -23,30 +34,7 @@ fn convert(
             )),
         };
     };
-    if !library.source {
-        return ShaderReflection {
-            label,
-            stage: None,
-            entries: Vec::new(),
-            bindings: Vec::new(),
-            push_constants: Vec::new(),
-            issue: Some(
-                "Metal metallib reflection is not available offline; capture source libraries"
-                    .to_owned(),
-            ),
-        };
-    }
-    let Ok(source) = std::str::from_utf8(&library.data) else {
-        return ShaderReflection {
-            label,
-            stage: None,
-            entries: Vec::new(),
-            bindings: Vec::new(),
-            push_constants: Vec::new(),
-            issue: Some("Metal shader source is not UTF-8".to_owned()),
-        };
-    };
-    match msl::reflection(source, &function.name) {
+    match library_reflection(library, &function.name) {
         Ok(Some(reflection)) => {
             let stage = reflection.stage.name().replace(' ', "_");
             let mut bindings = Vec::new();

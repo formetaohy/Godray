@@ -134,7 +134,7 @@ pub struct InstrumentConfig {
 
 const MAX_OUTPUT_LEAVES: usize = 1 << 16;
 
-fn collect_leaves(shape: &TypeShape) -> Result<Vec<OutputLeaf>> {
+pub(crate) fn collect_leaves(shape: &TypeShape) -> Result<Vec<OutputLeaf>> {
     fn walk(
         shape: &TypeShape,
         path: &mut Vec<u32>,

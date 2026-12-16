@@ -262,11 +262,20 @@ fn shader_reflection(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Refle
     match lampas_shader::dxbc::reflect::reflection(bytecode) {
         Ok(Some(mut reflection)) => {
             reflection.stage = stage;
-            Ok(Some(reflection))
+            return Ok(Some(reflection));
         }
-        Ok(None) => lampas_direct3d::windows::reflect_d3d12_shader(bytecode, stage),
-        Err(error) => Err(error.to_string()),
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
     }
+    match lampas_shader::dxil::reflect::reflection(bytecode) {
+        Ok(Some(mut reflection)) => {
+            reflection.stage = stage;
+            return Ok(Some(reflection));
+        }
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    lampas_direct3d::windows::reflect_d3d12_shader(bytecode, stage)
 }
 
 fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {

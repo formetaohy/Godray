@@ -10,11 +10,20 @@ fn reflect_bytecode(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Reflec
     match reflect::reflection(bytecode) {
         Ok(Some(mut reflection)) => {
             reflection.stage = stage;
-            Ok(Some(reflection))
+            return Ok(Some(reflection));
         }
-        Ok(None) => lampas_direct3d::windows::reflect_d3d12_shader(bytecode, stage),
-        Err(error) => Err(error.to_string()),
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
     }
+    match lampas_shader::dxil::reflect::reflection(bytecode) {
+        Ok(Some(mut reflection)) => {
+            reflection.stage = stage;
+            return Ok(Some(reflection));
+        }
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    lampas_direct3d::windows::reflect_d3d12_shader(bytecode, stage)
 }
 
 fn convert(
@@ -216,35 +225,111 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
         for subobject in &state_object.desc.subobjects {
             if let md::StateSubobject::DxilLibrary { library, .. } = subobject {
                 let label = format!("state:{}:library:{index}", id.raw());
-                let exports = match subobject {
-                    md::StateSubobject::DxilLibrary { exports, .. } => exports
-                        .iter()
-                        .map(|export| export.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    _ => String::new(),
-                };
-                shaders.push(ShaderReflection {
-                    label,
-                    stage: Some("library".to_owned()),
-                    entries: Vec::new(),
-                    bindings: Vec::new(),
-                    push_constants: Vec::new(),
-                    issue: if library.is_empty() {
-                        Some("DXIL library is empty".to_owned())
-                    } else if exports.is_empty() {
-                        Some("DXIL library reflection is not decoded yet".to_owned())
-                    } else {
-                        Some(format!(
-                            "DXIL library reflection is not decoded yet (exports: {exports})"
-                        ))
-                    },
-                });
+                shaders.push(library_shader_reflection(label, library));
                 index += 1;
             }
         }
     }
     shaders
+}
+
+fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection {
+    if library.is_empty() {
+        return ShaderReflection {
+            label,
+            stage: Some("library".to_owned()),
+            entries: Vec::new(),
+            bindings: Vec::new(),
+            push_constants: Vec::new(),
+            issue: Some("DXIL library is empty".to_owned()),
+        };
+    }
+    let result = lampas_shader::dxil::reflect::library_reflection(library, ShaderStage::Compute);
+    match result {
+        Ok(Some(library)) => {
+            let entries = library
+                .functions
+                .iter()
+                .filter(|function| function.shader_kind < 16)
+                .map(|function| {
+                    let stage = function_stage_name(function.shader_kind);
+                    EntryReflection {
+                        stage: stage.to_owned(),
+                        name: if function.unmangled_name.is_empty() {
+                            function.name.clone()
+                        } else {
+                            function.unmangled_name.clone()
+                        },
+                        workgroup: None,
+                    }
+                })
+                .collect();
+            let bindings = library
+                .reflection
+                .bindings
+                .iter()
+                .map(|binding| BindingReflection {
+                    kind: binding.kind.name().to_owned(),
+                    set: binding.space,
+                    binding: binding.register,
+                    array: if binding.count <= 1 {
+                        "scalar".to_owned()
+                    } else {
+                        binding.count.to_string()
+                    },
+                    name: binding.name.clone(),
+                    size: None,
+                    layout: None,
+                })
+                .collect();
+            ShaderReflection {
+                label,
+                stage: Some("library".to_owned()),
+                entries,
+                bindings,
+                push_constants: Vec::new(),
+                issue: None,
+            }
+        }
+        Ok(None) => ShaderReflection {
+            label,
+            stage: Some("library".to_owned()),
+            entries: Vec::new(),
+            bindings: Vec::new(),
+            push_constants: Vec::new(),
+            issue: Some("DXIL library carries no runtime data chunk".to_owned()),
+        },
+        Err(error) => ShaderReflection {
+            label,
+            stage: Some("library".to_owned()),
+            entries: Vec::new(),
+            bindings: Vec::new(),
+            push_constants: Vec::new(),
+            issue: Some(error.to_string()),
+        },
+    }
+}
+
+fn function_stage_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "pixel",
+        1 => "vertex",
+        2 => "geometry",
+        3 => "hull",
+        4 => "domain",
+        5 => "compute",
+        6 => "library",
+        7 => "ray generation",
+        8 => "intersection",
+        9 => "any hit",
+        10 => "closest hit",
+        11 => "miss",
+        12 => "callable",
+        13 => "mesh",
+        14 => "amplification",
+        15 => "node",
+        _ => "unknown",
+    }
 }
 
 pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {

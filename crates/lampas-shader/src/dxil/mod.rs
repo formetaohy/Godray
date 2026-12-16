@@ -1,3 +1,5 @@
+pub mod rdat;
+pub mod reflect;
 pub mod trace;
 
 pub fn is_dxil_container(code: &[u8]) -> bool {

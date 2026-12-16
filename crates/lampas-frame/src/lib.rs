@@ -14,6 +14,7 @@ pub mod span;
 pub mod sparse;
 pub mod stream;
 pub mod timing;
+pub mod vsgeom;
 
 pub use access::AccessDetail;
 pub use capture::{Capture, Error, FrameOp, LossyContent, ObjectEntry, ObjectTable, RecordingInfo};

@@ -140,7 +140,7 @@ pub enum MeshBuiltIn {
 }
 
 impl MeshBuiltIn {
-    fn from_spirv(built_in: BuiltIn) -> Self {
+    pub(crate) fn from_spirv(built_in: BuiltIn) -> Self {
         match built_in {
             BuiltIn::Position => MeshBuiltIn::Position,
             BuiltIn::PointSize => MeshBuiltIn::PointSize,
@@ -224,11 +224,11 @@ impl SpecOverride {
     }
 }
 
-struct ShapeSolver<'a> {
-    types: &'a TypeIndex,
-    decorations: &'a DecorationIndex,
-    constants: &'a ConstantIndex,
-    depth: u32,
+pub(crate) struct ShapeSolver<'a> {
+    pub(crate) types: &'a TypeIndex,
+    pub(crate) decorations: &'a DecorationIndex,
+    pub(crate) constants: &'a ConstantIndex,
+    pub(crate) depth: u32,
 }
 
 impl<'a> ShapeSolver<'a> {
@@ -236,7 +236,7 @@ impl<'a> ShapeSolver<'a> {
         self.constants.u32(constant)
     }
 
-    fn shape(&mut self, type_id: u32) -> Result<TypeShape> {
+    pub(crate) fn shape(&mut self, type_id: u32) -> Result<TypeShape> {
         self.depth += 1;
         if self.depth > MAX_TYPE_DEPTH {
             return Err(Error::TypeNestingLimit {
@@ -376,13 +376,16 @@ fn round_up(value: u32, alignment: u32) -> Option<u32> {
     value.div_ceil(alignment).checked_mul(alignment)
 }
 
-struct VariableRecord {
-    id: u32,
-    pointee: u32,
-    name: String,
+pub(crate) struct VariableRecord {
+    pub(crate) id: u32,
+    pub(crate) pointee: u32,
+    pub(crate) name: String,
 }
 
-fn collect_output_variables(module: &rspirv::dr::Module, types: &TypeIndex) -> Vec<VariableRecord> {
+pub(crate) fn collect_output_variables(
+    module: &rspirv::dr::Module,
+    types: &TypeIndex,
+) -> Vec<VariableRecord> {
     let mut names = HashMap::new();
     for instruction in &module.debug_names {
         if instruction.class.opcode != Op::Name {

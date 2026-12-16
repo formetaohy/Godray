@@ -238,7 +238,7 @@ fn read_index_corner(slot: &OutputSlot, primitive: u32, corner: u32, data: &[u8]
     read_scalar(data, base, leaf_scalar) as u32
 }
 
-fn read_scalar(data: &[u8], offset: usize, scalar: ScalarType) -> f64 {
+pub fn read_scalar(data: &[u8], offset: usize, scalar: ScalarType) -> f64 {
     let size = scalar.size() as usize;
     let bytes = match data.get(offset..offset + size) {
         Some(bytes) => bytes,
@@ -293,6 +293,109 @@ fn f16(bytes: &[u8]) -> f32 {
         }
         exponent => sign * (1.0 + mantissa as f32 / 1024.0) * 2f32.powi(exponent as i32 - 15),
     }
+}
+
+fn mesh_column_index(geometry: &MeshGeometry, wanted: &[&str], position: bool) -> Option<usize> {
+    for (index, column) in geometry.vertex_columns.iter().enumerate() {
+        if position
+            && matches!(
+                column.built_in.as_deref(),
+                Some(name) if name == "Position"
+            )
+        {
+            return Some(index);
+        }
+        let name = column.name.to_lowercase();
+        if wanted.iter().any(|key| name.contains(key)) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+pub fn decode_export_mesh(geometry: &MeshGeometry) -> Option<crate::vsgeom::ExportMesh> {
+    use crate::vsgeom::{Primitive, PrimitiveKind};
+    let position_index = mesh_column_index(geometry, &["position", "pos"], true)
+        .or_else(|| mesh_column_index(geometry, &["position", "pos"], false))?;
+    let normal_index = mesh_column_index(geometry, &["normal"], false);
+    let uv_index = mesh_column_index(geometry, &["texcoord", "uv"], false);
+    let mut key_order: Vec<(u64, u32)> = Vec::new();
+    let mut remap: std::collections::BTreeMap<(u64, u32), u32> = std::collections::BTreeMap::new();
+    let mut primitive = Vec::new();
+    for meshlet in &geometry.meshlets {
+        for prim in &meshlet.primitives {
+            if prim.indices.is_empty() {
+                continue;
+            }
+            let kind = match prim.indices.len() {
+                1 => PrimitiveKind::Point,
+                2 => PrimitiveKind::Line,
+                _ => PrimitiveKind::Triangle,
+            };
+            let mut corners = Vec::new();
+            for corner in &prim.indices {
+                let key = (meshlet.meshlet, *corner);
+                if let std::collections::btree_map::Entry::Vacant(entry) = remap.entry(key) {
+                    entry.insert(key_order.len() as u32);
+                    key_order.push(key);
+                }
+                corners.push(*remap.get(&key).expect("key inserted"));
+            }
+            primitive.push(Primitive {
+                kind,
+                vertex: corners,
+            });
+        }
+    }
+    let mut position = Vec::new();
+    let mut normal = Vec::new();
+    let mut uv = Vec::new();
+    for (meshlet_id, vertex_index) in &key_order {
+        let meshlet = geometry
+            .meshlets
+            .iter()
+            .find(|candidate| candidate.meshlet == *meshlet_id)?;
+        let vertex = meshlet
+            .vertices
+            .iter()
+            .find(|candidate| candidate.vertex == *vertex_index)?;
+        let xyz = |column: usize, components: usize| -> Vec<f64> {
+            vertex
+                .values
+                .get(column)
+                .map(|values| values[..components.min(values.len())].to_vec())
+                .unwrap_or_default()
+        };
+        let pos = xyz(position_index, 3);
+        if pos.len() < 3 {
+            return None;
+        }
+        position.push([pos[0], pos[1], pos[2]]);
+        if let Some(column) = normal_index {
+            let value = xyz(column, 3);
+            if value.len() == 3 {
+                normal.push([value[0], value[1], value[2]]);
+            }
+        }
+        if let Some(column) = uv_index {
+            let value = xyz(column, 2);
+            if value.len() == 2 {
+                uv.push([value[0], value[1]]);
+            }
+        }
+    }
+    if normal.len() != position.len() {
+        normal.clear();
+    }
+    if uv.len() != position.len() {
+        uv.clear();
+    }
+    Some(crate::vsgeom::ExportMesh {
+        position,
+        normal,
+        uv,
+        primitive,
+    })
 }
 
 pub fn decode_payload(output: &TaskOutput, bytes: &[u8], slot: u64) -> Vec<[f64; 4]> {

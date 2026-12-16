@@ -8,11 +8,13 @@ pub mod interface;
 pub mod layout;
 pub mod meshout;
 pub mod message;
+pub mod metallib;
 pub mod msl;
 mod printf;
 pub mod reflect;
 pub mod rewrite;
 pub mod trace;
+pub mod vsout;
 
 pub use bda::BdaUse;
 pub use binding::{ArrayShape, Binding, BindingKind, BufferSize};

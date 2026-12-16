@@ -678,6 +678,13 @@ enum Command {
             help = "How many vertices or indices to print; defaults to every consumed one"
         )]
         count: Option<u32>,
+        #[arg(
+            long,
+            help = "Export the post-transform mesh of the draw as a Wavefront OBJ file"
+        )]
+        out: Option<PathBuf>,
+        #[arg(long, help = "Overwrite an existing export file instead of failing")]
+        force: bool,
     },
     #[command(about = "Inspect and export ray tracing acceleration structures")]
     Acceleration {
