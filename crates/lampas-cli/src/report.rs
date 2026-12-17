@@ -67,9 +67,7 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
         format!("{} chunks={}", bytes(capture.file_bytes), capture.chunks),
     );
     fact("api", capture.api.name().to_owned());
-    if let Some(environment) = &capture.environment {
-        fact("origin", environment.describe());
-    }
+    fact("origin", capture.environment.describe());
     if let Some(info) = &capture.info {
         fact("tool", format!("lampas {}", info.tool_version));
         fact("created", timestamp(info.started_unix_seconds));

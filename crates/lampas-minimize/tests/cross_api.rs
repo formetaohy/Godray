@@ -93,6 +93,7 @@ fn write_d3d12_capture(path: &Path) {
         node_mask: 0,
     };
     let records = vec![
+        d3d12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         d3d12::Record::Device(d3d12::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 1,
@@ -270,6 +271,7 @@ fn d3d11_buffer(size: u32) -> d3d11_model::ResourceDesc {
 
 fn write_d3d11_capture(path: &Path) {
     let records = vec![
+        d3d11_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         d3d11_model::Record::Device(d3d11_model::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 1,
@@ -410,6 +412,7 @@ fn write_metal_capture(path: &Path) {
         size: 8,
     };
     let records = vec![
+        metal::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         metal::Record::Device(metal::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,

@@ -43,7 +43,8 @@ fn same_environment(recorded: &CaptureEnvironment, current: &CaptureEnvironment)
     }
     match (&recorded.machine, &current.machine) {
         (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        _ => true,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -53,9 +54,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
     };
     let target = target_args(command).expect("every replay command carries replay target options");
     let mut file = lampas_format::RawFile::open(capture)?;
-    let Some(recorded) = file.capture_environment()? else {
-        return Ok(None);
-    };
+    let recorded = file.capture_environment()?;
     let current = CaptureEnvironment::current();
     if same_environment(&recorded, &current) {
         return Ok(None);
@@ -204,15 +203,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_captures_without_environment_keep_local_replay() {
-        let directory = scratch("legacy");
+    fn captures_without_environment_fail_before_replaying() {
+        let directory = scratch("missing");
         let capture = fixture(&directory, None);
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "replay", &capture_text]);
+        let error = dispatch(&parsed, None).expect_err("missing environment must fail");
         assert!(
-            dispatch(&parsed, None)
-                .expect("legacy replays locally")
-                .is_none()
+            error.to_string().contains("no capture environment record"),
+            "{error}"
         );
         let _ = std::fs::remove_dir_all(directory);
     }

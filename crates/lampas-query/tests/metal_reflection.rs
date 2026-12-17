@@ -42,6 +42,7 @@ vertex float4 vs(uint vid [[vertex_id]],
 }
 "#;
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,

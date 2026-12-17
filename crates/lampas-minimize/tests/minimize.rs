@@ -141,6 +141,15 @@ fn build_input(path: &Path) {
 fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
     let target = SpoolTarget::beside(path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let payload = Record::Warning("minimize-fixture".to_owned())
         .encode()
         .unwrap();
@@ -253,7 +262,16 @@ fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
 
 fn build_stream_input(path: &Path, corrupt_second: bool) {
     let target = SpoolTarget::beside(path);
-    let objects = ChunkSpool::new(&target);
+    let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let contents = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
     frames

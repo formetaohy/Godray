@@ -32,6 +32,15 @@ fn capture_loads_application_driver_state_records() {
     let path = directory.join("capture.lcap");
     let target = SpoolTarget::beside(&path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let state = DriverState {
         physical_device: 0,
         compat_uuid: [0xab; 16],
@@ -69,6 +78,15 @@ fn capture_loads_internal_handle_records() {
     let path = directory.join("capture.lcap");
     let target = SpoolTarget::beside(&path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let handles = [
         InternalHandle {
             target: InternalHandleTarget::PhysicalDevice(0),
@@ -126,6 +144,15 @@ fn capture_loads_nvx_image_view_handle_records() {
     let path = directory.join("capture.lcap");
     let target = SpoolTarget::beside(&path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let handle = ImageViewHandle {
         key: ImageViewHandleKey {
             view: id(5),
@@ -332,6 +359,15 @@ fn capture_loads_device_fault_records() {
     let path = directory.join("capture.lcap");
     let target = SpoolTarget::beside(&path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let fault = DeviceFaultEvent {
         query: QUERY_EXT_INFO,
         result: 0,
@@ -385,6 +421,15 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
     let path = directory.join("capture.lcap");
     let target = SpoolTarget::beside(&path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let base = PhysicalDeviceInfo {
         index: 0,
         name: "extension gpu".to_owned(),

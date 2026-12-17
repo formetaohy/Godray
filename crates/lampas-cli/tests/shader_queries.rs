@@ -299,6 +299,15 @@ fn spirv_words() -> Vec<u32> {
 fn write_vulkan_reflection_capture(path: &Path) {
     let target = SpoolTarget::beside(path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let record = VulkanRecord::ObjectCreated {
         id: id(5),
         device: None,
@@ -415,6 +424,7 @@ vertex float4 vs(uint vid [[vertex_id]],
     }
     data[44] = 1;
     let records = vec![
+        md_metal::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md_metal::Record::CaptureInfo(md_metal::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -559,6 +569,7 @@ fn direct3d11_reflection_and_constants_cli() {
     let dir = TempDir::new("d3d11");
     let capture = dir.path().join("d3d11.lcap");
     let records = vec![
+        md11::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md11::Record::CaptureInfo(md11::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -681,6 +692,7 @@ fn direct3d12_reflection_and_constants_cli() {
     let dir = TempDir::new("d3d12");
     let capture = dir.path().join("d3d12.lcap");
     let records = vec![
+        md3::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md3::Record::CaptureInfo(md3::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,

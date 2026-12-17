@@ -100,6 +100,7 @@ fn write_capture(path: &Path, source: bool) {
         b"metallib".to_vec()
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),

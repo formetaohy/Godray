@@ -67,14 +67,17 @@ fn raw_file_reads_the_captured_environment_record() {
     };
     let path = fixture("present", Some(&environment));
     let mut file = lampas_format::RawFile::open(&path).unwrap();
-    assert_eq!(file.capture_environment().unwrap(), Some(environment));
+    assert_eq!(file.capture_environment().unwrap(), environment);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
-fn raw_file_reports_absent_environment_for_legacy_captures() {
+fn raw_file_rejects_captures_without_an_environment_record() {
     let path = fixture("absent", None);
     let mut file = lampas_format::RawFile::open(&path).unwrap();
-    assert_eq!(file.capture_environment().unwrap(), None);
+    assert!(matches!(
+        file.capture_environment(),
+        Err(lampas_format::Error::MissingEnvironment)
+    ));
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

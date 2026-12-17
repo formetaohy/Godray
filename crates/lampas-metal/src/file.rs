@@ -21,6 +21,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("capture names graphics API {actual}, expected Metal")]
     UnexpectedApi { actual: GraphicsApi },
+    #[error("capture carries no capture environment record")]
+    MissingEnvironment,
     #[error("metal capture duplicates {kind} {id}")]
     DuplicateObject { kind: &'static str, id: u32 },
     #[error("metal capture {kind} {id} is missing")]
@@ -61,7 +63,7 @@ pub struct Frame {
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
-    pub environment: Option<CaptureEnvironment>,
+    pub environment: CaptureEnvironment,
     pub device: Option<md::DeviceInfo>,
     pub resources: BTreeMap<ObjectId, Resource>,
     pub names: BTreeMap<ObjectId, String>,
@@ -96,7 +98,7 @@ impl Capture {
         }
         let mut capture = Self {
             info: None,
-            environment: None,
+            environment: CaptureEnvironment::current(),
             device: None,
             resources: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -125,14 +127,13 @@ impl Capture {
             chunks: 0,
             path: path.to_owned(),
         };
+        let mut environment = None;
         while let Some(chunk) = reader.next_metadata_chunk()? {
             capture.chunks += 1;
             let record = md::Record::decode(chunk.id, &chunk.data)?;
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
-                md::Record::CaptureEnvironment(environment) => {
-                    capture.environment = Some(environment);
-                }
+                md::Record::CaptureEnvironment(info) => environment = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::Resource {
                     id,
@@ -316,6 +317,7 @@ impl Capture {
         capture.stored_bytes = stats.stream.stored_bytes;
         capture.chunks = stats.chunks;
         capture.validate()?;
+        capture.environment = environment.ok_or(Error::MissingEnvironment)?;
         Ok(capture)
     }
 
@@ -1639,6 +1641,12 @@ impl Capture {
 }
 
 pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Written, Error> {
+    if !records
+        .iter()
+        .any(|record| matches!(record, md::Record::CaptureEnvironment(_)))
+    {
+        return Err(Error::MissingEnvironment);
+    }
     let target = SpoolTarget::temporary();
     let mut objects = ChunkSpool::new(&target);
     let mut contents = ChunkSpool::new(&target);

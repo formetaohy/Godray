@@ -118,11 +118,11 @@ impl CaptureEnvironment {
             )
         });
         let machine = match os {
-            OperatingSystem::Windows => std::env::var("COMPUTERNAME").ok(),
-            OperatingSystem::MacOs | OperatingSystem::Linux => std::env::var("HOSTNAME").ok(),
             OperatingSystem::Android => None,
-        }
-        .filter(|value| !value.is_empty());
+            OperatingSystem::Windows | OperatingSystem::MacOs | OperatingSystem::Linux => {
+                machine_name()
+            }
+        };
         let device = match os {
             OperatingSystem::Android => android_device(),
             _ => None,
@@ -212,6 +212,35 @@ impl CaptureEnvironment {
         }
         text
     }
+}
+
+#[cfg(windows)]
+fn machine_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(unix)]
+fn machine_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if result != 0 {
+        return None;
+    }
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn machine_name() -> Option<String> {
+    None
 }
 
 fn put_optional_string(writer: &mut Writer, value: Option<&str>) {

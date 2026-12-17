@@ -49,7 +49,16 @@ fn write_capture(path: &Path) {
     use lampas_model::Record;
 
     let target = SpoolTarget::beside(path);
-    let objects = ChunkSpool::new(&target);
+    let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let contents = ChunkSpool::new(&target);
     let recordings = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);

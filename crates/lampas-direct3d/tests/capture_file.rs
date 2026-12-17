@@ -200,7 +200,11 @@ fn sample_records() -> Vec<md::Record> {
 
 fn load_records(dir: &Path, name: &str, records: &[md::Record]) -> Result<Capture, Error> {
     let path = dir.join(format!("{name}.lcap"));
-    write(&path, records)?;
+    let mut prepared = vec![md::Record::CaptureEnvironment(
+        lampas_core::CaptureEnvironment::current(),
+    )];
+    prepared.extend_from_slice(records);
+    write(&path, &prepared)?;
     Capture::load(&path, Verification::Complete)
 }
 

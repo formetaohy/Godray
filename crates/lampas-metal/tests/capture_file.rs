@@ -61,6 +61,7 @@ fn records() -> Vec<md::Record> {
     .unwrap();
     let size = usize::try_from(size).unwrap();
     vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -461,6 +462,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
     })
     .unwrap() as usize;
     vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -672,6 +674,7 @@ fn acceleration_records() -> Vec<md::Record> {
         .flat_map(u16::to_le_bytes)
         .collect();
     vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -785,7 +788,7 @@ fn metal_acceleration_structure_capture_validates_and_rejects_corruption() {
         "{error}"
     );
     let mut bad = acceleration_records();
-    if let md::Record::Commands { commands, .. } = &mut bad[7]
+    if let md::Record::Commands { commands, .. } = &mut bad[8]
         && let md::Command::BuildAccelerationStructure { scratch_buffer, .. } = &mut commands[1]
     {
         *scratch_buffer = id(99);
@@ -1183,6 +1186,7 @@ fn metal_capture_rejects_corrupt_records() {
 fn mesh_tile_records() -> Vec<md::Record> {
     let texture = texture_desc();
     vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),

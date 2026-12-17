@@ -20,6 +20,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("capture names graphics API {0}, expected Direct3D 12")]
     WrongApi(GraphicsApi),
+    #[error("capture carries no capture environment record")]
+    MissingEnvironment,
     #[error("capture names graphics API {actual}, expected {expected}")]
     UnexpectedApi {
         actual: GraphicsApi,
@@ -374,7 +376,7 @@ impl Frame {
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
-    pub environment: Option<CaptureEnvironment>,
+    pub environment: CaptureEnvironment,
     pub device: Option<md::DeviceInfo>,
     pub runtime: Option<md::RuntimeInfo>,
     pub application_identity: Option<md::ApplicationIdentity>,
@@ -430,7 +432,7 @@ impl Capture {
         }
         let mut capture = Self {
             info: None,
-            environment: None,
+            environment: CaptureEnvironment::current(),
             device: None,
             runtime: None,
             application_identity: None,
@@ -481,14 +483,13 @@ impl Capture {
             path: path.to_owned(),
         };
         let mut current_frame: u32 = 0;
+        let mut environment = None;
         let mut database_transactions: BTreeMap<ObjectId, bool> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             let record = md::Record::decode(chunk.id, &chunk.data)?;
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
-                md::Record::CaptureEnvironment(environment) => {
-                    capture.environment = Some(environment);
-                }
+                md::Record::CaptureEnvironment(info) => environment = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::Runtime(runtime) => capture.runtime = Some(runtime),
                 md::Record::ApplicationIdentity(identity) => {
@@ -1014,6 +1015,7 @@ impl Capture {
                 capture.require_query_heap(*heap)?;
             }
         }
+        capture.environment = environment.ok_or(Error::MissingEnvironment)?;
         Ok(capture)
     }
 
@@ -2797,6 +2799,12 @@ impl Capture {
 }
 
 pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Written, Error> {
+    if !records
+        .iter()
+        .any(|record| matches!(record, md::Record::CaptureEnvironment(_)))
+    {
+        return Err(Error::MissingEnvironment);
+    }
     let target = SpoolTarget::temporary();
     let mut objects = ChunkSpool::new(&target);
     let mut contents = ChunkSpool::new(&target);

@@ -2068,6 +2068,7 @@ mod tests {
             std::process::id()
         ));
         let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
             md::Record::Queue {
                 id: id(20),
                 queue: md::QueueDesc {

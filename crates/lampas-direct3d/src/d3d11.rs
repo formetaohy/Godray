@@ -30,7 +30,7 @@ pub struct Frame {
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
-    pub environment: Option<CaptureEnvironment>,
+    pub environment: CaptureEnvironment,
     pub device: Option<md::DeviceInfo>,
     pub resources: BTreeMap<ObjectId, Resource>,
     pub names: BTreeMap<ObjectId, String>,
@@ -76,7 +76,7 @@ impl Capture {
         }
         let mut capture = Self {
             info: None,
-            environment: None,
+            environment: CaptureEnvironment::current(),
             device: None,
             resources: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -113,14 +113,13 @@ impl Capture {
             chunks: 0,
             path: path.to_owned(),
         };
+        let mut environment = None;
         while let Some(chunk) = reader.next_metadata_chunk()? {
             capture.chunks += 1;
             let record = md::Record::decode(chunk.id, &chunk.data)?;
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
-                md::Record::CaptureEnvironment(environment) => {
-                    capture.environment = Some(environment);
-                }
+                md::Record::CaptureEnvironment(info) => environment = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::Resource { id, resource } => {
                     if capture
@@ -371,6 +370,7 @@ impl Capture {
             capture.validate_tile_mapping(operation)?;
         }
         capture.validate_video()?;
+        capture.environment = environment.ok_or(Error::MissingEnvironment)?;
         Ok(capture)
     }
 
@@ -616,6 +616,12 @@ impl Capture {
 }
 
 pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Written, Error> {
+    if !records
+        .iter()
+        .any(|record| matches!(record, md::Record::CaptureEnvironment(_)))
+    {
+        return Err(Error::MissingEnvironment);
+    }
     let target = SpoolTarget::temporary();
     let mut objects = ChunkSpool::new(&target);
     let mut contents = ChunkSpool::new(&target);

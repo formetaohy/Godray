@@ -35,7 +35,16 @@ impl Drop for TempDir {
 
 fn write_vulkan_capture(path: &Path) {
     let target = SpoolTarget::beside(path);
-    let objects = ChunkSpool::new(&target);
+    let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let contents = ChunkSpool::new(&target);
     let recordings = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
@@ -81,6 +90,15 @@ fn write_vulkan_capture(path: &Path) {
 fn write_frameless_capture(path: &Path) {
     let target = SpoolTarget::beside(path);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     objects
         .push(
             ids::WARNING,
@@ -309,6 +327,15 @@ fn vulkan_stack_reports_command_and_resource_module_offsets() {
     let capture = dir.path().join("capture.lcap");
     let target = SpoolTarget::beside(&capture);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     objects
         .push(
             ids::OBJECT_CREATED,
@@ -539,6 +566,15 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
     let capture = dir.path().join("capture.lcap");
     let target = SpoolTarget::beside(&capture);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let binary_id = ObjectId::from_raw(10);
     let instrumentation_id = ObjectId::from_raw(11);
     let pipeline_id = ObjectId::from_raw(12);
@@ -756,6 +792,15 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
     let capture = dir.path().join("capture.lcap");
     let target = SpoolTarget::beside(&capture);
     let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let mut contents = ChunkSpool::new(&target);
     let buffer_id = ObjectId::from_raw(1);
     let image_id = ObjectId::from_raw(2);

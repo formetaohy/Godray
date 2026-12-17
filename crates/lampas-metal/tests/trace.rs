@@ -103,6 +103,7 @@ fn write_capture(path: &Path, source: bool) {
         b"metallib".to_vec()
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -406,6 +407,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
     });
     let source = "vertex float4 vs() { float x = 1.0; return float4(x); }";
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,
@@ -587,6 +589,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
         })
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: id(7),
             created: 1,

@@ -98,6 +98,7 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
     let upload = ObjectId::from_raw(1);
     let output = ObjectId::from_raw(2);
     let mut records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
@@ -260,7 +261,16 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
 
 fn write_vulkan_capture(path: &Path) {
     let target = SpoolTarget::beside(path);
-    let objects = ChunkSpool::new(&target);
+    let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
     let contents = ChunkSpool::new(&target);
     let recordings = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
@@ -665,6 +675,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     let queue = ObjectId::from_raw(12);
     let swapchain = ObjectId::from_raw(13);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: upload,
             created: 1,
@@ -923,6 +934,7 @@ fn direct3d_capture_reports_textures_pipelines_and_draw_events() {
     let pipeline = ObjectId::from_raw(10);
     let heap = ObjectId::from_raw(30);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
@@ -1158,6 +1170,7 @@ fn direct3d_content_recombines_multiplanar_planes() {
     let capture = dir.path().join("nv12.lcap");
     let texture = ObjectId::from_raw(1);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: texture,
             created: 1,
@@ -1295,6 +1308,7 @@ fn direct3d_reports_neutral_geometry_and_indirect_draws() {
         },
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         buffer(1, 24),
         buffer(2, 6),
         buffer(3, 20),
@@ -1559,6 +1573,7 @@ fn direct3d_geometry_uses_indirect_count_and_vertex_index_arguments() {
         },
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         buffer(1, 24),
         buffer(2, 24),
         buffer(3, 6),
@@ -1784,6 +1799,7 @@ fn direct3d_reports_guid_texture_layout_resources() {
         0xb8,
     ];
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: ObjectId::from_raw(3),
             created: 1,
@@ -1860,6 +1876,7 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
         image.extend_from_slice(&pixel);
     }
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: upload,
             created: 1,
@@ -2225,6 +2242,7 @@ fn direct3d_content_exports_multisample_samples_and_depth_stencil_planes() {
     let mut depth_data = vec![1u8; 16];
     depth_data.extend_from_slice(&[2u8; 4]);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
@@ -2336,6 +2354,7 @@ fn direct3d_inspection_lists_stream_pipelines_state_objects_and_raytracing_event
         offset: 0,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: resource,
             created: 1,
@@ -2574,6 +2593,7 @@ fn direct3d_preview_commands_report_mlir_gpu_copy_descriptors_and_indirect_rtas(
         max_opacity_micromap_indices_per_cluster: 0,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: ObjectId::from_raw(1),
             created: 1,
@@ -2740,6 +2760,7 @@ fn direct3d_object_named_record_updates_resource_name() {
     let capture = dir.path().join("named.lcap");
     let resource = ObjectId::from_raw(1);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
@@ -2867,6 +2888,7 @@ fn direct3d_state_object_generic_program_geometry_and_draw_resolution() {
         },
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         buffer(1, 24),
         buffer(2, 6),
         md::Record::StateObject {
@@ -3051,6 +3073,7 @@ fn direct3d_video_commands_report_events_resources_and_summary() {
         transform_3dlut: Some(ObjectId::from_raw(3)),
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,
@@ -3269,6 +3292,7 @@ fn direct3d_video_encode_extension_and_cpu_resolve_cli() {
         },
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,

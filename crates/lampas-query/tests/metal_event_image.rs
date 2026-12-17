@@ -30,6 +30,7 @@ fn metal_event_image_tracks_the_active_render_pass_target() {
         options: 0,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,
@@ -118,6 +119,7 @@ fn metal_profile_report_renders_gpu_timestamps_by_event() {
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("capture.lcap");
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: id(1),
             created: 1,

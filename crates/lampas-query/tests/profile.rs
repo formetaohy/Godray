@@ -57,6 +57,7 @@ fn direct3d_profile_text_renders_pass_nesting_and_share() {
     let source = id(1);
     let destination = id(2);
     let records = vec![
+        d3d12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         d3d12::Record::Resource {
             id: source,
             created: 1,
@@ -170,6 +171,7 @@ fn direct3d11_profile_text_renders_action_spans() {
     let source = id(1);
     let destination = id(2);
     let records = vec![
+        d3d11::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         d3d11::Record::Resource {
             id: source,
             resource: d3d11::ResourceDesc {

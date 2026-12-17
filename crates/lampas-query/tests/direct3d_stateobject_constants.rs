@@ -67,6 +67,7 @@ fn sample_records() -> (Vec<md::Record>, [u8; 32]) {
     identifier[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
     let blob = root_signature_blob(0, 0, 8);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xc000,

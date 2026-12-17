@@ -43,6 +43,7 @@ fn id(raw: u32) -> ObjectId {
 
 fn records() -> Vec<md::Record> {
     vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -573,13 +574,16 @@ fn direct3d11_capture_file_rejects_other_api() {
     let path = scratch.file("d3d12");
     write12(
         &path,
-        &[md12::Record::CaptureInfo(md12::CaptureInfo {
-            tool_version: "0.1.0".to_owned(),
-            feature_level: 0xc000,
-            executable: "probe.exe".to_owned(),
-            started_unix_seconds: 1,
-            process_id: 2,
-        })],
+        &[
+            md12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md12::Record::CaptureInfo(md12::CaptureInfo {
+                tool_version: "0.1.0".to_owned(),
+                feature_level: 0xc000,
+                executable: "probe.exe".to_owned(),
+                started_unix_seconds: 1,
+                process_id: 2,
+            }),
+        ],
     )
     .unwrap();
     assert!(matches!(

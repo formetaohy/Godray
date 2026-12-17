@@ -20,6 +20,8 @@ use crate::stream::CommandRunEntry;
 pub enum Error {
     #[error("capture: {0}")]
     Capture(#[from] lampas_format::Error),
+    #[error("capture carries no capture environment record")]
+    MissingEnvironment,
     #[error("record: {0}")]
     Model(#[from] lampas_model::Error),
     #[error("io: {0}")]
@@ -329,7 +331,7 @@ impl FrameOp {
 pub struct Capture {
     pub api: GraphicsApi,
     pub info: Option<CaptureInfo>,
-    pub environment: Option<CaptureEnvironment>,
+    pub environment: CaptureEnvironment,
     pub instance: Option<InstanceInfo>,
     pub physical_devices: Vec<PhysicalDeviceInfo>,
     pub driver_states: BTreeMap<u32, DriverState>,
@@ -686,7 +688,7 @@ impl Capture {
         Self {
             api,
             info: None,
-            environment: None,
+            environment: CaptureEnvironment::current(),
             instance: None,
             physical_devices: Vec::new(),
             driver_states: BTreeMap::new(),
@@ -996,6 +998,7 @@ impl Capture {
         let recordings_end = recordings_section.map(|section| section.end());
         let mut capture = Self::blank(api);
         capture.path = path.to_owned();
+        let mut environment = None;
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             let Some(record) = decode_record(&chunk)? else {
@@ -1003,7 +1006,7 @@ impl Capture {
             };
             match record {
                 Record::CaptureInfo(info) => capture.info = Some(info),
-                Record::CaptureEnvironment(environment) => capture.environment = Some(environment),
+                Record::CaptureEnvironment(info) => environment = Some(info),
                 Record::Instance(info) => capture.instance = Some(info),
                 Record::PhysicalDevice(info) => match physical_device_index.get(&info.index) {
                     Some(position) => {
@@ -1292,6 +1295,7 @@ impl Capture {
         }
         capture.frame_ops.sort_by_key(FrameOp::sequence);
         capture.build_query_index();
+        capture.environment = environment.ok_or(Error::MissingEnvironment)?;
         Ok(capture)
     }
 

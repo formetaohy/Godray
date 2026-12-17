@@ -91,6 +91,7 @@ fn write_capture(path: &Path) {
     };
     let texture_data: Vec<u8> = (0..16).map(|value| value * 8).collect();
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -506,6 +507,7 @@ fn write_msaa_indirect_capture(path: &Path) {
     };
     let content: Vec<u8> = (0..64).map(|value| value as u8).collect();
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -785,6 +787,7 @@ fragment float4 fs(float4 p [[position]]) {
 }
 "#;
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 3,
@@ -1158,6 +1161,7 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
 
 fn write_minimal_capture(path: &Path, fill: u8) {
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,
@@ -1228,6 +1232,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
         options: 0,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 3,
@@ -1643,6 +1648,7 @@ fn write_acceleration_capture(path: &Path) {
             transformation_matrix_layout: md::acceleration::MATRIX_LAYOUT_COLUMN_MAJOR,
         });
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -2028,6 +2034,7 @@ fn write_motion_acceleration_capture(path: &Path) {
         data,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),
@@ -2214,6 +2221,7 @@ fn write_mtl4_capture(path: &Path) {
         options: 0,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             executable: "probe".to_owned(),

@@ -104,6 +104,7 @@ fn write_capture(path: &Path) -> Vec<u8> {
     }
     let texture1d = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let mut records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -560,6 +561,7 @@ fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
     let dir = TempDir::new("planar");
     let capture = dir.path().join("nv12.lcap");
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -665,6 +667,7 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
     let dir = TempDir::new("extended");
     let capture = dir.path().join("capture.lcap");
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -1008,6 +1011,7 @@ fn direct3d11_lists_and_dumps_shaders() {
     let mut shader = vec![0u8; 32];
     shader[..4].copy_from_slice(b"DXBC");
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
             feature_level: 0xb000,
@@ -1046,6 +1050,7 @@ fn direct3d11_lists_and_dumps_shaders() {
 
 fn write_minimal_capture(path: &Path, fill: u8) {
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 1,
@@ -1100,6 +1105,7 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
     let start_image: Vec<u8> = start_pixel.iter().cycle().take(16).copied().collect();
     let end_image: Vec<u8> = end_pixel.iter().cycle().take(16).copied().collect();
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 1,
@@ -1463,6 +1469,7 @@ fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
         }
     }
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "adapter".to_owned(),
             adapter_luid: 1,
@@ -1658,6 +1665,7 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
         misc_flags: 0,
     };
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: id(1),
             resource: md::ResourceDesc {

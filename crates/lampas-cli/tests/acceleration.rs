@@ -110,6 +110,7 @@ fn write_direct3d_capture(path: &Path) {
         .flat_map(u16::to_le_bytes)
         .collect();
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: vertex,
             created: 1,
@@ -249,6 +250,7 @@ fn direct3d_acceleration_tracks_update_builds_and_source() {
     let blas = id(4);
     let queue = id(10);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Resource {
             id: vertex,
             created: 1,

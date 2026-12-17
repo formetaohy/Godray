@@ -128,6 +128,8 @@ pub enum Error {
     ChunkCount { declared: u64, actual: u64 },
     #[error("data after the end marker")]
     TrailingData,
+    #[error("capture carries no capture environment record")]
+    MissingEnvironment,
     #[error("capture destination already exists: {0}")]
     DestinationExists(std::path::PathBuf),
     #[error("capture limit {name} must be a byte count, got {value:?}")]

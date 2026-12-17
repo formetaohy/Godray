@@ -30,6 +30,7 @@ fn write_capture(path: &std::path::Path) {
         reflection: Some(kernel_reflection()),
     }]);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,
@@ -200,6 +201,7 @@ fn metallib_without_reflection_reports_an_issue() {
         reflection: None,
     }]);
     let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),
             registry_id: 1,
