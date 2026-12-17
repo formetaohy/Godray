@@ -5,6 +5,7 @@ use super::ir::*;
 
 const MODULE_BLOCK: u32 = bitcode::MODULE_BLOCK;
 const PARAMATTR_BLOCK: u32 = bitcode::PARAMATTR_BLOCK;
+const PARAMATTR_GROUP_BLOCK: u32 = 10;
 const CONSTANTS_BLOCK: u32 = bitcode::CONSTANTS_BLOCK;
 const FUNCTION_BLOCK: u32 = bitcode::FUNCTION_BLOCK;
 const VALUE_SYMTAB_BLOCK: u32 = bitcode::VALUE_SYMTAB_BLOCK;
@@ -82,6 +83,67 @@ const FUNC_INST_BITEXTRACT: u32 = 68;
 
 fn malformed(message: &'static str) -> Error {
     Error::BitcodeMalformed(message)
+}
+
+fn parse_attribute_group(record: &Record, module: &mut Module) {
+    let fields = &record.fields;
+    if fields.len() < 2 {
+        return;
+    }
+    let group_id = fields[0];
+    let param_index = fields[1];
+    let mut attributes = Vec::new();
+    let mut cursor = 2usize;
+    while cursor < fields.len() {
+        let kind = fields[cursor];
+        cursor += 1;
+        match kind {
+            0 => {
+                if cursor < fields.len() {
+                    attributes.push(Attribute::Known {
+                        kind: fields[cursor],
+                    });
+                    cursor += 1;
+                }
+            }
+            1 => {
+                if cursor + 1 < fields.len() {
+                    attributes.push(Attribute::KnownInt {
+                        kind: fields[cursor],
+                        value: fields[cursor + 1],
+                    });
+                    cursor += 2;
+                }
+            }
+            3 | 4 => {
+                let start = cursor;
+                while cursor < fields.len() && fields[cursor] != 0 {
+                    cursor += 1;
+                }
+                let key = text(&fields[start..cursor]);
+                cursor += usize::from(cursor < fields.len() && fields[cursor] == 0);
+                if kind == 3 {
+                    attributes.push(Attribute::Text(key));
+                } else {
+                    let vstart = cursor;
+                    while cursor < fields.len() && fields[cursor] != 0 {
+                        cursor += 1;
+                    }
+                    let value = text(&fields[vstart..cursor]);
+                    cursor += usize::from(cursor < fields.len() && fields[cursor] == 0);
+                    attributes.push(Attribute::TextValue(key, value));
+                }
+            }
+            _ => break,
+        }
+    }
+    module.attribute_groups.insert(
+        group_id,
+        AttributeGroup {
+            param_index,
+            attributes,
+        },
+    );
 }
 
 pub fn text(fields: &[u64]) -> String {
@@ -496,6 +558,13 @@ pub fn decode(data: &[u8]) -> Result<Module> {
                     for record in block.records() {
                         if record.code == 2 {
                             module.attribute_lists.push(record.fields.clone());
+                        }
+                    }
+                }
+                PARAMATTR_GROUP_BLOCK => {
+                    for record in block.records() {
+                        if record.code == 3 {
+                            parse_attribute_group(record, &mut module);
                         }
                     }
                 }
@@ -1344,6 +1413,7 @@ fn decode_instruction(
                     callee,
                     args,
                     varargs,
+                    attributes: fields[0],
                 },
                 (!void).then_some(result_ty),
             )
@@ -1621,6 +1691,7 @@ fn decode_instruction(
                     callee,
                     args,
                     varargs,
+                    attributes: fields[0],
                 },
                 (!void).then_some(result_ty),
             )
@@ -1683,6 +1754,7 @@ fn decode_instruction(
                     function_ty,
                     callee,
                     args,
+                    attributes: fields[0],
                 },
                 (!void).then_some(result_ty),
             )

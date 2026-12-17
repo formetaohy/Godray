@@ -437,6 +437,7 @@ pub enum Instruction {
         callee: u32,
         args: Vec<u32>,
         varargs: Vec<u32>,
+        attributes: u64,
     },
     Resume {
         operand: u32,
@@ -512,6 +513,7 @@ pub enum Instruction {
         callee: u32,
         args: Vec<u32>,
         varargs: Vec<u32>,
+        attributes: u64,
     },
     CallBr {
         calling_convention: u64,
@@ -520,6 +522,7 @@ pub enum Instruction {
         function_ty: u32,
         callee: u32,
         args: Vec<u32>,
+        attributes: u64,
     },
     VaArg {
         list: u32,
@@ -579,6 +582,20 @@ impl Instruction {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Attribute {
+    Known { kind: u64 },
+    KnownInt { kind: u64, value: u64 },
+    Text(String),
+    TextValue(String, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeGroup {
+    pub param_index: u64,
+    pub attributes: Vec<Attribute>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Module {
     pub types: Vec<Type>,
@@ -596,6 +613,7 @@ pub struct Module {
     pub named_metadata: Vec<(String, Vec<u64>)>,
     pub functions: Vec<FunctionBody>,
     pub attribute_lists: Vec<Vec<u64>>,
+    pub attribute_groups: std::collections::HashMap<u64, AttributeGroup>,
     pub version: u64,
 }
 
