@@ -105,11 +105,6 @@ fn compile_tess_shaders(directory: &Path) -> Result<(), String> {
             ));
         }
     }
-    std::fs::copy(
-        directory.join("vert.spv"),
-        directory.join("mesh.spv"),
-    )
-    .map_err(|error| format!("tessellation module copy: {error}"))?;
     Ok(())
 }
 
@@ -457,4 +452,169 @@ fn mesh_direct_hardware() {
 #[test]
 fn mesh_indirect_hardware() {
     run_probe("indirect", verify_indirect);
+}
+
+fn tess_draw_event(capture: &lampas_frame::Capture, frame: u32) -> (u32, u32) {
+    let events = mesh_events(capture, frame);
+    let entry = events
+        .iter()
+        .find(|(_, _, draw)| matches!(draw, lampas_frame::DrawCall::Vertices { .. }))
+        .unwrap_or_else(|| {
+            panic!(
+                "the capture holds no tessellation vertex draw; events: {:?}",
+                events
+                    .iter()
+                    .map(|(id, _, draw)| (*id, format!("{draw:?}")))
+                    .collect::<Vec<_>>()
+            )
+        });
+    (entry.0, entry.1)
+}
+
+fn verify_tessellation(capture_path: &Path) {
+    let mut capture = lampas_frame::Capture::load_verified(capture_path).unwrap();
+    capture
+        .attach_content(capture_path, |frame_id, _, _| frame_id == 1)
+        .ok();
+    let (event, depth) = tess_draw_event(&capture, 1);
+    let extraction = lampas_replay::posttes::extract_tessellation(&capture, event, depth, 1, false)
+        .unwrap_or_else(|error| panic!("tessellation extraction failed: {error}"));
+    assert_eq!(extraction.control_points, 4, "four control points per patch");
+    assert_eq!(extraction.patches, 12, "four patches across three instances");
+    assert_eq!(extraction.instances, 3, "probe draws three instances");
+    let input = lampas_frame::tessgeom::TessDecodeInput {
+        output: &extraction.output,
+        control: &extraction.control,
+        control_bytes: &extraction.control_bytes,
+        bytes: &extraction.bytes,
+        vertex_base: extraction.vertex_base,
+        patches: extraction.patches,
+        instance: 0,
+        instances: extraction.instances,
+        mode: extraction.mode,
+    };
+    let geometry = lampas_frame::tessgeom::decode_tessellation(&input)
+        .expect("tessellation bytes decode");
+    assert!(
+        geometry.matched > 0,
+        "tessellation lattice keys match GPU vertices"
+    );
+    assert_eq!(
+        geometry.orphans, 0,
+        "every lattice vertex matched: matched {} of {} keys",
+        geometry.matched,
+        geometry.matched + geometry.orphans
+    );
+    assert!(
+        geometry.primitives.len() > geometry.vertices.len() / 2,
+        "tessellation exports dense primitive topology: {} primitives {} vertices",
+        geometry.primitives.len(),
+        geometry.vertices.len()
+    );
+    let position_index = geometry
+        .columns
+        .iter()
+        .position(|column| column.built_in.as_deref() == Some("Position"))
+        .expect("position column");
+    let color_index = geometry
+        .columns
+        .iter()
+        .position(|column| column.name.contains("fragment_color"))
+        .expect("fragment_color column");
+    let levels_first =
+        lampas_frame::tessgeom::read_control_levels(&extraction.control, &extraction.control_bytes, 0)
+            .expect("first patch control levels decode");
+    assert_eq!(
+        levels_first.inner,
+        [3.0, 4.0],
+        "first patch inner levels come from the control shader"
+    );
+    assert_eq!(
+        levels_first.outer,
+        [2.0, 2.5, 3.0, 3.5],
+        "first patch outer levels come from invocation zero"
+    );
+    let levels_second =
+        lampas_frame::tessgeom::read_control_levels(&extraction.control, &extraction.control_bytes, 1)
+            .expect("second patch control levels decode");
+    assert_eq!(
+        levels_second.inner,
+        [4.0, 5.0],
+        "per-patch inner levels vary with the patch id"
+    );
+    let vertex_count = geometry.vertices.len();
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for row in 0..vertex_count {
+        let key = geometry.vertex_key[row];
+        let patch = geometry.vertex_patch[row];
+        let position = &geometry.vertices[row][position_index];
+        let color = &geometry.vertices[row][color_index];
+        let u = key.x as f32 / 4096.0;
+        let v = key.y as f32 / 4096.0;
+        let tolerance = 1.0 / 4096.0 + 1e-4;
+        assert!(
+            (color[0] as f32 - (u * 0.5 + 0.25)).abs() <= tolerance,
+            "color u channel tracks tesscoord for vertex {row} patch {patch}: {} vs {u}",
+            color[0]
+        );
+        assert!(
+            (color[1] as f32 - (v * 0.5 + 0.125)).abs() <= tolerance,
+            "color v channel tracks tesscoord for vertex {row} patch {patch}: {} vs {v}",
+            color[1]
+        );
+        for component in 0..3 {
+            assert!(
+                position[component].is_finite(),
+                "position component {component} of vertex {row} is finite"
+            );
+        }
+        seen_keys.insert((patch, key));
+    }
+    assert_eq!(
+        seen_keys.len(),
+        vertex_count,
+        "every decoded vertex owns a distinct (patch, tesscoord) key"
+    );
+    let export = lampas_frame::tessgeom::export_mesh(&geometry, &extraction.output)
+        .expect("tessellation obj export decode");
+    assert_eq!(
+        export.position.len(),
+        vertex_count,
+        "obj export covers every matched vertex"
+    );
+    assert!(
+        !export.primitive.is_empty(),
+        "obj export carries tessellation primitives"
+    );
+    let cage = lampas_replay::cage::extract_cage(&capture, event, depth, 1, false)
+        .unwrap_or_else(|error| panic!("cage extraction failed: {error}"));
+    assert_eq!(cage.patches, 12, "cage covers the same twelve patches");
+    assert_eq!(
+        cage.instances, 3,
+        "cage extraction reports three instances"
+    );
+    let mut finite_points = 0u32;
+    let stride = cage.output.stride as usize;
+    for patch in 0..cage.patches as usize {
+        for point in 0..4usize {
+            let base = (patch * 4 + point) * stride;
+            let end = (base + 12).min(cage.bytes.len());
+            if end - base < 12 {
+                continue;
+            }
+            let x = f32::from_le_bytes(cage.bytes[base..base + 4].try_into().expect("four bytes"));
+            if x.is_finite() && x != 0.0 {
+                finite_points += 1;
+            }
+        }
+    }
+    assert!(
+        finite_points >= 12,
+        "cage control output holds finite per-patch positions: {finite_points}"
+    );
+}
+
+#[test]
+fn tess_hardware() {
+    run_probe("tess", verify_tessellation);
 }

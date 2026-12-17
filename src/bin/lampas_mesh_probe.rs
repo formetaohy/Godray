@@ -351,7 +351,7 @@ fn run(mode: &str, shader_path: &std::path::Path) -> Result<(), String> {
     }
     let mesh_stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::MESH_EXT)
-        .module(module)
+        .module(mesh_module.unwrap_or_default())
         .name(c"main");
     let tess_flags = [
         vk::ShaderStageFlags::VERTEX,
