@@ -314,9 +314,14 @@ pub(crate) fn dispatch(
             let data = entry.borrow();
             Ok(Some(lampas_query::adapter::vulkan::pipelines_text(&data)))
         }
-        Command::Instrumentation { capture } => {
+        Command::Instrumentation { capture, event, .. } => {
             if !is_vulkan(capture)? {
                 return Ok(None);
+            }
+            if event.is_some() {
+                return Err(Error::ShaderInstrumentationSelection(
+                    "only Direct3D 12 supports shader bytecode instrumentation counters",
+                ));
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();

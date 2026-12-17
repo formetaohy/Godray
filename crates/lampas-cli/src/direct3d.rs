@@ -14,6 +14,36 @@ fn is_direct3d(path: &Path) -> Result<bool, Error> {
     Ok(file.api == GraphicsApi::Direct3D12)
 }
 
+fn direct3d_trace_stage(
+    stage: crate::ShaderTraceArg,
+) -> Result<lampas_shader::trace::TraceStage, Error> {
+    Ok(match stage {
+        crate::ShaderTraceArg::Vertex => lampas_shader::trace::TraceStage::Vertex,
+        crate::ShaderTraceArg::TessellationControl => {
+            lampas_shader::trace::TraceStage::TessellationControl
+        }
+        crate::ShaderTraceArg::TessellationEvaluation => {
+            lampas_shader::trace::TraceStage::TessellationEvaluation
+        }
+        crate::ShaderTraceArg::Geometry => lampas_shader::trace::TraceStage::Geometry,
+        crate::ShaderTraceArg::Fragment => lampas_shader::trace::TraceStage::Fragment,
+        crate::ShaderTraceArg::Compute => lampas_shader::trace::TraceStage::Compute,
+        crate::ShaderTraceArg::Task => lampas_shader::trace::TraceStage::Task,
+        crate::ShaderTraceArg::Mesh => lampas_shader::trace::TraceStage::Mesh,
+        crate::ShaderTraceArg::Object | crate::ShaderTraceArg::Tile => {
+            return Err(Error::ShaderTraceSelection(
+                "Direct3D 12 shader trace does not support object or tile stages",
+            ));
+        }
+        crate::ShaderTraceArg::RayGeneration => lampas_shader::trace::TraceStage::RayGeneration,
+        crate::ShaderTraceArg::Intersection => lampas_shader::trace::TraceStage::Intersection,
+        crate::ShaderTraceArg::AnyHit => lampas_shader::trace::TraceStage::AnyHit,
+        crate::ShaderTraceArg::ClosestHit => lampas_shader::trace::TraceStage::ClosestHit,
+        crate::ShaderTraceArg::Miss => lampas_shader::trace::TraceStage::Miss,
+        crate::ShaderTraceArg::Callable => lampas_shader::trace::TraceStage::Callable,
+    })
+}
+
 pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
@@ -465,24 +495,114 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 &data, index,
             )))
         }
-        Command::Instrumentation { capture } => {
+        Command::Instrumentation {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
+            export,
+            records,
+            validate,
+            ..
+        } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(frame)?;
-            let report = lampas_direct3d::windows::instrumentation(&data, index, false)?;
-            if let Some(validation) = &report.validation
-                && validation.errors > 0
-            {
-                return Err(Error::Direct3DValidation {
-                    count: validation.errors,
-                    messages: validation.messages.join("\n"),
-                });
+            match (event, stage) {
+                (None, None) => {
+                    if pixel.is_some()
+                        || vertex.is_some()
+                        || invocation.is_some()
+                        || primitive.is_some()
+                        || invocation_index.is_some()
+                        || tess_coord.is_some()
+                        || export.is_some()
+                    {
+                        return Err(Error::ShaderInstrumentationSelection(
+                            "shader value selection requires --event and --stage",
+                        ));
+                    }
+                    let report =
+                        lampas_direct3d::windows::instrumentation(&data, index, *validate)?;
+                    if let Some(validation) = &report.validation
+                        && validation.errors > 0
+                    {
+                        return Err(Error::Direct3DValidation {
+                            count: validation.errors,
+                            messages: validation.messages.join("\n"),
+                        });
+                    }
+                    Ok(Some(lampas_query::adapter::direct3d::instrumentation_text(
+                        index, &report,
+                    )))
+                }
+                (Some(event), Some(stage)) => {
+                    let trace_stage = direct3d_trace_stage(*stage)?;
+                    let values_requested = pixel.is_some()
+                        || vertex.is_some()
+                        || invocation.is_some()
+                        || primitive.is_some()
+                        || invocation_index.is_some()
+                        || tess_coord.is_some();
+                    if values_requested
+                        && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
+                    {
+                        return Err(Error::ShaderTraceRecords {
+                            max: lampas_shader::trace::MAX_CAPACITY,
+                        });
+                    }
+                    let selection = if values_requested {
+                        Some(crate::trace_invocation(
+                            *stage,
+                            pixel.as_deref(),
+                            *vertex,
+                            *instance,
+                            invocation.as_deref(),
+                            *primitive,
+                            *invocation_index,
+                            tess_coord.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let report = lampas_direct3d::windows::shader_instrumentation(
+                        &data,
+                        index,
+                        *event,
+                        trace_stage,
+                        export.as_deref(),
+                        *validate,
+                    )?;
+                    let mut text = lampas_query::adapter::direct3d::shader_instrumentation_text(
+                        index, *event, &report,
+                    );
+                    if let Some(selection) = selection {
+                        let trace = lampas_direct3d::windows::shader_trace(
+                            &data,
+                            index,
+                            *event,
+                            trace_stage,
+                            selection,
+                            export.as_deref(),
+                            *validate,
+                            *records,
+                        )?;
+                        text.push_str(&crate::report::shader_trace(&trace));
+                    }
+                    Ok(Some(text))
+                }
+                _ => Err(Error::ShaderInstrumentationSelection(
+                    "--event and --stage must be provided together",
+                )),
             }
-            Ok(Some(lampas_query::adapter::direct3d::instrumentation_text(
-                index, &report,
-            )))
         }
         Command::Fault { capture } => {
             if !is_direct3d(capture)? {

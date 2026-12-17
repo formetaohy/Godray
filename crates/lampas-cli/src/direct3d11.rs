@@ -592,7 +592,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 &data,
             )))
         }
-        Command::Instrumentation { capture } => {
+        Command::Instrumentation { capture, .. } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }

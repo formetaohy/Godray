@@ -70,6 +70,8 @@ pub enum Error {
     UnpreservedInstruction { opcode: u32 },
     #[error("spir-v module uses annotation {value} that lampas cannot interpret")]
     UnsupportedAnnotation { value: u32 },
+    #[error("shader counter buffer holds {bytes} bytes, but {needed} are required")]
+    CounterBuffer { bytes: usize, needed: usize },
     #[error("trace capacity {capacity} is outside 1..={max}")]
     TraceCapacity { capacity: u32, max: u32 },
     #[error("trace output buffer holds {bytes} bytes, but capacity {capacity} needs {needed}")]

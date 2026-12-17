@@ -59,8 +59,9 @@ pub use mesh::{
 pub use reflection::reflect_shader as reflect_d3d12_shader;
 #[cfg(windows)]
 pub use replay::{
-    Comparison, Profile, ProfilePhase, ValidationReport, instrumentation, mesh_capture,
-    mesh_shader_capture, profile, replay, shader_trace,
+    Comparison, Profile, ProfilePhase, ShaderInstrumentationReport, ValidationReport,
+    instrumentation, mesh_capture, mesh_shader_capture, profile, replay, shader_instrumentation,
+    shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
@@ -167,6 +168,29 @@ pub fn spawn_captured(
     _library: &std::path::Path,
 ) -> Result<std::process::Child, crate::file::Error> {
     command.spawn().map_err(crate::file::Error::Io)
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderInstrumentationReport {
+    pub pipeline: ObjectId,
+    pub stage: lampas_shader::trace::TraceStage,
+    pub layout: lampas_shader::counts::Plan,
+    pub counters: lampas_shader::counts::Counters,
+}
+
+#[cfg(not(windows))]
+pub fn shader_instrumentation(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: lampas_shader::trace::TraceStage,
+    _export: Option<&str>,
+    _validate: bool,
+) -> Result<ShaderInstrumentationReport, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 shader instrumentation is only available on Windows".to_owned(),
+    ))
 }
 
 #[cfg(not(windows))]

@@ -470,6 +470,14 @@ struct InstrumentationState {
     events: Vec<(u32, &'static str, u32)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderInstrumentationReport {
+    pub pipeline: ObjectId,
+    pub stage: TraceStage,
+    pub layout: lampas_shader::counts::Plan,
+    pub counters: lampas_shader::counts::Counters,
+}
+
 struct TraceState {
     event: u32,
     root_parameter: u32,
@@ -4500,7 +4508,11 @@ fn prepare_trace(
     let length = usize::try_from(size).map_err(|_| {
         Error::Windows("Direct3D 12 trace buffer size does not fit this host".to_owned())
     })?;
-    let mut initial = vec![0xffu8; length];
+    let mut initial = if plan.instrumented.counts.is_some() {
+        vec![0u8; length]
+    } else {
+        vec![0xffu8; length]
+    };
     if let Some(offset) = plan.instrumented.counter_offset {
         let start = usize::try_from(offset).map_err(|_| {
             Error::Windows("Direct3D 12 trace counter offset does not fit this host".to_owned())
@@ -9069,6 +9081,45 @@ pub fn shader_trace(
         }
     }
     d3d_trace::conclude_trace(&plan, &bytes)
+}
+
+pub fn shader_instrumentation(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    export: Option<&str>,
+    validate: bool,
+) -> Result<ShaderInstrumentationReport, Error> {
+    let plan = d3d_trace::plan_counts(capture, frame, event, stage, export)?;
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    prepare_trace(&mut state, capture, &plan)?;
+    upload_start(&mut state, capture, frame)?;
+    run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+    let bytes = read_trace(&mut state)?;
+    if let Some(info) = &state.info_queue {
+        let report = collect_validation(info)?;
+        if report.errors > 0 {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 shader instrumentation raised {} validation error(s): {}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
+    let counters = d3d_trace::conclude_counts(&plan, &bytes)?;
+    let layout = plan.instrumented.counts.clone().ok_or_else(|| {
+        Error::Windows("Direct3D 12 instrumentation plan has no layout".to_owned())
+    })?;
+    Ok(ShaderInstrumentationReport {
+        pipeline: plan.pipeline,
+        stage,
+        layout,
+        counters,
+    })
 }
 
 fn plan_profile(

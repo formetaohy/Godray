@@ -2877,6 +2877,44 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
     GpuProfile::new(spans)
 }
 
+pub fn shader_instrumentation_text(
+    frame: u32,
+    event: u32,
+    report: &lampas_direct3d::windows::ShaderInstrumentationReport,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "instrumentation frame {frame} event {event} stage {} pipeline {} blocks {} instructions {}",
+        report.stage.name(),
+        report.pipeline.raw(),
+        report.layout.blocks.len(),
+        report.layout.instructions.len()
+    );
+    for block in &report.layout.blocks {
+        let _ = writeln!(
+            out,
+            "block index={} count={} firstInstruction={} instructions={}",
+            block.index,
+            report.counters.blocks[block.index as usize],
+            block.first_instruction,
+            block.instruction_count
+        );
+    }
+    for instruction in &report.layout.instructions {
+        let _ = writeln!(
+            out,
+            "instruction index={} block={} count={} text={}",
+            instruction.index,
+            instruction.block,
+            report.counters.instructions[instruction.index as usize],
+            crate::adapter::format::quote(&instruction.text)
+        );
+    }
+    out
+}
+
 pub fn instrumentation_text(frame: u32, report: &InstrumentationReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();

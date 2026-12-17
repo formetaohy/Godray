@@ -830,7 +830,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(lampas_query::adapter::metal::pipelines_text(&data)))
         }
-        Command::Instrumentation { capture } => {
+        Command::Instrumentation { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }

@@ -180,6 +180,8 @@ pub enum Error {
     ShaderTraceRecords { max: u32 },
     #[error("shader trace selection: {0}")]
     ShaderTraceSelection(&'static str),
+    #[error("shader instrumentation selection: {0}")]
+    ShaderInstrumentationSelection(&'static str),
     #[error("shader message limit must be between 1 and {max}")]
     MessageLimit { max: u32 },
     #[error("shader message stage selection: {0}")]
@@ -938,7 +940,68 @@ enum Command {
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
     #[command(about = "Report shader instrumentation metrics and captured values")]
-    Instrumentation { capture: PathBuf },
+    Instrumentation {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Event id of the draw or dispatch to instrument with shader bytecode counters"
+        )]
+        event: Option<u32>,
+        #[arg(
+            long,
+            value_enum,
+            requires = "event",
+            help = "Shader stage to instrument for --event"
+        )]
+        stage: Option<ShaderTraceArg>,
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["X", "Y"],
+            help = "Fragment invocation pixel coordinates to capture values for"
+        )]
+        pixel: Option<Vec<u32>>,
+        #[arg(long, help = "Vertex invocation vertex index to capture values for")]
+        vertex: Option<u32>,
+        #[arg(long, default_value_t = 0, help = "Vertex invocation instance index")]
+        instance: u32,
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["X", "Y", "Z"],
+            help = "Compute, mesh or task invocation global id to capture values for"
+        )]
+        invocation: Option<Vec<u32>>,
+        #[arg(
+            long,
+            help = "Geometry primitive or tessellation patch index to capture values for"
+        )]
+        primitive: Option<u32>,
+        #[arg(
+            long,
+            help = "Geometry or tessellation control invocation index to capture values for"
+        )]
+        invocation_index: Option<u32>,
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["U", "V", "W"],
+            help = "Tessellation evaluation vertex coordinates to capture values for"
+        )]
+        tess_coord: Option<Vec<f32>>,
+        #[arg(long, help = "Shader export name to instrument within a state object")]
+        export: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 4096,
+            help = "Maximum number of shader value trace records to keep"
+        )]
+        records: u32,
+        #[arg(long, help = "Enable the validation layer during instrumentation")]
+        validate: bool,
+    },
     #[command(about = "List queue submissions and presents")]
     Submissions {
         #[command(flatten)]

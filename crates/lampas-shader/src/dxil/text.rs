@@ -755,6 +755,34 @@ impl ModuleText {
         (major, minor)
     }
 
+    pub(crate) fn ensure_stage_flags(&mut self, entry_node: u32, stage: TraceStage) -> Result<()> {
+        let mut required = 1u64 << 4;
+        if matches!(
+            stage,
+            TraceStage::Vertex
+                | TraceStage::Geometry
+                | TraceStage::TessellationControl
+                | TraceStage::TessellationEvaluation
+        ) {
+            required |= 1u64 << 16;
+        }
+        let (major, minor) = self.shader_model();
+        if major > 6 || (major == 6 && minor >= 7) {
+            required |= 1u64 << 33;
+        }
+        self.ensure_entry_flags(entry_node, required)?;
+        if self.is_library() {
+            for node in self.entry_node_ids()? {
+                let fields = self.entry_fields(node)?;
+                if fields.first().is_some_and(|field| field.trim() == "null") {
+                    self.ensure_entry_flags(node, required)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_entry_flags(&mut self, entry_node: u32, required: u64) -> Result<()> {
         let fields = self.entry_fields(entry_node)?;
         let properties = fields.get(4).cloned().unwrap_or_else(|| "null".to_owned());
