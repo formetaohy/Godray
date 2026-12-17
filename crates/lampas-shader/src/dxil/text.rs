@@ -339,6 +339,22 @@ impl ModuleText {
         &self,
         entry_node: u32,
     ) -> Result<(Option<u32>, Vec<SignatureElement>)> {
+        self.signature_side_elements_at(entry_node, 0)
+    }
+
+    pub(crate) fn signature_side_elements(
+        &self,
+        entry_node: u32,
+        side: usize,
+    ) -> Result<(Option<u32>, Vec<SignatureElement>)> {
+        self.signature_side_elements_at(entry_node, side)
+    }
+
+    fn signature_side_elements_at(
+        &self,
+        entry_node: u32,
+        side: usize,
+    ) -> Result<(Option<u32>, Vec<SignatureElement>)> {
         let fields = self.entry_fields(entry_node)?;
         let signature = fields.get(2).and_then(|token| reference_id(token));
         let Some(signature_id) = signature else {
@@ -346,7 +362,7 @@ impl ModuleText {
         };
         let signature_fields = tuple_operands(self.node(signature_id)?)?;
         let input_list = signature_fields
-            .first()
+            .get(side)
             .and_then(|token| reference_id(token));
         let Some(list_id) = input_list else {
             return Ok((Some(signature_id), Vec::new()));

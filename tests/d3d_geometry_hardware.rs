@@ -1,0 +1,662 @@
+#![cfg(target_os = "windows")]
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-d3d-geometry-hardware-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn lampas(registry: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(arguments)
+        .env("LAMPAS_TARGET_DIR", registry)
+        .output()
+        .unwrap()
+}
+
+fn dxc() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("dxc.exe")];
+    if let Some(sdk) = std::env::var_os("VULKAN_SDK") {
+        candidates.push(PathBuf::from(sdk).join("Bin").join("dxc.exe"));
+    }
+    for candidate in candidates {
+        let output = Command::new(&candidate)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if output.is_ok_and(|status| status.success()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn fxc() -> Option<PathBuf> {
+    let direct = Command::new("fxc.exe")
+        .arg("/?")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if direct.is_ok() {
+        return Some(PathBuf::from("fxc.exe"));
+    }
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => return None,
+    };
+    for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Ok(root) = std::env::var(variable) else {
+            continue;
+        };
+        let bin = PathBuf::from(root)
+            .join("Windows Kits")
+            .join("10")
+            .join("bin");
+        let Ok(entries) = std::fs::read_dir(&bin) else {
+            continue;
+        };
+        let mut versions: Vec<(Vec<u32>, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let parts = name
+                    .to_string_lossy()
+                    .split('.')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                Some((parts, entry.path()))
+            })
+            .collect();
+        versions.sort_by(|left, right| right.0.cmp(&left.0));
+        for (_, path) in versions {
+            let candidate = path.join(arch).join("fxc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn compile_with_dxc(
+    directory: &Path,
+    shader: &str,
+    target: &str,
+    entry: &str,
+    output_name: &str,
+) -> Result<(), String> {
+    let Some(dxc) = dxc() else {
+        return Err("dxc is not installed".to_owned());
+    };
+    let output = directory.join(output_name);
+    let status = Command::new(dxc)
+        .arg("-T")
+        .arg(target)
+        .arg("-E")
+        .arg(entry)
+        .arg(shader)
+        .arg("-Fo")
+        .arg(&output)
+        .output()
+        .unwrap();
+    if !status.status.success() {
+        return Err(format!("dxc failed: {}", text(&status.stderr)));
+    }
+    Ok(())
+}
+
+fn compile_with_fxc(
+    directory: &Path,
+    shader: &str,
+    target: &str,
+    entry: &str,
+    output_name: &str,
+) -> Result<(), String> {
+    let Some(fxc) = fxc() else {
+        return Err("fxc is not installed".to_owned());
+    };
+    let output = directory.join(output_name);
+    let status = Command::new(fxc)
+        .arg("/nologo")
+        .arg("/T")
+        .arg(target)
+        .arg("/E")
+        .arg(entry)
+        .arg("/Fo")
+        .arg(&output)
+        .arg(shader)
+        .output()
+        .unwrap();
+    if !status.status.success() {
+        return Err(format!("fxc failed: {}", text(&status.stderr)));
+    }
+    Ok(())
+}
+
+const FIXTURE: &str = "tests/fixtures/d3d_geometry_probe.hlsl";
+
+fn compile_geometry_shaders(directory: &Path, d3d11: bool) -> Result<(), String> {
+    for (target, entry, name) in [
+        ("vs", "vs_main", "vs.cso"),
+        ("ps", "ps_main", "ps.cso"),
+        ("gs", "gs_main", "gs.cso"),
+        ("hs", "hs_main", "hs.cso"),
+        ("ds", "ds_main", "ds.cso"),
+    ] {
+        if d3d11 {
+            compile_with_fxc(directory, FIXTURE, &format!("{target}_5_0"), entry, name)?;
+        } else {
+            compile_with_dxc(directory, FIXTURE, &format!("{target}_6_0"), entry, name)?;
+        }
+    }
+    Ok(())
+}
+
+struct Target {
+    registry: PathBuf,
+    name: String,
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        let _ = lampas(
+            &self.registry,
+            &["stop", "--target", &self.name, "--timeout", "5"],
+        );
+    }
+}
+
+fn launch_probe(
+    registry: &Path,
+    name: &str,
+    directory: &Path,
+    mode: &str,
+    instances: u32,
+    d3d11: bool,
+) -> Result<Target, String> {
+    let probe = if d3d11 {
+        env!("CARGO_BIN_EXE_lampas_d3d11_geometry_probe")
+    } else {
+        env!("CARGO_BIN_EXE_lampas_d3d12_geometry_probe")
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(["launch", "--name", name, "--apis", "direct3d", "--"])
+        .arg(probe)
+        .env("LAMPAS_TARGET_DIR", registry)
+        .env("LAMPAS_PROBE_SHADER_DIR", directory)
+        .env("LAMPAS_PROBE_MODE", mode)
+        .env("LAMPAS_PROBE_INSTANCES", instances.to_string())
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        return Err(format!(
+            "launch failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        ));
+    }
+    Ok(Target {
+        registry: registry.to_path_buf(),
+        name: name.to_owned(),
+    })
+}
+
+fn wait_alive(registry: &Path, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = lampas(registry, &["targets"]);
+        if text(&output.stdout).contains(name) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("target {name} never appeared in the registry");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn skip_reason(error: &str) -> bool {
+    error.contains("dxc is not installed")
+        || error.contains("fxc is not installed")
+        || error.contains("device:")
+        || error.contains("DXGI")
+        || error.contains("not running")
+        || error.contains("mesh_shader unsupported")
+}
+
+fn capture_frame(registry: &Path, name: &str, destination: &Path) -> Result<(), String> {
+    let path = destination.to_string_lossy().into_owned();
+    let output = lampas(
+        registry,
+        &[
+            "capture",
+            "--target",
+            name,
+            "--frames",
+            "2",
+            "--timeout",
+            "20",
+            "--out",
+            &path,
+        ],
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn draw_event(registry: &Path, capture: &Path) -> u32 {
+    let path = capture.to_string_lossy().into_owned();
+    let output = lampas(registry, &["events", &path]);
+    let listing = text(&output.stdout);
+    for line in listing.lines().rev() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("event ") else {
+            continue;
+        };
+        let Some((id, command)) = rest.split_once(' ') else {
+            continue;
+        };
+        if command.starts_with("draw") || command.starts_with("execute-indirect") {
+            return id.parse().expect("event id");
+        }
+    }
+    panic!("capture has no draw event:\n{listing}");
+}
+
+fn export_obj(
+    registry: &Path,
+    capture: &Path,
+    event: u32,
+    instance: u32,
+    out: &Path,
+    cage: bool,
+) -> Result<String, String> {
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let out_arg = out.to_string_lossy().into_owned();
+    let event_arg = event.to_string();
+    let instance_arg = instance.to_string();
+    let mut arguments = vec![
+        "geometry",
+        &capture_arg,
+        &event_arg,
+        "--instance",
+        &instance_arg,
+        "--out",
+        &out_arg,
+        "--force",
+    ];
+    if cage {
+        arguments.push("--cage");
+    }
+    let output = lampas(registry, &arguments);
+    if !output.status.success() {
+        return Err(format!(
+            "geometry export failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        ));
+    }
+    let obj = std::fs::read_to_string(out).map_err(|error| format!("obj read: {error}"))?;
+    let header = text(&output.stdout);
+    if !header.contains("wrote") {
+        return Err(format!("geometry export output missing:\n{header}"));
+    }
+    Ok(obj)
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Point([u32; 3]);
+
+struct MeshObj {
+    vertices: Vec<Point>,
+    primitives: Vec<Vec<Point>>,
+    lines: Vec<String>,
+}
+
+impl MeshObj {
+    fn parse(obj: &str) -> Self {
+        let mut vertices = Vec::new();
+        let mut primitives = Vec::new();
+        let mut lines = Vec::new();
+        for line in obj.lines() {
+            if let Some(rest) = line.strip_prefix("v ") {
+                let values: Vec<f32> = rest
+                    .split_whitespace()
+                    .take(3)
+                    .map(|value| value.parse::<f32>().expect("vertex coordinate"))
+                    .collect();
+                assert_eq!(values.len(), 3, "vertex has three coordinates: {line}");
+                vertices.push(Point([
+                    values[0].to_bits(),
+                    values[1].to_bits(),
+                    values[2].to_bits(),
+                ]));
+                lines.push(line.to_owned());
+            } else if let Some(rest) = line.strip_prefix("f ").or_else(|| line.strip_prefix("l ")) {
+                let mut corners = Vec::new();
+                for token in rest.split_whitespace() {
+                    let index: usize = token
+                        .split('/')
+                        .next()
+                        .expect("index")
+                        .parse()
+                        .expect("vertex index");
+                    corners.push(vertices[index - 1].clone());
+                }
+                primitives.push(corners);
+                lines.push(line.to_owned());
+            } else if line.starts_with('p') {
+                let mut corners = Vec::new();
+                for token in line.split_whitespace().skip(1) {
+                    let index: usize = token.split('/').next().unwrap().parse().unwrap();
+                    corners.push(vertices[index - 1].clone());
+                }
+                primitives.push(corners);
+                lines.push(line.to_owned());
+            }
+        }
+        Self {
+            vertices,
+            primitives,
+            lines,
+        }
+    }
+
+    fn unique_vertices(&self) -> BTreeSet<Point> {
+        self.vertices.iter().cloned().collect()
+    }
+
+    fn canonical_primitives(&self) -> Vec<Vec<Point>> {
+        let mut primitives: Vec<Vec<Point>> = self
+            .primitives
+            .iter()
+            .map(|corners| {
+                let mut corners = corners.clone();
+                corners.sort();
+                corners
+            })
+            .collect();
+        primitives.sort();
+        primitives
+    }
+}
+
+struct ApiCapture {
+    capture: PathBuf,
+    event: u32,
+    directory: TempDir,
+    registry: PathBuf,
+}
+
+impl Drop for ApiCapture {
+    fn drop(&mut self) {
+        let _ = lampas(
+            &self.registry,
+            &[
+                "stop",
+                "--target",
+                &format!("capture-{}", self.event),
+                "--timeout",
+                "1",
+            ],
+        );
+    }
+}
+
+fn capture_api(name: &str, mode: &str, instances: u32, d3d11: bool) -> Result<ApiCapture, String> {
+    let directory = TempDir::new(name);
+    let shaders = directory
+        .path()
+        .join(if d3d11 { "shaders11" } else { "shaders12" });
+    std::fs::create_dir_all(&shaders).unwrap();
+    compile_geometry_shaders(&shaders, d3d11)?;
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target_name = format!("probe-{name}");
+    let target = launch_probe(&registry, &target_name, &shaders, mode, instances, d3d11)?;
+    wait_alive(&registry, &target_name);
+    let capture = directory.path().join(format!("{name}.lcap"));
+    if let Err(reason) = capture_frame(&registry, &target_name, &capture) {
+        if skip_reason(&reason) {
+            return Err(reason);
+        }
+        drop(target);
+        return Err(reason);
+    }
+    assert!(capture.is_file(), "capture file exists");
+    let event = draw_event(&registry, &capture);
+    drop(target);
+    let _ = lampas(
+        &registry,
+        &["stop", "--target", &target_name, "--timeout", "5"],
+    );
+    Ok(ApiCapture {
+        capture,
+        event,
+        directory,
+        registry,
+    })
+}
+
+fn capture_pair(name: &str, mode: &str, instances: u32) -> Option<(ApiCapture, ApiCapture)> {
+    let d3d11 = match capture_api(&format!("{name}-d11"), mode, instances, true) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11/12 geometry {name} hardware test: {reason}");
+            return None;
+        }
+        Err(reason) => panic!("Direct3D 11 setup failed: {reason}"),
+    };
+    let d3d12 = match capture_api(&format!("{name}-d12"), mode, instances, false) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11/12 geometry {name} hardware test: {reason}");
+            return None;
+        }
+        Err(reason) => panic!("Direct3D 12 setup failed: {reason}"),
+    };
+    Some((d3d11, d3d12))
+}
+
+fn exported(capture: &ApiCapture, instance: u32, cage: bool, label: &str) -> MeshObj {
+    let out = capture
+        .directory
+        .path()
+        .join(format!("{label}-{instance}.obj"));
+    let obj = export_obj(
+        &capture.registry,
+        &capture.capture,
+        capture.event,
+        instance,
+        &out,
+        cage,
+    )
+    .unwrap_or_else(|error| panic!("{label} instance {instance}: {error}"));
+    MeshObj::parse(&obj)
+}
+
+fn assert_exact_parity(name: &str, mode: &str, instances: u32) {
+    let Some((d11, d12)) = capture_pair(name, mode, instances) else {
+        return;
+    };
+    for instance in 0..instances {
+        let left = exported(&d11, instance, false, &format!("d11-{name}"));
+        let right = exported(&d12, instance, false, &format!("d12-{name}"));
+        assert_eq!(
+            left.lines, right.lines,
+            "{name} instance {instance} OBJ body must match byte for byte"
+        );
+    }
+}
+
+#[test]
+fn vertex_parity_hardware() {
+    assert_exact_parity("vertex", "vertex", 3);
+}
+
+#[test]
+fn strip_cut_parity_hardware() {
+    let Some((d11, d12)) = capture_pair("strip", "strip", 2) else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-strip");
+        let right = exported(&d12, instance, false, "d12-strip");
+        assert_eq!(left.primitives.len(), 7, "strip expands seven triangles");
+        assert_eq!(
+            left.primitives, right.primitives,
+            "strip instance {instance} primitive corner records must match in order"
+        );
+        assert_eq!(
+            left.unique_vertices(),
+            right.unique_vertices(),
+            "strip instance {instance} distinct vertices must match byte for byte"
+        );
+    }
+}
+
+#[test]
+fn indirect_parity_hardware() {
+    let Some((d11, d12)) = capture_pair("indirect", "indirect", 2) else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-indirect");
+        let right = exported(&d12, instance, false, "d12-indirect");
+        assert_eq!(
+            left.primitives.len(),
+            3,
+            "indirect draw has three triangles"
+        );
+        assert_eq!(
+            left.primitives, right.primitives,
+            "indirect instance {instance} primitive corner records must match in order"
+        );
+        assert_eq!(
+            left.unique_vertices(),
+            right.unique_vertices(),
+            "indirect instance {instance} distinct vertices must match byte for byte"
+        );
+    }
+}
+
+#[test]
+fn geometry_parity_hardware() {
+    assert_exact_parity("geometry", "geometry", 2);
+}
+
+#[test]
+fn tessellation_geometry_parity_hardware() {
+    let Some((d11, d12)) = capture_pair("tess-geometry", "tess_geometry", 2) else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-tess-geometry");
+        let right = exported(&d12, instance, false, "d12-tess-geometry");
+        assert_eq!(
+            left.vertices.len(),
+            384,
+            "geometry stage emits 384 vertices"
+        );
+        assert_eq!(
+            left.primitives.len(),
+            128,
+            "geometry stage emits 128 triangles"
+        );
+        assert_eq!(
+            left.canonical_primitives(),
+            right.canonical_primitives(),
+            "tessellation geometry instance {instance} triangles must match byte for byte"
+        );
+        assert_eq!(
+            left.unique_vertices(),
+            right.unique_vertices(),
+            "tessellation geometry instance {instance} vertices must match byte for byte"
+        );
+    }
+}
+
+#[test]
+fn tessellation_vertex_parity_hardware() {
+    let Some((d11, d12)) = capture_pair("tess", "tess", 2) else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-tess");
+        let right = exported(&d12, instance, false, "d12-tess");
+        assert_eq!(
+            left.primitives.len(),
+            128,
+            "tessellation emits 128 triangles"
+        );
+        assert_eq!(
+            right.primitives.len(),
+            128,
+            "tessellation emits 128 triangles"
+        );
+        assert_eq!(
+            left.unique_vertices(),
+            right.unique_vertices(),
+            "tessellation instance {instance} vertices must match byte for byte"
+        );
+    }
+}
+
+#[test]
+fn control_cage_parity_hardware() {
+    let Some((d11, d12)) = capture_pair("cage", "tess", 1) else {
+        return;
+    };
+    let left = exported(&d11, 0, true, "d11-cage");
+    let right = exported(&d12, 0, true, "d12-cage");
+    assert_eq!(
+        left.vertices.len(),
+        16,
+        "four patches of four control points"
+    );
+    assert_eq!(left.primitives.len(), 16, "cage encloses each patch");
+    assert_eq!(
+        left.lines, right.lines,
+        "Direct3D 11 hull output mirror and Direct3D 12 control cage must match byte for byte"
+    );
+}

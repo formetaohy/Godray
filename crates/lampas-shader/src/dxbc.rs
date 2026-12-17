@@ -147,13 +147,13 @@ fn scan_instructions(code: &[u8]) -> Option<Vec<(u32, u32, Vec<u32>)>> {
         let token = tokens[cursor];
         let opcode = token & 0x7ff;
         let length = ((token >> 24) & 0x7f) as usize;
-        if length == 0 {
-            return None;
-        }
         if opcode == OPCODE_CUSTOM_DATA {
             let custom_length = *tokens.get(cursor + 1)? as usize;
             cursor = cursor.checked_add(custom_length.max(2))?;
             continue;
+        }
+        if length == 0 {
+            return None;
         }
         let operands = tokens.get(cursor + 1..cursor + length)?.to_vec();
         instructions.push((opcode, token, operands));
@@ -248,6 +248,20 @@ pub fn geometry_max_output_vertices(code: &[u8]) -> Option<u32> {
         }
     }
     None
+}
+
+pub fn reads_instance_id(code: &[u8]) -> bool {
+    const OPCODE_DCL_INPUT_SGV: u32 = 96;
+    const NAME_INSTANCE_ID: u32 = 8;
+    let Some(instructions) = scan_instructions(code) else {
+        return false;
+    };
+    instructions.iter().any(|(opcode, _, operands)| {
+        *opcode == OPCODE_DCL_INPUT_SGV
+            && operands
+                .last()
+                .is_some_and(|name| name & 0xffff == NAME_INSTANCE_ID)
+    })
 }
 
 #[cfg(test)]

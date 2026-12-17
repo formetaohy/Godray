@@ -1,0 +1,372 @@
+#![cfg(target_os = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
+    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
+    SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
+};
+
+static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
+
+const WIDTH: u32 = 64;
+const HEIGHT: u32 = 64;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            WM_CLOSE => {
+                let _ = DestroyWindow(window);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                KEEP_RUNNING.store(false, Ordering::SeqCst);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}
+
+struct Window {
+    handle: HWND,
+}
+
+impl Window {
+    fn create() -> Result<Self, String> {
+        unsafe {
+            let instance = GetModuleHandleW(None).map_err(|error| format!("module: {error}"))?;
+            let class_name = wide("lampas-d3d11-geometry-probe");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)
+                    .map_err(|error| format!("cursor: {error}"))?,
+                lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err("RegisterClassW failed".to_owned());
+            }
+            let title = wide("lampas d3d11 geometry probe");
+            let handle = CreateWindowExW(
+                Default::default(),
+                windows::core::PCWSTR(class_name.as_ptr()),
+                windows::core::PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                WIDTH as i32,
+                HEIGHT as i32,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|error| format!("window: {error}"))?;
+            let mode = match std::env::var_os("LAMPAS_PROBE_SHOW") {
+                Some(_) => SW_SHOWMINNOACTIVE,
+                None => SW_HIDE,
+            };
+            let _ = ShowWindow(handle, mode);
+            Ok(Self { handle })
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.handle);
+        }
+    }
+}
+
+fn pump_messages() {
+    unsafe {
+        let mut message: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))
+}
+
+fn create_buffer(
+    device: &ID3D11Device,
+    bytes: &[u8],
+    bind: D3D11_BIND_FLAG,
+    misc: D3D11_RESOURCE_MISC_FLAG,
+) -> Result<ID3D11Buffer, String> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: bytes.len() as u32,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: misc.0 as u32,
+        StructureByteStride: 0,
+    };
+    let initial = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bytes.as_ptr().cast(),
+        SysMemPitch: 0,
+        SysMemSlicePitch: 0,
+    };
+    let mut out: Option<ID3D11Buffer> = None;
+    unsafe { device.CreateBuffer(&desc, Some(&initial), Some(&mut out)) }
+        .map_err(|error| format!("buffer: {error}"))?;
+    out.ok_or_else(|| "buffer creation returned no buffer".to_owned())
+}
+
+struct Shaders {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    gs: Option<ID3D11GeometryShader>,
+    hs: Option<ID3D11HullShader>,
+    ds: Option<ID3D11DomainShader>,
+}
+
+fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result<Shaders, String> {
+    let vs_bytes = read_bytes(&directory.join("vs.cso"))?;
+    let ps_bytes = read_bytes(&directory.join("ps.cso"))?;
+    let mut vs: Option<ID3D11VertexShader> = None;
+    unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)) }
+        .map_err(|error| format!("vertex shader: {error}"))?;
+    let mut ps: Option<ID3D11PixelShader> = None;
+    unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
+        .map_err(|error| format!("pixel shader: {error}"))?;
+    let gs = if mode == "geometry" || mode == "tess_geometry" {
+        let bytes = read_bytes(&directory.join("gs.cso"))?;
+        let mut shader: Option<ID3D11GeometryShader> = None;
+        unsafe { device.CreateGeometryShader(&bytes, None, Some(&mut shader)) }
+            .map_err(|error| format!("geometry shader: {error}"))?;
+        Some(shader.ok_or_else(|| "geometry shader creation returned no shader".to_owned())?)
+    } else {
+        None
+    };
+    let (hs, ds) = if mode == "tess" || mode == "tess_geometry" {
+        let hs_bytes = read_bytes(&directory.join("hs.cso"))?;
+        let ds_bytes = read_bytes(&directory.join("ds.cso"))?;
+        let mut hs: Option<ID3D11HullShader> = None;
+        unsafe { device.CreateHullShader(&hs_bytes, None, Some(&mut hs)) }
+            .map_err(|error| format!("hull shader: {error}"))?;
+        let mut ds: Option<ID3D11DomainShader> = None;
+        unsafe { device.CreateDomainShader(&ds_bytes, None, Some(&mut ds)) }
+            .map_err(|error| format!("domain shader: {error}"))?;
+        (
+            Some(hs.ok_or_else(|| "hull shader creation returned no shader".to_owned())?),
+            Some(ds.ok_or_else(|| "domain shader creation returned no shader".to_owned())?),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(Shaders {
+        vs: vs.ok_or_else(|| "vertex shader creation returned no shader".to_owned())?,
+        ps: ps.ok_or_else(|| "pixel shader creation returned no shader".to_owned())?,
+        gs,
+        hs,
+        ds,
+    })
+}
+
+fn run(mode: &str, directory: &Path) -> Result<(), String> {
+    let instances = std::env::var("LAMPAS_PROBE_INSTANCES")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(3);
+    let window = Window::create()?;
+    let swap_desc = DXGI_SWAP_CHAIN_DESC {
+        BufferDesc: DXGI_MODE_DESC {
+            Width: WIDTH,
+            Height: HEIGHT,
+            RefreshRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ScanlineOrdering: DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED,
+            Scaling: DXGI_MODE_SCALING_UNSPECIFIED,
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        OutputWindow: window.handle,
+        Windowed: windows::core::BOOL(1),
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        Flags: 0,
+    };
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let mut swapchain: Option<IDXGISwapChain> = None;
+    let levels = [D3D_FEATURE_LEVEL_11_0];
+    unsafe {
+        D3D11CreateDeviceAndSwapChain(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&swap_desc),
+            Some(&mut swapchain),
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .map_err(|error| format!("device: {error}"))?;
+    let device =
+        device.ok_or_else(|| "D3D11CreateDeviceAndSwapChain returned no device".to_owned())?;
+    let context = context.ok_or_else(|| "D3D11CreateDevice returned no context".to_owned())?;
+    let swapchain =
+        swapchain.ok_or_else(|| "D3D11CreateDevice returned no swapchain".to_owned())?;
+    let back: ID3D11Texture2D =
+        unsafe { swapchain.GetBuffer(0) }.map_err(|error| format!("back buffer: {error}"))?;
+    let mut rtv: Option<ID3D11RenderTargetView> = None;
+    unsafe { device.CreateRenderTargetView(&back, None, Some(&mut rtv)) }
+        .map_err(|error| format!("render target view: {error}"))?;
+    let rtv = rtv.ok_or_else(|| "render target view creation returned no view".to_owned())?;
+    let shaders = create_shaders(&device, directory, mode)?;
+    let index_buffer = if mode == "strip" || mode == "indirect" {
+        let indices: Vec<u16> = match mode {
+            "strip" => vec![0, 1, 2, 3, 0xffff, 2, 3, 4, 5, 6, 0xffff, 1, 3, 5, 2, 4],
+            _ => vec![0, 1, 2, 2, 3, 4, 1, 2, 3, 3, 4, 5, 0, 2, 4, 1, 3, 5],
+        };
+        let bytes: Vec<u8> = indices
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        Some(create_buffer(
+            &device,
+            &bytes,
+            D3D11_BIND_INDEX_BUFFER,
+            D3D11_RESOURCE_MISC_FLAG(0),
+        )?)
+    } else {
+        None
+    };
+    let indirect_arguments = if mode == "indirect" {
+        let words: [u32; 5] = [9, instances, 3, 1, 1];
+        let bytes: Vec<u8> = words.iter().flat_map(|value| value.to_le_bytes()).collect();
+        Some(create_buffer(
+            &device,
+            &bytes,
+            D3D11_BIND_FLAG(0),
+            D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+        )?)
+    } else {
+        None
+    };
+    let context_raw = windows::core::Interface::as_raw(&context);
+    let viewport = D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: WIDTH as f32,
+        Height: HEIGHT as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    while KEEP_RUNNING.load(Ordering::SeqCst) {
+        pump_messages();
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            context.RSSetViewports(Some(&[viewport]));
+            context.RSSetScissorRects(Some(&[windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: WIDTH as i32,
+                bottom: HEIGHT as i32,
+            }]));
+            context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            context.VSSetShader(&shaders.vs, None);
+            context.PSSetShader(&shaders.ps, None);
+            match &shaders.gs {
+                Some(gs) => context.GSSetShader(gs, None),
+                None => context.GSSetShader(None, None),
+            }
+            match &shaders.hs {
+                Some(hs) => context.HSSetShader(hs, None),
+                None => context.HSSetShader(None, None),
+            }
+            match &shaders.ds {
+                Some(ds) => context.DSSetShader(ds, None),
+                None => context.DSSetShader(None, None),
+            }
+            match mode {
+                "vertex" => {
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    context.DrawInstanced(6, instances, 2, 1);
+                }
+                "strip" => {
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
+                    context.DrawIndexedInstanced(15, instances, 1, 1, 0);
+                }
+                "indirect" => {
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
+                    context.DrawIndexedInstancedIndirect(indirect_arguments.as_ref().unwrap(), 0);
+                }
+                "geometry" => {
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    context.DrawInstanced(6, instances, 1, 0);
+                }
+                "tess" | "tess_geometry" => {
+                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
+                    context.DrawInstanced(16, instances, 0, 0);
+                }
+                other => return Err(format!("unknown probe mode {other}")),
+            }
+            let _ = context_raw;
+            let _ = rtv;
+            let result = swapchain.Present(1, DXGI_PRESENT(0));
+            if result.is_err() {
+                return Err(format!("present: {result:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let mode = std::env::var("LAMPAS_PROBE_MODE").unwrap_or_else(|_| "vertex".to_owned());
+    let directory = std::env::var("LAMPAS_PROBE_SHADER_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    match run(&mode, &directory) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("probe error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}

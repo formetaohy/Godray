@@ -106,7 +106,7 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
         return Err(Error::DxbcMalformed("signature element offset is invalid"));
     }
     fn field_offset(stride: usize, record: usize, field: usize) -> usize {
-        if stride == 32 {
+        if stride >= 28 {
             if field == 0 {
                 record + 4
             } else {
@@ -146,20 +146,20 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
     let element_size = if count == 0 {
         24usize
     } else {
-        match (
-            valid_layout(chunk, offset, count, 24),
-            valid_layout(chunk, offset, count, 32),
-        ) {
-            (true, false) => 24,
-            (false, true) => 32,
-            (true, true) | (false, false) => {
+        let valid: Vec<usize> = [24usize, 28, 32]
+            .into_iter()
+            .filter(|stride| valid_layout(chunk, offset, count, *stride))
+            .collect();
+        match valid.as_slice() {
+            [size] => *size,
+            _ => {
                 return Err(Error::DxbcMalformed(
                     "signature element stride is ambiguous",
                 ));
             }
         }
     };
-    if element_size != 24 && element_size != 32 {
+    if !matches!(element_size, 24 | 28 | 32) {
         return Err(Error::DxbcUnsupported(format!(
             "signature element size {element_size}"
         )));
@@ -179,7 +179,7 @@ pub fn parse_signature(chunk: &[u8]) -> Result<Signature> {
         if end > chunk.len() {
             return Err(Error::DxbcMalformed("truncated signature element"));
         }
-        let (stream, name_base) = if element_size == 32 {
+        let (stream, name_base) = if element_size >= 28 {
             (read_u32(chunk, base)?, base + 4)
         } else {
             (0, base)

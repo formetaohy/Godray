@@ -50,7 +50,11 @@ pub use d3d11::{
 #[cfg(windows)]
 pub use inject::spawn_captured;
 #[cfg(windows)]
-pub use mesh::{MeshExtraction, MeshPlan, MeshShaderExtraction, MeshShaderPlan};
+#[cfg(windows)]
+pub use mesh::{
+    MeshDrawPlan, MeshExtraction, MeshPlan, MeshShaderExtraction, MeshShaderPlan, MirrorStage,
+    TessellationPlan,
+};
 #[cfg(windows)]
 pub use reflection::reflect_shader as reflect_d3d12_shader;
 #[cfg(windows)]

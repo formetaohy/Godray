@@ -370,6 +370,14 @@ pub(super) struct SceneTrace {
     pub(super) event: usize,
 }
 
+pub(super) struct SceneHullMirror {
+    pub(super) shader: ObjectId,
+    pub(super) alternate: ID3D11HullShader,
+    pub(super) uav: ID3D11UnorderedAccessView,
+    pub(super) slot: u32,
+    pub(super) event: usize,
+}
+
 struct SceneProfile {
     events: BTreeMap<u32, (ID3D11Query, ID3D11Query)>,
     disjoint: ID3D11Query,
@@ -522,6 +530,7 @@ pub(super) struct Scene {
     bound: BoundState,
     variant_states: Vec<StateHandle>,
     pub(super) trace: Option<SceneTrace>,
+    pub(super) hull_mirror: Option<SceneHullMirror>,
     profile: Option<SceneProfile>,
 }
 
@@ -599,6 +608,7 @@ impl Scene {
             bound: BoundState::default(),
             variant_states: Vec::new(),
             trace: None,
+            hull_mirror: None,
             profile: None,
         };
         scene.create_resources(capture)?;
@@ -3634,6 +3644,24 @@ impl Scene {
             let event = index as u32 + 1;
             let is_main_context = context_raw == Interface::as_raw(&self.context);
             if is_main_context
+                && let Some(hull) = self.hull_mirror.as_ref()
+                && index + 1 == hull.event
+            {
+                let uav_raw = Interface::as_raw(&hull.uav);
+                unsafe {
+                    (vtable.OMSetRenderTargetsAndUnorderedAccessViews)(
+                        context_raw,
+                        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        hull.slot,
+                        1,
+                        &uav_raw,
+                        std::ptr::null(),
+                    );
+                }
+            }
+            if is_main_context
                 && let Some(trace) = self.trace.as_ref()
                 && index + 1 == trace.event
             {
@@ -3772,6 +3800,11 @@ impl Scene {
                                 && *id == trace.shader
                             {
                                 trace.alternate
+                            } else if let Some(hull) = self.hull_mirror.as_ref()
+                                && *stage == md::ShaderStage::Hull
+                                && *id == hull.shader
+                            {
+                                Interface::as_raw(&hull.alternate)
                             } else {
                                 self.shader_raw(*id, *stage)?
                             }

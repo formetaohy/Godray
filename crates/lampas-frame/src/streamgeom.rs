@@ -197,7 +197,7 @@ pub fn decode_control_cage(
     assemble_mesh(output, &rows, primitive)
 }
 
-fn assemble_mesh(
+pub(crate) fn assemble_mesh(
     output: &VertexOutput,
     rows: &[Vec<Vec<f64>>],
     primitive: Vec<Primitive>,

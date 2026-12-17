@@ -16,6 +16,8 @@ pub enum Error {
     MissingPosition,
     #[error("the mesh extraction output ended before meshlet {meshlet} completed")]
     MeshMirrorTruncated { meshlet: u64 },
+    #[error("the geometry mirror overflowed its {capacity}-invocation capacity")]
+    MirrorOverflow { capacity: u32 },
 }
 
 #[derive(Clone, Debug)]

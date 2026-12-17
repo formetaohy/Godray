@@ -1,5 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_model::direct3d as md;
+use lampas_shader::dxil::meshout::OutputMirror;
 
 use super::trace::{self as d3d_trace, ShaderBinding};
 use crate::file::Error;
@@ -8,13 +9,142 @@ fn windows_error(message: impl Into<String>) -> Error {
     Error::Windows(message.into())
 }
 
-const DXGI_FORMAT_R16_UINT: u32 = 87;
+const DXGI_FORMAT_R16_UINT: u32 = 57;
 const DXGI_FORMAT_R32_UINT: u32 = 42;
+const D3D_PRIMITIVE_TOPOLOGY_POINTLIST: u32 = 1;
+const D3D_PRIMITIVE_TOPOLOGY_LINELIST: u32 = 2;
+const D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: u32 = 3;
+const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
+const D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: u32 = 5;
+const D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE: u32 = 33;
+const PASS_ALIGNMENT: u64 = 256;
 
 #[derive(Clone, Debug)]
 pub struct MeshExtraction {
     pub plan: MeshPlan,
     pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MeshDrawPlan {
+    Draw {
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    },
+    DrawIndexed {
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    },
+}
+
+impl MeshDrawPlan {
+    fn command(&self, per_instance: bool, instance: u32) -> md::Command {
+        match self {
+            Self::Draw {
+                vertex_count,
+                instance_count,
+                start_vertex,
+                start_instance,
+            } => md::Command::DrawInstanced {
+                vertex_count_per_instance: *vertex_count,
+                instance_count: if per_instance { 1 } else { *instance_count },
+                start_vertex_location: *start_vertex,
+                start_instance_location: start_instance.wrapping_add(if per_instance {
+                    instance
+                } else {
+                    0
+                }),
+            },
+            Self::DrawIndexed {
+                index_count,
+                instance_count,
+                start_index,
+                base_vertex,
+                start_instance,
+            } => md::Command::DrawIndexedInstanced {
+                index_count_per_instance: *index_count,
+                instance_count: if per_instance { 1 } else { *instance_count },
+                start_index_location: *start_index,
+                base_vertex_location: *base_vertex,
+                start_instance_location: start_instance.wrapping_add(if per_instance {
+                    instance
+                } else {
+                    0
+                }),
+            },
+        }
+    }
+
+    pub fn passes(&self, per_instance: bool, instances: u32) -> Vec<md::Command> {
+        if per_instance {
+            (0..instances)
+                .map(|instance| self.command(true, instance))
+                .collect()
+        } else {
+            vec![self.command(false, 0)]
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TessellationPlan {
+    pub domain: u32,
+    pub partitioning: u32,
+    pub output_primitive: u32,
+    pub patches: u32,
+    pub output_control_points: u32,
+    pub capacity: u32,
+    pub max_tess_factor: f32,
+}
+
+#[derive(Clone, Debug)]
+pub enum MirrorStage {
+    Vertex {
+        output: OutputMirror,
+        span: u32,
+        vertex_base: u32,
+    },
+    Geometry {
+        output: OutputMirror,
+        max_vertices: u32,
+        output_topology: u32,
+        ticketed: bool,
+        capacity: u32,
+        data_offset: u32,
+        metadata_offset: u32,
+    },
+    Domain {
+        output: OutputMirror,
+        tessellation: TessellationPlan,
+        data_offset: u32,
+        meta_offset: u32,
+        meta_stride: u32,
+    },
+    Hull {
+        output: OutputMirror,
+        patches: u32,
+        output_control_points: u32,
+    },
+}
+
+impl MirrorStage {
+    pub fn output(&self) -> &OutputMirror {
+        match self {
+            Self::Vertex { output, .. }
+            | Self::Geometry { output, .. }
+            | Self::Domain { output, .. }
+            | Self::Hull { output, .. } => output,
+        }
+    }
+
+    pub fn per_instance_passes(&self) -> bool {
+        !matches!(self, Self::Vertex { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -25,19 +155,18 @@ pub struct MeshPlan {
     pub root_parameter: u32,
     pub vertex_count: u32,
     pub instance_count: u32,
-    pub vertex_base: u32,
-    pub instance_base: u32,
     pub indexed: bool,
     pub base_vertex: i32,
     pub first_index: u32,
     pub first_vertex: u32,
     pub topology: u32,
-    pub span: u32,
     pub index_bytes: Vec<u8>,
     pub index_format16: bool,
     pub strip_cut: u32,
-    pub instrumented: lampas_shader::dxil::meshout::InstrumentedOutput,
+    pub stage: MirrorStage,
     pub bytecode: Vec<u8>,
+    pub draw: MeshDrawPlan,
+    pub pass_bytes: u64,
     pub buffer_bytes: u64,
 }
 
@@ -54,11 +183,149 @@ pub struct DrawScan {
     pub index_view: Option<md::IndexBufferView>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct IndirectDrawScan {
+    pub indexed: bool,
+    pub max_command_count: u32,
+    pub argument_buffer: ObjectId,
+    pub argument_buffer_offset: u64,
+    pub count_buffer: Option<ObjectId>,
+    pub count_buffer_offset: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum DrawEventScan {
+    Direct(DrawScan),
+    Indirect {
+        topology: u32,
+        index_view: Option<md::IndexBufferView>,
+        scan: IndirectDrawScan,
+    },
+}
+
+fn indirect_draw_scan(
+    capture: &crate::file::Capture,
+    command: &md::Command,
+    topology: u32,
+    index_view: Option<md::IndexBufferView>,
+) -> Result<DrawEventScan, Error> {
+    let md::Command::ExecuteIndirect {
+        command_signature,
+        max_command_count,
+        argument_buffer,
+        argument_buffer_offset,
+        count_buffer,
+        count_buffer_offset,
+    } = command
+    else {
+        return Err(windows_error(
+            "Direct3D 12 indirect draw scan requires an ExecuteIndirect command",
+        ));
+    };
+    let signature = capture.command_signatures.get(command_signature).ok_or(
+        Error::MissingCommandSignature {
+            signature: command_signature.raw(),
+        },
+    )?;
+    if signature.arguments.len() != 1 {
+        return Err(windows_error(format!(
+            "Direct3D 12 post-transform capture of ExecuteIndirect signature {} requires exactly one draw argument, found {}",
+            command_signature.raw(),
+            signature.arguments.len()
+        )));
+    }
+    let (indexed, argument_bytes) = match signature.arguments[0] {
+        md::IndirectArgument::Draw => (false, 16u32),
+        md::IndirectArgument::DrawIndexed => (true, 20u32),
+        ref other => {
+            return Err(windows_error(format!(
+                "Direct3D 12 post-transform capture requires a Draw or DrawIndexed indirect argument, found {other:?}"
+            )));
+        }
+    };
+    if signature.byte_stride < argument_bytes {
+        return Err(windows_error(format!(
+            "Direct3D 12 command signature {} stride {} truncates its draw argument",
+            command_signature.raw(),
+            signature.byte_stride
+        )));
+    }
+    Ok(DrawEventScan::Indirect {
+        topology,
+        index_view,
+        scan: IndirectDrawScan {
+            indexed,
+            max_command_count: *max_command_count,
+            argument_buffer: *argument_buffer,
+            argument_buffer_offset: *argument_buffer_offset,
+            count_buffer: *count_buffer,
+            count_buffer_offset: *count_buffer_offset,
+        },
+    })
+}
+
+pub fn decode_indirect_draw(
+    bytes: &[u8],
+    scan: &IndirectDrawScan,
+    count_value: Option<u32>,
+    topology: u32,
+    index_view: Option<md::IndexBufferView>,
+) -> Result<DrawScan, Error> {
+    let count = match count_value {
+        Some(value) => value.min(scan.max_command_count),
+        None => scan.max_command_count,
+    };
+    if count == 0 {
+        return Err(windows_error(
+            "Direct3D 12 indirect draw executes no commands",
+        ));
+    }
+    if count > 1 {
+        return Err(windows_error(format!(
+            "Direct3D 12 indirect post-transform capture supports one draw command, got {count}"
+        )));
+    }
+    let start = usize::try_from(scan.argument_buffer_offset)
+        .map_err(|_| windows_error("Direct3D 12 indirect argument offset overflows the host"))?;
+    let width = if scan.indexed { 20usize } else { 16usize };
+    let entry = bytes.get(start..start + width).ok_or_else(|| {
+        windows_error("Direct3D 12 indirect argument buffer readback is truncated")
+    })?;
+    let read = |offset: usize| -> u32 {
+        u32::from_le_bytes(entry[offset..offset + 4].try_into().expect("four bytes"))
+    };
+    if scan.indexed {
+        Ok(DrawScan {
+            indexed: true,
+            vertex_count: read(0),
+            instance_count: read(4).max(1),
+            first_vertex: 0,
+            first_index: read(8),
+            base_vertex: read(12) as i32,
+            start_instance: read(16),
+            topology,
+            index_view,
+        })
+    } else {
+        Ok(DrawScan {
+            indexed: false,
+            vertex_count: read(0),
+            instance_count: read(4).max(1),
+            first_vertex: read(8),
+            first_index: 0,
+            base_vertex: 0,
+            start_instance: read(12),
+            topology,
+            index_view: None,
+        })
+    }
+}
+
 pub fn scan_draw(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
-) -> Result<DrawScan, Error> {
+) -> Result<DrawEventScan, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     if event == 0 {
         return Err(windows_error(
@@ -90,7 +357,7 @@ pub fn scan_draw(
             instance_count,
             start_vertex_location,
             start_instance_location,
-        } => Ok(DrawScan {
+        } => Ok(DrawEventScan::Direct(DrawScan {
             indexed: false,
             vertex_count: *vertex_count_per_instance,
             instance_count: (*instance_count).max(1),
@@ -100,14 +367,14 @@ pub fn scan_draw(
             start_instance: *start_instance_location,
             topology,
             index_view: None,
-        }),
+        })),
         md::Command::DrawIndexedInstanced {
             index_count_per_instance,
             instance_count,
             start_index_location,
             base_vertex_location,
             start_instance_location,
-        } => Ok(DrawScan {
+        } => Ok(DrawEventScan::Direct(DrawScan {
             indexed: true,
             vertex_count: *index_count_per_instance,
             instance_count: (*instance_count).max(1),
@@ -117,10 +384,10 @@ pub fn scan_draw(
             start_instance: *start_instance_location,
             topology,
             index_view,
-        }),
-        md::Command::ExecuteIndirect { .. } => Err(windows_error(format!(
-            "Direct3D 12 mesh capture of indirect event {event} is not supported; capture a direct draw"
-        ))),
+        })),
+        md::Command::ExecuteIndirect { .. } => {
+            indirect_draw_scan(capture, command, topology, index_view)
+        }
         _ => Err(windows_error(format!(
             "Direct3D 12 mesh capture requires a draw event, but event {event} is not a draw"
         ))),
@@ -182,11 +449,74 @@ fn index_stream(
     Ok(stream)
 }
 
+fn input_primitive_count(topology: u32, stream: &[u32], cut: Option<u32>) -> Result<u32, Error> {
+    let (width, strip) = match topology {
+        D3D_PRIMITIVE_TOPOLOGY_POINTLIST => (1usize, false),
+        D3D_PRIMITIVE_TOPOLOGY_LINELIST => (2, false),
+        D3D_PRIMITIVE_TOPOLOGY_LINESTRIP => (2, true),
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST => (3, false),
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP => (3, true),
+        other => {
+            return Err(windows_error(format!(
+                "Direct3D 12 post-transform capture cannot count input primitives for topology {other}"
+            )));
+        }
+    };
+    if !strip {
+        let count = stream.len() / width;
+        return u32::try_from(count)
+            .map_err(|_| windows_error("Direct3D 12 input primitive count overflows"));
+    }
+    let mut count = 0usize;
+    let mut run = 0usize;
+    let mut flush = |run: &mut usize| {
+        if *run >= width {
+            count += *run - width + 1;
+        }
+        *run = 0;
+    };
+    for index in stream {
+        if Some(*index) == cut {
+            flush(&mut run);
+            continue;
+        }
+        run += 1;
+    }
+    flush(&mut run);
+    u32::try_from(count).map_err(|_| windows_error("Direct3D 12 input primitive count overflows"))
+}
+
+fn tessellation_vertex_bound(domain: u32, max_factor: f32) -> u64 {
+    let n = (max_factor.clamp(1.0, 64.0).ceil() as u64) + 2;
+    match domain {
+        2 => n * (n + 1) / 2,
+        3 => n * n,
+        _ => n,
+    }
+}
+
+fn tessellation_primitive_bound(domain: u32, max_factor: f32) -> u64 {
+    let n = (max_factor.clamp(1.0, 64.0).ceil() as u64) + 2;
+    match domain {
+        2 => n * n,
+        3 => 2 * n * n,
+        _ => 2 * n,
+    }
+}
+
+fn align_up(value: u64, alignment: u64) -> Result<u64, Error> {
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value / alignment * alignment)
+        .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))
+}
+
 pub fn plan_mesh_capture(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
     validate_ir: bool,
+    cage: bool,
     scan: &DrawScan,
     index_bytes: &[u8],
     index_format: u32,
@@ -220,17 +550,6 @@ pub fn plan_mesh_capture(
             pipeline.raw()
         )));
     }
-    if !graphics.ds.is_empty() || !graphics.hs.is_empty() || !graphics.gs.is_empty() {
-        return Err(windows_error(
-            "Direct3D 12 mesh capture of tessellation or geometry pipelines is not supported; capture a vertex-only pipeline",
-        ));
-    }
-    if !lampas_shader::dxil::is_dxil_container(&graphics.vs) {
-        return Err(windows_error(format!(
-            "Direct3D 12 pipeline {} uses DXBC shader model 5 vertex bytecode, which mesh capture cannot instrument",
-            pipeline.raw()
-        )));
-    }
     let root = capture
         .root_signatures
         .get(&root_signature)
@@ -245,7 +564,6 @@ pub fn plan_mesh_capture(
     }
     let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
     let strip_cut = graphics.ib_strip_cut_value;
-
     let stream = if scan.indexed {
         index_stream(
             index_bytes,
@@ -269,13 +587,10 @@ pub fn plan_mesh_capture(
         stream
             .iter()
             .filter(|raw| Some(**raw) != cut_value)
-            .map(|raw| raw.wrapping_add(scan.base_vertex as u32))
+            .copied()
             .collect()
     } else {
-        stream
-            .iter()
-            .map(|raw| raw.wrapping_add(scan.first_vertex))
-            .collect()
+        (0..scan.vertex_count).collect()
     };
     let low = adjusted.iter().copied().min().unwrap_or(0);
     let high = adjusted.iter().copied().max().unwrap_or(0);
@@ -285,30 +600,304 @@ pub fn plan_mesh_capture(
             "Direct3D 12 mesh capture found an empty vertex range",
         ));
     }
-    let total = u64::from(span) * u64::from(scan.instance_count);
-    if total > (1u64 << 31) {
+    let draw = if scan.indexed {
+        MeshDrawPlan::DrawIndexed {
+            index_count: scan.vertex_count,
+            instance_count: scan.instance_count,
+            start_index: scan.first_index,
+            base_vertex: scan.base_vertex,
+            start_instance: scan.start_instance,
+        }
+    } else {
+        MeshDrawPlan::Draw {
+            vertex_count: scan.vertex_count,
+            instance_count: scan.instance_count,
+            start_vertex: scan.first_vertex,
+            start_instance: scan.start_instance,
+        }
+    };
+    let instrument = |shader: &[u8], capability: &str| -> Result<String, Error> {
+        if !lampas_shader::dxil::is_dxil_container(shader) {
+            return Err(windows_error(format!(
+                "Direct3D 12 pipeline {} {capability} is not a DXIL container and cannot be instrumented",
+                pipeline.raw()
+            )));
+        }
+        super::dxc::disassemble_ir(shader).map_err(windows_error)
+    };
+    let (stage, bytecode, pass_bytes, instance_passes) = if cage {
+        if graphics.hs.is_empty() {
+            return Err(windows_error(
+                "Direct3D 12 control cage export requires a hull shader in the pipeline",
+            ));
+        }
+        let ir = instrument(&graphics.hs, "hull shader")?;
+        let info = lampas_shader::dxil::meshout::hull_stage_info(&ir)
+            .map_err(|error| windows_error(format!("Direct3D 12 hull shader metadata: {error}")))?;
+        if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
+            return Err(windows_error(
+                "Direct3D 12 control cage export requires patch list topology",
+            ));
+        }
+        let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
+        if info.input_control_points != 0 && info.input_control_points != input_control_points {
+            return Err(windows_error(format!(
+                "Direct3D 12 hull shader expects {input_control_points} input control points but declares {}",
+                info.input_control_points
+            )));
+        }
+        let elements = stream.len() as u32;
+        if input_control_points == 0 || !elements.is_multiple_of(input_control_points) {
+            return Err(windows_error(
+                "Direct3D 12 control cage export found a partial input patch",
+            ));
+        }
+        let patches = elements / input_control_points;
+        if patches == 0 {
+            return Err(windows_error(
+                "Direct3D 12 control cage export found no complete patch",
+            ));
+        }
+        let output_control_points = info.output_control_points.max(1);
+        let instrumented = lampas_shader::dxil::meshout::instrument_control_output(
+            &ir,
+            output_control_points,
+            occupied,
+        )
+        .map_err(|error| {
+            windows_error(format!("Direct3D 12 control cage instrumentation: {error}"))
+        })?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+        let stride = u64::from(instrumented.output.stride);
+        let slots = u64::from(patches) * u64::from(output_control_points);
+        let per_pass = slots
+            .checked_mul(stride)
+            .ok_or_else(|| windows_error("Direct3D 12 control cage buffer size overflow"))?;
+        let pass_bytes = align_up(per_pass, PASS_ALIGNMENT)?;
+        (
+            MirrorStage::Hull {
+                output: instrumented.output,
+                patches,
+                output_control_points,
+            },
+            bytecode,
+            pass_bytes,
+            true,
+        )
+    } else if !graphics.gs.is_empty() {
+        let ir = instrument(&graphics.gs, "geometry shader")?;
+        let info = lampas_shader::dxil::meshout::geometry_stage_info(&ir).map_err(|error| {
+            windows_error(format!("Direct3D 12 geometry shader metadata: {error}"))
+        })?;
+        let (addressing, ticketed, capacity) = if scan.topology >= D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE
+        {
+            if graphics.hs.is_empty() {
+                return Err(windows_error(
+                    "Direct3D 12 geometry shader tessellation capture requires a hull shader",
+                ));
+            }
+            let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
+            let elements = stream.len() as u32;
+            if input_control_points == 0 || !elements.is_multiple_of(input_control_points) {
+                return Err(windows_error(
+                    "Direct3D 12 geometry shader tessellation capture found a partial input patch",
+                ));
+            }
+            let patches = elements / input_control_points;
+            if patches == 0 {
+                return Err(windows_error(
+                    "Direct3D 12 geometry shader tessellation capture found no complete patch",
+                ));
+            }
+            let hs_ir = instrument(&graphics.hs, "hull shader")?;
+            let hull = lampas_shader::dxil::meshout::hull_stage_info(&hs_ir).map_err(|error| {
+                windows_error(format!("Direct3D 12 hull shader metadata: {error}"))
+            })?;
+            let bound =
+                tessellation_primitive_bound(hull.domain, hull.max_tess_factor.clamp(1.0, 64.0));
+            let capacity = u64::from(patches)
+                .checked_mul(bound)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    windows_error("Direct3D 12 geometry shader invocation capacity overflows")
+                })?;
+            (
+                lampas_shader::dxil::meshout::GeometryAddressing::Ticket { capacity },
+                true,
+                capacity,
+            )
+        } else {
+            let input_primitives = input_primitive_count(scan.topology, &stream, cut_value)?;
+            if input_primitives == 0 {
+                return Err(windows_error(
+                    "Direct3D 12 geometry shader capture found no input primitives",
+                ));
+            }
+            (
+                lampas_shader::dxil::meshout::GeometryAddressing::Primitive { input_primitives },
+                false,
+                input_primitives,
+            )
+        };
+        let instrumented =
+            lampas_shader::dxil::meshout::instrument_geometry_output(&ir, addressing, occupied)
+                .map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 12 geometry shader instrumentation: {error}"
+                    ))
+                })?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+        let per_pass = u64::from(instrumented.slot_count)
+            .checked_mul(u64::from(instrumented.output.stride))
+            .and_then(|bytes| {
+                bytes
+                    .checked_add(u64::from(instrumented.data_offset))
+                    .and_then(|bytes| bytes.checked_add(u64::from(instrumented.metadata_bytes)))
+            })
+            .ok_or_else(|| windows_error("Direct3D 12 geometry shader buffer size overflow"))?;
+        let pass_bytes = align_up(per_pass, PASS_ALIGNMENT)?;
+        (
+            MirrorStage::Geometry {
+                output: instrumented.output,
+                max_vertices: instrumented.max_vertices,
+                output_topology: info.output_topology,
+                ticketed,
+                capacity,
+                data_offset: instrumented.data_offset,
+                metadata_offset: instrumented.metadata_offset,
+            },
+            bytecode,
+            pass_bytes,
+            true,
+        )
+    } else if !graphics.ds.is_empty() {
+        if graphics.hs.is_empty() {
+            return Err(windows_error(
+                "Direct3D 12 tessellation export requires a hull shader alongside the domain shader",
+            ));
+        }
+        let hs_ir = instrument(&graphics.hs, "hull shader")?;
+        let hull = lampas_shader::dxil::meshout::hull_stage_info(&hs_ir)
+            .map_err(|error| windows_error(format!("Direct3D 12 hull shader metadata: {error}")))?;
+        let ds_ir = instrument(&graphics.ds, "domain shader")?;
+        let domain = lampas_shader::dxil::meshout::domain_stage_info(&ds_ir).map_err(|error| {
+            windows_error(format!("Direct3D 12 domain shader metadata: {error}"))
+        })?;
+        if domain.domain != hull.domain {
+            return Err(windows_error(
+                "Direct3D 12 hull and domain shaders declare different tessellation domains",
+            ));
+        }
+        if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
+            return Err(windows_error(
+                "Direct3D 12 tessellation export requires patch list topology",
+            ));
+        }
+        let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
+        if hull.input_control_points != input_control_points {
+            return Err(windows_error(format!(
+                "Direct3D 12 hull shader expects {input_control_points} input control points but declares {}",
+                hull.input_control_points
+            )));
+        }
+        let elements = stream.len() as u32;
+        if !elements.is_multiple_of(input_control_points) {
+            return Err(windows_error(
+                "Direct3D 12 tessellation export found a partial input patch",
+            ));
+        }
+        let patches = elements / input_control_points;
+        if patches == 0 {
+            return Err(windows_error(
+                "Direct3D 12 tessellation export found no complete patch",
+            ));
+        }
+        let max_tess_factor = hull.max_tess_factor.clamp(1.0, 64.0);
+        let bound = tessellation_vertex_bound(hull.domain, max_tess_factor);
+        let capacity = u64::from(patches)
+            .checked_mul(bound)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| windows_error("Direct3D 12 tessellation mirror capacity overflows"))?;
+        if capacity == 0 {
+            return Err(windows_error(
+                "Direct3D 12 tessellation mirror capacity is empty",
+            ));
+        }
+        let instrumented =
+            lampas_shader::dxil::meshout::instrument_domain_output(&ds_ir, capacity, occupied)
+                .map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 12 domain shader instrumentation: {error}"
+                    ))
+                })?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+        let pass_bytes = align_up(instrumented.buffer_bytes, PASS_ALIGNMENT)?;
+        (
+            MirrorStage::Domain {
+                output: instrumented.output,
+                tessellation: TessellationPlan {
+                    domain: hull.domain,
+                    partitioning: hull.partitioning,
+                    output_primitive: hull.output_primitive,
+                    patches,
+                    output_control_points: hull.output_control_points,
+                    capacity,
+                    max_tess_factor,
+                },
+                data_offset: instrumented.data_offset,
+                meta_offset: instrumented.meta_offset,
+                meta_stride: instrumented.meta_stride,
+            },
+            bytecode,
+            pass_bytes,
+            true,
+        )
+    } else {
+        let ir = instrument(&graphics.vs, "vertex shader")?;
+        let vertex_base = low;
+        let mapping = lampas_shader::dxil::meshout::OutputMapping {
+            span,
+            vertex_base,
+            instance_base: 0,
+        };
+        let instrumented = lampas_shader::dxil::meshout::instrument_output(&ir, mapping, occupied)
+            .map_err(|error| {
+                windows_error(format!("Direct3D 12 mesh capture instrumentation: {error}"))
+            })?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+        let stride = u64::from(instrumented.output.stride.max(16));
+        let total_slots = u64::from(span)
+            .checked_mul(u64::from(scan.instance_count))
+            .ok_or_else(|| windows_error("Direct3D 12 mesh capture invocation count overflow"))?;
+        let pass_bytes = total_slots
+            .checked_mul(stride)
+            .and_then(|bytes| bytes.checked_add(256))
+            .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))?;
+        (
+            MirrorStage::Vertex {
+                output: instrumented.output,
+                span,
+                vertex_base,
+            },
+            bytecode,
+            pass_bytes,
+            false,
+        )
+    };
+    let _ = validate_ir;
+    let passes = if instance_passes {
+        u64::from(scan.instance_count)
+    } else {
+        1
+    };
+    let buffer_bytes = pass_bytes
+        .checked_mul(passes)
+        .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))?;
+    if buffer_bytes > (1u64 << 34) {
         return Err(windows_error(
-            "Direct3D 12 mesh capture invocation count exceeds memory bounds",
+            "Direct3D 12 mesh capture buffer exceeds memory bounds",
         ));
     }
-    let vertex_base = low;
-    let ir = super::dxc::disassemble_ir(&graphics.vs).map_err(windows_error)?;
-    let mapping = lampas_shader::dxil::meshout::OutputMapping {
-        span,
-        vertex_base,
-        instance_base: scan.start_instance,
-    };
-    let instrumented = lampas_shader::dxil::meshout::instrument_output(&ir, mapping, occupied)
-        .map_err(|error| {
-            windows_error(format!("Direct3D 12 mesh capture instrumentation: {error}"))
-        })?;
-    let bytecode = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-    let _ = validate_ir;
-    let stride = u64::from(instrumented.output.stride.max(16));
-    let buffer_bytes = total
-        .checked_mul(stride)
-        .and_then(|bytes| bytes.checked_add(256))
-        .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))?;
     Ok(MeshPlan {
         event,
         pipeline,
@@ -316,19 +905,18 @@ pub fn plan_mesh_capture(
         root_parameter,
         vertex_count: scan.vertex_count,
         instance_count: scan.instance_count,
-        vertex_base,
-        instance_base: scan.start_instance,
         indexed: scan.indexed,
         base_vertex: scan.base_vertex,
         first_index: scan.first_index,
         first_vertex: scan.first_vertex,
         topology: scan.topology,
-        span,
         index_bytes: index_bytes.to_vec(),
         index_format16: index_format == DXGI_FORMAT_R16_UINT,
         strip_cut,
-        instrumented,
+        stage,
         bytecode,
+        draw,
+        pass_bytes,
         buffer_bytes,
     })
 }

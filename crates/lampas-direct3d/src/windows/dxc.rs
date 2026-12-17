@@ -607,4 +607,54 @@ attributes #2 = { nounwind }
         super::assemble_container(&instrumented.ir)
             .expect("instrumented task container must validate");
     }
+
+    fn stage_fixture_ir(name: &str) -> Option<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures")
+            .join(name);
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[test]
+    fn instrumented_stage_outputs_pass_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        let Some(vs) = stage_fixture_ir("d3d_geometry_probe_vs.ll") else {
+            return;
+        };
+        let specialized = lampas_shader::dxil::meshout::specialize_instance_id_ir(&vs, 2)
+            .expect("specialize")
+            .expect("instance id element");
+        super::assemble_container(&specialized).expect("specialized vertex container validates");
+        let Some(gs) = stage_fixture_ir("d3d_geometry_probe_gs.ll") else {
+            return;
+        };
+        for addressing in [
+            lampas_shader::dxil::meshout::GeometryAddressing::Primitive {
+                input_primitives: 2,
+            },
+            lampas_shader::dxil::meshout::GeometryAddressing::Ticket { capacity: 12 },
+        ] {
+            let instrumented =
+                lampas_shader::dxil::meshout::instrument_geometry_output(&gs, addressing, 0)
+                    .expect("geometry instrumentation");
+            super::assemble_container(&instrumented.ir)
+                .expect("instrumented geometry container must validate");
+        }
+        let Some(hs) = stage_fixture_ir("d3d_geometry_probe_hs.ll") else {
+            return;
+        };
+        let instrumented = lampas_shader::dxil::meshout::instrument_control_output(&hs, 4, 0)
+            .expect("hull instrumentation");
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented hull container must validate");
+        let Some(ds) = stage_fixture_ir("d3d_geometry_probe_ds.ll") else {
+            return;
+        };
+        let instrumented = lampas_shader::dxil::meshout::instrument_domain_output(&ds, 100, 0)
+            .expect("domain instrumentation");
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented domain container must validate");
+    }
 }

@@ -5,6 +5,7 @@ use crate::trace::{Invocation, MAX_CAPACITY, ScalarKind, TracePoint};
 
 use super::checksum::dxbc_checksum;
 use super::mnemonics::mnemonic;
+use super::signature::{Signature, StreamOutputLayout, output_signature, stream_output_layout};
 
 const OP_MOV: u16 = 54;
 const OP_OR: u16 = 60;
@@ -77,6 +78,7 @@ struct SignatureInput {
 struct Instruction {
     start: usize,
     len: usize,
+    operand_start: usize,
     opcode: u16,
     dest: Option<Dest>,
 }
@@ -306,6 +308,7 @@ fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
             instructions.push(Instruction {
                 start: cursor,
                 len: length,
+                operand_start: cursor + length,
                 opcode,
                 dest: None,
             });
@@ -321,6 +324,7 @@ fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
         if token & 0x8000_0000 != 0 {
             position = skip_extended(tokens, position, end)?;
         }
+        let operand_start = position;
         let mut dest = None;
         if has_dest(opcode) && position + 1 < end {
             let operand = tokens[position];
@@ -347,6 +351,7 @@ fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
         instructions.push(Instruction {
             start: cursor,
             len: length,
+            operand_start,
             opcode,
             dest,
         });
@@ -1197,6 +1202,386 @@ pub fn instrument_reserved(
         points,
         uav_slot,
         capacity,
+    })
+}
+
+pub struct HullMirror {
+    pub bytecode: Vec<u8>,
+    pub signature: Signature,
+    pub layout: StreamOutputLayout,
+    pub uav_slot: u32,
+    pub output_control_points: u32,
+}
+
+fn dest_output_component(register: u32, component: u32) -> Vec<u32> {
+    vec![2 | (1 << (4 + component)) | (2 << 12) | (1 << 20), register]
+}
+
+pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u32) -> Result<HullMirror> {
+    let declarations = super::hull_declarations(code).ok_or(Error::DxbcUnsupported(
+        "hull shader has no tessellation declarations".to_owned(),
+    ))?;
+    let output_control_points = declarations.output_control_points.unwrap_or(0);
+    if output_control_points == 0 || output_control_points > 32 {
+        return Err(Error::DxbcUnsupported(format!(
+            "hull shader output control point count {output_control_points} cannot be captured"
+        )));
+    }
+    let signature = output_signature(code)?;
+    let layout = stream_output_layout(&signature)?;
+    let mut container = Container::parse(code)?;
+    let chunk_index = container
+        .chunks
+        .iter()
+        .position(|(id, _)| id == b"SHEX" || id == b"SHDR")
+        .ok_or(Error::DxbcMalformed("missing shader chunk"))?;
+    let data = container.chunks[chunk_index].1.clone();
+    if data.len() % 4 != 0 {
+        return Err(Error::DxbcMalformed("unaligned shader chunk"));
+    }
+    let (words, remainder) = data.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(Error::DxbcMalformed("unaligned shader chunk"));
+    }
+    let mut tokens: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
+    if tokens.len() < 2 {
+        return Err(Error::DxbcMalformed("empty shader program"));
+    }
+    let program_type = tokens[0] >> 16;
+    if program_type != 3 {
+        return Err(Error::DxbcUnsupported(format!(
+            "shader program type {program_type} is not a hull shader"
+        )));
+    }
+    let major = ((tokens[0] >> 4) & 0xf) as u8;
+    let minor = (tokens[0] & 0xf) as u8;
+    let model = if major == 5 && minor >= 1 {
+        ResourceModel::FiveOne
+    } else {
+        ResourceModel::Legacy
+    };
+    let instructions = parse_instructions(&tokens)?;
+    let phase = instructions
+        .iter()
+        .find(|instruction| instruction.opcode == OP_HS_CONTROL_POINT_PHASE)
+        .ok_or_else(|| {
+            Error::DxbcUnsupported("hull shader has no control point phase".to_owned())
+        })?;
+    let region_start = phase.start + phase.len;
+    let region_end = instructions
+        .iter()
+        .find(|instruction| {
+            instruction.start > phase.start
+                && matches!(instruction.opcode, OP_HS_FORK_PHASE | OP_HS_JOIN_PHASE)
+        })
+        .map_or(tokens.len(), |instruction| instruction.start);
+    let traceable: Vec<&Instruction> = instructions
+        .iter()
+        .filter(|instruction| instruction.start >= region_start && instruction.start < region_end)
+        .collect();
+    let first_exec = traceable
+        .iter()
+        .find(|instruction| {
+            !is_declaration(instruction.opcode) && instruction.opcode != OP_CUSTOMDATA
+        })
+        .map(|instruction| instruction.start)
+        .ok_or_else(|| {
+            Error::DxbcUnsupported("hull shader control point phase has no instructions".to_owned())
+        })?;
+    const HULL_TEMPS: u32 = 5;
+    let mut shadow_registers: Vec<u32> = layout.entry.iter().map(|entry| entry.register).collect();
+    shadow_registers.sort_unstable();
+    shadow_registers.dedup();
+    let total_new_temps = HULL_TEMPS
+        .checked_add(u32::try_from(shadow_registers.len()).unwrap_or(u32::MAX))
+        .ok_or(Error::DxbcMalformed("temp register overflow"))?;
+    let mut base_temp = 0u32;
+    let mut temps_declared = false;
+    for instruction in &traceable {
+        if instruction.opcode == OP_DCL_TEMPS && instruction.len >= 2 {
+            if temps_declared {
+                return Err(Error::DxbcMalformed("duplicate temp declaration"));
+            }
+            temps_declared = true;
+            let old = tokens[instruction.start + 1];
+            base_temp = old;
+            tokens[instruction.start + 1] = old
+                .checked_add(total_new_temps)
+                .ok_or(Error::DxbcMalformed("temp register overflow"))?;
+        }
+    }
+    let shadow_start = base_temp + HULL_TEMPS;
+    let shadow_of = |register: u32| -> Result<u32> {
+        let index = shadow_registers
+            .iter()
+            .position(|candidate| *candidate == register)
+            .ok_or_else(|| {
+                Error::DxbcUnsupported(format!(
+                    "hull shader writes undeclared output register o{register}"
+                ))
+            })?;
+        Ok(shadow_start + u32::try_from(index).expect("output register index fits u32"))
+    };
+    for instruction in &instructions {
+        if instruction.start < region_start
+            || instruction.start >= region_end
+            || is_declaration(instruction.opcode)
+            || instruction.opcode == OP_CUSTOMDATA
+            || !has_dest(instruction.opcode)
+        {
+            continue;
+        }
+        let position = instruction.operand_start;
+        if position + 1 >= tokens.len() {
+            continue;
+        }
+        let operand = tokens[position];
+        let register_type = (operand >> 12) & 0xff;
+        if register_type != 2 {
+            continue;
+        }
+        if operand & (1 << 23) != 0 {
+            return Err(Error::DxbcUnsupported(
+                "hull shader control point phase uses dynamic output register indexing".to_owned(),
+            ));
+        }
+        let register = tokens[position + 1];
+        let shadow = shadow_of(register)?;
+        tokens[position] = operand & !(0xff << 12);
+        tokens[position + 1] = shadow;
+    }
+    let mut used_uavs = [false; MAX_UAV_SLOTS as usize];
+    for instruction in &instructions {
+        if matches!(
+            instruction.opcode,
+            OP_DCL_UAV_RAW | OP_DCL_UAV_TYPED | OP_DCL_UAV_STRUCTURED
+        ) {
+            let end = instruction.start + instruction.len;
+            let mut position = instruction.start + 1;
+            if tokens[instruction.start] & 0x8000_0000 != 0 {
+                position = skip_extended(&tokens, position, end)?;
+            }
+            if model == ResourceModel::FiveOne {
+                if position + 3 < end {
+                    let lower = tokens[position + 2];
+                    let upper = tokens[position + 3];
+                    if lower <= upper && lower < MAX_UAV_SLOTS {
+                        for slot in lower..=upper.min(MAX_UAV_SLOTS - 1) {
+                            used_uavs[slot as usize] = true;
+                        }
+                    }
+                }
+            } else if position + 1 < end {
+                let operand = tokens[position];
+                let register_type = (operand >> 12) & 0xff;
+                let dimension = (operand >> 20) & 3;
+                if register_type == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && dimension == 1 {
+                    let slot = tokens[position + 1];
+                    if slot < MAX_UAV_SLOTS {
+                        used_uavs[slot as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let uav_slot = (0..MAX_UAV_SLOTS)
+        .rev()
+        .find(|slot| !used_uavs[*slot as usize] && reserved_uav_slots & (1 << slot) == 0)
+        .ok_or_else(|| Error::DxbcUnsupported("shader uses every UAV slot".to_owned()))?;
+    let mut new_decls = Vec::new();
+    if !temps_declared {
+        new_decls.extend_from_slice(&[(2u32 << 24) | u32::from(OP_DCL_TEMPS), total_new_temps]);
+    }
+    new_decls.extend_from_slice(&uav_declaration(uav_slot, model));
+    ensure_special_decl(
+        &mut tokens,
+        &traceable,
+        &mut new_decls,
+        OPERAND_TYPE_INPUT_PRIMITIVE_ID,
+        &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0xb000],
+        None,
+    );
+    ensure_special_decl(
+        &mut tokens,
+        &traceable,
+        &mut new_decls,
+        OPERAND_TYPE_INPUT_CONTROL_POINT_ID,
+        &[(2u32 << 24) | u32::from(OP_DCL_INPUT), 0x16000],
+        None,
+    );
+    let slot_temp = base_temp;
+    let shift_temp = base_temp + 1;
+    let acc_temp = base_temp + 2;
+    let base_addr = base_temp + 3;
+    let addr_temp = base_temp + 4;
+    let mut prologue = Vec::new();
+    emit(
+        &mut prologue,
+        OP_MOV,
+        0,
+        &[dest_temp(acc_temp, 1), immediate(0)],
+    );
+    for bit in 0..6u32 {
+        if output_control_points & (1 << bit) == 0 {
+            continue;
+        }
+        if bit == 0 {
+            emit(
+                &mut prologue,
+                OP_MOV,
+                0,
+                &[
+                    dest_temp(shift_temp, 1),
+                    special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
+                ],
+            );
+        } else {
+            emit(
+                &mut prologue,
+                OP_ISHL,
+                0,
+                &[
+                    dest_temp(shift_temp, 1),
+                    special_scalar(OPERAND_TYPE_INPUT_PRIMITIVE_ID),
+                    immediate(bit),
+                ],
+            );
+        }
+        emit(
+            &mut prologue,
+            OP_IADD,
+            0,
+            &[
+                dest_temp(acc_temp, 1),
+                src_temp_component(acc_temp, 0),
+                src_temp_component(shift_temp, 0),
+            ],
+        );
+    }
+    emit(
+        &mut prologue,
+        OP_MOV,
+        0,
+        &[
+            dest_temp(shift_temp, 1),
+            special_scalar(OPERAND_TYPE_INPUT_CONTROL_POINT_ID),
+        ],
+    );
+    emit(
+        &mut prologue,
+        OP_IADD,
+        0,
+        &[
+            dest_temp(slot_temp, 1),
+            src_temp_component(acc_temp, 0),
+            src_temp_component(shift_temp, 0),
+        ],
+    );
+    emit(
+        &mut prologue,
+        OP_MOV,
+        0,
+        &[dest_temp(base_addr, 1), immediate(0)],
+    );
+    let stride_words = layout.stride / 4;
+    for bit in 0..8u32 {
+        if stride_words & (1 << bit) == 0 {
+            continue;
+        }
+        emit(
+            &mut prologue,
+            OP_ISHL,
+            0,
+            &[
+                dest_temp(shift_temp, 1),
+                src_temp_component(slot_temp, 0),
+                immediate(bit + 2),
+            ],
+        );
+        emit(
+            &mut prologue,
+            OP_IADD,
+            0,
+            &[
+                dest_temp(base_addr, 1),
+                src_temp_component(base_addr, 0),
+                src_temp_component(shift_temp, 0),
+            ],
+        );
+    }
+    let mut output = Vec::with_capacity(tokens.len() + 512);
+    output.push(tokens[0]);
+    output.push(0);
+    let mut inserted = false;
+    for instruction in &instructions {
+        if !inserted && instruction.start >= first_exec {
+            output.extend_from_slice(&new_decls);
+            output.append(&mut prologue);
+            inserted = true;
+        }
+        if instruction.start >= region_start
+            && instruction.start < region_end
+            && instruction.opcode == OP_RET
+        {
+            emit(
+                &mut output,
+                OP_MOV,
+                0,
+                &[dest_temp(addr_temp, 1), src_temp_component(base_addr, 0)],
+            );
+            for entry in &layout.entry {
+                let shadow = shadow_of(entry.register)?;
+                for component in 0..u32::from(entry.component_count) {
+                    let target = u32::from(entry.start_component) + component;
+                    emit(
+                        &mut output,
+                        OP_MOV,
+                        0,
+                        &[
+                            dest_output_component(entry.register, target),
+                            src_temp_component(shadow, target),
+                        ],
+                    );
+                    emit_store_raw(
+                        &mut output,
+                        uav_slot,
+                        addr_temp,
+                        src_temp_component(shadow, target),
+                        model,
+                    );
+                    emit(
+                        &mut output,
+                        OP_IADD,
+                        0,
+                        &[
+                            dest_temp(addr_temp, 1),
+                            src_temp_component(addr_temp, 0),
+                            immediate(4),
+                        ],
+                    );
+                }
+            }
+        }
+        output.extend_from_slice(&tokens[instruction.start..instruction.start + instruction.len]);
+    }
+    if !inserted {
+        output.extend_from_slice(&new_decls);
+        output.append(&mut prologue);
+    }
+    let total = u32::try_from(output.len())
+        .map_err(|_| Error::DxbcUnsupported("shader program is too large".to_owned()))?;
+    output[1] = total;
+    let mut bytes = Vec::with_capacity(output.len() * 4);
+    for word in &output {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    container.chunks[chunk_index].1 = bytes;
+    Ok(HullMirror {
+        bytecode: container.assemble(),
+        signature,
+        layout,
+        uav_slot,
+        output_control_points,
     })
 }
 

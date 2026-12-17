@@ -6,7 +6,7 @@ use lampas_shader::dxbc::signature::{StreamOutputLayout, stream_output_layout};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::core::{Interface, PCSTR};
 
-use super::replay::{Scene, execute_frame, windows_error};
+use super::replay::{Scene, SceneHullMirror, execute_frame, windows_error};
 use crate::d3d11::Capture;
 use crate::file::Error;
 
@@ -356,10 +356,123 @@ fn read_buffer_region_raw(
     Ok(out)
 }
 
-fn indirect_arguments(
-    scene: &Scene,
-    command: &md::Command,
-) -> Result<Option<(u32, u32, Option<u32>)>, Error> {
+#[derive(Clone, Copy, Debug)]
+struct IndirectDraw {
+    count: u32,
+    instances: u32,
+    start_index: u32,
+    first_vertex: u32,
+    base_vertex: i32,
+    start_instance: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedDraw {
+    indexed: bool,
+    count: u32,
+    instances: u32,
+    start: u32,
+    base_vertex: i32,
+    start_instance: u32,
+}
+
+impl ResolvedDraw {
+    fn command_for_instance(&self, instance: u32) -> md::Command {
+        if self.indexed {
+            md::Command::DrawIndexedInstanced {
+                index_count_per_instance: self.count,
+                instance_count: 1,
+                start_index: self.start,
+                base_vertex: self.base_vertex,
+                start_instance: self.start_instance.wrapping_add(instance),
+            }
+        } else {
+            md::Command::DrawInstanced {
+                vertex_count_per_instance: self.count,
+                instance_count: 1,
+                start_vertex: self.start,
+                start_instance: self.start_instance.wrapping_add(instance),
+            }
+        }
+    }
+}
+
+fn resolve_draw(
+    target: &md::Command,
+    indirect: Option<IndirectDraw>,
+) -> Result<ResolvedDraw, Error> {
+    if let Some(indirect) = indirect {
+        return Ok(ResolvedDraw {
+            indexed: matches!(target, md::Command::DrawIndexedInstancedIndirect { .. }),
+            count: indirect.count,
+            instances: indirect.instances,
+            start: if matches!(target, md::Command::DrawIndexedInstancedIndirect { .. }) {
+                indirect.start_index
+            } else {
+                indirect.first_vertex
+            },
+            base_vertex: indirect.base_vertex,
+            start_instance: indirect.start_instance,
+        });
+    }
+    match target {
+        md::Command::Draw {
+            vertex_count,
+            start_vertex,
+        } => Ok(ResolvedDraw {
+            indexed: false,
+            count: *vertex_count,
+            instances: 1,
+            start: *start_vertex,
+            base_vertex: 0,
+            start_instance: 0,
+        }),
+        md::Command::DrawIndexed {
+            index_count,
+            start_index,
+            base_vertex,
+        } => Ok(ResolvedDraw {
+            indexed: true,
+            count: *index_count,
+            instances: 1,
+            start: *start_index,
+            base_vertex: *base_vertex,
+            start_instance: 0,
+        }),
+        md::Command::DrawInstanced {
+            vertex_count_per_instance,
+            instance_count,
+            start_vertex,
+            start_instance,
+        } => Ok(ResolvedDraw {
+            indexed: false,
+            count: *vertex_count_per_instance,
+            instances: *instance_count,
+            start: *start_vertex,
+            base_vertex: 0,
+            start_instance: *start_instance,
+        }),
+        md::Command::DrawIndexedInstanced {
+            index_count_per_instance,
+            instance_count,
+            start_index,
+            base_vertex,
+            start_instance,
+        } => Ok(ResolvedDraw {
+            indexed: true,
+            count: *index_count_per_instance,
+            instances: *instance_count,
+            start: *start_index,
+            base_vertex: *base_vertex,
+            start_instance: *start_instance,
+        }),
+        _ => Err(windows_error(
+            "Direct3D 11 event is not a resolved draw command",
+        )),
+    }
+}
+
+fn indirect_arguments(scene: &Scene, command: &md::Command) -> Result<Option<IndirectDraw>, Error> {
     let (buffer, offset, indexed) = match command {
         md::Command::DrawInstancedIndirect { buffer, offset } => (*buffer, *offset, false),
         md::Command::DrawIndexedInstancedIndirect { buffer, offset } => (*buffer, *offset, true),
@@ -376,13 +489,33 @@ fn indirect_arguments(
     let count = u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes"));
     let instances = u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes"));
     let start_index = if indexed {
-        Some(u32::from_le_bytes(
-            bytes[8..12].try_into().expect("four bytes"),
-        ))
+        u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes"))
     } else {
-        None
+        0
     };
-    Ok(Some((count, instances, start_index)))
+    let first_vertex = if indexed {
+        0
+    } else {
+        u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes"))
+    };
+    let base_vertex = if indexed {
+        u32::from_le_bytes(bytes[12..16].try_into().expect("four bytes")) as i32
+    } else {
+        0
+    };
+    let start_instance = if indexed {
+        u32::from_le_bytes(bytes[16..20].try_into().expect("four bytes"))
+    } else {
+        u32::from_le_bytes(bytes[12..16].try_into().expect("four bytes"))
+    };
+    Ok(Some(IndirectDraw {
+        count,
+        instances,
+        start_index,
+        first_vertex,
+        base_vertex,
+        start_instance,
+    }))
 }
 
 fn create_stream_object(
@@ -670,6 +803,168 @@ fn run_pass(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn capture_hull_cage(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    commands: &[md::Command],
+    hs: ObjectId,
+    topology: u32,
+    draw: ResolvedDraw,
+    input_control_points: u32,
+) -> Result<MeshCapture, Error> {
+    let shader = capture.shaders.get(&hs).ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 11 hull shader {} is missing in capture",
+            hs.raw()
+        ))
+    })?;
+    let declarations =
+        lampas_shader::dxbc::hull_declarations(&shader.bytecode).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 11 hull shader {} declarations cannot be decoded",
+                hs.raw()
+            ))
+        })?;
+    let mirror = lampas_shader::dxbc::trace::instrument_hull_output(&shader.bytecode, 0).map_err(
+        |error| {
+            windows_error(format!(
+                "Direct3D 11 control cage hull shader instrumentation: {error}"
+            ))
+        },
+    )?;
+    let output_control_points = mirror.output_control_points;
+    if input_control_points == 0 || !draw.count.is_multiple_of(input_control_points) {
+        return Err(windows_error(
+            "Direct3D 11 control cage export found a partial input patch",
+        ));
+    }
+    let patches = draw.count / input_control_points;
+    if patches == 0 {
+        return Err(windows_error(
+            "Direct3D 11 control cage export found no complete patch",
+        ));
+    }
+    let slots = patches
+        .checked_mul(output_control_points)
+        .ok_or_else(|| windows_error("Direct3D 11 control cage vertex count overflows"))?;
+    let stride = mirror.layout.stride;
+    let byte_count = slots
+        .checked_mul(stride)
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| windows_error("Direct3D 11 control cage buffer size overflows"))?;
+    let combined_len =
+        usize::try_from(u64::from(byte_count).saturating_mul(u64::from(draw.instances)))
+            .map_err(|_| windows_error("Direct3D 11 control cage buffer size does not fit host"))?;
+    let mut combined = Vec::with_capacity(combined_len);
+    for instance in 0..draw.instances {
+        let mut scene = Scene::new(capture, validate)?;
+        scene.apply_initial_tile_mappings(capture, frame)?;
+        scene.upload_start(capture, frame)?;
+        let linkage = match shader.class_linkage {
+            Some(id) => Some(scene.class_linkage(id)?),
+            None => None,
+        };
+        let mut alternate: Option<ID3D11HullShader> = None;
+        unsafe {
+            scene
+                .device
+                .CreateHullShader(&mirror.bytecode, linkage.as_ref(), Some(&mut alternate))
+        }
+        .map_err(|error| {
+            windows_error(format!(
+                "Direct3D 11 instrumented hull shader creation failed: {error}"
+            ))
+        })?;
+        let alternate = alternate
+            .ok_or_else(|| windows_error("Direct3D 11 created no instrumented hull shader"))?;
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: byte_count,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+            StructureByteStride: 0,
+        };
+        let mut buffer: Option<ID3D11Buffer> = None;
+        unsafe { scene.device.CreateBuffer(&desc, None, Some(&mut buffer)) }.map_err(|error| {
+            windows_error(format!(
+                "Direct3D 11 control cage buffer creation failed: {error}"
+            ))
+        })?;
+        let buffer =
+            buffer.ok_or_else(|| windows_error("Direct3D 11 created no control cage buffer"))?;
+        let mut view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        };
+        view_desc.Anonymous.Buffer.FirstElement = 0;
+        view_desc.Anonymous.Buffer.NumElements = byte_count / 4;
+        view_desc.Anonymous.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW.0 as u32;
+        let mut uav: Option<ID3D11UnorderedAccessView> = None;
+        unsafe {
+            scene
+                .device
+                .CreateUnorderedAccessView(&buffer, Some(&view_desc), Some(&mut uav))
+        }
+        .map_err(|error| {
+            windows_error(format!(
+                "Direct3D 11 control cage UAV creation failed: {error}"
+            ))
+        })?;
+        let uav = uav.ok_or_else(|| windows_error("Direct3D 11 created no control cage UAV"))?;
+        scene.hull_mirror = Some(SceneHullMirror {
+            shader: hs,
+            alternate,
+            uav,
+            slot: mirror.uav_slot,
+            event: event as usize,
+        });
+        let mut instance_commands = commands.to_vec();
+        let target = instance_commands
+            .last_mut()
+            .ok_or_else(|| windows_error("Direct3D 11 control cage event has no command"))?;
+        *target = draw.command_for_instance(instance);
+        execute_frame(&mut scene, capture, &instance_commands)?;
+        if let Some(report) = scene.validation()
+            && report.errors > 0
+        {
+            return Err(windows_error(format!(
+                "Direct3D 11 control cage capture raised {} validation error(s): {}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+        let bytes = read_buffer_region_raw(
+            &scene.device,
+            &scene.context,
+            Interface::as_raw(&buffer),
+            0,
+            byte_count,
+        )?;
+        combined.extend_from_slice(&bytes);
+    }
+    let primitive = tessellation_primitive(Some(&declarations))?;
+    Ok(MeshCapture {
+        stride,
+        vertices: slots
+            .checked_mul(draw.instances)
+            .ok_or_else(|| windows_error("Direct3D 11 control cage vertex count overflows"))?,
+        bytes: combined,
+        signature: mirror.signature,
+        layout: mirror.layout,
+        primitive,
+        vertices_per_instance: u64::from(slots),
+        instances: draw.instances,
+        topology,
+        tessellated: true,
+        cage_control_points: Some(output_control_points),
+    })
+}
+
 pub fn capture_mesh(
     capture: &Capture,
     frame: u32,
@@ -709,11 +1004,6 @@ pub fn capture_mesh(
         .topology
         .ok_or_else(|| windows_error("Direct3D 11 draw has no primitive topology bound"))?;
     let tessellated = ds.is_some() && gs.is_none() && hs.is_some();
-    if cage {
-        return Err(windows_error(
-            "Direct3D 11 control cage export is impossible through stream output: hull shader output never reaches the stream output stage",
-        ));
-    }
     let source_shader = match (gs, ds) {
         (Some(gs), _) => gs,
         (None, Some(ds)) => ds,
@@ -786,66 +1076,74 @@ pub fn capture_mesh(
     } else {
         input_primitive(topology)?
     };
-    let mut vertices_per_instance = draw_vertices(target).map(|pair| pair.0);
-    let mut instances = draw_vertices(target).map_or(0, |pair| pair.1);
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
-    let mut indirect_start_index: Option<u32> = None;
     execute_frame(&mut scene, capture, &commands[..event as usize - 1])?;
-    if vertices_per_instance.is_none() {
+    let indirect = if draw_vertices(target).is_none() {
         if matches!(target, md::Command::DrawAuto) {
             return Err(windows_error(
                 "Direct3D 11 DrawAuto post-transform export is not supported",
             ));
         }
-        let Some((count, count_instances, start_index)) = indirect_arguments(&scene, target)?
-        else {
+        let Some(arguments) = indirect_arguments(&scene, target)? else {
             return Err(windows_error(format!(
                 "Direct3D 11 event {event} is not a draw"
             )));
         };
-        vertices_per_instance = Some(count);
-        instances = count_instances;
-        indirect_start_index = start_index;
-    }
+        Some(arguments)
+    } else {
+        None
+    };
+    let draw = resolve_draw(target, indirect)?;
+    let input_vertices = draw.count;
+    let instances = draw.instances;
     if instances == 0 {
         return Err(windows_error("Direct3D 11 draw has zero instances"));
     }
-    let input_vertices = vertices_per_instance.unwrap_or(0);
     if input_vertices == 0 {
         return Err(windows_error("Direct3D 11 draw has zero vertices"));
     }
-    if gs.is_some() && instances > 1 {
-        return Err(windows_error(
-            "Direct3D 11 geometry shader instanced draws cannot be split per instance",
-        ));
+    if cage {
+        let hs = hs.ok_or_else(|| {
+            windows_error("Direct3D 11 control cage export requires a hull shader")
+        })?;
+        if topology < TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE {
+            return Err(windows_error(
+                "Direct3D 11 control cage export requires patch list topology",
+            ));
+        }
+        let input_control_points = topology - TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE + 1;
+        if instances > 1
+            && capture
+                .shaders
+                .get(&vs)
+                .is_some_and(|shader| lampas_shader::dxbc::reads_instance_id(&shader.bytecode))
+        {
+            return Err(windows_error(
+                "Direct3D 11 control cage export of instanced draws whose vertex shader reads SV_InstanceID is not supported",
+            ));
+        }
+        return capture_hull_cage(
+            capture,
+            frame,
+            event,
+            validate,
+            &commands[..event as usize],
+            hs,
+            topology,
+            draw,
+            input_control_points,
+        );
     }
-    if tessellated && instances > 1 {
-        return Err(windows_error(
-            "Direct3D 11 tessellated instanced draws cannot be split per instance",
-        ));
-    }
+    let indirect_start_index = draw.indexed.then_some(draw.start);
     let input_control_points = if tessellated {
         topology - TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE + 1
     } else {
         0
     };
-    let cage_control_points = if cage {
-        Some(
-            hull.and_then(|hull| hull.output_control_points)
-                .unwrap_or(input_control_points.max(1))
-                .max(1),
-        )
-    } else {
-        None
-    };
-    let budget = if cage {
-        let patches = u64::from(input_vertices) / u64::from(input_control_points.max(1));
-        patches
-            .saturating_mul(u64::from(cage_control_points.expect("cage control points")))
-            .max(16)
-    } else if gs.is_some() {
+    let cage_control_points = None;
+    let budget = if gs.is_some() {
         let input_per_primitive = input_width(topology)?.max(1);
         let gs_bytecode = &gs_shader.expect("geometry shader checked").bytecode;
         let max_out = lampas_shader::dxbc::geometry_max_output_vertices(gs_bytecode).unwrap_or(64);

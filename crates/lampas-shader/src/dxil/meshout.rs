@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::dxil::text::{IrType, ModuleText, reference_id, split_top_level, tuple_operands};
+use crate::dxil::text::{
+    EntryPoint, IrType, ModuleText, TraceResource, parse_tagged_u32, reference_id, split_top_level,
+    tuple_operands,
+};
 use crate::error::{Error, Result};
 use crate::interface::{MeshBuiltIn, ScalarKind, ScalarType};
 use crate::meshout::LeafKind;
@@ -486,22 +489,15 @@ pub fn instrument_output(
         .map(|offset| start_line + 1 + offset)
         .ok_or(Error::DxilMalformed("unterminated function definition"))?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
-    let mut sig_lookup: BTreeMap<u32, &SignatureSlot> = BTreeMap::new();
-    for slot in &slots {
-        sig_lookup.insert(slot.sig_id, slot);
-    }
+    let sig_lookup = signature_lookup(&slots);
     let mut output = Vec::new();
-    let mut mirrored = 0u32;
     let mut store_index = 0u32;
     let mut allocas_done = false;
     for line in original {
         output.push(line.clone());
         let trimmed = line.trim_start();
         if !allocas_done {
-            let is_alloca = trimmed.starts_with('%')
-                && trimmed
-                    .split_once(" = ")
-                    .is_some_and(|(_, rest)| rest.starts_with("alloca "));
+            let is_alloca = is_alloca_line(trimmed);
             let is_metadata_header = trimmed.is_empty() || trimmed.starts_with(';');
             if !is_alloca && !is_metadata_header {
                 output.extend(prefix.iter().cloned());
@@ -509,72 +505,18 @@ pub fn instrument_output(
             }
             continue;
         }
-        let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
-        if !code.starts_with("call void @dx.op.storeOutput.") {
-            continue;
-        }
-        let Some(store) = parse_store_output(code) else {
-            continue;
-        };
-        let row_within: u32 = store.row.parse().map_err(|_| {
-            Error::DxilUnsupported(
-                "storeOutput row index is not constant; dynamic output indexing is unsupported"
-                    .to_owned(),
-            )
-        })?;
-        let Some(slot) = sig_lookup.get(&store.sig_id).copied() else {
-            continue;
-        };
-        if row_within >= u32::from(slot.row_count.max(1)) {
-            return Err(Error::DxilUnsupported(format!(
-                "storeOutput row {row_within} escapes {} rows {}",
-                slot.name, slot.row_count
-            )));
-        }
-        if store.column >= u32::from(slot.column_count) {
-            return Err(Error::DxilUnsupported(format!(
-                "storeOutput column {} escapes {} semantic width {}",
-                store.column, slot.name, slot.column_count
-            )));
-        }
-        let ir_width = component_width(&store.ty);
-        let component = row_within * u32::from(slot.column_count.max(1)) + store.column;
-        let byte_width = match store.ty {
-            IrType::Double | IrType::Int(64) => 8u32,
-            _ => 4u32,
-        };
-        let address_offset = slot
-            .offset
-            .checked_add(component * byte_width)
-            .ok_or(Error::LayoutOverflow)?;
-        let mut mirror = Vec::new();
-        let tag = format!("{store_index}");
-        store_index += 1;
-        let words = words_for(&store.value, &store.ty, &mut mirror, &tag)?;
-        debug_assert_eq!(words.len() as u32, ir_width);
-        mirror.push(format!("  %mo.a{tag} = add i32 %mo.base, {address_offset}"));
-        for (word_index, word) in words.iter().enumerate() {
-            let word_offset = word_index as u32 * 4;
-            if word_index == 0 {
-                mirror.push(format!(
-                    "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.a{tag}, i32 undef, i32 {word}, i32 undef, i32 undef, i32 undef, i8 1)"
-                ));
-            } else {
-                mirror.push(format!(
-                    "  %mo.a{tag}w{word_index} = add i32 %mo.a{tag}, {word_offset}"
-                ));
-                mirror.push(format!(
-                    "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.a{tag}w{word_index}, i32 undef, i32 {word}, i32 undef, i32 undef, i32 undef, i8 1)"
-                ));
-            }
-        }
-        output.extend(mirror);
-        mirrored += 1;
+        mirror_store_line(
+            trimmed,
+            &sig_lookup,
+            &mut store_index,
+            &mut output,
+            |_, _| "%mo.base".to_owned(),
+        )?;
     }
     if !allocas_done {
         output.extend(prefix.iter().cloned());
     }
-    if mirrored == 0 {
+    if store_index == 0 {
         return Err(Error::DxilUnsupported(
             "vertex shader never stores to its output signature".to_owned(),
         ));
@@ -589,5 +531,938 @@ pub fn instrument_output(
             uav_slot: resource.slot,
             range_id: resource.range_id,
         },
+    })
+}
+
+const PATCH_SYSTEM_TESS_FACTOR: u32 = 25;
+const PATCH_SYSTEM_INSIDE_TESS_FACTOR: u32 = 26;
+pub const DOMAIN_OUTER_SLOTS: u32 = 4;
+pub const DOMAIN_INNER_SLOTS: u32 = 2;
+pub const DOMAIN_HEADER_BYTES: u32 = 256;
+pub const DOMAIN_CURSOR_OFFSET: u32 = 0;
+pub const DOMAIN_OVERFLOW_OFFSET: u32 = 4;
+pub const DOMAIN_META_STRIDE: u32 = 40;
+pub const DOMAIN_META_PATCH_OFFSET: u32 = 0;
+pub const DOMAIN_META_COORD_OFFSET: u32 = 4;
+pub const DOMAIN_META_OUTER_OFFSET: u32 = 16;
+pub const DOMAIN_META_INNER_OFFSET: u32 = 32;
+pub const GEOMETRY_HEADER_BYTES: u32 = 256;
+pub const GEOMETRY_CURSOR_OFFSET: u32 = 0;
+pub const GEOMETRY_OVERFLOW_OFFSET: u32 = 4;
+pub const GEOMETRY_META_EMITTED: u32 = 1;
+pub const GEOMETRY_META_CUT_AFTER: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GeometryStageInfo {
+    pub input_primitive: u32,
+    pub max_vertex_count: u32,
+    pub output_stream_mask: u32,
+    pub output_topology: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct HullStageInfo {
+    pub input_control_points: u32,
+    pub output_control_points: u32,
+    pub domain: u32,
+    pub partitioning: u32,
+    pub output_primitive: u32,
+    pub max_tess_factor: f32,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PatchFactor {
+    pub sig_id: u32,
+    pub row: u32,
+    pub index: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DomainStageInfo {
+    pub domain: u32,
+    pub input_control_points: u32,
+    pub outer: Vec<PatchFactor>,
+    pub inner: Vec<PatchFactor>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GeometryAddressing {
+    Primitive { input_primitives: u32 },
+    Ticket { capacity: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct InstrumentedGeometry {
+    pub ir: String,
+    pub output: OutputMirror,
+    pub max_vertices: u32,
+    pub ticketed: bool,
+    pub capacity: u32,
+    pub slot_count: u32,
+    pub data_offset: u32,
+    pub metadata_offset: u32,
+    pub metadata_bytes: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct InstrumentedDomain {
+    pub ir: String,
+    pub output: OutputMirror,
+    pub capacity: u32,
+    pub data_offset: u32,
+    pub meta_offset: u32,
+    pub meta_stride: u32,
+    pub buffer_bytes: u64,
+}
+
+fn push_meta_word(prefix: &mut Vec<String>, m: &mut u32, offset: u32, value: &str) {
+    let n = *m;
+    *m += 1;
+    prefix.push(format!("  %mo.mx{n} = add i32 %mo.moff, {offset}"));
+    prefix.push(format!(
+        "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.mx{n}, i32 undef, i32 {value}, i32 undef, i32 undef, i32 undef, i8 1)"
+    ));
+}
+
+fn open_module(ir: &str) -> Result<ModuleText> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("target datalayout"))
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.starts_with("target triple"))
+        })
+        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))?;
+    ModuleText::parse(&lines[start..])
+}
+
+fn single_entry(module: &ModuleText) -> Result<(u32, EntryPoint)> {
+    if module.is_library() {
+        return Err(Error::DxilUnsupported(
+            "mesh output capture requires a non-library shader entry point".to_owned(),
+        ));
+    }
+    let node = module
+        .entry_node_ids()?
+        .into_iter()
+        .next()
+        .ok_or(Error::DxilMalformed("missing entry point metadata"))?;
+    let entry = module
+        .entry_point_from_node(node)?
+        .ok_or(Error::DxilMalformed("missing entry point function"))?;
+    Ok((node, entry))
+}
+
+fn property_node(module: &ModuleText, entry_node: u32, tag: u32) -> Result<Option<u32>> {
+    let fields = module.entry_fields(entry_node)?;
+    let Some(properties) = fields.get(4).and_then(|token| reference_id(token)) else {
+        return Ok(None);
+    };
+    let operands = tuple_operands(module.node(properties)?)?;
+    let mut index = 0;
+    while index + 1 < operands.len() {
+        if let Some(value) = parse_tagged_u32(&operands[index])
+            && value == tag
+        {
+            return Ok(reference_id(&operands[index + 1]));
+        }
+        index += 2;
+    }
+    Ok(None)
+}
+
+fn metadata_ints(node: u32, module: &ModuleText) -> Result<Vec<u32>> {
+    tuple_operands(module.node(node)?)?
+        .iter()
+        .map(|token| {
+            parse_tagged_u32(token)
+                .ok_or(Error::DxilMalformed("property operand is not an integer"))
+        })
+        .collect()
+}
+
+fn signature_side(
+    module: &ModuleText,
+    entry_node: u32,
+    side: usize,
+) -> Result<Vec<crate::dxil::text::SignatureElement>> {
+    Ok(module.signature_side_elements(entry_node, side)?.1)
+}
+
+fn element_system_value(fields: &[String]) -> Option<u32> {
+    fields.get(3).and_then(|token| parse_tagged_u32(token))
+}
+
+fn element_indices(module: &ModuleText, fields: &[String]) -> Result<Vec<u32>> {
+    let Some(node) = fields.get(4).and_then(|token| reference_id(token)) else {
+        return Ok(Vec::new());
+    };
+    let mut values = Vec::new();
+    for token in tuple_operands(module.node(node)?)? {
+        if let Some(value) = parse_tagged_u32(&token) {
+            values.push(value);
+        }
+    }
+    Ok(values)
+}
+
+fn patch_factors(
+    module: &ModuleText,
+    entry_node: u32,
+) -> Result<(Vec<PatchFactor>, Vec<PatchFactor>)> {
+    let elements = signature_side(module, entry_node, 2)?;
+    let mut outer = Vec::new();
+    let mut inner = Vec::new();
+    for element in elements {
+        let Some(system) = element_system_value(&element.fields) else {
+            continue;
+        };
+        let indices = element_indices(module, &element.fields)?;
+        let rows = element
+            .fields
+            .get(6)
+            .and_then(|token| parse_tagged_u32(token))
+            .unwrap_or(0);
+        let ordered: Vec<u32> = if indices.is_empty() {
+            (0..rows.max(1)).collect()
+        } else {
+            indices
+        };
+        for index in ordered {
+            let factor = PatchFactor {
+                sig_id: element.sig_id,
+                row: index,
+                index,
+            };
+            match system {
+                PATCH_SYSTEM_TESS_FACTOR => outer.push(factor),
+                PATCH_SYSTEM_INSIDE_TESS_FACTOR => inner.push(factor),
+                _ => {}
+            }
+        }
+    }
+    Ok((outer, inner))
+}
+
+pub fn geometry_stage_info(ir: &str) -> Result<GeometryStageInfo> {
+    let module = open_module(ir)?;
+    if module.profile_name().as_deref() != Some("gs") {
+        return Err(Error::DxilUnsupported(
+            "geometry shader stage metadata requires a gs profile".to_owned(),
+        ));
+    }
+    let (node, _) = single_entry(&module)?;
+    let node = property_node(&module, node, 1)?.ok_or(Error::DxilMalformed(
+        "geometry shader has no geometry properties",
+    ))?;
+    let values = metadata_ints(node, &module)?;
+    if values.len() < 4 {
+        return Err(Error::DxilMalformed(
+            "geometry shader properties are incomplete",
+        ));
+    }
+    Ok(GeometryStageInfo {
+        input_primitive: values[0],
+        max_vertex_count: values[1],
+        output_stream_mask: values[2],
+        output_topology: values[3],
+    })
+}
+
+pub fn hull_stage_info(ir: &str) -> Result<HullStageInfo> {
+    let module = open_module(ir)?;
+    if module.profile_name().as_deref() != Some("hs") {
+        return Err(Error::DxilUnsupported(
+            "hull shader stage metadata requires an hs profile".to_owned(),
+        ));
+    }
+    let (node, _) = single_entry(&module)?;
+    let node = property_node(&module, node, 3)?
+        .ok_or(Error::DxilMalformed("hull shader has no hull properties"))?;
+    let operands = tuple_operands(module.node(node)?)?;
+    if operands.len() < 7 {
+        return Err(Error::DxilMalformed(
+            "hull shader properties are incomplete",
+        ));
+    }
+    let int = |index: usize| -> Result<u32> {
+        parse_tagged_u32(&operands[index]).ok_or(Error::DxilMalformed(
+            "hull property value is not an integer",
+        ))
+    };
+    let max_tess_factor = operands[6]
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<f32>().ok())
+        .ok_or(Error::DxilMalformed(
+            "hull shader max tessellation factor is malformed",
+        ))?;
+    Ok(HullStageInfo {
+        input_control_points: int(1)?,
+        output_control_points: int(2)?,
+        domain: int(3)?,
+        partitioning: int(4)?,
+        output_primitive: int(5)?,
+        max_tess_factor,
+    })
+}
+
+pub fn domain_stage_info(ir: &str) -> Result<DomainStageInfo> {
+    let module = open_module(ir)?;
+    if module.profile_name().as_deref() != Some("ds") {
+        return Err(Error::DxilUnsupported(
+            "domain shader stage metadata requires a ds profile".to_owned(),
+        ));
+    }
+    let (node, _) = single_entry(&module)?;
+    let property = property_node(&module, node, 2)?.ok_or(Error::DxilMalformed(
+        "domain shader has no domain properties",
+    ))?;
+    let values = metadata_ints(property, &module)?;
+    if values.len() < 2 {
+        return Err(Error::DxilMalformed(
+            "domain shader properties are incomplete",
+        ));
+    }
+    let (outer, inner) = patch_factors(&module, node)?;
+    Ok(DomainStageInfo {
+        domain: values[0],
+        input_control_points: values[1],
+        outer,
+        inner,
+    })
+}
+
+fn signature_lookup(slots: &[SignatureSlot]) -> BTreeMap<u32, &SignatureSlot> {
+    let mut lookup = BTreeMap::new();
+    for slot in slots {
+        lookup.insert(slot.sig_id, slot);
+    }
+    lookup
+}
+
+fn is_alloca_line(trimmed: &str) -> bool {
+    trimmed.starts_with('%')
+        && trimmed
+            .split_once(" = ")
+            .is_some_and(|(_, rest)| rest.starts_with("alloca "))
+}
+
+fn entry_region(module: &ModuleText, symbol: &str) -> Result<(usize, usize)> {
+    let start_line = module
+        .body
+        .iter()
+        .position(|line| {
+            line.starts_with("define ")
+                && crate::dxil::text::function_definition_symbol(line)
+                    .is_some_and(|name| name == symbol)
+        })
+        .ok_or_else(|| {
+            Error::DxilUnsupported(format!("entry function @{symbol} has no definition"))
+        })?;
+    let end_line = module.body[start_line + 1..]
+        .iter()
+        .position(|line| line.trim() == "}")
+        .map(|offset| start_line + 1 + offset)
+        .ok_or(Error::DxilMalformed("unterminated function definition"))?;
+    Ok((start_line, end_line))
+}
+
+fn mirror_store_line<F>(
+    trimmed: &str,
+    lookup: &BTreeMap<u32, &SignatureSlot>,
+    store_index: &mut u32,
+    output: &mut Vec<String>,
+    mut base: F,
+) -> Result<bool>
+where
+    F: FnMut(&mut Vec<String>, u32) -> String,
+{
+    let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+    if !code.starts_with("call void @dx.op.storeOutput.") {
+        return Ok(false);
+    }
+    let Some(store) = parse_store_output(code) else {
+        return Ok(false);
+    };
+    let row_within: u32 = store.row.parse().map_err(|_| {
+        Error::DxilUnsupported(
+            "storeOutput row index is not constant; dynamic output indexing is unsupported"
+                .to_owned(),
+        )
+    })?;
+    let Some(slot) = lookup.get(&store.sig_id).copied() else {
+        return Ok(false);
+    };
+    if row_within >= u32::from(slot.row_count.max(1)) {
+        return Err(Error::DxilUnsupported(format!(
+            "storeOutput row {row_within} escapes {} rows {}",
+            slot.name, slot.row_count
+        )));
+    }
+    if store.column >= u32::from(slot.column_count) {
+        return Err(Error::DxilUnsupported(format!(
+            "storeOutput column {} escapes {} semantic width {}",
+            store.column, slot.name, slot.column_count
+        )));
+    }
+    let ir_width = component_width(&store.ty);
+    let component = row_within * u32::from(slot.column_count.max(1)) + store.column;
+    let byte_width = match store.ty {
+        IrType::Double | IrType::Int(64) => 8u32,
+        _ => 4u32,
+    };
+    let address_offset = slot
+        .offset
+        .checked_add(component * byte_width)
+        .ok_or(Error::LayoutOverflow)?;
+    let mut mirror = Vec::new();
+    let tag = format!("{store_index}");
+    *store_index += 1;
+    let words = words_for(&store.value, &store.ty, &mut mirror, &tag)?;
+    debug_assert_eq!(words.len() as u32, ir_width);
+    let base = base(&mut mirror, *store_index - 1);
+    mirror.push(format!("  %mo.a{tag} = add i32 {base}, {address_offset}"));
+    for (word_index, word) in words.iter().enumerate() {
+        let word_offset = word_index as u32 * 4;
+        if word_index == 0 {
+            mirror.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.a{tag}, i32 undef, i32 {word}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+        } else {
+            mirror.push(format!(
+                "  %mo.a{tag}w{word_index} = add i32 %mo.a{tag}, {word_offset}"
+            ));
+            mirror.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.a{tag}w{word_index}, i32 undef, i32 {word}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+        }
+    }
+    output.extend(mirror);
+    Ok(true)
+}
+
+fn begin_output_mirror(
+    module: &mut ModuleText,
+    node: u32,
+    reserved_uav_slots: u32,
+    capability: &str,
+) -> Result<(TraceResource, Vec<String>, Vec<SignatureSlot>, u32)> {
+    let mut slots = output_signature(module, node)?;
+    if slots.is_empty() {
+        return Err(Error::DxilUnsupported(format!(
+            "{capability} has no output signature to capture"
+        )));
+    }
+    let stride = layout(&mut slots)?;
+    let resource = module.add_trace_uav(node, reserved_uav_slots, false)?;
+    let (major, minor) = module.shader_model();
+    let binding = major > 6 || (major == 6 && minor >= 6);
+    let handle = module.handle_access(&resource, binding, false)?;
+    module.ensure_type("%dx.types.Handle = type { i8* }");
+    module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
+    module.ensure_entry_flags(
+        node,
+        (1 << 4)
+            | (1 << 16)
+            | if major > 6 || (major == 6 && minor >= 7) {
+                1 << 33
+            } else {
+                0
+            },
+    )?;
+    module.ensure_declaration(
+        "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
+        "nounwind",
+    );
+    Ok((resource, handle, slots, stride))
+}
+
+pub fn specialize_instance_id_ir(ir: &str, instance: u32) -> Result<Option<String>> {
+    let mut module = open_module(ir)?;
+    let (node, _) = single_entry(&module)?;
+    if module.profile_name().as_deref() != Some("vs") {
+        return Ok(None);
+    }
+    let (_, elements) = module.signature_elements(node)?;
+    let Some(element) = elements
+        .iter()
+        .find(|element| element.name.eq_ignore_ascii_case("SV_InstanceID"))
+    else {
+        return Ok(None);
+    };
+    let needle = format!(
+        "@dx.op.loadInput.i32(i32 4, i32 {}, i32 0, i8 0,",
+        element.sig_id
+    );
+    let mut changed = false;
+    for line in &mut module.body {
+        if !line.contains(&needle) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some((lhs, _)) = trimmed.split_once(" = call ") else {
+            continue;
+        };
+        let replacement = format!("  {lhs} = add i32 0, {instance}");
+        *line = replacement;
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(module.finish()))
+}
+
+pub fn instrument_control_output(
+    ir: &str,
+    output_control_points: u32,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedOutput> {
+    if output_control_points == 0 {
+        return Err(Error::DxilUnsupported(
+            "control cage instrumentation requires at least one output control point".to_owned(),
+        ));
+    }
+    let mut module = open_module(ir)?;
+    let (node, entry) = single_entry(&module)?;
+    if module.profile_name().as_deref() != Some("hs") {
+        return Err(Error::DxilUnsupported(
+            "control cage instrumentation requires a hull shader".to_owned(),
+        ));
+    }
+    let (resource, handle, slots, stride) =
+        begin_output_mirror(&mut module, node, reserved_uav_slots, "hull shader")?;
+    module.ensure_declaration(
+        "declare i32 @dx.op.primitiveID.i32(i32)",
+        "nounwind readnone",
+    );
+    module.ensure_declaration(
+        "declare i32 @dx.op.outputControlPointID.i32(i32)",
+        "nounwind readnone",
+    );
+    let mut prefix = handle;
+    prefix.push("  %mo.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
+    prefix.push("  %mo.cpid = call i32 @dx.op.outputControlPointID.i32(i32 107)".to_owned());
+    prefix.push(format!(
+        "  %mo.pbase = mul i32 %mo.pid, {output_control_points}"
+    ));
+    prefix.push("  %mo.slot = add i32 %mo.pbase, %mo.cpid".to_owned());
+    prefix.push(format!("  %mo.base = mul i32 %mo.slot, {stride}"));
+    let (start_line, end_line) = entry_region(&module, &entry.symbol)?;
+    let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
+    let lookup = signature_lookup(&slots);
+    let mut output = Vec::new();
+    let mut store_index = 0u32;
+    let mut allocas_done = false;
+    for line in original {
+        let trimmed = line.trim_start();
+        if !allocas_done {
+            if is_alloca_line(trimmed) || trimmed.is_empty() || trimmed.starts_with(';') {
+                output.push(line);
+                continue;
+            }
+            output.extend(prefix.iter().cloned());
+            allocas_done = true;
+        }
+        output.push(line.clone());
+        mirror_store_line(trimmed, &lookup, &mut store_index, &mut output, |_, _| {
+            "%mo.base".to_owned()
+        })?;
+    }
+    if !allocas_done {
+        output.extend(prefix.iter().cloned());
+    }
+    if store_index == 0 {
+        return Err(Error::DxilUnsupported(
+            "hull shader never stores control point outputs".to_owned(),
+        ));
+    }
+    module.body.splice(start_line + 1..end_line, output);
+    Ok(InstrumentedOutput {
+        ir: module.finish(),
+        output: OutputMirror {
+            stride,
+            slot: slots,
+            uav_slot: resource.slot,
+            range_id: resource.range_id,
+        },
+    })
+}
+
+pub fn instrument_geometry_output(
+    ir: &str,
+    addressing: GeometryAddressing,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedGeometry> {
+    let info = geometry_stage_info(ir)?;
+    if info.max_vertex_count == 0 {
+        return Err(Error::DxilUnsupported(
+            "geometry shader declares no output vertex capacity".to_owned(),
+        ));
+    }
+    if info.output_stream_mask & !1 != 0 {
+        return Err(Error::DxilUnsupported(
+            "geometry shader with multiple output streams cannot be mirrored".to_owned(),
+        ));
+    }
+    let mut module = open_module(ir)?;
+    let (node, entry) = single_entry(&module)?;
+    let (resource, handle, slots, stride) =
+        begin_output_mirror(&mut module, node, reserved_uav_slots, "geometry shader")?;
+    let (ticketed, capacity, data_offset) = match addressing {
+        GeometryAddressing::Primitive { input_primitives } => {
+            if input_primitives == 0 {
+                return Err(Error::DxilUnsupported(
+                    "geometry shader capture requires at least one input primitive".to_owned(),
+                ));
+            }
+            module.ensure_declaration(
+                "declare i32 @dx.op.primitiveID.i32(i32)",
+                "nounwind readnone",
+            );
+            (false, input_primitives, 0u32)
+        }
+        GeometryAddressing::Ticket { capacity } => {
+            if capacity == 0 {
+                return Err(Error::DxilUnsupported(
+                    "geometry shader ticket capacity must be non-zero".to_owned(),
+                ));
+            }
+            module.ensure_declaration(
+                "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
+                "nounwind",
+            );
+            (true, capacity, GEOMETRY_HEADER_BYTES)
+        }
+    };
+    let invocation_slots = if ticketed {
+        capacity.checked_add(1).ok_or(Error::LayoutOverflow)?
+    } else {
+        capacity
+    };
+    let slot_count = invocation_slots
+        .checked_mul(info.max_vertex_count)
+        .ok_or(Error::LayoutOverflow)?;
+    let data_bytes = slot_count
+        .checked_mul(stride)
+        .ok_or(Error::LayoutOverflow)?;
+    let metadata_offset = data_offset
+        .checked_add(data_bytes)
+        .ok_or(Error::LayoutOverflow)?;
+    let metadata_bytes = slot_count
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(4))
+        .ok_or(Error::LayoutOverflow)?;
+    let dummy_metadata = metadata_offset
+        .checked_add(slot_count.checked_mul(4).ok_or(Error::LayoutOverflow)?)
+        .ok_or(Error::LayoutOverflow)?;
+    let mut allocas = vec!["  %mo.emit = alloca i32, align 4".to_owned()];
+    let mut prefix = handle;
+    if ticketed {
+        prefix.push(
+            "  %mo.old = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 0, i32 undef, i32 undef, i32 1)".to_owned(),
+        );
+        prefix.push(format!("  %mo.over = icmp uge i32 %mo.old, {capacity}"));
+        prefix.push(format!(
+            "  %mo.inv = select i1 %mo.over, i32 {capacity}, i32 %mo.old"
+        ));
+        prefix.push("  %mo.inc = zext i1 %mo.over to i32".to_owned());
+        prefix.push(format!(
+            "  %mo.ov = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 {GEOMETRY_OVERFLOW_OFFSET}, i32 undef, i32 undef, i32 %mo.inc)"
+        ));
+    } else {
+        prefix.push("  %mo.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
+        prefix.push("  %mo.inv = add i32 %mo.pid, 0".to_owned());
+    }
+    prefix.push(format!(
+        "  %mo.pbase = mul i32 %mo.inv, {}",
+        info.max_vertex_count
+    ));
+    prefix.push("  store i32 0, i32* %mo.emit, align 4".to_owned());
+    let (start_line, end_line) = entry_region(&module, &entry.symbol)?;
+    let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
+    let lookup = signature_lookup(&slots);
+    let mut output = Vec::new();
+    let mut store_index = 0u32;
+    let mut emit_index = 0u32;
+    let mut cut_index = 0u32;
+    let mut allocas_done = false;
+    for line in original {
+        let trimmed = line.trim_start();
+        if !allocas_done {
+            if is_alloca_line(trimmed) || trimmed.is_empty() || trimmed.starts_with(';') {
+                output.push(line);
+                continue;
+            }
+            output.append(&mut allocas);
+            output.extend(prefix.iter().cloned());
+            allocas_done = true;
+        }
+        output.push(line.clone());
+        let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+        if code.starts_with("call void @dx.op.storeOutput.") {
+            mirror_store_line(
+                trimmed,
+                &lookup,
+                &mut store_index,
+                &mut output,
+                |lines, tag| {
+                    lines.push(format!("  %mo.gv{tag} = load i32, i32* %mo.emit, align 4"));
+                    lines.push(format!("  %mo.gs{tag} = add i32 %mo.pbase, %mo.gv{tag}"));
+                    lines.push(format!("  %mo.gb{tag} = mul i32 %mo.gs{tag}, {stride}"));
+                    lines.push(format!(
+                        "  %mo.gd{tag} = add i32 %mo.gb{tag}, {data_offset}"
+                    ));
+                    format!("%mo.gd{tag}")
+                },
+            )?;
+        } else if code.starts_with("call void @dx.op.emitStream(") {
+            if !code.ends_with("i8 0)") {
+                return Err(Error::DxilUnsupported(
+                    "geometry shader emits to a non-zero output stream".to_owned(),
+                ));
+            }
+            let n = emit_index;
+            emit_index += 1;
+            output.push(format!("  %mo.ev{n} = load i32, i32* %mo.emit, align 4"));
+            output.push(format!("  %mo.es{n} = add i32 %mo.pbase, %mo.ev{n}"));
+            output.push(format!("  %mo.ea{n} = mul i32 %mo.es{n}, 4"));
+            output.push(format!(
+                "  %mo.eb{n} = add i32 %mo.ea{n}, {metadata_offset}"
+            ));
+            output.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.eb{n}, i32 undef, i32 {GEOMETRY_META_EMITTED}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+            output.push(format!("  %mo.en{n} = add i32 %mo.ev{n}, 1"));
+            output.push(format!("  store i32 %mo.en{n}, i32* %mo.emit, align 4"));
+        } else if code.starts_with("call void @dx.op.cutStream(") {
+            if !code.ends_with("i8 0)") {
+                return Err(Error::DxilUnsupported(
+                    "geometry shader cuts a non-zero output stream".to_owned(),
+                ));
+            }
+            let n = cut_index;
+            cut_index += 1;
+            output.push(format!("  %mo.cv{n} = load i32, i32* %mo.emit, align 4"));
+            output.push(format!("  %mo.cc{n} = icmp ugt i32 %mo.cv{n}, 0"));
+            output.push(format!("  %mo.cp{n} = sub i32 %mo.cv{n}, 1"));
+            output.push(format!("  %mo.cs{n} = add i32 %mo.pbase, %mo.cp{n}"));
+            output.push(format!("  %mo.ca{n} = mul i32 %mo.cs{n}, 4"));
+            output.push(format!(
+                "  %mo.cf{n} = add i32 %mo.ca{n}, {metadata_offset}"
+            ));
+            output.push(format!(
+                "  %mo.cd{n} = select i1 %mo.cc{n}, i32 %mo.cf{n}, i32 {dummy_metadata}"
+            ));
+            output.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.cd{n}, i32 undef, i32 {}, i32 undef, i32 undef, i32 undef, i8 1)",
+                GEOMETRY_META_EMITTED | GEOMETRY_META_CUT_AFTER
+            ));
+        }
+    }
+    if !allocas_done {
+        output.extend(allocas);
+        output.extend(prefix.iter().cloned());
+    }
+    if store_index == 0 {
+        return Err(Error::DxilUnsupported(
+            "geometry shader never stores to its output signature".to_owned(),
+        ));
+    }
+    module.body.splice(start_line + 1..end_line, output);
+    Ok(InstrumentedGeometry {
+        ir: module.finish(),
+        output: OutputMirror {
+            stride,
+            slot: slots,
+            uav_slot: resource.slot,
+            range_id: resource.range_id,
+        },
+        max_vertices: info.max_vertex_count,
+        ticketed,
+        capacity,
+        slot_count,
+        data_offset,
+        metadata_offset,
+        metadata_bytes: metadata_bytes.max(4),
+    })
+}
+
+pub fn instrument_domain_output(
+    ir: &str,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedDomain> {
+    if capacity == 0 {
+        return Err(Error::DxilUnsupported(
+            "domain shader mirror capacity must be non-zero".to_owned(),
+        ));
+    }
+    let info = domain_stage_info(ir)?;
+    let mut module = open_module(ir)?;
+    let (node, entry) = single_entry(&module)?;
+    let (resource, handle, slots, stride) =
+        begin_output_mirror(&mut module, node, reserved_uav_slots, "domain shader")?;
+    module.ensure_declaration(
+        "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
+        "nounwind",
+    );
+    module.ensure_declaration(
+        "declare i32 @dx.op.primitiveID.i32(i32)",
+        "nounwind readnone",
+    );
+    module.ensure_declaration(
+        "declare float @dx.op.domainLocation.f32(i32, i8)",
+        "nounwind readnone",
+    );
+    if !info.outer.is_empty() || !info.inner.is_empty() {
+        module.ensure_declaration(
+            "declare float @dx.op.loadPatchConstant.f32(i32, i32, i32, i8)",
+            "nounwind readnone",
+        );
+    }
+    let data_offset = DOMAIN_HEADER_BYTES;
+    let data_bytes = capacity.checked_mul(stride).ok_or(Error::LayoutOverflow)?;
+    let meta_offset = data_offset
+        .checked_add(data_bytes)
+        .ok_or(Error::LayoutOverflow)?;
+    let meta_bytes = capacity
+        .checked_mul(DOMAIN_META_STRIDE)
+        .ok_or(Error::LayoutOverflow)?;
+    let buffer_bytes = u64::from(
+        meta_offset
+            .checked_add(meta_bytes)
+            .ok_or(Error::LayoutOverflow)?,
+    );
+    let mut prefix = handle;
+    prefix.push(
+        "  %mo.old = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 0, i32 undef, i32 undef, i32 1)".to_owned(),
+    );
+    prefix.push(format!("  %mo.over = icmp uge i32 %mo.old, {capacity}"));
+    prefix.push(format!(
+        "  %mo.slot0 = select i1 %mo.over, i32 {capacity}, i32 %mo.old"
+    ));
+    prefix.push("  %mo.inc = zext i1 %mo.over to i32".to_owned());
+    prefix.push(format!(
+        "  %mo.ov = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 {DOMAIN_OVERFLOW_OFFSET}, i32 undef, i32 undef, i32 %mo.inc)"
+    ));
+    prefix.push("  %mo.slot = add i32 %mo.slot0, 0".to_owned());
+    prefix.push(format!("  %mo.base = mul i32 %mo.slot, {stride}"));
+    prefix.push(format!("  %mo.dbase = add i32 %mo.base, {data_offset}"));
+    prefix.push(format!(
+        "  %mo.mbase = mul i32 %mo.slot, {DOMAIN_META_STRIDE}"
+    ));
+    prefix.push(format!("  %mo.moff = add i32 %mo.mbase, {meta_offset}"));
+    let mut m = 0u32;
+    prefix.push("  %mo.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
+    push_meta_word(&mut prefix, &mut m, DOMAIN_META_PATCH_OFFSET, "%mo.pid");
+    let domain_components = match info.domain {
+        1 => 1,
+        2 => 3,
+        _ => 2,
+    };
+    for component in 0..3u32 {
+        let offset = DOMAIN_META_COORD_OFFSET + component * 4;
+        if component < domain_components {
+            let n = m;
+            m += 1;
+            prefix.push(format!(
+                "  %mo.dc{n} = call float @dx.op.domainLocation.f32(i32 105, i8 {component})"
+            ));
+            prefix.push(format!("  %mo.di{n} = bitcast float %mo.dc{n} to i32"));
+            prefix.push(format!("  %mo.mx{n} = add i32 %mo.moff, {offset}"));
+            prefix.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.mx{n}, i32 undef, i32 %mo.di{n}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+        } else {
+            push_meta_word(&mut prefix, &mut m, offset, "0");
+        }
+    }
+    let emit_factor = |prefix: &mut Vec<String>,
+                       m: &mut u32,
+                       word_offset: u32,
+                       factor: Option<&PatchFactor>|
+     -> Result<()> {
+        if let Some(factor) = factor {
+            let n = *m;
+            *m += 1;
+            prefix.push(format!(
+                "  %mo.tf{n} = call float @dx.op.loadPatchConstant.f32(i32 104, i32 {}, i32 {}, i8 0)",
+                factor.sig_id, factor.row
+            ));
+            prefix.push(format!("  %mo.ti{n} = bitcast float %mo.tf{n} to i32"));
+            prefix.push(format!("  %mo.mx{n} = add i32 %mo.moff, {word_offset}"));
+            prefix.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %mo.mx{n}, i32 undef, i32 %mo.ti{n}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+        } else {
+            push_meta_word(prefix, m, word_offset, "0");
+        }
+        Ok(())
+    };
+    for slot in 0..DOMAIN_OUTER_SLOTS {
+        let factor = info.outer.iter().find(|factor| factor.index == slot);
+        emit_factor(
+            &mut prefix,
+            &mut m,
+            DOMAIN_META_OUTER_OFFSET + slot * 4,
+            factor,
+        )?;
+    }
+    for slot in 0..DOMAIN_INNER_SLOTS {
+        let factor = info.inner.iter().find(|factor| factor.index == slot);
+        emit_factor(
+            &mut prefix,
+            &mut m,
+            DOMAIN_META_INNER_OFFSET + slot * 4,
+            factor,
+        )?;
+    }
+    let lookup = signature_lookup(&slots);
+    let (start_line, end_line) = entry_region(&module, &entry.symbol)?;
+    let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
+    let mut output = Vec::new();
+    let mut store_index = 0u32;
+    let mut allocas_done = false;
+    for line in original {
+        let trimmed = line.trim_start();
+        if !allocas_done {
+            if is_alloca_line(trimmed) || trimmed.is_empty() || trimmed.starts_with(';') {
+                output.push(line);
+                continue;
+            }
+            output.extend(prefix.iter().cloned());
+            allocas_done = true;
+        }
+        output.push(line.clone());
+        mirror_store_line(trimmed, &lookup, &mut store_index, &mut output, |_, _| {
+            "%mo.dbase".to_owned()
+        })?;
+    }
+    if !allocas_done {
+        output.extend(prefix.iter().cloned());
+    }
+    if store_index == 0 {
+        return Err(Error::DxilUnsupported(
+            "domain shader never stores to its output signature".to_owned(),
+        ));
+    }
+    module.body.splice(start_line + 1..end_line, output);
+    Ok(InstrumentedDomain {
+        ir: module.finish(),
+        output: OutputMirror {
+            stride,
+            slot: slots,
+            uav_slot: resource.slot,
+            range_id: resource.range_id,
+        },
+        capacity,
+        data_offset,
+        meta_offset,
+        meta_stride: DOMAIN_META_STRIDE,
+        buffer_bytes,
     })
 }

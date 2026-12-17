@@ -50,6 +50,134 @@ pub fn vertex_output(mirror: &OutputMirror) -> VertexOutput {
     }
 }
 
+use crate::vsgeom::{ExportMesh, Primitive, PrimitiveKind, read_vertex_slot};
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+pub fn decode_geometry_mirror(
+    mirror: &OutputMirror,
+    bytes: &[u8],
+    max_vertices: u32,
+    ticketed: bool,
+    capacity: u32,
+    data_offset: u32,
+    metadata_offset: u32,
+    output_topology: u32,
+) -> Result<ExportMesh, Error> {
+    if !matches!(output_topology, 1..=5) {
+        return Err(Error::UnsupportedTopology(output_topology));
+    }
+    let output = vertex_output(mirror);
+    let mut rows: Vec<Vec<Vec<f64>>> = Vec::new();
+    let mut primitives: Vec<Primitive> = Vec::new();
+    let invocations = if ticketed {
+        let cursor = read_u32(
+            bytes,
+            lampas_shader::dxil::meshout::GEOMETRY_CURSOR_OFFSET as usize,
+        )
+        .ok_or(Error::Truncated { slot: 0 })?;
+        let overflow = read_u32(
+            bytes,
+            lampas_shader::dxil::meshout::GEOMETRY_OVERFLOW_OFFSET as usize,
+        )
+        .ok_or(Error::Truncated { slot: 0 })?;
+        if overflow != 0 || cursor > capacity {
+            return Err(Error::MirrorOverflow { capacity });
+        }
+        cursor
+    } else {
+        capacity
+    };
+    let slots = if ticketed {
+        u64::from(capacity) + 1
+    } else {
+        u64::from(capacity)
+    } * u64::from(max_vertices);
+    let metadata_base = metadata_offset as usize;
+    if bytes.len() < metadata_base
+        || metadata_base
+            .checked_add((slots as usize).saturating_mul(4))
+            .is_none_or(|end| end > bytes.len())
+        || bytes.len() < data_offset as usize
+    {
+        return Err(Error::Truncated { slot: slots });
+    }
+    let data = &bytes[data_offset as usize..];
+    for primitive in 0..invocations {
+        let mut run: Vec<u32> = Vec::new();
+        let flush = |run: &mut Vec<u32>, primitives: &mut Vec<Primitive>| {
+            let vertices = std::mem::take(run);
+            match output_topology {
+                1 => {
+                    for vertex in vertices {
+                        primitives.push(Primitive {
+                            kind: PrimitiveKind::Point,
+                            vertex: vec![vertex],
+                        });
+                    }
+                }
+                2 => {
+                    for chunk in vertices.as_chunks::<2>().0 {
+                        primitives.push(Primitive {
+                            kind: PrimitiveKind::Line,
+                            vertex: chunk.to_vec(),
+                        });
+                    }
+                }
+                3 => {
+                    for pair in vertices.windows(2) {
+                        primitives.push(Primitive {
+                            kind: PrimitiveKind::Line,
+                            vertex: pair.to_vec(),
+                        });
+                    }
+                }
+                4 => {
+                    for chunk in vertices.as_chunks::<3>().0 {
+                        primitives.push(Primitive {
+                            kind: PrimitiveKind::Triangle,
+                            vertex: chunk.to_vec(),
+                        });
+                    }
+                }
+                5 => {
+                    for (order, window) in vertices.windows(3).enumerate() {
+                        let corners = if order % 2 != 0 {
+                            vec![window[0], window[2], window[1]]
+                        } else {
+                            window.to_vec()
+                        };
+                        primitives.push(Primitive {
+                            kind: PrimitiveKind::Triangle,
+                            vertex: corners,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        };
+        for emit in 0..max_vertices {
+            let slot = u64::from(primitive) * u64::from(max_vertices) + u64::from(emit);
+            let meta = metadata_base + slot as usize * 4;
+            let flags = read_u32(bytes, meta).ok_or(Error::Truncated { slot })?;
+            if flags & lampas_shader::dxil::meshout::GEOMETRY_META_EMITTED == 0 {
+                continue;
+            }
+            let row = read_vertex_slot(&output, data, slot)?;
+            rows.push(row);
+            run.push(rows.len() as u32 - 1);
+            if flags & lampas_shader::dxil::meshout::GEOMETRY_META_CUT_AFTER != 0 {
+                flush(&mut run, &mut primitives);
+            }
+        }
+        flush(&mut run, &mut primitives);
+    }
+    crate::streamgeom::assemble_mesh(&output, &rows, primitives)
+}
+
 pub fn mapping(span: u32, vertex_base: u32, instance_base: u32) -> VertexMapping {
     VertexMapping {
         span,

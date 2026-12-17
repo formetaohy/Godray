@@ -453,10 +453,12 @@ struct MirrorState {
     event: u32,
     root_parameter: u32,
     root_signature: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+    pipelines: Vec<ID3D12PipelineState>,
     buffer: ID3D12Resource,
     upload: ID3D12Resource,
     size: u64,
+    passes: Vec<md::Command>,
+    pass_bytes: u64,
 }
 
 enum ReplayCommandList {
@@ -4459,6 +4461,32 @@ fn prepare_trace(
     Ok(())
 }
 
+fn create_mesh_mirror_pipeline(
+    state: &ReplayState,
+    graphics: &md::GraphicsPipeline,
+    root_raw: *mut c_void,
+    stage: &crate::windows::mesh::MirrorStage,
+    vs: Vec<u8>,
+    target: &[u8],
+) -> Result<ID3D12PipelineState, Error> {
+    let mut traced = graphics.clone();
+    traced.vs = vs;
+    match stage {
+        crate::windows::mesh::MirrorStage::Vertex { .. } => {}
+        crate::windows::mesh::MirrorStage::Geometry { .. } => traced.gs = target.to_vec(),
+        crate::windows::mesh::MirrorStage::Domain { .. } => traced.ds = target.to_vec(),
+        crate::windows::mesh::MirrorStage::Hull { .. } => traced.hs = target.to_vec(),
+    }
+    traced.cached_pso.clear();
+    let built = pipeline::BuiltGraphicsPipeline::build(
+        &md::PipelineDesc::Graphics(Box::new(traced)),
+        root_raw,
+    )
+    .map_err(Error::Windows)?;
+    unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
+        .map_err(windows_error("CreateGraphicsPipelineState"))
+}
+
 fn prepare_mesh_mirror(
     state: &mut ReplayState,
     capture: &Capture,
@@ -4472,7 +4500,7 @@ fn prepare_mesh_mirror(
                 root_signature: plan.root_signature.raw(),
             })?;
     let extended_blob =
-        d3d_trace::materialize_root_signature(&root.blob, plan.instrumented.output.uav_slot)?;
+        d3d_trace::materialize_root_signature(&root.blob, plan.stage.output().uav_slot)?;
     let root_signature =
         d3d_trace::create_root_signature_from_blob(&state.device, root.node_mask, &extended_blob)?;
     let description = capture
@@ -4487,17 +4515,68 @@ fn prepare_mesh_mirror(
             plan.pipeline.raw()
         )));
     };
-    let mut traced = graphics.as_ref().clone();
-    traced.vs = plan.bytecode.clone();
-    traced.cached_pso.clear();
+    let passes = plan
+        .draw
+        .passes(plan.stage.per_instance_passes(), plan.instance_count);
+    if passes.is_empty() {
+        return Err(Error::Windows(
+            "Direct3D 12 mesh capture has no draw pass".to_owned(),
+        ));
+    }
     let root_raw = Interface::as_raw(&root_signature);
-    let built = pipeline::BuiltGraphicsPipeline::build(
-        &md::PipelineDesc::Graphics(Box::new(traced)),
-        root_raw,
-    )
-    .map_err(Error::Windows)?;
-    let pipeline_state = unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
-        .map_err(windows_error("CreateGraphicsPipelineState"))?;
+    let mut pipelines = Vec::with_capacity(passes.len());
+    if matches!(plan.stage, crate::windows::mesh::MirrorStage::Vertex { .. }) {
+        let pipeline = create_mesh_mirror_pipeline(
+            state,
+            graphics,
+            root_raw,
+            &plan.stage,
+            plan.bytecode.clone(),
+            &plan.bytecode,
+        )?;
+        pipelines.push(pipeline);
+    } else {
+        let vs_ir = super::dxc::disassemble_ir(&graphics.vs).map_err(|error| {
+            Error::Windows(format!("Direct3D 12 vertex shader disassembly: {error}"))
+        })?;
+        let mut template: Option<ID3D12PipelineState> = None;
+        for index in 0..passes.len() {
+            let specialized_ir = if passes.len() > 1 {
+                lampas_shader::dxil::meshout::specialize_instance_id_ir(&vs_ir, index as u32)
+                    .map_err(|error| {
+                        Error::Windows(format!(
+                            "Direct3D 12 vertex shader instance specialization: {error}"
+                        ))
+                    })?
+            } else {
+                None
+            };
+            if specialized_ir.is_none()
+                && let Some(existing) = &template
+            {
+                pipelines.push(existing.clone());
+                continue;
+            }
+            let vs = match &specialized_ir {
+                Some(ir) => super::dxc::assemble_container(ir).map_err(|error| {
+                    Error::Windows(format!("Direct3D 12 vertex shader assembly: {error}"))
+                })?,
+                None => graphics.vs.clone(),
+            };
+            let pipeline = create_mesh_mirror_pipeline(
+                state,
+                graphics,
+                root_raw,
+                &plan.stage,
+                vs,
+                &plan.bytecode,
+            )?;
+            if specialized_ir.is_none() && template.is_none() {
+                template = Some(pipeline.clone());
+            }
+            pipelines.push(pipeline);
+        }
+    }
     let size = plan.buffer_bytes.max(1);
     let properties = resource::heap_properties(md::HeapType::Default);
     let desc = D3D12_RESOURCE_DESC {
@@ -4544,10 +4623,12 @@ fn prepare_mesh_mirror(
         event: plan.event,
         root_parameter: plan.root_parameter,
         root_signature,
-        pipeline: pipeline_state,
+        pipelines,
         buffer,
         upload,
         size,
+        passes,
+        pass_bytes: plan.pass_bytes,
     });
     Ok(())
 }
@@ -4567,11 +4648,36 @@ fn apply_mesh_mirror(
         0,
     );
     unsafe { list.ResourceBarrier(&[barrier]) };
-    let address = unsafe { mirror.buffer.GetGPUVirtualAddress() };
-    unsafe { list.SetPipelineState(&mirror.pipeline) };
+    if let Some(pipeline) = mirror.pipelines.first() {
+        unsafe { list.SetPipelineState(pipeline) };
+    }
     unsafe { list.SetGraphicsRootSignature(&mirror.root_signature) };
     apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+    let address = unsafe { mirror.buffer.GetGPUVirtualAddress() };
     unsafe { list.SetGraphicsRootUnorderedAccessView(mirror.root_parameter, address) };
+    Ok(())
+}
+
+fn record_mesh_passes(
+    state: &mut ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    mirror: &MirrorState,
+) -> Result<(), Error> {
+    let base = unsafe { mirror.buffer.GetGPUVirtualAddress() };
+    for (index, draw) in mirror.passes.iter().enumerate() {
+        let pipeline = mirror.pipelines.get(index).ok_or_else(|| {
+            Error::Windows("Direct3D 12 mesh mirror pipeline is missing".to_owned())
+        })?;
+        unsafe { list.SetPipelineState(pipeline) };
+        let offset = u64::try_from(index)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(mirror.pass_bytes);
+        let address = base.checked_add(offset).ok_or_else(|| {
+            Error::Windows("Direct3D 12 mesh mirror address overflows".to_owned())
+        })?;
+        unsafe { list.SetGraphicsRootUnorderedAccessView(mirror.root_parameter, address) };
+        record_command(state, list, draw)?;
+    }
     Ok(())
 }
 
@@ -4763,10 +4869,12 @@ fn prepare_mesh_shader_mirror(
         event: plan.event,
         root_parameter: plan.root_parameter,
         root_signature,
-        pipeline: pipeline_state,
+        pipelines: vec![pipeline_state],
         buffer,
         upload,
         size,
+        passes: Vec::new(),
+        pass_bytes: 0,
     });
     Ok(())
 }
@@ -4947,50 +5055,134 @@ pub fn mesh_shader_capture(
 }
 
 #[cfg(windows)]
+fn extract_index_bytes(
+    event: u32,
+    view: md::IndexBufferView,
+    buffers: &BTreeMap<ObjectId, Vec<u8>>,
+) -> Result<(Vec<u8>, u32), Error> {
+    let contents = buffers.get(&view.resource).ok_or(Error::MissingResource {
+        resource: view.resource.raw(),
+    })?;
+    let start = usize::try_from(view.offset).map_err(|_| {
+        Error::Windows("Direct3D 12 index buffer offset does not fit this host".to_owned())
+    })?;
+    let end = start.saturating_add(view.size as usize).min(contents.len());
+    if start >= end {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 index buffer view of resource {} is empty at mesh capture event {event}",
+            view.resource.raw()
+        )));
+    }
+    Ok((contents[start..end].to_vec(), view.format))
+}
+
+#[cfg(windows)]
 pub fn mesh_capture(
     capture: &Capture,
     frame: u32,
     event: u32,
     validate: bool,
+    cage: bool,
 ) -> Result<crate::windows::mesh::MeshExtraction, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let mut index_bytes = Vec::new();
     let mut index_format = 0u32;
     let scan = crate::windows::mesh::scan_draw(capture, frame, event)?;
-    if scan.indexed {
-        let view = scan.index_view.ok_or_else(|| {
-            Error::Windows(format!(
-                "Direct3D 12 mesh capture of indexed event {event} has no bound index buffer"
-            ))
-        })?;
-        let mut first = ReplayState::create(capture, frame, validate)?;
-        apply_initial_tile_mappings(&first, capture, frame)?;
-        sync_frame_states(&mut first, capture, frame)?;
-        upload_start(&mut first, capture, frame)?;
-        run_commands_until(&mut first, capture, frame, frame_ref, Some(event - 1), None)?;
-        let buffers = read_contents(&mut first, &[view.resource])?;
-        let contents = buffers.get(&view.resource).ok_or(Error::MissingResource {
-            resource: view.resource.raw(),
-        })?;
-        let start = usize::try_from(view.offset).map_err(|_| {
-            Error::Windows("Direct3D 12 index buffer offset does not fit this host".to_owned())
-        })?;
-        let end = start.saturating_add(view.size as usize).min(contents.len());
-        if start >= end {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 index buffer view of resource {} is empty at mesh capture",
-                view.resource.raw()
-            )));
+    let resolved = match scan {
+        crate::windows::mesh::DrawEventScan::Direct(draw) => {
+            if draw.indexed {
+                let view = draw.index_view.ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 mesh capture of indexed event {event} has no bound index buffer"
+                    ))
+                })?;
+                let mut first = ReplayState::create(capture, frame, validate)?;
+                apply_initial_tile_mappings(&first, capture, frame)?;
+                sync_frame_states(&mut first, capture, frame)?;
+                upload_start(&mut first, capture, frame)?;
+                run_commands_until(&mut first, capture, frame, frame_ref, Some(event - 1), None)?;
+                let buffers = read_contents(&mut first, &[view.resource])?;
+                (index_bytes, index_format) = extract_index_bytes(event, view, &buffers)?;
+            }
+            draw
         }
-        index_bytes = contents[start..end].to_vec();
-        index_format = view.format;
-    }
+        crate::windows::mesh::DrawEventScan::Indirect {
+            topology,
+            index_view,
+            scan: indirect,
+        } => {
+            let mut first = ReplayState::create(capture, frame, validate)?;
+            apply_initial_tile_mappings(&first, capture, frame)?;
+            sync_frame_states(&mut first, capture, frame)?;
+            upload_start(&mut first, capture, frame)?;
+            run_commands_until(&mut first, capture, frame, frame_ref, Some(event - 1), None)?;
+            let mut resources = vec![indirect.argument_buffer];
+            if let Some(count_buffer) = indirect.count_buffer {
+                resources.push(count_buffer);
+            }
+            if indirect.indexed {
+                let view = index_view.ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 indirect draw event {event} has no bound index buffer"
+                    ))
+                })?;
+                resources.push(view.resource);
+            }
+            let buffers = read_contents(&mut first, &resources)?;
+            let argument_bytes =
+                buffers
+                    .get(&indirect.argument_buffer)
+                    .ok_or(Error::MissingResource {
+                        resource: indirect.argument_buffer.raw(),
+                    })?;
+            let count_value = match indirect.count_buffer {
+                Some(count_buffer) => {
+                    let bytes = buffers.get(&count_buffer).ok_or(Error::MissingResource {
+                        resource: count_buffer.raw(),
+                    })?;
+                    let start = usize::try_from(indirect.count_buffer_offset).map_err(|_| {
+                        Error::Windows(
+                            "Direct3D 12 indirect count buffer offset does not fit this host"
+                                .to_owned(),
+                        )
+                    })?;
+                    let entry = bytes.get(start..start + 4).ok_or_else(|| {
+                        Error::Windows(
+                            "Direct3D 12 indirect count buffer readback is empty at mesh capture"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some(u32::from_le_bytes(
+                        entry[0..4].try_into().expect("four bytes"),
+                    ))
+                }
+                None => None,
+            };
+            let draw = crate::windows::mesh::decode_indirect_draw(
+                argument_bytes,
+                &indirect,
+                count_value,
+                topology,
+                index_view,
+            )?;
+            if draw.indexed {
+                let view = draw.index_view.ok_or_else(|| {
+                    Error::Windows(format!(
+                        "Direct3D 12 indirect draw event {event} has no bound index buffer"
+                    ))
+                })?;
+                (index_bytes, index_format) = extract_index_bytes(event, view, &buffers)?;
+            }
+            draw
+        }
+    };
     let plan = crate::windows::mesh::plan_mesh_capture(
         capture,
         frame,
         event,
         validate,
-        &scan,
+        cage,
+        &resolved,
         &index_bytes,
         index_format,
     )?;
@@ -8079,13 +8271,18 @@ fn run_commands_until(
                         apply_trace(state, &list, &trace)?;
                         state.trace = Some(trace);
                     }
-                    if state
+                    let mesh_event = state
                         .mesh
                         .as_ref()
-                        .is_some_and(|mirror| mirror.event == event)
-                    {
+                        .is_some_and(|mirror| mirror.event == event);
+                    let mut mesh_handled = false;
+                    if mesh_event {
                         let mirror = state.mesh.take().expect("checked mesh event");
                         apply_mesh_mirror(state, &list, &mirror)?;
+                        if !mirror.passes.is_empty() {
+                            record_mesh_passes(state, &list, &mirror)?;
+                            mesh_handled = true;
+                        }
                         state.mesh = Some(mirror);
                     }
                     apply_event_edits(state, capture, frame, event, &list)?;
@@ -8106,7 +8303,9 @@ fn run_commands_until(
                         profile_first = Some(profile_first.map_or(query, |first| first.min(query)));
                         profile_end = profile_end.max(query + 1);
                     }
-                    record_command(state, &list, command)?;
+                    if !mesh_handled {
+                        record_command(state, &list, command)?;
+                    }
                     if let Some(write) = profile_write
                         && let Some(query) = write.after
                     {

@@ -944,8 +944,10 @@ fn export_obj_text(
     _capture: &Capture,
     _frame: u32,
     _event: u32,
+    _validate: bool,
     _instance: u32,
     _out: &Path,
+    _cage: bool,
     _force: bool,
 ) -> Result<String, Error> {
     Err(d3d12_error(
@@ -954,12 +956,72 @@ fn export_obj_text(
 }
 
 #[cfg(windows)]
+fn tess_mode(
+    plan: &lampas_direct3d::windows::TessellationPlan,
+) -> Result<lampas_shader::tesout::TessMode, Error> {
+    use lampas_shader::tesout::{DomainMode, SpacingMode, TessMode};
+    let domain = match plan.domain {
+        1 => DomainMode::Isoline,
+        2 => DomainMode::Triangle,
+        3 => DomainMode::Quad,
+        other => {
+            return Err(d3d12_error(format!(
+                "tessellation domain {other} is not supported"
+            )));
+        }
+    };
+    let spacing = match plan.partitioning {
+        1 => SpacingMode::Equal,
+        3 => SpacingMode::FractionalOdd,
+        4 => SpacingMode::FractionalEven,
+        other => {
+            return Err(d3d12_error(format!(
+                "tessellation partitioning {other} is not supported"
+            )));
+        }
+    };
+    Ok(TessMode {
+        domain,
+        spacing,
+        clockwise: plan.output_primitive == 4,
+        point: plan.output_primitive == 1,
+    })
+}
+
+#[cfg(windows)]
+fn instance_segment<'a>(
+    plan: &lampas_direct3d::windows::MeshPlan,
+    bytes: &'a [u8],
+    instance: u32,
+) -> Result<&'a [u8], Error> {
+    if instance >= plan.instance_count {
+        return Err(d3d12_error(format!(
+            "event has {} instance(s); pass --instance with a value below {}",
+            plan.instance_count, plan.instance_count
+        )));
+    }
+    let start = u64::from(instance)
+        .checked_mul(plan.pass_bytes)
+        .and_then(|start| usize::try_from(start).ok())
+        .ok_or_else(|| d3d12_error("mesh export instance offset overflows"))?;
+    let length = usize::try_from(plan.pass_bytes)
+        .map_err(|_| d3d12_error("mesh export instance size overflows"))?;
+    bytes.get(start..start + length).ok_or_else(|| {
+        d3d12_error(format!(
+            "mesh export instance segment {instance} is missing from the capture buffer"
+        ))
+    })
+}
+
+#[cfg(windows)]
 fn export_obj_text(
     capture: &Capture,
     frame: u32,
     event: u32,
+    validate: bool,
     instance: u32,
     out: &Path,
+    cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
@@ -980,68 +1042,153 @@ fn export_obj_text(
         _ => false,
     };
     if is_mesh_dispatch {
+        if cage {
+            return Err(d3d12_error(
+                "control cage export does not apply to mesh shader pipelines",
+            ));
+        }
         return export_mesh_pipeline_obj(capture, frame, event, out, force);
     }
-    let extraction = lampas_direct3d::windows::mesh_capture(capture, frame, event, false)
+    let extraction = lampas_direct3d::windows::mesh_capture(capture, frame, event, validate, cage)
         .map_err(|error| d3d12_error(format!("mesh capture: {error}")))?;
     let plan = &extraction.plan;
-    let output = lampas_frame::dxmesh::vertex_output(&plan.instrumented.output);
-    let mapping = lampas_frame::dxmesh::mapping(plan.span, plan.vertex_base, plan.instance_base);
-    let (topology, patch_points) = lampas_frame::dxmesh::export_topology(plan.topology)
-        .map_err(|error| d3d12_error(format!("mesh export topology: {error}")))?;
-    let mut stream = Vec::new();
-    if plan.indexed {
-        let width = if plan.index_format16 { 2usize } else { 4usize };
-        for ordinal in 0..plan.vertex_count {
-            let start = (plan.first_index as usize + ordinal as usize) * width;
-            let bytes = plan
-                .index_bytes
-                .get(start..start + width)
-                .ok_or_else(|| d3d12_error("mesh export index stream is truncated"))?;
-            let raw = if width == 2 {
-                u32::from(u16::from_le_bytes(bytes.try_into().expect("two bytes")))
-            } else {
-                u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+    let output = lampas_frame::dxmesh::vertex_output(plan.stage.output());
+    let (export, stage) = match &plan.stage {
+        lampas_direct3d::windows::MirrorStage::Vertex {
+            span, vertex_base, ..
+        } => {
+            if instance >= plan.instance_count {
+                return Err(d3d12_error(format!(
+                    "event has {} instance(s); pass --instance with a value below {}",
+                    plan.instance_count, plan.instance_count
+                )));
+            }
+            let mapping = lampas_frame::dxmesh::mapping(*span, *vertex_base, 0);
+            let (topology, patch_points) = lampas_frame::dxmesh::export_topology(plan.topology)
+                .map_err(|error| d3d12_error(format!("mesh export topology: {error}")))?;
+            let mut stream = Vec::new();
+            if plan.indexed {
+                let width = if plan.index_format16 { 2usize } else { 4usize };
+                for ordinal in 0..plan.vertex_count {
+                    let start = (plan.first_index as usize + ordinal as usize) * width;
+                    let bytes = plan
+                        .index_bytes
+                        .get(start..start + width)
+                        .ok_or_else(|| d3d12_error("mesh export index stream is truncated"))?;
+                    let raw = if width == 2 {
+                        u32::from(u16::from_le_bytes(bytes.try_into().expect("two bytes")))
+                    } else {
+                        u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+                    };
+                    let cut = plan.strip_cut != 0
+                        && ((width == 2 && raw == 0xffff) || (width == 4 && raw == u32::MAX));
+                    stream.push(if cut { u32::MAX } else { raw });
+                }
+            }
+            let draw = lampas_frame::vsgeom::VsDraw {
+                sub: 0,
+                indexed: plan.indexed,
+                vertex_count: plan.vertex_count,
+                index_count: plan.vertex_count,
+                instance_count: plan.instance_count,
+                first_vertex: 0,
+                first_index: plan.first_index,
+                vertex_offset: 0,
+                first_instance: 0,
+                index: stream,
             };
-            let cut = plan.strip_cut != 0
-                && ((width == 2 && raw == 0xffff) || (width == 4 && raw == u32::MAX));
-            stream.push(if cut { u32::MAX } else { raw });
+            let export = lampas_frame::vsgeom::decode_export_mesh(
+                &output,
+                &extraction.bytes,
+                &mapping,
+                topology,
+                plan.strip_cut != 0 && plan.indexed,
+                &[draw],
+                instance,
+                patch_points,
+            )
+            .map_err(|error| d3d12_error(format!("mesh export: {error}")))?;
+            (export, "mesh")
         }
-    }
-    let draw = lampas_frame::vsgeom::VsDraw {
-        sub: 0,
-        indexed: plan.indexed,
-        vertex_count: plan.vertex_count,
-        index_count: plan.vertex_count,
-        instance_count: plan.instance_count,
-        first_vertex: plan.first_vertex,
-        first_index: plan.first_index,
-        vertex_offset: plan.base_vertex,
-        first_instance: plan.instance_base,
-        index: stream,
+        lampas_direct3d::windows::MirrorStage::Geometry {
+            max_vertices,
+            output_topology,
+            ticketed,
+            capacity,
+            data_offset,
+            metadata_offset,
+            ..
+        } => {
+            let segment = instance_segment(plan, &extraction.bytes, instance)?;
+            let export = lampas_frame::dxmesh::decode_geometry_mirror(
+                plan.stage.output(),
+                segment,
+                *max_vertices,
+                *ticketed,
+                *capacity,
+                *data_offset,
+                *metadata_offset,
+                *output_topology,
+            )
+            .map_err(|error| d3d12_error(format!("geometry shader export: {error}")))?;
+            (export, "geometry")
+        }
+        lampas_direct3d::windows::MirrorStage::Domain {
+            tessellation,
+            data_offset,
+            meta_offset,
+            meta_stride,
+            ..
+        } => {
+            let segment = instance_segment(plan, &extraction.bytes, instance)?;
+            let mode = tess_mode(tessellation)?;
+            let geometry = lampas_frame::tessgeom::decode_domain_mirror(
+                plan.stage.output(),
+                segment,
+                mode,
+                tessellation.patches,
+                *data_offset,
+                *meta_offset,
+                *meta_stride,
+                tessellation.capacity,
+            )
+            .map_err(|error| d3d12_error(format!("tessellation export: {error}")))?;
+            let export = lampas_frame::tessgeom::export_mesh_geometry(
+                &geometry,
+                output.stride,
+                &output.slot,
+            )
+            .map_err(|error| d3d12_error(format!("tessellation export: {error}")))?;
+            (export, "tessellation")
+        }
+        lampas_direct3d::windows::MirrorStage::Hull {
+            patches,
+            output_control_points,
+            ..
+        } => {
+            let segment = instance_segment(plan, &extraction.bytes, instance)?;
+            let export = lampas_frame::vsgeom::decode_export_cage(
+                output.stride,
+                &output.slot,
+                segment,
+                *patches,
+                *output_control_points,
+            )
+            .map_err(|error| d3d12_error(format!("control cage export: {error}")))?;
+            (export, "cage")
+        }
     };
-    let export = lampas_frame::vsgeom::decode_export_mesh(
-        &output,
-        &extraction.bytes,
-        &mapping,
-        topology,
-        plan.strip_cut != 0 && plan.indexed,
-        &[draw],
-        instance,
-        patch_points,
-    )
-    .map_err(|error| d3d12_error(format!("mesh export: {error}")))?;
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
     let mut text = String::new();
     let _ = writeln!(
         text,
-        "wrote {} {} obj vertices={} primitives={} instances={}",
+        "wrote {} {} obj vertices={} primitives={} instances={} instance={instance} {stage}",
         out.display(),
         crate::adapter::format::bytes(text_obj.len() as u64),
         export.position.len(),
         export.primitive.len(),
-        plan.instance_count
+        plan.instance_count,
     );
     Ok(text)
 }
@@ -1050,15 +1197,22 @@ pub fn geometry_text(
     capture: &Capture,
     frame: u32,
     event: u32,
+    validate: bool,
     instance: u32,
     sub: Option<u32>,
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    cage: bool,
     force: bool,
 ) -> Result<String, Error> {
+    if cage && out.is_none() {
+        return Err(Error::UnsupportedQuery(
+            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
+        ));
+    }
     if let Some(out) = out {
-        return export_obj_text(capture, frame, event, instance, out, force);
+        return export_obj_text(capture, frame, event, validate, instance, out, cage, force);
     }
     let mut buffers = EventBuffers::new(capture, frame, event);
     let input = geometry_input(capture, frame, event, &mut buffers)?;

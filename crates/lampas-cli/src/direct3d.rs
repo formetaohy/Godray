@@ -546,11 +546,13 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         Command::Geometry {
             capture,
             event,
+            validate,
             instance,
             sub,
             first,
             count,
             out,
+            cage,
             force,
             ..
         } => {
@@ -563,11 +565,13 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 &data,
                 index,
                 *event,
+                *validate,
                 *instance,
                 *sub,
                 *first,
                 *count,
                 out.as_deref(),
+                *cage,
                 *force,
             )?))
         }

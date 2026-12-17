@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use lampas_shader::dxil::meshout::{
+    DOMAIN_CURSOR_OFFSET, DOMAIN_INNER_SLOTS, DOMAIN_META_COORD_OFFSET, DOMAIN_META_INNER_OFFSET,
+    DOMAIN_META_OUTER_OFFSET, DOMAIN_META_PATCH_OFFSET, DOMAIN_OUTER_SLOTS, OutputMirror,
+};
 use lampas_shader::meshout::LeafKind;
 use lampas_shader::tcsout::InstrumentedControl;
 use lampas_shader::tesout::{
@@ -20,6 +24,8 @@ pub enum Error {
     MissingVertices { patch: u32 },
     #[error("tessellation extraction output ended before vertex {vertex} completed")]
     Truncated { vertex: u64 },
+    #[error("tessellation mirror overflowed its {capacity}-vertex capacity")]
+    MirrorOverflow { capacity: u32 },
     #[error("the tessellation evaluation shader exposes no position output to export")]
     MissingPosition,
 }
@@ -338,25 +344,9 @@ fn structural_pairs(
 }
 
 pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Error> {
-    let domain = match input.mode.domain {
-        DomainMode::Triangle => TessDomain::Triangle,
-        DomainMode::Quad => TessDomain::Quad,
-        DomainMode::Isoline => TessDomain::Isoline,
-    };
-    let spacing = match input.mode.spacing {
-        SpacingMode::Equal => Spacing::Equal,
-        SpacingMode::FractionalEven => Spacing::FractionalEven,
-        SpacingMode::FractionalOdd => Spacing::FractionalOdd,
-    };
-    let order = match input.mode.clockwise {
-        true => VertexOrder::Clockwise,
-        false => VertexOrder::CounterClockwise,
-    };
-    let barycentric = matches!(domain, TessDomain::Triangle);
     let record_bytes = input.output.record_bytes as usize;
     let base = input.vertex_base as usize;
     let patch_stride = patch_vertex_stride(input.patches, input.output, input.bytes, base);
-    let mut patch_gpu: BTreeMap<u32, BTreeMap<CoordKey, usize>> = BTreeMap::new();
     let mut gpu_rows: Vec<(u32, CoordKey, Vec<Vec<f64>>)> = Vec::new();
     let region_capacity = patch_stride / record_bytes.max(1);
     for patch in 0..input.patches {
@@ -400,15 +390,52 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
                 }
                 row.push(components);
             }
-            let coord_key = CoordKey::raw(key);
-            let row_index = gpu_rows.len();
-            gpu_rows.push((owner, coord_key, row));
-            patch_gpu
-                .entry(owner)
-                .or_default()
-                .entry(coord_key)
-                .or_insert(row_index);
+            gpu_rows.push((owner, CoordKey::raw(key), row));
         }
+    }
+    let columns = crate::vsgeom::columns_of(&lampas_shader::vsout::VertexOutput {
+        stride: input.output.stride,
+        slot: input.output.slot.clone(),
+        spec_id: input.output.spec_id,
+    });
+    assemble_tessellation(
+        input.mode,
+        input.patches,
+        |patch| read_control_levels(input.control, input.control_bytes, patch).unwrap_or_default(),
+        gpu_rows,
+        columns,
+    )
+}
+
+pub fn assemble_tessellation(
+    mode: TessMode,
+    patches: u32,
+    control_levels: impl Fn(u32) -> ControlLevels,
+    gpu_rows: Vec<(u32, CoordKey, Vec<Vec<f64>>)>,
+    columns: Vec<crate::vsgeom::VertexColumn>,
+) -> Result<TessGeometry, Error> {
+    let domain = match mode.domain {
+        DomainMode::Triangle => TessDomain::Triangle,
+        DomainMode::Quad => TessDomain::Quad,
+        DomainMode::Isoline => TessDomain::Isoline,
+    };
+    let spacing = match mode.spacing {
+        SpacingMode::Equal => Spacing::Equal,
+        SpacingMode::FractionalEven => Spacing::FractionalEven,
+        SpacingMode::FractionalOdd => Spacing::FractionalOdd,
+    };
+    let order = match mode.clockwise {
+        true => VertexOrder::Clockwise,
+        false => VertexOrder::CounterClockwise,
+    };
+    let barycentric = matches!(domain, TessDomain::Triangle);
+    let mut patch_gpu: BTreeMap<u32, BTreeMap<CoordKey, usize>> = BTreeMap::new();
+    for (row_index, (owner, key, _)) in gpu_rows.iter().enumerate() {
+        patch_gpu
+            .entry(*owner)
+            .or_default()
+            .entry(*key)
+            .or_insert(row_index);
     }
     let mut vertices = Vec::new();
     let mut vertex_key = Vec::new();
@@ -416,9 +443,8 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
     let mut primitives = Vec::new();
     let mut matched = 0u32;
     let mut orphans = 0u32;
-    for ordinal in 0..input.patches {
-        let levels =
-            read_control_levels(input.control, input.control_bytes, ordinal).unwrap_or_default();
+    for ordinal in 0..patches {
+        let levels = control_levels(ordinal);
         if levels.outer[..3]
             .iter()
             .any(|level| *level <= 0.0 || level.is_nan())
@@ -430,7 +456,7 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
             spacing,
             order,
             origin: DomainOrigin::LowerLeft,
-            point_mode: input.mode.point,
+            point_mode: mode.point,
             level: TessLevel {
                 outer: levels.outer,
                 inner: levels.inner,
@@ -515,18 +541,13 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
             emit(&[*index], PrimitiveKind::Point);
         }
     }
-    let columns = crate::vsgeom::columns_of(&lampas_shader::vsout::VertexOutput {
-        stride: input.output.stride,
-        slot: input.output.slot.clone(),
-        spec_id: input.output.spec_id,
-    });
     Ok(TessGeometry {
         columns,
         vertices,
         vertex_key,
         vertex_patch,
         primitives,
-        patches: input.patches,
+        patches,
         matched,
         orphans,
     })
@@ -546,22 +567,107 @@ fn patch_vertex_stride(
     uniform.max(output.record_bytes as usize)
 }
 
+pub fn decode_domain_mirror(
+    mirror: &OutputMirror,
+    bytes: &[u8],
+    mode: TessMode,
+    patches: u32,
+    data_offset: u32,
+    meta_offset: u32,
+    meta_stride: u32,
+    capacity: u32,
+) -> Result<TessGeometry, Error> {
+    let header = record_u32(bytes, DOMAIN_CURSOR_OFFSET);
+    let overflow = record_u32(bytes, DOMAIN_CURSOR_OFFSET + 4);
+    if overflow != 0 || header > capacity {
+        return Err(Error::MirrorOverflow { capacity });
+    }
+    let data_end =
+        u64::from(data_offset).saturating_add(u64::from(capacity) * u64::from(mirror.stride));
+    let meta_end =
+        u64::from(meta_offset).saturating_add(u64::from(capacity) * u64::from(meta_stride));
+    if data_end > bytes.len() as u64 || meta_end > bytes.len() as u64 {
+        return Err(Error::Truncated {
+            vertex: u64::from(capacity),
+        });
+    }
+    let output = crate::dxmesh::vertex_output(mirror);
+    let data = &bytes[data_offset as usize..];
+    let mut levels: BTreeMap<u32, ControlLevels> = BTreeMap::new();
+    let mut gpu_rows: Vec<(u32, CoordKey, Vec<Vec<f64>>)> = Vec::new();
+    for record in 0..header {
+        let base = meta_offset as usize + record as usize * meta_stride as usize;
+        let read_word = |offset: u32| -> u32 {
+            let start = base + offset as usize;
+            bytes
+                .get(start..start + 4)
+                .map(|slice| u32::from_le_bytes(slice.try_into().expect("four bytes")))
+                .unwrap_or(0)
+        };
+        let read = |offset: u32| -> f32 { f32::from_bits(read_word(offset)) };
+        let patch = read_word(DOMAIN_META_PATCH_OFFSET);
+        let key = [
+            read_word(DOMAIN_META_COORD_OFFSET),
+            read_word(DOMAIN_META_COORD_OFFSET + 4),
+            read_word(DOMAIN_META_COORD_OFFSET + 8),
+        ];
+        let mut control = ControlLevels {
+            outer: [0.0; 4],
+            inner: [0.0; 2],
+        };
+        for slot in 0..DOMAIN_OUTER_SLOTS {
+            control.outer[slot as usize] = read(DOMAIN_META_OUTER_OFFSET + slot * 4);
+        }
+        for slot in 0..DOMAIN_INNER_SLOTS {
+            control.inner[slot as usize] = read(DOMAIN_META_INNER_OFFSET + slot * 4);
+        }
+        levels.entry(patch).or_insert(control);
+        let row =
+            crate::vsgeom::read_vertex_slot(&output, data, u64::from(record)).map_err(|_| {
+                Error::Truncated {
+                    vertex: u64::from(record),
+                }
+            })?;
+        gpu_rows.push((
+            patch.min(patches.saturating_sub(1)),
+            CoordKey::raw(key),
+            row,
+        ));
+    }
+    let columns = crate::vsgeom::columns_of(&output);
+    let levels = &levels;
+    assemble_tessellation(
+        mode,
+        patches,
+        |patch| levels.get(&patch).copied().unwrap_or_default(),
+        gpu_rows,
+        columns,
+    )
+}
+
 pub fn export_mesh(
     geometry: &TessGeometry,
     output: &InstrumentedEvaluation,
 ) -> Result<ExportMesh, Error> {
+    export_mesh_geometry(geometry, output.stride, &output.slot)
+}
+
+pub fn export_mesh_geometry(
+    geometry: &TessGeometry,
+    stride: u32,
+    slots: &[lampas_shader::vsout::VertexSlot],
+) -> Result<ExportMesh, Error> {
     let vertex_output = lampas_shader::vsout::VertexOutput {
-        stride: output.stride,
-        slot: output.slot.clone(),
-        spec_id: output.spec_id,
+        stride,
+        slot: slots.to_vec(),
+        spec_id: 0,
     };
     let position_index =
         crate::vsgeom::position_column(&vertex_output).ok_or(Error::MissingPosition)?;
-    let normal_index = output
-        .slot
+    let normal_index = slots
         .iter()
         .position(|slot| slot.name.to_lowercase().contains("normal"));
-    let uv_index = output.slot.iter().position(|slot| {
+    let uv_index = slots.iter().position(|slot| {
         let name = slot.name.to_lowercase();
         name.contains("texcoord") || name.contains("uv")
     });
