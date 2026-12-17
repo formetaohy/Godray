@@ -29,16 +29,17 @@
 irm https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/windows/install.ps1 | iex
 ```
 
-### macOS
+### macOS / Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/macos/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/install.sh | sh
 ```
 
-### Linux
+Verify and initialize:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/linux/install.sh | sh
+lampas help
+lampas init
 ```
 
 Upgrade:
@@ -46,8 +47,6 @@ Upgrade:
 ```sh
 lampas update
 ```
-
-Run `lampas help` to verify the installation.
 
 ## License
 

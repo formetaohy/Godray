@@ -8,8 +8,24 @@ fail() {
   exit 1
 }
 
-[ "$(uname -s)" = Darwin ] || fail "macOS is required"
-[ "$(uname -m)" = arm64 ] || fail "arm64 is required"
+os=$(uname -s)
+case "$os" in
+  Linux)
+    case "$(uname -m)" in
+      x86_64|amd64) platform=linux-x64 ;;
+      *) fail "x86_64 is required" ;;
+    esac
+    files="lampas liblampas_capture.so liblampas_direct3d.so liblampas_metal.so"
+    ;;
+  Darwin)
+    [ "$(uname -m)" = arm64 ] || fail "arm64 is required"
+    platform=macos-arm64
+    files="lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_metal.dylib"
+    ;;
+  *)
+    fail "Linux or macOS is required"
+    ;;
+esac
 
 release=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${repository}/releases/latest") || fail "cannot resolve latest release"
 case "$release" in
@@ -21,7 +37,7 @@ version=${tag#v}
 [ -n "$version" ] || fail "cannot resolve latest release"
 
 base="https://github.com/${repository}/releases/download/${tag}"
-archive="lampas-${version}-macos-arm64.tar.gz"
+archive="lampas-${version}-${platform}.tar.gz"
 tmp=$(mktemp -d)
 update_dir=""
 trap 'rm -rf "$tmp" ${update_dir:+"$update_dir"}' EXIT HUP INT TERM
@@ -31,7 +47,11 @@ curl -fsSL "${base}/SHA256SUMS" -o "${tmp}/SHA256SUMS" || fail "cannot download 
 
 expected=$(awk -v name="${archive}" '{ file = $2; sub(/^\*/, "", file); if (file == name) { print $1 } }' "${tmp}/SHA256SUMS")
 [ -n "$expected" ] || fail "checksum missing for ${archive}"
-actual=$(shasum -a 256 "${tmp}/${archive}" | awk '{ print $1 }')
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "${tmp}/${archive}" | awk '{ print $1 }')
+else
+  actual=$(shasum -a 256 "${tmp}/${archive}" | awk '{ print $1 }')
+fi
 [ "$expected" = "$actual" ] || fail "checksum mismatch for ${archive}"
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -41,7 +61,7 @@ mkdir -p "$install_dir" "$bin_dir"
 update_dir="${install_dir}/.update.$$"
 mkdir -p "$update_dir"
 tar -xzf "${tmp}/${archive}" -C "$update_dir"
-for file in lampas liblampas_capture.dylib liblampas_direct3d.dylib liblampas_metal.dylib; do
+for file in $files; do
   rm -f "${install_dir}/${file}.old"
   mv -f "${update_dir}/${file}" "${install_dir}/${file}"
 done
@@ -57,11 +77,15 @@ chmod 755 "$wrapper"
 case ":${PATH}:" in
   *":${bin_dir}:"*) ;;
   *)
-    profile="${HOME}/.zprofile"
-    if ! grep -Fqs '.local/bin' "$profile" 2>/dev/null; then
-      printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$profile"
+    if [ "$os" = Darwin ]; then
+      profile="${HOME}/.zprofile"
+      if ! grep -Fqs '.local/bin' "$profile" 2>/dev/null; then
+        printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$profile"
+      fi
+      printf 'Open a new terminal or run: source %s\n' "$profile"
+    else
+      printf 'Add %s to PATH\n' "$bin_dir"
     fi
-    printf 'Open a new terminal or run: source %s\n' "$profile"
     ;;
 esac
 printf 'installed lampas %s at %s\n' "$version" "${install_dir}/lampas"
