@@ -164,6 +164,7 @@ pub fn system_runtime_version() -> u32 {
 }
 
 fn runtime_candidates(
+    configured: Option<&Path>,
     captured_library: Option<&str>,
     captured_executable: Option<&str>,
 ) -> Vec<PathBuf> {
@@ -182,6 +183,9 @@ fn runtime_candidates(
         } else {
             push(path.join("D3D12Core.dll"));
         }
+    }
+    if let Some(path) = configured {
+        push(path.to_path_buf());
     }
     if let Ok(executable) = std::env::current_exe()
         && let Some(directory) = executable.parent()
@@ -225,7 +229,10 @@ pub fn select(
     if required <= system {
         return Ok(None);
     }
+    let configured = lampas_environment::configured_path(lampas_environment::Component::D3d12)
+        .map_err(|error| error.to_string())?;
     let candidates = runtime_candidates(
+        configured.as_deref(),
         capture.map(|runtime| runtime.library_path.as_str()),
         captured_executable,
     );
@@ -254,7 +261,7 @@ pub fn select(
         .collect::<Vec<_>>()
         .join(", ");
     Err(format!(
-        "Direct3D 12 capture requires runtime SDK version {required} (D3D12Core.dll), but the system runtime is version {system} and no compatible runtime was found in: {searched}; place a compatible D3D12Core.dll in a D3D12 folder beside lampas or set {RUNTIME_ENV}"
+        "Direct3D 12 capture requires runtime SDK version {required} (D3D12Core.dll), but the system runtime is version {system} and no compatible runtime was found in: {searched}; place a compatible D3D12Core.dll in a D3D12 folder beside lampas, run lampas init or set {RUNTIME_ENV}"
     ))
 }
 
@@ -278,7 +285,7 @@ mod tests {
 
     #[test]
     fn installed_runtime_directory_uses_expected_name() {
-        let candidates = runtime_candidates(None, None);
+        let candidates = runtime_candidates(None, None, None);
         let directory = std::env::current_exe()
             .unwrap()
             .parent()
@@ -286,6 +293,13 @@ mod tests {
             .join("D3D12")
             .join("D3D12Core.dll");
         assert!(candidates.contains(&directory));
+    }
+
+    #[test]
+    fn configured_runtime_is_searched_before_executable_directory() {
+        let configured = PathBuf::from("runtime").join("D3D12Core.dll");
+        let candidates = runtime_candidates(Some(&configured), None, None);
+        assert_eq!(candidates.first(), Some(&configured));
     }
 
     #[test]

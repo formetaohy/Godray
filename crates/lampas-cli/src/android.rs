@@ -49,8 +49,8 @@ pub struct AndroidCaptureArgs {
 }
 
 pub fn run(args: AndroidCaptureArgs) -> Result<AndroidCaptureOutcome, Error> {
-    let mut transport =
-        ProcessTransport::new(args.adb.clone().unwrap_or_else(|| PathBuf::from("adb")));
+    let executable = crate::adb::resolve_executable(args.adb.as_deref())?;
+    let mut transport = ProcessTransport::new(executable);
     run_with_transport(&mut transport, args)
 }
 

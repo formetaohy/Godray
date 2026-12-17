@@ -19,26 +19,32 @@ png = "0.18"
 rspirv = "0.13"
 rusty_dds = { version = "0.11.6", default-features = false, features = ["decode", "astc", "simd"] }
 semver = "1"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
 sha2 = "0.10"
 tar = "0.4"
 texture2ddecoder = "0.1.2"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
+toml = "1.2"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = "0.14"
 lampas-cli = { version = "0.1.0", path = "crates/lampas-cli" }
 lampas-capture = { version = "0.1.0", path = "crates/lampas-capture" }
 lampas-core = { version = "0.1.0", path = "crates/lampas-core" }
 lampas-control = { version = "0.1.0", path = "crates/lampas-control" }
-lampas-format = { version = "0.1.0", path = "crates/lampas-format" }
 lampas-direct3d = { version = "0.1.0", path = "crates/lampas-direct3d" }
+lampas-environment = { version = "0.1.0", path = "crates/lampas-environment" }
+lampas-format = { version = "0.1.0", path = "crates/lampas-format" }
 lampas-frame = { version = "0.1.0", path = "crates/lampas-frame" }
 lampas-image = { version = "0.1.0", path = "crates/lampas-image" }
-lampas-model = { version = "0.1.0", path = "crates/lampas-model" }
 lampas-metal = { version = "0.1.0", path = "crates/lampas-metal" }
+lampas-model = { version = "0.1.0", path = "crates/lampas-model" }
 lampas-multisample = { version = "0.1.0", path = "crates/lampas-multisample" }
 lampas-minimize = { version = "0.1.0", path = "crates/lampas-minimize" }
+lampas-provision = { version = "0.1.0", path = "crates/lampas-provision" }
 lampas-query = { version = "0.1.0", path = "crates/lampas-query" }
 lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
@@ -71,9 +77,11 @@ lampas-cli = { workspace = true }
 lampas-core = { workspace = true }
 lampas-control = { workspace = true }
 lampas-direct3d = { workspace = true }
+lampas-environment = { workspace = true }
 lampas-format = { workspace = true }
 lampas-frame = { workspace = true }
 lampas-model = { workspace = true }
+lampas-provision = { workspace = true }
 lampas-query = { workspace = true }
 lampas-replay = { workspace = true }
 lampas-shader = { workspace = true }

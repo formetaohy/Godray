@@ -19,6 +19,7 @@ mod direct3d_content;
 #[cfg(unix)]
 pub mod embed;
 pub mod format;
+mod init;
 mod launcher;
 mod metal;
 mod replay_target;
@@ -196,6 +197,10 @@ pub enum Error {
     #[error("{message}")]
     Remote { message: String, code: i32 },
     #[error("{0}")]
+    Environment(#[from] lampas_environment::Error),
+    #[error("{0}")]
+    Provision(#[from] lampas_provision::Error),
+    #[error("{0}")]
     Update(#[from] lampas_update::Error),
 }
 
@@ -366,6 +371,25 @@ pub enum CaptureApi {
     Vulkan,
     Direct3d,
     Metal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum InitComponent {
+    Adb,
+    Ndk,
+    D3d12,
+    Dxc,
+}
+
+impl From<InitComponent> for lampas_environment::Component {
+    fn from(value: InitComponent) -> Self {
+        match value {
+            InitComponent::Adb => Self::Adb,
+            InitComponent::Ndk => Self::Ndk,
+            InitComponent::D3d12 => Self::D3d12,
+            InitComponent::Dxc => Self::Dxc,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -989,6 +1013,16 @@ enum Command {
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    #[command(about = "Download and configure external environments Lampas depends on")]
+    Init {
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            help = "Environment to initialize; may be repeated or comma separated; defaults to every environment for this host"
+        )]
+        component: Option<Vec<InitComponent>>,
     },
     #[command(about = "Update lampas to the latest release")]
     Update,
@@ -1725,6 +1759,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             }
         }
         Command::Session { .. } => unreachable!("lampas session dispatches before execute"),
+        Command::Init { component } => init::run(component.as_deref())?,
         Command::Update => lampas_update::run()?,
     };
     Ok(output)

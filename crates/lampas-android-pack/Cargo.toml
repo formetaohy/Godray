@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+lampas-environment = { workspace = true }
+lampas-provision = { workspace = true }
 rcgen = "0.14"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 rust-apk = "2.0.0"

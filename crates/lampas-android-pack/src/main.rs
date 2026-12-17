@@ -112,9 +112,23 @@ fn resolve_ndk(explicit: Option<&Path>) -> Result<PathBuf, Box<dyn std::error::E
     if let Some(path) = explicit {
         return require_ndk(path);
     }
+    if let Some(root) = lampas_environment::directory() {
+        let configuration = lampas_environment::Configuration::load(&root)?;
+        if let Some(entry) = configuration.ndk
+            && entry.path.is_dir()
+        {
+            return require_ndk(&entry.path);
+        }
+    }
     for key in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
         if let Some(value) = env::var_os(key).filter(|value| !value.is_empty()) {
             return require_ndk(Path::new(&value));
+        }
+    }
+    if let Some(root) = lampas_environment::directory() {
+        let managed = lampas_environment::component_path(&root, lampas_environment::Component::Ndk);
+        if managed.is_dir() {
+            return require_ndk(&managed);
         }
     }
     for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
@@ -132,7 +146,10 @@ fn resolve_ndk(explicit: Option<&Path>) -> Result<PathBuf, Box<dyn std::error::E
             }
         }
     }
-    Err("set ANDROID_NDK_HOME, ANDROID_NDK_ROOT or ANDROID_HOME to an Android NDK".into())
+    let root = lampas_environment::required_directory()?;
+    let outcome =
+        lampas_provision::initialize_component(&root, lampas_environment::Component::Ndk)?;
+    require_ndk(&outcome.path)
 }
 
 fn require_ndk(path: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {

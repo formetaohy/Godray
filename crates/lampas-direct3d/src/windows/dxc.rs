@@ -163,9 +163,16 @@ fn sdk_candidates() -> Vec<PathBuf> {
 }
 
 fn load_create_instance() -> Result<usize, String> {
+    let configured = lampas_environment::configured_path(lampas_environment::Component::Dxc)
+        .map_err(|error| error.to_string())?;
     let mut module = unsafe { LoadLibraryW(PCWSTR(wide("dxcompiler.dll").as_ptr())) }.ok();
     if module.is_none() {
-        for candidate in windows_sdk_candidates().into_iter().chain(sdk_candidates()) {
+        let mut candidates = windows_sdk_candidates();
+        if let Some(path) = configured.filter(|path| path.is_file()) {
+            candidates.insert(0, path);
+        }
+        candidates.extend(sdk_candidates());
+        for candidate in candidates {
             module = load_library(&candidate);
             if module.is_some() {
                 break;
@@ -173,7 +180,7 @@ fn load_create_instance() -> Result<usize, String> {
         }
     }
     let module = module.ok_or_else(|| {
-        "Direct3D 12 DXIL shader trace requires dxcompiler.dll; install the Windows SDK or Vulkan SDK"
+        "Direct3D 12 DXIL shader trace requires dxcompiler.dll; run lampas init or install the Windows SDK or Vulkan SDK"
             .to_owned()
     })?;
     let entry = unsafe { GetProcAddress(module, PCSTR(c"DxcCreateInstance".as_ptr().cast())) }

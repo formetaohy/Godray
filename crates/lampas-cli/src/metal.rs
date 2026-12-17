@@ -988,6 +988,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         | Command::Android { .. }
         | Command::Layer { .. }
         | Command::Session { .. }
+        | Command::Init { .. }
         | Command::Update => Ok(None),
     }
 }

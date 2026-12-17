@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lampas_core::{CaptureEnvironment, OperatingSystem};
 
@@ -60,11 +60,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
         return Ok(None);
     }
     if recorded.os == OperatingSystem::Android {
-        let adb = target
-            .adb
-            .clone()
-            .or_else(|| std::env::var_os(crate::adb::ADB_ENV).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("adb"));
+        let adb = crate::adb::resolve_executable(target.adb.as_deref())?;
         let requested = target
             .device
             .clone()
@@ -87,6 +83,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use clap::Parser;

@@ -464,6 +464,9 @@ fn accepts_each_command_with_key_option_combinations() {
             "2",
         ],
         &["lampas", "update"],
+        &["lampas", "init"],
+        &["lampas", "init", "--component", "adb,ndk"],
+        &["lampas", "init", "--component", "adb", "--component", "dxc"],
         &[
             "lampas",
             "android",
@@ -566,6 +569,8 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
         &["lampas", "session", "attach"],
         &["lampas", "session", "run", "alpha"],
         &["lampas", "update", "extra"],
+        &["lampas", "init", "extra"],
+        &["lampas", "init", "--component", "bogus"],
         &["lampas", "android"],
         &["lampas", "android", "capture"],
     ];

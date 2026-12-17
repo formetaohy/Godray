@@ -8,6 +8,33 @@ use crate::Error;
 pub(crate) const ANDROID_DEVICE_ENV: &str = "LAMPAS_ANDROID_DEVICE";
 pub(crate) const ADB_ENV: &str = "LAMPAS_ADB";
 
+pub(crate) fn resolve_executable(explicit: Option<&Path>) -> Result<PathBuf, Error> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(value) = std::env::var_os(ADB_ENV).filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(value));
+    }
+    if let Some(path) = lampas_environment::configured_path(lampas_environment::Component::Adb)?
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    if let Some(root) = lampas_environment::directory() {
+        let managed = lampas_environment::component_path(&root, lampas_environment::Component::Adb);
+        if managed.is_file() {
+            return Ok(managed);
+        }
+    }
+    if let Some(path) = lampas_environment::find_executable("adb") {
+        return Ok(path);
+    }
+    let root = lampas_environment::required_directory()?;
+    let outcome =
+        lampas_provision::initialize_component(&root, lampas_environment::Component::Adb)?;
+    Ok(outcome.path)
+}
+
 pub(crate) struct AdbOutput {
     pub status: i32,
     pub stdout: Vec<u8>,
