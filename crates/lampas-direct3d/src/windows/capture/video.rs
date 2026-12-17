@@ -60,7 +60,7 @@ unsafe fn resolve_optional_resource_pair(raw: *mut c_void) -> (Option<ObjectId>,
         (None, std::ptr::null_mut())
     } else {
         let (id, inner) = unsafe { resolve_resource(raw) };
-        (Some(id), inner)
+        ((!id.is_none()).then_some(id), inner)
     }
 }
 
@@ -98,14 +98,8 @@ unsafe fn resolve_kind(
     if pointer.is_null() {
         abort_capture(&format!("Direct3D 12 {description} received a null object"));
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != kind {
-        abort_capture(&format!(
-            "Direct3D 12 {description} referenced an untracked {} object",
-            kind.name()
-        ));
-    }
-    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+    let resolution = lookup_resolution(pointer, kind, description);
+    (resolution.id(), resolution.inner())
 }
 
 unsafe fn resolve_optional_kind(
@@ -117,7 +111,7 @@ unsafe fn resolve_optional_kind(
         (None, std::ptr::null_mut())
     } else {
         let (id, inner) = unsafe { resolve_kind(pointer, kind, description) };
-        (Some(id), inner)
+        ((!id.is_none()).then_some(id), inner)
     }
 }
 
@@ -139,14 +133,12 @@ fn tracked_resource_id(pointer: *mut c_void) -> Result<Option<ObjectId>, String>
     if pointer.is_null() {
         return Ok(None);
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::Resource {
-        return Err(format!(
-            "Direct3D 12 video encoder referenced a {} instead of a resource",
-            wrapper.kind.name()
-        ));
+    let reference = ResourceRef::resolve(pointer, "video encoder");
+    if reference.foreign() {
+        foreign_mark();
+        return Ok(None);
     }
-    Ok(Some(ObjectId::from_raw(wrapper.object_id)))
+    Ok(reference.optional_id())
 }
 
 fn inner_pointer_for_model(id: Option<ObjectId>) -> Result<*mut c_void, String> {

@@ -51,6 +51,7 @@ fn branch_phi_cmp() {
     assert!(text.contains("define i32 @loop_fn"), "{text}");
     assert!(text.contains("phi i32"), "{text}");
     assert!(text.contains("icmp eq i32"), "{text}");
-    assert!(text.contains("3:"), "{text}");
-    assert!(text.contains("5:"), "{text}");
+    assert!(text.contains("bb0:"), "{text}");
+    assert!(text.contains("bb1:"), "{text}");
+    assert!(text.contains("bb2:"), "{text}");
 }

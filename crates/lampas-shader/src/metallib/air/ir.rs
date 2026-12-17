@@ -437,7 +437,6 @@ pub enum Instruction {
         callee: u32,
         args: Vec<u32>,
         varargs: Vec<u32>,
-        attributes: u64,
     },
     Resume {
         operand: u32,
@@ -513,7 +512,6 @@ pub enum Instruction {
         callee: u32,
         args: Vec<u32>,
         varargs: Vec<u32>,
-        attributes: u64,
     },
     CallBr {
         calling_convention: u64,
@@ -522,7 +520,6 @@ pub enum Instruction {
         function_ty: u32,
         callee: u32,
         args: Vec<u32>,
-        attributes: u64,
     },
     VaArg {
         list: u32,
@@ -582,97 +579,6 @@ impl Instruction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct RangeEndpoint {
-    pub limbs: Vec<u64>,
-}
-
-impl RangeEndpoint {
-    pub fn signed_text(&self, width: u32) -> String {
-        if width == 0 {
-            return "0".to_owned();
-        }
-        if width <= 64 {
-            let low = self.limbs.first().copied().unwrap_or(0);
-            if width == 64 {
-                return format!("{}", low as i64);
-            }
-            let mask = (1u64 << width) - 1;
-            let raw = low & mask;
-            let signbit = 1u64 << (width - 1);
-            let signed = if raw & signbit != 0 {
-                (raw as i64).wrapping_sub(1i64 << width)
-            } else {
-                raw as i64
-            };
-            return format!("{signed}");
-        }
-        let mut value: i128 = 0;
-        for (index, limb) in self.limbs.iter().take(2).enumerate() {
-            value |= (*limb as i128) << (index * 64);
-        }
-        if width < 128 {
-            let mask: u128 = (1u128 << width) - 1;
-            let raw = (value as u128) & mask;
-            let signbit = 1u128 << (width - 1);
-            if raw & signbit != 0 {
-                value = (raw as i128) - (1i128 << width);
-            } else {
-                value = raw as i128;
-            }
-        }
-        format!("{value}")
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Attribute {
-    Known {
-        kind: u64,
-    },
-    KnownInt {
-        kind: u64,
-        value: u64,
-    },
-    Typed {
-        kind: u64,
-        ty: Option<u32>,
-    },
-    ConstantRange {
-        kind: u64,
-        width: u32,
-        lower: RangeEndpoint,
-        upper: RangeEndpoint,
-    },
-    ConstantRangeList {
-        kind: u64,
-        width: u32,
-        ranges: Vec<(RangeEndpoint, RangeEndpoint)>,
-    },
-    Text(String),
-    TextValue(String, String),
-}
-
-impl Attribute {
-    pub fn sort_key(&self) -> (u64, String) {
-        match self {
-            Attribute::Known { kind } => (*kind, String::new()),
-            Attribute::KnownInt { kind, .. } => (*kind, String::new()),
-            Attribute::Typed { kind, .. } => (*kind, String::new()),
-            Attribute::ConstantRange { kind, .. } => (*kind, String::new()),
-            Attribute::ConstantRangeList { kind, .. } => (*kind, String::new()),
-            Attribute::Text(key) => (u64::MAX, key.clone()),
-            Attribute::TextValue(key, _) => (u64::MAX, key.clone()),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AttributeGroup {
-    pub param_index: u64,
-    pub attributes: Vec<Attribute>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Module {
     pub types: Vec<Type>,
@@ -690,7 +596,6 @@ pub struct Module {
     pub named_metadata: Vec<(String, Vec<u64>)>,
     pub functions: Vec<FunctionBody>,
     pub attribute_lists: Vec<Vec<u64>>,
-    pub attribute_groups: std::collections::HashMap<u64, AttributeGroup>,
     pub version: u64,
 }
 

@@ -3,10 +3,6 @@ use super::ir::*;
 pub struct Printer<'a> {
     module: &'a Module,
     out: String,
-    block_labels: Vec<Option<String>>,
-    block_slots: Vec<Option<u32>>,
-    value_slots: std::collections::HashMap<u32, String>,
-    value_names: std::collections::HashMap<u32, String>,
 }
 
 fn escape_name(name: &str) -> String {
@@ -155,21 +151,7 @@ impl<'a> Printer<'a> {
         Printer {
             module,
             out: String::new(),
-            block_labels: Vec::new(),
-            block_slots: Vec::new(),
-            value_slots: std::collections::HashMap::new(),
-            value_names: std::collections::HashMap::new(),
         }
-    }
-
-    fn label(&self, index: u32) -> String {
-        if let Some(Some(label)) = self.block_labels.get(index as usize) {
-            return label.clone();
-        }
-        if let Some(Some(slot)) = self.block_slots.get(index as usize) {
-            return slot.to_string();
-        }
-        format!("bb{index}")
     }
 
     fn global_ref(&self, id: u32) -> Option<&GlobalValue> {
@@ -386,59 +368,30 @@ impl<'a> Printer<'a> {
         ) {
             return self.constant(id, depth + 1);
         }
-        if let Some(named) = self.value_names.get(&id) {
-            return format!("%{}", escape_name(named));
-        }
-        if let Some(slotted) = self.value_slots.get(&id) {
-            return format!("%{slotted}");
-        }
         format!("%{id}")
     }
 
-    fn flags_text(&self, kind: &BinopKind, flags: u64) -> String {
-        match kind {
-            BinopKind::FAdd
-            | BinopKind::FSub
-            | BinopKind::FMul
-            | BinopKind::FDiv
-            | BinopKind::FRem => fastmath_text(flags).trim_end().to_owned(),
-            BinopKind::Udiv | BinopKind::Sdiv | BinopKind::Lshr | BinopKind::Ashr => {
-                if flags & 1 != 0 {
-                    "exact".to_owned()
-                } else {
-                    String::new()
-                }
-            }
-            BinopKind::Or => {
-                if flags & 1 != 0 {
-                    "disjoint".to_owned()
-                } else {
-                    String::new()
-                }
-            }
-            _ => {
-                let mut parts = Vec::new();
-                if flags & 1 != 0 {
-                    parts.push("nuw");
-                }
-                if flags & 2 != 0 {
-                    parts.push("nsw");
-                }
-                parts.join(" ")
-            }
+    fn flags_text(&self, flags: u64) -> String {
+        let mut parts = Vec::new();
+        if flags & 0x8000 != 0 {
+            parts.push("nuw");
         }
+        if flags & 0x4000 != 0 {
+            parts.push("nsw");
+        }
+        if flags & 0x2000 != 0 {
+            parts.push("exact");
+        }
+        if flags & 0x800 != 0 {
+            parts.push("fast");
+        }
+        parts.join(" ")
     }
 
     fn render_instruction(&self, instruction: &Instruction, value: Option<u32>) -> String {
         let mut out = String::new();
         if let Some(id) = value {
-            let rendered = self
-                .value_names
-                .get(&id)
-                .map(|name| escape_name(name))
-                .or_else(|| self.value_slots.get(&id).cloned())
-                .unwrap_or_else(|| id.to_string());
-            out.push_str(&format!("%{rendered} = "));
+            out.push_str(&format!("%{id} = "));
         }
         let types = &self.module.types;
         match instruction {
@@ -448,7 +401,7 @@ impl<'a> Printer<'a> {
                 result_type,
                 operands,
             } => {
-                let flag_text = self.flags_text(kind, *flags);
+                let flag_text = self.flags_text(*flags);
                 out.push_str(binop_name(kind));
                 if !flag_text.is_empty() {
                     out.push(' ');
@@ -600,14 +553,14 @@ impl<'a> Printer<'a> {
             },
             Instruction::Br { targets, condition } => match condition {
                 None => out.push_str(&format!(
-                    "br label %{}",
-                    self.label(targets.first().copied().unwrap_or(0))
+                    "br label %bb{}",
+                    targets.first().copied().unwrap_or(0)
                 )),
                 Some(cond) => out.push_str(&format!(
-                    "br i1 {}, label %{}, label %{}",
+                    "br i1 {}, label %bb{}, label %bb{}",
                     self.operand_ref(*cond, 0),
-                    self.label(targets.first().copied().unwrap_or(0)),
-                    self.label(targets.get(1).copied().unwrap_or(0)),
+                    targets.first().copied().unwrap_or(0),
+                    targets.get(1).copied().unwrap_or(0),
                 )),
             },
             Instruction::Switch {
@@ -616,15 +569,14 @@ impl<'a> Printer<'a> {
                 cases,
             } => {
                 out.push_str(&format!(
-                    "switch {}, label %{} [",
+                    "switch {}, label %bb{} [",
                     self.typed_operand(*condition, 0),
-                    self.label(*default)
+                    default
                 ));
                 for (case, target) in cases {
                     out.push_str(&format!(
-                        "\n    {} label %{}",
-                        self.typed_operand(*case, 0),
-                        self.label(*target)
+                        "\n    {} label %{target}",
+                        self.typed_operand(*case, 0)
                     ));
                 }
                 out.push_str("\n  ]");
@@ -632,7 +584,7 @@ impl<'a> Printer<'a> {
             Instruction::IndirectBr { address, targets } => {
                 let labels: Vec<String> = targets
                     .iter()
-                    .map(|target| format!("label %{}", self.label(*target)))
+                    .map(|target| format!("label %bb{target}"))
                     .collect();
                 out.push_str(&format!(
                     "indirectbr {}, [{}]",
@@ -646,17 +598,12 @@ impl<'a> Printer<'a> {
                 callee,
                 args,
                 function_ty,
-                attributes,
-                calling_convention,
                 ..
             } => {
                 out.push_str("invoke ");
-                out.push_str(calling_convention_text(*calling_convention));
-                self.render_call(&mut out, *function_ty, *callee, args, *attributes);
+                self.render_call(&mut out, *function_ty, *callee, args);
                 out.push_str(&format!(
-                    "\n          to label %{} unwind label %{}",
-                    self.label(*normal),
-                    self.label(*unwind)
+                    "\n          to label %bb{normal} unwind label %bb{unwind}"
                 ));
             }
             Instruction::Resume { operand } => {
@@ -672,11 +619,7 @@ impl<'a> Printer<'a> {
                 let parts: Vec<String> = incoming
                     .iter()
                     .map(|(value, block)| {
-                        format!(
-                            "[ {}, %{} ]",
-                            self.operand_ref(*value, 0),
-                            self.label(*block)
-                        )
+                        format!("[ {}, %bb{} ]", self.operand_ref(*value, 0), block)
                     })
                     .collect();
                 out.push_str(&parts.join(", "));
@@ -801,8 +744,6 @@ impl<'a> Printer<'a> {
                 callee,
                 args,
                 function_ty,
-                attributes,
-                calling_convention,
                 ..
             } => {
                 let tail = match tail_kind {
@@ -811,10 +752,9 @@ impl<'a> Printer<'a> {
                     3 => "notail ",
                     _ => "",
                 };
-                let cc = calling_convention_text(*calling_convention);
-                let fmf = fastmath_text(*fast_math);
-                out.push_str(&format!("{tail}call {cc}{fmf}"));
-                self.render_call(&mut out, *function_ty, *callee, args, *attributes);
+                let fmf = if *fast_math != 0 { "fast " } else { "" };
+                out.push_str(&format!("{tail}call {fmf}"));
+                self.render_call(&mut out, *function_ty, *callee, args);
             }
             Instruction::CallBr {
                 default_dest,
@@ -822,21 +762,14 @@ impl<'a> Printer<'a> {
                 callee,
                 args,
                 function_ty,
-                calling_convention,
                 ..
             } => {
+                out.push_str("callbr ");
+                self.render_call(&mut out, *function_ty, *callee, args);
+                let labels: Vec<String> =
+                    indirect.iter().map(|bb| format!("label %bb{bb}")).collect();
                 out.push_str(&format!(
-                    "callbr {}",
-                    calling_convention_text(*calling_convention)
-                ));
-                self.render_call(&mut out, *function_ty, *callee, args, 0);
-                let labels: Vec<String> = indirect
-                    .iter()
-                    .map(|bb| format!("label %{}", self.label(*bb)))
-                    .collect();
-                out.push_str(&format!(
-                    "\n          to label %{} [{}]",
-                    self.label(*default_dest),
+                    "\n          to label %bb{default_dest} [{}]",
                     labels.join(", ")
                 ));
             }
@@ -867,17 +800,14 @@ impl<'a> Printer<'a> {
             Instruction::CleanupRet { pad, unwind } => {
                 out.push_str(&format!("cleanupret from {}", self.operand_ref(*pad, 0)));
                 match unwind {
-                    Some(target) => {
-                        out.push_str(&format!(" unwind label %{}", self.label(*target)));
-                    }
+                    Some(target) => out.push_str(&format!(" unwind label %{target}")),
                     None => out.push_str(" unwind to caller"),
                 }
             }
             Instruction::CatchRet { pad, target } => {
                 out.push_str(&format!(
-                    "catchret from {} to label %{}",
-                    self.operand_ref(*pad, 0),
-                    self.label(*target)
+                    "catchret from {} to label %bb{target}",
+                    self.operand_ref(*pad, 0)
                 ));
             }
             Instruction::CatchSwitch {
@@ -885,19 +815,15 @@ impl<'a> Printer<'a> {
                 handlers,
                 unwind,
             } => {
-                let labels: Vec<String> = handlers
-                    .iter()
-                    .map(|bb| format!("label %{}", self.label(*bb)))
-                    .collect();
+                let labels: Vec<String> =
+                    handlers.iter().map(|bb| format!("label %bb{bb}")).collect();
                 out.push_str(&format!(
                     "catchswitch within {} [{}]",
                     self.operand_ref(*parent, 0),
                     labels.join(", ")
                 ));
                 match unwind {
-                    Some(target) => {
-                        out.push_str(&format!(" unwind label %{}", self.label(*target)));
-                    }
+                    Some(target) => out.push_str(&format!(" unwind label %{target}")),
                     None => out.push_str(" unwind to caller"),
                 }
             }
@@ -931,23 +857,7 @@ impl<'a> Printer<'a> {
         out
     }
 
-    fn render_call(
-        &self,
-        out: &mut String,
-        function_ty: u32,
-        callee: u32,
-        args: &[u32],
-        attributes: u64,
-    ) {
-        let (function_parts, return_parts, param_attrs) = if attributes > 0 {
-            self.split_attributes(attributes - 1)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        if !return_parts.is_empty() {
-            out.push_str(&return_parts.join(" "));
-            out.push(' ');
-        }
+    fn render_call(&self, out: &mut String, function_ty: u32, callee: u32, args: &[u32]) {
         let result_ty = match self.module.types.get(function_ty as usize) {
             Some(Type::Function { result, .. }) => *result,
             _ => 0,
@@ -957,35 +867,8 @@ impl<'a> Printer<'a> {
             type_name(&self.module.types, result_ty),
             self.operand_ref(callee, 0)
         ));
-        let parts: Vec<String> = args
-            .iter()
-            .enumerate()
-            .map(|(index, arg)| {
-                let base = self.typed_operand(*arg, 0);
-                let ty = self
-                    .module
-                    .value_types
-                    .get(*arg as usize)
-                    .copied()
-                    .unwrap_or(0);
-                let value = self.operand_ref(*arg, 0);
-                match param_attrs.get(index) {
-                    Some(parts) if !parts.is_empty() => {
-                        format!(
-                            "{} {} {}",
-                            type_name(&self.module.types, ty),
-                            parts.join(" "),
-                            value
-                        )
-                    }
-                    _ => base,
-                }
-            })
-            .collect();
+        let parts: Vec<String> = args.iter().map(|arg| self.typed_operand(*arg, 0)).collect();
         out.push_str(&format!("({})", parts.join(", ")));
-        if attributes > 0 && !function_parts.is_empty() {
-            out.push_str(&format!(" #{}", attributes - 1));
-        }
     }
 
     pub fn module_text(mut self) -> String {
@@ -1047,7 +930,6 @@ impl<'a> Printer<'a> {
                 self.render_function_declare(global);
             }
         }
-        self.render_attribute_lists();
         self.render_metadata();
         self.out
     }
@@ -1089,39 +971,15 @@ impl<'a> Printer<'a> {
         else {
             return;
         };
-        let (function_parts, return_parts, param_attrs) = if global.attributes > 0 {
-            self.split_attributes(global.attributes - 1)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
         let mut signature: Vec<String> = params
             .iter()
-            .enumerate()
-            .map(|(index, param)| {
-                let base = type_name(&module.types, *param);
-                match param_attrs.get(index) {
-                    Some(parts) if !parts.is_empty() => format!("{base} {}", parts.join(" ")),
-                    _ => base,
-                }
-            })
+            .map(|param| type_name(&module.types, *param))
             .collect();
         if *vararg {
             signature.push("...".to_owned());
         }
-        let attrs = if global.attributes > 0 && !function_parts.is_empty() {
-            format!(" #{}", global.attributes - 1)
-        } else {
-            String::new()
-        };
-        let ret_attrs = if return_parts.is_empty() {
-            String::new()
-        } else {
-            format!("{} ", return_parts.join(" "))
-        };
         self.out.push_str(&format!(
-            "declare {}{}{} @{}({}){attrs}\n\n",
-            calling_convention_text(global.calling_convention),
-            ret_attrs,
+            "declare {} @{}({})\n\n",
             type_name(&module.types, *result),
             escape_name(&global.name),
             signature.join(", ")
@@ -1138,11 +996,6 @@ impl<'a> Printer<'a> {
         else {
             return;
         };
-        let (function_parts, return_parts, param_attrs) = if global.attributes > 0 {
-            self.split_attributes(global.attributes - 1)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
         let mut signature: Vec<String> = params
             .iter()
             .enumerate()
@@ -1153,157 +1006,45 @@ impl<'a> Printer<'a> {
                     .iter()
                     .find(|(id, _)| *id == arg_slot)
                     .map(|(_, name)| escape_name(name));
-                let base = type_name(&module.types, *param);
-                let attrs_text = match param_attrs.get(index) {
-                    Some(parts) if !parts.is_empty() => format!(" {}", parts.join(" ")),
-                    _ => String::new(),
-                };
                 match name {
-                    Some(name) => format!("{base}{attrs_text} %{name}"),
-                    None => format!("{base}{attrs_text} %{arg_slot}"),
+                    Some(name) => format!("{} %{name}", type_name(&module.types, *param)),
+                    None => format!("{} %{arg_slot}", type_name(&module.types, *param)),
                 }
             })
             .collect();
         if *vararg {
             signature.push("...".to_owned());
         }
-        let attrs = if global.attributes > 0 && !function_parts.is_empty() {
-            format!(" #{}", global.attributes - 1)
-        } else {
-            String::new()
-        };
-        let ret_attrs = if return_parts.is_empty() {
-            String::new()
-        } else {
-            format!("{} ", return_parts.join(" "))
-        };
         self.out.push_str(&format!(
-            "define {}{}{} @{}({}){attrs} {{\n",
-            calling_convention_text(global.calling_convention),
-            ret_attrs,
+            "define {} @{}({}) {{\n",
             type_name(&module.types, *result),
             escape_name(&global.name),
             signature.join(", ")
         ));
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0usize;
-        for (position, instruction) in body.instructions.iter().enumerate() {
-            if instruction.is_terminator() {
-                ranges.push((start, position + 1));
-                start = position + 1;
-            }
-        }
-        if start < body.instructions.len() {
-            ranges.push((start, body.instructions.len()));
-        }
-        let mut counter = 0u32;
-        let mut slots: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-        for index in 0..params.len() {
-            let slot = body.first_local + index as u32;
-            if body.value_names.iter().any(|(id, _)| *id == slot) {
-                continue;
-            }
-            slots.insert(slot, counter.to_string());
-            counter += 1;
-        }
-        let named = |index: u32| {
-            body.block_names
-                .iter()
-                .find(|(id, _)| *id == index)
-                .map(|(_, name)| escape_name(name))
-        };
-        let mut labels: Vec<Option<String>> = Vec::with_capacity(ranges.len());
-        let mut slots_map: Vec<Option<u32>> = Vec::with_capacity(ranges.len());
-        for (index, (first, last)) in ranges.iter().enumerate() {
-            match named(index as u32) {
-                Some(name) => {
-                    labels.push(Some(name));
-                    slots_map.push(None);
-                }
-                None => {
-                    slots_map.push(Some(counter));
-                    if index == 0 {
-                        labels.push(None);
-                    } else {
-                        labels.push(Some(counter.to_string()));
-                    }
-                    counter += 1;
-                }
-            }
-            for position in *first..*last {
-                let value = body.instruction_values.get(position).copied().flatten();
-                if let Some(id) = value {
-                    if body.value_names.iter().any(|(named_id, _)| *named_id == id) {
-                        continue;
-                    }
-                    slots.insert(id, counter.to_string());
-                    counter += 1;
-                }
-            }
-        }
-        self.value_names = body
-            .value_names
-            .iter()
-            .map(|(id, name)| (*id, name.clone()))
-            .collect();
-        self.value_slots = slots;
-        self.block_labels = labels;
-        self.block_slots = slots_map;
-        let entry_label = self.block_labels.first().cloned().flatten();
-        if let Some(entry_label) = entry_label {
-            self.out.push_str(&format!("{entry_label}:\n"));
-        }
         let mut block_index = 0u32;
+        let entry_label = body
+            .block_names
+            .iter()
+            .find(|(id, _)| *id == 0)
+            .map(|(_, name)| escape_name(name))
+            .unwrap_or_else(|| "bb0".to_owned());
+        self.out.push_str(&format!("{entry_label}:\n"));
         for (position, instruction) in body.instructions.iter().enumerate() {
             let value = body.instruction_values.get(position).copied().flatten();
             let line = self.render_instruction(instruction, value);
             self.out.push_str(&format!("  {line}\n"));
             if instruction.is_terminator() && position + 1 < body.instructions.len() {
                 block_index += 1;
-                if let Some(label) = self
-                    .block_labels
-                    .get(block_index as usize)
-                    .cloned()
-                    .flatten()
-                {
-                    self.out.push_str(&format!("{label}:\n"));
-                }
+                let label = body
+                    .block_names
+                    .iter()
+                    .find(|(id, _)| *id == block_index)
+                    .map(|(_, name)| escape_name(name))
+                    .unwrap_or_else(|| format!("bb{block_index}"));
+                self.out.push_str(&format!("{label}:\n"));
             }
         }
-        self.block_labels = Vec::new();
-        self.block_slots = Vec::new();
-        self.value_slots = std::collections::HashMap::new();
-        self.value_names = std::collections::HashMap::new();
         self.out.push_str("}\n\n");
-    }
-
-    fn render_attribute_lists(&mut self) {
-        let mut printed = false;
-        for index in 0..self.module.attribute_lists.len() {
-            let mut function_parts: Vec<String> = Vec::new();
-            let Some(groups) = self.module.attribute_lists.get(index).cloned() else {
-                continue;
-            };
-            for group_id in groups {
-                let Some(group) = self.module.attribute_groups.get(&group_id) else {
-                    continue;
-                };
-                if group.param_index == 0xffff_ffff {
-                    function_parts.extend(self.group_text(group, true));
-                }
-            }
-            if function_parts.is_empty() {
-                continue;
-            }
-            self.out.push_str(&format!(
-                "attributes #{index} = {{ {} }}\n",
-                function_parts.join(" ")
-            ));
-            printed = true;
-        }
-        if printed {
-            self.out.push('\n');
-        }
     }
 
     fn render_metadata(&mut self) {
@@ -1373,563 +1114,6 @@ pub fn align_decode(encoded: u64) -> u64 {
         return 0;
     }
     1u64 << (encoded - 1)
-}
-
-fn calling_convention_text(encoded: u64) -> &'static str {
-    match encoded {
-        8 => "fastcc ",
-        9 => "coldcc ",
-        13 => "cc 13 ",
-        14 => "preserve_mostcc ",
-        15 => "preserve_allcc ",
-        16 => "swiftcc ",
-        17 => "cxx_fast_tlscc ",
-        18 => "tailcc ",
-        19 => "cfguard_checkcc ",
-        20 => "swifttailcc ",
-        64 => "x86_stdcallcc ",
-        65 => "x86_fastcallcc ",
-        66 => "arm_apcscc ",
-        67 => "arm_aapcscc ",
-        68 => "arm_aapcs_vfpcc ",
-        other if other != 0 => "cc ? ",
-        _ => "",
-    }
-}
-
-fn fastmath_text(flags: u64) -> String {
-    if flags == 0 {
-        return String::new();
-    }
-    if flags & 0xfe == 0xfe {
-        return "fast ".to_owned();
-    }
-    let mut parts = Vec::new();
-    if flags & (1 << 1) != 0 {
-        parts.push("nnan");
-    }
-    if flags & (1 << 2) != 0 {
-        parts.push("ninf");
-    }
-    if flags & (1 << 3) != 0 {
-        parts.push("nsz");
-    }
-    if flags & (1 << 4) != 0 {
-        parts.push("arcp");
-    }
-    if flags & (1 << 5) != 0 {
-        parts.push("contract");
-    }
-    if flags & (1 << 6) != 0 {
-        parts.push("afn");
-    }
-    if flags & (1 << 7) != 0 {
-        parts.push("reassoc");
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!("{} ", parts.join(" "))
-}
-
-fn attribute_kind_name(kind: u64) -> &'static str {
-    match kind {
-        1 => "align",
-        2 => "alwaysinline",
-        3 => "byval",
-        4 => "inlinehint",
-        5 => "inreg",
-        6 => "minsize",
-        7 => "naked",
-        8 => "nest",
-        9 => "noalias",
-        10 => "nobuiltin",
-        11 => "nocapture",
-        12 => "noduplicate",
-        13 => "noimplicitfloat",
-        14 => "noinline",
-        15 => "nonlazybind",
-        16 => "noredzone",
-        17 => "noreturn",
-        18 => "nounwind",
-        19 => "optsize",
-        20 => "readnone",
-        21 => "readonly",
-        22 => "returned",
-        23 => "returns_twice",
-        24 => "signext",
-        25 => "alignstack",
-        26 => "ssp",
-        27 => "sspreq",
-        28 => "sspstrong",
-        29 => "sret",
-        30 => "sanitize_address",
-        31 => "sanitize_thread",
-        32 => "sanitize_memory",
-        33 => "uwtable",
-        34 => "zeroext",
-        35 => "builtin",
-        36 => "cold",
-        37 => "optnone",
-        38 => "inalloca",
-        39 => "nonnull",
-        40 => "jumptable",
-        41 => "dereferenceable",
-        42 => "dereferenceable_or_null",
-        43 => "convergent",
-        44 => "safestack",
-        45 => "argmemonly",
-        46 => "swiftself",
-        47 => "swifterror",
-        48 => "norecurse",
-        49 => "inaccessiblememonly",
-        50 => "inaccessiblemem_or_argmemonly",
-        51 => "allocsize",
-        52 => "writeonly",
-        53 => "speculatable",
-        54 => "strictfp",
-        55 => "sanitize_hwaddress",
-        56 => "nocf_check",
-        57 => "optforfuzzing",
-        58 => "shadowcallstack",
-        59 => "speculative_load_hardening",
-        60 => "immarg",
-        61 => "willreturn",
-        62 => "nofree",
-        63 => "nosync",
-        64 => "sanitize_memtag",
-        65 => "preallocated",
-        66 => "nomerge",
-        67 => "null_pointer_is_valid",
-        68 => "noundef",
-        69 => "byref",
-        70 => "mustprogress",
-        71 => "nocallback",
-        72 => "hot",
-        73 => "noprofile",
-        74 => "vscale_range",
-        75 => "swiftasync",
-        76 => "no_sanitize_coverage",
-        77 => "elementtype",
-        78 => "disable_sanitizer_instrumentation",
-        79 => "no_sanitize_bounds",
-        80 => "allocalign",
-        81 => "allocptr",
-        82 => "allockind",
-        83 => "presplitcoroutine",
-        84 => "fn_ret_thunk_extern",
-        85 => "skipprofile",
-        86 => "memory",
-        87 => "nofpclass",
-        88 => "optimizefordebugging",
-        89 => "writable",
-        90 => "coro_only_destroy_when_complete",
-        91 => "dead_on_unwind",
-        92 => "range",
-        93 => "sanitize_numerical_stability",
-        94 => "initializes",
-        95 => "hybrid_patchable",
-        96 => "sanitize_realtime",
-        97 => "sanitize_realtime_blocking",
-        98 => "coro_elide_safe",
-        99 => "noext",
-        100 => "nodivergencesource",
-        101 => "sanitize_type",
-        102 => "captures",
-        103 => "dead_on_return",
-        104 => "sanitize_alloc_token",
-        105 => "nocreateundeforpoison",
-        106 => "denormal_fpenv",
-        107 => "nooutline",
-        108 => "flatten",
-        109 => "noipa",
-        110 => "nofreeobj",
-        111 => "sanitize_concurrency",
-        112 => "likely_module_local",
-        113 => "alwaysuniform",
-        _ => "attrkind?",
-    }
-}
-
-fn capture_components_text(bits: u32) -> String {
-    if bits == 0 {
-        return "none".to_owned();
-    }
-    let mut parts = Vec::new();
-    let address_null_only = bits & 3 == 1;
-    let address = bits & 2 != 0;
-    let read_provenance_only = bits & 0xc == 4;
-    let full_provenance = bits & 0xc == 0xc;
-    if address_null_only {
-        parts.push("address_is_null");
-    } else if address {
-        parts.push("address");
-    }
-    if read_provenance_only {
-        parts.push("read_provenance");
-    } else if full_provenance {
-        parts.push("provenance");
-    }
-    if parts.is_empty() {
-        "none".to_owned()
-    } else {
-        parts.join(", ")
-    }
-}
-
-fn captures_text(value: u64) -> String {
-    let other = ((value >> 4) & 0xf) as u32;
-    let ret = (value & 0xf) as u32;
-    let other_text = capture_components_text(other);
-    if other == ret {
-        return other_text;
-    }
-    let mut parts = Vec::new();
-    if other != 0 {
-        parts.push(other_text);
-    }
-    parts.push(format!("ret: {}", capture_components_text(ret)));
-    parts.join(", ")
-}
-
-fn denormal_mode_text(bits: u32) -> String {
-    let output = bits & 0x3;
-    let input = (bits >> 2) & 0x3;
-    let name = |mode: u32| match mode {
-        0 => "ieee",
-        1 => "preservesign",
-        2 => "positivezero",
-        _ => "dynamic",
-    };
-    if input == output {
-        name(output).to_owned()
-    } else {
-        format!("{}|{}", name(output), name(input))
-    }
-}
-
-fn denormal_fpenv_text(value: u64) -> String {
-    let default_mode = (value & 0xf) as u32;
-    let f32_mode = ((value >> 4) & 0xf) as u32;
-    if default_mode == f32_mode {
-        return denormal_mode_text(default_mode);
-    }
-    let ieee = 0u32;
-    if default_mode == ieee {
-        format!("float: {}", denormal_mode_text(f32_mode))
-    } else {
-        format!(
-            "{}, float: {}",
-            denormal_mode_text(default_mode),
-            denormal_mode_text(f32_mode)
-        )
-    }
-}
-
-fn nofpclass_text(value: u64) -> String {
-    if value == 0 {
-        return "none".to_owned();
-    }
-    const NAMES: [(u64, &str); 16] = [
-        (0x3ff, "all"),
-        (0x3, "nan"),
-        (0x1, "snan"),
-        (0x2, "qnan"),
-        (0xc, "inf"),
-        (0x4, "ninf"),
-        (0x8, "pinf"),
-        (0x30, "zero"),
-        (0x10, "nzero"),
-        (0x20, "pzero"),
-        (0xc0, "sub"),
-        (0x40, "nsub"),
-        (0x80, "psub"),
-        (0x300, "norm"),
-        (0x100, "nnorm"),
-        (0x200, "pnorm"),
-    ];
-    let mut remaining = value;
-    let mut parts = Vec::new();
-    for (bits, name) in NAMES {
-        if remaining & bits == bits {
-            parts.push(name);
-            remaining &= !bits;
-        }
-    }
-    if remaining != 0 {
-        parts.push("fc?");
-    }
-    parts.join(" ")
-}
-
-fn modref_text(bits: u64) -> &'static str {
-    match bits & 0b11 {
-        0b01 => "read",
-        0b10 => "write",
-        0b11 => "readwrite",
-        _ => "none",
-    }
-}
-
-fn memory_text(value: u64) -> String {
-    let version = value >> 56;
-    let mut data = value & 0x00ff_ffff_ffff_ffff;
-    if version == 0 {
-        let argmem = data & 0b11;
-        let inaccessiblemem = (data >> 2) & 0b11;
-        let othermem = (data >> 4) & 0b11;
-        data = argmem | (inaccessiblemem << 2) | (othermem << 4) | (othermem << 6);
-    }
-    let location_bits = |loc: u64| (data >> (loc * 2)) & 0b11;
-    let mut effects = [0u64; 6];
-    for loc in 0..6u64 {
-        effects[loc as usize] = location_bits(loc);
-    }
-    let union = effects.iter().fold(0u64, |acc, bits| acc | bits);
-    let total_read = union & 1 != 0;
-    let total_write = union & 2 != 0;
-    let combined = u64::from(total_read) | u64::from(total_write) << 1;
-    let other = effects[3];
-    let mut parts = Vec::new();
-    if other != 0 || combined == other {
-        parts.push(modref_text(other).to_owned());
-    }
-    let push_loc = |parts: &mut Vec<String>, prefix: &str, bits: u64| {
-        if bits != other {
-            parts.push(format!("{prefix}: {}", modref_text(bits)));
-        }
-    };
-    push_loc(&mut parts, "argmem", effects[0]);
-    push_loc(&mut parts, "inaccessiblemem", effects[1]);
-    push_loc(&mut parts, "errnomem", effects[2]);
-    let target_same = effects[4] == effects[5];
-    if target_same {
-        push_loc(&mut parts, "target_mem", effects[4]);
-    } else {
-        push_loc(&mut parts, "target_mem0", effects[4]);
-        push_loc(&mut parts, "target_mem1", effects[5]);
-    }
-    if parts.is_empty() {
-        parts.push("none".to_owned());
-    }
-    parts.join(", ")
-}
-
-fn attribute_int_text(kind: u64, value: u64) -> String {
-    match kind {
-        1 => format!("{value}"),
-        25 => format!("{value}"),
-        33 => {
-            if value == 1 {
-                "(sync)".to_owned()
-            } else {
-                String::new()
-            }
-        }
-        51 => {
-            let num = value & 0xffff_ffff;
-            let elem = value >> 32;
-            if num == u64::from(u32::MAX) {
-                format!("{elem}")
-            } else {
-                format!("{elem},{num}")
-            }
-        }
-        74 => {
-            let max = value & 0xffff_ffff;
-            let min = value >> 32;
-            format!("{min},{max}")
-        }
-        82 => {
-            let mut parts = Vec::new();
-            if value & 1 != 0 {
-                parts.push("alloc");
-            }
-            if value & 2 != 0 {
-                parts.push("realloc");
-            }
-            if value & 4 != 0 {
-                parts.push("free");
-            }
-            if value & 8 != 0 {
-                parts.push("uninitialized");
-            }
-            if value & 16 != 0 {
-                parts.push("zeroed");
-            }
-            if value & 32 != 0 {
-                parts.push("aligned");
-            }
-            format!("\"{}\"", parts.join(","))
-        }
-        86 => memory_text(value),
-        106 => denormal_fpenv_text(value),
-        102 => captures_text(value),
-        87 => nofpclass_text(value),
-        103 => {
-            if value == u64::MAX {
-                String::new()
-            } else {
-                format!("{value}")
-            }
-        }
-        _ => format!("{value}"),
-    }
-}
-
-fn escape_attribute_string(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if (0x20..0x7f).contains(&byte) && byte != b'"' && byte != b'\\' {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("\\{byte:02X}"));
-        }
-    }
-    out
-}
-
-fn attribute_text(attribute: &Attribute, types: &[Type], in_attr_group: bool) -> String {
-    match attribute {
-        Attribute::Known { kind } => attribute_kind_name(*kind).to_owned(),
-        Attribute::KnownInt { kind, value } => {
-            let inner = attribute_int_text(*kind, *value);
-            let name = attribute_kind_name(*kind);
-            match kind {
-                1 => {
-                    if in_attr_group {
-                        format!("{name}={inner}")
-                    } else {
-                        format!("{name} {inner}")
-                    }
-                }
-                25 => {
-                    if in_attr_group {
-                        format!("{name}={inner}")
-                    } else {
-                        format!("{name}({inner})")
-                    }
-                }
-                41 | 42 => {
-                    if in_attr_group {
-                        format!("{name}={inner}")
-                    } else {
-                        format!("{name}({inner})")
-                    }
-                }
-                103 => {
-                    if inner.is_empty() {
-                        name.to_owned()
-                    } else if in_attr_group {
-                        format!("{name}={inner}")
-                    } else {
-                        format!("{name}({inner})")
-                    }
-                }
-                33 => {
-                    if inner.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{name}{inner}")
-                    }
-                }
-                _ => {
-                    if inner.is_empty() && matches!(kind, 102) {
-                        name.to_owned()
-                    } else {
-                        format!("{name}({inner})")
-                    }
-                }
-            }
-        }
-        Attribute::Typed { kind, ty } => {
-            let name = attribute_kind_name(*kind);
-            match ty {
-                Some(ty) => format!("{name}({})", type_name(types, *ty)),
-                None => name.to_owned(),
-            }
-        }
-        Attribute::ConstantRange {
-            kind,
-            width,
-            lower,
-            upper,
-        } => {
-            format!(
-                "{}(i{} {}, {})",
-                attribute_kind_name(*kind),
-                width,
-                lower.signed_text(*width),
-                upper.signed_text(*width)
-            )
-        }
-        Attribute::ConstantRangeList {
-            kind,
-            width,
-            ranges,
-        } => {
-            let parts: Vec<String> = ranges
-                .iter()
-                .map(|(lower, upper)| {
-                    format!(
-                        "({}, {})",
-                        lower.signed_text(*width),
-                        upper.signed_text(*width)
-                    )
-                })
-                .collect();
-            format!(
-                "{}(i{} {})",
-                attribute_kind_name(*kind),
-                width,
-                parts.join(", ")
-            )
-        }
-        Attribute::Text(key) => format!("\"{}\"", escape_attribute_string(key)),
-        Attribute::TextValue(key, value) => format!(
-            "\"{}\"=\"{}\"",
-            escape_attribute_string(key),
-            escape_attribute_string(value)
-        ),
-    }
-}
-
-impl<'a> Printer<'a> {
-    fn group_text(&self, group: &AttributeGroup, in_attr_group: bool) -> Vec<String> {
-        let mut ordered: Vec<&Attribute> = group.attributes.iter().collect();
-        ordered.sort_by_key(|attribute| attribute.sort_key());
-        ordered
-            .iter()
-            .map(|attribute| attribute_text(attribute, &self.module.types, in_attr_group))
-            .collect()
-    }
-
-    fn split_attributes(&self, index: u64) -> (Vec<String>, Vec<String>, Vec<Vec<String>>) {
-        let mut function_parts = Vec::new();
-        let mut return_parts = Vec::new();
-        let mut param_parts: Vec<Vec<String>> = Vec::new();
-        let Some(groups) = self.module.attribute_lists.get(index as usize).cloned() else {
-            return (function_parts, return_parts, param_parts);
-        };
-        for group_id in groups {
-            let Some(group) = self.module.attribute_groups.get(&group_id) else {
-                continue;
-            };
-            let texts = self.group_text(group, false);
-            if group.param_index == 0xffff_ffff {
-                function_parts.extend(texts);
-            } else if group.param_index >= 1 {
-                let at = (group.param_index - 1) as usize;
-                if param_parts.len() <= at {
-                    param_parts.resize(at + 1, Vec::new());
-                }
-                param_parts[at].extend(texts);
-            } else {
-                return_parts.extend(texts);
-            }
-        }
-        (function_parts, return_parts, param_parts)
-    }
 }
 
 pub fn disassemble(module: &Module) -> String {

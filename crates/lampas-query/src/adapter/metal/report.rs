@@ -1235,6 +1235,204 @@ pub fn sample_pixel(
     Ok(Some(value))
 }
 
+fn export_topology(primitive_type: u32) -> Result<u32, Error> {
+    match primitive_type {
+        0 => Ok(lampas_frame::vsgeom::TOPOLOGY_POINT_LIST),
+        1 => Ok(lampas_frame::vsgeom::TOPOLOGY_LINE_LIST),
+        2 => Ok(lampas_frame::vsgeom::TOPOLOGY_LINE_STRIP),
+        3 => Ok(lampas_frame::vsgeom::TOPOLOGY_TRIANGLE_LIST),
+        4 => Ok(lampas_frame::vsgeom::TOPOLOGY_TRIANGLE_STRIP),
+        other => Err(metal_error(format!(
+            "Metal mesh export cannot expand primitive type {other} into triangles, lines or points"
+        ))),
+    }
+}
+
+fn meshstage_event(capture: &Capture, frame: u32, event: u32) -> bool {
+    let Some(frame_entry) = capture.frames.get(&frame) else {
+        return false;
+    };
+    let commands: Vec<&lampas_model::metal::Command> = frame_entry.commands.iter().collect();
+    let index = usize::try_from(event.max(1) - 1).ok().unwrap_or(usize::MAX);
+    matches!(
+        commands.get(index),
+        Some(lampas_model::metal::Command::DrawMeshThreadgroups { .. })
+            | Some(lampas_model::metal::Command::DrawMeshThreads { .. })
+            | Some(lampas_model::metal::Command::DrawMeshThreadgroupsIndirect { .. })
+    )
+}
+
+fn tessellation_event(capture: &Capture, frame: u32, event: u32) -> bool {
+    let Some(frame_entry) = capture.frames.get(&frame) else {
+        return false;
+    };
+    let commands: Vec<&lampas_model::metal::Command> = frame_entry.commands.iter().collect();
+    let index = usize::try_from(event.max(1) - 1).ok().unwrap_or(usize::MAX);
+    let mut pipeline = None;
+    for command in &commands[..index.min(commands.len())] {
+        match command {
+            lampas_model::metal::Command::BeginRenderPass(_) => {
+                pipeline = None;
+            }
+            lampas_model::metal::Command::SetRenderPipelineState(value) => {
+                pipeline = *value;
+            }
+            _ => {}
+        }
+    }
+    let Some(pipeline) = pipeline else {
+        return false;
+    };
+    capture
+        .render_pipelines
+        .get(&pipeline)
+        .is_some_and(|description| match description {
+            lampas_model::metal::RenderPipelineDesc::Vertex(vertex) => {
+                vertex.input_primitive_topology != 0
+            }
+            _ => false,
+        })
+}
+
+fn export_tess_obj_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    out: &std::path::Path,
+    force: bool,
+) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    let extraction = lampas_metal::tess_capture(capture, frame, event)
+        .map_err(|error| metal_error(format!("tessellation capture: {error}")))?;
+    let records = lampas_shader::msltess::decode_tess_records(
+        &extraction.plan.instrumented.output,
+        &extraction.bytes,
+    );
+    if records.is_empty() {
+        return Err(metal_error(format!(
+            "Metal tessellation capture of event {event} produced no vertex records"
+        )));
+    }
+    let position_index = extraction
+        .plan
+        .instrumented
+        .output
+        .slot
+        .iter()
+        .position(|slot| {
+            slot.built_in == Some(lampas_shader::interface::MeshBuiltIn::Position)
+                || slot.name.to_lowercase().contains("position")
+        })
+        .ok_or_else(|| {
+            metal_error("the post-tessellation vertex shader exposes no position output to export")
+        })?;
+    let barycentric = extraction.plan.instrumented.output.tesscoord_components == 3;
+    let mut seen: std::collections::BTreeMap<(u32, i64, i64, i64), u32> =
+        std::collections::BTreeMap::new();
+    let mut position = Vec::new();
+    for record in &records {
+        let quantize = |value: f32| -> i64 { (f64::from(value) * 65536.0).round() as i64 };
+        let key = (
+            record.patch,
+            quantize(record.tesscoord[0]),
+            quantize(record.tesscoord[1]),
+            quantize(if barycentric {
+                record.tesscoord[2]
+            } else {
+                0.0
+            }),
+        );
+        if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(key) {
+            entry.insert(position.len() as u32);
+            let values = record.values[position_index];
+            position.push([values[0], values[1], values[2]]);
+        }
+    }
+    let export = lampas_frame::vsgeom::ExportMesh {
+        position,
+        normal: Vec::new(),
+        uv: Vec::new(),
+        primitive: Vec::new(),
+    };
+    let text_obj = export.write_obj();
+    crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "wrote {} {} obj vertices={} records={}",
+        out.display(),
+        crate::adapter::format::bytes(text_obj.len() as u64),
+        export.position.len(),
+        records.len()
+    );
+    Ok(text)
+}
+
+fn export_obj_text(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    instance: u32,
+    out: &std::path::Path,
+    force: bool,
+) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    if meshstage_event(capture, frame, event) {
+        return crate::adapter::metal::meshgeom::meshstage_export_text(
+            capture, frame, event, out, force,
+        );
+    }
+    if tessellation_event(capture, frame, event) {
+        return export_tess_obj_text(capture, frame, event, out, force);
+    }
+    let extraction = lampas_metal::mesh_capture(capture, frame, event)
+        .map_err(|error| metal_error(format!("mesh capture: {error}")))?;
+    let plan = &extraction.plan;
+    let topology = export_topology(plan.primitive_type)
+        .map_err(|error| metal_error(format!("mesh export topology: {error}")))?;
+    let draw = lampas_frame::vsgeom::VsDraw {
+        sub: 0,
+        indexed: plan.indexed,
+        vertex_count: plan.vertex_count,
+        index_count: plan.vertex_count,
+        instance_count: plan.instance_count,
+        first_vertex: plan.first_vertex,
+        first_index: 0,
+        vertex_offset: plan.base_vertex,
+        first_instance: plan.instance_base,
+        index: plan.index.clone(),
+    };
+    let mapping = lampas_shader::vsout::VertexMapping {
+        span: plan.span,
+        vertex_base: plan.vertex_base,
+        instance_base: plan.instance_base,
+    };
+    let export = lampas_frame::vsgeom::decode_export_mesh(
+        &plan.instrumented.output,
+        &extraction.bytes,
+        &mapping,
+        topology,
+        false,
+        &[draw],
+        instance,
+        0,
+    )
+    .map_err(|error| metal_error(format!("mesh export: {error}")))?;
+    let text_obj = export.write_obj();
+    crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "wrote {} {} obj vertices={} primitives={} instances={}",
+        out.display(),
+        crate::adapter::format::bytes(text_obj.len() as u64),
+        export.position.len(),
+        export.primitive.len(),
+        plan.instance_count
+    );
+    Ok(text)
+}
+
 pub fn geometry_text(
     capture: &Capture,
     frame: u32,
@@ -1243,7 +1441,15 @@ pub fn geometry_text(
     sub: Option<u32>,
     first: u32,
     count: Option<u32>,
+    out: Option<&std::path::Path>,
+    force: bool,
 ) -> Result<String, Error> {
+    if let Some(out) = out {
+        return export_obj_text(capture, frame, event, instance, out, force);
+    }
+    if meshstage_event(capture, frame, event) {
+        return crate::adapter::metal::meshgeom::meshstage_meshlets_text(capture, frame, event);
+    }
     let input = geometry_input(capture, frame, event)?;
     let contents = geometry_contents(capture, frame, &input, event)?;
     let selection = crate::geometry::Selection {

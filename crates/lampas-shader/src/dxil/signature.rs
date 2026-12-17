@@ -389,6 +389,22 @@ fn is_mesh_entry(module: &Module, entry_node: u64) -> bool {
 }
 
 pub fn mesh_state(code: &[u8]) -> Result<Option<MeshState>> {
+    if let Some(chunk) = crate::dxbc::signature::signature_chunk(code, b"PSV0")
+        && let Some(info) = crate::dxil::psv::mesh_runtime_info(chunk)?
+    {
+        let topology = match info.topology {
+            crate::dxil::psv::MeshPrimitiveTopology::Line => MeshTopology::Line,
+            crate::dxil::psv::MeshPrimitiveTopology::Triangle => MeshTopology::Triangle,
+            crate::dxil::psv::MeshPrimitiveTopology::Unknown(other) => MeshTopology::Unknown(other),
+        };
+        return Ok(Some(MeshState {
+            num_threads: info.num_threads,
+            max_vertices: info.max_vertices,
+            max_primitives: info.max_primitives,
+            topology,
+            payload_bytes: info.payload_bytes,
+        }));
+    }
     let Some((module, _)) = crate::dxil::reflect::dxil_metadata(code)? else {
         return Ok(None);
     };

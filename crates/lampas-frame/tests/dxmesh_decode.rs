@@ -141,6 +141,116 @@ fn decodes_triangle_positions_and_primitive() {
     assert_eq!(export.position[2], [0.0, 1.0, 0.0]);
 }
 
+fn mesh_layout() -> lampas_shader::dxil::msout::MeshMirrorLayout {
+    lampas_shader::dxil::msout::MeshMirrorLayout {
+        header_bytes: 32,
+        meshlet_stride: 224,
+        counts_offset: 0,
+        indices_offset: 32,
+        indices_bytes: 32,
+        indices_per_primitive: 3,
+        vertex_data_offset: 64,
+        vertex_stride: 32,
+        primitive_data_offset: 192,
+        primitive_stride: 16,
+        max_vertices: 4,
+        max_primitives: 2,
+        vertex_slot: vec![
+            slot("SV_Position", 0, 3, scalar(ScalarKind::Float, 32), 4, 0),
+            slot("TEXCOORD", 0, 0, scalar(ScalarKind::Float, 32), 2, 16),
+        ],
+        primitive_slot: vec![slot(
+            "SV_PrimitiveID",
+            0,
+            10,
+            scalar(ScalarKind::UnsignedInt, 32),
+            1,
+            0,
+        )],
+    }
+}
+
+fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn meshlet_bytes() -> Vec<u8> {
+    let layout = mesh_layout();
+    let mut bytes = vec![0u8; 16 + layout.meshlet_stride as usize * 2];
+    for meshlet in 0..2u64 {
+        let base = layout.meshlet_offset(meshlet) as usize;
+        write_u32(&mut bytes, base + layout.counts_offset as usize, 3);
+        write_u32(&mut bytes, base + layout.counts_offset as usize + 4, 1);
+        write_u32(&mut bytes, base + layout.indices_offset as usize, 0);
+        write_u32(&mut bytes, base + layout.indices_offset as usize + 4, 1);
+        write_u32(&mut bytes, base + layout.indices_offset as usize + 8, 2);
+        for vertex in 0..3usize {
+            let element =
+                base + layout.vertex_data_offset as usize + vertex * layout.vertex_stride as usize;
+            let x = meshlet as f32 * 10.0 + vertex as f32;
+            write_f32(&mut bytes, element, x);
+            write_f32(&mut bytes, element + 4, vertex as f32);
+            write_f32(&mut bytes, element + 8, 0.0);
+            write_f32(&mut bytes, element + 12, 1.0);
+            write_f32(&mut bytes, element + 16, vertex as f32);
+            write_f32(&mut bytes, element + 20, 0.5);
+        }
+        let primitive = base + layout.primitive_data_offset as usize;
+        write_u32(&mut bytes, primitive, 7 + meshlet as u32);
+    }
+    bytes
+}
+
+#[test]
+fn mesh_mirror_decodes_meshlets_vertices_indices_and_primitives() {
+    let layout = mesh_layout();
+    let bytes = meshlet_bytes();
+    let geometry = dxmesh::decode_mesh_mirror(&layout, &bytes, 2).expect("decoded mirror");
+    assert_eq!(geometry.meshlets.len(), 2);
+    assert_eq!(geometry.vertex_columns.len(), 2);
+    assert_eq!(geometry.primitive_columns.len(), 1);
+    let first = &geometry.meshlets[0];
+    assert_eq!(first.vertex_count, 3);
+    assert_eq!(first.primitive_count, 1);
+    assert_eq!(first.vertices.len(), 3);
+    assert_eq!(first.vertices[1].values[0][0], 1.0);
+    assert_eq!(first.vertices[1].values[0][1], 1.0);
+    assert_eq!(first.primitives[0].indices, vec![0, 1, 2]);
+    assert_eq!(first.primitives[0].values[0][0], 7.0);
+    let second = &geometry.meshlets[1];
+    assert_eq!(second.vertices[2].values[0][0], 12.0);
+    assert_eq!(second.primitives[0].values[0][0], 8.0);
+}
+
+#[test]
+fn mesh_mirror_obj_export_positions_span_meshlets() {
+    let layout = mesh_layout();
+    let bytes = meshlet_bytes();
+    let export = dxmesh::decode_mesh_mirror_obj(&layout, &bytes, 2)
+        .expect("decoded")
+        .expect("positioned export");
+    assert_eq!(export.position.len(), 6);
+    assert_eq!(export.position[0], [0.0, 0.0, 0.0]);
+    assert_eq!(export.position[3], [10.0, 0.0, 0.0]);
+    assert_eq!(export.primitive.len(), 2);
+    assert_eq!(export.primitive[1].vertex, vec![3, 4, 5]);
+}
+
+#[test]
+fn mesh_mirror_decode_rejects_truncated_buffers() {
+    let layout = mesh_layout();
+    let bytes = vec![0u8; 16 + layout.meshlet_stride as usize];
+    let error = dxmesh::decode_mesh_mirror(&layout, &bytes, 2).expect_err("truncated");
+    assert!(matches!(
+        error,
+        lampas_frame::vsgeom::Error::MeshMirrorTruncated { meshlet: 1 }
+    ));
+}
+
 #[test]
 fn decodes_indexed_draw_with_base_vertex_and_instance_shift() {
     let output = dxmesh::vertex_output(&mirror());

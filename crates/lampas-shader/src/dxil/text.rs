@@ -257,6 +257,21 @@ impl ModuleText {
         self.set_node(node, tuple(&fields))
     }
 
+    pub(crate) fn add_global(&mut self, definition: &str) {
+        if self
+            .body
+            .iter()
+            .any(|line| line.starts_with(definition.split(" = ").next().unwrap_or(definition)))
+            || self
+                .new_globals
+                .iter()
+                .any(|line| line.starts_with(definition.split(" = ").next().unwrap_or(definition)))
+        {
+            return;
+        }
+        self.new_globals.push(definition.to_owned());
+    }
+
     pub(crate) fn ensure_type(&mut self, definition: &str) {
         let name = definition.split(" = ").next().unwrap_or(definition);
         if self.body.iter().any(|line| {

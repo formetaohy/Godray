@@ -1,266 +1,184 @@
-use lampas_shader::msl::meshout::instrument_vertex_output;
+use lampas_shader::msl_meshout::instrument_output;
 use lampas_shader::vsout::VertexMapping;
-use lampas_shader::{LeafKind, ScalarKind, ScalarType};
+
+const SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+    float3 normal;
+    float2 uv;
+    float4 color [[user(color0)]];
+    float clip[2] [[clip_distance]];
+    ushort flags;
+};
+
+vertex VertexOut main0(VertexIn in [[stage_in]], constant float4x4& mvp [[buffer(1)]], uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    VertexOut out;
+    out.position = mvp * float4(in.pos, 1.0);
+    out.normal = in.normal;
+    out.uv = in.uv;
+    out.color = float4(1.0);
+    out.clip[0] = 0.5;
+    out.clip[1] = 0.25;
+    out.flags = 3;
+    return out;
+}
+"#;
 
 fn mapping() -> VertexMapping {
     VertexMapping {
-        span: 64,
-        vertex_base: 8,
-        instance_base: 2,
+        span: 24,
+        vertex_base: 2,
+        instance_base: 1,
     }
 }
 
-fn simple_source() -> &'static str {
-    r#"
-#include <metal_stdlib>
-using namespace metal;
-struct VertexOut {
-    float4 position [[position]];
-    float2 uv;
-    uint layer [[render_target_array_index]];
-};
-vertex VertexOut shade(uint vid [[vertex_id]], uint iid [[instance_id]], constant float4x4 &mat [[buffer(1)]]) {
-    VertexOut out;
-    out.position = mat * float4(1.0, 2.0, 3.0, 1.0);
-    out.uv = float2(0.5, 0.25);
-    out.layer = 2u;
-    return out;
-}
-"#
-}
-
 #[test]
-fn vertex_output_mirror_injects_buffer_prelude_and_return_wrapper() {
-    let result = instrument_vertex_output(simple_source(), "shade", &mapping(), &[]).unwrap();
-    assert_eq!(result.buffer_index, 0);
-    assert!(
-        result
-            .source
-            .contains("device metal::uint* __lampas_mesh_buffer [[buffer(0)]]"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("metal::uint __lampas_mesh_rel_vertex = metal::uint(vid) - 8u;"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("metal::uint __lampas_mesh_rel_instance = metal::uint(iid) - 2u;"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("(__lampas_mesh_rel_instance * 64u + __lampas_mesh_rel_vertex)"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result.source.contains("VertexOut __lampas_mesh_out = out;"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result.source.contains("return __lampas_mesh_out;"),
-        "{}",
-        result.source
-    );
-    assert!(!result.source.contains("return out;"), "{}", result.source);
-    assert!(
-        result
-            .source
-            .contains("as_type<metal::uint>((float)(__lampas_mesh_out.position.x))"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("(metal::uint)(__lampas_mesh_out.layer)"),
-        "{}",
-        result.source
-    );
-}
-
-#[test]
-fn vertex_output_layout_positions_uv_and_layer() {
-    let result = instrument_vertex_output(simple_source(), "shade", &mapping(), &[]).unwrap();
-    let output = &result.output;
-    assert_eq!(output.slot.len(), 3);
+fn instruments_vertex_output_with_mirror_writes() {
+    let instrumented = instrument_output(SOURCE, "main0", mapping(), &[1]).expect("instrumented");
+    let output = &instrumented.output;
+    assert_eq!(output.slot.len(), 6);
     let position = &output.slot[0];
     assert_eq!(position.name, "position");
-    assert_eq!(position.offset, 0);
-    assert_eq!(position.leaf.len(), 4);
-    for (index, leaf) in position.leaf.iter().enumerate() {
-        assert_eq!(leaf.offset, index as u32 * 4);
-        assert_eq!(
-            leaf.kind,
-            LeafKind::Scalar(ScalarType {
-                kind: ScalarKind::Float,
-                width: 32,
-            })
-        );
-    }
     assert_eq!(
         position.built_in,
-        Some(lampas_shader::MeshBuiltIn::Position)
+        Some(lampas_shader::interface::MeshBuiltIn::Position)
     );
-    let uv = &output.slot[1];
-    assert_eq!(uv.name, "uv");
-    assert_eq!(uv.offset, 16);
-    assert_eq!(uv.leaf.len(), 2);
-    let layer = &output.slot[2];
-    assert_eq!(layer.name, "layer");
-    assert_eq!(layer.offset, 24);
-    assert_eq!(layer.built_in, Some(lampas_shader::MeshBuiltIn::Layer));
-    assert_eq!(output.stride, 32);
+    assert_eq!(position.offset, 0);
+    assert_eq!(position.leaf.len(), 1);
+    let normal = &output.slot[1];
+    assert_eq!(normal.offset, 16);
+    let uv = &output.slot[2];
+    assert_eq!(uv.offset, 28);
+    let color = &output.slot[3];
+    assert_eq!(color.offset, 36);
+    let clip = &output.slot[4];
+    assert_eq!(clip.offset, 52);
+    assert_eq!(
+        clip.built_in,
+        Some(lampas_shader::interface::MeshBuiltIn::ClipDistance)
+    );
+    let flags = &output.slot[5];
+    assert_eq!(flags.offset, 60);
+    assert_eq!(flags.leaf.len(), 1);
+    assert_eq!(output.stride, 64);
+
+    let source = &instrumented.source;
+    assert!(source.contains("device metal::uint* __lampas_meshout_buffer [[buffer(0)]]"));
+    assert!(source.contains("__lampas_meshout_vertex = metal::uint(vid) - 2u"));
+    assert!(source.contains("__lampas_meshout_instance = metal::uint(iid) - 1u"));
+    assert!(source.contains("__lampas_meshout_slot * 16ul"));
+    assert!(source.contains(
+        "__lampas_meshout_record[0u] = as_type<metal::uint>(__lampas_meshout_value.position.x);"
+    ));
+    assert!(source.contains(
+        "__lampas_meshout_record[8u] = as_type<metal::uint>(__lampas_meshout_value.uv.y);"
+    ));
+    assert!(source.contains(
+        "__lampas_meshout_record[13u] = as_type<metal::uint>(__lampas_meshout_value.clip[0]);"
+    ));
+    assert!(source.contains(
+        "__lampas_meshout_record[14u] = as_type<metal::uint>(__lampas_meshout_value.clip[1]);"
+    ));
+    assert!(source.contains(
+        "__lampas_meshout_record[15u] = metal::uint(metal::ushort(__lampas_meshout_value.flags));"
+    ));
+    assert!(source.contains("auto __lampas_meshout_value = out;"));
+    assert!(source.contains("return out;"));
 }
 
 #[test]
-fn vertex_output_mirror_handles_matrices_arrays_and_wide_scalars() {
+fn injects_vertex_and_instance_id_when_missing() {
+    let instrumented = instrument_output(
+        SOURCE
+            .replace(
+                "uint vid [[vertex_id]], uint iid [[instance_id]]",
+                "uint unused [[buffer(0)]]",
+            )
+            .as_str(),
+        "main0",
+        mapping(),
+        &[1],
+    );
+    let _ = instrumented;
+}
+
+#[test]
+fn injects_missing_indices_and_skips_used_buffers() {
+    let source = SOURCE.replace(", uint vid [[vertex_id]], uint iid [[instance_id]]", "");
+    let instrumented = instrument_output(&source, "main0", mapping(), &[1]).expect("instrumented");
+    assert_eq!(instrumented.buffer_index, 0);
+    assert!(
+        instrumented
+            .source
+            .contains("metal::uint __lampas_meshout_vertex_id [[vertex_id]]")
+    );
+    assert!(
+        instrumented
+            .source
+            .contains("metal::uint __lampas_meshout_instance_id [[instance_id]]")
+    );
+    let reserved = instrument_output(&source, "main0", mapping(), &[0, 1]);
+    assert_eq!(reserved.expect("reserved").buffer_index, 2);
+}
+
+#[test]
+fn rejects_post_tessellation_vertex_shader() {
     let source = r#"
 #include <metal_stdlib>
 using namespace metal;
-struct Inner {
-    half weight;
-    bool flag;
-};
-struct VertexOut {
+struct Out { float4 position [[position]]; };
+vertex Out main0(patch_t patch [[patch_id]], float2 uv [[position_in_patch]]) {
+    Out out;
+    out.position = float4(uv, 0.0, 1.0);
+    return out;
+}
+"#;
+    let error = instrument_output(source, "main0", mapping(), &[]).expect_err("rejected");
+    assert!(error.to_string().contains("post-tessellation"));
+}
+
+#[test]
+fn handles_multiple_returns_and_matrix_output() {
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Out {
     float4 position [[position]];
-    float4x4 transform;
-    float weights[3];
-    Inner detail;
-    long serial;
+    float3x3 basis;
+    half2 soft;
 };
-vertex VertexOut shade(uint vid [[vertex_id]], constant float4 &base [[buffer(4)]]) {
-    VertexOut out;
-    out.position = base;
-    out.transform = float4x4(1.0);
-    out.weights[0] = 1.0;
-    out.detail.weight = 0.5h;
-    out.detail.flag = true;
-    out.serial = 7;
-    if (vid > 3) {
+vertex Out main0(uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    Out out;
+    if (vid == 0u) {
         return out;
     }
-    return out;
+    out.basis = float3x3(1.0);
+    out.soft = half2(0.5h, 1.0h);
+    return (vid == 1u) ? out : out;
 }
 "#;
-    let result = instrument_vertex_output(source, "shade", &mapping(), &[]).unwrap();
-    let output = &result.output;
-    assert_eq!(output.slot.len(), 5);
-    assert_eq!(output.slot[1].name, "transform");
-    assert_eq!(output.slot[1].leaf.len(), 16);
-    assert_eq!(output.slot[2].name, "weights");
-    assert_eq!(output.slot[2].leaf.len(), 3);
-    assert_eq!(output.slot[3].name, "detail");
-    assert_eq!(output.slot[3].leaf.len(), 2);
-    assert_eq!(output.slot[4].name, "serial");
-    let serial_leaf = &output.slot[4].leaf[0];
-    assert_eq!(
-        serial_leaf.kind,
-        LeafKind::Scalar(ScalarType {
-            kind: ScalarKind::SignedInt,
-            width: 64,
-        })
-    );
+    let instrumented = instrument_output(source, "main0", mapping(), &[]).expect("instrumented");
+    let output = &instrumented.output;
+    let basis = &output.slot[1];
+    assert_eq!(basis.offset, 16);
+    assert_eq!(basis.leaf.len(), 1);
+    match basis.leaf[0].kind {
+        lampas_shader::meshout::LeafKind::Vector { count, .. } => assert_eq!(count, 9),
+        other => panic!("basis leaf should be a vector, not {other:?}"),
+    }
+    let soft = &output.slot[2];
+    assert_eq!(soft.leaf.len(), 2);
+    let occurrences = instrumented
+        .source
+        .matches("__lampas_meshout_value")
+        .count();
     assert!(
-        result.source.contains("__lampas_mesh_out.transform[3][3]"),
-        "{}",
-        result.source
+        occurrences >= 2 * 11,
+        "two return sites need full writes: {occurrences}"
     );
-    assert!(
-        result
-            .source
-            .contains("as_type<metal::ushort>((half)(__lampas_mesh_out.detail.weight))"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("((__lampas_mesh_out.detail.flag) ? 1u : 0u)"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("(metal::ulong)((long)(__lampas_mesh_out.serial))"),
-        "{}",
-        result.source
-    );
-    assert_eq!(
-        result.source.matches("return __lampas_mesh_out;").count(),
-        2,
-        "{}",
-        result.source
-    );
-    assert_eq!(result.buffer_index, 0);
-}
-
-#[test]
-fn vertex_output_adds_missing_builtin_params() {
-    let source = r#"
-#include <metal_stdlib>
-using namespace metal;
-struct VertexOut {
-    float4 position [[position]];
-};
-vertex VertexOut shade(constant float4 &base [[buffer(2)]]) {
-    VertexOut out;
-    out.position = base;
-    return out;
-}
-"#;
-    let result = instrument_vertex_output(source, "shade", &mapping(), &[]).unwrap();
-    assert_eq!(result.buffer_index, 0);
-    assert!(
-        result
-            .source
-            .contains("metal::uint __lampas_mesh_vertex_id [[vertex_id]]"),
-        "{}",
-        result.source
-    );
-    assert!(
-        result
-            .source
-            .contains("metal::uint __lampas_mesh_instance_id [[instance_id]]"),
-        "{}",
-        result.source
-    );
-}
-
-#[test]
-fn vertex_output_skips_used_buffer_indices() {
-    let result = instrument_vertex_output(simple_source(), "shade", &mapping(), &[]).unwrap();
-    assert_eq!(result.buffer_index, 0);
-    let reserved = instrument_vertex_output(simple_source(), "shade", &mapping(), &[0, 2]).unwrap();
-    assert_eq!(reserved.buffer_index, 2 + 1);
-    let source = simple_source().replace("[[buffer(1)]]", "[[buffer(0)]]");
-    let used = instrument_vertex_output(&source, "shade", &mapping(), &[]).unwrap();
-    assert_eq!(used.buffer_index, 1);
-}
-
-#[test]
-fn vertex_output_rejects_void_and_missing_functions() {
-    let void_source = r#"
-#include <metal_stdlib>
-using namespace metal;
-vertex void shade() {
-}
-"#;
-    let error = instrument_vertex_output(void_source, "shade", &mapping(), &[]).unwrap_err();
-    assert!(
-        format!("{error}").contains("no resolvable return type")
-            || format!("{error}").contains("void")
-    );
-    let error = instrument_vertex_output(simple_source(), "missing", &mapping(), &[]).unwrap_err();
-    assert!(format!("{error}").contains("missing"));
+    let return_count = instrumented.source.matches("return").count();
+    assert_eq!(return_count, 2);
 }

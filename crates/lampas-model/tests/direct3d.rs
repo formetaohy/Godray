@@ -728,6 +728,7 @@ fn direct3d_records_round_trip() {
                     tile_count: 4,
                 }],
                 flags: 0,
+                whole_resource: false,
             },
         },
     });

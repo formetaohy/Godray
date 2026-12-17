@@ -5,7 +5,6 @@ use super::ir::*;
 
 const MODULE_BLOCK: u32 = bitcode::MODULE_BLOCK;
 const PARAMATTR_BLOCK: u32 = bitcode::PARAMATTR_BLOCK;
-const PARAMATTR_GROUP_BLOCK: u32 = 10;
 const CONSTANTS_BLOCK: u32 = bitcode::CONSTANTS_BLOCK;
 const FUNCTION_BLOCK: u32 = bitcode::FUNCTION_BLOCK;
 const VALUE_SYMTAB_BLOCK: u32 = bitcode::VALUE_SYMTAB_BLOCK;
@@ -83,191 +82,6 @@ const FUNC_INST_BITEXTRACT: u32 = 68;
 
 fn malformed(message: &'static str) -> Error {
     Error::BitcodeMalformed(message)
-}
-
-fn decode_sign_rotated(value: u64) -> i64 {
-    if value & 1 == 0 {
-        (value >> 1) as i64
-    } else {
-        -((value >> 1) as i64) - 1
-    }
-}
-
-fn decode_endpoint(fields: &[u64], width: u32, cursor: usize) -> Option<(RangeEndpoint, usize)> {
-    if width <= 64 {
-        let encoded = *fields.get(cursor)?;
-        let value = decode_sign_rotated(encoded);
-        return Some((
-            RangeEndpoint {
-                limbs: vec![value as u64],
-            },
-            cursor + 1,
-        ));
-    }
-    Some((RangeEndpoint { limbs: Vec::new() }, cursor))
-}
-
-fn decode_wide_endpoint(
-    fields: &[u64],
-    words: usize,
-    cursor: usize,
-) -> Option<(RangeEndpoint, usize)> {
-    let mut limbs = Vec::with_capacity(words);
-    for index in 0..words {
-        let encoded = *fields.get(cursor + index)?;
-        limbs.push(decode_sign_rotated(encoded) as u64);
-    }
-    Some((RangeEndpoint { limbs }, cursor + words))
-}
-
-fn decode_constant_range_width(
-    fields: &[u64],
-    cursor: usize,
-    width: u32,
-) -> Option<(u32, RangeEndpoint, RangeEndpoint, usize)> {
-    if width <= 64 {
-        let (lower, next) = decode_endpoint(fields, width, cursor)?;
-        let (upper, next) = decode_endpoint(fields, width, next)?;
-        return Some((width, lower, upper, next));
-    }
-    let packed = *fields.get(cursor)?;
-    let lower_words = (packed & 0xffff_ffff) as usize;
-    let upper_words = (packed >> 32) as usize;
-    let mut next = cursor + 1;
-    let (lower, after_lower) = decode_wide_endpoint(fields, lower_words, next)?;
-    next = after_lower;
-    let (upper, after_upper) = decode_wide_endpoint(fields, upper_words, next)?;
-    next = after_upper;
-    Some((width, lower, upper, next))
-}
-
-fn decode_constant_range(
-    fields: &[u64],
-    cursor: usize,
-) -> Option<(u32, RangeEndpoint, RangeEndpoint, usize)> {
-    let width = *fields.get(cursor)? as u32;
-    decode_constant_range_width(fields, cursor + 1, width)
-}
-
-fn parse_attribute_group(record: &Record, module: &mut Module) {
-    let fields = &record.fields;
-    if fields.len() < 2 {
-        return;
-    }
-    let group_id = fields[0];
-    let param_index = fields[1];
-    let mut attributes = Vec::new();
-    let mut cursor = 2usize;
-    while cursor < fields.len() {
-        let kind = fields[cursor];
-        cursor += 1;
-        match kind {
-            0 => {
-                if cursor < fields.len() {
-                    attributes.push(Attribute::Known {
-                        kind: fields[cursor],
-                    });
-                    cursor += 1;
-                }
-            }
-            1 => {
-                if cursor + 1 < fields.len() {
-                    attributes.push(Attribute::KnownInt {
-                        kind: fields[cursor],
-                        value: fields[cursor + 1],
-                    });
-                    cursor += 2;
-                }
-            }
-            3 | 4 => {
-                let start = cursor;
-                while cursor < fields.len() && fields[cursor] != 0 {
-                    cursor += 1;
-                }
-                let key = text(&fields[start..cursor]);
-                cursor += usize::from(cursor < fields.len() && fields[cursor] == 0);
-                if kind == 3 {
-                    attributes.push(Attribute::Text(key));
-                } else {
-                    let vstart = cursor;
-                    while cursor < fields.len() && fields[cursor] != 0 {
-                        cursor += 1;
-                    }
-                    let value = text(&fields[vstart..cursor]);
-                    cursor += usize::from(cursor < fields.len() && fields[cursor] == 0);
-                    attributes.push(Attribute::TextValue(key, value));
-                }
-            }
-            5 | 6 => {
-                let needed = usize::from(kind == 6) + 1;
-                if cursor + needed <= fields.len() {
-                    let attribute_kind = fields[cursor];
-                    let ty = if kind == 6 {
-                        Some(fields[cursor + 1] as u32)
-                    } else {
-                        None
-                    };
-                    cursor += needed;
-                    attributes.push(Attribute::Typed {
-                        kind: attribute_kind,
-                        ty,
-                    });
-                }
-            }
-            7 => {
-                if cursor + 1 < fields.len() {
-                    let attribute_kind = fields[cursor];
-                    cursor += 1;
-                    if let Some((width, lower, upper, used)) = decode_constant_range(fields, cursor)
-                    {
-                        cursor = used;
-                        attributes.push(Attribute::ConstantRange {
-                            kind: attribute_kind,
-                            width,
-                            lower,
-                            upper,
-                        });
-                    }
-                }
-            }
-            8 => {
-                if cursor + 2 < fields.len() {
-                    let attribute_kind = fields[cursor];
-                    cursor += 1;
-                    let count = fields[cursor] as usize;
-                    cursor += 1;
-                    let width = fields[cursor] as u32;
-                    cursor += 1;
-                    let mut ranges = Vec::new();
-                    for _ in 0..count {
-                        let Some((width_of, lower, upper, used)) =
-                            decode_constant_range_width(fields, cursor, width)
-                        else {
-                            break;
-                        };
-                        let _ = width_of;
-                        cursor = used;
-                        ranges.push((lower, upper));
-                    }
-                    if ranges.len() == count {
-                        attributes.push(Attribute::ConstantRangeList {
-                            kind: attribute_kind,
-                            width,
-                            ranges,
-                        });
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    module.attribute_groups.insert(
-        group_id,
-        AttributeGroup {
-            param_index,
-            attributes,
-        },
-    );
 }
 
 pub fn text(fields: &[u64]) -> String {
@@ -682,13 +496,6 @@ pub fn decode(data: &[u8]) -> Result<Module> {
                     for record in block.records() {
                         if record.code == 2 {
                             module.attribute_lists.push(record.fields.clone());
-                        }
-                    }
-                }
-                PARAMATTR_GROUP_BLOCK => {
-                    for record in block.records() {
-                        if record.code == 3 {
-                            parse_attribute_group(record, &mut module);
                         }
                     }
                 }
@@ -1537,7 +1344,6 @@ fn decode_instruction(
                     callee,
                     args,
                     varargs,
-                    attributes: fields[0],
                 },
                 (!void).then_some(result_ty),
             )
@@ -1815,7 +1621,6 @@ fn decode_instruction(
                     callee,
                     args,
                     varargs,
-                    attributes: fields[0],
                 },
                 (!void).then_some(result_ty),
             )
@@ -1878,7 +1683,6 @@ fn decode_instruction(
                     function_ty,
                     callee,
                     args,
-                    attributes: fields[0],
                 },
                 (!void).then_some(result_ty),
             )

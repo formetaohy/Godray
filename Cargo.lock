@@ -580,11 +580,19 @@ dependencies = [
 name = "lampas"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "lampas-cli",
  "lampas-control",
  "lampas-core",
+ "lampas-direct3d",
  "lampas-format",
+ "lampas-frame",
  "lampas-model",
+ "lampas-query",
+ "lampas-replay",
+ "lampas-shader",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

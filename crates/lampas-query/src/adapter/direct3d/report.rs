@@ -905,6 +905,39 @@ fn descriptor_text(capture: &Capture, frame: u32, reference: md::DescriptorRef) 
     }
 }
 
+fn export_mesh_pipeline_obj(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    out: &Path,
+    force: bool,
+) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(capture, frame, event, false)
+        .map_err(|error| d3d12_error(format!("mesh shader capture: {error}")))?;
+    let plan = &extraction.plan;
+    let export = lampas_frame::dxmesh::decode_mesh_mirror_obj(
+        &plan.mesh_instrumented.layout,
+        &extraction.bytes,
+        extraction.meshlets,
+    )
+    .map_err(|error| d3d12_error(format!("mesh shader export: {error}")))?
+    .ok_or_else(|| d3d12_error("mesh shader export found no position output to build a mesh"))?;
+    let text_obj = export.write_obj();
+    crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "wrote {} {} obj vertices={} primitives={} meshlets={}",
+        out.display(),
+        crate::adapter::format::bytes(text_obj.len() as u64),
+        export.position.len(),
+        export.primitive.len(),
+        extraction.meshlets
+    );
+    Ok(text)
+}
+
 fn export_obj_text(
     capture: &Capture,
     frame: u32,
@@ -914,6 +947,25 @@ fn export_obj_text(
     force: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
+    let command = capture.frames.get(&frame).and_then(|entry| {
+        entry
+            .commands()
+            .nth(usize::try_from(event.saturating_sub(1)).unwrap_or(usize::MAX))
+    });
+    let is_mesh_dispatch = match command {
+        Some(md::Command::DispatchMesh { .. }) => true,
+        Some(md::Command::ExecuteIndirect {
+            command_signature, ..
+        }) => capture
+            .command_signatures
+            .get(command_signature)
+            .and_then(|signature| signature.arguments.last())
+            .is_some_and(|argument| matches!(argument, md::IndirectArgument::DispatchMesh)),
+        _ => false,
+    };
+    if is_mesh_dispatch {
+        return export_mesh_pipeline_obj(capture, frame, event, out, force);
+    }
     let extraction = lampas_direct3d::windows::mesh_capture(capture, frame, event, false)
         .map_err(|error| d3d12_error(format!("mesh capture: {error}")))?;
     let plan = &extraction.plan;

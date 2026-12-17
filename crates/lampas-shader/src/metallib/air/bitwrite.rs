@@ -124,7 +124,7 @@ pub fn sample_kernel() -> Vec<u8> {
     writer.record(21, &[0, 0]);
     writer.end_block();
 
-    let mut function_fields = vec![6u64, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut function_fields = vec![6u64, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     function_fields.extend(chars(b"main"));
     writer.record(8, &function_fields);
 
@@ -134,15 +134,6 @@ pub fn sample_kernel() -> Vec<u8> {
     writer.record(4, &[signed_encode(1)]);
     writer.record(1, &[2]);
     writer.record(4, &[signed_encode(16)]);
-    writer.end_block();
-
-    writer.begin_block(10, 3);
-    writer.record(3, &[3, 0xffff_ffff, 0, 18, 0, 14]);
-    writer.record(3, &[4, 1, 1, 1, 64]);
-    writer.end_block();
-
-    writer.begin_block(9, 3);
-    writer.record(2, &[3, 4]);
     writer.end_block();
 
     writer.begin_block(12, 3);

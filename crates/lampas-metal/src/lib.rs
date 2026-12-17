@@ -6,6 +6,9 @@ use lampas_image::{ImageAspect, PixelFormat};
 
 pub mod file;
 pub mod layout;
+pub mod mesh;
+pub mod meshstage;
+pub mod tess;
 pub mod trace;
 
 #[cfg(target_os = "macos")]
@@ -128,6 +131,66 @@ pub struct Profile {
     pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
     pub samples: Option<Vec<lampas_model::profile::ProfileSample>>,
+}
+
+#[cfg(target_os = "macos")]
+pub fn mesh_capture(
+    capture: &file::Capture,
+    frame: u32,
+    event: u32,
+) -> Result<mesh::MeshExtraction, file::Error> {
+    runtime::mesh_capture(capture, frame, event)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mesh_capture(
+    _capture: &file::Capture,
+    _frame: u32,
+    _event: u32,
+) -> Result<mesh::MeshExtraction, file::Error> {
+    Err(file::Error::Metal(
+        "Metal mesh capture is only available on macOS".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub fn meshstage_capture(
+    capture: &file::Capture,
+    frame: u32,
+    event: u32,
+) -> Result<meshstage::MeshStageExtraction, file::Error> {
+    runtime::meshstage_capture(capture, frame, event)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn meshstage_capture(
+    _capture: &file::Capture,
+    _frame: u32,
+    _event: u32,
+) -> Result<meshstage::MeshStageExtraction, file::Error> {
+    Err(file::Error::Metal(
+        "Metal mesh shader capture is only available on macOS".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub fn tess_capture(
+    capture: &file::Capture,
+    frame: u32,
+    event: u32,
+) -> Result<tess::TessExtraction, file::Error> {
+    runtime::tess_capture(capture, frame, event)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn tess_capture(
+    _capture: &file::Capture,
+    _frame: u32,
+    _event: u32,
+) -> Result<tess::TessExtraction, file::Error> {
+    Err(file::Error::Metal(
+        "Metal tessellation capture is only available on macOS".to_owned(),
+    ))
 }
 
 #[cfg(target_os = "macos")]

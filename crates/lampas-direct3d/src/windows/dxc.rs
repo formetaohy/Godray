@@ -496,4 +496,108 @@ attributes #1 = { nounwind }
         .expect("instrumented");
         super::assemble_container(&instrumented.ir).expect("instrumented container must validate");
     }
+
+    fn mesh_fixture_ir() -> Option<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures/ms65.dxil");
+        let bytes = std::fs::read(path).ok()?;
+        super::disassemble_ir(&bytes).ok()
+    }
+
+    #[test]
+    fn instrumented_mesh_ir_passes_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        let Some(ir) = mesh_fixture_ir() else {
+            return;
+        };
+        for addressing in [
+            lampas_shader::dxil::msout::MeshAddressing::Linear { dims: [3, 2, 1] },
+            lampas_shader::dxil::msout::MeshAddressing::Ticket,
+        ] {
+            let instrumented = lampas_shader::dxil::msout::instrument_mesh(&ir, addressing, 0)
+                .expect("instrumented");
+            super::assemble_container(&instrumented.ir)
+                .expect("instrumented mesh container must validate");
+        }
+    }
+
+    const TASK_IR: &str = r##"target datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+target triple = "dxil-ms-dx"
+
+%struct.Payload = type { i32 }
+
+@"\01?payload@@3UPayload@@A" = external addrspace(3) global %struct.Payload, align 4
+
+define void @main() {
+  %1 = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)  ; ThreadIdInGroup(component)
+  %2 = icmp eq i32 %1, 0
+  br i1 %2, label %3, label %4
+
+; <label>:3                                       ; preds = %0
+  store i32 3, i32 addrspace(3)* getelementptr inbounds (%struct.Payload, %struct.Payload addrspace(3)* @"\01?payload@@3UPayload@@A", i32 0, i32 0), align 4, !tbaa !8
+  br label %4
+
+; <label>:4                                       ; preds = %3, %0
+  call void @dx.op.barrier(i32 80, i32 9)  ; Barrier(barrierMode)
+  call void @dx.op.dispatchMesh.struct.Payload(i32 173, i32 2, i32 1, i32 1, %struct.Payload addrspace(3)* nonnull @"\01?payload@@3UPayload@@A")  ; DispatchMesh(threadGroupCountX,threadGroupCountY,threadGroupCountZ,payload)
+  ret void
+}
+
+; Function Attrs: nounwind readnone
+declare i32 @dx.op.threadIdInGroup.i32(i32, i32) #0
+
+; Function Attrs: noduplicate nounwind
+declare void @dx.op.barrier(i32, i32) #1
+
+; Function Attrs: nounwind
+declare void @dx.op.dispatchMesh.struct.Payload(i32, i32, i32, i32, %struct.Payload addrspace(3)*) #2
+
+attributes #0 = { nounwind readnone }
+attributes #1 = { noduplicate nounwind }
+attributes #2 = { nounwind }
+
+!llvm.ident = !{!0}
+!dx.version = !{!1}
+!dx.valver = !{!2}
+!dx.shaderModel = !{!3}
+!dx.entryPoints = !{!4}
+
+!0 = !{!"dxc(private) 1.8.0.5049 (d72f75ee3)"}
+!1 = !{i32 1, i32 5}
+!2 = !{i32 1, i32 9}
+!3 = !{!"as", i32 6, i32 5}
+!4 = !{void ()* @main, !"main", null, null, !5}
+!5 = !{i32 10, !6}
+!6 = !{!7, i32 4}
+!7 = !{i32 4, i32 1, i32 1}
+!8 = !{!9, !9, i64 0}
+!9 = !{!"int", !10, i64 0}
+!10 = !{!"omnipotent char", !11, i64 0}
+!11 = !{!"Simple C/C++ TBAA"}
+"##;
+
+    #[test]
+    fn pristine_task_ir_round_trip_passes_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        super::assemble_container(TASK_IR).expect("pristine task IR must validate");
+    }
+
+    #[test]
+    fn instrumented_task_ir_passes_validator() {
+        if super::assemble_container(TASK_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        let instrumented = lampas_shader::dxil::msout::instrument_task(
+            TASK_IR,
+            lampas_shader::dxil::msout::MeshAddressing::Linear { dims: [2, 1, 1] },
+            0,
+        )
+        .expect("instrumented");
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented task container must validate");
+    }
 }
