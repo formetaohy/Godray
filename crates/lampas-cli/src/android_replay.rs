@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lampas_core::{CaptureEnvironment, DeviceIdentity};
 
 use crate::Error;
-use crate::adb::{AdbTransport, checked, shell_quote, text};
+use crate::adb::{AdbOutput, AdbTransport, checked, shell_quote, text};
 
-const ANDROID_REPLAY_ENV: &str = "LAMPAS_ANDROID_REPLAY";
-const REMOTE_STATUS: &str = "@@lampas-remote-status";
+const ANDROID_REPLAY_ENV: &str = "LAMPAS_ANDROID_REPLAY_APK";
+const HELPER_PACKAGE: &str = "dev.lampas.replay";
+const HELPER_COMPONENT: &str = "dev.lampas.replay/.ReplayInstrumentation";
+const HELPER_FILES: &str = "/storage/emulated/0/Android/data/dev.lampas.replay/files";
 const REMOTE_PROPERTY_SEPARATOR: &str = "@@lampas-property@@";
-const LOCAL_TMP: &str = "/data/local/tmp";
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -33,7 +34,7 @@ struct Plan {
 }
 
 struct Builder {
-    stage: String,
+    token: String,
     capture_remote: String,
     arguments: Vec<String>,
     uploads: Vec<Upload>,
@@ -42,10 +43,10 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(stage: &str, capture: &Path) -> Self {
-        let capture_remote = format!("{stage}/capture.lcap");
+    fn new(token: &str, capture: &Path) -> Self {
+        let capture_remote = remote_path(token, "-capture.lcap");
         Self {
-            stage: stage.to_owned(),
+            token: token.to_owned(),
             capture_remote: capture_remote.clone(),
             arguments: Vec::new(),
             uploads: vec![Upload {
@@ -82,7 +83,7 @@ impl Builder {
     }
 
     fn input(&mut self, path: &Path) -> String {
-        let remote = format!("{}/input-{}", self.stage, self.uploads.len());
+        let remote = remote_path(&self.token, &format!("-input-{}", self.uploads.len()));
         self.replacements
             .push((remote.clone(), path.display().to_string()));
         self.uploads.push(Upload {
@@ -101,7 +102,10 @@ impl Builder {
             })
             .map(|extension| format!(".{extension}"))
             .unwrap_or_default();
-        let remote = format!("{}/output-{}{extension}", self.stage, self.pulls.len());
+        let remote = remote_path(
+            &self.token,
+            &format!("-output-{}{extension}", self.pulls.len()),
+        );
         self.replacements
             .push((remote.clone(), path.display().to_string()));
         self.pulls.push(Pull {
@@ -122,6 +126,10 @@ impl Builder {
             replacements: self.replacements,
         }
     }
+}
+
+fn remote_path(token: &str, suffix: &str) -> String {
+    format!("{HELPER_FILES}/{token}{suffix}")
 }
 
 fn shader_trace_arg_name(arg: crate::ShaderTraceArg) -> &'static str {
@@ -176,10 +184,10 @@ fn push_numbers<T: ToString>(builder: &mut Builder, flag: &str, values: &[T]) {
 }
 
 impl Plan {
-    fn of(command: &crate::Command, frame: Option<u32>, stage: &str) -> Result<Self, Error> {
+    fn of(command: &crate::Command, frame: Option<u32>, token: &str) -> Result<Self, Error> {
         let capture =
             crate::replay_target::capture_path(command).expect("replay command carries a capture");
-        let mut builder = Builder::new(stage, capture);
+        let mut builder = Builder::new(token, capture);
         let capture_remote = builder.capture_remote.clone();
         match command {
             crate::Command::Replay {
@@ -429,15 +437,15 @@ pub(crate) fn execute_with_transport<T: AdbTransport + ?Sized>(
 }
 
 #[cfg(test)]
-fn execute_with_worker<T: AdbTransport + ?Sized>(
+fn execute_with_apk<T: AdbTransport + ?Sized>(
     transport: &mut T,
     recorded: &CaptureEnvironment,
     command: &crate::Command,
     frame: Option<u32>,
     requested: Option<&str>,
-    worker: &Path,
+    apk: &Path,
 ) -> Result<String, Error> {
-    execute_inner(transport, recorded, command, frame, requested, Some(worker))
+    execute_inner(transport, recorded, command, frame, requested, Some(apk))
 }
 
 fn execute_inner<T: AdbTransport + ?Sized>(
@@ -446,21 +454,21 @@ fn execute_inner<T: AdbTransport + ?Sized>(
     command: &crate::Command,
     frame: Option<u32>,
     requested: Option<&str>,
-    worker: Option<&Path>,
+    apk: Option<&Path>,
 ) -> Result<String, Error> {
     let serial = resolve_device(transport, requested, recorded)?;
     let abi = device_abi(transport, &serial)?;
-    let host_worker = match worker {
+    let host_apk = match apk {
         Some(path) => path.to_path_buf(),
-        None => resolve_worker(&abi)?,
+        None => resolve_apk(&abi)?,
     };
-    let worker = ensure_worker(transport, &serial, &host_worker, &abi)?;
-    let stage = format!(
-        "{LOCAL_TMP}/lampas-replay-{}-{}",
+    ensure_helper(transport, &serial, &host_apk)?;
+    let token = format!(
+        "r{}-{}",
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    let plan = Plan::of(command, frame, &stage)?;
+    let plan = Plan::of(command, frame, &token)?;
     for pull in &plan.pulls {
         if !pull.force && pull.host.exists() {
             return Err(Error::DestinationExists {
@@ -468,24 +476,46 @@ fn execute_inner<T: AdbTransport + ?Sized>(
             });
         }
     }
-    shell_checked(
+    let args_remote = remote_path(&token, ".args");
+    let temp_args = TempArgs::create(&token, &plan.arguments)?;
+    let outcome = stage_and_run(
         transport,
         &serial,
-        &format!("mkdir -p {}", shell_quote(&stage)),
-        "create Android replay staging directory",
-    )?;
-    let staged = stage_and_run(transport, &serial, &stage, &worker, &plan)
-        .and_then(|outcome| finish(transport, &serial, &outcome, &plan));
-    let cleanup = shell_checked(
-        transport,
-        &serial,
-        &format!("rm -rf {}", shell_quote(&stage)),
-        "remove Android replay staging directory",
-    );
-    match (staged, cleanup) {
+        &token,
+        &plan,
+        &temp_args.path,
+        &args_remote,
+    )
+    .and_then(|outcome| finish(transport, &serial, &outcome, &plan));
+    drop(temp_args);
+    let cleanup = cleanup_remote(transport, &serial, &token, &plan, &args_remote);
+    match (outcome, cleanup) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
         (Ok(output), Ok(_)) => Ok(output),
+    }
+}
+
+struct TempArgs {
+    path: PathBuf,
+}
+
+impl TempArgs {
+    fn create(token: &str, arguments: &[String]) -> Result<Self, Error> {
+        let path = std::env::temp_dir().join(format!("lampas-android-args-{token}.txt"));
+        let mut text = String::new();
+        for argument in arguments {
+            text.push_str(argument);
+            text.push('\n');
+        }
+        std::fs::write(&path, text)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempArgs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -495,14 +525,47 @@ struct Outcome {
     stderr: String,
 }
 
+fn instrumentation_code(output: &str) -> Option<i32> {
+    output.lines().rev().find_map(|line| {
+        line.trim()
+            .strip_prefix("INSTRUMENTATION_CODE:")
+            .map(str::trim)
+            .and_then(|value| value.parse::<i32>().ok())
+    })
+}
+
+fn instrumentation_output(output: &AdbOutput) -> String {
+    let stdout = text(&output.stdout);
+    if !stdout.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        let stderr = text(&output.stderr);
+        if !stderr.trim().is_empty() {
+            stderr.trim().to_owned()
+        } else {
+            format!("exit status {}", output.status)
+        }
+    }
+}
+
 fn stage_and_run<T: AdbTransport + ?Sized>(
     transport: &mut T,
     serial: &str,
-    stage: &str,
-    worker: &str,
+    token: &str,
     plan: &Plan,
+    args_local: &Path,
+    args_remote: &str,
 ) -> Result<Outcome, Error> {
-    for upload in &plan.uploads {
+    let mut uploads = Vec::with_capacity(plan.uploads.len() + 1);
+    uploads.push(Upload {
+        host: args_local.to_path_buf(),
+        remote: args_remote.to_owned(),
+    });
+    uploads.extend(plan.uploads.iter().map(|upload| Upload {
+        host: upload.host.clone(),
+        remote: upload.remote.clone(),
+    }));
+    for upload in &uploads {
         let args = vec![
             OsString::from("-s"),
             OsString::from(serial),
@@ -512,48 +575,88 @@ fn stage_and_run<T: AdbTransport + ?Sized>(
         ];
         checked(transport.run(&args)?, "push Android replay input")?;
     }
-    let mut line = format!(
-        "HOME={} TMPDIR={} {}",
-        shell_quote(stage),
-        shell_quote(stage),
-        shell_quote(worker)
+    let paths = uploads
+        .iter()
+        .map(|upload| shell_quote(&upload.remote))
+        .collect::<Vec<_>>()
+        .join(" ");
+    shell_checked(
+        transport,
+        serial,
+        &format!("chmod 644 {paths}"),
+        "make Android replay inputs readable by the helper",
+    )?;
+    let command = format!(
+        "am instrument -w -e token {} {HELPER_COMPONENT}",
+        shell_quote(token)
     );
-    for argument in &plan.arguments {
-        line.push(' ');
-        line.push_str(&shell_quote(argument));
-    }
-    line.push_str(&format!(
-        "; status=$?; printf '\\n{REMOTE_STATUS} %d\\n' \"$status\""
-    ));
-    let output = transport.run(&shell_args(serial, &line))?;
+    let output = transport.run(&shell_args(serial, &command))?;
     let stdout = text(&output.stdout);
-    let stderr = text(&output.stderr);
-    let marker = format!("\n{REMOTE_STATUS} ");
-    let Some(position) = stdout.rfind(&marker) else {
-        let detail = if stderr.trim().is_empty() {
-            format!("exit status {}", output.status)
-        } else {
-            stderr.trim().to_owned()
-        };
+    let Some(status) = instrumentation_code(&stdout) else {
         return Err(Error::Android(format!(
-            "Android replay worker produced no status line: {detail}"
+            "Android replay helper failed: {}",
+            instrumentation_output(&output)
         )));
     };
-    let code = stdout[position + marker.len()..]
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim();
-    let status = code.parse::<i32>().map_err(|_| {
-        Error::Android(format!(
-            "Android replay worker reported an invalid exit status {code:?}"
-        ))
-    })?;
+    let job_stdout = read_remote_text(transport, serial, &remote_path(token, ".stdout"))?;
+    let job_stderr = read_remote_text(transport, serial, &remote_path(token, ".stderr"))?;
     Ok(Outcome {
         status,
-        stdout: stdout[..position].to_owned(),
-        stderr,
+        stdout: job_stdout,
+        stderr: job_stderr,
     })
+}
+
+fn read_remote_text<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    remote: &str,
+) -> Result<String, Error> {
+    let args = vec![
+        OsString::from("-s"),
+        OsString::from(serial),
+        OsString::from("exec-out"),
+        OsString::from("cat"),
+        OsString::from(remote),
+    ];
+    let output = transport.run(&args)?;
+    Ok(if output.status == 0 {
+        text(&output.stdout)
+    } else {
+        String::new()
+    })
+}
+
+fn cleanup_remote<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    token: &str,
+    plan: &Plan,
+    args_remote: &str,
+) -> Result<(), Error> {
+    let mut paths = vec![
+        args_remote.to_owned(),
+        remote_path(token, ".stdout"),
+        remote_path(token, ".stderr"),
+    ];
+    for upload in &plan.uploads {
+        paths.push(upload.remote.clone());
+    }
+    for pull in &plan.pulls {
+        paths.push(pull.remote.clone());
+    }
+    let quoted = paths
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    shell_checked(
+        transport,
+        serial,
+        &format!("rm -f {quoted}"),
+        "remove Android replay staging files",
+    )?;
+    Ok(())
 }
 
 fn finish<T: AdbTransport + ?Sized>(
@@ -611,7 +714,7 @@ fn finish<T: AdbTransport + ?Sized>(
     }
     if message.is_empty() {
         message = format!(
-            "Android replay worker exited with status {}",
+            "Android replay helper exited with status {}",
             outcome.status
         );
     }
@@ -655,18 +758,6 @@ fn remote_exists<T: AdbTransport + ?Sized>(
     let output = transport.run(&shell_args(
         serial,
         &format!("test -f {}", shell_quote(remote)),
-    ))?;
-    Ok(output.status == 0)
-}
-
-fn remote_executable<T: AdbTransport + ?Sized>(
-    transport: &mut T,
-    serial: &str,
-    remote: &str,
-) -> Result<bool, Error> {
-    let output = transport.run(&shell_args(
-        serial,
-        &format!("test -x {}", shell_quote(remote)),
     ))?;
     Ok(output.status == 0)
 }
@@ -813,80 +904,123 @@ fn device_abi<T: AdbTransport + ?Sized>(transport: &mut T, serial: &str) -> Resu
     match abi {
         "arm64-v8a" | "x86_64" => Ok(abi.to_owned()),
         other => Err(Error::Android(format!(
-            "Android ABI {other} has no lampas replay worker; supported ABIs are arm64-v8a and x86_64"
+            "Android ABI {other} has no lampas replay helper; supported ABIs are arm64-v8a and x86_64"
         ))),
     }
 }
 
-fn resolve_worker(abi: &str) -> Result<PathBuf, Error> {
+fn resolve_apk(abi: &str) -> Result<PathBuf, Error> {
     if let Some(configured) = std::env::var_os(ANDROID_REPLAY_ENV) {
         let path = PathBuf::from(configured);
         if path.is_file() {
             return Ok(path);
         }
         return Err(Error::Android(format!(
-            "Android replay worker override {ANDROID_REPLAY_ENV} points at {} which does not exist",
+            "Android replay helper override {ANDROID_REPLAY_ENV} points at {} which does not exist",
             path.display()
         )));
     }
     let directory = crate::launcher::executable_directory()?;
-    let path = directory.join("android").join(abi).join("lampas");
+    let path = directory
+        .join("android")
+        .join(abi)
+        .join("lampas-replay.apk");
     if path.is_file() {
         Ok(path)
     } else {
         Err(Error::Android(format!(
-            "packaged Android replay worker {} does not exist; build android/{abi}/lampas or set {ANDROID_REPLAY_ENV}",
+            "packaged Android replay helper {} does not exist; build android/{abi}/lampas-replay.apk or set {ANDROID_REPLAY_ENV}",
             path.display()
         )))
     }
 }
 
-fn ensure_worker<T: AdbTransport + ?Sized>(
+fn install_apk<T: AdbTransport + ?Sized>(
     transport: &mut T,
     serial: &str,
-    host: &Path,
-    abi: &str,
-) -> Result<String, Error> {
-    let bytes = std::fs::read(host)?;
-    let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
-    let directory = format!("{LOCAL_TMP}/lampas/bin/{abi}/{hash:016x}");
-    let remote = format!("{directory}/lampas");
-    if remote_executable(transport, serial, &remote)? {
-        return Ok(remote);
-    }
-    let part = format!("{remote}.part");
-    shell_checked(
-        transport,
-        serial,
-        &format!("mkdir -p {}", shell_quote(&directory)),
-        "create Android replay worker directory",
-    )?;
+    apk: &Path,
+) -> Result<(), Error> {
     let args = vec![
         OsString::from("-s"),
         OsString::from(serial),
-        OsString::from("push"),
-        host.as_os_str().to_owned(),
-        OsString::from(&part),
+        OsString::from("install"),
+        OsString::from("-r"),
+        apk.as_os_str().to_owned(),
     ];
-    checked(transport.run(&args)?, "push Android replay worker")?;
+    let output = transport.run(&args)?;
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    if output.status == 0 && stdout.contains("Success") && !combined.contains("Failure") {
+        return Ok(());
+    }
+    if combined.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+        || combined.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES")
+    {
+        let uninstall_args = vec![
+            OsString::from("-s"),
+            OsString::from(serial),
+            OsString::from("uninstall"),
+            OsString::from(HELPER_PACKAGE),
+        ];
+        transport.run(&uninstall_args)?;
+        let retry = transport.run(&args)?;
+        let retry_stdout = text(&retry.stdout);
+        let retry_stderr = text(&retry.stderr);
+        let retry_combined = format!("{retry_stdout}\n{retry_stderr}");
+        if retry.status == 0
+            && retry_stdout.contains("Success")
+            && !retry_combined.contains("Failure")
+        {
+            return Ok(());
+        }
+        return Err(Error::Android(format!(
+            "cannot install Android replay helper {}: {}",
+            apk.display(),
+            retry_combined.trim()
+        )));
+    }
+    Err(Error::Android(format!(
+        "cannot install Android replay helper {}: {}",
+        apk.display(),
+        combined.trim()
+    )))
+}
+
+fn ensure_helper<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    apk: &Path,
+) -> Result<(), Error> {
+    let bytes = std::fs::read(apk)?;
+    let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
+    let marker = remote_path("", &format!(".lampas-replay-{hash:016x}"));
+    if remote_exists(transport, serial, &marker)? {
+        return Ok(());
+    }
+    install_apk(transport, serial, apk)?;
+    let init = format!("am instrument -w -e action init {HELPER_COMPONENT}");
+    let output = transport.run(&shell_args(serial, &init))?;
+    let stdout = text(&output.stdout);
+    if instrumentation_code(&stdout) != Some(0) {
+        return Err(Error::Android(format!(
+            "cannot initialize Android replay helper: {}",
+            instrumentation_output(&output)
+        )));
+    }
     shell_checked(
         transport,
         serial,
-        &format!(
-            "chmod 755 {} && mv -f {} {}",
-            shell_quote(&part),
-            shell_quote(&part),
-            shell_quote(&remote)
-        ),
-        "install Android replay worker",
+        &format!("touch {}", shell_quote(&marker)),
+        "record the installed Android replay helper",
     )?;
-    Ok(remote)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -903,14 +1037,16 @@ mod tests {
         abi: String,
         properties: DeviceIdentity,
         files: BTreeMap<String, Vec<u8>>,
-        executables: BTreeSet<String>,
         run_stdout: String,
         run_stderr: String,
         run_code: i32,
         output_payload: Option<Vec<u8>>,
         commands: Vec<String>,
-        pushed_worker: usize,
-        executed: RefCell<Option<String>>,
+        installs: usize,
+        uninstalls: usize,
+        first_install_fails: bool,
+        instrumentation_failure: bool,
+        executed: RefCell<Option<Vec<String>>>,
     }
 
     impl FakeAdb {
@@ -925,13 +1061,15 @@ mod tests {
                     soc: "SM8550".to_owned(),
                 },
                 files: BTreeMap::new(),
-                executables: BTreeSet::new(),
                 run_stdout: String::new(),
                 run_stderr: String::new(),
                 run_code: 0,
                 output_payload: None,
                 commands: Vec::new(),
-                pushed_worker: 0,
+                installs: 0,
+                uninstalls: 0,
+                first_install_fails: false,
+                instrumentation_failure: false,
                 executed: RefCell::new(None),
             }
         }
@@ -950,11 +1088,60 @@ mod tests {
             values
         }
 
-        fn worker_output_path(command: &str) -> Option<String> {
-            let marker = "'--out' '";
-            let start = command.find(marker)? + marker.len();
-            let end = command[start..].find('\'')?;
-            Some(command[start..start + end].to_owned())
+        fn install_response(fails: bool) -> AdbOutput {
+            if fails {
+                AdbOutput {
+                    status: 1,
+                    stdout: b"Performing Streamed Install\n".to_vec(),
+                    stderr:
+                        b"adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n"
+                            .to_vec(),
+                }
+            } else {
+                AdbOutput {
+                    status: 0,
+                    stdout: b"Performing Streamed Install\nSuccess\n".to_vec(),
+                    stderr: Vec::new(),
+                }
+            }
+        }
+
+        fn run_job(&mut self, token: &str) -> AdbOutput {
+            let args_remote = remote_path(token, ".args");
+            let args_text = self
+                .files
+                .get(&args_remote)
+                .map(|bytes| text(bytes))
+                .unwrap_or_default();
+            let arguments = args_text.lines().map(str::to_owned).collect::<Vec<_>>();
+            if self.instrumentation_failure {
+                return AdbOutput {
+                    status: 0,
+                    stdout: b"INSTRUMENTATION_FAILED: process crashed\n".to_vec(),
+                    stderr: Vec::new(),
+                };
+            }
+            self.files.insert(
+                remote_path(token, ".stdout"),
+                self.run_stdout.as_bytes().to_vec(),
+            );
+            self.files.insert(
+                remote_path(token, ".stderr"),
+                self.run_stderr.as_bytes().to_vec(),
+            );
+            if let (Some(payload), Some(position)) = (
+                self.output_payload.clone(),
+                arguments.iter().position(|argument| argument == "--out"),
+            ) && let Some(output) = arguments.get(position + 1)
+            {
+                self.files.insert(output.clone(), payload);
+            }
+            *self.executed.borrow_mut() = Some(arguments);
+            AdbOutput {
+                status: 0,
+                stdout: format!("INSTRUMENTATION_CODE: {}\n", self.run_code).into_bytes(),
+                stderr: Vec::new(),
+            }
         }
     }
 
@@ -965,9 +1152,12 @@ mod tests {
                 .map(|argument| argument.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.commands.push(joined.clone());
-            let parts: Vec<&str> = joined.split(' ').collect();
-            if parts.first() == Some(&"devices") {
+            self.commands.push(joined);
+            let parts: Vec<String> = args
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            if parts.first().map(String::as_str) == Some("devices") {
                 return Ok(AdbOutput {
                     status: 0,
                     stdout: format!("List of devices attached\n{}\tdevice\n", self.serial)
@@ -975,28 +1165,44 @@ mod tests {
                     stderr: Vec::new(),
                 });
             }
-            if args.len() == 5 && args[2] == "push" {
-                let local = PathBuf::from(&args[3]);
-                let remote = args[4].to_string_lossy().into_owned();
-                let bytes = std::fs::read(&local)?;
-                if remote.contains("/lampas/bin/") {
-                    self.pushed_worker += 1;
+            if parts.len() == 5 && parts[2] == "install" {
+                if self.first_install_fails && self.installs == 0 {
+                    self.installs += 1;
+                    return Ok(Self::install_response(true));
                 }
+                self.installs += 1;
+                return Ok(Self::install_response(false));
+            }
+            if parts.len() == 4 && parts[2] == "uninstall" {
+                self.uninstalls += 1;
+                return Ok(AdbOutput::ok());
+            }
+            if parts.len() == 5 && parts[2] == "push" {
+                let local = PathBuf::from(&parts[3]);
+                let remote = parts[4].clone();
+                let bytes = std::fs::read(&local)?;
                 self.files.insert(remote, bytes);
                 return Ok(AdbOutput::ok());
             }
-            if args.len() == 5 && args[2] == "exec-out" && args[3] == "cat" {
-                let remote = args[4].to_string_lossy().into_owned();
-                return Ok(AdbOutput {
-                    status: 0,
-                    stdout: self.files.get(&remote).cloned().unwrap_or_default(),
-                    stderr: Vec::new(),
+            if parts.len() == 5 && parts[2] == "exec-out" && parts[3] == "cat" {
+                let remote = &parts[4];
+                return Ok(match self.files.get(remote) {
+                    Some(bytes) => AdbOutput {
+                        status: 0,
+                        stdout: bytes.clone(),
+                        stderr: Vec::new(),
+                    },
+                    None => AdbOutput {
+                        status: 1,
+                        stdout: Vec::new(),
+                        stderr: b"cat: missing\n".to_vec(),
+                    },
                 });
             }
-            if args.len() < 4 || args[2] != "shell" {
+            if parts.len() < 4 || parts[2] != "shell" {
                 return Ok(AdbOutput::ok());
             }
-            let command = args[3].to_string_lossy().into_owned();
+            let command = parts[3].clone();
             if command == "getprop ro.product.cpu.abi" {
                 return Ok(AdbOutput {
                     status: 0,
@@ -1017,16 +1223,6 @@ mod tests {
                 });
             }
             if let Some(path) = command
-                .strip_prefix("test -x '")
-                .and_then(|rest| rest.strip_suffix('\''))
-            {
-                return Ok(AdbOutput {
-                    status: i32::from(!self.executables.contains(path)),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                });
-            }
-            if let Some(path) = command
                 .strip_prefix("test -f '")
                 .and_then(|rest| rest.strip_suffix('\''))
             {
@@ -1036,41 +1232,34 @@ mod tests {
                     stderr: Vec::new(),
                 });
             }
-            if command.starts_with("mkdir -p ") {
+            if command.starts_with("chmod 644 ") {
                 return Ok(AdbOutput::ok());
             }
-            if let Some(rest) = command.strip_prefix("chmod 755 ") {
+            if let Some(rest) = command.strip_prefix("touch ") {
                 let paths = Self::quoted_paths(rest);
-                if let (Some(first), Some(last)) = (paths.first(), paths.last())
-                    && let Some(bytes) = self.files.remove(first)
-                {
-                    self.files.insert(last.clone(), bytes);
-                    self.executables.insert(last.clone());
+                for path in paths {
+                    self.files.insert(path, Vec::new());
                 }
                 return Ok(AdbOutput::ok());
             }
-            if let Some(rest) = command.strip_prefix("rm -rf ") {
+            if let Some(rest) = command.strip_prefix("rm -f ") {
                 let paths = Self::quoted_paths(rest);
-                if let Some(prefix) = paths.first() {
-                    self.files.retain(|path, _| !path.starts_with(prefix));
-                    self.executables.retain(|path| !path.starts_with(prefix));
+                for path in paths {
+                    self.files.remove(&path);
                 }
                 return Ok(AdbOutput::ok());
             }
-            if command.contains(REMOTE_STATUS) {
-                *self.executed.borrow_mut() = Some(command.clone());
-                if let (Some(payload), Some(output)) = (
-                    self.output_payload.clone(),
-                    Self::worker_output_path(&command),
-                ) {
-                    self.files.insert(output, payload);
-                }
+            if command == format!("am instrument -w -e action init {HELPER_COMPONENT}") {
                 return Ok(AdbOutput {
                     status: 0,
-                    stdout: format!("{}\n{REMOTE_STATUS} {}\n", self.run_stdout, self.run_code)
-                        .into_bytes(),
-                    stderr: self.run_stderr.clone().into_bytes(),
+                    stdout: b"INSTRUMENTATION_CODE: 0\n".to_vec(),
+                    stderr: Vec::new(),
                 });
+            }
+            let prefix = "am instrument -w -e token '";
+            if let Some(rest) = command.strip_prefix(prefix) {
+                let token = rest.split('\'').next().unwrap_or("");
+                return Ok(self.run_job(token));
             }
             Ok(AdbOutput::ok())
         }
@@ -1159,17 +1348,17 @@ mod tests {
             .into_command()
     }
 
-    fn worker_fixture(directory: &Path) -> PathBuf {
-        let path = directory.join("lampas-worker");
-        std::fs::write(&path, b"worker").unwrap();
+    fn apk_fixture(directory: &Path) -> PathBuf {
+        let path = directory.join("lampas-replay.apk");
+        std::fs::write(&path, b"replay-helper-apk").unwrap();
         path
     }
 
     #[test]
-    fn replay_runs_on_the_captured_android_device_and_pulls_outputs() {
+    fn replay_runs_inside_the_helper_apk_and_pulls_outputs() {
         let directory = scratch("success");
         let capture = capture_fixture(&directory);
-        let worker = worker_fixture(&directory);
+        let apk = apk_fixture(&directory);
         let shader = directory.join("shader.spv");
         std::fs::write(&shader, [1u8, 2, 3, 4]).unwrap();
         let output = directory.join("image.png");
@@ -1190,30 +1379,48 @@ mod tests {
             "--frame",
             "2",
         ]);
-        let result =
-            execute_with_worker(&mut fake, &environment(), &parsed, Some(2), None, &worker)
-                .expect("remote replay succeeds");
+        let result = execute_with_apk(&mut fake, &environment(), &parsed, Some(2), None, &apk)
+            .expect("remote replay succeeds");
         assert_eq!(result, "replay device\n");
         assert_eq!(std::fs::read(&output).unwrap(), b"png-bytes");
-        let executed = fake.executed.borrow().clone().expect("worker executed");
-        assert!(executed.contains("'replay'"), "{executed}");
-        assert!(executed.contains("capture.lcap"), "{executed}");
-        assert!(executed.contains("'--frame' '2'"), "{executed}");
-        assert!(executed.contains("--shader"), "{executed}");
-        assert!(executed.contains("'5="), "{executed}");
-        assert!(executed.contains("--out"), "{executed}");
-        assert_eq!(fake.pushed_worker, 1);
+        let executed = fake.executed.borrow().clone().expect("helper executed");
+        assert_eq!(executed[0], "replay");
         assert!(
-            fake.executables
-                .iter()
-                .any(|path| path.contains("/lampas/bin/arm64-v8a/"))
+            executed[1].starts_with(HELPER_FILES) && executed[1].ends_with("-capture.lcap"),
+            "{executed:?}"
         );
-        assert!(fake.commands.iter().any(|entry| entry.contains("rm -rf")));
+        assert!(
+            executed.windows(2).any(|pair| pair == ["--frame", "2"]),
+            "{executed:?}"
+        );
+        assert!(executed.iter().any(|argument| argument == "--shader"));
+        assert!(
+            executed
+                .iter()
+                .any(|argument| argument.starts_with("5=") && argument.contains(HELPER_FILES)),
+            "{executed:?}"
+        );
+        assert!(executed.iter().any(|argument| argument == "--out"));
+        assert_eq!(fake.installs, 1);
+        assert!(
+            fake.commands
+                .iter()
+                .any(|entry| entry.contains("am instrument -w -e token"))
+        );
+        assert!(fake.commands.iter().any(|entry| entry.contains("rm -f ")));
+        assert!(
+            fake.commands
+                .iter()
+                .all(|entry| !entry.contains("/data/local/tmp")),
+            "{:?}",
+            fake.commands
+        );
         assert!(
             fake.files
                 .keys()
-                .all(|path| !path.contains("/lampas-replay-")),
-            "staging and inputs are cleaned up"
+                .all(|path| !path.starts_with(HELPER_FILES) || path.contains(".lampas-replay-")),
+            "staging files are cleaned up: {:?}",
+            fake.files.keys().collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -1222,7 +1429,7 @@ mod tests {
     fn replay_propagates_remote_exit_status_and_message_while_pulling_outputs() {
         let directory = scratch("failure");
         let capture = capture_fixture(&directory);
-        let worker = worker_fixture(&directory);
+        let apk = apk_fixture(&directory);
         let output = directory.join("image.raw");
         let mut fake = FakeAdb::new();
         fake.run_code = 3;
@@ -1231,13 +1438,13 @@ mod tests {
         let capture_text = capture.display().to_string();
         let output_text = output.display().to_string();
         let parsed = command(&["lampas", "replay", &capture_text, "--out", &output_text]);
-        let error = execute_with_worker(
+        let error = execute_with_apk(
             &mut fake,
             &environment(),
             &parsed,
             None,
             Some("emulator-5554"),
-            &worker,
+            &apk,
         )
         .expect_err("remote failure must fail");
         match error {
@@ -1248,7 +1455,7 @@ mod tests {
             other => panic!("expected remote error, got {other}"),
         }
         assert_eq!(std::fs::read(&output).unwrap(), b"partial");
-        assert!(fake.commands.iter().any(|entry| entry.contains("rm -rf")));
+        assert!(fake.commands.iter().any(|entry| entry.contains("rm -f ")));
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -1256,21 +1463,24 @@ mod tests {
     fn replay_matches_the_captured_device_identity_when_no_device_is_requested() {
         let directory = scratch("identity");
         let capture = capture_fixture(&directory);
-        let worker = worker_fixture(&directory);
+        let apk = apk_fixture(&directory);
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "profile", &capture_text]);
         let mut fake = FakeAdb::new();
         fake.run_stdout = "gpu total=1us\n".to_owned();
-        let result = execute_with_worker(&mut fake, &environment(), &parsed, None, None, &worker)
+        let result = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
             .expect("matching device is selected");
         assert_eq!(result, "gpu total=1us\n");
-        let executed = fake.executed.borrow().clone().expect("worker executed");
-        assert!(executed.contains("'profile'"), "{executed}");
-        assert!(executed.contains("capture.lcap"), "{executed}");
+        let executed = fake.executed.borrow().clone().expect("helper executed");
+        assert_eq!(executed[0], "profile");
+        assert!(
+            executed[1].starts_with(HELPER_FILES) && executed[1].ends_with("-capture.lcap"),
+            "{executed:?}"
+        );
 
         let mut other = FakeAdb::new();
         other.properties.model = "Different_Device".to_owned();
-        let error = execute_with_worker(&mut other, &environment(), &parsed, None, None, &worker)
+        let error = execute_with_apk(&mut other, &environment(), &parsed, None, None, &apk)
             .expect_err("mismatched device must not replay");
         assert!(
             error
@@ -1279,27 +1489,72 @@ mod tests {
             "{error}"
         );
         assert!(other.executed.borrow().is_none());
+        assert_eq!(other.installs, 0);
         let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
-    fn replay_reuses_the_cached_worker_binary() {
+    fn replay_reuses_the_installed_helper_apk() {
         let directory = scratch("cache");
         let capture = capture_fixture(&directory);
-        let worker = worker_fixture(&directory);
+        let apk = apk_fixture(&directory);
         let capture_text = capture.display().to_string();
         let parsed = command(&["lampas", "profile", &capture_text]);
         let mut fake = FakeAdb::new();
-        let first =
-            execute_with_worker(&mut fake, &environment(), &parsed, None, None, &worker).unwrap();
+        let first = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk).unwrap();
         let second =
-            execute_with_worker(&mut fake, &environment(), &parsed, None, None, &worker).unwrap();
+            execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk).unwrap();
         assert_eq!(first, second);
-        assert_eq!(fake.pushed_worker, 1);
+        assert_eq!(fake.installs, 1);
+        let init = fake
+            .commands
+            .iter()
+            .filter(|command| command.contains("-e action init"))
+            .count();
+        assert_eq!(init, 1);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn replay_reinstalls_the_helper_apk_after_a_signature_conflict() {
+        let directory = scratch("signature");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let capture_text = capture.display().to_string();
+        let parsed = command(&["lampas", "profile", &capture_text]);
+        let mut fake = FakeAdb::new();
+        fake.first_install_fails = true;
+        execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+            .expect("signature conflict uninstalls and installs again");
+        assert_eq!(fake.installs, 2);
+        assert_eq!(fake.uninstalls, 1);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn replay_reports_helper_failures_and_cleans_staging_files() {
+        let directory = scratch("helper-failure");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let capture_text = capture.display().to_string();
+        let parsed = command(&["lampas", "profile", &capture_text]);
+        let mut fake = FakeAdb::new();
+        fake.instrumentation_failure = true;
+        let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+            .expect_err("crashed helper must fail");
         assert!(
-            fake.commands
-                .iter()
-                .any(|command| command.contains("test -x"))
+            error
+                .to_string()
+                .contains("Android replay helper failed: INSTRUMENTATION_FAILED"),
+            "{error}"
+        );
+        assert!(fake.commands.iter().any(|entry| entry.contains("rm -f ")));
+        assert!(
+            fake.files
+                .keys()
+                .all(|path| !path.starts_with(HELPER_FILES) || path.contains(".lampas-replay-")),
+            "{:?}",
+            fake.files.keys().collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -1431,9 +1686,12 @@ mod tests {
                 | crate::Command::Minimize { frame, .. } => frame.frame,
                 _ => None,
             };
-            let plan = Plan::of(&parsed, frame, "/data/local/tmp/stage").expect("plan builds");
+            let plan = Plan::of(&parsed, frame, "r123-1").expect("plan builds");
             assert_eq!(plan.arguments[0], name);
-            assert_eq!(plan.arguments[1], "/data/local/tmp/stage/capture.lcap");
+            assert_eq!(
+                plan.arguments[1],
+                format!("{HELPER_FILES}/r123-1-capture.lcap")
+            );
             assert_eq!(plan.uploads.len(), 1);
             assert_eq!(plan.uploads[0].host, capture);
         }
@@ -1446,7 +1704,7 @@ mod tests {
             "--oracle",
             "runner",
         ]);
-        let error = match Plan::of(&parsed, None, "/data/local/tmp/stage") {
+        let error = match Plan::of(&parsed, None, "r123-1") {
             Ok(_) => panic!("custom oracle must be rejected"),
             Err(error) => error,
         };

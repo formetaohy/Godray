@@ -16,6 +16,8 @@ mod diff;
 mod direct3d;
 mod direct3d11;
 mod direct3d_content;
+#[cfg(unix)]
+pub mod embed;
 pub mod format;
 mod launcher;
 mod metal;
@@ -1086,6 +1088,47 @@ pub fn run() -> Result<(), Error> {
     Ok(())
 }
 
+fn replay_minimize_oracle(
+    property: lampas_minimize::Property,
+    validate: bool,
+    frame: Option<u32>,
+) -> Result<lampas_minimize::OracleKind, Error> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(lampas_minimize::OracleKind::InProcess {
+            property,
+            validate,
+            frame,
+            runner: Box::new(move |candidate, validate, frame| {
+                let mut argv = vec!["lampas".to_owned(), "replay".to_owned()];
+                if validate {
+                    argv.push("--validate".to_owned());
+                }
+                if let Some(frame) = frame {
+                    argv.push("--frame".to_owned());
+                    argv.push(frame.to_string());
+                }
+                argv.push(candidate.display().to_string());
+                let outcome = crate::embed::run_embedded(&argv);
+                (!outcome.crashed).then(|| lampas_minimize::ReplayRun {
+                    code: Some(outcome.code),
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr,
+                })
+            }),
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(lampas_minimize::OracleKind::Replay {
+            property,
+            lampas: lampas_minimize::lampas_executable().map_err(Error::Minimize)?,
+            validate,
+            frame,
+        })
+    }
+}
+
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
     let frame = command.frame();
     if let Some(output) = replay_target::dispatch(&command, frame)? {
@@ -1642,12 +1685,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => {
             let plan = lampas_minimize::load_plan(&capture, frame).map_err(Error::Minimize)?;
             let kind = if oracle.is_empty() {
-                lampas_minimize::OracleKind::Replay {
-                    property: property.into(),
-                    lampas: lampas_minimize::lampas_executable().map_err(Error::Minimize)?,
-                    validate: !no_validate,
-                    frame,
-                }
+                replay_minimize_oracle(property.into(), !no_validate, frame)?
             } else {
                 let mut arguments = oracle;
                 let program = arguments.remove(0);

@@ -1,0 +1,18 @@
+[package]
+name = "lampas-android"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "lampas_replay"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+lampas-cli = { workspace = true }
+
+[lints]
+workspace = true

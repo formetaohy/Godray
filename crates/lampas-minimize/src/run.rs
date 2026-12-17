@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::oracle::{Error, Oracle, Verdict};
@@ -28,10 +28,24 @@ impl Property {
     }
 }
 
+pub struct ReplayRun {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub type ReplayCallback = Box<dyn FnMut(&Path, bool, Option<u32>) -> Option<ReplayRun>>;
+
 pub enum OracleKind {
     Replay {
         property: Property,
         lampas: PathBuf,
+        validate: bool,
+        frame: Option<u32>,
+    },
+    InProcess {
+        property: Property,
+        runner: ReplayCallback,
         validate: bool,
         frame: Option<u32>,
     },
@@ -41,34 +55,53 @@ pub enum OracleKind {
     },
 }
 
+enum OracleImpl {
+    Replay(ReplayOracle),
+    Shell {
+        program: String,
+        arguments: Vec<String>,
+    },
+}
+
 pub struct ProcessOracle {
-    kind: OracleKind,
-    replay: Option<ReplayOracle>,
+    oracle: OracleImpl,
     timeout: Duration,
     output_limit: usize,
 }
 
 impl ProcessOracle {
     pub fn new(kind: OracleKind) -> Self {
-        let replay = match &kind {
+        let oracle = match kind {
             OracleKind::Replay {
                 property,
                 lampas,
                 validate,
                 frame,
-            } => Some(ReplayOracle {
-                property: *property,
-                lampas: lampas.clone(),
-                validate: *validate,
-                frame: *frame,
+            } => OracleImpl::Replay(ReplayOracle {
+                property,
+                runner: ReplayRunner::Process(lampas),
+                validate,
+                frame,
                 baseline: None,
                 notes: Vec::new(),
             }),
-            OracleKind::Shell { .. } => None,
+            OracleKind::InProcess {
+                property,
+                runner,
+                validate,
+                frame,
+            } => OracleImpl::Replay(ReplayOracle {
+                property,
+                runner: ReplayRunner::Callback(runner),
+                validate,
+                frame,
+                baseline: None,
+                notes: Vec::new(),
+            }),
+            OracleKind::Shell { program, arguments } => OracleImpl::Shell { program, arguments },
         };
         Self {
-            kind,
-            replay,
+            oracle,
             timeout: ORACLE_TIMEOUT,
             output_limit: ORACLE_OUTPUT_LIMIT,
         }
@@ -85,41 +118,36 @@ impl ProcessOracle {
     }
 
     pub fn notes(&self) -> &[String] {
-        self.replay
-            .as_ref()
-            .map(|oracle| oracle.notes.as_slice())
-            .unwrap_or(&[])
+        match &self.oracle {
+            OracleImpl::Replay(oracle) => oracle.notes.as_slice(),
+            OracleImpl::Shell { .. } => &[],
+        }
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            timeout: self.timeout,
+            output: self.output_limit,
+        }
     }
 }
 
 impl Oracle for ProcessOracle {
     fn test(&mut self, candidate: &Path) -> Verdict {
-        let limits = Limits {
-            timeout: self.timeout,
-            output: self.output_limit,
-        };
-        match &self.kind {
-            OracleKind::Replay { .. } => {
-                let oracle = self.replay.as_mut().expect("replay oracle is present");
-                oracle.test(candidate, limits)
-            }
-            OracleKind::Shell { program, arguments } => {
+        let limits = self.limits();
+        match &mut self.oracle {
+            OracleImpl::Replay(oracle) => oracle.test(candidate, limits),
+            OracleImpl::Shell { program, arguments } => {
                 shell_verdict(program, arguments, candidate, limits)
             }
         }
     }
 
     fn calibrate(&mut self, input: &Path) -> Verdict {
-        let limits = Limits {
-            timeout: self.timeout,
-            output: self.output_limit,
-        };
-        match &self.kind {
-            OracleKind::Replay { .. } => {
-                let oracle = self.replay.as_mut().expect("replay oracle is present");
-                oracle.calibrate(input, limits)
-            }
-            OracleKind::Shell { .. } => self.test(input),
+        let limits = self.limits();
+        match &mut self.oracle {
+            OracleImpl::Replay(oracle) => oracle.calibrate(input, limits),
+            OracleImpl::Shell { .. } => self.test(input),
         }
     }
 }
@@ -131,7 +159,7 @@ struct Limits {
 }
 
 struct Output {
-    status: ExitStatus,
+    status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -183,9 +211,14 @@ fn read_capped(mut reader: impl Read, limit: usize) -> Vec<u8> {
     kept
 }
 
+enum ReplayRunner {
+    Process(PathBuf),
+    Callback(ReplayCallback),
+}
+
 struct ReplayOracle {
     property: Property,
-    lampas: PathBuf,
+    runner: ReplayRunner,
     validate: bool,
     frame: Option<u32>,
     baseline: Option<Baseline>,
@@ -260,19 +293,29 @@ impl ReplayOracle {
     }
 
     fn execute_with(&mut self, candidate: &Path, validate: bool, limits: Limits) -> Outcome {
-        let mut command = Command::new(&self.lampas);
-        command.arg("replay");
-        if validate {
-            command.arg("--validate");
-        }
-        if let Some(frame) = self.frame {
-            command.arg("--frame").arg(frame.to_string());
-        }
-        command.arg(candidate);
-        let Some(output) = run_capped(command, limits) else {
+        let run = match &mut self.runner {
+            ReplayRunner::Process(lampas) => {
+                let mut command = Command::new(lampas);
+                command.arg("replay");
+                if validate {
+                    command.arg("--validate");
+                }
+                if let Some(frame) = self.frame {
+                    command.arg("--frame").arg(frame.to_string());
+                }
+                command.arg(candidate);
+                run_capped(command, limits).map(|output| ReplayRun {
+                    code: output.status.code(),
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                })
+            }
+            ReplayRunner::Callback(runner) => runner(candidate, validate, self.frame),
+        };
+        let Some(output) = run else {
             return Outcome::unknown();
         };
-        let parsed = parse_replay_output(&output.status, &output.stdout, &output.stderr);
+        let parsed = parse_replay_output(output.code, &output.stdout, &output.stderr);
         if validate && parsed.validation_missing {
             self.validate = false;
             self.notes.push(
@@ -351,15 +394,12 @@ fn evaluate(property: Property, outcome: &Outcome) -> Verdict {
     }
 }
 
-fn parse_replay_output(status: &std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> Outcome {
+fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outcome {
     let stdout_text = String::from_utf8_lossy(stdout);
     let stderr_text = String::from_utf8_lossy(stderr);
     let text = format!("{stdout_text}{stderr_text}");
-    let crashed = status.code().is_none()
-        || status
-            .code()
-            .is_some_and(|code| CRASH_CODES.contains(&code));
-    let failed = !status.success() || crashed;
+    let crashed = code.is_none() || code.is_some_and(|code| CRASH_CODES.contains(&code));
+    let failed = code != Some(0) || crashed;
     let compare = if text.contains("compare identical") {
         Compare::Identical
     } else if text.contains("compare differ=") {
@@ -385,8 +425,7 @@ fn parse_replay_output(status: &std::process::ExitStatus, stdout: &[u8], stderr:
             validation_errors.push(message);
         }
     }
-    let structural =
-        failed && !crashed && !matches!(status.code(), Some(3)) && validation_errors.is_empty();
+    let structural = failed && !crashed && code != Some(3) && validation_errors.is_empty();
     Outcome {
         compare,
         failed,

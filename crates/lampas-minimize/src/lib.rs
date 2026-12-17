@@ -13,7 +13,7 @@ pub mod transform;
 pub use backend::Plan;
 pub use ddmin::{Outcome, Progress, minimize, minimize_limited};
 pub use oracle::{Error, Oracle, Verdict};
-pub use run::{OracleKind, ProcessOracle, Property, lampas_executable};
+pub use run::{OracleKind, ProcessOracle, Property, ReplayCallback, ReplayRun, lampas_executable};
 pub use scan::{CapturePlan, Selection};
 pub use transform::{Rewrite, rewrite};
 
