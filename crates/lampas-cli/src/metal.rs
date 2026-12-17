@@ -766,31 +766,15 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             sub,
             first,
             count,
-            out,
-            cage,
-            force,
             ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            if *cage {
-                return Err(metal_error(
-                    "Metal mesh export of tessellation cages requires post-tessellation capture, which is not yet wired",
-                ));
-            }
             let data = Capture::load(capture, Verification::Complete)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::geometry_text(
-                &data,
-                index,
-                *event,
-                *instance,
-                *sub,
-                *first,
-                *count,
-                out.as_deref(),
-                *force,
+                &data, index, *event, *instance, *sub, *first, *count,
             )?))
         }
         Command::History {

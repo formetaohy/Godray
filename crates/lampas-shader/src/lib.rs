@@ -11,8 +11,6 @@ pub mod meshout;
 pub mod message;
 pub mod metallib;
 pub mod msl;
-pub mod msl_meshout;
-pub mod msltess;
 mod printf;
 pub mod tcsout;
 pub mod tesout;

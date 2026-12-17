@@ -708,7 +708,6 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
             tile_count: 1,
         }],
         flags: 0,
-        whole_resource: false,
     };
     let records = vec![
         md::Record::Resource {

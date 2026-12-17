@@ -144,61 +144,6 @@ fn signature_u8(fields: &[String], index: usize) -> Result<u32> {
     Ok(value)
 }
 
-pub(crate) fn signature_element_slots(
-    module: &ModuleText,
-    element_id: u32,
-) -> Result<Vec<SignatureSlot>> {
-    let fields = tuple_operands(module.node(element_id)?)?;
-    if fields.len() < 10 {
-        return Err(Error::DxilMalformed(
-            "output signature element is incomplete",
-        ));
-    }
-    let sig_id = signature_u8(&fields, 0)?;
-    let name = crate::dxil::text::metadata_string(&fields[1])
-        .ok_or(Error::DxilMalformed("output signature element name"))?
-        .to_owned();
-    let component_type = signature_u8(&fields, 2)?;
-    let system_value = signature_u8(&fields, 3)?;
-    let row_count = signature_u8(&fields, 6)?;
-    let column_mask = signature_u8(&fields, 7)?;
-    let row = signature_u8(&fields, 8)?;
-    let indices = semantic_index_list(&fields, module, row_count, sig_id)?;
-    let scalar = scalar_of(component_type)?;
-    if row_count == 0 {
-        return Err(Error::DxilUnsupported(format!(
-            "output semantic {name} has no register rows"
-        )));
-    }
-    if column_mask == 0 {
-        return Err(Error::DxilUnsupported(format!(
-            "output semantic {name} has no written columns"
-        )));
-    }
-    let count = column_mask as u8;
-    let start_column = signature_u8(&fields, 9)? as u8;
-    let mut slots = Vec::new();
-    for semantic_index in indices {
-        slots.push(SignatureSlot {
-            name: name.clone(),
-            semantic_index,
-            sig_id,
-            row,
-            row_count: row_count.max(1) as u8,
-            start_column,
-            column_count: count.max(1),
-            scalar,
-            system_value,
-            offset: 0,
-            leaf: LeafKind::Vector {
-                scalar,
-                count: u32::from(count.max(1)),
-            },
-        });
-    }
-    Ok(slots)
-}
-
 pub fn output_signature(module: &ModuleText, entry_node: u32) -> Result<Vec<SignatureSlot>> {
     let fields = module.entry_fields(entry_node)?;
     let signature = fields.get(2).and_then(|token| reference_id(token));
@@ -217,7 +162,53 @@ pub fn output_signature(module: &ModuleText, entry_node: u32) -> Result<Vec<Sign
         let Some(element_id) = reference_id(&token) else {
             continue;
         };
-        slots.extend(signature_element_slots(module, element_id)?);
+        let fields = tuple_operands(module.node(element_id)?)?;
+        if fields.len() < 10 {
+            return Err(Error::DxilMalformed(
+                "output signature element is incomplete",
+            ));
+        }
+        let sig_id = signature_u8(&fields, 0)?;
+        let name = crate::dxil::text::metadata_string(&fields[1])
+            .ok_or(Error::DxilMalformed("output signature element name"))?
+            .to_owned();
+        let component_type = signature_u8(&fields, 2)?;
+        let system_value = signature_u8(&fields, 3)?;
+        let row_count = signature_u8(&fields, 6)?;
+        let column_mask = signature_u8(&fields, 7)?;
+        let row = signature_u8(&fields, 8)?;
+        let indices = semantic_index_list(&fields, module, row_count, sig_id)?;
+        let scalar = scalar_of(component_type)?;
+        if row_count == 0 {
+            return Err(Error::DxilUnsupported(format!(
+                "output semantic {name} has no register rows"
+            )));
+        }
+        if column_mask == 0 {
+            return Err(Error::DxilUnsupported(format!(
+                "output semantic {name} has no written columns"
+            )));
+        }
+        let count = column_mask as u8;
+        let start_column = signature_u8(&fields, 9)? as u8;
+        for semantic_index in indices {
+            slots.push(SignatureSlot {
+                name: name.clone(),
+                semantic_index,
+                sig_id,
+                row,
+                row_count: row_count.max(1) as u8,
+                start_column,
+                column_count: count.max(1),
+                scalar,
+                system_value,
+                offset: 0,
+                leaf: LeafKind::Vector {
+                    scalar,
+                    count: u32::from(count.max(1)),
+                },
+            });
+        }
     }
     Ok(slots)
 }

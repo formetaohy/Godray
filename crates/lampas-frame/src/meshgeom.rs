@@ -126,10 +126,7 @@ fn column_of(slot: &OutputSlot) -> MeshColumn {
     MeshColumn {
         name: slot.name.clone(),
         location: slot.location,
-        built_in: slot
-            .built_in
-            .or_else(|| leaf.and_then(|leaf| leaf.member_built_in))
-            .map(|built_in| format!("{built_in:?}")),
+        built_in: slot.built_in.map(|built_in| format!("{built_in:?}")),
         components: leaf
             .map(|leaf| match leaf.kind {
                 LeafKind::Scalar(_) => 1,

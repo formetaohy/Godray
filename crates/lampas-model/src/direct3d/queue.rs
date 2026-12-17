@@ -214,7 +214,6 @@ pub struct TileMappingUpdate {
     pub heap: Option<ObjectId>,
     pub ranges: Vec<TileRange>,
     pub flags: u32,
-    pub whole_resource: bool,
 }
 
 impl TileMappingUpdate {
@@ -227,7 +226,6 @@ impl TileMappingUpdate {
             range.encode(writer);
         }
         writer.u32(self.flags);
-        writer.bool(self.whole_resource);
         Ok(())
     }
 
@@ -241,14 +239,12 @@ impl TileMappingUpdate {
             ranges.push(TileRange::decode(reader)?);
         }
         let flags = reader.u32()?;
-        let whole_resource = reader.bool()?;
         Ok(Self {
             resource,
             regions,
             heap,
             ranges,
             flags,
-            whole_resource,
         })
     }
 }

@@ -338,13 +338,6 @@ pub(crate) struct FrameArg {
     frame: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum CaptureApi {
-    Vulkan,
-    Direct3d,
-    Metal,
-}
-
 #[derive(Parser)]
 #[command(
     name = "lampas",
@@ -362,12 +355,6 @@ enum Command {
     Launch {
         #[arg(long, help = "Target name; generated when omitted")]
         name: Option<String>,
-        #[arg(
-            long,
-            value_delimiter = ',',
-            help = "Graphics APIs to hook in the launched program; defaults to vulkan,direct3d,metal"
-        )]
-        apis: Option<Vec<CaptureApi>>,
         #[arg(
             long,
             help = "Write program stdout and stderr to this file; defaults inside the target directory"
@@ -1055,33 +1042,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         return Ok(output);
     }
     let output = match command {
-        Command::Launch {
-            name,
-            apis,
-            log,
-            program,
-        } => target::launch(target::LaunchArgs {
-            name,
-            apis: apis
-                .map(|apis| {
-                    apis.into_iter()
-                        .map(|api| match api {
-                            CaptureApi::Vulkan => target::Api::Vulkan,
-                            CaptureApi::Direct3d => target::Api::Direct3d,
-                            CaptureApi::Metal => target::Api::Metal,
-                        })
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    vec![
-                        target::Api::Vulkan,
-                        target::Api::Direct3d,
-                        target::Api::Metal,
-                    ]
-                }),
-            log,
-            program,
-        })?,
+        Command::Launch { name, log, program } => {
+            target::launch(target::LaunchArgs { name, log, program })?
+        }
         Command::Capture {
             target,
             out,
