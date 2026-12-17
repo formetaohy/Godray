@@ -42,12 +42,6 @@ lampas help
 lampas init
 ```
 
-Upgrade:
-
-```sh
-lampas update
-```
-
 ## License
 
 MIT

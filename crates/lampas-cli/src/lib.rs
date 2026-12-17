@@ -1110,16 +1110,41 @@ pub(crate) fn select_frame(
 }
 
 pub fn run() -> Result<(), Error> {
-    let arguments = Arguments::parse();
+    let arguments = match Arguments::try_parse() {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayVersion
+                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                print_update_notification();
+            }
+            std::process::exit(code);
+        }
+    };
     if let Command::Session { command } = arguments.command {
         let output = session::dispatch(command)?;
         print!("{output}");
         return Ok(());
     }
+    let notify = !matches!(&arguments.command, Command::Update);
     let mut session = session::Session::default();
     let output = execute(arguments.command, &mut session)?;
     print!("{output}");
+    if notify {
+        print_update_notification();
+    }
     Ok(())
+}
+
+fn print_update_notification() {
+    if let Some(notice) = lampas_update::notification() {
+        eprintln!("w {notice}");
+    }
 }
 
 fn replay_minimize_oracle(

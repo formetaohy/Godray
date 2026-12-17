@@ -12,9 +12,11 @@ lampas-capture = { workspace = true }
 lampas-direct3d = { workspace = true }
 lampas-metal = { workspace = true }
 semver = { workspace = true }
+serde = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 ureq = { workspace = true }
 
 [lints]

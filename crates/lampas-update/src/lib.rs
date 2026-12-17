@@ -9,6 +9,9 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod notify;
+pub use notify::notification;
+
 const RELEASE_LATEST: &str = "https://github.com/formetaohy/Lampas/releases/latest";
 const RELEASE_DOWNLOAD: &str = "https://github.com/formetaohy/Lampas/releases/download";
 
@@ -134,6 +137,10 @@ fn executable_directory() -> Result<PathBuf, Error> {
 fn latest_release(agent: &ureq::Agent) -> Result<Release, Error> {
     let response = request(agent, RELEASE_LATEST)?;
     parse_release(response.get_url())
+}
+
+pub(crate) fn fetch_latest_version(agent: &ureq::Agent) -> Result<Version, Error> {
+    Ok(latest_release(agent)?.version)
 }
 
 fn parse_release(url: &str) -> Result<Release, Error> {
