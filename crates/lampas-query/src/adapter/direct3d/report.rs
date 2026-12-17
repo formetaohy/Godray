@@ -2393,16 +2393,33 @@ pub fn shaders_text(
     if let Some(directory) = dump {
         std::fs::create_dir_all(directory)?;
         let mut written = 0usize;
+        let mut dxbc_count = 0usize;
         for entry in &entries {
-            let path = directory.join(format!("{}.dxil", entry.file_stem));
+            let extension = if lampas_shader::dxbc::is_container(entry.bytes)
+                && !lampas_shader::dxil::is_dxil_container(entry.bytes)
+            {
+                dxbc_count += 1;
+                "dxbc"
+            } else {
+                "dxil"
+            };
+            let path = directory.join(format!("{}.{extension}", entry.file_stem));
             crate::adapter::io::write_file(&path, entry.bytes, force)?;
             written += 1;
         }
-        eprintln!("dxil {} files={written}", directory.display());
+        let label = if dxbc_count == written {
+            "dxbc"
+        } else if dxbc_count == 0 {
+            "dxil"
+        } else {
+            "shader"
+        };
+        eprintln!("{label} {} files={written}", directory.display());
     }
     if let Some(directory) = disassemble {
         std::fs::create_dir_all(directory)?;
         let mut written = 0usize;
+        let mut dxbc_count = 0usize;
         for entry in &entries {
             let text =
                 lampas_direct3d::windows::disassemble_dxil(entry.bytes).map_err(|message| {
@@ -2411,11 +2428,26 @@ pub fn shaders_text(
                         entry.file_stem
                     )))
                 })?;
-            let path = directory.join(format!("{}.dxilasm", entry.file_stem));
+            let extension = if lampas_shader::dxbc::is_container(entry.bytes)
+                && !lampas_shader::dxil::is_dxil_container(entry.bytes)
+            {
+                dxbc_count += 1;
+                "dxbcasm"
+            } else {
+                "dxilasm"
+            };
+            let path = directory.join(format!("{}.{extension}", entry.file_stem));
             crate::adapter::io::write_file(&path, text.as_bytes(), force)?;
             written += 1;
         }
-        eprintln!("dxilasm {} files={written}", directory.display());
+        let label = if dxbc_count == written {
+            "dxbcasm"
+        } else if dxbc_count == 0 {
+            "dxilasm"
+        } else {
+            "asm"
+        };
+        eprintln!("{label} {} files={written}", directory.display());
     }
     Ok(out)
 }

@@ -53,4 +53,11 @@ mod tests {
         assert!(!is_dxil_container(&container(b"SHEX")));
         assert!(!is_dxil_container(b"DXBC"));
     }
+
+    #[test]
+    fn recognizes_dxbc_containers() {
+        assert!(crate::dxbc::is_container(&container(b"SHEX")));
+        assert!(!crate::dxbc::is_container(b"DXBC"));
+        assert!(!crate::dxbc::is_container(b"SPIR"));
+    }
 }

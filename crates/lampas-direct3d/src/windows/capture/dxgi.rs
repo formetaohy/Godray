@@ -233,6 +233,7 @@ unsafe fn finish_swapchain(
     result: HRESULT,
     output: *mut *mut c_void,
     desc: md::SwapchainDesc,
+    owner: crate::windows::d3d11::DeviceOwner,
 ) -> HRESULT {
     if result.0 < 0 || output.is_null() {
         return result;
@@ -241,10 +242,14 @@ unsafe fn finish_swapchain(
     if raw.is_null() {
         return result;
     }
-    if crate::windows::d3d11::device_active() {
-        let wrapped = unsafe { crate::windows::d3d11::wrap_factory_swapchain(raw, desc) };
-        unsafe { *output = wrapped };
-        return result;
+    match owner {
+        crate::windows::d3d11::DeviceOwner::Captured => {
+            let wrapped = unsafe { crate::windows::d3d11::wrap_factory_swapchain(raw, desc) };
+            unsafe { *output = wrapped };
+            return result;
+        }
+        crate::windows::d3d11::DeviceOwner::Foreign => return result,
+        crate::windows::d3d11::DeviceOwner::None => {}
     }
     let wrapped = {
         let mut guard = state();
@@ -267,6 +272,7 @@ unsafe extern "system" fn factory_create_swap_chain(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let owner = crate::windows::d3d11::device_owner(device);
     let device = unwrap_object_pointer(device);
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory_Vtbl) };
     let result = unsafe { (vtable.CreateSwapChain)(wrapper.inner, device, desc, output) };
@@ -274,7 +280,7 @@ unsafe extern "system" fn factory_create_swap_chain(
         return result;
     }
     let model = desc_from_swap_chain(unsafe { &*desc });
-    unsafe { finish_swapchain(result, output, model) }
+    unsafe { finish_swapchain(result, output, model, owner) }
 }
 
 unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
@@ -287,6 +293,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let owner = crate::windows::d3d11::device_owner(device);
     let device = unwrap_object_pointer(device);
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory2_Vtbl) };
     let result = unsafe {
@@ -304,7 +311,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
         return result;
     }
     let model = desc_from_swap_chain1(unsafe { &*desc });
-    unsafe { finish_swapchain(result, output, model) }
+    unsafe { finish_swapchain(result, output, model, owner) }
 }
 
 unsafe extern "system" fn factory_create_swap_chain_for_composition(
@@ -315,6 +322,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_composition(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let owner = crate::windows::d3d11::device_owner(device);
     let device = unwrap_object_pointer(device);
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory2_Vtbl) };
     let result = unsafe {
@@ -324,7 +332,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_composition(
         return result;
     }
     let model = desc_from_swap_chain1(unsafe { &*desc });
-    unsafe { finish_swapchain(result, output, model) }
+    unsafe { finish_swapchain(result, output, model, owner) }
 }
 
 unsafe fn query_resource(raw: *mut c_void) -> Result<ID3D12Resource, String> {

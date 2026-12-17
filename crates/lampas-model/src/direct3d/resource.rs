@@ -10,6 +10,11 @@ pub enum HeapType {
     Default,
     Upload,
     Readback,
+    Custom {
+        cpu_page_property: u32,
+        memory_pool: u32,
+    },
+    GpuUpload,
 }
 
 impl HeapType {
@@ -18,15 +23,8 @@ impl HeapType {
             Self::Default => 0,
             Self::Upload => 1,
             Self::Readback => 2,
-        }
-    }
-
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::Default),
-            1 => Some(Self::Upload),
-            2 => Some(Self::Readback),
-            _ => None,
+            Self::Custom { .. } => 3,
+            Self::GpuUpload => 4,
         }
     }
 
@@ -35,6 +33,48 @@ impl HeapType {
             Self::Default => "default",
             Self::Upload => "upload",
             Self::Readback => "readback",
+            Self::Custom { .. } => "custom",
+            Self::GpuUpload => "gpuUpload",
+        }
+    }
+
+    pub const fn is_cpu_accessible(self) -> bool {
+        match self {
+            Self::Upload | Self::Readback => true,
+            Self::Custom {
+                cpu_page_property, ..
+            } => cpu_page_property == 2 || cpu_page_property == 3,
+            Self::Default | Self::GpuUpload => false,
+        }
+    }
+
+    pub const fn is_cpu_write_combine(self) -> bool {
+        match self {
+            Self::Upload => true,
+            Self::Custom {
+                cpu_page_property, ..
+            } => cpu_page_property == 2,
+            Self::Default | Self::Readback | Self::GpuUpload => false,
+        }
+    }
+
+    pub const fn is_cpu_write_back(self) -> bool {
+        match self {
+            Self::Readback => true,
+            Self::Custom {
+                cpu_page_property, ..
+            } => cpu_page_property == 3,
+            Self::Default | Self::Upload | Self::GpuUpload => false,
+        }
+    }
+
+    pub const fn is_device_local(self) -> bool {
+        match self {
+            Self::Default => true,
+            Self::Custom {
+                cpu_page_property, ..
+            } => cpu_page_property == 1,
+            Self::Upload | Self::Readback | Self::GpuUpload => false,
         }
     }
 }
@@ -444,6 +484,14 @@ impl ResourceDesc {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.string(&self.name)?;
         writer.u8(self.heap.code());
+        if let HeapType::Custom {
+            cpu_page_property,
+            memory_pool,
+        } = self.heap
+        {
+            writer.u32(cpu_page_property);
+            writer.u32(memory_pool);
+        }
         writer.u32(self.heap_flags);
         writer.u64(self.alignment);
         writer.u32(self.flags);
@@ -483,10 +531,22 @@ impl ResourceDesc {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let name = reader.string()?;
         let heap_code = reader.u8()?;
-        let heap = HeapType::from_code(heap_code).ok_or(Error::UnknownTag {
-            kind: "direct3d buffer heap",
-            value: u32::from(heap_code),
-        })?;
+        let heap = match heap_code {
+            0 => HeapType::Default,
+            1 => HeapType::Upload,
+            2 => HeapType::Readback,
+            3 => HeapType::Custom {
+                cpu_page_property: reader.u32()?,
+                memory_pool: reader.u32()?,
+            },
+            4 => HeapType::GpuUpload,
+            _ => {
+                return Err(Error::UnknownTag {
+                    kind: "direct3d buffer heap",
+                    value: u32::from(heap_code),
+                });
+            }
+        };
         let heap_flags = reader.u32()?;
         let alignment = reader.u64()?;
         let flags = reader.u32()?;

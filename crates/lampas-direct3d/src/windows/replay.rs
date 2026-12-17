@@ -102,10 +102,27 @@ fn lookup_address(map: &BTreeMap<u64, (u64, u64)>, value: u64) -> Option<u64> {
 
 impl Relocation {
     fn insert_address(&mut self, captured: u64, replay: u64, size: u64) -> Result<(), Error> {
-        if self.addresses.contains_key(&captured) || self.inverse_addresses.contains_key(&replay) {
-            return Err(Error::Windows(format!(
-                "Direct3D 12 replay buffer address relocation conflicts at 0x{captured:x} -> 0x{replay:x}"
-            )));
+        if let Some(&(existing_size, existing_replay)) = self.addresses.get(&captured) {
+            if existing_replay != replay {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 replay buffer address relocation conflicts at 0x{captured:x} -> 0x{replay:x}"
+                )));
+            }
+            let merged = existing_size.max(size);
+            self.addresses.insert(captured, (merged, replay));
+            self.inverse_addresses.insert(replay, (merged, captured));
+            return Ok(());
+        }
+        if let Some(&(existing_size, existing_captured)) = self.inverse_addresses.get(&replay) {
+            if existing_captured != captured {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 replay buffer address relocation conflicts at 0x{captured:x} -> 0x{replay:x}"
+                )));
+            }
+            let merged = existing_size.max(size);
+            self.addresses.insert(captured, (merged, replay));
+            self.inverse_addresses.insert(replay, (merged, captured));
+            return Ok(());
         }
         self.addresses.insert(captured, (size, replay));
         self.inverse_addresses.insert(replay, (size, captured));
@@ -1666,6 +1683,7 @@ fn replay_identifier(
 
 fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation, Error> {
     let mut relocation = Relocation::default();
+    let mut captured_owners: BTreeMap<u64, ObjectId> = BTreeMap::new();
     for (&resource, &captured_base) in &capture.buffer_addresses {
         let Some(entry) = state.resources.get(&resource) else {
             continue;
@@ -1675,6 +1693,35 @@ fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation
         };
         if captured_base == 0 || entry.gpu_base == 0 {
             continue;
+        }
+        if entry.desc.heap.is_cpu_write_back() {
+            continue;
+        }
+        if let Some(&previous) = captured_owners.get(&captured_base) {
+            let previous_entry = capture.resources.get(&previous).expect("previous resource");
+            let entry_capture = capture.resources.get(&resource).expect("resource");
+            let previous_state = state.resources.get(&previous).expect("previous replay");
+            if previous_state.gpu_base != entry.gpu_base {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 replay address conflict at 0x{captured_base:x}: resource {} ({:?}, created {}, placement {:?}, heap {}, replay 0x{:x}, size {}) and resource {} ({:?}, created {}, placement {:?}, heap {}, replay 0x{:x}, size {})",
+                    previous.raw(),
+                    previous_entry.resource.name,
+                    previous_entry.created,
+                    previous_entry.resource.placement,
+                    previous_entry.resource.heap.name(),
+                    previous_state.gpu_base,
+                    previous_state.desc.buffer_size().unwrap_or(0),
+                    resource.raw(),
+                    entry_capture.resource.name,
+                    entry_capture.created,
+                    entry_capture.resource.placement,
+                    entry_capture.resource.heap.name(),
+                    entry.gpu_base,
+                    entry.desc.buffer_size().unwrap_or(0)
+                )));
+            }
+        } else {
+            captured_owners.insert(captured_base, resource);
         }
         relocation.insert_address(captured_base, entry.gpu_base, size)?;
     }
@@ -2859,18 +2906,17 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                     data.len()
                 )));
             }
-            match entry.desc.heap {
-                md::HeapType::Upload | md::HeapType::Readback => map_write(&entry.resource, &data)?,
-                md::HeapType::Default => {
-                    let staging = create_buffer(
-                        &state.device,
-                        md::HeapType::Upload,
-                        size,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                    )?;
-                    map_write(&staging, &data)?;
-                    jobs.push(Job::Buffer { id, staging, size });
-                }
+            if entry.desc.heap.is_cpu_accessible() {
+                map_write(&entry.resource, &data)?;
+            } else {
+                let staging = create_buffer(
+                    &state.device,
+                    md::HeapType::Upload,
+                    size,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                )?;
+                map_write(&staging, &data)?;
+                jobs.push(Job::Buffer { id, staging, size });
             }
         } else if entry.desc.sample_count() > 1 {
             let plan = multisample::plan(&entry.desc).map_err(Error::Windows)?;
@@ -5271,24 +5317,21 @@ fn record_event_edit(
         }
         let mut payload = data.to_vec();
         state.relocation.forward(&mut payload, 0);
-        match desc.heap {
-            md::HeapType::Upload => {
-                map_write(&resource_object, &payload)?;
-                return Ok(());
-            }
-            md::HeapType::Readback => {
-                let staging = create_buffer(
-                    &state.device,
-                    md::HeapType::Upload,
-                    size,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                )?;
-                map_write(&staging, &payload)?;
-                unsafe { list.CopyBufferRegion(&resource_object, 0, &staging, 0, size) };
-                state.keep_alive.push(Box::new(staging));
-                return Ok(());
-            }
-            md::HeapType::Default => {}
+        if desc.heap.is_cpu_write_combine() {
+            map_write(&resource_object, &payload)?;
+            return Ok(());
+        }
+        if desc.heap.is_cpu_write_back() {
+            let staging = create_buffer(
+                &state.device,
+                md::HeapType::Upload,
+                size,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            map_write(&staging, &payload)?;
+            unsafe { list.CopyBufferRegion(&resource_object, 0, &staging, 0, size) };
+            state.keep_alive.push(Box::new(staging));
+            return Ok(());
         }
         let staging = create_buffer(
             &state.device,
@@ -8439,7 +8482,7 @@ fn read_contents(
             .ok_or(Error::MissingResource { resource: id.raw() })?;
         if entry.desc.is_buffer() {
             let size = entry.desc.buffer_size().unwrap_or(0);
-            if entry.desc.heap != md::HeapType::Default {
+            if entry.desc.heap.is_cpu_accessible() {
                 let mut data = map_read(&entry.resource, size)?;
                 state.relocation.inverse(&mut data, 0);
                 direct.insert(id, data);
@@ -9131,4 +9174,30 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
         validation,
         samples,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Relocation, lookup_address};
+
+    #[test]
+    fn relocation_accepts_identical_alias_mappings() {
+        let mut relocation = Relocation::default();
+        relocation.insert_address(0x1000, 0x2000, 64).unwrap();
+        relocation.insert_address(0x1000, 0x2000, 128).unwrap();
+        assert_eq!(relocation.addresses[&0x1000], (128, 0x2000));
+        assert_eq!(relocation.inverse_addresses[&0x2000], (128, 0x1000));
+        assert!(relocation.insert_address(0x1000, 0x3000, 64).is_err());
+        assert!(relocation.insert_address(0x4000, 0x2000, 64).is_err());
+    }
+
+    #[test]
+    fn relocation_lookup_translates_offsets_within_size() {
+        let mut relocation = Relocation::default();
+        relocation.insert_address(0x1000, 0x2000, 64).unwrap();
+        assert_eq!(lookup_address(&relocation.addresses, 0x1000), Some(0x2000));
+        assert_eq!(lookup_address(&relocation.addresses, 0x103f), Some(0x203f));
+        assert_eq!(lookup_address(&relocation.addresses, 0x1040), None);
+        assert_eq!(lookup_address(&relocation.addresses, 0x0fff), None);
+    }
 }

@@ -194,6 +194,9 @@ pub fn reflect_shader(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Refl
         Ok(None) => {}
         Err(error) => return Err(error.to_string()),
     }
+    if lampas_shader::dxbc::is_container(bytecode) {
+        return Ok(None);
+    }
     let interface = super::dxc::create_shader_reflection_interface(bytecode)?;
     convert_shader(&interface, stage).map(Some)
 }

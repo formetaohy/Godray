@@ -15,6 +15,9 @@ fn reflect_bytecode(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Reflec
         Ok(None) => {}
         Err(error) => return Err(error.to_string()),
     }
+    if lampas_shader::dxbc::is_container(bytecode) {
+        return Ok(None);
+    }
     match lampas_shader::dxil::reflect::reflection(bytecode) {
         Ok(Some(mut reflection)) => {
             reflection.stage = stage;
@@ -356,4 +359,29 @@ pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
         })
         .collect();
     crate::reflection::reflection_text(&shaders)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reflect_bytecode;
+    use lampas_shader::reflect::ShaderStage;
+
+    fn dxbc_without_rdef() -> Vec<u8> {
+        let mut code = vec![0u8; 40];
+        code[..4].copy_from_slice(b"DXBC");
+        code[28..32].copy_from_slice(&1u32.to_le_bytes());
+        code[32..36].copy_from_slice(&36u32.to_le_bytes());
+        code[36..40].copy_from_slice(b"SHEX");
+        code.extend_from_slice(&0u32.to_le_bytes());
+        code
+    }
+
+    #[test]
+    fn stripped_dxbc_reports_no_reflection_without_runtime_probe() {
+        assert!(
+            reflect_bytecode(&dxbc_without_rdef(), ShaderStage::Vertex)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

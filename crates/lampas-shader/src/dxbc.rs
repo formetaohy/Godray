@@ -20,6 +20,10 @@ const TOPOLOGY_LINE_STRIP_ADJ: u32 = 11;
 const TOPOLOGY_TRIANGLE_LIST_ADJ: u32 = 12;
 const TOPOLOGY_TRIANGLE_STRIP_ADJ: u32 = 13;
 
+pub fn is_container(code: &[u8]) -> bool {
+    code.len() >= 32 && &code[..4] == b"DXBC"
+}
+
 fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
     let bytes = data.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))

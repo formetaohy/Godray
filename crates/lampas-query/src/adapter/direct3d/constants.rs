@@ -269,6 +269,9 @@ fn shader_reflection(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Refle
         Ok(None) => {}
         Err(error) => return Err(error.to_string()),
     }
+    if lampas_shader::dxbc::is_container(bytecode) {
+        return Ok(None);
+    }
     match lampas_shader::dxil::reflect::reflection(bytecode) {
         Ok(Some(mut reflection)) => {
             reflection.stage = stage;

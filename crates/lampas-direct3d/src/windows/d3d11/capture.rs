@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use lampas_core::{CallStack, ObjectId};
@@ -33,7 +33,6 @@ const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FAILURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static DEVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) static ORIGINAL_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN: AtomicUsize = AtomicUsize::new(0);
 
@@ -44,6 +43,7 @@ struct WrapperEntry {
 }
 
 static WRAPPERS: OnceLock<Mutex<BTreeMap<usize, WrapperEntry>>> = OnceLock::new();
+static FOREIGN_DEVICES: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
 
 fn wrapper_registry() -> MutexGuard<'static, BTreeMap<usize, WrapperEntry>> {
     WRAPPERS
@@ -52,8 +52,37 @@ fn wrapper_registry() -> MutexGuard<'static, BTreeMap<usize, WrapperEntry>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(crate) fn device_active() -> bool {
-    DEVICE_ACTIVE.load(Ordering::Acquire)
+fn foreign_devices() -> MutexGuard<'static, BTreeSet<usize>> {
+    FOREIGN_DEVICES
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) enum DeviceOwner {
+    None,
+    Captured,
+    Foreign,
+}
+
+pub(crate) fn device_owner(pointer: *mut c_void) -> DeviceOwner {
+    if pointer.is_null() {
+        return DeviceOwner::None;
+    }
+    if unwrap_pointer(pointer).is_some() {
+        return DeviceOwner::Captured;
+    }
+    if foreign_devices().contains(&(pointer as usize)) {
+        DeviceOwner::Foreign
+    } else {
+        DeviceOwner::None
+    }
+}
+
+unsafe fn register_foreign_device(pointer: *mut c_void) {
+    if !pointer.is_null() {
+        foreign_devices().insert(pointer as usize);
+    }
 }
 
 pub(crate) fn unwrap_pointer(pointer: *mut c_void) -> Option<*mut c_void> {
@@ -456,7 +485,13 @@ pub(crate) unsafe extern "system" fn create_device_hook(
     } else {
         unsafe { *feature_level }
     };
-    let wrapped_device = unsafe { wrap_device(raw_device, level) };
+    if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D11) {
+        unsafe { register_foreign_device(raw_device) };
+        return result;
+    }
+    let Some(wrapped_device) = (unsafe { wrap_device(raw_device, level) }) else {
+        return result;
+    };
     unsafe { *device = wrapped_device };
     if !immediate_context.is_null() {
         let raw_context = unsafe { *immediate_context };
@@ -528,7 +563,13 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
     } else {
         unsafe { *feature_level }
     };
-    let wrapped_device = unsafe { wrap_device(raw_device, level) };
+    if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D11) {
+        unsafe { register_foreign_device(raw_device) };
+        return result;
+    }
+    let Some(wrapped_device) = (unsafe { wrap_device(raw_device, level) }) else {
+        return result;
+    };
     unsafe { *device = wrapped_device };
     if !immediate_context.is_null() {
         let raw_context = unsafe { *immediate_context };
@@ -803,14 +844,14 @@ unsafe fn adapter_information(inner: *mut c_void) -> (String, u64) {
     (name, luid)
 }
 
-unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_void {
+unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*mut c_void> {
     let mut guard = state();
     if guard.device_inner != 0 {
         drop(guard);
-        abort_capture("the captured program created more than one Direct3D 11 device");
+        unsafe { register_foreign_device(inner) };
+        return None;
     }
     guard.device_inner = inner as usize;
-    DEVICE_ACTIVE.store(true, Ordering::Release);
     let feature_level = if level.0 != 0 {
         level.0 as u32
     } else {
@@ -841,7 +882,7 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
     drop(guard);
     let mut table = device_table();
     set_common(&mut table);
-    unsafe { wrap_object(inner, Kind::Device, 0, table) }
+    Some(unsafe { wrap_object(inner, Kind::Device, 0, table) })
 }
 
 unsafe fn wrap_context(inner: *mut c_void) -> *mut c_void {

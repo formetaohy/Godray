@@ -552,6 +552,11 @@ fn direct3d_records_round_trip() {
         md::HeapType::Default,
         md::HeapType::Upload,
         md::HeapType::Readback,
+        md::HeapType::GpuUpload,
+        md::HeapType::Custom {
+            cpu_page_property: 1,
+            memory_pool: 2,
+        },
     ] {
         round_trip(md::Record::Resource {
             id: id(3),

@@ -6,26 +6,34 @@ use lampas_model::direct3d::{
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0, D3D12_CPU_PAGE_PROPERTY,
     D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_MEMORY_POOL, D3D12_MEMORY_POOL_UNKNOWN, D3D12_MIP_REGION, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL, D3D12_MEMORY_POOL_UNKNOWN,
+    D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-pub fn heap_from_windows(value: D3D12_HEAP_TYPE) -> Result<HeapType, String> {
-    if value == D3D12_HEAP_TYPE_DEFAULT {
+pub fn heap_from_properties(properties: &D3D12_HEAP_PROPERTIES) -> Result<HeapType, String> {
+    if properties.Type == D3D12_HEAP_TYPE_DEFAULT {
         Ok(HeapType::Default)
-    } else if value == D3D12_HEAP_TYPE_UPLOAD {
+    } else if properties.Type == D3D12_HEAP_TYPE_UPLOAD {
         Ok(HeapType::Upload)
-    } else if value == D3D12_HEAP_TYPE_READBACK {
+    } else if properties.Type == D3D12_HEAP_TYPE_READBACK {
         Ok(HeapType::Readback)
+    } else if properties.Type == D3D12_HEAP_TYPE_CUSTOM {
+        Ok(HeapType::Custom {
+            cpu_page_property: properties.CPUPageProperty.0 as u32,
+            memory_pool: properties.MemoryPoolPreference.0 as u32,
+        })
+    } else if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
+        Ok(HeapType::GpuUpload)
     } else {
         Err(format!(
             "the captured program used Direct3D 12 heap type {}, which this capture cannot record",
-            value.0
+            properties.Type.0
         ))
     }
 }
@@ -35,19 +43,47 @@ pub fn heap_to_windows(heap: HeapType) -> D3D12_HEAP_TYPE {
         HeapType::Default => D3D12_HEAP_TYPE_DEFAULT,
         HeapType::Upload => D3D12_HEAP_TYPE_UPLOAD,
         HeapType::Readback => D3D12_HEAP_TYPE_READBACK,
+        HeapType::Custom { .. } => D3D12_HEAP_TYPE_CUSTOM,
+        HeapType::GpuUpload => D3D12_HEAP_TYPE_GPU_UPLOAD,
     }
 }
 
 pub fn heap_properties(heap: HeapType) -> D3D12_HEAP_PROPERTIES {
+    let (heap_type, cpu_page_property, memory_pool) = match heap {
+        HeapType::Default => (
+            D3D12_HEAP_TYPE_DEFAULT.0 as u32,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
+            D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        ),
+        HeapType::Upload => (
+            D3D12_HEAP_TYPE_UPLOAD.0 as u32,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
+            D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        ),
+        HeapType::Readback => (
+            D3D12_HEAP_TYPE_READBACK.0 as u32,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
+            D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        ),
+        HeapType::Custom {
+            cpu_page_property,
+            memory_pool,
+        } => (
+            D3D12_HEAP_TYPE_CUSTOM.0 as u32,
+            cpu_page_property,
+            memory_pool,
+        ),
+        HeapType::GpuUpload => (
+            D3D12_HEAP_TYPE_GPU_UPLOAD.0 as u32,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
+            D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        ),
+    };
     heap_properties_from_desc(&HeapDesc {
         size: 0,
-        heap_type: match heap {
-            HeapType::Default => D3D12_HEAP_TYPE_DEFAULT.0 as u32,
-            HeapType::Upload => D3D12_HEAP_TYPE_UPLOAD.0 as u32,
-            HeapType::Readback => D3D12_HEAP_TYPE_READBACK.0 as u32,
-        },
-        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0 as u32,
-        memory_pool: D3D12_MEMORY_POOL_UNKNOWN.0 as u32,
+        heap_type,
+        cpu_page_property,
+        memory_pool,
         creation_node_mask: 1,
         visible_node_mask: 1,
         alignment: 0,
@@ -153,7 +189,7 @@ pub fn resource_from_windows2(
     placement: ResourcePlacement,
 ) -> Result<ResourceDesc, String> {
     let windows = crate::windows::agility::resource_desc2_to_windows(desc);
-    let heap = heap_from_windows(properties.Type)?;
+    let heap = heap_from_properties(properties)?;
     let kind = if windows.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         ResourceKind::Buffer {
             size: windows.Width,
@@ -171,7 +207,7 @@ pub fn resource_from_windows2(
                 windows.Dimension.0
             ));
         };
-        if heap != HeapType::Default {
+        if !heap.is_device_local() {
             return Err(
                 "the captured program created a Direct3D 12 texture in a non-default heap, which this capture cannot record"
                     .to_owned(),
@@ -471,6 +507,38 @@ mod tests {
             }),
             placement: ResourcePlacement::Committed,
         }
+    }
+
+    #[test]
+    fn custom_heap_properties_round_trip() {
+        let custom = HeapType::Custom {
+            cpu_page_property: 2,
+            memory_pool: 1,
+        };
+        let properties = heap_properties(custom);
+        assert_eq!(properties.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(properties.CPUPageProperty.0, 2);
+        assert_eq!(properties.MemoryPoolPreference.0, 1);
+        assert_eq!(heap_from_properties(&properties).unwrap(), custom);
+        assert!(custom.is_cpu_accessible());
+        assert!(custom.is_cpu_write_combine());
+        let device_local = HeapType::Custom {
+            cpu_page_property: 1,
+            memory_pool: 2,
+        };
+        assert!(device_local.is_device_local());
+        assert!(!device_local.is_cpu_accessible());
+        let desc = resource_to_windows(&texture_desc([0, 0, 0]));
+        let parsed = resource_from_windows(
+            &desc,
+            &heap_properties(device_local),
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed.heap, device_local);
     }
 
     #[test]
