@@ -409,7 +409,7 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     let window = Window::create()?;
     let mesh_bytes = read_bytes(&directory.join("mesh.cso"))?;
     let task_bytes = match mode {
-        "task" => Some(read_bytes(&directory.join("task.cso"))?),
+        "task" | "indirect_task" => Some(read_bytes(&directory.join("task.cso"))?),
         _ => None,
     };
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
@@ -512,6 +512,80 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, blob_bytes) }
         .map_err(|error| format!("root signature: {error}"))?;
     let pipeline = create_stream_pipeline(&device2, &mesh_bytes, task_bytes.as_deref(), &root)?;
+    let indirect = if mode == "indirect" {
+        let size = 256u64;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut buffer_out: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer_out,
+            )
+        }
+        .map_err(|error| format!("indirect argument buffer: {error}"))?;
+        let buffer = buffer_out.ok_or_else(|| "indirect argument buffer missing".to_owned())?;
+        let mut segments = [0u32; 64];
+        let values = [2u32, 1, 1, 1, 1, 1];
+        segments[..values.len()].copy_from_slice(&values);
+        unsafe {
+            let mut pointer: *mut std::ffi::c_void = std::ptr::null_mut();
+            buffer
+                .Map(0, None, Some(&mut pointer))
+                .map_err(|error| format!("indirect map: {error}"))?;
+            std::ptr::copy_nonoverlapping(
+                segments.as_ptr().cast::<u8>(),
+                pointer.cast::<u8>(),
+                values.len() * 4,
+            );
+            buffer.Unmap(0, None);
+        }
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+            ..Default::default()
+        };
+        let arguments = [argument];
+        let signature_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 12,
+            NumArgumentDescs: arguments.len() as u32,
+            pArgumentDescs: arguments.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut signature_out: Option<ID3D12CommandSignature> = None;
+        unsafe {
+            device.CreateCommandSignature(
+                &signature_desc,
+                None::<&ID3D12RootSignature>,
+                &mut signature_out,
+            )
+        }
+        .map_err(|error| format!("command signature: {error}"))?;
+        let signature = signature_out.ok_or_else(|| "command signature missing".to_owned())?;
+        Some((buffer, signature))
+    } else {
+        None
+    };
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
         .map(|_| {
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
@@ -571,7 +645,14 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
             list.RSSetScissorRects(&[scissor]);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootSignature(&root);
-            list6.DispatchMesh(2, 1, 1);
+            match &indirect {
+                Some((buffer, signature)) => {
+                    list.ExecuteIndirect(signature, 2, buffer, 0, None, 0);
+                }
+                None => {
+                    list6.DispatchMesh(2, 1, 1);
+                }
+            }
         }
         let to_present = barrier(
             &targets[index as usize],

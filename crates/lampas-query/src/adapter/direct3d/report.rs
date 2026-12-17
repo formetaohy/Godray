@@ -947,16 +947,22 @@ fn export_obj_text(
     force: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
-    let is_mesh_dispatch = capture
-        .frames
-        .get(&frame)
-        .map(|entry| {
-            entry
-                .commands()
-                .nth(usize::try_from(event.saturating_sub(1)).unwrap_or(usize::MAX))
-                .is_some_and(|command| matches!(command, md::Command::DispatchMesh { .. }))
-        })
-        .unwrap_or(false);
+    let command = capture.frames.get(&frame).and_then(|entry| {
+        entry
+            .commands()
+            .nth(usize::try_from(event.saturating_sub(1)).unwrap_or(usize::MAX))
+    });
+    let is_mesh_dispatch = match command {
+        Some(md::Command::DispatchMesh { .. }) => true,
+        Some(md::Command::ExecuteIndirect {
+            command_signature, ..
+        }) => capture
+            .command_signatures
+            .get(command_signature)
+            .and_then(|signature| signature.arguments.last())
+            .is_some_and(|argument| matches!(argument, md::IndirectArgument::DispatchMesh)),
+        _ => false,
+    };
     if is_mesh_dispatch {
         return export_mesh_pipeline_obj(capture, frame, event, out, force);
     }

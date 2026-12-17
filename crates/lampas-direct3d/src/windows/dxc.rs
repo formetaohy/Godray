@@ -591,8 +591,12 @@ attributes #2 = { nounwind }
         if super::assemble_container(TASK_IR).is_err() {
             panic!("dxcompiler unavailable for validation");
         }
-        let instrumented = lampas_shader::dxil::msout::instrument_task(TASK_IR, [2, 1, 1], 0)
-            .expect("instrumented");
+        let instrumented = lampas_shader::dxil::msout::instrument_task(
+            TASK_IR,
+            lampas_shader::dxil::msout::MeshAddressing::Linear { dims: [2, 1, 1] },
+            0,
+        )
+        .expect("instrumented");
         super::assemble_container(&instrumented.ir)
             .expect("instrumented task container must validate");
     }

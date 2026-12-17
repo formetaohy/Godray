@@ -2497,13 +2497,18 @@ fn apply_tile_operation(
                 .map(|range| range.heap_start_offset)
                 .collect();
             let counts: Vec<u32> = update.ranges.iter().map(|range| range.tile_count).collect();
+            let (coordinate_ptr, size_ptr) = if update.whole_resource {
+                (std::ptr::null(), std::ptr::null())
+            } else {
+                (coordinates.as_ptr(), sizes.as_ptr())
+            };
             unsafe {
                 (vtable.UpdateTileMappings)(
                     queue_raw,
                     resource,
                     coordinates.len() as u32,
-                    coordinates.as_ptr(),
-                    sizes.as_ptr(),
+                    coordinate_ptr,
+                    size_ptr,
                     heap,
                     flags.len() as u32,
                     flags.as_ptr(),
@@ -4775,7 +4780,65 @@ pub fn mesh_shader_capture(
 ) -> Result<crate::windows::mesh::MeshShaderExtraction, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let scan = crate::windows::mesh::scan_mesh_shader_draw(capture, frame, event)?;
-    let plan = crate::windows::mesh::plan_mesh_shader_capture(capture, frame, event, &scan)?;
+    let segments = match scan.dispatch {
+        crate::windows::mesh::MeshShaderDispatch::Direct { dims } => vec![dims],
+        crate::windows::mesh::MeshShaderDispatch::Indirect(indirect) => {
+            let mut scan_state = ReplayState::create(capture, frame, validate)?;
+            apply_initial_tile_mappings(&scan_state, capture, frame)?;
+            sync_frame_states(&mut scan_state, capture, frame)?;
+            upload_start(&mut scan_state, capture, frame)?;
+            run_commands_until(
+                &mut scan_state,
+                capture,
+                frame,
+                frame_ref,
+                Some(event - 1),
+                None,
+            )?;
+            let mut resources = vec![indirect.argument_buffer];
+            if let Some(count_buffer) = indirect.count_buffer {
+                resources.push(count_buffer);
+            }
+            let buffers = read_contents(&mut scan_state, &resources)?;
+            let argument_bytes =
+                buffers
+                    .get(&indirect.argument_buffer)
+                    .ok_or(Error::MissingResource {
+                        resource: indirect.argument_buffer.raw(),
+                    })?;
+            let count_value = match indirect.count_buffer {
+                Some(count_buffer) => {
+                    let bytes = buffers.get(&count_buffer).ok_or(Error::MissingResource {
+                        resource: count_buffer.raw(),
+                    })?;
+                    let start = usize::try_from(indirect.count_buffer_offset).map_err(|_| {
+                        Error::Windows(
+                            "Direct3D 12 indirect count buffer offset does not fit this host"
+                                .to_owned(),
+                        )
+                    })?;
+                    let entry = bytes.get(start..start + 4).ok_or_else(|| {
+                        Error::Windows(
+                            "Direct3D 12 indirect count buffer readback is empty at mesh capture"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some(u32::from_le_bytes(
+                        entry[0..4].try_into().expect("four bytes"),
+                    ))
+                }
+                None => None,
+            };
+            crate::windows::mesh::decode_indirect_mesh_segments(
+                argument_bytes,
+                &indirect,
+                argument_bytes.len() as u64,
+                count_value,
+            )?
+        }
+    };
+    let plan =
+        crate::windows::mesh::plan_mesh_shader_capture(capture, frame, event, &scan, &segments)?;
     let meshlets = if plan.has_task {
         let mut first = ReplayState::create(capture, frame, validate)?;
         apply_initial_tile_mappings(&first, capture, frame)?;
@@ -4802,9 +4865,11 @@ pub fn mesh_shader_capture(
         );
         let mut total = 0u64;
         for slot in 0..plan.task_slots {
-            let base = usize::try_from(slot.saturating_mul(slot_stride)).map_err(|_| {
-                Error::Windows("Direct3D 12 amplification slot overflow".to_owned())
-            })?;
+            let base = usize::try_from(
+                slot.saturating_mul(slot_stride)
+                    .saturating_add(u64::from(lampas_shader::dxil::msout::TICKET_BYTES)),
+            )
+            .map_err(|_| Error::Windows("Direct3D 12 amplification slot overflow".to_owned()))?;
             let counts = bytes.get(base..base + 12).ok_or_else(|| {
                 Error::Windows("Direct3D 12 amplification mirror output is truncated".to_owned())
             })?;
@@ -4823,7 +4888,7 @@ pub fn mesh_shader_capture(
         }
         total
     } else {
-        scan.meshlets()
+        crate::windows::mesh::mesh_segment_meshlets(&segments)
     };
     if meshlets == 0 {
         return Err(Error::Windows(format!(
@@ -4852,6 +4917,27 @@ pub fn mesh_shader_capture(
                 report.messages.join("\n")
             )));
         }
+    }
+    let meshlets = if plan.indirect && !plan.has_task {
+        let ticket = bytes
+            .get(0..4)
+            .map(|head| u32::from_le_bytes(head.try_into().expect("four bytes")))
+            .ok_or_else(|| {
+                Error::Windows("Direct3D 12 mesh mirror ticket readback is truncated".to_owned())
+            })?;
+        if u64::from(ticket) > meshlets {
+            return Err(Error::Windows(format!(
+                "Direct3D 12 indirect mesh capture allocated {ticket} meshlets beyond the {meshlets} meshlet mirror capacity"
+            )));
+        }
+        u64::from(ticket)
+    } else {
+        meshlets
+    };
+    if meshlets == 0 {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 mesh capture of event {event} produced no mesh workgroups"
+        )));
     }
     Ok(crate::windows::mesh::MeshShaderExtraction {
         plan,

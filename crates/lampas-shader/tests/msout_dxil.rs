@@ -248,7 +248,8 @@ fn mesh_instrumentation_rejects_non_mesh_profiles() {
 
 #[test]
 fn task_instrumentation_mirrors_dispatch_counts() {
-    let result = instrument_task(TASK_IR, [2, 1, 1], 0).expect("instrumented");
+    let result = instrument_task(TASK_IR, MeshAddressing::Linear { dims: [2, 1, 1] }, 0)
+        .expect("instrumented");
     let stores = result
         .ir
         .matches("call void @dx.op.bufferStore.i32")
@@ -268,6 +269,32 @@ fn task_instrumentation_mirrors_dispatch_counts() {
 
 #[test]
 fn task_instrumentation_rejects_mesh_shaders() {
-    let error = instrument_task(MESH_IR, [1, 1, 1], 0).expect_err("mesh rejected");
+    let error = instrument_task(MESH_IR, MeshAddressing::Linear { dims: [1, 1, 1] }, 0)
+        .expect_err("mesh rejected");
     assert!(matches!(error, lampas_shader::Error::DxilUnsupported(_)));
+}
+
+#[test]
+fn task_ticket_addressing_allocates_slots_with_atomics() {
+    let result = instrument_task(TASK_IR, MeshAddressing::Ticket, 0).expect("instrumented");
+    assert!(result.ir.contains("dx.op.atomicBinOp.i32"));
+    assert!(result.ir.contains("zext i1 %ts.lane0 to i32"));
+    assert!(
+        result
+            .ir
+            .contains("@lampas.task.ticket = external addrspace(3) global [4 x i32]")
+    );
+    assert!(
+        result
+            .ir
+            .contains("getelementptr [4 x i32], [4 x i32] addrspace(3)* @lampas.task.ticket")
+    );
+    assert!(result.ir.contains("mul i32 %ts.sid, 16"));
+    assert!(result.ir.contains("add i32 %ts.base, 16"));
+    assert!(!result.ir.contains("%ts.gx = call i32 @dx.op.groupId"));
+    let stores = result
+        .ir
+        .matches("call void @dx.op.bufferStore.i32")
+        .count();
+    assert_eq!(stores, 3, "one store per dispatch dimension");
 }

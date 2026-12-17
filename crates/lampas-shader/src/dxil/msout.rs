@@ -12,6 +12,7 @@ pub const TICKET_BYTES: u32 = 16;
 pub const TASK_SLOT_STRIDE: u32 = 16;
 
 const TAG_MS_STATE: u32 = 9;
+const TAG_AS_STATE: u32 = 10;
 const LINE_TOPOLOGY: u32 = 1;
 const TRIANGLE_TOPOLOGY: u32 = 2;
 
@@ -156,6 +157,55 @@ fn parse_ms_state(module: &ModuleText, entry_node: u32) -> Result<MeshState> {
     }
     Err(Error::DxilMalformed(
         "mesh entry point has no mesh state metadata",
+    ))
+}
+
+fn parse_task_threads(module: &ModuleText, entry_node: u32) -> Result<u32> {
+    let fields = module.entry_fields(entry_node)?;
+    let properties =
+        fields
+            .get(4)
+            .and_then(|token| reference_id(token))
+            .ok_or(Error::DxilMalformed(
+                "amplification entry point has no property metadata",
+            ))?;
+    let operands = tuple_operands(module.node(properties)?)?;
+    let mut index = 0;
+    while index + 1 < operands.len() {
+        let tag = parse_tagged_u32(&operands[index]).unwrap_or(u32::MAX);
+        if tag != TAG_AS_STATE {
+            index += 2;
+            continue;
+        }
+        let state_id = reference_id(&operands[index + 1]).ok_or(Error::DxilMalformed(
+            "amplification state metadata is not a node",
+        ))?;
+        let state = tuple_operands(module.node(state_id)?)?;
+        if state.is_empty() {
+            return Err(Error::DxilMalformed(
+                "amplification state metadata is incomplete",
+            ));
+        }
+        let threads_id = reference_id(&state[0]).ok_or(Error::DxilMalformed(
+            "amplification state thread dimensions",
+        ))?;
+        let threads = tuple_operands(module.node(threads_id)?)?;
+        if threads.len() < 3 {
+            return Err(Error::DxilMalformed(
+                "amplification state thread dimension count",
+            ));
+        }
+        let dim = |index: usize| -> Result<u32> {
+            parse_tagged_u32(&threads[index])
+                .ok_or(Error::DxilMalformed("amplification thread dimension"))
+        };
+        return Ok(dim(0)?
+            .saturating_mul(dim(1)?)
+            .saturating_mul(dim(2)?)
+            .max(1));
+    }
+    Err(Error::DxilMalformed(
+        "amplification entry point has no thread metadata",
     ))
 }
 
@@ -759,7 +809,7 @@ pub fn instrument_mesh(
 
 pub fn instrument_task(
     ir: &str,
-    dims: [u32; 3],
+    addressing: MeshAddressing,
     reserved_uav_slots: u32,
 ) -> Result<InstrumentedTask> {
     let lines: Vec<&str> = ir.lines().collect();
@@ -808,17 +858,54 @@ pub fn instrument_task(
         "nounwind readnone",
     );
     let mut prefix = handle;
-    prefix.push("  %ts.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)".to_owned());
-    prefix.push("  %ts.gy = call i32 @dx.op.groupId.i32(i32 94, i32 1)".to_owned());
-    prefix.push("  %ts.gz = call i32 @dx.op.groupId.i32(i32 94, i32 2)".to_owned());
-    prefix.push(format!("  %ts.gyx = mul i32 %ts.gy, {}", dims[0].max(1)));
-    prefix.push("  %ts.gxy = add i32 %ts.gx, %ts.gyx".to_owned());
-    prefix.push(format!(
-        "  %ts.gzx = mul i32 %ts.gz, {}",
-        dims[0].max(1).saturating_mul(dims[1].max(1))
-    ));
-    prefix.push("  %ts.sid = add i32 %ts.gxy, %ts.gzx".to_owned());
+    match addressing {
+        MeshAddressing::Linear { dims } => {
+            prefix.push("  %ts.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)".to_owned());
+            prefix.push("  %ts.gy = call i32 @dx.op.groupId.i32(i32 94, i32 1)".to_owned());
+            prefix.push("  %ts.gz = call i32 @dx.op.groupId.i32(i32 94, i32 2)".to_owned());
+            prefix.push(format!("  %ts.gyx = mul i32 %ts.gy, {}", dims[0].max(1)));
+            prefix.push("  %ts.gxy = add i32 %ts.gx, %ts.gyx".to_owned());
+            prefix.push(format!(
+                "  %ts.gzx = mul i32 %ts.gz, {}",
+                dims[0].max(1).saturating_mul(dims[1].max(1))
+            ));
+            prefix.push("  %ts.sid = add i32 %ts.gxy, %ts.gzx".to_owned());
+        }
+        MeshAddressing::Ticket => {
+            let thread_count = parse_task_threads(&module, node)?;
+            module.ensure_declaration(
+                "declare i32 @dx.op.threadIdInGroup.i32(i32, i32)",
+                "nounwind readnone",
+            );
+            module.ensure_declaration(
+                "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
+                "nounwind",
+            );
+            module.ensure_declaration("declare void @dx.op.barrier(i32, i32)", "nounwind");
+            module.add_global(&format!(
+                "@lampas.task.ticket = external addrspace(3) global [{thread_count} x i32], align 4"
+            ));
+            prefix
+                .push("  %ts.tid = call i32 @dx.op.threadIdInGroup.i32(i32 95, i32 0)".to_owned());
+            prefix.push("  %ts.lane0 = icmp eq i32 %ts.tid, 0".to_owned());
+            prefix.push("  %ts.inc = zext i1 %ts.lane0 to i32".to_owned());
+            prefix.push(
+                "  %ts.old = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 0, i32 undef, i32 undef, i32 %ts.inc)"
+                    .to_owned(),
+            );
+            prefix.push(format!(
+                "  %ts.slot = getelementptr [{thread_count} x i32], [{thread_count} x i32] addrspace(3)* @lampas.task.ticket, i32 0, i32 %ts.tid"
+            ));
+            prefix.push("  store i32 %ts.old, i32 addrspace(3)* %ts.slot, align 4".to_owned());
+            prefix.push("  call void @dx.op.barrier(i32 80, i32 9)".to_owned());
+            prefix.push(format!(
+                "  %ts.head = getelementptr [{thread_count} x i32], [{thread_count} x i32] addrspace(3)* @lampas.task.ticket, i32 0, i32 0"
+            ));
+            prefix.push("  %ts.sid = load i32, i32 addrspace(3)* %ts.head, align 4".to_owned());
+        }
+    }
     prefix.push(format!("  %ts.base = mul i32 %ts.sid, {TASK_SLOT_STRIDE}"));
+    prefix.push(format!("  %ts.off = add i32 %ts.base, {TICKET_BYTES}"));
 
     let (start_line, end_line) = locate_entry(&module, &entry.symbol)?;
     let original: Vec<String> = module.body[start_line + 1..end_line].to_vec();
@@ -877,10 +964,10 @@ pub fn instrument_task(
             let offset = index as u32 * 4;
             if index == 0 {
                 mirror.push(format!(
-                    "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ts.base, i32 undef, i32 {value}, i32 undef, i32 undef, i32 undef, i8 1)"
+                    "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ts.off, i32 undef, i32 {value}, i32 undef, i32 undef, i32 undef, i8 1)"
                 ));
             } else {
-                mirror.push(format!("  %ts.o{index} = add i32 %ts.base, {offset}"));
+                mirror.push(format!("  %ts.o{index} = add i32 %ts.off, {offset}"));
                 mirror.push(format!(
                     "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %ts.o{index}, i32 undef, i32 {value}, i32 undef, i32 undef, i32 undef, i8 1)"
                 ));

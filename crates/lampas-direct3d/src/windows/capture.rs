@@ -4610,6 +4610,9 @@ unsafe fn adopt_shared_handle(
     if iid == ID3D12Resource::IID {
         let view = unsafe { ManuallyDrop::new(ID3D12Resource::from_raw(raw)) };
         let windows_desc = unsafe { view.GetDesc() };
+        if uncopyable_texture_layout(windows_desc.Layout.0 as u32) {
+            return unsafe { foreign_resource_creation(guard, raw, windows_desc.Layout.0 as u32) };
+        }
         let mut properties = unsafe { std::mem::zeroed::<D3D12_HEAP_PROPERTIES>() };
         let mut heap_flags = D3D12_HEAP_FLAGS::default();
         if let Err(error) =
@@ -4950,21 +4953,25 @@ unsafe extern "system" fn device_create_committed_resource3(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
-    let parsed = resource::resource_from_windows1(
-        unsafe { &*desc },
-        unsafe { &*heap_properties },
-        heap_flags,
-        D3D12_RESOURCE_STATES(legacy_state as i32),
-        if clear.is_null() {
-            None
-        } else {
-            Some(unsafe { &*clear })
-        },
-        md::ResourcePlacement::Committed,
-    );
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(message) => abort_capture(&message),
+    let resource_layout = unsafe { (*desc).Layout.0 as u32 };
+    let parsed = if uncopyable_texture_layout(resource_layout) {
+        None
+    } else {
+        match resource::resource_from_windows1(
+            unsafe { &*desc },
+            unsafe { &*heap_properties },
+            heap_flags,
+            D3D12_RESOURCE_STATES(legacy_state as i32),
+            if clear.is_null() {
+                None
+            } else {
+                Some(unsafe { &*clear })
+            },
+            md::ResourcePlacement::Committed,
+        ) {
+            Ok(parsed) => Some(parsed),
+            Err(message) => abort_capture(&message),
+        }
     };
     let mut guard = state();
     if guard.finished {
@@ -4973,6 +4980,12 @@ unsafe extern "system" fn device_create_committed_resource3(
         unsafe { *output = wrapped };
         return result;
     }
+    let Some(parsed) = parsed else {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    };
     let model_desc = extended_resource_desc(parsed, layout, castable_formats);
     let (_, wrapped) = unsafe {
         register_resource(
@@ -5034,21 +5047,25 @@ unsafe extern "system" fn device_create_committed_resource4(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
-    let parsed = resource::resource_from_windows2(
-        unsafe { &*desc },
-        unsafe { &*heap_properties },
-        heap_flags,
-        D3D12_RESOURCE_STATES(legacy_state as i32),
-        if clear.is_null() {
-            None
-        } else {
-            Some(unsafe { &*clear })
-        },
-        md::ResourcePlacement::Committed,
-    );
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(message) => abort_capture(&message),
+    let resource_layout = unsafe { (*desc).layout as u32 };
+    let parsed = if uncopyable_texture_layout(resource_layout) {
+        None
+    } else {
+        match resource::resource_from_windows2(
+            unsafe { &*desc },
+            unsafe { &*heap_properties },
+            heap_flags,
+            D3D12_RESOURCE_STATES(legacy_state as i32),
+            if clear.is_null() {
+                None
+            } else {
+                Some(unsafe { &*clear })
+            },
+            md::ResourcePlacement::Committed,
+        ) {
+            Ok(parsed) => Some(parsed),
+            Err(message) => abort_capture(&message),
+        }
     };
     let mut guard = state();
     if guard.finished {
@@ -5057,6 +5074,12 @@ unsafe extern "system" fn device_create_committed_resource4(
         unsafe { *output = wrapped };
         return result;
     }
+    let Some(parsed) = parsed else {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    };
     let model_desc = extended_resource_desc(parsed, layout, castable_formats);
     let (_, wrapped) = unsafe {
         register_resource(
@@ -6409,6 +6432,13 @@ unsafe extern "system" fn device_create_committed_resource(
         unsafe { *output = wrapped };
         return result;
     }
+    let resource_layout = unsafe { (*desc).Layout.0 as u32 };
+    if uncopyable_texture_layout(resource_layout) {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    }
     let parsed = resource::resource_from_windows(
         unsafe { &*desc },
         unsafe { &*heap_properties },
@@ -6850,6 +6880,13 @@ unsafe extern "system" fn device_create_reserved_resource(
         unsafe { *output = wrapped };
         return result;
     }
+    let resource_layout = unsafe { (*desc).Layout.0 as u32 };
+    if uncopyable_texture_layout(resource_layout) {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    }
     let heap = md::HeapDesc {
         size: 0,
         heap_type: 1,
@@ -6886,6 +6923,26 @@ unsafe extern "system" fn device_create_reserved_resource(
     result
 }
 
+fn uncopyable_texture_layout(layout: u32) -> bool {
+    layout != D3D12_TEXTURE_LAYOUT_UNKNOWN.0 as u32
+        && layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR.0 as u32
+        && layout != md::TEXTURE_LAYOUT_GUID
+}
+
+unsafe fn foreign_resource_creation(
+    guard: &mut State,
+    raw: *mut c_void,
+    layout: u32,
+) -> *mut c_void {
+    let key = ("texture layout passthrough".to_owned(), layout as i32);
+    if guard.fault_keys.insert(key) {
+        guard.records.push(md::Record::Warning(format!(
+            "a Direct3D 12 texture created with layout {layout} is not registered nor read back; the foreign resource is passed through unrecorded"
+        )));
+    }
+    unsafe { wrap_resource_handle(raw, 0) }
+}
+
 unsafe fn finish_committed_resource(
     guard: &mut State,
     raw: *mut c_void,
@@ -6896,6 +6953,9 @@ unsafe fn finish_committed_resource(
     clear: Option<&D3D12_CLEAR_VALUE>,
     protected_session: Option<ObjectId>,
 ) -> *mut c_void {
+    if uncopyable_texture_layout(desc.Layout.0 as u32) {
+        return unsafe { foreign_resource_creation(guard, raw, desc.Layout.0 as u32) };
+    }
     let model_desc = match resource::resource_from_windows(
         desc,
         heap_properties,
@@ -6930,6 +6990,9 @@ unsafe fn finish_committed_resource1(
     clear: Option<&D3D12_CLEAR_VALUE>,
     protected_session: Option<ObjectId>,
 ) -> *mut c_void {
+    if uncopyable_texture_layout(desc.Layout.0 as u32) {
+        return unsafe { foreign_resource_creation(guard, raw, desc.Layout.0 as u32) };
+    }
     let model_desc = match resource::resource_from_windows1(
         desc,
         heap_properties,
@@ -6970,6 +7033,9 @@ unsafe fn finish_placed_resource1(
         .heaps
         .get(&heap_id.raw())
         .is_some_and(|entry| entry.protected_session.is_some());
+    if uncopyable_texture_layout(desc.Layout.0 as u32) {
+        return unsafe { foreign_resource_creation(guard, raw, desc.Layout.0 as u32) };
+    }
     let model_desc = match resource::resource_from_heap_placement1(
         desc,
         &heap_desc,
@@ -6996,6 +7062,9 @@ unsafe fn finish_reserved_resource(
     clear: Option<&D3D12_CLEAR_VALUE>,
     protected_session: Option<ObjectId>,
 ) -> *mut c_void {
+    if uncopyable_texture_layout(desc.Layout.0 as u32) {
+        return unsafe { foreign_resource_creation(guard, raw, desc.Layout.0 as u32) };
+    }
     let heap = md::HeapDesc {
         size: 0,
         heap_type: 1,
@@ -12314,11 +12383,12 @@ unsafe extern "system" fn queue_update_tile_mappings(
             flags,
         )
     };
+    if resource_id == ObjectId::NONE {
+        return;
+    }
+    let whole_resource = resource_region_starts.is_null() || resource_region_sizes.is_null();
     let mut regions = Vec::new();
-    if num_resource_regions != 0 {
-        if resource_region_starts.is_null() || resource_region_sizes.is_null() {
-            abort_capture("Direct3D 12 UpdateTileMappings received null resource regions");
-        }
+    if num_resource_regions != 0 && !whole_resource {
         for index in 0..num_resource_regions as usize {
             let start = unsafe { &*resource_region_starts.add(index) };
             let size = unsafe { &*resource_region_sizes.add(index) };
@@ -12330,17 +12400,38 @@ unsafe extern "system" fn queue_update_tile_mappings(
     }
     let mut ranges = Vec::new();
     if num_ranges != 0 {
-        if heap_range_start_offsets.is_null() || range_tile_counts.is_null() {
-            abort_capture("Direct3D 12 UpdateTileMappings received null tile ranges");
+        if range_tile_counts.is_null() && whole_resource {
+            abort_capture(
+                "Direct3D 12 UpdateTileMappings received whole-resource regions with null tile counts, which this capture cannot reconstruct",
+            );
         }
+        let mut sequential_offset = 0u32;
         for index in 0..num_ranges as usize {
             let flags = if range_flags.is_null() {
                 0
             } else {
                 unsafe { (*range_flags.add(index)).0 as u32 }
             };
-            let heap_start_offset = unsafe { *heap_range_start_offsets.add(index) };
-            let tile_count = unsafe { *range_tile_counts.add(index) };
+            let tile_count = if range_tile_counts.is_null() {
+                let Some(region) = regions.get(index) else {
+                    abort_capture(
+                        "Direct3D 12 UpdateTileMappings received null tile counts beyond the region list",
+                    );
+                };
+                if region.size.use_box {
+                    region.size.width * u32::from(region.size.height) * u32::from(region.size.depth)
+                } else {
+                    region.size.width
+                }
+            } else {
+                unsafe { *range_tile_counts.add(index) }
+            };
+            let heap_start_offset = if heap_range_start_offsets.is_null() {
+                sequential_offset
+            } else {
+                unsafe { *heap_range_start_offsets.add(index) }
+            };
+            sequential_offset = sequential_offset.wrapping_add(tile_count);
             ranges.push(md::TileRange {
                 flags,
                 heap_start_offset,
@@ -12354,6 +12445,7 @@ unsafe extern "system" fn queue_update_tile_mappings(
         heap: heap_id,
         ranges,
         flags: flags.0 as u32,
+        whole_resource,
     };
     let mut guard = state();
     record_queue_tile_operation(

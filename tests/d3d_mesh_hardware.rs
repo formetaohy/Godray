@@ -322,8 +322,8 @@ fn verify_task(_registry: &Path, capture_path: &Path, _directory: &Path) {
         "amplification pipeline has a task shader"
     );
     assert_eq!(
-        extraction.plan.dims,
-        [2, 1, 1],
+        extraction.plan.segments,
+        vec![[2, 1, 1]],
         "probe dispatches two amplification groups"
     );
     assert!(
@@ -331,6 +331,121 @@ fn verify_task(_registry: &Path, capture_path: &Path, _directory: &Path) {
         "amplification mirror counted {} meshlets",
         extraction.meshlets
     );
+}
+
+fn execute_indirect_event(capture: &lampas_direct3d::file::Capture, frame: u32) -> u32 {
+    let entry = capture.frames.get(&frame).expect("frame one exists");
+    for (index, command) in entry.commands().enumerate() {
+        if matches!(
+            command,
+            lampas_model::direct3d::Command::ExecuteIndirect { .. }
+        ) {
+            return index as u32 + 1;
+        }
+    }
+    panic!("the capture holds no ExecuteIndirect event");
+}
+
+fn verify_indirect(registry: &Path, capture_path: &Path, directory: &Path) {
+    let capture =
+        lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
+            .unwrap_or_else(|error| panic!("capture load: {error}"));
+    let event = execute_indirect_event(&capture, 1);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+        .unwrap_or_else(|error| panic!("indirect mesh extraction failed: {error}"));
+    assert!(extraction.plan.indirect, "indirect dispatch is indirect");
+    assert_eq!(
+        extraction.plan.segments,
+        vec![[2, 1, 1], [1, 1, 1]],
+        "indirect argument buffer holds two dispatch segments"
+    );
+    assert_eq!(
+        extraction.meshlets, 3,
+        "indirect dispatch allocated three meshlets"
+    );
+    let layout = &extraction.plan.mesh_instrumented.layout;
+    let geometry = lampas_frame::dxmesh::decode_mesh_mirror(layout, &extraction.bytes, 3)
+        .expect("mesh bytes decode");
+    assert_eq!(geometry.meshlets.len(), 3);
+    let position_index = geometry
+        .vertex_columns
+        .iter()
+        .position(|column| column.built_in.as_deref() == Some("Position"))
+        .expect("position column");
+    let color_index = geometry
+        .vertex_columns
+        .iter()
+        .position(|column| column.name.contains("COLOR"))
+        .expect("color column");
+    let f32_of = |value: f64| -> f32 { value as f32 };
+    let mut meshlet_ids: Vec<u32> = Vec::new();
+    for meshlet in &geometry.meshlets {
+        assert_eq!(meshlet.vertex_count, 3, "meshlet emits three vertices");
+        assert_eq!(meshlet.primitive_count, 1, "meshlet emits one triangle");
+        assert_eq!(meshlet.primitives[0].indices, vec![0, 1, 2]);
+        let color0 = meshlet.vertices[0].values[color_index];
+        let meshlet_id = ((f32_of(color0[0]) - 0.5) / 0.125 / 3.0).round() as u32;
+        meshlet_ids.push(meshlet_id);
+        for vertex in &meshlet.vertices {
+            let id = meshlet_id as f32;
+            let vertex_id = vertex.vertex as f32;
+            let base = [id * 0.25, id * -0.5, id * 1.5 + 0.125];
+            let corner = [
+                vertex_id * 0.5 + 0.0625,
+                vertex_id * -0.25 + 0.03125,
+                vertex_id + 1.0,
+            ];
+            let expected = [
+                base[0] + corner[0],
+                base[1] + corner[1],
+                base[2] + corner[2],
+                1.0,
+            ];
+            let position = vertex.values[position_index];
+            for component in 0..4 {
+                assert_eq!(
+                    f32_of(position[component]).to_bits(),
+                    expected[component].to_bits(),
+                    "position bits mismatch meshlet id {meshlet_id} vertex {} component {component}",
+                    vertex.vertex
+                );
+            }
+            let color = vertex.values[color_index];
+            let index = id * 3.0 + vertex_id;
+            let expected_color = [
+                index * 0.125 + 0.5,
+                vertex_id * 0.3 + 0.1,
+                id * 0.7 + 0.05,
+                1.0,
+            ];
+            for component in 0..4 {
+                assert_eq!(
+                    f32_of(color[component]).to_bits(),
+                    expected_color[component].to_bits(),
+                    "color bits mismatch meshlet id {meshlet_id} vertex {} component {component}",
+                    vertex.vertex
+                );
+            }
+        }
+    }
+    meshlet_ids.sort_unstable();
+    assert_eq!(
+        meshlet_ids,
+        vec![0, 0, 1],
+        "indirect dispatch spans two segments: two meshlets of id 0, one of id 1"
+    );
+    let export = lampas_frame::dxmesh::decode_mesh_mirror_obj(layout, &extraction.bytes, 3)
+        .expect("obj decode")
+        .expect("position output exists");
+    assert_eq!(export.position.len(), 9, "three triangles export nine vertices");
+    assert_eq!(export.primitive.len(), 3, "three triangles export three primitives");
+    let obj_path = directory.join("export.obj");
+    export_obj_via_cli(registry, capture_path, event, &obj_path);
+    let obj = std::fs::read_to_string(&obj_path).expect("obj exists");
+    let vertices: Vec<&str> = obj.lines().filter(|line| line.starts_with("v ")).collect();
+    let faces: Vec<&str> = obj.lines().filter(|line| line.starts_with("f ")).collect();
+    assert_eq!(vertices.len(), 9, "cli obj exports nine vertices");
+    assert_eq!(faces.len(), 3, "cli obj exports three faces");
 }
 
 fn export_obj_via_cli(registry: &Path, capture_path: &Path, event: u32, out: &Path) {
@@ -425,6 +540,10 @@ fn mesh_direct_hardware() {
 #[test]
 fn mesh_task_hardware() {
     run_probe("task", verify_task);
+}
+#[test]
+fn mesh_indirect_hardware() {
+    run_probe("indirect", verify_indirect);
 }
 
 fn verify_foreign_bypass(capture_path: &Path) {

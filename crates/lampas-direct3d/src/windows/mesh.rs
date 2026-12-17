@@ -334,16 +334,110 @@ pub fn plan_mesh_capture(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct MeshShaderScan {
-    pub dims: [u32; 3],
+pub struct IndirectDispatchScan {
+    pub max_command_count: u32,
+    pub argument_buffer: ObjectId,
+    pub argument_buffer_offset: u64,
+    pub count_buffer: Option<ObjectId>,
+    pub count_buffer_offset: u64,
+    pub dispatch_mesh_offset: u32,
+    pub byte_stride: u32,
 }
 
-impl MeshShaderScan {
-    pub fn meshlets(&self) -> u64 {
-        u64::from(self.dims[0])
-            .saturating_mul(u64::from(self.dims[1]))
-            .saturating_mul(u64::from(self.dims[2]))
+#[derive(Clone, Copy, Debug)]
+pub enum MeshShaderDispatch {
+    Direct { dims: [u32; 3] },
+    Indirect(IndirectDispatchScan),
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshShaderScan {
+    pub dispatch: MeshShaderDispatch,
+}
+
+fn indirect_dispatch_scan(
+    capture: &crate::file::Capture,
+    command: &md::Command,
+) -> Result<IndirectDispatchScan, Error> {
+    let md::Command::ExecuteIndirect {
+        command_signature,
+        max_command_count,
+        argument_buffer,
+        argument_buffer_offset,
+        count_buffer,
+        count_buffer_offset,
+    } = command
+    else {
+        return Err(windows_error(
+            "Direct3D 12 indirect mesh scan requires an ExecuteIndirect command".to_owned(),
+        ));
+    };
+    let signature = capture.command_signatures.get(command_signature).ok_or(
+        Error::MissingCommandSignature {
+            signature: command_signature.raw(),
+        },
+    )?;
+    let mut dispatch_mesh_offset = None;
+    let mut cursor = 0u32;
+    for argument in &signature.arguments {
+        let bytes = match argument {
+            md::IndirectArgument::Draw
+            | md::IndirectArgument::DrawIndexed
+            | md::IndirectArgument::Dispatch
+            | md::IndirectArgument::DispatchMesh
+            | md::IndirectArgument::ConstantBufferView { .. }
+            | md::IndirectArgument::ShaderResourceView { .. }
+            | md::IndirectArgument::UnorderedAccessView { .. }
+            | md::IndirectArgument::IndexBuffer => {
+                let bytes = match argument {
+                    md::IndirectArgument::Draw | md::IndirectArgument::Dispatch => 12,
+                    md::IndirectArgument::DrawIndexed => 16,
+                    md::IndirectArgument::DispatchMesh => 12,
+                    md::IndirectArgument::ConstantBufferView { .. }
+                    | md::IndirectArgument::ShaderResourceView { .. }
+                    | md::IndirectArgument::UnorderedAccessView { .. } => 8,
+                    md::IndirectArgument::IndexBuffer => 16,
+                    _ => unreachable!("indirect argument bytes"),
+                };
+                if matches!(argument, md::IndirectArgument::DispatchMesh) {
+                    dispatch_mesh_offset = Some(cursor);
+                }
+                bytes
+            }
+            md::IndirectArgument::VertexBuffer { .. } => 16,
+            md::IndirectArgument::Constant { count, .. } => count.saturating_mul(4),
+            md::IndirectArgument::IncrementingConstant { .. } => 4,
+            md::IndirectArgument::DispatchRays => {
+                return Err(windows_error(
+                    "Direct3D 12 indirect mesh capture does not support a DispatchRays signature"
+                        .to_owned(),
+                ));
+            }
+        };
+        cursor = cursor.saturating_add(bytes.max(1));
     }
+    let dispatch_mesh_offset = dispatch_mesh_offset.ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 12 command signature {} holds no DispatchMesh argument for mesh capture",
+            command_signature.raw()
+        ))
+    })?;
+    if signature.byte_stride < dispatch_mesh_offset.saturating_add(12) {
+        return Err(windows_error(format!(
+            "Direct3D 12 command signature {} stride {} truncates the DispatchMesh arguments",
+            command_signature.raw(),
+            signature.byte_stride
+        )));
+    }
+    Ok(IndirectDispatchScan {
+        max_command_count: *max_command_count,
+        argument_buffer: *argument_buffer,
+        argument_buffer_offset: *argument_buffer_offset,
+        count_buffer: *count_buffer,
+        count_buffer_offset: *count_buffer_offset,
+        dispatch_mesh_offset,
+        byte_stride: signature.byte_stride,
+    })
 }
 
 pub fn scan_mesh_shader_draw(
@@ -363,13 +457,64 @@ pub fn scan_mesh_shader_draw(
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
     match commands[index] {
-        md::Command::DispatchMesh { x, y, z } => Ok(MeshShaderScan { dims: [*x, *y, *z] }),
-        md::Command::ExecuteIndirect { .. } => Err(windows_error(format!(
-            "Direct3D 12 mesh capture of indirect mesh event {event} is not supported; capture a direct DispatchMesh"
-        ))),
+        md::Command::DispatchMesh { x, y, z } => Ok(MeshShaderScan {
+            dispatch: MeshShaderDispatch::Direct { dims: [*x, *y, *z] },
+        }),
+        command @ md::Command::ExecuteIndirect { .. } => Ok(MeshShaderScan {
+            dispatch: MeshShaderDispatch::Indirect(indirect_dispatch_scan(capture, command)?),
+        }),
         _ => Err(windows_error(format!(
             "Direct3D 12 mesh pipeline capture requires a DispatchMesh event, but event {event} is not one"
         ))),
+    }
+}
+
+pub fn decode_indirect_mesh_segments(
+    bytes: &[u8],
+    scan: &IndirectDispatchScan,
+    argument_buffer_size: u64,
+    count_value: Option<u32>,
+) -> Result<Vec<[u32; 3]>, Error> {
+    let stride = u64::from(scan.byte_stride.max(1));
+    let usable = argument_buffer_size.saturating_sub(scan.argument_buffer_offset);
+    let available = if usable == 0 {
+        0
+    } else {
+        (usable / stride).min(u64::from(scan.max_command_count))
+    };
+    let count = match count_value {
+        Some(value) => u64::from(value.min(scan.max_command_count)).min(available),
+        None => available,
+    };
+    let mut segments = Vec::new();
+    for segment in 0..count {
+        let base = scan
+            .argument_buffer_offset
+            .saturating_add(segment.saturating_mul(stride))
+            .saturating_add(u64::from(scan.dispatch_mesh_offset));
+        let start = usize::try_from(base).map_err(|_| {
+            windows_error("Direct3D 12 indirect argument offset overflows the host")
+        })?;
+        let entry = bytes.get(start..start + 12).ok_or_else(|| {
+            windows_error(format!(
+                "Direct3D 12 indirect DispatchMesh argument {segment} escapes the argument buffer readback"
+            ))
+        })?;
+        let dims = [0, 1, 2].map(|index| {
+            u32::from_le_bytes(
+                entry[index * 4..index * 4 + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            )
+        });
+        segments.push(dims);
+    }
+    Ok(segments)
+}
+
+impl MeshShaderScan {
+    pub fn indirect(&self) -> bool {
+        matches!(self.dispatch, MeshShaderDispatch::Indirect(_))
     }
 }
 
@@ -380,7 +525,8 @@ pub struct MeshShaderPlan {
     pub root_signature: ObjectId,
     pub root_parameter: u32,
     pub root_blob: Vec<u8>,
-    pub dims: [u32; 3],
+    pub segments: Vec<[u32; 3]>,
+    pub indirect: bool,
     pub has_task: bool,
     pub mesh_instrumented: lampas_shader::dxil::msout::InstrumentedMesh,
     pub mesh_bytecode: Vec<u8>,
@@ -408,13 +554,25 @@ fn stream_shader(stream: &md::StreamPipeline, mesh: bool) -> Option<&[u8]> {
         })
 }
 
+pub fn mesh_segment_meshlets(segments: &[[u32; 3]]) -> u64 {
+    segments.iter().fold(0u64, |total, dims| {
+        total.saturating_add(
+            u64::from(dims[0])
+                .saturating_mul(u64::from(dims[1]))
+                .saturating_mul(u64::from(dims[2])),
+        )
+    })
+}
+
 pub fn plan_mesh_shader_capture(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
     scan: &MeshShaderScan,
+    segments: &[[u32; 3]],
 ) -> Result<MeshShaderPlan, Error> {
-    if scan.meshlets() == 0 {
+    let meshlets = mesh_segment_meshlets(segments);
+    if meshlets == 0 {
         return Err(windows_error(format!(
             "Direct3D 12 mesh capture of event {event} dispatches no mesh workgroups"
         )));
@@ -489,10 +647,11 @@ pub fn plan_mesh_shader_capture(
         },
         None => root.blob.clone(),
     };
-    let addressing = if has_task {
+    let first = segments[0];
+    let addressing = if has_task || scan.indirect() {
         lampas_shader::dxil::msout::MeshAddressing::Ticket
     } else {
-        lampas_shader::dxil::msout::MeshAddressing::Linear { dims: scan.dims }
+        lampas_shader::dxil::msout::MeshAddressing::Linear { dims: first }
     };
     let mesh_ir = super::dxc::disassemble_ir(mesh_code).map_err(windows_error)?;
     let mesh_instrumented = lampas_shader::dxil::msout::instrument_mesh(
@@ -515,7 +674,7 @@ pub fn plan_mesh_shader_capture(
             }
             let task_ir = super::dxc::disassemble_ir(code).map_err(windows_error)?;
             let instrumented =
-                lampas_shader::dxil::msout::instrument_task(&task_ir, scan.dims, occupied)
+                lampas_shader::dxil::msout::instrument_task(&task_ir, addressing, occupied)
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 12 amplification shader capture instrumentation: {error}"
@@ -527,7 +686,7 @@ pub fn plan_mesh_shader_capture(
         }
         None => (None, None),
     };
-    let task_slots = scan.meshlets();
+    let task_slots = meshlets;
     let task_buffer_bytes = task_slots
         .checked_mul(u64::from(
             task_instrumented
@@ -543,7 +702,8 @@ pub fn plan_mesh_shader_capture(
         root_signature,
         root_parameter,
         root_blob,
-        dims: scan.dims,
+        segments: segments.to_vec(),
+        indirect: scan.indirect(),
         has_task,
         mesh_instrumented,
         mesh_bytecode,
