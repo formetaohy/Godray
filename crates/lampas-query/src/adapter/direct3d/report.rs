@@ -8,7 +8,7 @@ use crate::{
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{Capture, Error as FileError};
-use lampas_direct3d::windows::Profile;
+use lampas_direct3d::windows::{INSTRUMENTATION_METRICS, InstrumentationReport, Profile};
 use lampas_image::PixelFormat;
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
@@ -270,13 +270,14 @@ fn command_accesses(
         }
         md::Command::SetGraphicsRootBufferView { kind, resource, .. }
         | md::Command::SetComputeRootBufferView { kind, resource, .. } => {
-            let access = match kind {
-                md::RootBufferViewKind::UnorderedAccess => Access::ReadWrite,
-                md::RootBufferViewKind::ConstantBuffer | md::RootBufferViewKind::ShaderResource => {
-                    Access::Read
-                }
-            };
-            out.push((*resource, access));
+            if !resource.is_none() {
+                let access = match kind {
+                    md::RootBufferViewKind::UnorderedAccess => Access::ReadWrite,
+                    md::RootBufferViewKind::ConstantBuffer
+                    | md::RootBufferViewKind::ShaderResource => Access::Read,
+                };
+                out.push((*resource, access));
+            }
         }
         md::Command::IASetVertexBuffers { views, .. } => {
             out.extend(views.iter().map(|view| (view.resource, Access::Read)));
@@ -2874,6 +2875,38 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
         }
     }
     GpuProfile::new(spans)
+}
+
+pub fn instrumentation_text(frame: u32, report: &InstrumentationReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "instrumentation frame {frame} metrics={} events={}",
+        INSTRUMENTATION_METRICS.len(),
+        report.events.len()
+    );
+    for (index, (name, description)) in INSTRUMENTATION_METRICS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "metric index={index} name={name} description={}",
+            crate::adapter::format::quote(description)
+        );
+    }
+    for event in &report.events {
+        let _ = write!(out, "value event={} kind={}", event.event, event.kind);
+        for (index, value) in event.metrics.iter().enumerate() {
+            let _ = write!(out, " {}={value}", INSTRUMENTATION_METRICS[index].0);
+        }
+        out.push('\n');
+    }
+    if let Some(validation) = &report.validation {
+        let _ = writeln!(out, "validation errors {}", validation.errors);
+        for message in &validation.messages {
+            let _ = writeln!(out, "validation {message}");
+        }
+    }
+    out
 }
 
 pub fn profile_text(capture: &Capture, frame: u32, profile: &Profile) -> String {

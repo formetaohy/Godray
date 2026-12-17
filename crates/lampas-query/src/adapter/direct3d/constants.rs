@@ -127,14 +127,18 @@ impl ConstantState {
                 resource,
                 offset,
             } => {
-                self.graphics_arguments.insert(
-                    *root_parameter,
-                    RootArgument::Buffer {
-                        kind: *kind,
-                        resource: *resource,
-                        offset: *offset,
-                    },
-                );
+                if resource.is_none() {
+                    self.graphics_arguments.remove(root_parameter);
+                } else {
+                    self.graphics_arguments.insert(
+                        *root_parameter,
+                        RootArgument::Buffer {
+                            kind: *kind,
+                            resource: *resource,
+                            offset: *offset,
+                        },
+                    );
+                }
             }
             md::Command::SetComputeRootBufferView {
                 root_parameter,
@@ -142,14 +146,18 @@ impl ConstantState {
                 resource,
                 offset,
             } => {
-                self.compute_arguments.insert(
-                    *root_parameter,
-                    RootArgument::Buffer {
-                        kind: *kind,
-                        resource: *resource,
-                        offset: *offset,
-                    },
-                );
+                if resource.is_none() {
+                    self.compute_arguments.remove(root_parameter);
+                } else {
+                    self.compute_arguments.insert(
+                        *root_parameter,
+                        RootArgument::Buffer {
+                            kind: *kind,
+                            resource: *resource,
+                            offset: *offset,
+                        },
+                    );
+                }
             }
             _ => {}
         }

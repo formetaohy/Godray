@@ -1,9 +1,11 @@
+pub mod meshout;
 pub mod reflect;
 pub mod signature;
 pub mod trace;
 
 mod checksum;
 mod mnemonics;
+mod recover;
 
 pub use checksum::dxbc_checksum;
 

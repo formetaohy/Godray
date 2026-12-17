@@ -78,7 +78,11 @@ pub fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -
             }
         },
         md::Command::SetGraphicsRootBufferView { resource, .. }
-        | md::Command::SetComputeRootBufferView { resource, .. } => out.push(*resource),
+        | md::Command::SetComputeRootBufferView { resource, .. } => {
+            if !resource.is_none() {
+                out.push(*resource);
+            }
+        }
         md::Command::IASetVertexBuffers { views, .. } => {
             out.extend(views.iter().map(|view| view.resource));
         }
@@ -827,7 +831,11 @@ pub fn command_description(command: &md::Command) -> String {
             };
             format!(
                 "{stage}-{kind} root {root_parameter} {}@{}",
-                resource.raw(),
+                if resource.is_none() {
+                    "null".to_owned()
+                } else {
+                    resource.raw().to_string()
+                },
                 offset
             )
         }

@@ -59,8 +59,8 @@ pub use mesh::{
 pub use reflection::reflect_shader as reflect_d3d12_shader;
 #[cfg(windows)]
 pub use replay::{
-    Comparison, Profile, ProfilePhase, ValidationReport, mesh_capture, mesh_shader_capture,
-    profile, replay, shader_trace,
+    Comparison, Profile, ProfilePhase, ValidationReport, instrumentation, mesh_capture,
+    mesh_shader_capture, profile, replay, shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
@@ -133,6 +133,34 @@ pub struct ReplayOutcome {
     pub readback: BTreeMap<ObjectId, Vec<u8>>,
 }
 
+pub const INSTRUMENTATION_METRICS: [(&str, &str); 11] = [
+    ("iaVertices", "Input assembler vertices"),
+    ("iaPrimitives", "Input assembler primitives"),
+    ("vsInvocations", "Vertex shader invocations"),
+    ("gsInvocations", "Geometry shader invocations"),
+    ("gsPrimitives", "Geometry shader primitives"),
+    ("cInvocations", "Clipper invocations"),
+    ("cPrimitives", "Clipper primitives"),
+    ("psInvocations", "Pixel shader invocations"),
+    ("hsInvocations", "Hull shader invocations"),
+    ("dsInvocations", "Domain shader invocations"),
+    ("csInvocations", "Compute shader invocations"),
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstrumentationEvent {
+    pub event: u32,
+    pub kind: &'static str,
+    pub metrics: [u64; 11],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InstrumentationReport {
+    pub frame: u32,
+    pub events: Vec<InstrumentationEvent>,
+    pub validation: Option<ValidationReport>,
+}
+
 #[cfg(not(windows))]
 pub fn spawn_captured(
     command: &mut std::process::Command,
@@ -178,6 +206,17 @@ pub struct Profile {
     pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
     pub samples: Option<Vec<lampas_model::profile::ProfileSample>>,
+}
+
+#[cfg(not(windows))]
+pub fn instrumentation(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _validate: bool,
+) -> Result<InstrumentationReport, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 replay is only available on Windows".to_owned(),
+    ))
 }
 
 #[cfg(not(windows))]

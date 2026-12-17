@@ -214,3 +214,91 @@ fn synthetic_rdef_is_parsed_with_layouts_and_bindings() {
     let from_container = reflection(&container).unwrap().unwrap();
     assert_eq!(from_container, parsed);
 }
+
+fn dxbc_with_shader_tokens(tokens: &[u32]) -> Vec<u8> {
+    let mut program = Vec::new();
+    for token in tokens {
+        program.extend_from_slice(&token.to_le_bytes());
+    }
+    let header_size = 32 + 4;
+    let total = header_size + 8 + program.len();
+    let mut code = Vec::with_capacity(total);
+    code.extend_from_slice(b"DXBC");
+    code.extend_from_slice(&[0u8; 16]);
+    code.extend_from_slice(&1u32.to_le_bytes());
+    code.extend_from_slice(&(total as u32).to_le_bytes());
+    code.extend_from_slice(&1u32.to_le_bytes());
+    code.extend_from_slice(&(header_size as u32).to_le_bytes());
+    code.extend_from_slice(b"SHEX");
+    code.extend_from_slice(&(program.len() as u32).to_le_bytes());
+    code.extend_from_slice(&program);
+    code
+}
+
+#[test]
+fn stripped_dxbc_recovers_bindings_and_constant_layout_from_declarations() {
+    let tokens = [
+        0x0001_0040,
+        17,
+        (4u32 << 24) | 89,
+        0x0020_8e46,
+        1,
+        5,
+        (4u32 << 24) | (3 << 11) | 88,
+        0x0010_7000,
+        2,
+        0x0000_5555,
+        (3u32 << 24) | 90,
+        0x0010_6000,
+        0,
+        (6u32 << 24) | 54,
+        0x0010_00f2,
+        0,
+        0x0020_8e46,
+        1,
+        2,
+    ];
+    let code = dxbc_with_shader_tokens(&tokens);
+    let reflection = reflection(&code)
+        .unwrap()
+        .expect("recovered reflection is present");
+    assert_eq!(reflection.stage, ShaderStage::Vertex);
+    let uniform = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.kind == BindingKind::UniformBuffer)
+        .expect("constant buffer binding");
+    assert_eq!(uniform.name, "cb1");
+    assert_eq!(uniform.register, 1);
+    let texture = reflection
+        .bindings
+        .iter()
+        .find(|binding| matches!(binding.kind, BindingKind::SampledImage { .. }))
+        .expect("sampled image binding");
+    assert_eq!(texture.name, "t2");
+    assert_eq!(texture.register, 2);
+    assert!(
+        reflection
+            .bindings
+            .iter()
+            .any(|binding| binding.kind == BindingKind::Sampler { comparison: false })
+    );
+    assert_eq!(reflection.constant_buffers.len(), 1);
+    let buffer = &reflection.constant_buffers[0];
+    assert_eq!(buffer.name, "cb1");
+    assert_eq!(buffer.layout.size(), 80);
+    let members = buffer.layout.members();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].name, "cb1[2]");
+    assert_eq!(members[0].offset, 32);
+    assert_eq!(
+        members[0].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            count: 4,
+        }
+    );
+}

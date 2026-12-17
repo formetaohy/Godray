@@ -311,7 +311,7 @@ fn container_chunk<'a>(code: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
 
 pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
     let Some(chunk) = container_chunk(code, b"RDEF") else {
-        return Ok(None);
+        return super::recover::recover(code);
     };
     parse_rdef(chunk).map(Some)
 }

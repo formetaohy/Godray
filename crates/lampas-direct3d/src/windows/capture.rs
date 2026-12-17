@@ -4070,7 +4070,6 @@ fn record_command(
     match build(&mut guard) {
         Ok(command) => {
             if foreign_take() {
-                foreign_notice(&mut guard, "a Direct3D 12 command");
                 return;
             }
             let stack = guard.capture_stack();
@@ -4087,7 +4086,6 @@ fn record_command(
         }
         Err(message) => {
             if foreign_take() {
-                foreign_notice(&mut guard, "a Direct3D 12 command");
                 return;
             }
             drop(guard);
@@ -5887,13 +5885,21 @@ unsafe extern "system" fn device15_try_create_constant_buffer_view(
             }
         } else {
             let desc = unsafe { &*desc };
-            let Ok((buffer, offset)) = guard.resolve_gpu_address(desc.BufferLocation) else {
-                return Err("foreign".to_owned());
-            };
-            md::Descriptor::ConstantBufferView {
-                buffer: Some(buffer),
-                offset,
-                size: desc.SizeInBytes,
+            if desc.BufferLocation == 0 {
+                md::Descriptor::ConstantBufferView {
+                    buffer: None,
+                    offset: 0,
+                    size: 0,
+                }
+            } else {
+                let Ok((buffer, offset)) = guard.resolve_gpu_address(desc.BufferLocation) else {
+                    return Err("foreign".to_owned());
+                };
+                md::Descriptor::ConstantBufferView {
+                    buffer: Some(buffer),
+                    offset,
+                    size: desc.SizeInBytes,
+                }
             }
         };
         store_descriptor(&mut guard, dest, descriptor)
@@ -7299,6 +7305,7 @@ unsafe extern "system" fn device_create_reserved_resource(
 fn uncopyable_texture_layout(layout: u32) -> bool {
     layout != D3D12_TEXTURE_LAYOUT_UNKNOWN.0 as u32
         && layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR.0 as u32
+        && layout != 2
         && layout != md::TEXTURE_LAYOUT_GUID
 }
 
@@ -8296,13 +8303,21 @@ unsafe extern "system" fn device_create_constant_buffer_view(
             }
         } else {
             let desc = unsafe { &*desc };
-            let Ok((buffer, offset)) = guard.resolve_gpu_address(desc.BufferLocation) else {
-                return Err("foreign".to_owned());
-            };
-            md::Descriptor::ConstantBufferView {
-                buffer: Some(buffer),
-                offset,
-                size: desc.SizeInBytes,
+            if desc.BufferLocation == 0 {
+                md::Descriptor::ConstantBufferView {
+                    buffer: None,
+                    offset: 0,
+                    size: 0,
+                }
+            } else {
+                let Ok((buffer, offset)) = guard.resolve_gpu_address(desc.BufferLocation) else {
+                    return Err("foreign".to_owned());
+                };
+                md::Descriptor::ConstantBufferView {
+                    buffer: Some(buffer),
+                    offset,
+                    size: desc.SizeInBytes,
+                }
             }
         };
         store_descriptor(&mut guard, dest, descriptor)
@@ -9340,7 +9355,11 @@ unsafe fn record_root_buffer_view(
     graphics: bool,
 ) {
     record_command(wrapper, |guard| {
-        let (resource, offset) = guard.resolve_gpu_address(address)?;
+        let (resource, offset) = if address == 0 {
+            (ObjectId::NONE, 0)
+        } else {
+            guard.resolve_gpu_address(address)?
+        };
         Ok(if graphics {
             md::Command::SetGraphicsRootBufferView {
                 root_parameter,
@@ -12527,7 +12546,10 @@ unsafe extern "system" fn queue_signal(
     value: u64,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let _ = foreign_take();
     let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
+    let fence_foreign = fence_id.is_none();
+    let _ = foreign_take();
     {
         let mut guard = state();
         if guard.finished {
@@ -12542,12 +12564,8 @@ unsafe extern "system" fn queue_signal(
     }
     let vtable = unsafe { queue_vtable(wrapper.inner) };
     let result = unsafe { (vtable.Signal)(wrapper.inner, fence_inner, value) };
-    if result.0 >= 0 {
+    if result.0 >= 0 && !fence_foreign {
         let mut guard = state();
-        if foreign_take() {
-            foreign_notice(&mut guard, "Direct3D 12 Signal");
-            return result;
-        }
         record_present_submission(
             &mut guard,
             md::Submission::Signal {
@@ -12563,7 +12581,10 @@ unsafe extern "system" fn queue_signal(
 
 unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
+    let _ = foreign_take();
     let (fence_id, fence_inner) = unsafe { resolve_fence(fence) };
+    let fence_foreign = fence_id.is_none();
+    let _ = foreign_take();
     {
         let mut guard = state();
         if guard.finished {
@@ -12578,12 +12599,8 @@ unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, valu
     }
     let vtable = unsafe { queue_vtable(wrapper.inner) };
     let result = unsafe { (vtable.Wait)(wrapper.inner, fence_inner, value) };
-    if result.0 >= 0 {
+    if result.0 >= 0 && !fence_foreign {
         let mut guard = state();
-        if foreign_take() {
-            foreign_notice(&mut guard, "Direct3D 12 Wait");
-            return result;
-        }
         record_present_submission(
             &mut guard,
             md::Submission::Wait {

@@ -60,36 +60,36 @@ pub struct Instrumented {
 }
 
 #[derive(Clone, Copy)]
-struct Dest {
-    register: u32,
-    mask: u8,
+pub(super) struct Dest {
+    pub(super) register: u32,
+    pub(super) mask: u8,
 }
 
-struct SignatureInput {
-    name: &'static str,
-    semantic_index: u32,
-    system_value_type: u32,
-    component_type: u32,
-    register: u32,
-    mask: u8,
-    used_mask: u8,
+pub(super) struct SignatureInput {
+    pub(super) name: &'static str,
+    pub(super) semantic_index: u32,
+    pub(super) system_value_type: u32,
+    pub(super) component_type: u32,
+    pub(super) register: u32,
+    pub(super) mask: u8,
+    pub(super) used_mask: u8,
 }
 
-struct Instruction {
-    start: usize,
-    len: usize,
-    operand_start: usize,
-    opcode: u16,
-    dest: Option<Dest>,
+pub(super) struct Instruction {
+    pub(super) start: usize,
+    pub(super) len: usize,
+    pub(super) operand_start: usize,
+    pub(super) opcode: u16,
+    pub(super) dest: Option<Dest>,
 }
 
-struct Container {
-    version: [u8; 4],
-    chunks: Vec<([u8; 4], Vec<u8>)>,
+pub(super) struct Container {
+    pub(super) version: [u8; 4],
+    pub(super) chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 impl Container {
-    fn parse(code: &[u8]) -> Result<Self> {
+    pub(super) fn parse(code: &[u8]) -> Result<Self> {
         if code.len() < 32 || &code[..4] != b"DXBC" {
             return Err(Error::DxbcMalformed("missing DXBC header"));
         }
@@ -125,7 +125,7 @@ impl Container {
         Ok(Self { version, chunks })
     }
 
-    fn assemble(&self) -> Vec<u8> {
+    pub(super) fn assemble(&self) -> Vec<u8> {
         let header_size = 32 + self.chunks.len() * 4;
         let mut body = Vec::new();
         let mut offsets = Vec::with_capacity(self.chunks.len());
@@ -155,7 +155,7 @@ impl Container {
     }
 }
 
-fn append_signature_inputs(
+pub(super) fn append_signature_inputs(
     existing: Option<&[u8]>,
     additions: &[SignatureInput],
 ) -> Result<Vec<u8>> {
@@ -240,7 +240,7 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
 }
 
-fn skip_extended(tokens: &[u32], mut position: usize, end: usize) -> Result<usize> {
+pub(super) fn skip_extended(tokens: &[u32], mut position: usize, end: usize) -> Result<usize> {
     while position < end {
         let value = tokens[position];
         position += 1;
@@ -251,14 +251,14 @@ fn skip_extended(tokens: &[u32], mut position: usize, end: usize) -> Result<usiz
     Err(Error::DxbcMalformed("truncated extended instruction token"))
 }
 
-fn is_declaration(opcode: u16) -> bool {
+pub(super) fn is_declaration(opcode: u16) -> bool {
     matches!(
         opcode,
         88..=106 | OP_HS_DECLS..=OP_HS_JOIN_PHASE | 143..=162 | 206
     )
 }
 
-fn has_dest(opcode: u16) -> bool {
+pub(super) fn has_dest(opcode: u16) -> bool {
     matches!(
         opcode,
         0 | 1 | 11 | 12 | 14..=17 | 24..=30 | 32..=43 | 45..=47 | 49..=52 | 54..=57
@@ -284,7 +284,7 @@ fn instruction_kind(opcode: u16) -> Option<ScalarKind> {
     Some(ScalarKind::Float32)
 }
 
-fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
+pub(super) fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
     if tokens.len() < 2 {
         return Err(Error::DxbcMalformed("program has no header"));
     }
@@ -360,25 +360,25 @@ fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
     Ok(instructions)
 }
 
-fn dest_temp(register: u32, mask: u8) -> Vec<u32> {
+pub(super) fn dest_temp(register: u32, mask: u8) -> Vec<u32> {
     vec![2 | (u32::from(mask) << 4) | (1 << 20), register]
 }
 
-fn src_temp_component(register: u32, component: u32) -> Vec<u32> {
+pub(super) fn src_temp_component(register: u32, component: u32) -> Vec<u32> {
     vec![2 | (2 << 2) | (component << 4) | (1 << 20), register]
 }
 
-fn immediate(value: u32) -> Vec<u32> {
+pub(super) fn immediate(value: u32) -> Vec<u32> {
     vec![1 | (OPERAND_TYPE_IMMEDIATE32 << 12), value]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ResourceModel {
+pub(super) enum ResourceModel {
     Legacy,
     FiveOne,
 }
 
-fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32> {
+pub(super) fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32> {
     let descriptor = 2 | (u32::from(mask) << 4) | (OPERAND_TYPE_UNORDERED_ACCESS_VIEW << 12);
     match model {
         ResourceModel::Legacy => vec![descriptor | (1 << 20), slot],
@@ -386,7 +386,7 @@ fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32> {
     }
 }
 
-fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
+pub(super) fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
     match model {
         ResourceModel::Legacy => vec![(3u32 << 24) | u32::from(OP_DCL_UAV_RAW), 0x0011_e000, slot],
         ResourceModel::FiveOne => vec![
@@ -400,7 +400,7 @@ fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {
     }
 }
 
-fn input_register(register: u32, swizzle: u8) -> Vec<u32> {
+pub(super) fn input_register(register: u32, swizzle: u8) -> Vec<u32> {
     vec![
         2 | (1 << 2) | (u32::from(swizzle) << 4) | (OPERAND_TYPE_INPUT << 12) | (1 << 20),
         register,
@@ -424,7 +424,7 @@ fn domain_component(component: u32) -> Vec<u32> {
     vec![2 | (1 << 2) | (swizzle << 4) | (OPERAND_TYPE_INPUT_DOMAIN_POINT << 12)]
 }
 
-fn emit(out: &mut Vec<u32>, opcode: u16, extra: u32, operands: &[Vec<u32>]) {
+pub(super) fn emit(out: &mut Vec<u32>, opcode: u16, extra: u32, operands: &[Vec<u32>]) {
     let length = 1 + operands.iter().map(Vec::len).sum::<usize>();
     debug_assert!(length < 128);
     out.push(((length as u32) << 24) | extra | u32::from(opcode));
@@ -446,7 +446,7 @@ fn emit_or(out: &mut Vec<u32>, dest: u32, left: u32, right: u32) {
     );
 }
 
-fn emit_store_raw(
+pub(super) fn emit_store_raw(
     out: &mut Vec<u32>,
     slot: u32,
     address: u32,

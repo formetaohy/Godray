@@ -853,19 +853,39 @@ pub fn plan_mesh_capture(
             true,
         )
     } else {
-        let ir = instrument(&graphics.vs, "vertex shader")?;
-        let vertex_base = low;
         let mapping = lampas_shader::dxil::meshout::OutputMapping {
             span,
-            vertex_base,
+            vertex_base: low,
             instance_base: 0,
         };
-        let instrumented = lampas_shader::dxil::meshout::instrument_output(&ir, mapping, occupied)
+        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(&graphics.vs) {
+            let ir = super::dxc::disassemble_ir(&graphics.vs).map_err(windows_error)?;
+            let instrumented = lampas_shader::dxil::meshout::instrument_output(
+                &ir, mapping, occupied,
+            )
             .map_err(|error| {
                 windows_error(format!("Direct3D 12 mesh capture instrumentation: {error}"))
             })?;
-        let bytecode = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-        let stride = u64::from(instrumented.output.stride.max(16));
+            let bytecode =
+                super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+            (instrumented.output, bytecode)
+        } else if lampas_shader::dxbc::is_container(&graphics.vs) {
+            let instrumented = lampas_shader::dxbc::meshout::instrument_vertex_output(
+                &graphics.vs,
+                mapping,
+                occupied,
+            )
+            .map_err(|error| {
+                windows_error(format!("Direct3D 12 mesh capture instrumentation: {error}"))
+            })?;
+            (instrumented.output, instrumented.bytecode)
+        } else {
+            return Err(windows_error(format!(
+                "Direct3D 12 pipeline {} vertex shader is not a DXIL or DXBC container and cannot be instrumented",
+                pipeline.raw()
+            )));
+        };
+        let stride = u64::from(output.stride.max(16));
         let total_slots = u64::from(span)
             .checked_mul(u64::from(scan.instance_count))
             .ok_or_else(|| windows_error("Direct3D 12 mesh capture invocation count overflow"))?;
@@ -875,9 +895,9 @@ pub fn plan_mesh_capture(
             .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))?;
         (
             MirrorStage::Vertex {
-                output: instrumented.output,
+                output,
                 span,
-                vertex_base,
+                vertex_base: low,
             },
             bytecode,
             pass_bytes,

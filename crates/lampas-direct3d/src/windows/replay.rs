@@ -26,7 +26,9 @@ use crate::windows::root_signature;
 use crate::windows::texture::{canonical_size, pack_canonical, texture_layouts, unpack_canonical};
 use crate::windows::trace as d3d_trace;
 use crate::windows::translate::{pipeline, resource, signature, state_object, view};
-use crate::windows::{ReplayOptions, ReplayOutcome, ReplayVariantKind};
+use crate::windows::{
+    InstrumentationEvent, InstrumentationReport, ReplayOptions, ReplayOutcome, ReplayVariantKind,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
@@ -97,7 +99,11 @@ fn lookup_address(map: &BTreeMap<u64, (u64, u64)>, value: u64) -> Option<u64> {
         return (value == base).then_some(target);
     }
     let offset = value - base;
-    (offset < size).then_some(target + offset)
+    if offset >= size {
+        return None;
+    }
+    let target = target.checked_add(offset)?;
+    Some(target)
 }
 
 impl Relocation {
@@ -456,6 +462,14 @@ enum TraceBinding {
     },
 }
 
+struct InstrumentationState {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    capacity: u32,
+    next: u32,
+    events: Vec<(u32, &'static str, u32)>,
+}
+
 struct TraceState {
     event: u32,
     root_parameter: u32,
@@ -503,6 +517,7 @@ struct ReplayState {
     mesh: Option<MirrorState>,
     trace: Option<TraceState>,
     profile: Option<D3d12Profiler>,
+    instrumentation: Option<InstrumentationState>,
     relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
@@ -1058,6 +1073,7 @@ impl ReplayState {
             mesh: None,
             trace: None,
             profile: None,
+            instrumentation: None,
             relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
             memory_heaps: BTreeMap::new(),
@@ -1694,7 +1710,7 @@ fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation
         if captured_base == 0 || entry.gpu_base == 0 {
             continue;
         }
-        if entry.desc.heap.is_cpu_write_back() {
+        if entry.desc.heap.is_cpu_accessible() {
             continue;
         }
         if let Some(&previous) = captured_owners.get(&captured_base) {
@@ -5858,13 +5874,17 @@ fn record_command(
             offset,
         } => {
             let graphics = matches!(command, md::Command::SetGraphicsRootBufferView { .. });
-            let entry = state
-                .resources
-                .get(resource)
-                .ok_or(Error::MissingResource {
-                    resource: resource.raw(),
-                })?;
-            let address = entry.gpu_base + *offset;
+            let address = if resource.is_none() {
+                0
+            } else {
+                let entry = state
+                    .resources
+                    .get(resource)
+                    .ok_or(Error::MissingResource {
+                        resource: resource.raw(),
+                    })?;
+                entry.gpu_base + *offset
+            };
             if graphics {
                 state
                     .graphics
@@ -8329,6 +8349,27 @@ fn run_commands_until(
                         state.mesh = Some(mirror);
                     }
                     apply_event_edits(state, capture, frame, event, &list)?;
+                    let mut instrument = None;
+                    if let Some(kind) = instrumentation_kind(command)
+                        && let Some(instrumentation) = state.instrumentation.as_mut()
+                    {
+                        if instrumentation.next >= instrumentation.capacity {
+                            return Err(Error::Windows(
+                                "Direct3D 12 instrumentation query count exceeds the prepared heap"
+                                    .to_owned(),
+                            ));
+                        }
+                        let query = instrumentation.next;
+                        instrumentation.next += 1;
+                        unsafe {
+                            list.BeginQuery(
+                                &instrumentation.heap,
+                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                query,
+                            )
+                        };
+                        instrument = Some((query, kind));
+                    }
                     let applied = match variant.filter(|target| target.event == event) {
                         Some(target) => {
                             apply_history_variant(state, capture, &list, target.kind, command)?
@@ -8348,6 +8389,20 @@ fn run_commands_until(
                     }
                     if !mesh_handled {
                         record_command(state, &list, command)?;
+                    }
+                    if let Some((query, kind)) = instrument {
+                        let instrumentation = state
+                            .instrumentation
+                            .as_mut()
+                            .expect("instrumentation state exists");
+                        unsafe {
+                            list.EndQuery(
+                                &instrumentation.heap,
+                                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                query,
+                            )
+                        };
+                        instrumentation.events.push((event, kind, query));
                     }
                     if let Some(write) = profile_write
                         && let Some(query) = write.after
@@ -8465,6 +8520,24 @@ enum PendingRead {
     },
 }
 
+fn invert_readback(
+    capture: &Capture,
+    state: &ReplayState,
+    requested: &BTreeSet<ObjectId>,
+    data: &mut BTreeMap<ObjectId, Vec<u8>>,
+) {
+    for id in requested {
+        if capture
+            .resources
+            .get(id)
+            .is_some_and(|resource| resource.resource.is_buffer())
+            && let Some(bytes) = data.get_mut(id)
+        {
+            state.relocation.inverse(bytes, 0);
+        }
+    }
+}
+
 fn read_contents(
     state: &mut ReplayState,
     ids: &[ObjectId],
@@ -8483,8 +8556,7 @@ fn read_contents(
         if entry.desc.is_buffer() {
             let size = entry.desc.buffer_size().unwrap_or(0);
             if entry.desc.heap.is_cpu_accessible() {
-                let mut data = map_read(&entry.resource, size)?;
-                state.relocation.inverse(&mut data, 0);
+                let data = map_read(&entry.resource, size)?;
                 direct.insert(id, data);
                 continue;
             }
@@ -8779,14 +8851,7 @@ fn read_contents(
     for item in pending {
         match item {
             PendingRead::Buffer { id, readback, size } => {
-                let mut data = map_read(&readback, size)?;
-                if state
-                    .resources
-                    .get(&id)
-                    .is_some_and(|entry| entry.desc.is_buffer())
-                {
-                    state.relocation.inverse(&mut data, 0);
-                }
+                let data = map_read(&readback, size)?;
                 actual.insert(id, data);
             }
             PendingRead::Texture {
@@ -8849,7 +8914,8 @@ pub fn replay(
             Some(boundary),
             options.variant,
         )?;
-        let actual = read_contents(&mut state, &requested_ids)?;
+        let mut actual = read_contents(&mut state, &requested_ids)?;
+        invert_readback(capture, &state, &requested, &mut actual);
         (
             Comparison {
                 identical: true,
@@ -8887,14 +8953,22 @@ pub fn replay(
                 };
                 comparison.resources += 1;
                 comparison.bytes += actual_data.len() as u64;
-                if actual_data.as_slice() != captured {
+                let mut expected = captured.to_vec();
+                if capture
+                    .resources
+                    .get(&id)
+                    .is_some_and(|resource| resource.resource.is_buffer())
+                {
+                    state.relocation.forward(&mut expected, 0);
+                }
+                if actual_data.as_slice() != expected.as_slice() {
                     comparison.identical = false;
                     let differing = actual_data
                         .iter()
-                        .zip(captured.iter())
+                        .zip(expected.iter())
                         .filter(|(left, right)| left != right)
                         .count() as u64
-                        + actual_data.len().abs_diff(captured.len()) as u64;
+                        + actual_data.len().abs_diff(expected.len()) as u64;
                     comparison.differing += differing;
                     comparison.differing_resources.push(id.raw());
                 }
@@ -8902,7 +8976,17 @@ pub fn replay(
         }
         let readback = requested
             .iter()
-            .filter_map(|id| actual.get(id).map(|data| (*id, data.clone())))
+            .filter_map(|id| {
+                let mut data = actual.get(id)?.clone();
+                if capture
+                    .resources
+                    .get(id)
+                    .is_some_and(|resource| resource.resource.is_buffer())
+                {
+                    state.relocation.inverse(&mut data, 0);
+                }
+                Some((*id, data))
+            })
             .collect();
         (comparison, readback)
     };
@@ -9124,6 +9208,151 @@ fn finish_profile(state: &mut ReplayState) -> Result<Option<Vec<ProfileSample>>,
     Ok(Some(samples))
 }
 
+fn instrumentation_kind(command: &md::Command) -> Option<&'static str> {
+    match command {
+        md::Command::DrawInstanced { .. } => Some("draw"),
+        md::Command::DrawIndexedInstanced { .. } => Some("draw-indexed"),
+        md::Command::Dispatch { .. } => Some("dispatch"),
+        md::Command::DispatchMesh { .. } => Some("dispatch-mesh"),
+        md::Command::ExecuteIndirect { .. } => Some("execute-indirect"),
+        _ => None,
+    }
+}
+
+fn prepare_instrumentation(state: &mut ReplayState, frame_entry: &Frame) -> Result<(), Error> {
+    let capacity = u32::try_from(
+        frame_entry
+            .commands()
+            .filter(|command| instrumentation_kind(command).is_some())
+            .count(),
+    )
+    .map_err(|_| {
+        Error::Windows("Direct3D 12 instrumentation event count exceeds u32".to_owned())
+    })?;
+    if capacity == 0 {
+        return Ok(());
+    }
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    unsafe {
+        state.device.CreateQueryHeap(
+            &D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+                Count: capacity,
+                NodeMask: 0,
+            },
+            &mut heap,
+        )
+    }
+    .map_err(windows_error("CreateQueryHeap"))?;
+    let heap = heap.ok_or_else(|| {
+        Error::Windows("Direct3D 12 CreateQueryHeap returned no query heap".to_owned())
+    })?;
+    let bytes = u64::from(capacity)
+        .checked_mul(std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64)
+        .ok_or_else(|| {
+            Error::Windows("Direct3D 12 instrumentation readback overflow".to_owned())
+        })?;
+    let readback = create_buffer(
+        &state.device,
+        md::HeapType::Readback,
+        bytes,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )?;
+    state.instrumentation = Some(InstrumentationState {
+        heap,
+        readback,
+        capacity,
+        next: 0,
+        events: Vec::new(),
+    });
+    Ok(())
+}
+
+fn finish_instrumentation(
+    state: &mut ReplayState,
+    frame: u32,
+) -> Result<InstrumentationReport, Error> {
+    let Some(instrumentation) = state.instrumentation.take() else {
+        return Ok(InstrumentationReport {
+            frame,
+            events: Vec::new(),
+            validation: None,
+        });
+    };
+    let mut events = Vec::with_capacity(instrumentation.events.len());
+    if instrumentation.next != 0 {
+        state.wait_queues_idle()?;
+        state.internal.begin()?;
+        let list = state.internal.list.clone();
+        unsafe {
+            list.ResolveQueryData(
+                &instrumentation.heap,
+                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                0,
+                instrumentation.next,
+                &instrumentation.readback,
+                0,
+            )
+        };
+        state.internal.close()?;
+        state.internal.finish()?;
+        let stride = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+        let bytes = map_read(
+            &instrumentation.readback,
+            stride
+                .checked_mul(u64::from(instrumentation.next))
+                .ok_or_else(|| {
+                    Error::Windows("Direct3D 12 instrumentation readback overflow".to_owned())
+                })?,
+        )?;
+        for &(event, kind, query) in &instrumentation.events {
+            let start = usize::try_from(u64::from(query) * stride).map_err(|_| {
+                Error::Windows("Direct3D 12 instrumentation query offset overflows".to_owned())
+            })?;
+            let entry = bytes.get(start..start + stride as usize).ok_or_else(|| {
+                Error::Windows("Direct3D 12 instrumentation readback is truncated".to_owned())
+            })?;
+            let read = |index: usize| -> u64 {
+                u64::from_le_bytes(
+                    entry[index * 8..index * 8 + 8]
+                        .try_into()
+                        .expect("eight bytes"),
+                )
+            };
+            events.push(InstrumentationEvent {
+                event,
+                kind,
+                metrics: std::array::from_fn(read),
+            });
+        }
+    }
+    Ok(InstrumentationReport {
+        frame,
+        events,
+        validation: None,
+    })
+}
+
+pub fn instrumentation(
+    capture: &Capture,
+    frame: u32,
+    validate: bool,
+) -> Result<InstrumentationReport, Error> {
+    let frame_ref = capture.check_replayable(frame)?;
+    let mut state = ReplayState::create(capture, frame, validate)?;
+    apply_initial_tile_mappings(&state, capture, frame)?;
+    sync_frame_states(&mut state, capture, frame)?;
+    prepare_instrumentation(&mut state, frame_ref)?;
+    upload_start(&mut state, capture, frame)?;
+    run_commands(&mut state, capture, frame, frame_ref)?;
+    let mut report = finish_instrumentation(&mut state, frame)?;
+    report.validation = match &state.info_queue {
+        Some(info) => Some(collect_validation(info)?),
+        None => None,
+    };
+    Ok(report)
+}
+
 pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let total = std::time::Instant::now();
@@ -9199,5 +9428,18 @@ mod tests {
         assert_eq!(lookup_address(&relocation.addresses, 0x103f), Some(0x203f));
         assert_eq!(lookup_address(&relocation.addresses, 0x1040), None);
         assert_eq!(lookup_address(&relocation.addresses, 0x0fff), None);
+    }
+
+    #[test]
+    fn relocation_lookup_rejects_oversized_values_without_overflow() {
+        let mut relocation = Relocation::default();
+        relocation
+            .insert_address(0x1000, 0xffff_ffff_ffff_ffc0, 64)
+            .unwrap();
+        assert_eq!(lookup_address(&relocation.addresses, u64::MAX - 0x10), None);
+        assert_eq!(
+            lookup_address(&relocation.addresses, 0x1030),
+            Some(0xffff_ffff_ffff_fff0)
+        );
     }
 }

@@ -469,9 +469,20 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            Err(Error::Direct3DUnsupported {
-                command: "instrumentation",
-            })
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            let report = lampas_direct3d::windows::instrumentation(&data, index, false)?;
+            if let Some(validation) = &report.validation
+                && validation.errors > 0
+            {
+                return Err(Error::Direct3DValidation {
+                    count: validation.errors,
+                    messages: validation.messages.join("\n"),
+                });
+            }
+            Ok(Some(lampas_query::adapter::direct3d::instrumentation_text(
+                index, &report,
+            )))
         }
         Command::Fault { capture } => {
             if !is_direct3d(capture)? {

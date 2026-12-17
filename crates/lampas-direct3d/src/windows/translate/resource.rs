@@ -222,6 +222,7 @@ pub fn resource_from_windows2(
             Some(guid)
         } else if windows.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
             && windows.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+            && windows.Layout.0 != 2
         {
             return Err(format!(
                 "the captured program created a Direct3D 12 texture with layout {}, which this capture cannot copy",
@@ -539,6 +540,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.heap, device_local);
+    }
+
+    #[test]
+    fn opaque_64kb_texture_layout_survives_windows_descriptor_conversions() {
+        let mut desc = texture_desc([0, 0, 0]);
+        if let ResourceKind::Texture(texture) = &mut desc.kind {
+            texture.layout = 2;
+        }
+        let windows = resource_to_windows(&desc);
+        assert_eq!(windows.Layout.0, 2);
+        let parsed = resource_from_windows(
+            &windows,
+            &heap_properties(HeapType::Default),
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed, desc);
     }
 
     #[test]
