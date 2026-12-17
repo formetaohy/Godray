@@ -411,15 +411,15 @@ fn thread_id(component: u32) -> Vec<u32> {
     vec![2 | (2 << 2) | (component << 4) | (OPERAND_TYPE_INPUT_THREAD_ID << 12)]
 }
 
-fn special_scalar(register_type: u32) -> Vec<u32> {
+pub(super) fn special_scalar(register_type: u32) -> Vec<u32> {
     vec![1 | (register_type << 12)]
 }
 
-fn special_component(register_type: u32, component: u32) -> Vec<u32> {
+pub(super) fn special_component(register_type: u32, component: u32) -> Vec<u32> {
     vec![2 | (2 << 2) | (component << 4) | (register_type << 12)]
 }
 
-fn domain_component(component: u32) -> Vec<u32> {
+pub(super) fn domain_component(component: u32) -> Vec<u32> {
     let swizzle = component * 0x55;
     vec![2 | (1 << 2) | (swizzle << 4) | (OPERAND_TYPE_INPUT_DOMAIN_POINT << 12)]
 }
@@ -465,7 +465,7 @@ pub(super) fn emit_store_raw(
     );
 }
 
-fn ensure_special_decl(
+pub(super) fn ensure_special_decl(
     tokens: &mut [u32],
     instructions: &[&Instruction],
     new_decls: &mut Vec<u32>,

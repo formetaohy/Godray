@@ -13,6 +13,7 @@ pub mod metallib;
 pub mod msl;
 pub mod msl_meshout;
 pub mod msltess;
+pub mod output_mirror;
 mod printf;
 pub mod tcsout;
 pub mod tesout;

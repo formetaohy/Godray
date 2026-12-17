@@ -1,6 +1,16 @@
 use lampas_shader::dxbc::meshout::instrument_vertex_output;
+use lampas_shader::dxbc::meshstage::{
+    domain_stage_info, geometry_stage_info, hull_stage_info, instrument_control_output,
+    instrument_domain_output, instrument_geometry_output,
+};
+use lampas_shader::dxbc::signature::output_signature;
 use lampas_shader::dxil::meshout::OutputMapping;
 use lampas_shader::interface::MeshBuiltIn;
+use lampas_shader::output_mirror::GeometryAddressing;
+
+const HS: &[u8] = include_bytes!("fixtures/d3d_geometry_probe_hs.cso");
+const GS: &[u8] = include_bytes!("fixtures/d3d_geometry_probe_gs.cso");
+const DS: &[u8] = include_bytes!("fixtures/d3d_geometry_probe_ds.cso");
 
 fn signature_chunk(elements: &[(u32, u32, u32, u32, u32, u8, u8)], names: &[&str]) -> Vec<u8> {
     let count = elements.len() as u32;
@@ -108,7 +118,7 @@ fn vertex_shader() -> Vec<u8> {
 fn shader_tokens_of(bytecode: &[u8]) -> Vec<u32> {
     let offset = bytecode
         .windows(4)
-        .position(|window| window == b"SHDR")
+        .position(|window| window == b"SHEX" || window == b"SHDR")
         .expect("shader chunk");
     let size = u32::from_le_bytes(
         bytecode[offset + 4..offset + 8]
@@ -160,6 +170,103 @@ fn stripped_dxbc_vertex_output_mirror_instruments_declared_outputs() {
         "each output component is mirrored with store_raw"
     );
     assert!(instrumented.bytecode.len() > code.len());
+}
+
+#[test]
+fn stripped_dxbc_hull_control_output_instruments_control_points() {
+    let info = hull_stage_info(HS).expect("hull metadata");
+    assert_eq!(info.input_control_points, 4);
+    assert_eq!(info.output_control_points, 4);
+    assert_eq!(info.domain, 3);
+    assert_eq!(info.partitioning, 4);
+    assert_eq!(info.output_primitive, 3);
+    assert_eq!(info.max_tess_factor, 64.0);
+    let instrumented = instrument_control_output(HS, 4, 0).expect("hull mirror");
+    assert_eq!(instrumented.output.stride, 32);
+    assert_eq!(instrumented.output.slot.len(), 2);
+    assert_eq!(instrumented.output.slot[0].name, "SV_Position");
+    assert_eq!(instrumented.output.uav_slot, 7);
+    assert_ne!(instrumented.bytecode, HS);
+    assert_eq!(
+        output_signature(&instrumented.bytecode)
+            .expect("mirrored signature")
+            .parameter
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn stripped_dxbc_geometry_and_domain_output_mirrors_use_shared_layouts() {
+    let geometry = geometry_stage_info(GS).expect("geometry metadata");
+    assert_eq!(geometry.input_primitive, 3);
+    assert_eq!(geometry.max_vertex_count, 3);
+    assert_eq!(geometry.output_stream_mask, 1);
+    assert_eq!(geometry.output_topology, 5);
+    let primitive = instrument_geometry_output(
+        GS,
+        GeometryAddressing::Primitive {
+            input_primitives: 2,
+        },
+        0,
+    )
+    .expect("geometry mirror");
+    assert_eq!(primitive.output.stride, 32);
+    assert_eq!(primitive.output.slot.len(), 2);
+    assert_eq!(primitive.max_vertices, 3);
+    assert!(!primitive.ticketed);
+    assert_eq!(primitive.capacity, 2);
+    assert_eq!(primitive.slot_count, 6);
+    assert_eq!(primitive.data_offset, 0);
+    assert_eq!(primitive.metadata_offset, 6 * 32);
+    assert_eq!(primitive.metadata_bytes, 6 * 4 + 4);
+    assert_eq!(primitive.output.uav_slot, 7);
+    assert_eq!(primitive.output_topology, 5);
+    let ticket = instrument_geometry_output(GS, GeometryAddressing::Ticket { capacity: 12 }, 0)
+        .expect("ticketed geometry mirror");
+    assert!(ticket.ticketed);
+    assert_eq!(ticket.data_offset, 256);
+    assert_eq!(ticket.slot_count, 13 * 3);
+    assert_eq!(ticket.metadata_offset, 256 + 13 * 3 * 32);
+    assert_ne!(ticket.bytecode, GS);
+
+    let domain = domain_stage_info(DS).expect("domain metadata");
+    assert_eq!(domain.domain, 3);
+    assert_eq!(domain.input_control_points, 4);
+    assert_eq!(domain.outer.len(), 4);
+    assert_eq!(domain.inner.len(), 2);
+    assert_eq!(
+        domain
+            .outer
+            .iter()
+            .map(|factor| (factor.index, factor.register, factor.system_value))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 11), (1, 1, 12), (2, 2, 13), (3, 3, 14)]
+    );
+    assert_eq!(
+        domain
+            .inner
+            .iter()
+            .map(|factor| (factor.index, factor.register, factor.system_value))
+            .collect::<Vec<_>>(),
+        vec![(0, 4, 15), (1, 5, 16)]
+    );
+    let domain_mirror = instrument_domain_output(DS, 100, 0).expect("domain mirror");
+    assert_eq!(domain_mirror.output.stride, 32);
+    assert_eq!(domain_mirror.output.slot.len(), 2);
+    assert_eq!(domain_mirror.capacity, 100);
+    assert_eq!(domain_mirror.data_offset, 256);
+    assert_eq!(domain_mirror.meta_offset, 256 + 100 * 32);
+    assert_eq!(domain_mirror.meta_stride, 40);
+    assert_eq!(domain_mirror.buffer_bytes, 256u64 + 100 * 32 + 100 * 40);
+    assert_eq!(domain_mirror.output.uav_slot, 7);
+    assert_ne!(domain_mirror.bytecode, DS);
+    let tokens = shader_tokens_of(&domain_mirror.bytecode);
+    assert_eq!(
+        tokens.iter().filter(|token| **token & 0x7ff == 97).count(),
+        6,
+        "domain shader declares all six tessellation factors"
+    );
 }
 
 #[test]

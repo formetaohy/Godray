@@ -169,7 +169,7 @@ fn compile_with_fxc(
 
 const FIXTURE: &str = "tests/fixtures/d3d_geometry_probe.hlsl";
 
-fn compile_geometry_shaders(directory: &Path, d3d11: bool) -> Result<(), String> {
+fn compile_geometry_shaders(directory: &Path, d3d11: bool, dxbc: bool) -> Result<(), String> {
     for (target, entry, name) in [
         ("vs", "vs_main", "vs.cso"),
         ("ps", "ps_main", "ps.cso"),
@@ -177,7 +177,7 @@ fn compile_geometry_shaders(directory: &Path, d3d11: bool) -> Result<(), String>
         ("hs", "hs_main", "hs.cso"),
         ("ds", "ds_main", "ds.cso"),
     ] {
-        if d3d11 {
+        if d3d11 || dxbc {
             compile_with_fxc(directory, FIXTURE, &format!("{target}_5_0"), entry, name)?;
         } else {
             compile_with_dxc(directory, FIXTURE, &format!("{target}_6_0"), entry, name)?;
@@ -443,13 +443,19 @@ impl Drop for ApiCapture {
     }
 }
 
-fn capture_api(name: &str, mode: &str, instances: u32, d3d11: bool) -> Result<ApiCapture, String> {
+fn capture_api_format(
+    name: &str,
+    mode: &str,
+    instances: u32,
+    d3d11: bool,
+    dxbc: bool,
+) -> Result<ApiCapture, String> {
     let directory = TempDir::new(name);
     let shaders = directory
         .path()
         .join(if d3d11 { "shaders11" } else { "shaders12" });
     std::fs::create_dir_all(&shaders).unwrap();
-    compile_geometry_shaders(&shaders, d3d11)?;
+    compile_geometry_shaders(&shaders, d3d11, dxbc)?;
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
     let target_name = format!("probe-{name}");
@@ -478,8 +484,13 @@ fn capture_api(name: &str, mode: &str, instances: u32, d3d11: bool) -> Result<Ap
     })
 }
 
-fn capture_pair(name: &str, mode: &str, instances: u32) -> Option<(ApiCapture, ApiCapture)> {
-    let d3d11 = match capture_api(&format!("{name}-d11"), mode, instances, true) {
+fn capture_pair_format(
+    name: &str,
+    mode: &str,
+    instances: u32,
+    dxbc: bool,
+) -> Option<(ApiCapture, ApiCapture)> {
+    let d3d11 = match capture_api_format(&format!("{name}-d11"), mode, instances, true, true) {
         Ok(capture) => capture,
         Err(reason) if skip_reason(&reason) => {
             eprintln!("skipping Direct3D 11/12 geometry {name} hardware test: {reason}");
@@ -487,7 +498,7 @@ fn capture_pair(name: &str, mode: &str, instances: u32) -> Option<(ApiCapture, A
         }
         Err(reason) => panic!("Direct3D 11 setup failed: {reason}"),
     };
-    let d3d12 = match capture_api(&format!("{name}-d12"), mode, instances, false) {
+    let d3d12 = match capture_api_format(&format!("{name}-d12"), mode, instances, false, dxbc) {
         Ok(capture) => capture,
         Err(reason) if skip_reason(&reason) => {
             eprintln!("skipping Direct3D 11/12 geometry {name} hardware test: {reason}");
@@ -496,6 +507,10 @@ fn capture_pair(name: &str, mode: &str, instances: u32) -> Option<(ApiCapture, A
         Err(reason) => panic!("Direct3D 12 setup failed: {reason}"),
     };
     Some((d3d11, d3d12))
+}
+
+fn capture_pair(name: &str, mode: &str, instances: u32) -> Option<(ApiCapture, ApiCapture)> {
+    capture_pair_format(name, mode, instances, false)
 }
 
 fn exported(capture: &ApiCapture, instance: u32, cage: bool, label: &str) -> MeshObj {
@@ -640,6 +655,50 @@ fn tessellation_vertex_parity_hardware() {
             "tessellation instance {instance} vertices must match byte for byte"
         );
     }
+}
+
+#[test]
+fn dxbc_stage_parity_hardware() {
+    let Some((d11, d12)) = capture_pair_format("dxbc-geometry", "geometry", 2, true) else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-dxbc-geometry");
+        let right = exported(&d12, instance, false, "d12-dxbc-geometry");
+        assert_eq!(
+            left.canonical_primitives(),
+            right.canonical_primitives(),
+            "DXBC geometry shader instance {instance} must match Direct3D 11"
+        );
+        assert_eq!(left.unique_vertices(), right.unique_vertices());
+    }
+    let Some((d11, d12)) = capture_pair_format("dxbc-tess", "tess", 2, true) else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-dxbc-tess");
+        let right = exported(&d12, instance, false, "d12-dxbc-tess");
+        assert_eq!(left.primitives.len(), 128);
+        assert_eq!(right.primitives.len(), 128);
+        assert_eq!(left.unique_vertices(), right.unique_vertices());
+    }
+    let Some((d11, d12)) = capture_pair_format("dxbc-tess-geometry", "tess_geometry", 2, true)
+    else {
+        return;
+    };
+    for instance in 0..2 {
+        let left = exported(&d11, instance, false, "d11-dxbc-tess-geometry");
+        let right = exported(&d12, instance, false, "d12-dxbc-tess-geometry");
+        assert_eq!(left.canonical_primitives(), right.canonical_primitives());
+        assert_eq!(left.unique_vertices(), right.unique_vertices());
+    }
+    let Some((d11, d12)) = capture_pair_format("dxbc-cage", "tess", 1, true) else {
+        return;
+    };
+    let left = exported(&d11, 0, true, "d11-dxbc-cage");
+    let right = exported(&d12, 0, true, "d12-dxbc-cage");
+    assert_eq!(left.vertices.len(), 16);
+    assert_eq!(left.lines, right.lines);
 }
 
 #[test]

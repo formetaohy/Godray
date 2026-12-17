@@ -1,15 +1,19 @@
 pub mod meshout;
+pub mod meshstage;
 pub mod reflect;
 pub mod signature;
 pub mod trace;
 
 mod checksum;
 mod mnemonics;
+mod operand;
 mod recover;
 
 pub use checksum::dxbc_checksum;
 
 const OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY: u32 = 92;
+const OPCODE_DCL_GS_INPUT_PRIMITIVE: u32 = 93;
+const OPCODE_DCL_GS_MAX_OUTPUT_VERTEX_COUNT: u32 = 94;
 const OPCODE_CUSTOM_DATA: u32 = 53;
 
 const TOPOLOGY_POINT_LIST: u32 = 1;
@@ -119,11 +123,11 @@ pub fn geometry_output_is_strip(code: &[u8]) -> Option<bool> {
 }
 
 const OPCODE_DCL_TESSELLATOR_DOMAIN: u32 = 149;
+const OPCODE_DCL_TESSELLATOR_PARTITIONING: u32 = 150;
 const OPCODE_DCL_TESSELLATOR_OUTPUT_PRIMITIVE: u32 = 151;
 const OPCODE_DCL_HS_MAX_TESSFACTOR: u32 = 152;
 const OPCODE_DCL_INPUT_CONTROL_POINT_COUNT: u32 = 147;
 const OPCODE_DCL_OUTPUT_CONTROL_POINT_COUNT: u32 = 148;
-const OPCODE_DCL_GS_MAX_OUTPUT_VERTEX_COUNT: u32 = 61;
 
 pub const TESSELLATOR_OUTPUT_POINT: u32 = 1;
 pub const TESSELLATOR_OUTPUT_LINE: u32 = 2;
@@ -188,6 +192,7 @@ pub fn tessellator_output_primitive(code: &[u8]) -> Option<u32> {
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct HullDeclarations {
     pub domain: Option<u32>,
+    pub partitioning: Option<u32>,
     pub output_primitive: Option<u32>,
     pub max_tess_factor: Option<f32>,
     pub input_control_points: Option<u32>,
@@ -223,6 +228,9 @@ pub fn hull_declarations(code: &[u8]) -> Option<HullDeclarations> {
                 declarations.domain = Some((token >> 11) & 0x1f);
                 saw_tessellator = true;
             }
+            OPCODE_DCL_TESSELLATOR_PARTITIONING => {
+                declarations.partitioning = Some((token >> 11) & 0x1f);
+            }
             OPCODE_DCL_TESSELLATOR_OUTPUT_PRIMITIVE => {
                 declarations.output_primitive = Some((token >> 11) & 0x1f);
             }
@@ -247,10 +255,19 @@ pub fn hull_declarations(code: &[u8]) -> Option<HullDeclarations> {
     }
 }
 
-pub fn geometry_max_output_vertices(code: &[u8]) -> Option<u32> {
+pub fn geometry_input_primitive(code: &[u8]) -> Option<u32> {
     for (opcode, token, _) in scan_instructions(code)? {
+        if opcode == OPCODE_DCL_GS_INPUT_PRIMITIVE {
+            return Some((token >> 11) & 0x1f);
+        }
+    }
+    None
+}
+
+pub fn geometry_max_output_vertices(code: &[u8]) -> Option<u32> {
+    for (opcode, _, operands) in scan_instructions(code)? {
         if opcode == OPCODE_DCL_GS_MAX_OUTPUT_VERTEX_COUNT {
-            return Some((token >> 11) & 0x3ff);
+            return operands.first().copied();
         }
     }
     None
@@ -338,8 +355,8 @@ mod tests {
     #[test]
     fn scans_geometry_max_output_vertices() {
         let version = 2u32 << 16 | 5 << 4;
-        let decl = (1 << 24) | (128 << 11) | 61;
-        let code = shader_chunk(&[version, 4, decl, (1 << 24) | 62]);
+        let decl = (2u32 << 24) | 94;
+        let code = shader_chunk(&[version, 4, decl, 128]);
         assert_eq!(geometry_max_output_vertices(&code), Some(128));
         assert_eq!(geometry_max_output_vertices(b"DXIL"), None);
     }

@@ -235,6 +235,69 @@ fn dxbc_with_shader_tokens(tokens: &[u32]) -> Vec<u8> {
     code
 }
 
+const STRIPPED_CBUFFER: &[u8] = include_bytes!("fixtures/stripped_cbuffer_vs.cso");
+
+#[test]
+fn stripped_dxbc_infers_scalar_vector_and_array_constant_layout() {
+    let reflection = reflection(STRIPPED_CBUFFER)
+        .unwrap()
+        .expect("recovered reflection is present");
+    assert_eq!(reflection.stage, ShaderStage::Vertex);
+    let uniform = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.kind == BindingKind::UniformBuffer)
+        .expect("constant buffer binding");
+    assert_eq!(uniform.name, "cb2");
+    assert_eq!(uniform.register, 2);
+    let buffer = &reflection.constant_buffers[0];
+    assert_eq!(buffer.name, "cb2");
+    assert_eq!(buffer.layout.size(), 9 * 16);
+    let members = buffer.layout.members();
+    assert_eq!(members.len(), 7);
+    assert_eq!(members[0].name, "cb2[0]");
+    assert_eq!(members[0].offset, 0);
+    assert_eq!(
+        members[0].ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            count: 4,
+        }
+    );
+    for (index, member) in members[1..5].iter().enumerate() {
+        assert_eq!(member.name, format!("cb2[{}]", index + 1));
+        assert_eq!(member.offset, (index as u32 + 1) * 16);
+        assert!(matches!(member.ty, LayoutType::Vector { count: 4, .. }));
+    }
+    let array = &members[5];
+    assert_eq!(array.name, "cb2[5]");
+    assert_eq!(array.offset, 80);
+    assert_eq!(
+        array.ty,
+        LayoutType::Array {
+            element: Box::new(LayoutType::Scalar(ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            })),
+            length: Some(4),
+            stride: 16,
+        }
+    );
+    let packed = &members[6];
+    assert_eq!(packed.name, "cb2[8].z");
+    assert_eq!(packed.offset, 8 * 16 + 8);
+    assert_eq!(
+        packed.ty,
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::Float,
+            width: 32,
+        })
+    );
+}
+
 #[test]
 fn stripped_dxbc_recovers_bindings_and_constant_layout_from_declarations() {
     let tokens = [

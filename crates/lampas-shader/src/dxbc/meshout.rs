@@ -1,9 +1,8 @@
-use crate::dxbc::signature::output_signature;
-use crate::dxbc::signature::stream_output_layout;
-use crate::dxil::meshout::{OutputMapping, OutputMirror, SignatureSlot};
+use crate::dxbc::signature::{output_signature, stream_output_layout};
 use crate::error::{Error, Result};
 use crate::interface::ScalarKind;
 use crate::meshout::LeafKind;
+use crate::output_mirror::{OutputMapping, OutputMirror, SignatureSlot};
 
 use super::trace::{
     Container, Instruction, ResourceModel, SignatureInput, append_signature_inputs, dest_temp,
@@ -28,7 +27,7 @@ const OPERAND_TYPE_TEMP: u32 = 0;
 
 const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
-const MAX_UAV_SLOTS: u32 = 8;
+pub(super) const MAX_UAV_SLOTS: u32 = 8;
 
 pub struct InstrumentedVertex {
     pub bytecode: Vec<u8>,
@@ -52,7 +51,7 @@ fn dxil_system_value(value: u32) -> u32 {
     }
 }
 
-fn dest_output_component(register: u32, component: u32) -> Vec<u32> {
+pub(super) fn dest_output_component(register: u32, component: u32) -> Vec<u32> {
     vec![
         2 | (1 << (4 + component)) | (OPERAND_TYPE_OUTPUT << 12) | (1 << 20),
         register,
@@ -66,7 +65,7 @@ fn input_component(register: u32, component: u32) -> Vec<u32> {
     ]
 }
 
-fn emit_imul(out: &mut Vec<u32>, dest: u32, left: Vec<u32>, right: Vec<u32>) {
+pub(super) fn emit_imul(out: &mut Vec<u32>, dest: u32, left: Vec<u32>, right: Vec<u32>) {
     emit(
         out,
         OP_IMUL,
@@ -75,15 +74,15 @@ fn emit_imul(out: &mut Vec<u32>, dest: u32, left: Vec<u32>, right: Vec<u32>) {
     );
 }
 
-fn register_type(operand: u32) -> u32 {
+pub(super) fn register_type(operand: u32) -> u32 {
     (operand >> 12) & 0xff
 }
 
-fn operand_dimension(operand: u32) -> u32 {
+pub(super) fn operand_dimension(operand: u32) -> u32 {
     (operand >> 20) & 3
 }
 
-fn build_output(code: &[u8]) -> Result<(OutputMirror, Vec<u32>)> {
+pub(super) fn build_output(code: &[u8]) -> Result<(OutputMirror, Vec<u32>)> {
     let signature = output_signature(code)?;
     let layout = stream_output_layout(&signature)?;
     let mut slots = Vec::with_capacity(layout.entry.len());
@@ -145,7 +144,11 @@ fn build_output(code: &[u8]) -> Result<(OutputMirror, Vec<u32>)> {
     ))
 }
 
-fn used_uavs(tokens: &[u32], instructions: &[Instruction], model: ResourceModel) -> [bool; 8] {
+pub(super) fn used_uavs(
+    tokens: &[u32],
+    instructions: &[Instruction],
+    model: ResourceModel,
+) -> [bool; 8] {
     let mut used = [false; 8];
     for instruction in instructions {
         if instruction.opcode != OP_DCL_UAV_TYPED

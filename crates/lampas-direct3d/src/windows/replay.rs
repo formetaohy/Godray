@@ -4597,7 +4597,7 @@ fn prepare_mesh_mirror(
             &plan.bytecode,
         )?;
         pipelines.push(pipeline);
-    } else {
+    } else if lampas_shader::dxil::is_dxil_container(&graphics.vs) {
         let vs_ir = super::dxc::disassemble_ir(&graphics.vs).map_err(|error| {
             Error::Windows(format!("Direct3D 12 vertex shader disassembly: {error}"))
         })?;
@@ -4638,6 +4638,45 @@ fn prepare_mesh_mirror(
             }
             pipelines.push(pipeline);
         }
+    } else if lampas_shader::dxbc::is_container(&graphics.vs) {
+        let mut template: Option<ID3D12PipelineState> = None;
+        for index in 0..passes.len() {
+            let specialized = if passes.len() > 1 {
+                lampas_shader::dxbc::meshstage::specialize_instance_id(&graphics.vs, index as u32)
+                    .map_err(|error| {
+                    Error::Windows(format!(
+                        "Direct3D 12 vertex shader instance specialization: {error}"
+                    ))
+                })?
+            } else {
+                None
+            };
+            if specialized.is_none()
+                && let Some(existing) = &template
+            {
+                pipelines.push(existing.clone());
+                continue;
+            }
+            let is_template = specialized.is_none();
+            let vs = specialized.unwrap_or_else(|| graphics.vs.clone());
+            let pipeline = create_mesh_mirror_pipeline(
+                state,
+                graphics,
+                root_raw,
+                &plan.stage,
+                vs,
+                &plan.bytecode,
+            )?;
+            if is_template && template.is_none() {
+                template = Some(pipeline.clone());
+            }
+            pipelines.push(pipeline);
+        }
+    } else {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 pipeline {} vertex shader is not a DXIL or DXBC container",
+            plan.pipeline.raw()
+        )));
     }
     let size = plan.buffer_bytes.max(1);
     let properties = resource::heap_properties(md::HeapType::Default);
