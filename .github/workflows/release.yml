@@ -52,11 +52,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
       - name: Build Android capture layer and replay helper APK
-        run: sh packaging/android/build-layer.sh staging/android
+        run: cargo run --release --locked -p lampas-android-pack -- --output staging/android
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

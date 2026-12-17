@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [target.'cfg(target_os = "android")'.dependencies]
 jni-sys = "0.3"
 lampas-cli = { workspace = true }
+ndk-sys = "0.6"
 
 [lints]
 workspace = true

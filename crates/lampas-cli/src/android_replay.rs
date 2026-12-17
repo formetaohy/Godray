@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lampas_core::{CaptureEnvironment, DeviceIdentity};
 
 use crate::Error;
-use crate::adb::{AdbOutput, AdbTransport, checked, shell_quote, text};
+use crate::adb::{AdbTransport, checked, shell_quote, text};
 
 const ANDROID_REPLAY_ENV: &str = "LAMPAS_ANDROID_REPLAY_APK";
 const HELPER_PACKAGE: &str = "dev.lampas.replay";
-const HELPER_COMPONENT: &str = "dev.lampas.replay/.ReplayInstrumentation";
+const HELPER_COMPONENT: &str = "dev.lampas.replay/android.app.NativeActivity";
 const HELPER_FILES: &str = "/storage/emulated/0/Android/data/dev.lampas.replay/files";
 const REMOTE_PROPERTY_SEPARATOR: &str = "@@lampas-property@@";
+const ERROR_MARKER: &str = ".lampas-error";
+const INIT_WAIT_TENTHS: u32 = 300;
+const JOB_WAIT_TENTHS: u32 = 36000;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -525,27 +528,85 @@ struct Outcome {
     stderr: String,
 }
 
-fn instrumentation_code(output: &str) -> Option<i32> {
-    output.lines().rev().find_map(|line| {
-        line.trim()
-            .strip_prefix("INSTRUMENTATION_CODE:")
-            .map(str::trim)
-            .and_then(|value| value.parse::<i32>().ok())
-    })
+fn launch_activity<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    arguments: &str,
+) -> Result<(), Error> {
+    let command = format!("am start -n {HELPER_COMPONENT} {arguments}");
+    let started = shell_checked(transport, serial, &command, "launch Android replay helper")?;
+    if started
+        .lines()
+        .any(|line| line.trim_start().starts_with("Error"))
+    {
+        return Err(Error::Android(format!(
+            "launching Android replay helper failed: {}",
+            started.trim()
+        )));
+    }
+    Ok(())
 }
 
-fn instrumentation_output(output: &AdbOutput) -> String {
+fn wait_for_status<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    token: &str,
+    timeout_tenths: u32,
+) -> Result<i32, Error> {
+    let status = remote_path(token, ".status");
+    let started = remote_path(token, ".started");
+    let error_marker = remote_path("", ERROR_MARKER);
+    let script = format!(
+        "i=0; while [ ! -f {status} ]; do if [ -f {error_marker} ]; then echo @@lampas-error; exit 0; fi; if command -v pidof >/dev/null 2>&1 && ! pidof {HELPER_PACKAGE} >/dev/null 2>&1 && {{ [ -f {started} ] || [ $i -ge 100 ]; }}; then echo @@lampas-crashed; exit 0; fi; i=$((i+1)); if [ $i -ge {timeout_tenths} ]; then echo @@lampas-timeout; exit 0; fi; sleep 0.1; done; cat {status}",
+        status = shell_quote(&status),
+        started = shell_quote(&started),
+        error_marker = shell_quote(&error_marker),
+    );
+    let output = transport.run(&shell_args(serial, &script))?;
     let stdout = text(&output.stdout);
-    if !stdout.trim().is_empty() {
-        stdout.trim().to_owned()
-    } else {
-        let stderr = text(&output.stderr);
-        if !stderr.trim().is_empty() {
-            stderr.trim().to_owned()
-        } else {
-            format!("exit status {}", output.status)
+    let trimmed = stdout.trim();
+    match trimmed {
+        "@@lampas-error" => {
+            let message = read_remote_text(transport, serial, &error_marker)?;
+            let message = message.trim();
+            return Err(Error::Android(if message.is_empty() {
+                "Android replay helper reported an error".to_owned()
+            } else {
+                format!("Android replay helper failed: {message}")
+            }));
         }
+        "@@lampas-crashed" => {
+            let stderr = read_remote_text(transport, serial, &remote_path(token, ".stderr"))?;
+            let detail = stderr.trim();
+            return Err(Error::Android(if detail.is_empty() {
+                "Android replay helper crashed".to_owned()
+            } else {
+                format!("Android replay helper crashed: {detail}")
+            }));
+        }
+        "@@lampas-timeout" => {
+            return Err(Error::Android("Android replay helper timed out".to_owned()));
+        }
+        _ => {}
     }
+    if trimmed.is_empty() || output.status != 0 {
+        let stderr = text(&output.stderr);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_owned()
+        } else if trimmed.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            trimmed.to_owned()
+        };
+        return Err(Error::Android(format!(
+            "Android replay helper wait failed: {detail}"
+        )));
+    }
+    trimmed.parse::<i32>().map_err(|_| {
+        Error::Android(format!(
+            "Android replay helper returned an invalid status {trimmed:?}"
+        ))
+    })
 }
 
 fn stage_and_run<T: AdbTransport + ?Sized>(
@@ -586,18 +647,12 @@ fn stage_and_run<T: AdbTransport + ?Sized>(
         &format!("chmod 644 {paths}"),
         "make Android replay inputs readable by the helper",
     )?;
-    let command = format!(
-        "am instrument -w -e token {} {HELPER_COMPONENT}",
-        shell_quote(token)
-    );
-    let output = transport.run(&shell_args(serial, &command))?;
-    let stdout = text(&output.stdout);
-    let Some(status) = instrumentation_code(&stdout) else {
-        return Err(Error::Android(format!(
-            "Android replay helper failed: {}",
-            instrumentation_output(&output)
-        )));
-    };
+    launch_activity(
+        transport,
+        serial,
+        &format!("--es token {}", shell_quote(token)),
+    )?;
+    let status = wait_for_status(transport, serial, token, JOB_WAIT_TENTHS)?;
     let job_stdout = read_remote_text(transport, serial, &remote_path(token, ".stdout"))?;
     let job_stderr = read_remote_text(transport, serial, &remote_path(token, ".stderr"))?;
     Ok(Outcome {
@@ -627,6 +682,35 @@ fn read_remote_text<T: AdbTransport + ?Sized>(
     })
 }
 
+fn remove_remote_paths<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    paths: &[String],
+    context: &str,
+) -> Result<(), Error> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let quoted = paths
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    shell_checked(transport, serial, &format!("rm -f {quoted}"), context)?;
+    Ok(())
+}
+
+fn token_files(token: &str) -> Vec<String> {
+    vec![
+        remote_path(token, ".started"),
+        remote_path(token, ".status"),
+        remote_path(token, ".status.tmp"),
+        remote_path(token, ".stdout"),
+        remote_path(token, ".stderr"),
+        remote_path("", ERROR_MARKER),
+    ]
+}
+
 fn cleanup_remote<T: AdbTransport + ?Sized>(
     transport: &mut T,
     serial: &str,
@@ -634,29 +718,20 @@ fn cleanup_remote<T: AdbTransport + ?Sized>(
     plan: &Plan,
     args_remote: &str,
 ) -> Result<(), Error> {
-    let mut paths = vec![
-        args_remote.to_owned(),
-        remote_path(token, ".stdout"),
-        remote_path(token, ".stderr"),
-    ];
+    let mut paths = token_files(token);
+    paths.push(args_remote.to_owned());
     for upload in &plan.uploads {
         paths.push(upload.remote.clone());
     }
     for pull in &plan.pulls {
         paths.push(pull.remote.clone());
     }
-    let quoted = paths
-        .iter()
-        .map(|path| shell_quote(path))
-        .collect::<Vec<_>>()
-        .join(" ");
-    shell_checked(
+    remove_remote_paths(
         transport,
         serial,
-        &format!("rm -f {quoted}"),
+        &paths,
         "remove Android replay staging files",
-    )?;
-    Ok(())
+    )
 }
 
 fn finish<T: AdbTransport + ?Sized>(
@@ -999,13 +1074,35 @@ fn ensure_helper<T: AdbTransport + ?Sized>(
         return Ok(());
     }
     install_apk(transport, serial, apk)?;
-    let init = format!("am instrument -w -e action init {HELPER_COMPONENT}");
-    let output = transport.run(&shell_args(serial, &init))?;
-    let stdout = text(&output.stdout);
-    if instrumentation_code(&stdout) != Some(0) {
+    let token = format!(
+        "init-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let error_marker = remote_path("", ERROR_MARKER);
+    shell_checked(
+        transport,
+        serial,
+        &format!("rm -f {}", shell_quote(&error_marker)),
+        "clear previous Android replay helper error",
+    )?;
+    launch_activity(
+        transport,
+        serial,
+        &format!("--es action init --es token {}", shell_quote(&token)),
+    )?;
+    let status = wait_for_status(transport, serial, &token, INIT_WAIT_TENTHS);
+    let cleanup = remove_remote_paths(
+        transport,
+        serial,
+        &token_files(&token),
+        "remove Android replay helper initialization files",
+    );
+    let status = status?;
+    cleanup?;
+    if status != 0 {
         return Err(Error::Android(format!(
-            "cannot initialize Android replay helper: {}",
-            instrumentation_output(&output)
+            "Android replay helper initialization failed with status {status}"
         )));
     }
     shell_checked(
@@ -1046,6 +1143,8 @@ mod tests {
         uninstalls: usize,
         first_install_fails: bool,
         instrumentation_failure: bool,
+        error_marker_failure: bool,
+        last_token: Option<String>,
         executed: RefCell<Option<Vec<String>>>,
     }
 
@@ -1070,6 +1169,8 @@ mod tests {
                 uninstalls: 0,
                 first_install_fails: false,
                 instrumentation_failure: false,
+                error_marker_failure: false,
+                last_token: None,
                 executed: RefCell::new(None),
             }
         }
@@ -1106,7 +1207,19 @@ mod tests {
             }
         }
 
-        fn run_job(&mut self, token: &str) -> AdbOutput {
+        fn run_job(&mut self, token: &str) {
+            self.files
+                .insert(remote_path(token, ".started"), Vec::new());
+            if self.error_marker_failure {
+                self.files.insert(
+                    remote_path("", ERROR_MARKER),
+                    b"missing or invalid replay token\n".to_vec(),
+                );
+                return;
+            }
+            if self.instrumentation_failure {
+                return;
+            }
             let args_remote = remote_path(token, ".args");
             let args_text = self
                 .files
@@ -1114,13 +1227,6 @@ mod tests {
                 .map(|bytes| text(bytes))
                 .unwrap_or_default();
             let arguments = args_text.lines().map(str::to_owned).collect::<Vec<_>>();
-            if self.instrumentation_failure {
-                return AdbOutput {
-                    status: 0,
-                    stdout: b"INSTRUMENTATION_FAILED: process crashed\n".to_vec(),
-                    stderr: Vec::new(),
-                };
-            }
             self.files.insert(
                 remote_path(token, ".stdout"),
                 self.run_stdout.as_bytes().to_vec(),
@@ -1136,10 +1242,51 @@ mod tests {
             {
                 self.files.insert(output.clone(), payload);
             }
+            self.files.insert(
+                remote_path(token, ".status"),
+                format!("{}\n", self.run_code).into_bytes(),
+            );
             *self.executed.borrow_mut() = Some(arguments);
+        }
+
+        fn start_activity(&mut self, command: &str) -> AdbOutput {
+            let token = Self::quoted_paths(command)
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            self.last_token = Some(token.clone());
+            if command.contains("--es action init") {
+                self.files
+                    .insert(remote_path(&token, ".started"), Vec::new());
+                self.files
+                    .insert(remote_path(&token, ".status"), b"0\n".to_vec());
+            } else {
+                self.run_job(&token);
+            }
             AdbOutput {
                 status: 0,
-                stdout: format!("INSTRUMENTATION_CODE: {}\n", self.run_code).into_bytes(),
+                stdout: b"Starting: Intent\n".to_vec(),
+                stderr: Vec::new(),
+            }
+        }
+
+        fn wait_status(&self) -> AdbOutput {
+            let output = if let Some(token) = &self.last_token {
+                if let Some(status) = self.files.get(&remote_path(token, ".status")) {
+                    status.clone()
+                } else if self.files.contains_key(&remote_path("", ERROR_MARKER)) {
+                    b"@@lampas-error\n".to_vec()
+                } else if self.files.contains_key(&remote_path(token, ".started")) {
+                    b"@@lampas-crashed\n".to_vec()
+                } else {
+                    b"@@lampas-timeout\n".to_vec()
+                }
+            } else {
+                b"@@lampas-timeout\n".to_vec()
+            };
+            AdbOutput {
+                status: 0,
+                stdout: output,
                 stderr: Vec::new(),
             }
         }
@@ -1249,17 +1396,11 @@ mod tests {
                 }
                 return Ok(AdbOutput::ok());
             }
-            if command == format!("am instrument -w -e action init {HELPER_COMPONENT}") {
-                return Ok(AdbOutput {
-                    status: 0,
-                    stdout: b"INSTRUMENTATION_CODE: 0\n".to_vec(),
-                    stderr: Vec::new(),
-                });
+            if command.starts_with("am start -n ") {
+                return Ok(self.start_activity(&command));
             }
-            let prefix = "am instrument -w -e token '";
-            if let Some(rest) = command.strip_prefix(prefix) {
-                let token = rest.split('\'').next().unwrap_or("");
-                return Ok(self.run_job(token));
+            if command.starts_with("i=0; while [ ! -f ") {
+                return Ok(self.wait_status());
             }
             Ok(AdbOutput::ok())
         }
@@ -1402,11 +1543,9 @@ mod tests {
         );
         assert!(executed.iter().any(|argument| argument == "--out"));
         assert_eq!(fake.installs, 1);
-        assert!(
-            fake.commands
-                .iter()
-                .any(|entry| entry.contains("am instrument -w -e token"))
-        );
+        assert!(fake.commands.iter().any(|entry| {
+            entry.contains("am start -n dev.lampas.replay/android.app.NativeActivity --es token")
+        }));
         assert!(fake.commands.iter().any(|entry| entry.contains("rm -f ")));
         assert!(
             fake.commands
@@ -1509,7 +1648,7 @@ mod tests {
         let init = fake
             .commands
             .iter()
-            .filter(|command| command.contains("-e action init"))
+            .filter(|command| command.contains("--es action init"))
             .count();
         assert_eq!(init, 1);
         let _ = std::fs::remove_dir_all(directory);
@@ -1543,12 +1682,37 @@ mod tests {
         let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
             .expect_err("crashed helper must fail");
         assert!(
-            error
-                .to_string()
-                .contains("Android replay helper failed: INSTRUMENTATION_FAILED"),
+            error.to_string().contains("Android replay helper crashed"),
             "{error}"
         );
         assert!(fake.commands.iter().any(|entry| entry.contains("rm -f ")));
+        assert!(
+            fake.files
+                .keys()
+                .all(|path| !path.starts_with(HELPER_FILES) || path.contains(".lampas-replay-")),
+            "{:?}",
+            fake.files.keys().collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn replay_reports_helper_error_markers() {
+        let directory = scratch("helper-error-marker");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let capture_text = capture.display().to_string();
+        let parsed = command(&["lampas", "profile", &capture_text]);
+        let mut fake = FakeAdb::new();
+        fake.error_marker_failure = true;
+        let error = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+            .expect_err("helper error marker must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("Android replay helper failed: missing or invalid replay token"),
+            "{error}"
+        );
         assert!(
             fake.files
                 .keys()
