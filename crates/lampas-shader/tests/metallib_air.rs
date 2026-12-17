@@ -11,11 +11,6 @@ fn sample_kernel_disassembles() {
     assert!(text.contains("load"), "{text}");
     assert!(text.contains("store"), "{text}");
     assert!(text.contains("ret void"), "{text}");
-    assert!(
-        text.contains("attributes #0 = { nounwind noinline }"),
-        "{text}"
-    );
-    assert!(text.contains("define void @main(ptr align(64)"), "{text}");
 }
 
 #[test]

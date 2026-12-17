@@ -424,6 +424,7 @@ impl State {
                 return Ok((heap.id.raw(), index as u32));
             }
         }
+        foreign_mark();
         Err(format!(
             "Direct3D 12 descriptor handle 0x{:x} does not belong to a tracked heap",
             handle.ptr
@@ -451,6 +452,7 @@ impl State {
                 });
             }
         }
+        foreign_mark();
         Err(format!(
             "Direct3D 12 GPU descriptor handle 0x{address:x} does not belong to a tracked heap"
         ))
@@ -474,6 +476,7 @@ impl State {
                 return Ok((resource.id, offset));
             }
         }
+        foreign_mark();
         Err(format!(
             "Direct3D 12 GPU virtual address 0x{address:x} does not belong to a captured buffer"
         ))
@@ -3314,125 +3317,208 @@ unsafe extern "system" fn debug_set_enable_driver_reported_messages(
     }
 }
 
+thread_local! {
+    static FOREIGN_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn foreign_mark() {
+    FOREIGN_REFERENCE.with(|cell| cell.set(true));
+}
+
+fn foreign_take() -> bool {
+    FOREIGN_REFERENCE.with(|cell| cell.replace(false))
+}
+
+fn foreign_notice(state: &mut State, operation: &str) {
+    let key = (operation.to_owned(), 0);
+    if !state.fault_keys.insert(key) {
+        return;
+    }
+    state.records.push(md::Record::Warning(format!(
+        "{operation} referenced an object created outside the captured device; the foreign object is passed through unrecorded"
+    )));
+}
+
+enum Resolution {
+    Tracked(ObjectId, *mut c_void),
+    Foreign(*mut c_void),
+}
+
+impl Resolution {
+    fn inner(&self) -> *mut c_void {
+        match self {
+            Self::Tracked(_, inner) | Self::Foreign(inner) => *inner,
+        }
+    }
+
+    fn id(&self) -> ObjectId {
+        match self {
+            Self::Tracked(id, _) => *id,
+            Self::Foreign(_) => ObjectId::NONE,
+        }
+    }
+
+    fn optional_id(&self) -> Option<ObjectId> {
+        match self {
+            Self::Tracked(id, _) if !id.is_none() => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+fn lookup_resolution(pointer: *mut c_void, kind: Kind, operation: &str) -> Resolution {
+    let entry = wrapper_registry().get(&(pointer as usize)).copied();
+    let Some((inner, registered, object_id)) = entry else {
+        foreign_mark();
+        return Resolution::Foreign(pointer);
+    };
+    if registered != kind {
+        abort_capture(&format!(
+            "a Direct3D 12 {operation} referenced a {} where a {} was expected",
+            registered.name(),
+            kind.name()
+        ));
+    }
+    if object_id == 0 {
+        foreign_mark();
+        return Resolution::Foreign(inner as *mut c_void);
+    }
+    Resolution::Tracked(ObjectId::from_raw(object_id), inner as *mut c_void)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResourceRef {
+    Null,
+    Tracked(ObjectId, *mut c_void),
+    Foreign(*mut c_void),
+}
+
+impl ResourceRef {
+    fn resolve(pointer: *mut c_void, operation: &str) -> Self {
+        if pointer.is_null() {
+            return Self::Null;
+        }
+        let entry = wrapper_registry().get(&(pointer as usize)).copied();
+        let Some((inner, registered, object_id)) = entry else {
+            return Self::Foreign(pointer);
+        };
+        if registered != Kind::Resource {
+            abort_capture(&format!(
+                "a Direct3D 12 {operation} referenced a {} where a resource was expected",
+                registered.name()
+            ));
+        }
+        if object_id == 0 {
+            return Self::Foreign(inner as *mut c_void);
+        }
+        Self::Tracked(ObjectId::from_raw(object_id), inner as *mut c_void)
+    }
+
+    fn foreign(&self) -> bool {
+        matches!(self, Self::Foreign(_))
+    }
+
+    fn inner(&self) -> *mut c_void {
+        match self {
+            Self::Null => std::ptr::null_mut(),
+            Self::Tracked(_, inner) | Self::Foreign(inner) => *inner,
+        }
+    }
+
+    fn optional_id(&self) -> Option<ObjectId> {
+        match self {
+            Self::Tracked(id, _) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
 unsafe fn resolve_resource(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
     if pointer.is_null() {
         abort_capture("a Direct3D 12 command referenced a null resource");
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::Resource {
-        abort_capture("a Direct3D 12 command referenced an untracked resource pointer");
-    }
-    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::Resource, "command");
+    (resolution.id(), resolution.inner())
 }
 
 unsafe fn resolve_optional_resource(pointer: *mut c_void) -> Option<ObjectId> {
     if pointer.is_null() {
         return None;
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::Resource {
-        abort_capture("a Direct3D 12 descriptor referenced an untracked resource pointer");
-    }
-    Some(ObjectId::from_raw(wrapper.object_id))
+    let resolution = lookup_resolution(pointer, Kind::Resource, "descriptor");
+    resolution.optional_id()
 }
 
 unsafe fn resolve_pipeline(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
     if pointer.is_null() {
         return (None, std::ptr::null_mut());
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::PipelineState {
-        abort_capture("a Direct3D 12 command referenced an untracked pipeline state pointer");
-    }
-    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::PipelineState, "command");
+    (resolution.optional_id(), resolution.inner())
 }
 
 unsafe fn resolve_root_signature(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
     if pointer.is_null() {
         return (None, std::ptr::null_mut());
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::RootSignature {
-        abort_capture("a Direct3D 12 command referenced an untracked root signature pointer");
-    }
-    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::RootSignature, "command");
+    (resolution.optional_id(), resolution.inner())
 }
 
 unsafe fn resolve_heap(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
     if pointer.is_null() {
         abort_capture("a Direct3D 12 command referenced a null descriptor heap");
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::DescriptorHeap {
-        abort_capture("a Direct3D 12 command referenced an untracked descriptor heap");
-    }
-    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::DescriptorHeap, "command");
+    (resolution.id(), resolution.inner())
 }
 
 unsafe fn resolve_fence(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
     if pointer.is_null() {
         abort_capture("a Direct3D 12 call referenced a null fence");
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::Fence {
-        abort_capture("a Direct3D 12 call referenced an untracked fence");
-    }
-    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::Fence, "call");
+    (resolution.id(), resolution.inner())
 }
 
 unsafe fn resolve_query_heap(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
     if pointer.is_null() {
         abort_capture("a Direct3D 12 command referenced a null query heap");
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::QueryHeap {
-        abort_capture("a Direct3D 12 command referenced an untracked query heap");
-    }
-    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::QueryHeap, "command");
+    (resolution.id(), resolution.inner())
 }
 
 unsafe fn resolve_memory_heap(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
     if pointer.is_null() {
         return (None, std::ptr::null_mut());
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::Heap {
-        abort_capture("a Direct3D 12 call referenced an untracked heap");
-    }
-    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::Heap, "call");
+    (resolution.optional_id(), resolution.inner())
 }
 
 unsafe fn resolve_protected_session(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
     if pointer.is_null() {
         return (None, std::ptr::null_mut());
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::ProtectedSession {
-        abort_capture("a Direct3D 12 call referenced an untracked protected resource session");
-    }
-    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::ProtectedSession, "call");
+    (resolution.optional_id(), resolution.inner())
 }
 
 unsafe fn resolve_command_signature(pointer: *mut c_void) -> (ObjectId, *mut c_void) {
     if pointer.is_null() {
         abort_capture("a Direct3D 12 command referenced a null command signature");
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::CommandSignature {
-        abort_capture("a Direct3D 12 command referenced an untracked command signature");
-    }
-    (ObjectId::from_raw(wrapper.object_id), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::CommandSignature, "command");
+    (resolution.id(), resolution.inner())
 }
 
 unsafe fn resolve_state_object(pointer: *mut c_void) -> (Option<ObjectId>, *mut c_void) {
     if pointer.is_null() {
         return (None, std::ptr::null_mut());
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::StateObject {
-        abort_capture("Direct3D 12 referenced an untracked state object");
-    }
-    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::StateObject, "call");
+    (resolution.optional_id(), resolution.inner())
 }
 
 unsafe fn resolve_shader_cache_session(
@@ -3462,11 +3548,8 @@ unsafe fn resolve_meta_command(pointer: *mut c_void) -> (Option<ObjectId>, *mut 
     if pointer.is_null() {
         return (None, std::ptr::null_mut());
     }
-    let wrapper = unsafe { &*(pointer as *const Wrapper) };
-    if wrapper.kind != Kind::MetaCommand {
-        abort_capture("Direct3D 12 referenced an untracked meta command");
-    }
-    (Some(ObjectId::from_raw(wrapper.object_id)), wrapper.inner)
+    let resolution = lookup_resolution(pointer, Kind::MetaCommand, "call");
+    (resolution.optional_id(), resolution.inner())
 }
 
 fn guid_to_bytes(guid: &GUID) -> [u8; 16] {
@@ -3717,10 +3800,15 @@ fn record_command(
 ) {
     let mut guard = state();
     if guard.finished {
+        foreign_take();
         return;
     }
     match build(&mut guard) {
         Ok(command) => {
+            if foreign_take() {
+                foreign_notice(&mut guard, "a Direct3D 12 command");
+                return;
+            }
             let stack = guard.capture_stack();
             wrapper
                 .commands
@@ -3734,6 +3822,10 @@ fn record_command(
                 .push(stack);
         }
         Err(message) => {
+            if foreign_take() {
+                foreign_notice(&mut guard, "a Direct3D 12 command");
+                return;
+            }
             drop(guard);
             abort_capture(&message);
         }
@@ -5290,24 +5382,14 @@ unsafe extern "system" fn device_create_sampler_feedback_unordered_access_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let feedback_id = unsafe { resolve_optional_resource(feedback) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
-    let feedback_inner = if feedback.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(feedback) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "sampler feedback unordered access view");
+    let feedback_reference = ResourceRef::resolve(feedback, "sampler feedback target");
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Device8_Vtbl) };
     unsafe {
         (vtable.CreateSamplerFeedbackUnorderedAccessView)(
             wrapper.inner,
-            inner,
-            feedback_inner,
+            reference.inner(),
+            feedback_reference.inner(),
             dest,
         )
     };
@@ -5315,9 +5397,16 @@ unsafe extern "system" fn device_create_sampler_feedback_unordered_access_view(
     if guard.finished {
         return;
     }
+    if reference.foreign() || feedback_reference.foreign() {
+        foreign_notice(
+            &mut guard,
+            "Direct3D 12 CreateSamplerFeedbackUnorderedAccessView",
+        );
+        return;
+    }
     let descriptor = md::Descriptor::SamplerFeedbackUnorderedAccessView {
-        resource: resource_id,
-        feedback: feedback_id,
+        resource: reference.optional_id(),
+        feedback: feedback_reference.optional_id(),
     };
     if let Err(message) = store_descriptor(&mut guard, dest, descriptor) {
         drop(guard);
@@ -5332,20 +5421,24 @@ unsafe extern "system" fn device15_try_create_shader_resource_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "shader resource view");
     let result = unsafe {
-        agility::device15_try_create_shader_resource_view(wrapper.inner, inner, desc, dest)
+        agility::device15_try_create_shader_resource_view(
+            wrapper.inner,
+            reference.inner(),
+            desc,
+            dest,
+        )
     };
     if result.0 < 0 {
         return result;
     }
     let mut guard = state();
     if guard.finished {
+        return result;
+    }
+    if reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 TryCreateShaderResourceView");
         return result;
     }
     let parsed = (|| -> Result<(), String> {
@@ -5361,8 +5454,12 @@ unsafe extern "system" fn device15_try_create_shader_resource_view(
                 if location == 0 {
                     None
                 } else {
-                    let (resource, offset) = guard.resolve_gpu_address(location)?;
-                    Some(lampas_model::direct3d::BufferAddress { resource, offset })
+                    match guard.resolve_gpu_address(location) {
+                        Ok((resource, offset)) => {
+                            Some(lampas_model::direct3d::BufferAddress { resource, offset })
+                        }
+                        Err(_) => return Err("foreign".to_owned()),
+                    }
                 }
             } else {
                 None
@@ -5373,14 +5470,20 @@ unsafe extern "system" fn device15_try_create_shader_resource_view(
             &mut guard,
             dest,
             md::Descriptor::ShaderResourceView {
-                resource: resource_id,
+                resource: reference.optional_id(),
                 desc: view_desc,
             },
         )
     })();
-    if let Err(message) = parsed {
-        drop(guard);
-        abort_capture(&message);
+    match parsed {
+        Ok(()) => {}
+        Err(message) if message == "foreign" => {
+            foreign_notice(&mut guard, "Direct3D 12 TryCreateShaderResourceView");
+        }
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
     }
     result
 }
@@ -5393,23 +5496,13 @@ unsafe extern "system" fn device15_try_create_unordered_access_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let counter_id = unsafe { resolve_optional_resource(counter) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
-    let counter_inner = if counter.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(counter) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "unordered access view");
+    let counter_reference = ResourceRef::resolve(counter, "unordered access view counter");
     let result = unsafe {
         agility::device15_try_create_unordered_access_view(
             wrapper.inner,
-            inner,
-            counter_inner,
+            reference.inner(),
+            counter_reference.inner(),
             desc,
             dest,
         )
@@ -5419,6 +5512,10 @@ unsafe extern "system" fn device15_try_create_unordered_access_view(
     }
     let mut guard = state();
     if guard.finished {
+        return result;
+    }
+    if reference.foreign() || counter_reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 TryCreateUnorderedAccessView");
         return result;
     }
     let parsed = (|| -> Result<(), String> {
@@ -5431,8 +5528,8 @@ unsafe extern "system" fn device15_try_create_unordered_access_view(
             &mut guard,
             dest,
             md::Descriptor::UnorderedAccessView {
-                resource: resource_id,
-                counter_resource: counter_id,
+                resource: reference.optional_id(),
+                counter_resource: counter_reference.optional_id(),
                 desc: view_desc,
             },
         )
@@ -5468,7 +5565,9 @@ unsafe extern "system" fn device15_try_create_constant_buffer_view(
             }
         } else {
             let desc = unsafe { &*desc };
-            let (buffer, offset) = guard.resolve_gpu_address(desc.BufferLocation)?;
+            let Ok((buffer, offset)) = guard.resolve_gpu_address(desc.BufferLocation) else {
+                return Err("foreign".to_owned());
+            };
             md::Descriptor::ConstantBufferView {
                 buffer: Some(buffer),
                 offset,
@@ -5477,9 +5576,15 @@ unsafe extern "system" fn device15_try_create_constant_buffer_view(
         };
         store_descriptor(&mut guard, dest, descriptor)
     })();
-    if let Err(message) = parsed {
-        drop(guard);
-        abort_capture(&message);
+    match parsed {
+        Ok(()) => {}
+        Err(message) if message == "foreign" => {
+            foreign_notice(&mut guard, "Direct3D 12 TryCreateConstantBufferView");
+        }
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
     }
     result
 }
@@ -5516,20 +5621,24 @@ unsafe extern "system" fn device15_try_create_render_target_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "render target view");
     let result = unsafe {
-        agility::device15_try_create_render_target_view(wrapper.inner, inner, desc, dest)
+        agility::device15_try_create_render_target_view(
+            wrapper.inner,
+            reference.inner(),
+            desc,
+            dest,
+        )
     };
     if result.0 < 0 {
         return result;
     }
     let mut guard = state();
     if guard.finished {
+        return result;
+    }
+    if reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 TryCreateRenderTargetView");
         return result;
     }
     let parsed = (|| -> Result<(), String> {
@@ -5542,7 +5651,7 @@ unsafe extern "system" fn device15_try_create_render_target_view(
             &mut guard,
             dest,
             md::Descriptor::RenderTargetView {
-                resource: resource_id,
+                resource: reference.optional_id(),
                 desc: view_desc,
             },
         )
@@ -5561,20 +5670,24 @@ unsafe extern "system" fn device15_try_create_depth_stencil_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "depth stencil view");
     let result = unsafe {
-        agility::device15_try_create_depth_stencil_view(wrapper.inner, inner, desc, dest)
+        agility::device15_try_create_depth_stencil_view(
+            wrapper.inner,
+            reference.inner(),
+            desc,
+            dest,
+        )
     };
     if result.0 < 0 {
         return result;
     }
     let mut guard = state();
     if guard.finished {
+        return result;
+    }
+    if reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 TryCreateDepthStencilView");
         return result;
     }
     let parsed = (|| -> Result<(), String> {
@@ -5587,7 +5700,7 @@ unsafe extern "system" fn device15_try_create_depth_stencil_view(
             &mut guard,
             dest,
             md::Descriptor::DepthStencilView {
-                resource: resource_id,
+                resource: reference.optional_id(),
                 desc: view_desc,
             },
         )
@@ -5606,23 +5719,13 @@ unsafe extern "system" fn device15_try_create_sampler_feedback_unordered_access_
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let feedback_id = unsafe { resolve_optional_resource(feedback) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
-    let feedback_inner = if feedback.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(feedback) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "sampler feedback unordered access view");
+    let feedback_reference = ResourceRef::resolve(feedback, "sampler feedback target");
     let result = unsafe {
         agility::device15_try_create_sampler_feedback_unordered_access_view(
             wrapper.inner,
-            inner,
-            feedback_inner,
+            reference.inner(),
+            feedback_reference.inner(),
             dest,
         )
     };
@@ -5633,9 +5736,16 @@ unsafe extern "system" fn device15_try_create_sampler_feedback_unordered_access_
     if guard.finished {
         return result;
     }
+    if reference.foreign() || feedback_reference.foreign() {
+        foreign_notice(
+            &mut guard,
+            "Direct3D 12 TryCreateSamplerFeedbackUnorderedAccessView",
+        );
+        return result;
+    }
     let descriptor = md::Descriptor::SamplerFeedbackUnorderedAccessView {
-        resource: resource_id,
-        feedback: feedback_id,
+        resource: reference.optional_id(),
+        feedback: feedback_reference.optional_id(),
     };
     if let Err(message) = store_descriptor(&mut guard, dest, descriptor) {
         drop(guard);
@@ -7694,9 +7804,17 @@ fn store_descriptor(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     descriptor: md::Descriptor,
 ) -> Result<(), String> {
-    let (heap, index) = state.resolve_cpu_handle(dest)?;
-    state.descriptors.insert((heap, index), descriptor);
-    Ok(())
+    match state.resolve_cpu_handle(dest) {
+        Ok((heap, index)) => {
+            state.descriptors.insert((heap, index), descriptor);
+            Ok(())
+        }
+        Err(_) if foreign_take() => {
+            foreign_notice(state, "a Direct3D 12 descriptor write");
+            Ok(())
+        }
+        Err(message) => Err(message),
+    }
 }
 
 unsafe extern "system" fn device_create_constant_buffer_view(
@@ -7720,7 +7838,9 @@ unsafe extern "system" fn device_create_constant_buffer_view(
             }
         } else {
             let desc = unsafe { &*desc };
-            let (buffer, offset) = guard.resolve_gpu_address(desc.BufferLocation)?;
+            let Ok((buffer, offset)) = guard.resolve_gpu_address(desc.BufferLocation) else {
+                return Err("foreign".to_owned());
+            };
             md::Descriptor::ConstantBufferView {
                 buffer: Some(buffer),
                 offset,
@@ -7729,9 +7849,15 @@ unsafe extern "system" fn device_create_constant_buffer_view(
         };
         store_descriptor(&mut guard, dest, descriptor)
     })();
-    if let Err(message) = result {
-        drop(guard);
-        abort_capture(&message);
+    match result {
+        Ok(()) => {}
+        Err(message) if message == "foreign" => {
+            foreign_notice(&mut guard, "Direct3D 12 CreateConstantBufferView");
+        }
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
     }
 }
 
@@ -7742,16 +7868,16 @@ unsafe extern "system" fn device_create_shader_resource_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "shader resource view");
+    let inner = reference.inner();
     let vtable = unsafe { device_vtable(wrapper.inner) };
     unsafe { (vtable.CreateShaderResourceView)(wrapper.inner, inner, desc, dest) };
     let mut guard = state();
     if guard.finished {
+        return;
+    }
+    if reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 CreateShaderResourceView");
         return;
     }
     let result = (|| -> Result<(), String> {
@@ -7766,8 +7892,12 @@ unsafe extern "system" fn device_create_shader_resource_view(
                 if location == 0 {
                     None
                 } else {
-                    let (resource, offset) = guard.resolve_gpu_address(location)?;
-                    Some(lampas_model::direct3d::BufferAddress { resource, offset })
+                    match guard.resolve_gpu_address(location) {
+                        Ok((resource, offset)) => {
+                            Some(lampas_model::direct3d::BufferAddress { resource, offset })
+                        }
+                        Err(_) => return Err("foreign".to_owned()),
+                    }
                 }
             } else {
                 None
@@ -7778,14 +7908,20 @@ unsafe extern "system" fn device_create_shader_resource_view(
             &mut guard,
             dest,
             md::Descriptor::ShaderResourceView {
-                resource: resource_id,
+                resource: reference.optional_id(),
                 desc: view_desc,
             },
         )
     })();
-    if let Err(message) = result {
-        drop(guard);
-        abort_capture(&message);
+    match result {
+        Ok(()) => {}
+        Err(message) if message == "foreign" => {
+            foreign_notice(&mut guard, "Direct3D 12 CreateShaderResourceView");
+        }
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
     }
 }
 
@@ -7797,22 +7933,24 @@ unsafe extern "system" fn device_create_unordered_access_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let counter_id = unsafe { resolve_optional_resource(counter) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
-    let counter_inner = if counter.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(counter) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "unordered access view");
+    let counter_reference = ResourceRef::resolve(counter, "unordered access view counter");
     let vtable = unsafe { device_vtable(wrapper.inner) };
-    unsafe { (vtable.CreateUnorderedAccessView)(wrapper.inner, inner, counter_inner, desc, dest) };
+    unsafe {
+        (vtable.CreateUnorderedAccessView)(
+            wrapper.inner,
+            reference.inner(),
+            counter_reference.inner(),
+            desc,
+            dest,
+        )
+    };
     let mut guard = state();
     if guard.finished {
+        return;
+    }
+    if reference.foreign() || counter_reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 CreateUnorderedAccessView");
         return;
     }
     let result = (|| -> Result<(), String> {
@@ -7825,8 +7963,8 @@ unsafe extern "system" fn device_create_unordered_access_view(
             &mut guard,
             dest,
             md::Descriptor::UnorderedAccessView {
-                resource: resource_id,
-                counter_resource: counter_id,
+                resource: reference.optional_id(),
+                counter_resource: counter_reference.optional_id(),
                 desc: view_desc,
             },
         )
@@ -7844,16 +7982,15 @@ unsafe extern "system" fn device_create_render_target_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "render target view");
     let vtable = unsafe { device_vtable(wrapper.inner) };
-    unsafe { (vtable.CreateRenderTargetView)(wrapper.inner, inner, desc, dest) };
+    unsafe { (vtable.CreateRenderTargetView)(wrapper.inner, reference.inner(), desc, dest) };
     let mut guard = state();
     if guard.finished {
+        return;
+    }
+    if reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 CreateRenderTargetView");
         return;
     }
     let result = (|| -> Result<(), String> {
@@ -7866,7 +8003,7 @@ unsafe extern "system" fn device_create_render_target_view(
             &mut guard,
             dest,
             md::Descriptor::RenderTargetView {
-                resource: resource_id,
+                resource: reference.optional_id(),
                 desc: view_desc,
             },
         )
@@ -7884,16 +8021,15 @@ unsafe extern "system" fn device_create_depth_stencil_view(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    let resource_id = unsafe { resolve_optional_resource(resource) };
-    let inner = if resource.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { resolve_resource(resource) }.1
-    };
+    let reference = ResourceRef::resolve(resource, "depth stencil view");
     let vtable = unsafe { device_vtable(wrapper.inner) };
-    unsafe { (vtable.CreateDepthStencilView)(wrapper.inner, inner, desc, dest) };
+    unsafe { (vtable.CreateDepthStencilView)(wrapper.inner, reference.inner(), desc, dest) };
     let mut guard = state();
     if guard.finished {
+        return;
+    }
+    if reference.foreign() {
+        foreign_notice(&mut guard, "Direct3D 12 CreateDepthStencilView");
         return;
     }
     let result = (|| -> Result<(), String> {
@@ -7906,7 +8042,7 @@ unsafe extern "system" fn device_create_depth_stencil_view(
             &mut guard,
             dest,
             md::Descriptor::DepthStencilView {
-                resource: resource_id,
+                resource: reference.optional_id(),
                 desc: view_desc,
             },
         )
@@ -8046,9 +8182,15 @@ unsafe extern "system" fn device_copy_descriptors(
         }
         Ok(())
     })();
-    if let Err(message) = result {
-        drop(guard);
-        abort_capture(&message);
+    match result {
+        Ok(()) => {}
+        Err(_) if foreign_take() => {
+            foreign_notice(&mut guard, "Direct3D 12 CopyDescriptors");
+        }
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
     }
 }
 
@@ -8088,9 +8230,15 @@ unsafe extern "system" fn device_copy_descriptors_simple(
         }
         copy_descriptor_range(&mut guard, dest_start, count, &values)
     })();
-    if let Err(message) = result {
-        drop(guard);
-        abort_capture(&message);
+    match result {
+        Ok(()) => {}
+        Err(_) if foreign_take() => {
+            foreign_notice(&mut guard, "Direct3D 12 CopyDescriptorsSimple");
+        }
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
     }
 }
 
@@ -8426,14 +8574,24 @@ fn parse_resource_barriers(
             let original: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_TRANSITION_BARRIER =
                 unsafe { &barrier.Anonymous.Transition };
             let raw = option_raw(&original.pResource);
-            let (resource_id, inner) = unsafe { resolve_resource(raw) };
-            model_barriers.push(md::ResourceBarrier::Transition {
-                resource: resource_id,
-                subresource: original.Subresource,
-                before: original.StateBefore.0 as u32,
-                after: original.StateAfter.0 as u32,
-                flags: barrier.Flags.0 as u32,
-            });
+            if raw.is_null() {
+                abort_capture("Direct3D 12 ResourceBarrier transition referenced a null resource");
+            }
+            let reference = ResourceRef::resolve(raw, "resource barrier");
+            if !reference.foreign() {
+                if let ResourceRef::Tracked(resource_id, _) = reference {
+                    model_barriers.push(md::ResourceBarrier::Transition {
+                        resource: resource_id,
+                        subresource: original.Subresource,
+                        before: original.StateBefore.0 as u32,
+                        after: original.StateAfter.0 as u32,
+                        flags: barrier.Flags.0 as u32,
+                    });
+                }
+            } else {
+                foreign_mark();
+            }
+            let inner = reference.inner();
             let replacement =
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_TRANSITION_BARRIER {
                     pResource: unsafe { resource_option(inner) },
@@ -8449,22 +8607,18 @@ fn parse_resource_barriers(
                 unsafe { &barrier.Anonymous.Aliasing };
             let before_raw = option_raw(&original.pResourceBefore);
             let after_raw = option_raw(&original.pResourceAfter);
-            let before_id = unsafe { resolve_optional_resource(before_raw) };
-            let after_id = unsafe { resolve_optional_resource(after_raw) };
-            let before_inner = if before_raw.is_null() {
-                std::ptr::null_mut()
+            let before_reference = ResourceRef::resolve(before_raw, "aliasing barrier");
+            let after_reference = ResourceRef::resolve(after_raw, "aliasing barrier");
+            if before_reference.foreign() || after_reference.foreign() {
+                foreign_mark();
             } else {
-                unsafe { resolve_resource(before_raw) }.1
-            };
-            let after_inner = if after_raw.is_null() {
-                std::ptr::null_mut()
-            } else {
-                unsafe { resolve_resource(after_raw) }.1
-            };
-            model_barriers.push(md::ResourceBarrier::Aliasing {
-                before: before_id,
-                after: after_id,
-            });
+                model_barriers.push(md::ResourceBarrier::Aliasing {
+                    before: before_reference.optional_id(),
+                    after: after_reference.optional_id(),
+                });
+            }
+            let before_inner = before_reference.inner();
+            let after_inner = after_reference.inner();
             let replacement =
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALIASING_BARRIER {
                     pResourceBefore: unsafe { resource_option(before_inner) },
@@ -8477,15 +8631,15 @@ fn parse_resource_barriers(
             let original: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_UAV_BARRIER =
                 unsafe { &barrier.Anonymous.UAV };
             let raw = option_raw(&original.pResource);
-            let resource_id = unsafe { resolve_optional_resource(raw) };
-            let inner = if raw.is_null() {
-                std::ptr::null_mut()
+            let reference = ResourceRef::resolve(raw, "uav barrier");
+            if reference.foreign() {
+                foreign_mark();
             } else {
-                unsafe { resolve_resource(raw) }.1
-            };
-            model_barriers.push(md::ResourceBarrier::Uav {
-                resource: resource_id,
-            });
+                model_barriers.push(md::ResourceBarrier::Uav {
+                    resource: reference.optional_id(),
+                });
+            }
+            let inner = reference.inner();
             let replacement = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_UAV_BARRIER {
                 pResource: unsafe { resource_option(inner) },
             };
@@ -8512,6 +8666,9 @@ unsafe extern "system" fn command_list_resource_barrier(
     unsafe { (vtable.ResourceBarrier)(wrapper.inner, patched.len() as u32, patched.as_ptr()) };
     let stack = {
         let mut guard = state();
+        if foreign_take() {
+            foreign_notice(&mut guard, "Direct3D 12 ResourceBarrier");
+        }
         if guard.finished {
             return;
         }
@@ -10106,10 +10263,25 @@ unsafe extern "system" fn command_list_execute_bundle(this: *mut c_void, bundle:
     if bundle.is_null() {
         abort_capture("Direct3D 12 ExecuteBundle received a null command list");
     }
-    let bundle_wrapper = unsafe { &*(bundle as *const Wrapper) };
-    if bundle_wrapper.kind != Kind::CommandList {
+    let entry = wrapper_registry().get(&(bundle as usize)).copied();
+    let Some((inner, kind, object_id)) = entry else {
+        let vtable = unsafe { list_vtable(wrapper.inner) };
+        unsafe { (vtable.ExecuteBundle)(wrapper.inner, bundle) };
+        let mut guard = state();
+        foreign_notice(&mut guard, "Direct3D 12 ExecuteBundle");
+        return;
+    };
+    if kind != Kind::CommandList {
         abort_capture("Direct3D 12 ExecuteBundle received an untracked command list");
     }
+    if object_id == 0 {
+        let vtable = unsafe { list_vtable(wrapper.inner) };
+        unsafe { (vtable.ExecuteBundle)(wrapper.inner, inner as *mut c_void) };
+        let mut guard = state();
+        foreign_notice(&mut guard, "Direct3D 12 ExecuteBundle");
+        return;
+    }
+    let bundle_wrapper = unsafe { &*(bundle as *const Wrapper) };
     let vtable = unsafe { list_vtable(wrapper.inner) };
     unsafe { (vtable.ExecuteBundle)(wrapper.inner, bundle_wrapper.inner) };
     let guard = state();
@@ -10582,25 +10754,27 @@ unsafe fn prepare_enhanced_barriers(
                 for barrier in entries {
                     let raw = option_raw(&barrier.pResource);
                     let (resource, inner) = unsafe { resolve_resource(raw) };
-                    let range = barrier.Subresources;
-                    model.push(md::EnhancedBarrier::Texture {
-                        resource,
-                        range: md::BarrierSubresourceRange {
-                            index_or_first_mip: range.IndexOrFirstMipLevel,
-                            num_mip_levels: range.NumMipLevels,
-                            first_array_slice: range.FirstArraySlice,
-                            num_array_slices: range.NumArraySlices,
-                            first_plane: range.FirstPlane,
-                            num_planes: range.NumPlanes,
-                        },
-                        sync_before: barrier.SyncBefore.0 as u32,
-                        sync_after: barrier.SyncAfter.0 as u32,
-                        access_before: barrier.AccessBefore.0 as u32,
-                        access_after: barrier.AccessAfter.0 as u32,
-                        layout_before: barrier.LayoutBefore.0 as u32,
-                        layout_after: barrier.LayoutAfter.0 as u32,
-                        flags: barrier.Flags.0 as u32,
-                    });
+                    if !resource.is_none() {
+                        let range = barrier.Subresources;
+                        model.push(md::EnhancedBarrier::Texture {
+                            resource,
+                            range: md::BarrierSubresourceRange {
+                                index_or_first_mip: range.IndexOrFirstMipLevel,
+                                num_mip_levels: range.NumMipLevels,
+                                first_array_slice: range.FirstArraySlice,
+                                num_array_slices: range.NumArraySlices,
+                                first_plane: range.FirstPlane,
+                                num_planes: range.NumPlanes,
+                            },
+                            sync_before: barrier.SyncBefore.0 as u32,
+                            sync_after: barrier.SyncAfter.0 as u32,
+                            access_before: barrier.AccessBefore.0 as u32,
+                            access_after: barrier.AccessAfter.0 as u32,
+                            layout_before: barrier.LayoutBefore.0 as u32,
+                            layout_after: barrier.LayoutAfter.0 as u32,
+                            flags: barrier.Flags.0 as u32,
+                        });
+                    }
                     let mut patched = barrier.clone();
                     patched.pResource = unsafe { resource_option(inner) };
                     textures.push(patched);
@@ -10619,15 +10793,17 @@ unsafe fn prepare_enhanced_barriers(
                 for barrier in entries {
                     let raw = option_raw(&barrier.pResource);
                     let (resource, inner) = unsafe { resolve_resource(raw) };
-                    model.push(md::EnhancedBarrier::Buffer {
-                        resource,
-                        offset: barrier.Offset,
-                        size: barrier.Size,
-                        sync_before: barrier.SyncBefore.0 as u32,
-                        sync_after: barrier.SyncAfter.0 as u32,
-                        access_before: barrier.AccessBefore.0 as u32,
-                        access_after: barrier.AccessAfter.0 as u32,
-                    });
+                    if !resource.is_none() {
+                        model.push(md::EnhancedBarrier::Buffer {
+                            resource,
+                            offset: barrier.Offset,
+                            size: barrier.Size,
+                            sync_before: barrier.SyncBefore.0 as u32,
+                            sync_after: barrier.SyncAfter.0 as u32,
+                            access_before: barrier.AccessBefore.0 as u32,
+                            access_after: barrier.AccessAfter.0 as u32,
+                        });
+                    }
                     let mut patched = barrier.clone();
                     patched.pResource = unsafe { resource_option(inner) };
                     buffers.push(patched);
@@ -10653,21 +10829,29 @@ unsafe fn prepare_enhanced_barriers(
                     let descriptor = match guard.resolve_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE {
                         ptr: barrier.base_descriptor.ptr,
                     }) {
-                        Ok(value) => value,
+                        Ok(value) => Some(value),
+                        Err(message) if foreign_take() => {
+                            let _ = message;
+                            None
+                        }
                         Err(message) => {
                             drop(guard);
                             abort_capture(&message);
                         }
                     };
                     descriptor_heaps.push(*barrier);
-                    model.push(md::EnhancedBarrier::DescriptorHeap {
-                        descriptor,
-                        num_descriptors: barrier.num_descriptors,
-                        sync_before: barrier.sync_before as u32,
-                        sync_after: barrier.sync_after as u32,
-                        access_before: barrier.access_before as u32,
-                        access_after: barrier.access_after as u32,
-                    });
+                    if let Some(descriptor) = descriptor {
+                        model.push(md::EnhancedBarrier::DescriptorHeap {
+                            descriptor,
+                            num_descriptors: barrier.num_descriptors,
+                            sync_before: barrier.sync_before as u32,
+                            sync_after: barrier.sync_after as u32,
+                            access_before: barrier.access_before as u32,
+                            access_after: barrier.access_after as u32,
+                        });
+                    } else {
+                        foreign_mark();
+                    }
                 }
             }
             _ => {
@@ -11773,9 +11957,14 @@ unsafe extern "system" fn queue_execute_command_lists(
             real_lists.push(std::ptr::null_mut());
             continue;
         }
-        let list = unsafe { &*(*pointer as *const Wrapper) };
+        let entry = wrapper_registry().get(&(*pointer as usize)).copied();
+        let Some((inner, kind, object_id)) = entry else {
+            foreign_mark();
+            real_lists.push(*pointer);
+            continue;
+        };
         if !matches!(
-            list.kind,
+            kind,
             Kind::CommandList
                 | Kind::VideoDecodeCommandList
                 | Kind::VideoProcessCommandList
@@ -11783,6 +11972,12 @@ unsafe extern "system" fn queue_execute_command_lists(
         ) {
             abort_capture("ExecuteCommandLists received an untracked Direct3D 12 command list");
         }
+        if object_id == 0 {
+            foreign_mark();
+            real_lists.push(inner as *mut c_void);
+            continue;
+        }
+        let list = unsafe { &*(*pointer as *const Wrapper) };
         real_lists.push(list.inner);
         let recorded = list
             .commands
@@ -11805,6 +12000,9 @@ unsafe extern "system" fn queue_execute_command_lists(
         commands: commands.clone(),
     };
     let mut guard = state();
+    if foreign_take() {
+        foreign_notice(&mut guard, "Direct3D 12 ExecuteCommandLists");
+    }
     if guard.finished {
         drop(guard);
         unsafe { execute_queue(wrapper.inner, &real_lists) };
@@ -11894,6 +12092,10 @@ unsafe extern "system" fn queue_signal(
     let result = unsafe { (vtable.Signal)(wrapper.inner, fence_inner, value) };
     if result.0 >= 0 {
         let mut guard = state();
+        if foreign_take() {
+            foreign_notice(&mut guard, "Direct3D 12 Signal");
+            return result;
+        }
         record_present_submission(
             &mut guard,
             md::Submission::Signal {
@@ -11927,6 +12129,10 @@ unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, valu
     let result = unsafe { (vtable.Wait)(wrapper.inner, fence_inner, value) };
     if result.0 >= 0 {
         let mut guard = state();
+        if foreign_take() {
+            foreign_notice(&mut guard, "Direct3D 12 Wait");
+            return result;
+        }
         record_present_submission(
             &mut guard,
             md::Submission::Wait {

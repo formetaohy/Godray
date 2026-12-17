@@ -8,4 +8,4 @@ mod state;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
 
-pub use replay::{profile, replay, shader_trace};
+pub use replay::{mesh_capture, meshstage_capture, profile, replay, shader_trace, tess_capture};

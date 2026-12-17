@@ -1,8 +1,7 @@
+pub mod meshshading;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-
-pub mod meshout;
-pub mod meshshading;
 
 use crate::error::{Error, Result};
 use crate::trace::{
@@ -44,7 +43,7 @@ pub(crate) struct Token {
 }
 
 impl Token {
-    fn text<'a>(&self, source: &'a str) -> &'a str {
+    pub(crate) fn text<'a>(&self, source: &'a str) -> &'a str {
         &source[self.start..self.end]
     }
 }
@@ -609,8 +608,17 @@ fn normalize_statement(source: &str, start: usize, end: usize) -> String {
     out.trim().to_owned()
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StructField {
+    pub(crate) name: String,
+    pub(crate) attributes: Vec<Attribute>,
+    pub(crate) type_tokens: Vec<String>,
+    pub(crate) array: Option<u32>,
+    pub(crate) valid: bool,
+}
+
 pub(crate) struct StructDef {
-    pub(crate) fields: Vec<ReflectionField>,
+    pub(crate) fields: Vec<StructField>,
 }
 
 pub(crate) fn collect_structs(
@@ -630,8 +638,7 @@ pub(crate) fn collect_structs(
                     let body_open = next + 1;
                     let body_close = find_matching(source, tokens, body_open, "{", "}")
                         .ok_or(Error::MslMalformed("unterminated struct body"))?;
-                    let fields =
-                        parse_reflection_fields(source, tokens, body_open + 1, body_close)?;
+                    let fields = parse_struct_fields(source, tokens, body_open + 1, body_close)?;
                     structs.insert(name, StructDef { fields });
                     index = body_close + 1;
                     continue;
@@ -645,7 +652,7 @@ pub(crate) fn collect_structs(
                         .filter(|token| token.kind == TokenKind::Ident)
                     {
                         let fields =
-                            parse_reflection_fields(source, tokens, body_open + 1, body_close)?;
+                            parse_struct_fields(source, tokens, body_open + 1, body_close)?;
                         structs.insert(name_token.text(source).to_owned(), StructDef { fields });
                     }
                     index = body_close + 1;
@@ -657,6 +664,100 @@ pub(crate) fn collect_structs(
     }
     Ok(structs)
 }
+
+pub(crate) fn parse_struct_fields(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+) -> Result<Vec<StructField>> {
+    let mut fields = Vec::new();
+    let mut field_start = start;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    for index in start..end {
+        match tokens[index].text(source) {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => bracket += 1,
+            "]" => bracket -= 1,
+            "{" => brace += 1,
+            "}" => brace -= 1,
+            ";" if paren == 0 && bracket == 0 && brace == 0 => {
+                record_field(source, tokens, field_start, index, &mut fields)?;
+                field_start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    record_field(source, tokens, field_start, end, &mut fields)?;
+    Ok(fields)
+}
+
+fn record_field(
+    source: &str,
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+    fields: &mut Vec<StructField>,
+) -> Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    let indices: Vec<usize> = (start..end).collect();
+    let (attributes, remaining) = split_attributes(source, tokens, &indices)?;
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let name_index = remaining.iter().rev().copied().find(|index| {
+        let token = tokens[*index];
+        token.kind == TokenKind::Ident && !is_qualifier(token.text(source))
+    });
+    let Some(name_index) = name_index else {
+        return Ok(());
+    };
+    let name = tokens[name_index].text(source).to_owned();
+    let type_tokens = remaining
+        .iter()
+        .filter(|index| **index < name_index)
+        .map(|index| tokens[*index].text(source).to_owned())
+        .filter(|token| !is_qualifier(token))
+        .collect::<Vec<_>>();
+    if type_tokens.is_empty() {
+        return Ok(());
+    }
+    let mut valid = !type_tokens.iter().any(|token| token == ",");
+    let mut array = None;
+    let after: Vec<usize> = remaining
+        .iter()
+        .copied()
+        .filter(|index| *index > name_index)
+        .collect();
+    if !after.is_empty() {
+        if after.len() == 3
+            && tokens[after[0]].text(source) == "["
+            && tokens[after[2]].text(source) == "]"
+        {
+            match tokens[after[1]].text(source).parse::<u32>() {
+                Ok(length) if length > 0 => array = Some(length),
+                Ok(_) => valid = false,
+                Err(_) => valid = false,
+            }
+        } else {
+            valid = false;
+        }
+    }
+    fields.push(StructField {
+        name,
+        attributes,
+        type_tokens,
+        array,
+        valid,
+    });
+    Ok(())
+}
+
 pub(crate) struct Param {
     pub(crate) name: String,
     pub(crate) attributes: Vec<Attribute>,
@@ -733,14 +834,13 @@ pub(crate) fn parse_params(
 }
 
 pub(crate) struct FoundFunction {
-    pub(crate) param_open: usize,
     pub(crate) param_close: usize,
     pub(crate) body_open: usize,
     pub(crate) body_close: usize,
-    pub(crate) return_indices: Vec<usize>,
     pub(crate) params: Vec<Param>,
     pub(crate) has_void_only: bool,
     pub(crate) qualifier: TraceStage,
+    pub(crate) return_indices: Vec<usize>,
 }
 
 fn stage_for_keyword(text: &str) -> Option<TraceStage> {
@@ -895,21 +995,14 @@ pub(crate) fn find_function(
                 continue;
             }
             let (params, has_void_only) = parse_params(source, tokens, param_open, param_close)?;
-            let return_indices: Vec<usize> = (after..name_index)
-                .filter(|index| {
-                    tokens[*index].kind == TokenKind::Ident
-                        || matches!(tokens[*index].text(source), "::" | "<" | ">" | ",")
-                })
-                .collect();
             return Ok(FoundFunction {
-                param_open,
                 param_close,
                 body_open,
                 body_close,
-                return_indices,
                 params,
                 has_void_only,
                 qualifier: function_stage,
+                return_indices: (after..name_index).collect(),
             });
         }
         index = body_close + 1;
@@ -935,14 +1028,14 @@ pub(crate) fn choose_buffer_index(used: &BTreeSet<u32>) -> Result<u32> {
         })
 }
 
-fn param_has<'a>(param: &'a Param, name: &str) -> Option<&'a Attribute> {
+pub(crate) fn param_has<'a>(param: &'a Param, name: &str) -> Option<&'a Attribute> {
     param
         .attributes
         .iter()
         .find(|attribute| attribute.name == name)
 }
 
-fn param_expression(param: &Param) -> String {
+pub(crate) fn param_expression(param: &Param) -> String {
     param.name.clone()
 }
 
@@ -1678,15 +1771,14 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
                         .find(|name| *name != "metal");
                     if let Some(type_name) = type_name
                         && let Some(definition) = structs.get(type_name)
-                        && let Some(definition_field) = definition.fields.iter().find(|field| {
-                            field
+                        && let Some(field) = definition.fields.iter().find(|entry| {
+                            entry
                                 .attributes
                                 .iter()
                                 .any(|attribute| attribute.name == "position")
                         })
                     {
-                        let field = &definition_field.name;
-                        position_expr = Some(format!("{}.{field}", param.name));
+                        position_expr = Some(format!("{}.{}", param.name, field.name));
                         break;
                     }
                 }
@@ -1828,131 +1920,15 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
     })
 }
 
-#[derive(Clone)]
-pub(crate) struct ReflectionField {
-    pub(crate) name: String,
-    pub(crate) type_tokens: Vec<String>,
-    pub(crate) attributes: Vec<Attribute>,
-    pub(crate) array: Option<u32>,
-    pub(crate) valid: bool,
-}
-
 pub(crate) fn collect_reflection_structs(
     source: &str,
     tokens: &[Token],
-) -> Result<BTreeMap<String, Vec<ReflectionField>>> {
-    let mut structs = BTreeMap::new();
-    let mut index = 0usize;
-    while index < tokens.len() {
-        if tokens[index].kind == TokenKind::Ident && tokens[index].text(source) == "struct" {
-            let next = index + 1;
-            if next < tokens.len()
-                && tokens[next].kind == TokenKind::Ident
-                && tokens.get(next + 1).is_some_and(|t| t.text(source) == "{")
-            {
-                let name = tokens[next].text(source).to_owned();
-                let body_open = next + 1;
-                let body_close = find_matching(source, tokens, body_open, "{", "}")
-                    .ok_or(Error::MslMalformed("unterminated struct body"))?;
-                let fields = parse_reflection_fields(source, tokens, body_open + 1, body_close)?;
-                structs.insert(name, fields);
-                index = body_close + 1;
-                continue;
-            }
-        }
-        index += 1;
-    }
-    Ok(structs)
-}
-
-pub(crate) fn parse_reflection_fields(
-    source: &str,
-    tokens: &[Token],
-    start: usize,
-    end: usize,
-) -> Result<Vec<ReflectionField>> {
-    let mut fields = Vec::new();
-    let mut field_start = start;
-    let mut paren = 0i32;
-    let mut bracket = 0i32;
-    let mut brace = 0i32;
-    for index in start..end {
-        match tokens[index].text(source) {
-            "(" => paren += 1,
-            ")" => paren -= 1,
-            "[" => bracket += 1,
-            "]" => bracket -= 1,
-            "{" => brace += 1,
-            "}" => brace -= 1,
-            ";" if paren == 0 && bracket == 0 && brace == 0 => {
-                if let Some(field) = reflection_field(source, tokens, field_start, index)? {
-                    fields.push(field);
-                }
-                field_start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    if let Some(field) = reflection_field(source, tokens, field_start, end)? {
-        fields.push(field);
-    }
-    Ok(fields)
-}
-
-fn reflection_field(
-    source: &str,
-    tokens: &[Token],
-    start: usize,
-    end: usize,
-) -> Result<Option<ReflectionField>> {
-    if start >= end {
-        return Ok(None);
-    }
-    let indices: Vec<usize> = (start..end).collect();
-    let (attributes, remaining) = split_attributes(source, tokens, &indices)?;
-    if remaining.is_empty() {
-        return Ok(None);
-    }
-    let name_index = remaining.iter().rev().copied().find(|index| {
-        let token = tokens[*index];
-        token.kind == TokenKind::Ident && !is_qualifier(token.text(source))
-    });
-    let Some(name_index) = name_index else {
-        return Ok(None);
-    };
-    let name = tokens[name_index].text(source).to_owned();
-    let type_tokens = remaining
-        .iter()
-        .filter(|index| **index < name_index)
-        .map(|index| tokens[*index].text(source).to_owned())
-        .collect::<Vec<_>>();
-    if type_tokens.is_empty() {
-        return Ok(None);
-    }
-    let mut valid = !type_tokens.iter().any(|token| token == ",");
-    let mut array = None;
-    let after: Vec<&Token> = remaining
-        .iter()
-        .filter(|index| **index > name_index)
-        .map(|index| &tokens[*index])
-        .collect();
-    if !after.is_empty() {
-        if after.len() == 3 && after[0].text(source) == "[" && after[2].text(source) == "]" {
-            match after[1].text(source).parse::<u32>() {
-                Ok(length) => array = Some(length),
-                Err(_) => valid = false,
-            }
-        } else {
-            valid = false;
-        }
-    }
-    Ok(Some(ReflectionField {
-        name,
-        type_tokens,
-        attributes,
-        array,
-        valid,
-    }))
+) -> Result<BTreeMap<String, Vec<StructField>>> {
+    let structs = collect_structs(source, tokens)?;
+    Ok(structs
+        .into_iter()
+        .map(|(name, definition)| (name, definition.fields))
+        .collect())
 }
 
 fn align_up(value: u32, alignment: u32) -> u32 {
@@ -2048,7 +2024,7 @@ pub(crate) fn msl_basic_layout(name: &str) -> Option<crate::layout::LayoutType> 
 
 pub(crate) fn msl_struct_layout(
     name: &str,
-    structs: &BTreeMap<String, Vec<ReflectionField>>,
+    structs: &BTreeMap<String, Vec<StructField>>,
     visiting: &mut BTreeSet<String>,
     depth: u32,
 ) -> Option<crate::layout::LayoutType> {
@@ -2095,7 +2071,7 @@ pub(crate) fn msl_struct_layout(
 
 pub(crate) fn msl_type_layout(
     tokens: &[String],
-    structs: &BTreeMap<String, Vec<ReflectionField>>,
+    structs: &BTreeMap<String, Vec<StructField>>,
     visiting: &mut BTreeSet<String>,
     depth: u32,
 ) -> Option<crate::layout::LayoutType> {
