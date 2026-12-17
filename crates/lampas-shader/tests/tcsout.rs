@@ -3,7 +3,7 @@ use lampas_shader::tcsout::{PatchMapping, control_slot_index, instrument_control
 use rspirv::dr::Operand;
 use rspirv::spirv::{
     AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, MemoryAccess,
-    Op,
+    Op, StorageClass,
 };
 
 const HEADER: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 200, 0];
@@ -38,6 +38,8 @@ fn mapping() -> PatchMapping {
     PatchMapping {
         span: 4,
         patch_base: 2,
+        instance_span: 4,
+        instance_input: None,
     }
 }
 
@@ -127,6 +129,91 @@ fn instrument_rejects_vertex_modules() {
             stage: "tessellation control"
         }
     ));
+}
+
+#[test]
+fn forward_instance_declares_paired_interface_locations() {
+    let words = control_module();
+    let forwarded = lampas_shader::tcsout::forward_instance(&words, 2).expect("forwarded instance");
+    assert_eq!(forwarded.location, 1, "first free control output location");
+    let loaded = load_module(&forwarded.spirv).expect("forwarded module parses");
+    let mut input_location = 0usize;
+    let mut output_location = 0usize;
+    for annotation in &loaded.annotations {
+        let [
+            Operand::IdRef(target),
+            Operand::Decoration(Decoration::Location),
+            Operand::LiteralBit32(value),
+        ] = annotation.operands.as_slice()
+        else {
+            continue;
+        };
+        let storage = loaded
+            .types_global_values
+            .iter()
+            .find(|instruction| instruction.result_id == Some(*target))
+            .and_then(|instruction| match instruction.operands.first() {
+                Some(Operand::StorageClass(storage)) => Some(*storage),
+                _ => None,
+            });
+        if *value == 2 && storage == Some(StorageClass::Input) {
+            input_location += 1;
+        }
+        if *value == 1 && storage == Some(StorageClass::Output) {
+            output_location += 1;
+        }
+    }
+    assert_eq!(input_location, 1, "forwarded input at location 2");
+    assert_eq!(output_location, 1, "forwarded output at location 1");
+    assert!(
+        !loaded.annotations.iter().any(|annotation| {
+            matches!(
+                annotation.operands.as_slice(),
+                [
+                    _,
+                    Operand::Decoration(Decoration::BuiltIn),
+                    Operand::BuiltIn(BuiltIn::InstanceIndex)
+                ]
+            )
+        }),
+        "tessellation control no longer relies on InstanceIndex"
+    );
+}
+
+#[test]
+fn instrument_control_reads_forwarded_instance_location() {
+    let mut mapping = mapping();
+    mapping.instance_input = Some(4);
+    let instrumented = instrument_control(&control_module(), &mapping, None).expect("instrumented");
+    let loaded = load_module(&instrumented.spirv).expect("instrumented module parses");
+    let located = loaded
+        .annotations
+        .iter()
+        .filter(|annotation| {
+            matches!(
+                annotation.operands.as_slice(),
+                [
+                    Operand::IdRef(_),
+                    Operand::Decoration(Decoration::Location),
+                    Operand::LiteralBit32(4)
+                ]
+            )
+        })
+        .count();
+    assert_eq!(located, 1, "forwarded instance input is read at location 4");
+    assert!(
+        !loaded.annotations.iter().any(|annotation| {
+            matches!(
+                annotation.operands.as_slice(),
+                [
+                    _,
+                    Operand::Decoration(Decoration::BuiltIn),
+                    Operand::BuiltIn(BuiltIn::InstanceIndex)
+                ]
+            )
+        }),
+        "tessellation control no longer relies on InstanceIndex"
+    );
 }
 
 #[test]

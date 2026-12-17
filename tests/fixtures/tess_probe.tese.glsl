@@ -14,5 +14,5 @@ void main() {
         + evaluation_position[2] * u * v
         + evaluation_position[3] * (1.0 - u) * v;
     gl_Position = vec4(base + vec3(gl_TessCoord.z), 1.0);
-    fragment_color = vec3(u * 0.5 + 0.25, v * 0.5 + 0.125, gl_TessCoord.z + 0.0625);
+    fragment_color = vec3(u, v, gl_TessCoord.z);
 }

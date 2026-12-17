@@ -5,10 +5,62 @@ use rspirv::spirv::{BuiltIn, Decoration, ExecutionMode, ExecutionModel, Op, Stor
 
 use crate::error::{Error, Result};
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, literal32, load_analysis_module,
+    ConstantIndex, DecorationIndex, EditModule, TypeIndex, TypeNode, literal32,
+    load_analysis_module,
 };
 
 const MAX_TYPE_DEPTH: u32 = 16;
+
+pub(crate) fn per_vertex_input_length(
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
+) -> Option<u32> {
+    types
+        .variables
+        .iter()
+        .filter(|(variable, (_, storage))| {
+            *storage == StorageClass::Input && decorations.built_in(**variable).is_none()
+        })
+        .find_map(|(_, (pointer, _))| {
+            let pointee = types.pointee(*pointer)?;
+            match types.node(pointee)? {
+                TypeNode::Array { length, .. } => constants.u32(*length),
+                _ => None,
+            }
+        })
+}
+
+pub(crate) fn free_interface_location(
+    edit: &EditModule,
+    decorations: &DecorationIndex,
+    storage: StorageClass,
+) -> Result<u32> {
+    let mut taken: Vec<u32> = edit
+        .module
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Variable)
+        .filter(|instruction| {
+            matches!(
+                instruction.operands.first(),
+                Some(Operand::StorageClass(class)) if *class == storage
+            )
+        })
+        .filter_map(|instruction| instruction.result_id)
+        .filter_map(|variable| decorations.lit(variable, Decoration::Location))
+        .collect();
+    taken.sort_unstable();
+    taken.dedup();
+    let mut candidate = 0u32;
+    while taken.contains(&candidate) {
+        candidate = candidate.checked_add(1).ok_or(Error::LayoutOverflow)?;
+    }
+    if candidate > 31 {
+        return Err(Error::GeometryNoForwardLocation);
+    }
+    Ok(candidate)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Topology {

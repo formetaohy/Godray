@@ -39,6 +39,8 @@ fn config() -> EvaluationConfig {
     EvaluationConfig {
         patch_span: 4,
         patch_base: 0,
+        instance_span: 4,
+        instance_input: None,
     }
 }
 
@@ -212,6 +214,61 @@ fn execution_modes_decode_triangles_equal_ccw() {
     assert_eq!(mode.spacing, lampas_shader::tesout::SpacingMode::Equal);
     assert!(!mode.clockwise);
     assert!(!mode.point);
+}
+
+#[test]
+fn instrument_reads_forwarded_instance_location_without_empty_composites() {
+    let mut forwarded = config();
+    forwarded.instance_input = Some(3);
+    let instrumented =
+        instrument_evaluation(&evaluation_module(), &forwarded, None).expect("instrumented");
+    let loaded = load_module(&instrumented.spirv).expect("instrumented module parses");
+    let mut location3_inputs = 0usize;
+    for variable in loaded
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Variable)
+        .filter_map(|instruction| instruction.result_id)
+    {
+        let location = loaded.annotations.iter().any(|annotation| {
+            matches!(
+                annotation.operands.as_slice(),
+                [Operand::IdRef(target), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(value)]
+                    if *target == variable && *value == 3
+            )
+        });
+        if location {
+            location3_inputs += 1;
+        }
+    }
+    assert_eq!(
+        location3_inputs, 1,
+        "forwarded instance input was declared at location 3"
+    );
+    assert!(
+        !loaded.annotations.iter().any(|annotation| {
+            matches!(
+                annotation.operands.as_slice(),
+                [
+                    _,
+                    Operand::Decoration(Decoration::BuiltIn),
+                    Operand::BuiltIn(BuiltIn::InstanceIndex)
+                ]
+            )
+        }),
+        "tessellation evaluation no longer relies on InstanceIndex"
+    );
+    for function in &loaded.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                assert!(
+                    !(instruction.class.opcode == Op::CompositeExtract
+                        && instruction.operands.len() < 2),
+                    "CompositeExtract always selects at least one component"
+                );
+            }
+        }
+    }
 }
 
 #[test]

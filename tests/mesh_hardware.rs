@@ -479,8 +479,14 @@ fn verify_tessellation(capture_path: &Path) {
     let (event, depth) = tess_draw_event(&capture, 1);
     let extraction = lampas_replay::posttes::extract_tessellation(&capture, event, depth, 1, false)
         .unwrap_or_else(|error| panic!("tessellation extraction failed: {error}"));
-    assert_eq!(extraction.control_points, 4, "four control points per patch");
-    assert_eq!(extraction.patches, 12, "four patches across three instances");
+    assert_eq!(
+        extraction.control_points, 4,
+        "four control points per patch"
+    );
+    assert_eq!(
+        extraction.patches, 12,
+        "four patches across three instances"
+    );
     assert_eq!(extraction.instances, 3, "probe draws three instances");
     let input = lampas_frame::tessgeom::TessDecodeInput {
         output: &extraction.output,
@@ -493,24 +499,27 @@ fn verify_tessellation(capture_path: &Path) {
         instances: extraction.instances,
         mode: extraction.mode,
     };
-    let geometry = lampas_frame::tessgeom::decode_tessellation(&input)
-        .expect("tessellation bytes decode");
-    assert!(
-        geometry.matched > 0,
-        "tessellation lattice keys match GPU vertices"
-    );
-    assert_eq!(
-        geometry.orphans, 0,
-        "every lattice vertex matched: matched {} of {} keys",
-        geometry.matched,
-        geometry.matched + geometry.orphans
-    );
-    assert!(
-        geometry.primitives.len() > geometry.vertices.len() / 2,
-        "tessellation exports dense primitive topology: {} primitives {} vertices",
-        geometry.primitives.len(),
-        geometry.vertices.len()
-    );
+    let geometry =
+        lampas_frame::tessgeom::decode_tessellation(&input).expect("tessellation bytes decode");
+    for patch in 0..12u32 {
+        let levels = lampas_frame::tessgeom::read_control_levels(
+            &extraction.control,
+            &extraction.control_bytes,
+            patch,
+        )
+        .unwrap_or_else(|| panic!("patch {patch} control levels decode"));
+        assert_eq!(
+            levels.outer,
+            [2.0, 2.5, 3.0, 3.5],
+            "patch {patch} outer levels are the deterministic probe constants"
+        );
+        assert_eq!(
+            levels.inner,
+            [3.0, 5.0],
+            "patch {patch} inner levels are the deterministic probe constants"
+        );
+    }
+    let stride = extraction.control.stride as usize;
     let position_index = geometry
         .columns
         .iter()
@@ -521,66 +530,116 @@ fn verify_tessellation(capture_path: &Path) {
         .iter()
         .position(|column| column.name.contains("fragment_color"))
         .expect("fragment_color column");
-    let levels_first =
-        lampas_frame::tessgeom::read_control_levels(&extraction.control, &extraction.control_bytes, 0)
-            .expect("first patch control levels decode");
-    assert_eq!(
-        levels_first.inner,
-        [3.0, 4.0],
-        "first patch inner levels come from the control shader"
-    );
-    assert_eq!(
-        levels_first.outer,
-        [2.0, 2.5, 3.0, 3.5],
-        "first patch outer levels come from invocation zero"
-    );
-    let levels_second =
-        lampas_frame::tessgeom::read_control_levels(&extraction.control, &extraction.control_bytes, 1)
-            .expect("second patch control levels decode");
-    assert_eq!(
-        levels_second.inner,
-        [4.0, 5.0],
-        "per-patch inner levels vary with the patch id"
-    );
-    let vertex_count = geometry.vertices.len();
-    let mut seen_keys = std::collections::BTreeSet::new();
-    for row in 0..vertex_count {
+    let control_positions = |patch: u32| -> [[f32; 3]; 4] {
+        let mut result = [[0.0f32; 3]; 4];
+        for (point, slot) in result.iter_mut().enumerate() {
+            let base = (patch as usize * 4 + point) * stride;
+            let end = base + 12;
+            assert!(
+                end <= extraction.control_bytes.len(),
+                "control point record in bounds patch {patch} point {point}"
+            );
+            for component in 0..3 {
+                slot[component] = f32::from_le_bytes(
+                    extraction.control_bytes[base + component * 4..base + component * 4 + 4]
+                        .try_into()
+                        .expect("four bytes"),
+                );
+            }
+        }
+        result
+    };
+    let record_count = geometry.vertices.len();
+    assert!(record_count > 0, "tessellation emits vertex records");
+    let mut key_sets: Vec<std::collections::BTreeSet<(u32, u32, u32)>> =
+        vec![std::collections::BTreeSet::new(); 12];
+    for row in 0..record_count {
         let key = geometry.vertex_key[row];
         let patch = geometry.vertex_patch[row];
-        let position = &geometry.vertices[row][position_index];
+        let (u, v, z) = key.float();
+        assert!(
+            (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) && z == 0.0,
+            "tesscoord in range for quad vertex {row} patch {patch}: ({u}, {v}, {z})"
+        );
+        key_sets[patch as usize].insert((key.x, key.y, key.z));
         let color = &geometry.vertices[row][color_index];
-        let u = key.x as f32 / 4096.0;
-        let v = key.y as f32 / 4096.0;
-        let tolerance = 1.0 / 4096.0 + 1e-4;
-        assert!(
-            (color[0] as f32 - (u * 0.5 + 0.25)).abs() <= tolerance,
-            "color u channel tracks tesscoord for vertex {row} patch {patch}: {} vs {u}",
-            color[0]
+        assert_eq!(
+            color[0] as f32, u,
+            "color red passes tesscoord u bit-exactly vertex {row} patch {patch}"
         );
-        assert!(
-            (color[1] as f32 - (v * 0.5 + 0.125)).abs() <= tolerance,
-            "color v channel tracks tesscoord for vertex {row} patch {patch}: {} vs {v}",
-            color[1]
+        assert_eq!(
+            color[1] as f32, v,
+            "color green passes tesscoord v bit-exactly vertex {row} patch {patch}"
         );
+        assert_eq!(
+            color[2] as f32, z,
+            "color blue passes tesscoord z bit-exactly vertex {row} patch {patch}"
+        );
+        let points = control_positions(patch);
+        let mut expected = [0.0f64; 3];
+        for component in 0..3 {
+            let a = points[0][component] as f64;
+            let b = points[1][component] as f64;
+            let c = points[2][component] as f64;
+            let d = points[3][component] as f64;
+            expected[component] = a * (1.0 - u as f64) * (1.0 - v as f64)
+                + b * u as f64 * (1.0 - v as f64)
+                + c * u as f64 * v as f64
+                + d * (1.0 - u as f64) * v as f64;
+        }
+        let position = &geometry.vertices[row][position_index];
         for component in 0..3 {
             assert!(
-                position[component].is_finite(),
-                "position component {component} of vertex {row} is finite"
+                (position[component] as f64 - expected[component]).abs() <= 2.0e-4,
+                "bilinear position vertex {row} patch {patch} component {component}: {} vs {}",
+                position[component],
+                expected[component]
             );
         }
-        seen_keys.insert((patch, key));
     }
-    assert_eq!(
-        seen_keys.len(),
-        vertex_count,
-        "every decoded vertex owns a distinct (patch, tesscoord) key"
+    for (patch, keys) in key_sets.iter().enumerate() {
+        assert!(!keys.is_empty(), "patch {patch} holds captured vertices");
+    }
+    for (patch, keys) in key_sets.iter().enumerate().skip(1) {
+        assert_eq!(
+            *keys, key_sets[0],
+            "patch {patch} key set repeats patch 0: identical levels yield identical vertices"
+        );
+    }
+    let reference = &key_sets[0];
+    let edge_count = |component: fn(&(u32, u32, u32)) -> u32, bits: u32| -> usize {
+        reference
+            .iter()
+            .filter(|key| component(key) == bits)
+            .count()
+    };
+    assert!(
+        edge_count(|key| key.0, 0.0f32.to_bits()) >= 3
+            && edge_count(|key| key.0, 1.0f32.to_bits()) >= 3
+            && edge_count(|key| key.1, 0.0f32.to_bits()) >= 3
+            && edge_count(|key| key.1, 1.0f32.to_bits()) >= 3,
+        "all four outer edges subdivide into multiple vertices"
     );
+    assert!(
+        geometry.primitives.len() >= record_count / 2,
+        "tessellation exports dense primitive topology: {} primitives {} vertices",
+        geometry.primitives.len(),
+        record_count
+    );
+    for primitive in &geometry.primitives {
+        for index in &primitive.vertex {
+            assert!(
+                (*index as usize) < record_count,
+                "primitive index {index} in range"
+            );
+        }
+    }
     let export = lampas_frame::tessgeom::export_mesh(&geometry, &extraction.output)
         .expect("tessellation obj export decode");
     assert_eq!(
         export.position.len(),
-        vertex_count,
-        "obj export covers every matched vertex"
+        record_count,
+        "obj export covers every captured vertex"
     );
     assert!(
         !export.primitive.is_empty(),
@@ -589,28 +648,32 @@ fn verify_tessellation(capture_path: &Path) {
     let cage = lampas_replay::cage::extract_cage(&capture, event, depth, 1, false)
         .unwrap_or_else(|error| panic!("cage extraction failed: {error}"));
     assert_eq!(cage.patches, 12, "cage covers the same twelve patches");
-    assert_eq!(
-        cage.instances, 3,
-        "cage extraction reports three instances"
-    );
-    let mut finite_points = 0u32;
-    let stride = cage.output.stride as usize;
-    for patch in 0..cage.patches as usize {
-        for point in 0..4usize {
-            let base = (patch * 4 + point) * stride;
-            let end = (base + 12).min(cage.bytes.len());
-            if end - base < 12 {
+    assert_eq!(cage.instances, 3, "cage extraction reports three instances");
+    let cage_stride = cage.output.stride as usize;
+    let mut exact_points = 0u32;
+    for patch in 0..cage.patches {
+        let probe = control_positions(patch);
+        for (point, expected) in probe.iter().enumerate() {
+            let base = (patch as usize * 4 + point) * cage_stride;
+            if base + 12 > cage.bytes.len() {
                 continue;
             }
-            let x = f32::from_le_bytes(cage.bytes[base..base + 4].try_into().expect("four bytes"));
-            if x.is_finite() && x != 0.0 {
-                finite_points += 1;
+            let matches = (0..3).all(|component| {
+                let captured = f32::from_le_bytes(
+                    cage.bytes[base + component * 4..base + component * 4 + 4]
+                        .try_into()
+                        .expect("four bytes"),
+                );
+                captured == expected[component]
+            });
+            if matches {
+                exact_points += 1;
             }
         }
     }
-    assert!(
-        finite_points >= 12,
-        "cage control output holds finite per-patch positions: {finite_points}"
+    assert_eq!(
+        exact_points, 48,
+        "cage control output matches control extraction byte-for-byte across all patches"
     );
 }
 

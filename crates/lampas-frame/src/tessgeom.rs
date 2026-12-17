@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_shader::meshout::LeafKind;
 use lampas_shader::tcsout::InstrumentedControl;
 use lampas_shader::tesout::{
     DomainMode, InstrumentedEvaluation, SpacingMode, TessMode, VERTEX_DATA_OFFSET,
-    VERTEX_KEY_OFFSET, VERTEX_PATCH_OFFSET,
+    VERTEX_KEY_OFFSET, VERTEX_PATCH_OFFSET, VERTEX_PRESENT_MARK, VERTEX_PRESENT_OFFSET,
 };
 use thiserror::Error;
 
@@ -31,13 +31,14 @@ pub struct CoordKey {
     pub z: u32,
 }
 
+pub const COORD_TOLERANCE: f32 = 2.0 / 65536.0;
+
 impl CoordKey {
     pub fn of(x: f32, y: f32, z: f32) -> CoordKey {
-        let quantize = |value: f32| -> u32 { (value * 4096.0).round().clamp(0.0, 4096.0) as u32 };
         CoordKey {
-            x: quantize(x),
-            y: quantize(y),
-            z: quantize(z),
+            x: x.to_bits(),
+            y: y.to_bits(),
+            z: z.to_bits(),
         }
     }
 
@@ -56,6 +57,20 @@ impl CoordKey {
             y: bits[1],
             z: bits[2],
         }
+    }
+
+    pub fn float(&self) -> (f32, f32, f32) {
+        (
+            f32::from_bits(self.x),
+            f32::from_bits(self.y),
+            f32::from_bits(self.z),
+        )
+    }
+
+    pub fn distance(&self, other: &CoordKey) -> f32 {
+        let (ax, ay, az) = self.float();
+        let (bx, by, bz) = other.float();
+        (ax - bx).abs() + (ay - by).abs() + (az - bz).abs()
     }
 }
 
@@ -92,11 +107,11 @@ pub fn read_control_levels(
             };
             let value = read_scalar(bytes, offset, scalar) as f32;
             match built_in {
-                MeshBuiltIn::Other(29) => {
+                MeshBuiltIn::Other(12) => {
                     let index = leaf_index_of(leaf).min(1) as usize;
                     inner[index] = value;
                 }
-                MeshBuiltIn::Other(30) => {
+                MeshBuiltIn::Other(11) => {
                     let index = leaf_index_of(leaf).min(3) as usize;
                     outer[index] = value;
                     outer_seen += 1;
@@ -152,6 +167,176 @@ fn record_u32(record: &[u8], offset: u32) -> u32 {
     u32::from_le_bytes(record[start..start + 4].try_into().expect("four bytes"))
 }
 
+fn assign_pair(
+    used: &mut [bool],
+    result: &mut [Option<usize>],
+    lattice_index: usize,
+    gpu_index: usize,
+    gpu: &[(CoordKey, usize)],
+) -> bool {
+    if used[gpu_index] || result[lattice_index].is_some() {
+        return false;
+    }
+    used[gpu_index] = true;
+    result[lattice_index] = Some(gpu[gpu_index].1);
+    true
+}
+
+fn pair_edge<F: Fn(f32, f32) -> Option<f32>>(
+    lattice: &[[f32; 2]],
+    gpu: &[(CoordKey, usize)],
+    used: &mut [bool],
+    result: &mut [Option<usize>],
+    parameter: F,
+) -> bool {
+    let mut left: Vec<(f32, usize)> = lattice
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| parameter(point[0], point[1]).map(|key| (key, index)))
+        .collect();
+    let mut right: Vec<(f32, usize)> = gpu
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (key, _))| {
+            let (u, v, _) = key.float();
+            parameter(u, v).map(|parameter| (parameter, index))
+        })
+        .collect();
+    if left.len() != right.len() {
+        return false;
+    }
+    left.sort_by(|a, b| a.0.total_cmp(&b.0));
+    right.sort_by(|a, b| a.0.total_cmp(&b.0));
+    left.iter()
+        .zip(right.iter())
+        .all(|((_, lattice_index), (_, gpu_index))| {
+            assign_pair(used, result, *lattice_index, *gpu_index, gpu)
+        })
+}
+
+fn pair_interior(
+    lattice: &[[f32; 2]],
+    gpu: &[(CoordKey, usize)],
+    used: &mut [bool],
+    result: &mut [Option<usize>],
+) -> bool {
+    let mut left: Vec<(f32, f32, usize)> = lattice
+        .iter()
+        .enumerate()
+        .filter(|(_, point)| point[0] > 0.0 && point[0] < 1.0 && point[1] > 0.0 && point[1] < 1.0)
+        .map(|(index, point)| (point[1], point[0], index))
+        .collect();
+    let mut right: Vec<(f32, f32, usize)> = gpu
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (key, _))| {
+            let (u, v, _) = key.float();
+            (u > 0.0 && u < 1.0 && v > 0.0 && v < 1.0).then_some((v, u, index))
+        })
+        .collect();
+    if left.len() != right.len() {
+        return false;
+    }
+    let order = |a: &(f32, f32, usize), b: &(f32, f32, usize)| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+    };
+    left.sort_by(order);
+    right.sort_by(order);
+    left.iter()
+        .zip(right.iter())
+        .all(|((_, _, lattice_index), (_, _, gpu_index))| {
+            assign_pair(used, result, *lattice_index, *gpu_index, gpu)
+        })
+}
+
+fn pair_sorted(
+    lattice: &[[f32; 2]],
+    gpu: &[(CoordKey, usize)],
+    barycentric: bool,
+    used: &mut [bool],
+    result: &mut [Option<usize>],
+) -> bool {
+    let mut left: Vec<((f32, f32, f32), usize)> = lattice
+        .iter()
+        .enumerate()
+        .map(|(index, point)| {
+            (
+                CoordKey::lattice(point[0], point[1], barycentric).float(),
+                index,
+            )
+        })
+        .collect();
+    let mut right: Vec<((f32, f32, f32), usize)> = gpu
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _))| (key.float(), index))
+        .collect();
+    if left.len() != right.len() {
+        return false;
+    }
+    let order = |a: &((f32, f32, f32), usize), b: &((f32, f32, f32), usize)| {
+        a.0.1
+            .total_cmp(&b.0.1)
+            .then_with(|| a.0.0.total_cmp(&b.0.0))
+            .then_with(|| a.0.2.total_cmp(&b.0.2))
+    };
+    left.sort_by(order);
+    right.sort_by(order);
+    left.iter()
+        .zip(right.iter())
+        .all(|((_, lattice_index), (_, gpu_index))| {
+            assign_pair(used, result, *lattice_index, *gpu_index, gpu)
+        })
+}
+
+fn structural_pairs(
+    lattice: &[[f32; 2]],
+    gpu: &[(CoordKey, usize)],
+    barycentric: bool,
+    quad: bool,
+) -> Option<Vec<Option<usize>>> {
+    if lattice.len() != gpu.len() || lattice.is_empty() {
+        return None;
+    }
+    let mut used = vec![false; gpu.len()];
+    let mut result = vec![None; lattice.len()];
+    if quad {
+        for (cx, cy) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let lattice_index = lattice
+                .iter()
+                .position(|point| point[0] == cx && point[1] == cy)?;
+            let gpu_index = gpu.iter().position(|(key, _)| {
+                let (u, v, _) = key.float();
+                u == cx && v == cy
+            })?;
+            if !assign_pair(&mut used, &mut result, lattice_index, gpu_index, gpu) {
+                return None;
+            }
+        }
+        let edges: [fn(f32, f32) -> Option<f32>; 4] = [
+            |u, v| (u == 0.0 && v > 0.0 && v < 1.0).then_some(v),
+            |u, v| (u == 1.0 && v > 0.0 && v < 1.0).then_some(v),
+            |u, v| (v == 0.0 && u > 0.0 && u < 1.0).then_some(u),
+            |u, v| (v == 1.0 && u > 0.0 && u < 1.0).then_some(u),
+        ];
+        for edge in edges {
+            if !pair_edge(lattice, gpu, &mut used, &mut result, edge) {
+                return None;
+            }
+        }
+        if !pair_interior(lattice, gpu, &mut used, &mut result) {
+            return None;
+        }
+        if result.iter().any(|entry| entry.is_none()) {
+            return None;
+        }
+        return Some(result);
+    }
+    pair_sorted(lattice, gpu, barycentric, &mut used, &mut result)
+        .then_some(result)
+        .filter(|result| result.iter().all(|entry| entry.is_some()))
+}
+
 pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Error> {
     let domain = match input.mode.domain {
         DomainMode::Triangle => TessDomain::Triangle,
@@ -169,10 +354,9 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
     };
     let barycentric = matches!(domain, TessDomain::Triangle);
     let record_bytes = input.output.record_bytes as usize;
-    let stride = input.output.stride as usize;
     let base = input.vertex_base as usize;
     let patch_stride = patch_vertex_stride(input.patches, input.output, input.bytes, base);
-    let mut gpu_vertices: BTreeMap<(u32, CoordKey), usize> = BTreeMap::new();
+    let mut patch_gpu: BTreeMap<u32, BTreeMap<CoordKey, usize>> = BTreeMap::new();
     let mut gpu_rows: Vec<(u32, CoordKey, Vec<Vec<f64>>)> = Vec::new();
     let region_capacity = patch_stride / record_bytes.max(1);
     for patch in 0..input.patches {
@@ -183,14 +367,14 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
                 break;
             }
             let slice = &input.bytes[record..record + record_bytes];
+            if record_u32(slice, VERTEX_PRESENT_OFFSET) != VERTEX_PRESENT_MARK {
+                continue;
+            }
             let key = [
                 record_u32(slice, VERTEX_KEY_OFFSET),
                 record_u32(slice, VERTEX_KEY_OFFSET + 4),
                 record_u32(slice, VERTEX_KEY_OFFSET + 8),
             ];
-            if key == [0, 0, 0] {
-                continue;
-            }
             let patch_tag = record_u32(slice, VERTEX_PATCH_OFFSET);
             let owner = patch_tag.min(input.patches.saturating_sub(1));
             let mut row: Vec<Vec<f64>> = Vec::new();
@@ -216,10 +400,14 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
                 }
                 row.push(components);
             }
-            let _ = stride;
             let coord_key = CoordKey::raw(key);
+            let row_index = gpu_rows.len();
             gpu_rows.push((owner, coord_key, row));
-            gpu_vertices.insert((owner, coord_key), gpu_rows.len() - 1);
+            patch_gpu
+                .entry(owner)
+                .or_default()
+                .entry(coord_key)
+                .or_insert(row_index);
         }
     }
     let mut vertices = Vec::new();
@@ -250,37 +438,47 @@ pub fn decode_tessellation(input: &TessDecodeInput) -> Result<TessGeometry, Erro
             max_level: 64.0,
         };
         let mesh = tessellate(&parameter);
-        let mut local: BTreeMap<CoordKey, u32> = BTreeMap::new();
+        let empty = BTreeMap::new();
+        let gpu_map = patch_gpu.get(&ordinal).unwrap_or(&empty);
+        let gpu_entries: Vec<(CoordKey, usize)> =
+            gpu_map.iter().map(|(key, row)| (*key, *row)).collect();
+        let mut mapping: Vec<Option<usize>> = vec![None; mesh.vertex.len()];
+        let mut used_rows: BTreeSet<usize> = BTreeSet::new();
+        let mut exact_matches = 0usize;
         for (lattice_index, point) in mesh.vertex.iter().enumerate() {
             let key = CoordKey::lattice(point[0], point[1], barycentric);
-            local.insert(key, lattice_index as u32);
+            let hit = gpu_map.get(&key).copied().or_else(|| {
+                gpu_entries
+                    .iter()
+                    .map(|(other, row)| (other.distance(&key), *row))
+                    .filter(|(distance, _)| *distance <= COORD_TOLERANCE)
+                    .min_by(|(a, _), (b, _)| a.total_cmp(b))
+                    .map(|(_, row)| row)
+            });
+            if let Some(row) = hit
+                && used_rows.insert(row)
+            {
+                mapping[lattice_index] = Some(row);
+                exact_matches += 1;
+            }
+        }
+        if exact_matches < mesh.vertex.len()
+            && let Some(paired) = structural_pairs(
+                &mesh.vertex,
+                &gpu_entries,
+                barycentric,
+                matches!(domain, TessDomain::Quad),
+            )
+        {
+            mapping = paired;
         }
         let mut remap: Vec<u32> = vec![u32::MAX; mesh.vertex.len()];
-        for (lattice_index, point) in mesh.vertex.iter().enumerate() {
-            let key = CoordKey::lattice(point[0], point[1], barycentric);
-            let hit = gpu_vertices.get(&(ordinal, key)).copied().or_else(|| {
-                gpu_vertices
-                    .range((ordinal, CoordKey::raw([0, 0, 0]))..)
-                    .take_while(|((patch, _), _)| *patch == ordinal)
-                    .min_by_key(|((_, other), _)| {
-                        let dx = other.x as i64 - key.x as i64;
-                        let dy = other.y as i64 - key.y as i64;
-                        let dz = other.z as i64 - key.z as i64;
-                        dx * dx + dy * dy + dz * dz
-                    })
-                    .filter(|((_, other), _)| {
-                        let dx = (other.x as i64 - key.x as i64).abs();
-                        let dy = (other.y as i64 - key.y as i64).abs();
-                        let dz = (other.z as i64 - key.z as i64).abs();
-                        dx + dy + dz <= 8
-                    })
-                    .map(|(_, index)| *index)
-            });
+        for (lattice_index, hit) in mapping.iter().enumerate() {
             if let Some(gpu_index) = hit {
-                let (_, _, row) = &gpu_rows[gpu_index];
+                let (_, gpu_key, row) = &gpu_rows[*gpu_index];
                 let global = vertices.len() as u32;
                 vertices.push(row.clone());
-                vertex_key.push(key);
+                vertex_key.push(*gpu_key);
                 vertex_patch.push(ordinal);
                 remap[lattice_index] = global;
                 matched += 1;

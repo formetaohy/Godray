@@ -458,9 +458,13 @@ fn emit_epilogue(
                     variable: slot.variable,
                 })?
                 .type_id;
-            let mut operands = vec![Operand::IdRef(value)];
-            operands.extend(leaf.path.iter().map(|index| Operand::LiteralBit32(*index)));
-            let extracted = emitter.append(&mut out, Op::CompositeExtract, leaf_type_id, operands);
+            let extracted = if leaf.path.is_empty() {
+                value
+            } else {
+                let mut operands = vec![Operand::IdRef(value)];
+                operands.extend(leaf.path.iter().map(|index| Operand::LiteralBit32(*index)));
+                emitter.append(&mut out, Op::CompositeExtract, leaf_type_id, operands)
+            };
             let byte_offset = u64::from(slot.offset) + u64::from(leaf.offset);
             let addr = if byte_offset == 0 {
                 vertex_addr

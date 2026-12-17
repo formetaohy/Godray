@@ -80,10 +80,13 @@ fn column_of(slot: &VertexSlot) -> VertexColumn {
         ),
         None => (0, false),
     };
+    let built_in = slot
+        .built_in
+        .or_else(|| slot.leaf.iter().find_map(|leaf| leaf.member_built_in));
     VertexColumn {
         name: slot.name.clone(),
         location: slot.location,
-        built_in: slot.built_in.map(|built_in| format!("{built_in:?}")),
+        built_in: built_in.map(|built_in| format!("{built_in:?}")),
         components,
         floating,
     }

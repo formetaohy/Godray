@@ -18,6 +18,8 @@ use crate::vsout::VertexSlot;
 pub struct PatchMapping {
     pub span: u32,
     pub patch_base: u32,
+    pub instance_span: u32,
+    pub instance_input: Option<u32>,
 }
 
 pub fn control_slot_index(
@@ -244,6 +246,93 @@ pub struct InstrumentedControl {
     pub spec_id: u32,
 }
 
+pub struct ForwardedTessInstance {
+    pub spirv: Vec<u32>,
+    pub location: u32,
+}
+
+pub fn forward_instance(words: &[u32], input_location: u32) -> Result<ForwardedTessInstance> {
+    let mut edit = EditModule::parse(words)?;
+    let entries = control_entries(&edit);
+    if entries.is_empty() {
+        return Err(Error::NoStageEntry {
+            stage: "tessellation control",
+        });
+    }
+    let output_vertices = output_vertices_of(&edit, entries[0])?;
+    let types = TypeIndex::collect(&edit.module);
+    let decorations = DecorationIndex::collect(&edit.module);
+    let constants = ConstantIndex::collect(&edit.module, &decorations);
+    let input_variable = acquire_forwarded_input(
+        &mut edit,
+        &types,
+        &decorations,
+        &constants,
+        &entries,
+        input_location,
+    )?;
+    let (output_variable, location) =
+        acquire_forwarded_output(&mut edit, &decorations, &entries, output_vertices)?;
+    let invocation_input =
+        acquire_builtin_input(&mut edit, &decorations, BuiltIn::InvocationId, &entries);
+    let mut positions = Vec::new();
+    for (function_index, function) in edit.module.functions.iter().enumerate() {
+        let Some(function_id) = function.def_id() else {
+            continue;
+        };
+        if !entries.contains(&function_id) {
+            continue;
+        }
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                if instruction.class.opcode == Op::Return {
+                    positions.push((function_index, block_index, instruction_index));
+                }
+            }
+        }
+    }
+    let mut insertions = Insertions::default();
+    for (function_index, block_index, instruction_index) in positions {
+        let mut emitter = Emitter { edit: &mut edit };
+        let mut out = Vec::new();
+        let uint = emitter.edit.type_int(32, false);
+        let invocation = emitter.append(
+            &mut out,
+            Op::Load,
+            uint,
+            vec![Operand::IdRef(invocation_input)],
+        );
+        let zero = emitter.edit.constant_u32(0);
+        let input_element_type = emitter.edit.type_pointer(StorageClass::Input, uint);
+        let source = emitter.append(
+            &mut out,
+            Op::AccessChain,
+            input_element_type,
+            vec![Operand::IdRef(input_variable), Operand::IdRef(zero)],
+        );
+        let instance = emitter.append(&mut out, Op::Load, uint, vec![Operand::IdRef(source)]);
+        let output_element_type = emitter.edit.type_pointer(StorageClass::Output, uint);
+        let target = emitter.append(
+            &mut out,
+            Op::AccessChain,
+            output_element_type,
+            vec![Operand::IdRef(output_variable), Operand::IdRef(invocation)],
+        );
+        out.push(inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(target), Operand::IdRef(instance)],
+        ));
+        insertions.before(function_index, block_index, instruction_index, out);
+    }
+    apply_insertions(&mut edit.module, insertions);
+    Ok(ForwardedTessInstance {
+        spirv: edit.assemble(),
+        location,
+    })
+}
+
 pub fn analyze_output_vertices(words: &[u32]) -> Result<u32> {
     let edit = EditModule::parse(words)?;
     let entries = control_entries(&edit);
@@ -362,6 +451,17 @@ pub fn instrument_control(
         acquire_builtin_input(&mut edit, &decorations, BuiltIn::InvocationId, &entries);
     let primitive_input =
         acquire_builtin_input(&mut edit, &decorations, BuiltIn::PrimitiveId, &entries);
+    let instance_input = match mapping.instance_input {
+        Some(location) => Some(acquire_forwarded_input(
+            &mut edit,
+            &types,
+            &decorations,
+            &constants,
+            &entries,
+            location,
+        )?),
+        None => None,
+    };
     let slots: Vec<VertexSlot> = collected.iter().map(|entry| entry.slot.clone()).collect();
     let mut positions = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
@@ -386,8 +486,10 @@ pub fn instrument_control(
             &types,
             invocation_input,
             primitive_input,
+            instance_input,
             base_addr,
             mapping.patch_base,
+            mapping.instance_span,
             output_vertices,
             stride,
             &collected,
@@ -405,14 +507,66 @@ pub fn instrument_control(
     })
 }
 
+fn acquire_forwarded_input(
+    edit: &mut EditModule,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
+    entries: &[Word],
+    location: u32,
+) -> Result<Word> {
+    let uint = edit.type_int(32, false);
+    let length =
+        crate::interface::per_vertex_input_length(types, decorations, constants).unwrap_or(32);
+    let length_constant = edit.constant_u32(length);
+    let array = edit.type_array(uint, length_constant);
+    let pointer = edit.type_pointer(StorageClass::Input, array);
+    let variable = edit.add_global_variable(pointer, StorageClass::Input);
+    edit.add_decoration(
+        variable,
+        Decoration::Location,
+        vec![Operand::LiteralBit32(location)],
+    );
+    for entry in entries {
+        edit.append_entry_point_interface(*entry, variable);
+    }
+    Ok(variable)
+}
+
+fn acquire_forwarded_output(
+    edit: &mut EditModule,
+    decorations: &DecorationIndex,
+    entries: &[Word],
+    output_vertices: u32,
+) -> Result<(Word, u32)> {
+    let location =
+        crate::interface::free_interface_location(edit, decorations, StorageClass::Output)?;
+    let uint = edit.type_int(32, false);
+    let length = edit.constant_u32(output_vertices.max(1));
+    let array = edit.type_array(uint, length);
+    let pointer = edit.type_pointer(StorageClass::Output, array);
+    let variable = edit.add_global_variable(pointer, StorageClass::Output);
+    edit.add_decoration(
+        variable,
+        Decoration::Location,
+        vec![Operand::LiteralBit32(location)],
+    );
+    for entry in entries {
+        edit.append_entry_point_interface(*entry, variable);
+    }
+    Ok((variable, location))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_control_epilogue(
     edit: &mut EditModule,
     types: &TypeIndex,
     invocation_input: Word,
     primitive_input: Word,
+    instance_input: Option<Word>,
     base_addr: Word,
     patch_base: u32,
+    instance_span: u32,
     output_vertices: u32,
     stride: u32,
     collected: &[ControlVariable],
@@ -434,12 +588,39 @@ fn emit_control_epilogue(
         uint,
         vec![Operand::IdRef(primitive_input)],
     );
+    let instance32 = match instance_input {
+        Some(variable) => {
+            let zero = emitter.edit.constant_u32(0);
+            let pointer_type = emitter.edit.type_pointer(StorageClass::Input, uint);
+            let slot = emitter.append(
+                &mut out,
+                Op::AccessChain,
+                pointer_type,
+                vec![Operand::IdRef(variable), Operand::IdRef(zero)],
+            );
+            emitter.append(&mut out, Op::Load, uint, vec![Operand::IdRef(slot)])
+        }
+        None => emitter.edit.constant_u32(0),
+    };
+    let instance_span32 = emitter.edit.constant_u32(instance_span.max(1));
+    let spread32 = emitter.append(
+        &mut out,
+        Op::IMul,
+        uint,
+        vec![Operand::IdRef(instance32), Operand::IdRef(instance_span32)],
+    );
+    let global32 = emitter.append(
+        &mut out,
+        Op::IAdd,
+        uint,
+        vec![Operand::IdRef(spread32), Operand::IdRef(primitive32)],
+    );
     let patch_base32 = emitter.edit.constant_u32(patch_base);
     let rel_patch32 = emitter.append(
         &mut out,
         Op::ISub,
         uint,
-        vec![Operand::IdRef(primitive32), Operand::IdRef(patch_base32)],
+        vec![Operand::IdRef(global32), Operand::IdRef(patch_base32)],
     );
     let vertices32 = emitter.edit.constant_u32(output_vertices.max(1));
     let scaled32 = emitter.append(
@@ -498,9 +679,13 @@ fn emit_control_epilogue(
                 .ok_or(Error::UnmirrorableStore {
                     variable: entry.slot.variable,
                 })?;
-            let mut operands = vec![Operand::IdRef(value)];
-            operands.extend(leaf.path.iter().map(|index| Operand::LiteralBit32(*index)));
-            let extracted = emitter.append(&mut out, Op::CompositeExtract, leaf_type_id, operands);
+            let extracted = if leaf.path.is_empty() {
+                value
+            } else {
+                let mut operands = vec![Operand::IdRef(value)];
+                operands.extend(leaf.path.iter().map(|index| Operand::LiteralBit32(*index)));
+                emitter.append(&mut out, Op::CompositeExtract, leaf_type_id, operands)
+            };
             let byte_offset = u64::from(entry.slot.offset) + u64::from(leaf.offset);
             let addr = if byte_offset == 0 {
                 control_addr

@@ -551,7 +551,10 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
         let values: &[u32] = if mode == "indirect_zero" {
             &[2, 1, 1, 0, 0, 0, 1, 1, 1]
         } else if alternating {
-            &[1, 1, 1, 0, 0, 0, 0, 0, 0]
+            &[
+                1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 2, 1, 1, 0, 0, 0, 0, 0, 0,
+            ]
         } else {
             &[2, 1, 1, 1, 1, 1]
         };
@@ -623,7 +626,6 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     } else {
         None
     };
-    let mut iteration = 0u32;
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
         .map(|_| {
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
@@ -684,26 +686,25 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootSignature(&root);
             match &indirect {
-                Some((buffer, count_buffer, signature, mapped, alternating)) => {
-                    if *alternating {
-                        let first = if iteration.is_multiple_of(2) {
-                            [1u32, 1, 1]
-                        } else {
-                            [2, 1, 1]
-                        };
-                        std::ptr::copy_nonoverlapping(
-                            first.as_ptr().cast::<u8>(),
-                            (*mapped).cast::<u8>(),
-                            12,
-                        );
-                        iteration += 1;
-                    }
+                Some((buffer, count_buffer, signature, _, alternating)) => {
                     let stride = if *alternating || mode == "indirect_zero" {
                         3
                     } else {
                         2
                     };
-                    list.ExecuteIndirect(signature, stride, buffer, 0, count_buffer.as_ref(), 0);
+                    let argument_offset = if *alternating {
+                        u64::from(index) * 128
+                    } else {
+                        0
+                    };
+                    list.ExecuteIndirect(
+                        signature,
+                        stride,
+                        buffer,
+                        argument_offset,
+                        count_buffer.as_ref(),
+                        0,
+                    );
                 }
                 None => {
                     list6.DispatchMesh(2, 1, 1);

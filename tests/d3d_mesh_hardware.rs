@@ -209,12 +209,21 @@ fn dispatch_mesh_event(capture: &lampas_direct3d::file::Capture, frame: u32) -> 
     panic!("the capture holds no DispatchMesh event");
 }
 
+fn first_frame(capture: &lampas_direct3d::file::Capture) -> u32 {
+    capture
+        .frame_indices()
+        .into_iter()
+        .next()
+        .expect("the capture holds at least one frame")
+}
+
 fn verify_direct(registry: &Path, capture_path: &Path, directory: &Path) {
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let event = dispatch_mesh_event(&capture, 1);
-    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+    let frame = first_frame(&capture);
+    let event = dispatch_mesh_event(&capture, frame);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, frame, event, true)
         .unwrap_or_else(|error| panic!("mesh shader extraction failed: {error}"));
     assert_eq!(extraction.meshlets, 2, "two meshlets were dispatched");
     let layout = &extraction.plan.mesh_instrumented.layout;
@@ -314,8 +323,9 @@ fn verify_task(_registry: &Path, capture_path: &Path, _directory: &Path) {
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let event = dispatch_mesh_event(&capture, 1);
-    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+    let frame = first_frame(&capture);
+    let event = dispatch_mesh_event(&capture, frame);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, frame, event, true)
         .unwrap_or_else(|error| panic!("task mesh extraction failed: {error}"));
     assert!(
         extraction.plan.has_task,
@@ -350,8 +360,9 @@ fn verify_indirect(registry: &Path, capture_path: &Path, directory: &Path) {
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let event = execute_indirect_event(&capture, 1);
-    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+    let frame = first_frame(&capture);
+    let event = execute_indirect_event(&capture, frame);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, frame, event, true)
         .unwrap_or_else(|error| panic!("indirect mesh extraction failed: {error}"));
     assert!(extraction.plan.indirect, "indirect dispatch is indirect");
     assert_eq!(
@@ -558,8 +569,9 @@ fn verify_indirect_task(_registry: &Path, capture_path: &Path, _directory: &Path
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let event = execute_indirect_event(&capture, 1);
-    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+    let frame = first_frame(&capture);
+    let event = execute_indirect_event(&capture, frame);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, frame, event, true)
         .unwrap_or_else(|error| panic!("indirect task mesh extraction failed: {error}"));
     assert!(extraction.plan.has_task, "the pipeline has a task shader");
     assert!(extraction.plan.indirect, "the dispatch is indirect");
@@ -591,8 +603,9 @@ fn verify_indirect_count(registry: &Path, capture_path: &Path, directory: &Path)
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let event = execute_indirect_event(&capture, 1);
-    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+    let frame = first_frame(&capture);
+    let event = execute_indirect_event(&capture, frame);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, frame, event, true)
         .unwrap_or_else(|error| panic!("indirect count mesh extraction failed: {error}"));
     assert!(extraction.plan.indirect, "the dispatch is indirect");
     assert_eq!(
@@ -706,8 +719,9 @@ fn verify_indirect_zero(_registry: &Path, capture_path: &Path, _directory: &Path
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let event = execute_indirect_event(&capture, 1);
-    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+    let frame = first_frame(&capture);
+    let event = execute_indirect_event(&capture, frame);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, frame, event, true)
         .unwrap_or_else(|error| panic!("indirect zero mesh extraction failed: {error}"));
     assert!(extraction.plan.indirect, "the dispatch is indirect");
     assert_eq!(
@@ -775,15 +789,20 @@ fn meshlets_for_frame(capture_path: &Path, frame: u32) -> u64 {
 }
 
 fn verify_indirect_frames(_registry: &Path, capture_path: &Path, _directory: &Path) {
+    let capture =
+        lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
+            .unwrap_or_else(|error| panic!("capture load: {error}"));
+    let frames = capture.frame_indices();
+    assert!(frames.len() >= 2, "the capture holds two frames");
     let mut totals = [
-        meshlets_for_frame(capture_path, 1),
-        meshlets_for_frame(capture_path, 2),
+        meshlets_for_frame(capture_path, frames[0]),
+        meshlets_for_frame(capture_path, frames[1]),
     ];
     totals.sort_unstable();
     assert_eq!(
         totals,
         [1, 2],
-        "the argument buffer alternates per probe frame: one capture frame dispatches one meshlet, the other two"
+        "back buffer parity selects distinct argument blocks: one capture frame dispatches one meshlet, the other two"
     );
 }
 
@@ -796,7 +815,8 @@ fn verify_foreign_bypass(capture_path: &Path) {
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
             .unwrap_or_else(|error| panic!("capture load: {error}"));
-    let entry = capture.frames.get(&1).expect("frame one exists");
+    let frame = first_frame(&capture);
+    let entry = capture.frames.get(&frame).expect("frame one exists");
     assert!(
         !entry.submissions.is_empty(),
         "default capture of a swapchain application holds submissions"

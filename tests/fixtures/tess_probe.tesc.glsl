@@ -11,11 +11,12 @@ void main() {
     float invocation = float(gl_InvocationID);
     evaluation_position[gl_InvocationID] =
         control_position[gl_InvocationID] + vec3(patch_id * 0.125, invocation * 0.0625, 0.25);
-    float outer = 2.0 + invocation + patch_id;
-    gl_TessLevelOuter[0] = outer;
-    gl_TessLevelOuter[1] = outer + 0.5;
-    gl_TessLevelOuter[2] = outer + 1.0;
-    gl_TessLevelOuter[3] = outer + 1.5;
-    gl_TessLevelInner[0] = 3.0 + patch_id;
-    gl_TessLevelInner[1] = 4.0 + patch_id;
+    if (gl_InvocationID == 0) {
+        gl_TessLevelOuter[0] = 2.0;
+        gl_TessLevelOuter[1] = 2.5;
+        gl_TessLevelOuter[2] = 3.0;
+        gl_TessLevelOuter[3] = 3.5;
+        gl_TessLevelInner[0] = 3.0;
+        gl_TessLevelInner[1] = 5.0;
+    }
 }

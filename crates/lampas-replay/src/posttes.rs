@@ -9,6 +9,7 @@ use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
 use crate::replay::{Boundary, Options};
 
+const STAGE_VERTEX: u32 = lampas_shader::ShaderStage::Vertex.vulkan_flag();
 const STAGE_TESSELLATION_CONTROL: u32 =
     lampas_shader::ShaderStage::TessellationControl.vulkan_flag();
 const STAGE_TESSELLATION_EVALUATION: u32 =
@@ -32,6 +33,8 @@ pub struct TessExtraction {
 
 struct TessPlan {
     pipeline: ObjectId,
+    vertex_module: ObjectId,
+    vertex_stage: u32,
     control_module: ObjectId,
     control_stage: u32,
     evaluation_module: ObjectId,
@@ -78,6 +81,13 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
             "tessellation export of pipelines with a geometry shader".to_owned(),
         ));
     }
+    let vertex = graphics
+        .stages
+        .iter()
+        .find(|stage| stage.stage == STAGE_VERTEX)
+        .ok_or_else(|| {
+            Error::UnsupportedCapture("tessellation export found no vertex shader stage".to_owned())
+        })?;
     let control = graphics
         .stages
         .iter()
@@ -166,6 +176,8 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
     }
     Ok(TessPlan {
         pipeline,
+        vertex_module: vertex.module,
+        vertex_stage: vertex.stage,
         control_module: control.module,
         control_stage: control.stage,
         evaluation_module: evaluation.module,
@@ -259,17 +271,48 @@ pub fn extract_tessellation(
         ));
     }
     let points = u64::from(plan.control_points);
-    let mut patches = 0u64;
-    let mut instances = 0u32;
+    let mut layout: Option<(u32, u32)> = None;
+    let mut per_instance = 0u64;
     for sub in &subs {
         let elements = if sub.indexed {
             u64::from(sub.index_count)
         } else {
             u64::from(sub.vertex_count)
         };
-        patches += elements / points * u64::from(sub.instance_count.max(1));
-        instances = instances.max(sub.instance_count.max(1));
+        if elements % points != 0 {
+            return Err(Error::UnsupportedCapture(
+                "tessellation export found a partial patch in the draw".to_owned(),
+            ));
+        }
+        let sub_instances = sub.instance_count.max(1);
+        match layout {
+            Some((first_instance, instances))
+                if first_instance != sub.first_instance || instances != sub_instances =>
+            {
+                return Err(Error::UnsupportedCapture(
+                    "tessellation export requires uniform instance ranges across sub-draws"
+                        .to_owned(),
+                ));
+            }
+            Some(_) => {}
+            None => layout = Some((sub.first_instance, sub_instances)),
+        }
+        per_instance = per_instance.checked_add(elements / points).ok_or_else(|| {
+            Error::UnsupportedCapture(
+                "tessellation export patch count exceeds memory bounds".to_owned(),
+            )
+        })?;
     }
+    let (instance_base, instances) = layout.ok_or_else(|| {
+        Error::UnsupportedCapture("tessellation export found no draw to capture".to_owned())
+    })?;
+    let patches = per_instance
+        .checked_mul(u64::from(instances))
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(
+                "tessellation export patch count exceeds memory bounds".to_owned(),
+            )
+        })?;
     if patches == 0 {
         return Err(Error::UnsupportedCapture(
             "tessellation export found no complete patch in the draw".to_owned(),
@@ -281,10 +324,29 @@ pub fn extract_tessellation(
         ));
     }
     let patches = patches as u32;
+    let needs_forwarding = instances > 1 || instance_base != 0;
+    let mut vertex_forward = None;
+    if needs_forwarding {
+        let vertex_code = shader_code(capture, plan.vertex_module)?;
+        let forwarded = lampas_shader::gsout::forward_instance(&vertex_code, instance_base)
+            .map_err(|error| {
+                Error::UnsupportedCapture(format!("instance forwarding instrumentation: {error}"))
+            })?
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "tessellation export found no vertex stage to forward the instance index"
+                        .to_owned(),
+                )
+            })?;
+        vertex_forward = Some(forwarded);
+    }
+    let instance_location = vertex_forward.as_ref().map(|forwarded| forwarded.location);
     let control_code = shader_code(capture, plan.control_module)?;
     let mapping = lampas_shader::tcsout::PatchMapping {
         span: patches,
         patch_base: 0,
+        instance_span: patches / instances.max(1),
+        instance_input: instance_location,
     };
     let control = lampas_shader::tcsout::instrument_control(&control_code, &mapping, None)
         .map_err(|error| Error::UnsupportedCapture(format!("control instrumentation: {error}")))?;
@@ -294,16 +356,29 @@ pub fn extract_tessellation(
         .ok_or_else(|| {
             Error::UnsupportedCapture("tessellation control size overflow".to_owned())
         })?;
-    let control_instrumentation = Instrumentation {
-        modules: vec![InstrumentedModule {
+    let mut control_modules = Vec::new();
+    if let Some(forwarded) = &vertex_forward {
+        control_modules.push(InstrumentedModule {
             pipeline: plan.pipeline,
             destination: plan.pipeline,
-            stage: plan.control_stage,
-            module: ObjectId::from_raw(0x7fff_3000 + plan.pipeline.raw()),
-            original: plan.control_module,
-            spirv: control.spirv.clone(),
-            spec_id: control.spec_id,
-        }],
+            stage: plan.vertex_stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
+            original: plan.vertex_module,
+            spirv: forwarded.spirv.clone(),
+            spec_id: 0,
+        });
+    }
+    control_modules.push(InstrumentedModule {
+        pipeline: plan.pipeline,
+        destination: plan.pipeline,
+        stage: plan.control_stage,
+        module: ObjectId::from_raw(0x7fff_3000 + plan.pipeline.raw()),
+        original: plan.control_module,
+        spirv: control.spirv.clone(),
+        spec_id: control.spec_id,
+    });
+    let control_instrumentation = Instrumentation {
+        modules: control_modules,
         size: control_size.max(1),
         mesh_output: None,
         task_output: None,
@@ -315,11 +390,23 @@ pub fn extract_tessellation(
     let control_bytes =
         crate::replay::execute_instrumented(capture, &options(), &control_instrumentation, None)?;
     let evaluation_code = shader_code(capture, plan.evaluation_module)?;
+    let evaluation_forward = match instance_location {
+        Some(location) => Some(
+            lampas_shader::tcsout::forward_instance(&control_code, location).map_err(|error| {
+                Error::UnsupportedCapture(format!(
+                    "tessellation control instance forwarding: {error}"
+                ))
+            })?,
+        ),
+        None => None,
+    };
     let mode = lampas_shader::tesout::execution_modes(&evaluation_code)
         .map_err(|error| Error::UnsupportedCapture(format!("tessellation modes: {error}")))?;
     let config = lampas_shader::tesout::EvaluationConfig {
         patch_span: patches,
         patch_base: 0,
+        instance_span: patches / instances.max(1),
+        instance_input: evaluation_forward.as_ref().map(|forward| forward.location),
     };
     let output = lampas_shader::tesout::instrument_evaluation(&evaluation_code, &config, None)
         .map_err(|error| {
@@ -367,16 +454,40 @@ pub fn extract_tessellation(
         prefill[slot + 4..slot + 8].copy_from_slice(&base.to_le_bytes());
         prefill[slot + 8..slot + 12].copy_from_slice(&capacity.to_le_bytes());
     }
-    let evaluation_instrumentation = Instrumentation {
-        modules: vec![InstrumentedModule {
+    let mut evaluation_modules = Vec::new();
+    if let Some(forwarded) = &vertex_forward {
+        evaluation_modules.push(InstrumentedModule {
             pipeline: plan.pipeline,
             destination: plan.pipeline,
-            stage: plan.evaluation_stage,
-            module: ObjectId::from_raw(0x7fff_5000 + plan.pipeline.raw()),
-            original: plan.evaluation_module,
-            spirv: output.spirv.clone(),
-            spec_id: output.spec_id,
-        }],
+            stage: plan.vertex_stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
+            original: plan.vertex_module,
+            spirv: forwarded.spirv.clone(),
+            spec_id: 0,
+        });
+    }
+    if let Some(forward) = &evaluation_forward {
+        evaluation_modules.push(InstrumentedModule {
+            pipeline: plan.pipeline,
+            destination: plan.pipeline,
+            stage: plan.control_stage,
+            module: ObjectId::from_raw(0x7fff_4000 + plan.pipeline.raw()),
+            original: plan.control_module,
+            spirv: forward.spirv.clone(),
+            spec_id: 0,
+        });
+    }
+    evaluation_modules.push(InstrumentedModule {
+        pipeline: plan.pipeline,
+        destination: plan.pipeline,
+        stage: plan.evaluation_stage,
+        module: ObjectId::from_raw(0x7fff_5000 + plan.pipeline.raw()),
+        original: plan.evaluation_module,
+        spirv: output.spirv.clone(),
+        spec_id: output.spec_id,
+    });
+    let evaluation_instrumentation = Instrumentation {
+        modules: evaluation_modules,
         size,
         mesh_output: None,
         task_output: None,

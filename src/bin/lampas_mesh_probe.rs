@@ -382,8 +382,8 @@ fn run(mode: &str, shader_path: &std::path::Path) -> Result<(), String> {
             .topology(vk::PrimitiveTopology::PATCH_LIST)
             .primitive_restart_enable(false);
     }
-    let tessellation_state = vk::PipelineTessellationStateCreateInfo::default()
-        .patch_control_points(4);
+    let tessellation_state =
+        vk::PipelineTessellationStateCreateInfo::default().patch_control_points(4);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);

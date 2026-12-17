@@ -14,9 +14,10 @@ use crate::rewrite::{
 };
 use crate::vsout::VertexSlot;
 
-pub const COORD_KEY_SCALE: f32 = 4096.0;
 pub const VERTEX_KEY_OFFSET: u32 = 0;
 pub const VERTEX_PATCH_OFFSET: u32 = 12;
+pub const VERTEX_PRESENT_OFFSET: u32 = 16;
+pub const VERTEX_PRESENT_MARK: u32 = 0x74c0_0bad;
 pub const VERTEX_DATA_OFFSET: u32 = 32;
 
 pub const TABLE_HEADER_BYTES: u64 = 16;
@@ -31,6 +32,8 @@ pub const TABLE_CURSOR_OFFSET: u64 = 12;
 pub struct EvaluationConfig {
     pub patch_span: u32,
     pub patch_base: u32,
+    pub instance_span: u32,
+    pub instance_input: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -366,16 +369,25 @@ pub fn instrument_evaluation(
         &entries,
         float3,
     );
-    let primitive_input = {
-        let uint = edit.type_int(32, false);
-        acquire_input(
+    let uint32 = edit.type_int(32, false);
+    let primitive_input = acquire_input(
+        &mut edit,
+        &types,
+        &decorations,
+        BuiltIn::PrimitiveId,
+        &entries,
+        uint32,
+    );
+    let instance_input = match config.instance_input {
+        Some(location) => Some(acquire_forwarded_input(
             &mut edit,
             &types,
             &decorations,
-            BuiltIn::PrimitiveId,
+            &constants,
             &entries,
-            uint,
-        )
+            location,
+        )?),
+        None => None,
     };
     let mut positions = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
@@ -403,6 +415,7 @@ pub fn instrument_evaluation(
             base_addr,
             coord_input,
             primitive_input,
+            instance_input,
             config,
             record_bytes,
         )?;
@@ -418,6 +431,32 @@ pub fn instrument_evaluation(
     })
 }
 
+fn acquire_forwarded_input(
+    edit: &mut EditModule,
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    constants: &ConstantIndex,
+    entries: &[Word],
+    location: u32,
+) -> Result<Word> {
+    let uint = edit.type_int(32, false);
+    let length =
+        crate::interface::per_vertex_input_length(types, decorations, constants).unwrap_or(32);
+    let length_constant = edit.constant_u32(length);
+    let array = edit.type_array(uint, length_constant);
+    let pointer = edit.type_pointer(StorageClass::Input, array);
+    let variable = edit.add_global_variable(pointer, StorageClass::Input);
+    edit.add_decoration(
+        variable,
+        Decoration::Location,
+        vec![Operand::LiteralBit32(location)],
+    );
+    for entry in entries {
+        edit.append_entry_point_interface(*entry, variable);
+    }
+    Ok(variable)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_evaluation_epilogue(
     edit: &mut EditModule,
@@ -427,6 +466,7 @@ fn emit_evaluation_epilogue(
     base_addr: Word,
     coord_input: Word,
     primitive_input: Word,
+    instance_input: Option<Word>,
     config: &EvaluationConfig,
     record_bytes: u32,
 ) -> Result<Vec<Instruction>> {
@@ -441,12 +481,39 @@ fn emit_evaluation_epilogue(
         uint,
         vec![Operand::IdRef(primitive_input)],
     );
+    let instance = match instance_input {
+        Some(variable) => {
+            let zero = emitter.c32(0);
+            let pointer_type = emitter.edit.type_pointer(StorageClass::Input, uint);
+            let slot = emitter.append(
+                &mut out,
+                Op::AccessChain,
+                pointer_type,
+                vec![Operand::IdRef(variable), Operand::IdRef(zero)],
+            );
+            emitter.append(&mut out, Op::Load, uint, vec![Operand::IdRef(slot)])
+        }
+        None => emitter.c32(0),
+    };
+    let instance_span32 = emitter.c32(config.instance_span.max(1));
+    let spread_instance = emitter.append(
+        &mut out,
+        Op::IMul,
+        uint,
+        vec![Operand::IdRef(instance), Operand::IdRef(instance_span32)],
+    );
+    let global_patch = emitter.append(
+        &mut out,
+        Op::IAdd,
+        uint,
+        vec![Operand::IdRef(spread_instance), Operand::IdRef(patch)],
+    );
     let patch_base32 = emitter.c32(config.patch_base);
     let rel_patch = emitter.append(
         &mut out,
         Op::ISub,
         uint,
-        vec![Operand::IdRef(patch), Operand::IdRef(patch_base32)],
+        vec![Operand::IdRef(global_patch), Operand::IdRef(patch_base32)],
     );
     let knuth = emitter.c32(2654435761);
     let spread = emitter.append(
@@ -664,8 +731,6 @@ fn emit_evaluation_epilogue(
             vec![Operand::IdRef(coord_input)],
         )
     };
-    let scale = emitter.edit.constant_f32(COORD_KEY_SCALE);
-    let half = emitter.edit.constant_f32(0.5);
     let mut key_components = Vec::new();
     for component in 0..3 {
         let value = emitter.append(
@@ -674,34 +739,21 @@ fn emit_evaluation_epilogue(
             float,
             vec![Operand::IdRef(coord), Operand::LiteralBit32(component)],
         );
-        let scaled_coord = emitter.append(
-            &mut out,
-            Op::FMul,
-            float,
-            vec![Operand::IdRef(value), Operand::IdRef(scale)],
-        );
-        let biased = emitter.append(
-            &mut out,
-            Op::FAdd,
-            float,
-            vec![Operand::IdRef(scaled_coord), Operand::IdRef(half)],
-        );
-        let quantized = emitter.append(
-            &mut out,
-            Op::ConvertFToU,
-            uint,
-            vec![Operand::IdRef(biased)],
-        );
-        key_components.push(quantized);
+        let bits = emitter.append(&mut out, Op::Bitcast, uint, vec![Operand::IdRef(value)]);
+        key_components.push(bits);
     }
-    for (index, quantized) in key_components.iter().enumerate() {
+    for (index, bits) in key_components.iter().enumerate() {
         let byte = emitter.c64(u64::from(VERTEX_KEY_OFFSET) + index as u64 * 4);
         let address = emitter.iadd_u64(&mut out, vertex_addr, byte);
-        emitter.store_u32(&mut out, address, *quantized);
+        emitter.store_u32(&mut out, address, *bits);
     }
     let patch_meta = emitter.c64(u64::from(VERTEX_PATCH_OFFSET));
     let patch_addr = emitter.iadd_u64(&mut out, vertex_addr, patch_meta);
     emitter.store_u32(&mut out, patch_addr, rel_patch);
+    let mark_meta = emitter.c64(u64::from(VERTEX_PRESENT_OFFSET));
+    let mark_addr = emitter.iadd_u64(&mut out, vertex_addr, mark_meta);
+    let mark = emitter.c32(VERTEX_PRESENT_MARK);
+    emitter.store_u32(&mut out, mark_addr, mark);
     for slot in slots {
         let Some(variable_type) = types
             .variables
@@ -725,9 +777,13 @@ fn emit_evaluation_epilogue(
                 .ok_or(Error::UnmirrorableStore {
                     variable: slot.variable,
                 })?;
-            let mut operands = vec![Operand::IdRef(value)];
-            operands.extend(leaf.path.iter().map(|index| Operand::LiteralBit32(*index)));
-            let extracted = emitter.append(&mut out, Op::CompositeExtract, leaf_type, operands);
+            let extracted = if leaf.path.is_empty() {
+                value
+            } else {
+                let mut operands = vec![Operand::IdRef(value)];
+                operands.extend(leaf.path.iter().map(|index| Operand::LiteralBit32(*index)));
+                emitter.append(&mut out, Op::CompositeExtract, leaf_type, operands)
+            };
             let byte_offset =
                 u64::from(VERTEX_DATA_OFFSET) + u64::from(slot.offset) + u64::from(leaf.offset);
             let constant = emitter.c64(byte_offset);

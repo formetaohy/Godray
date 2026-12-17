@@ -19,6 +19,8 @@ pub struct CageExtraction {
 
 struct CagePlan {
     pipeline: ObjectId,
+    vertex_module: ObjectId,
+    vertex_stage: u32,
     stage_module: ObjectId,
     stage: u32,
     patch_control_points: u32,
@@ -46,6 +48,14 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<CagePlan, Error> {
         return Err(Error::MissingObject(pipeline.raw()));
     };
     let control_flag = lampas_shader::ShaderStage::TessellationControl.vulkan_flag();
+    let vertex_flag = lampas_shader::ShaderStage::Vertex.vulkan_flag();
+    let vertex = graphics
+        .stages
+        .iter()
+        .find(|stage| stage.stage == vertex_flag)
+        .ok_or_else(|| {
+            Error::UnsupportedCapture("control cage export found no vertex shader stage".to_owned())
+        })?;
     let stage = graphics
         .stages
         .iter()
@@ -128,6 +138,8 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<CagePlan, Error> {
     }
     Ok(CagePlan {
         pipeline,
+        vertex_module: vertex.module,
+        vertex_stage: vertex.stage,
         stage_module: stage.module,
         stage: stage.stage,
         patch_control_points,
@@ -205,17 +217,48 @@ pub fn extract_cage(
         ));
     }
     let points = u64::from(plan.patch_control_points);
-    let mut patches = 0u64;
-    let mut instances = 0u32;
+    let mut layout: Option<(u32, u32)> = None;
+    let mut per_instance = 0u64;
     for sub in &subs {
         let elements = if sub.indexed {
             u64::from(sub.index_count)
         } else {
             u64::from(sub.vertex_count)
         };
-        patches += elements / points * u64::from(sub.instance_count.max(1));
-        instances = instances.max(sub.instance_count.max(1));
+        if elements % points != 0 {
+            return Err(Error::UnsupportedCapture(
+                "control cage export found a partial patch in the draw".to_owned(),
+            ));
+        }
+        let sub_instances = sub.instance_count.max(1);
+        match layout {
+            Some((first_instance, instances))
+                if first_instance != sub.first_instance || instances != sub_instances =>
+            {
+                return Err(Error::UnsupportedCapture(
+                    "control cage export requires uniform instance ranges across sub-draws"
+                        .to_owned(),
+                ));
+            }
+            Some(_) => {}
+            None => layout = Some((sub.first_instance, sub_instances)),
+        }
+        per_instance = per_instance.checked_add(elements / points).ok_or_else(|| {
+            Error::UnsupportedCapture(
+                "control cage export patch count exceeds memory bounds".to_owned(),
+            )
+        })?;
     }
+    let (instance_base, instances) = layout.ok_or_else(|| {
+        Error::UnsupportedCapture("control cage export found no draw to capture".to_owned())
+    })?;
+    let patches = per_instance
+        .checked_mul(u64::from(instances))
+        .ok_or_else(|| {
+            Error::UnsupportedCapture(
+                "control cage export patch count exceeds memory bounds".to_owned(),
+            )
+        })?;
     if patches == 0 {
         return Err(Error::UnsupportedCapture(
             "control cage export found no complete patch in the draw".to_owned(),
@@ -227,6 +270,38 @@ pub fn extract_cage(
         ));
     }
     let patches = patches as u32;
+    let needs_forwarding = instances > 1 || instance_base != 0;
+    let mut modules = Vec::new();
+    let mut instance_location = None;
+    if needs_forwarding {
+        let vertex_entry = capture.objects.get(plan.vertex_module);
+        let Some(vertex_entry) = vertex_entry else {
+            return Err(Error::MissingObject(plan.vertex_module.raw()));
+        };
+        let Object::Shader(vertex_shader) = &vertex_entry.object else {
+            return Err(Error::MissingObject(plan.vertex_module.raw()));
+        };
+        let forwarded = lampas_shader::gsout::forward_instance(&vertex_shader.code, instance_base)
+            .map_err(|error| {
+                Error::UnsupportedCapture(format!("instance forwarding instrumentation: {error}"))
+            })?
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "control cage export found no vertex stage to forward the instance index"
+                        .to_owned(),
+                )
+            })?;
+        instance_location = Some(forwarded.location);
+        modules.push(InstrumentedModule {
+            pipeline: plan.pipeline,
+            destination: plan.pipeline,
+            stage: plan.vertex_stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
+            original: plan.vertex_module,
+            spirv: forwarded.spirv,
+            spec_id: 0,
+        });
+    }
     let Some(shader_entry) = capture.objects.get(plan.stage_module) else {
         return Err(Error::MissingObject(plan.stage_module.raw()));
     };
@@ -236,6 +311,8 @@ pub fn extract_cage(
     let mapping = lampas_shader::tcsout::PatchMapping {
         span: patches,
         patch_base: 0,
+        instance_span: patches / instances.max(1),
+        instance_input: instance_location,
     };
     let instrumented = lampas_shader::tcsout::instrument_control(&shader.code, &mapping, None)
         .map_err(|error| {
@@ -246,16 +323,17 @@ pub fn extract_cage(
     let size = slots
         .checked_mul(stride)
         .ok_or_else(|| Error::UnsupportedCapture("control cage export size overflow".to_owned()))?;
+    modules.push(InstrumentedModule {
+        pipeline: plan.pipeline,
+        destination: plan.pipeline,
+        stage: plan.stage,
+        module: ObjectId::from_raw(0x7fff_3000 + plan.pipeline.raw()),
+        original: plan.stage_module,
+        spirv: instrumented.spirv.clone(),
+        spec_id: instrumented.spec_id,
+    });
     let instrumentation = Instrumentation {
-        modules: vec![InstrumentedModule {
-            pipeline: plan.pipeline,
-            destination: plan.pipeline,
-            stage: plan.stage,
-            module: ObjectId::from_raw(0x7fff_3000 + plan.pipeline.raw()),
-            original: plan.stage_module,
-            spirv: instrumented.spirv.clone(),
-            spec_id: instrumented.spec_id,
-        }],
+        modules,
         size: size.max(1),
         mesh_output: None,
         task_output: None,
