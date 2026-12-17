@@ -26,13 +26,13 @@
 ### Windows
 
 ```powershell
-irm https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/windows/install.ps1 | iex
+irm https://formetaohy.github.io/Lampas/install.ps1 | iex
 ```
 
 ### macOS / Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/formetaohy/Lampas/main/packaging/install.sh | sh
+curl -fsSL https://formetaohy.github.io/Lampas/install.sh | sh
 ```
 
 Verify and initialize:
