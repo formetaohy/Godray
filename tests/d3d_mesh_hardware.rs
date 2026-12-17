@@ -437,8 +437,16 @@ fn verify_indirect(registry: &Path, capture_path: &Path, directory: &Path) {
     let export = lampas_frame::dxmesh::decode_mesh_mirror_obj(layout, &extraction.bytes, 3)
         .expect("obj decode")
         .expect("position output exists");
-    assert_eq!(export.position.len(), 9, "three triangles export nine vertices");
-    assert_eq!(export.primitive.len(), 3, "three triangles export three primitives");
+    assert_eq!(
+        export.position.len(),
+        9,
+        "three triangles export nine vertices"
+    );
+    assert_eq!(
+        export.primitive.len(),
+        3,
+        "three triangles export three primitives"
+    );
     let obj_path = directory.join("export.obj");
     export_obj_via_cli(registry, capture_path, event, &obj_path);
     let obj = std::fs::read_to_string(&obj_path).expect("obj exists");
@@ -478,7 +486,7 @@ fn run_probe(mode: &str, verify: fn(&Path, &Path, &Path)) {
         "tests/fixtures/d3d_mesh_probe.ms.hlsl",
         "ms_6_5",
         "mesh.cso",
-        if mode == "task" {
+        if mode.starts_with("task") || mode.starts_with("indirect_task") {
             &["WITH_PAYLOAD"]
         } else {
             &[]
@@ -489,7 +497,7 @@ fn run_probe(mode: &str, verify: fn(&Path, &Path, &Path)) {
         eprintln!("skipping d3d mesh {mode} hardware test: dxc is not installed");
         return;
     }
-    if mode == "task"
+    if (mode == "task" || mode == "indirect_task")
         && compile_shader(
             directory.path(),
             "tests/fixtures/d3d_mesh_probe.as.hlsl",
@@ -544,6 +552,39 @@ fn mesh_task_hardware() {
 #[test]
 fn mesh_indirect_hardware() {
     run_probe("indirect", verify_indirect);
+}
+
+fn verify_indirect_task(_registry: &Path, capture_path: &Path, _directory: &Path) {
+    let capture =
+        lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
+            .unwrap_or_else(|error| panic!("capture load: {error}"));
+    let event = execute_indirect_event(&capture, 1);
+    let extraction = lampas_direct3d::windows::mesh_shader_capture(&capture, 1, event, true)
+        .unwrap_or_else(|error| panic!("indirect task mesh extraction failed: {error}"));
+    assert!(extraction.plan.has_task, "the pipeline has a task shader");
+    assert!(extraction.plan.indirect, "the dispatch is indirect");
+    assert_eq!(
+        extraction.plan.segments,
+        vec![[2u32, 1, 1], [1, 1, 1]],
+        "indirect argument buffer holds two amplification segments"
+    );
+    assert_eq!(
+        extraction.meshlets, 6,
+        "three amplification groups across two segments dispatch two meshlets each"
+    );
+    let layout = &extraction.plan.mesh_instrumented.layout;
+    let geometry = lampas_frame::dxmesh::decode_mesh_mirror(layout, &extraction.bytes, 6)
+        .expect("mesh bytes decode");
+    assert_eq!(geometry.meshlets.len(), 6, "six meshlets decoded");
+    for meshlet in &geometry.meshlets {
+        assert_eq!(meshlet.vertex_count, 3, "meshlet emits three vertices");
+        assert_eq!(meshlet.primitive_count, 1, "meshlet emits one triangle");
+    }
+}
+
+#[test]
+fn mesh_indirect_task_hardware() {
+    run_probe("indirect_task", verify_indirect_task);
 }
 
 fn verify_foreign_bypass(capture_path: &Path) {

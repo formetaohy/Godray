@@ -512,7 +512,7 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, blob_bytes) }
         .map_err(|error| format!("root signature: {error}"))?;
     let pipeline = create_stream_pipeline(&device2, &mesh_bytes, task_bytes.as_deref(), &root)?;
-    let indirect = if mode == "indirect" {
+    let indirect = if mode.starts_with("indirect") {
         let size = 256u64;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -582,7 +582,33 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
         }
         .map_err(|error| format!("command signature: {error}"))?;
         let signature = signature_out.ok_or_else(|| "command signature missing".to_owned())?;
-        Some((buffer, signature))
+        let count_buffer = if mode.ends_with("_count") {
+            let mut count_out: Option<ID3D12Resource> = None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut count_out,
+                )
+            }
+            .map_err(|error| format!("indirect count buffer: {error}"))?;
+            let count_buffer = count_out.ok_or_else(|| "indirect count buffer missing".to_owned())?;
+            unsafe {
+                let mut pointer: *mut std::ffi::c_void = std::ptr::null_mut();
+                count_buffer
+                    .Map(0, None, Some(&mut pointer))
+                    .map_err(|error| format!("indirect count map: {error}"))?;
+                std::ptr::copy_nonoverlapping((&1u32 as *const u32).cast::<u8>(), pointer.cast::<u8>(), 4);
+                count_buffer.Unmap(0, None);
+            }
+            Some(count_buffer)
+        } else {
+            None
+        };
+        Some((buffer, count_buffer, signature))
     } else {
         None
     };
@@ -646,8 +672,8 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootSignature(&root);
             match &indirect {
-                Some((buffer, signature)) => {
-                    list.ExecuteIndirect(signature, 2, buffer, 0, None, 0);
+                Some((buffer, count_buffer, signature)) => {
+                    list.ExecuteIndirect(signature, 2, buffer, 0, count_buffer.as_ref(), 0);
                 }
                 None => {
                     list6.DispatchMesh(2, 1, 1);
