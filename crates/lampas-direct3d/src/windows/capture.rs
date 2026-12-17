@@ -1135,6 +1135,9 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
         started_unix_seconds: started,
         process_id: std::process::id(),
     }));
+    guard.records.push(md::Record::CaptureEnvironment(
+        lampas_core::CaptureEnvironment::current(),
+    ));
     guard.records.push(md::Record::Device(md::DeviceInfo {
         name: "Direct3D 12 adapter".to_owned(),
         adapter_luid,

@@ -235,6 +235,9 @@ pub unsafe extern "system" fn create_instance(
         enabled_extensions: crate::translate::instance_extensions(info),
     }));
     state::tables().push_meta_record(Record::CaptureInfo(capture_info(info)));
+    state::tables().push_meta_record(Record::CaptureEnvironment(
+        lampas_core::CaptureEnvironment::current(),
+    ));
     result
 }
 

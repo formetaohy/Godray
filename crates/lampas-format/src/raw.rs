@@ -147,6 +147,26 @@ impl RawFile {
         Ok(chunks)
     }
 
+    pub fn capture_environment(
+        &mut self,
+    ) -> Result<Option<lampas_core::CaptureEnvironment>, Error> {
+        let Some(section) = self.directory.find(crate::section::SectionKind::Objects) else {
+            return Ok(None);
+        };
+        let chunks = self.scan(section)?;
+        for index in 0..chunks.len() {
+            if chunks[index].id != crate::chunk::ids::CAPTURE_ENVIRONMENT {
+                continue;
+            }
+            let (payload, _) = self.assembled_payload(&chunks, index)?;
+            let mut reader = lampas_core::binary::Reader::new(&payload);
+            let environment = lampas_core::CaptureEnvironment::decode(&mut reader)?;
+            reader.finish()?;
+            return Ok(Some(environment));
+        }
+        Ok(None)
+    }
+
     pub fn read_range(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
         let end = offset.checked_add(len).ok_or(Error::RangeBeyondFile {
             offset,

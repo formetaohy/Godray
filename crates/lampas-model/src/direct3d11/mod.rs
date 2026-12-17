@@ -1,5 +1,5 @@
 use lampas_core::binary::{Reader, Writer};
-use lampas_core::{CallStack, ObjectId};
+use lampas_core::{CallStack, CaptureEnvironment, ObjectId};
 use lampas_format::ChunkId;
 use lampas_format::ids;
 
@@ -238,6 +238,7 @@ impl FenceDesc {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
+    CaptureEnvironment(CaptureEnvironment),
     Device(DeviceInfo),
     Resource {
         id: ObjectId,
@@ -346,6 +347,7 @@ impl Record {
     pub fn chunk_id(&self) -> ChunkId {
         match self {
             Self::CaptureInfo(_) => ids::D3D11_CAPTURE_INFO,
+            Self::CaptureEnvironment(_) => ids::CAPTURE_ENVIRONMENT,
             Self::Device(_) => ids::D3D11_DEVICE,
             Self::Resource { .. } => ids::D3D11_RESOURCE,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
@@ -396,6 +398,7 @@ impl Record {
         let mut writer = Writer::new();
         match self {
             Self::CaptureInfo(info) => info.encode(&mut writer)?,
+            Self::CaptureEnvironment(environment) => environment.encode(&mut writer)?,
             Self::Device(info) => info.encode(&mut writer)?,
             Self::Resource { id, resource } => {
                 writer.u32(id.raw());
@@ -517,6 +520,8 @@ impl Record {
         let mut reader = Reader::new(data);
         let record = if id == ids::D3D11_CAPTURE_INFO {
             Self::CaptureInfo(CaptureInfo::decode(&mut reader)?)
+        } else if id == ids::CAPTURE_ENVIRONMENT {
+            Self::CaptureEnvironment(CaptureEnvironment::decode(&mut reader)?)
         } else if id == ids::D3D11_DEVICE {
             Self::Device(DeviceInfo::decode(&mut reader)?)
         } else if id == ids::D3D11_RESOURCE {

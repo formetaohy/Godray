@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lampas_core::{CallStack, GraphicsApi, ObjectId};
+use lampas_core::{CallStack, CaptureEnvironment, GraphicsApi, ObjectId};
 use lampas_format::{
     CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
 };
@@ -30,6 +30,7 @@ pub struct Frame {
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub info: Option<md::CaptureInfo>,
+    pub environment: Option<CaptureEnvironment>,
     pub device: Option<md::DeviceInfo>,
     pub resources: BTreeMap<ObjectId, Resource>,
     pub names: BTreeMap<ObjectId, String>,
@@ -75,6 +76,7 @@ impl Capture {
         }
         let mut capture = Self {
             info: None,
+            environment: None,
             device: None,
             resources: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -116,6 +118,9 @@ impl Capture {
             let record = md::Record::decode(chunk.id, &chunk.data)?;
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
+                md::Record::CaptureEnvironment(environment) => {
+                    capture.environment = Some(environment);
+                }
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::Resource { id, resource } => {
                     if capture

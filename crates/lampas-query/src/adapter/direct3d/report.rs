@@ -905,6 +905,7 @@ fn descriptor_text(capture: &Capture, frame: u32, reference: md::DescriptorRef) 
     }
 }
 
+#[cfg(windows)]
 fn export_mesh_pipeline_obj(
     capture: &Capture,
     frame: u32,
@@ -938,6 +939,21 @@ fn export_mesh_pipeline_obj(
     Ok(text)
 }
 
+#[cfg(not(windows))]
+fn export_obj_text(
+    _capture: &Capture,
+    _frame: u32,
+    _event: u32,
+    _instance: u32,
+    _out: &Path,
+    _force: bool,
+) -> Result<String, Error> {
+    Err(d3d12_error(
+        "Direct3D 12 post-transform mesh export requires a Windows device",
+    ))
+}
+
+#[cfg(windows)]
 fn export_obj_text(
     capture: &Capture,
     frame: u32,

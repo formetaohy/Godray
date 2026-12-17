@@ -1,5 +1,5 @@
 use lampas_core::binary::{Reader, Writer};
-use lampas_core::{CallStack, ObjectId};
+use lampas_core::{CallStack, CaptureEnvironment, ObjectId};
 use lampas_format::Category;
 use lampas_format::ChunkId;
 use lampas_format::ids;
@@ -215,6 +215,7 @@ impl<'a> ExactSizeIterator for CommandBlockScanner<'a> {}
 #[derive(Clone, Debug)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
+    CaptureEnvironment(CaptureEnvironment),
     Instance(InstanceInfo),
     PhysicalDevice(PhysicalDeviceInfo),
     DriverState(DriverState),
@@ -355,6 +356,7 @@ impl Record {
     pub fn chunk_id(&self) -> ChunkId {
         match self {
             Self::CaptureInfo(_) => ids::CAPTURE_INFO,
+            Self::CaptureEnvironment(_) => ids::CAPTURE_ENVIRONMENT,
             Self::Instance(_) => ids::INSTANCE,
             Self::PhysicalDevice(_) => ids::PHYSICAL_DEVICE,
             Self::DriverState(_) => ids::DRIVER_STATE,
@@ -427,6 +429,7 @@ impl Record {
         let mut writer = Writer::new();
         match self {
             Self::CaptureInfo(info) => info.encode(&mut writer)?,
+            Self::CaptureEnvironment(environment) => environment.encode(&mut writer)?,
             Self::Instance(info) => info.encode(&mut writer)?,
             Self::PhysicalDevice(info) => info.encode(&mut writer)?,
             Self::DriverState(state) => state.encode(&mut writer)?,
@@ -633,6 +636,8 @@ impl Record {
         let mut reader = Reader::new(data);
         let record = if id == ids::CAPTURE_INFO {
             Self::CaptureInfo(CaptureInfo::decode(&mut reader)?)
+        } else if id == ids::CAPTURE_ENVIRONMENT {
+            Self::CaptureEnvironment(CaptureEnvironment::decode(&mut reader)?)
         } else if id == ids::INSTANCE {
             Self::Instance(InstanceInfo::decode(&mut reader)?)
         } else if id == ids::PHYSICAL_DEVICE {

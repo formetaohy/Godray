@@ -1,5 +1,5 @@
-use lampas_core::ObjectId;
 use lampas_core::binary::Writer;
+use lampas_core::{Architecture, CaptureEnvironment, DeviceIdentity, ObjectId, OperatingSystem};
 use lampas_format::ChunkId;
 use lampas_format::chunk::ids;
 use lampas_format::policy::Category;
@@ -44,6 +44,17 @@ fn simple_record_variants_round_trip_and_report_identity() {
             started_unix_seconds: 1_700_000_000,
             process_id: 4242,
             executable: "/bin/sample".to_owned(),
+        }),
+        Record::CaptureEnvironment(CaptureEnvironment {
+            os: OperatingSystem::Android,
+            architecture: Architecture::AArch64,
+            machine: None,
+            device: Some(DeviceIdentity {
+                serial: Some("serial".to_owned()),
+                model: "model".to_owned(),
+                build: "build".to_owned(),
+                soc: "soc".to_owned(),
+            }),
         }),
         Record::Instance(InstanceInfo {
             api_version: 0x0042_0000,

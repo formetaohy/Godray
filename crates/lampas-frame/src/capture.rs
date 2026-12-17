@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lampas_core::{CallStack, GraphicsApi, ObjectId};
+use lampas_core::{CallStack, CaptureEnvironment, GraphicsApi, ObjectId};
 use lampas_format::{CaptureReader, Verification};
 use lampas_model::Record;
 use lampas_model::vulkan::{
@@ -329,6 +329,7 @@ impl FrameOp {
 pub struct Capture {
     pub api: GraphicsApi,
     pub info: Option<CaptureInfo>,
+    pub environment: Option<CaptureEnvironment>,
     pub instance: Option<InstanceInfo>,
     pub physical_devices: Vec<PhysicalDeviceInfo>,
     pub driver_states: BTreeMap<u32, DriverState>,
@@ -685,6 +686,7 @@ impl Capture {
         Self {
             api,
             info: None,
+            environment: None,
             instance: None,
             physical_devices: Vec::new(),
             driver_states: BTreeMap::new(),
@@ -1001,6 +1003,7 @@ impl Capture {
             };
             match record {
                 Record::CaptureInfo(info) => capture.info = Some(info),
+                Record::CaptureEnvironment(environment) => capture.environment = Some(environment),
                 Record::Instance(info) => capture.instance = Some(info),
                 Record::PhysicalDevice(info) => match physical_device_index.get(&info.index) {
                     Some(position) => {

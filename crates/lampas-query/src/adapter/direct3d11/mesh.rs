@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::fmt::Write as _;
 use std::path::Path;
 

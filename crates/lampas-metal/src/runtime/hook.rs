@@ -1388,6 +1388,9 @@ unsafe extern "C-unwind" fn lampas_create_system_default_device() -> *mut AnyObj
                         started_unix_seconds: unix_seconds(),
                         process_id: std::process::id(),
                     }));
+                    capturer.record(md::Record::CaptureEnvironment(
+                        lampas_core::CaptureEnvironment::current(),
+                    ));
                     capturer.record(md::Record::Device(md::DeviceInfo { name, registry_id }));
                 }
             });

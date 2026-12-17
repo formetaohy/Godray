@@ -440,11 +440,5 @@ fn shell_verdict(program: &str, arguments: &[String], candidate: &Path, limits: 
 }
 
 pub fn lampas_executable() -> Result<PathBuf, Error> {
-    std::env::current_exe()
-        .map_err(|error| Error::Spawn(error.to_string()))
-        .map(|mut path| {
-            path.pop();
-            path.push("lampas.exe");
-            path
-        })
+    std::env::current_exe().map_err(|error| Error::Spawn(error.to_string()))
 }

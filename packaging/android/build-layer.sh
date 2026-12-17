@@ -16,6 +16,7 @@ if ! command -v cargo-ndk >/dev/null 2>&1; then
 fi
 
 ANDROID_NDK_HOME="$ndk" cargo ndk -t arm64-v8a -t x86_64 -o "$output" build -p lampas-capture --release --locked
+ANDROID_NDK_HOME="$ndk" cargo ndk -t arm64-v8a -t x86_64 -o "$output" build -p lampas --bin lampas --release --locked
 for abi in arm64-v8a x86_64; do
   mv "$output/$abi/liblampas_capture.so" "$output/$abi/libVkLayer_LAMPAS_capture.so"
 done

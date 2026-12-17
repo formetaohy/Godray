@@ -35,7 +35,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
 
   android:
-    name: Android Layer
+    name: Android Bundle
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -55,7 +55,7 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Build Android capture layer
+      - name: Build Android capture layer and replay worker
         run: sh packaging/android/build-layer.sh staging/android
 
       - name: Upload artifact
@@ -85,7 +85,7 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
-      - name: Download Android layers
+      - name: Download Android bundle
         uses: actions/download-artifact@v4
         with:
           name: android
@@ -137,7 +137,7 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
-      - name: Download Android layers
+      - name: Download Android bundle
         uses: actions/download-artifact@v4
         with:
           name: android
@@ -178,7 +178,7 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --all-features --release --locked
 
-      - name: Download Android layers
+      - name: Download Android bundle
         uses: actions/download-artifact@v4
         with:
           name: android

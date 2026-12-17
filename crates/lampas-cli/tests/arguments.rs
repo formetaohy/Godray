@@ -126,6 +126,15 @@ fn accepts_each_command_with_key_option_combinations() {
         ],
         &[
             "lampas",
+            "replay",
+            "capture.lcap",
+            "--device",
+            "emulator-5554",
+            "--adb",
+            "adb",
+        ],
+        &[
+            "lampas",
             "geometry",
             "capture.lcap",
             "9",

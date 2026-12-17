@@ -19,6 +19,7 @@ mod mesh;
 mod multisample;
 #[cfg(windows)]
 mod reflection;
+#[cfg(windows)]
 mod replay;
 pub mod root_signature;
 #[cfg(windows)]
@@ -33,6 +34,7 @@ mod trace;
 mod translate;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
 mod video_encode;
 #[cfg(windows)]
 mod write;
@@ -51,6 +53,7 @@ pub use inject::spawn_captured;
 pub use mesh::{MeshExtraction, MeshPlan, MeshShaderExtraction, MeshShaderPlan};
 #[cfg(windows)]
 pub use reflection::reflect_shader as reflect_d3d12_shader;
+#[cfg(windows)]
 pub use replay::{
     Comparison, Profile, ProfilePhase, ValidationReport, mesh_capture, mesh_shader_capture,
     profile, replay, shader_trace,
@@ -198,6 +201,9 @@ pub fn profile_d3d11(
         "Direct3D 11 replay is only available on Windows".to_owned(),
     ))
 }
+
+#[cfg(not(windows))]
+pub use read_stream_output_vertices as read_stream_output_vertices_d3d11;
 
 #[cfg(not(windows))]
 pub fn read_stream_output_vertices(

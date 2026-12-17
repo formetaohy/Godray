@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
 use lampas_model::ContentStage;
 use lampas_model::direct3d::{Box3D, Present, Rect, SwapchainDesc, Viewport};
 use lampas_model::direct3d11 as md;
@@ -902,6 +902,12 @@ fn direct3d11_records_round_trip_every_variant() {
         executable: "probe.exe".to_owned(),
         started_unix_seconds: 10,
         process_id: 20,
+    }));
+    round_trip(md::Record::CaptureEnvironment(CaptureEnvironment {
+        os: OperatingSystem::Windows,
+        architecture: Architecture::X86_64,
+        machine: Some("workstation".to_owned()),
+        device: None,
     }));
     round_trip(md::Record::Device(md::DeviceInfo {
         name: "GPU".to_owned(),

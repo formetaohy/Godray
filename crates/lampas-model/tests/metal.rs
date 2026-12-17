@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
 use lampas_format::ids;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
@@ -257,6 +257,12 @@ fn records() -> Vec<md::Record> {
             executable: "probe".to_owned(),
             started_unix_seconds: 123,
             process_id: 456,
+        }),
+        md::Record::CaptureEnvironment(CaptureEnvironment {
+            os: OperatingSystem::MacOs,
+            architecture: Architecture::AArch64,
+            machine: Some("studio".to_owned()),
+            device: None,
         }),
         md::Record::Device(md::DeviceInfo {
             name: "Apple GPU".to_owned(),

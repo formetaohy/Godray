@@ -1,5 +1,5 @@
-use lampas_core::ObjectId;
 use lampas_core::binary::Writer;
+use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
 use lampas_model::ContentStage;
 use lampas_model::Error;
 use lampas_model::direct3d as md;
@@ -537,6 +537,12 @@ fn direct3d_records_round_trip() {
         executable: "probe.exe".to_owned(),
         started_unix_seconds: 7,
         process_id: 42,
+    }));
+    round_trip(md::Record::CaptureEnvironment(CaptureEnvironment {
+        os: OperatingSystem::Windows,
+        architecture: Architecture::X86_64,
+        machine: Some("workstation".to_owned()),
+        device: None,
     }));
     round_trip(md::Record::Device(md::DeviceInfo {
         name: "adapter".to_owned(),

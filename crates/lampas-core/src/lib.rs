@@ -1,10 +1,12 @@
 pub mod api;
 pub mod binary;
+pub mod environment;
 pub mod id;
 pub mod stack;
 pub mod version;
 
 pub use api::GraphicsApi;
+pub use environment::{Architecture, CaptureEnvironment, DeviceIdentity, OperatingSystem};
 pub use id::{EventId, ObjectAllocator, ObjectId, ObjectKind};
 pub use stack::{CallStack, StackFrame, capture};
 pub use version::VERSION;

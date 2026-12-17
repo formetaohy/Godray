@@ -7,7 +7,9 @@ use lampas_frame::{Capture, Frame};
 use lampas_model::vulkan::ContentStage;
 use thiserror::Error;
 
+mod adb;
 pub mod android;
+mod android_replay;
 pub mod calls;
 pub mod content;
 mod diff;
@@ -17,6 +19,7 @@ mod direct3d_content;
 pub mod format;
 mod launcher;
 mod metal;
+mod replay_target;
 pub mod report;
 mod search;
 pub mod session;
@@ -184,6 +187,12 @@ pub enum Error {
     Session(String),
     #[error("{0}")]
     Android(String),
+    #[error(
+        "capture was recorded in {recorded}; replay must run there, but this host is {current}"
+    )]
+    EnvironmentMismatch { recorded: String, current: String },
+    #[error("{message}")]
+    Remote { message: String, code: i32 },
     #[error("{0}")]
     Update(#[from] lampas_update::Error),
 }
@@ -200,9 +209,21 @@ impl Error {
             | Self::ReplayUnreadable { .. }
             | Self::QueryMismatch { .. }
             | Self::CapturesDiffer => 3,
+            Self::Remote { code, .. } => *code,
             _ => 1,
         }
     }
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct ReplayTargetArgs {
+    #[arg(
+        long,
+        help = "Device serial of the replay environment (Android ADB device)"
+    )]
+    pub(crate) device: Option<String>,
+    #[arg(long, help = "ADB executable used to reach an Android replay device")]
+    pub(crate) adb: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -659,6 +680,8 @@ enum Command {
             help = "Inject raw buffer or image content before a captured event executes; may be repeated"
         )]
         edit: Vec<String>,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Measure per-event GPU time by replaying the frame")]
     Profile {
@@ -667,6 +690,8 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Decode the indices and vertices one draw consumed")]
     Geometry {
@@ -703,6 +728,8 @@ enum Command {
         cage: bool,
         #[arg(long, help = "Overwrite an existing export file instead of failing")]
         force: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Inspect and export ray tracing acceleration structures")]
     Acceleration {
@@ -717,6 +744,8 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite the destination file if it already exists")]
         force: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Trace every event that wrote one pixel")]
     History {
@@ -748,6 +777,8 @@ enum Command {
         events: usize,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Trace the scalar values a shader invocation computes")]
     Trace {
@@ -803,6 +834,8 @@ enum Command {
         records: u32,
         #[arg(long, help = "Enable the validation layer during tracing")]
         validate: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Show shader debug printf messages for one event")]
     Messages {
@@ -821,6 +854,8 @@ enum Command {
         limit: u32,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "List shader modules")]
     Shaders {
@@ -871,6 +906,8 @@ enum Command {
         event: u32,
         #[arg(long, value_enum, help = "Only show constants for this shader stage")]
         stage: Option<ShaderTraceArg>,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
@@ -918,6 +955,8 @@ enum Command {
         oracle: Vec<String>,
         #[arg(long, help = "Disable the validation layer in the replay oracle")]
         no_validate: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Compare two captures")]
     Diff {
@@ -951,6 +990,13 @@ enum Command {
     },
     #[command(about = "Update lampas to the latest release")]
     Update,
+}
+
+impl Arguments {
+    #[cfg(test)]
+    pub(crate) fn into_command(self) -> Command {
+        self.command
+    }
 }
 
 impl Command {
@@ -1042,6 +1088,9 @@ pub fn run() -> Result<(), Error> {
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
     let frame = command.frame();
+    if let Some(output) = replay_target::dispatch(&command, frame)? {
+        return Ok(output);
+    }
     if let Some(output) = direct3d::dispatch(&command, frame)? {
         return Ok(output);
     }

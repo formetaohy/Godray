@@ -42,6 +42,7 @@ pub mod ids {
     use super::{ChunkId, chunk_id};
 
     pub const CAPTURE_INFO: ChunkId = chunk_id(b"CINF");
+    pub const CAPTURE_ENVIRONMENT: ChunkId = chunk_id(b"CENV");
     pub const INSTANCE: ChunkId = chunk_id(b"INST");
     pub const PHYSICAL_DEVICE: ChunkId = chunk_id(b"PHYS");
     pub const DRIVER_STATE: ChunkId = chunk_id(b"DRVS");
@@ -193,8 +194,9 @@ pub mod ids {
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
 
-    pub const KNOWN: [ChunkId; 150] = [
+    pub const KNOWN: [ChunkId; 151] = [
         CAPTURE_INFO,
+        CAPTURE_ENVIRONMENT,
         INSTANCE,
         PHYSICAL_DEVICE,
         DRIVER_STATE,
