@@ -2573,6 +2573,17 @@ pub fn register_object_shared(
     entry: ResourceEntry,
 ) -> ObjectId {
     let id = allocate_object_id(kind, handle);
+    register_allocated_object_shared(id, device, handle, object, entry);
+    id
+}
+
+pub fn register_allocated_object_shared(
+    id: ObjectId,
+    device: vk::Device,
+    handle: usize,
+    object: Object,
+    entry: ResourceEntry,
+) {
     let owner = device_index_of_handle(device.as_raw() as usize);
     if owner.is_none() {
         warning_now(format!(
@@ -2600,7 +2611,6 @@ pub fn register_object_shared(
             },
         );
     }
-    id
 }
 
 pub fn update_object_shared(id: ObjectId, update: impl FnOnce(&mut Object)) {
@@ -6769,6 +6779,7 @@ mod tests {
                 flags: 0,
                 stage: 0x20,
                 next_stage: 0,
+                link_group: 0,
                 code_type: 1,
                 code,
                 entry_point: "main".to_owned(),

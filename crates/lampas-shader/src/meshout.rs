@@ -225,6 +225,35 @@ fn align16(value: u32) -> Option<u32> {
     value.div_ceil(16).checked_mul(16)
 }
 
+fn standard_align(shape: &TypeShape) -> u32 {
+    match shape {
+        TypeShape::Scalar(scalar) => scalar.size(),
+        TypeShape::Vector { scalar, count } => scalar.size() * vector_alignment_scale(*count),
+        TypeShape::Matrix {
+            scalar, row_count, ..
+        } => scalar.size() * vector_alignment_scale(*row_count),
+        TypeShape::Array { element, .. } => standard_align(element),
+        TypeShape::Struct { member, .. } => member
+            .iter()
+            .map(|entry| standard_align(&entry.shape))
+            .max()
+            .unwrap_or(1),
+    }
+}
+
+fn vector_alignment_scale(count: u32) -> u32 {
+    match count {
+        0 | 1 => 1,
+        2 => 2,
+        _ => 4,
+    }
+}
+
+fn standard_stride(element: &TypeShape, stride: u32) -> u32 {
+    let alignment = standard_align(element).max(1);
+    stride.div_ceil(alignment) * alignment
+}
+
 fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> Result<MeshOutput> {
     let topology = interface
         .topology
@@ -248,7 +277,7 @@ fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> Result<MeshOut
             built_in: variable.built_in,
             flat: variable.flat,
             offset: 0,
-            stride: variable.element_stride,
+            stride: standard_stride(&variable.element, variable.element_stride),
             array_length: variable.array_length,
             leaf: collect_leaves(&variable.element)?,
         };
@@ -3013,7 +3042,8 @@ impl<'a> MirrorBuilder<'a> {
                 let mirror_array = emitter
                     .edit
                     .fresh_array(element_tree.mirror_type(), length_id);
-                self.strides.push((mirror_array, *stride));
+                self.strides
+                    .push((mirror_array, standard_stride(element, *stride)));
                 let _ = length;
                 Ok(MirrorTree::Array {
                     mirror: mirror_array,

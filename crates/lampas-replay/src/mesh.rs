@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
-use lampas_model::vulkan::Object;
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
@@ -34,44 +33,20 @@ pub struct MeshExtraction {
 
 pub type MeshInstrumentation = Instrumentation;
 
-pub(crate) fn instrument_pipeline(
+struct MeshStages {
+    mesh: Option<crate::shader_probe::StageRef>,
+    task: Option<crate::shader_probe::StageRef>,
+}
+
+fn specialization_values(
     capture: &lampas_frame::Capture,
-    pipeline_id: ObjectId,
-    slots: u64,
-    task_only: bool,
-) -> Result<Option<MeshInstrumentation>, Error> {
-    let Some(entry) = capture.objects.get(pipeline_id) else {
-        return Err(Error::MissingObject(pipeline_id.raw()));
-    };
-    let Object::GraphicsPipeline(pipeline) = &entry.object else {
-        return Err(Error::MissingObject(pipeline_id.raw()));
-    };
-    let task = pipeline
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_TASK_EXT);
-    let mesh = pipeline
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_MESH_EXT);
-    let target = match task_only {
-        true => task,
-        false => mesh.or(task),
-    };
-    let Some(stage) = target else {
-        return Ok(None);
-    };
-    let Some(shader_entry) = capture.objects.get(stage.module) else {
-        return Err(Error::MissingObject(stage.module.raw()));
-    };
-    let Object::Shader(shader) = &shader_entry.object else {
-        return Err(Error::MissingObject(stage.module.raw()));
-    };
+    stage: &crate::shader_probe::StageRef,
+) -> Result<Vec<(u32, u32)>, Error> {
+    let specialization = crate::shader_probe::stage_specialization(capture, stage)?;
     let mut spec_value = Vec::new();
-    for constant in &stage.specialization.constants {
+    for constant in &specialization.constants {
         if constant.size == 4
-            && let Some(bytes) = stage
-                .specialization
+            && let Some(bytes) = specialization
                 .data
                 .get(constant.offset as usize..constant.offset as usize + 4)
         {
@@ -81,17 +56,27 @@ pub(crate) fn instrument_pipeline(
             ));
         }
     }
-    let relay_words = match (task, mesh) {
-        (Some(task_stage), Some(_)) if !task_only => {
-            let task_entry = capture
-                .objects
-                .get(task_stage.module)
-                .ok_or(Error::MissingObject(task_stage.module.raw()))?;
-            let Object::Shader(task_shader) = &task_entry.object else {
-                return Err(Error::MissingObject(task_stage.module.raw()));
-            };
-            Some(task_shader.code.clone())
-        }
+    Ok(spec_value)
+}
+
+pub(crate) fn instrument_pipeline(
+    capture: &lampas_frame::Capture,
+    mesh: Option<&crate::shader_probe::StageRef>,
+    task: Option<&crate::shader_probe::StageRef>,
+    slots: u64,
+    task_only: bool,
+) -> Result<Option<MeshInstrumentation>, Error> {
+    let target = match task_only {
+        true => task,
+        false => mesh.or(task),
+    };
+    let Some(stage) = target else {
+        return Ok(None);
+    };
+    let code = crate::shader_probe::stage_code(capture, stage)?;
+    let spec_value = specialization_values(capture, stage)?;
+    let relay_words = match (task, mesh, task_only) {
+        (Some(task), Some(_), false) => Some(crate::shader_probe::stage_code(capture, task)?),
         _ => None,
     };
     let relay_stage = match task_only {
@@ -100,7 +85,7 @@ pub(crate) fn instrument_pipeline(
     };
     let has_relay = relay_words.is_some();
     let instrumented = lampas_shader::meshout::instrument(
-        &shader.code,
+        &code,
         &lampas_shader::meshout::InstrumentConfig {
             spec_id: None,
             spec_value,
@@ -110,30 +95,24 @@ pub(crate) fn instrument_pipeline(
     )
     .map_err(|error| Error::UnsupportedCapture(format!("mesh instrumentation: {error}")))?;
     let relay_module = match (has_relay, relay_stage) {
-        (true, Some(task_stage)) => {
-            let task_entry = capture
-                .objects
-                .get(task_stage.module)
-                .ok_or(Error::MissingObject(task_stage.module.raw()))?;
-            let Object::Shader(task_shader) = &task_entry.object else {
-                return Err(Error::MissingObject(task_stage.module.raw()));
-            };
+        (true, Some(task)) => {
+            let task_code = crate::shader_probe::stage_code(capture, task)?;
             let relayed = lampas_shader::meshout::instrument(
-                &task_shader.code,
+                &task_code,
                 &lampas_shader::meshout::InstrumentConfig {
                     spec_id: None,
                     spec_value: Vec::new(),
-                    relay: Some(shader.code.clone()),
+                    relay: Some(code.clone()),
                     slots,
                 },
             )
             .map_err(|error| Error::UnsupportedCapture(format!("mesh instrumentation: {error}")))?;
             Some(InstrumentedModule {
-                pipeline: pipeline_id,
-                destination: pipeline_id,
-                stage: task_stage.stage,
-                module: ObjectId::from_raw(0x7fff_1000 + pipeline_id.raw()),
-                original: task_stage.module,
+                pipeline: task.target,
+                destination: task.target,
+                stage: task.stage,
+                module: ObjectId::from_raw(0x7fff_1000 + task.target.raw()),
+                original: task.module,
                 spirv: relayed.spirv,
                 spec_id: relayed
                     .task_output
@@ -144,7 +123,7 @@ pub(crate) fn instrument_pipeline(
         }
         _ => None,
     };
-    let module = ObjectId::from_raw(0x7fff_0000 + pipeline_id.raw());
+    let module = ObjectId::from_raw(0x7fff_0000 + stage.target.raw());
     let (mesh_output, task_output) = (
         instrumented.mesh_output.clone(),
         instrumented.task_output.clone(),
@@ -164,8 +143,8 @@ pub(crate) fn instrument_pipeline(
         mesh_size.max(task_size).max(prefix_bytes)
     };
     let mut modules = vec![InstrumentedModule {
-        pipeline: pipeline_id,
-        destination: pipeline_id,
+        pipeline: stage.target,
+        destination: stage.target,
         stage: stage.stage,
         module,
         original: stage.module,
@@ -210,17 +189,24 @@ pub fn extract(
     slots: u64,
     patch: Option<&MeshPatch>,
 ) -> Result<MeshExtraction, Error> {
-    let (pipeline, has_task) = mesh_pipeline(capture, frame, event)?;
+    let stages = mesh_stages(capture, frame, event)?;
+    let has_task = stages.task.is_some();
     let mut validation = None;
     if !has_task {
-        let mut instrumentation = match instrument_pipeline(capture, pipeline, slots, false)? {
-            Some(instrumentation) => instrumentation,
-            None => {
-                return Err(Error::UnsupportedCapture(
-                    "mesh extraction found no mesh shader stage to instrument".to_owned(),
-                ));
-            }
+        let Some(mesh) = stages.mesh.as_ref() else {
+            return Err(Error::UnsupportedCapture(
+                "mesh extraction found no mesh shader stage to instrument".to_owned(),
+            ));
         };
+        let mut instrumentation =
+            match instrument_pipeline(capture, Some(mesh), None, slots, false)? {
+                Some(instrumentation) => instrumentation,
+                None => {
+                    return Err(Error::UnsupportedCapture(
+                        "mesh extraction found no mesh shader stage to instrument".to_owned(),
+                    ));
+                }
+            };
         let output = run_pass(
             capture,
             event,
@@ -239,8 +225,14 @@ pub fn extract(
             validation,
         });
     }
-    let task_instrumentation = instrument_pipeline(capture, pipeline, slots, true)?
-        .expect("a task mesh pipeline carries a task stage");
+    let task_instrumentation = instrument_pipeline(
+        capture,
+        stages.mesh.as_ref(),
+        stages.task.as_ref(),
+        slots,
+        true,
+    )?
+    .expect("a task mesh pipeline carries a task stage");
     let task_output = run_pass(
         capture,
         event,
@@ -253,7 +245,13 @@ pub fn extract(
     merge_validation(&mut validation, task_output.validation);
     let task_bytes = task_output.value;
     let emitted = meshlets_of(&task_instrumentation, &task_bytes).unwrap_or(slots);
-    let mut instrumentation = match instrument_pipeline(capture, pipeline, emitted, false)? {
+    let mut instrumentation = match instrument_pipeline(
+        capture,
+        stages.mesh.as_ref(),
+        stages.task.as_ref(),
+        emitted,
+        false,
+    )? {
         Some(instrumentation) => instrumentation,
         None => {
             return Err(Error::UnsupportedCapture(
@@ -341,29 +339,21 @@ fn meshlets_of(instrumentation: &MeshInstrumentation, bytes: &[u8]) -> Option<u6
     Some(total)
 }
 
-fn mesh_pipeline(
+fn mesh_stages(
     capture: &lampas_frame::Capture,
     frame: u32,
     event: u32,
-) -> Result<(ObjectId, bool), Error> {
+) -> Result<MeshStages, Error> {
     let model = lampas_frame::Frame::build(capture, frame)?;
     let entry = model
         .events
         .iter()
         .find(|candidate| candidate.id.raw() == event)
         .ok_or(Error::MissingEvent(event))?;
-    let pipeline = entry.pipeline.ok_or(Error::MissingEvent(event))?;
-    let Some(object) = capture.objects.get(pipeline) else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    let Object::GraphicsPipeline(graphics) = &object.object else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    let has_task = graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == STAGE_TASK_EXT);
-    Ok((pipeline, has_task))
+    Ok(MeshStages {
+        mesh: crate::shader_probe::stage_ref_opt(capture, entry, STAGE_MESH_EXT)?,
+        task: crate::shader_probe::stage_ref_opt(capture, entry, STAGE_TASK_EXT)?,
+    })
 }
 
 fn run_pass(

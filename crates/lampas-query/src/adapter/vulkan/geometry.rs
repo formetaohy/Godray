@@ -118,15 +118,23 @@ impl Plan {
             .state
             .as_ref()
             .ok_or(GeometryError::MissingState { event })?;
-        let pipeline_id = state
-            .pipeline
-            .ok_or(GeometryError::MissingPipeline { event })?;
-        let Some(Object::GraphicsPipeline(pipeline)) =
-            capture.objects.get(pipeline_id).map(|entry| &entry.object)
-        else {
-            return Err(GeometryError::MissingPipelineObject {
-                pipeline: pipeline_id,
-            });
+        let pipeline = match entry.pipeline {
+            Some(pipeline_id) => {
+                let Some(Object::GraphicsPipeline(pipeline)) =
+                    capture.objects.get(pipeline_id).map(|entry| &entry.object)
+                else {
+                    return Err(GeometryError::MissingPipelineObject {
+                        pipeline: pipeline_id,
+                    });
+                };
+                Some(pipeline)
+            }
+            None => {
+                if state.shader_objects.is_empty() {
+                    return Err(GeometryError::MissingPipeline { event });
+                }
+                None
+            }
         };
         let dynamic = state.dynamic.iter().rev().find_map(|state| match state {
             DynamicState::VertexInput {
@@ -135,10 +143,17 @@ impl Plan {
             } => Some((bindings.as_slice(), attributes.as_slice())),
             _ => None,
         });
-        let (bindings, attributes) = dynamic.unwrap_or((
-            pipeline.vertex_bindings.as_slice(),
-            pipeline.vertex_attributes.as_slice(),
-        ));
+        let (bindings, attributes): (
+            &[lampas_model::vulkan::VertexBinding],
+            &[lampas_model::vulkan::VertexAttribute],
+        ) = match (dynamic, pipeline) {
+            (Some((bindings, attributes)), _) => (bindings, attributes),
+            (None, Some(pipeline)) => (
+                pipeline.vertex_bindings.as_slice(),
+                pipeline.vertex_attributes.as_slice(),
+            ),
+            (None, None) => (&[], &[]),
+        };
         let attributes = attributes
             .iter()
             .map(attribute_plan)
@@ -204,11 +219,18 @@ impl Plan {
         for binding in &plans {
             note(binding.buffer)?;
         }
-        let restart_enable =
-            match state.dynamic_gated(pipeline, DynamicKind::PrimitiveRestartEnable) {
+        let restart_enable = match pipeline {
+            Some(pipeline) => {
+                match state.dynamic_gated(pipeline, DynamicKind::PrimitiveRestartEnable) {
+                    Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
+                    _ => pipeline.primitive_restart,
+                }
+            }
+            None => match state.dynamic(DynamicKind::PrimitiveRestartEnable) {
                 Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
-                _ => pipeline.primitive_restart,
-            };
+                _ => false,
+            },
+        };
         let mut index_restart = None;
         let index = match (&call, &state.index_buffer) {
             (
@@ -981,18 +1003,8 @@ fn export_obj_text(
         })?;
     let depth = entry.depth;
     let mesh_pipeline = lampas_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
-    let tessellation_pipeline = entry
-        .pipeline
-        .and_then(|pipeline| capture.objects.get(pipeline))
-        .is_some_and(|entry| match &entry.object {
-            Object::GraphicsPipeline(pipeline) => pipeline.stages.iter().any(|stage| {
-                stage.stage == lampas_shader::ShaderStage::TessellationEvaluation.vulkan_flag()
-            }),
-            _ => false,
-        });
-    let geometry_pipeline = entry
-        .pipeline
-        .is_some_and(|pipeline| lampas_replay::postgs::pipeline_has_geometry(capture, pipeline));
+    let tessellation_pipeline = lampas_replay::posttes::event_has_tessellation(capture, entry);
+    let geometry_pipeline = lampas_replay::postgs::event_has_geometry(capture, entry);
     let (export, note, validation) = if cage {
         let extraction =
             lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;

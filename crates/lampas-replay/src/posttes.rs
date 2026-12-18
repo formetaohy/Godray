@@ -33,13 +33,9 @@ pub struct TessExtraction {
 }
 
 struct TessPlan {
-    pipeline: ObjectId,
-    vertex_module: ObjectId,
-    vertex_stage: u32,
-    control_module: ObjectId,
-    control_stage: u32,
-    evaluation_module: ObjectId,
-    evaluation_stage: u32,
+    vertex: crate::shader_probe::StageRef,
+    control: crate::shader_probe::StageRef,
+    evaluation: crate::shader_probe::StageRef,
     control_points: u32,
     index_buffer: Option<ObjectId>,
     index_type: u32,
@@ -57,61 +53,38 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
         .find(|candidate| candidate.id.raw() == event)
         .ok_or(Error::MissingEvent(event))?;
     let call = entry.draw.clone().ok_or(Error::MissingEvent(event))?;
-    let pipeline = entry.pipeline.ok_or(Error::MissingEvent(event))?;
-    let Some(object) = capture.objects.get(pipeline) else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    let Object::GraphicsPipeline(graphics) = &object.object else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    if graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == STAGE_MESH_EXT || stage.stage == STAGE_TASK_EXT)
+    let pipeline = crate::shader_probe::graphics_pipeline(capture, entry)?;
+    if crate::shader_probe::has_stage(capture, entry, STAGE_MESH_EXT)
+        || crate::shader_probe::has_stage(capture, entry, STAGE_TASK_EXT)
     {
         return Err(Error::UnsupportedCapture(
             "tessellation export applies to mesh pipelines through mesh extraction".to_owned(),
         ));
     }
-    if graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == STAGE_GEOMETRY)
-    {
+    if crate::shader_probe::has_stage(capture, entry, STAGE_GEOMETRY) {
         return Err(Error::UnsupportedCapture(
             "tessellation export of pipelines with a geometry shader".to_owned(),
         ));
     }
-    let vertex = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_VERTEX)
-        .ok_or_else(|| {
+    let vertex =
+        crate::shader_probe::stage_ref_opt(capture, entry, STAGE_VERTEX)?.ok_or_else(|| {
             Error::UnsupportedCapture("tessellation export found no vertex shader stage".to_owned())
         })?;
-    let control = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_TESSELLATION_CONTROL)
+    let control = crate::shader_probe::stage_ref_opt(capture, entry, STAGE_TESSELLATION_CONTROL)?
         .ok_or_else(|| {
-            Error::UnsupportedCapture(
-                "tessellation export found no tessellation control shader stage".to_owned(),
-            )
-        })?;
-    let evaluation = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_TESSELLATION_EVALUATION)
-        .ok_or_else(|| {
-            Error::UnsupportedCapture(
-                "tessellation export found no tessellation evaluation shader stage".to_owned(),
-            )
-        })?;
+        Error::UnsupportedCapture(
+            "tessellation export found no tessellation control shader stage".to_owned(),
+        )
+    })?;
+    let evaluation =
+        crate::shader_probe::stage_ref_opt(capture, entry, STAGE_TESSELLATION_EVALUATION)?
+            .ok_or_else(|| {
+                Error::UnsupportedCapture(
+                    "tessellation export found no tessellation evaluation shader stage".to_owned(),
+                )
+            })?;
     let state = entry.state.as_ref().ok_or(Error::MissingEvent(event))?;
-    let control_points = match state.dynamic_gated(graphics, DynamicKind::PatchControlPoints) {
-        Some(DynamicState::PatchControlPoints(points)) => *points,
-        _ => graphics.patch_control_points,
-    };
+    let control_points = crate::shader_probe::patch_control_points(state, pipeline);
     if control_points == 0 {
         return Err(Error::UnsupportedCapture(
             "tessellation export requires tessellation patch primitives".to_owned(),
@@ -131,11 +104,7 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
             1_000_264_000 => 0xff,
             _ => 0xffff_ffff,
         };
-        let restart_enable =
-            match state.dynamic_gated(graphics, DynamicKind::PrimitiveRestartEnable) {
-                Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
-                _ => graphics.primitive_restart,
-            };
+        let restart_enable = crate::shader_probe::primitive_restart_enable(state, pipeline);
         let value = match state.dynamic(DynamicKind::PrimitiveRestartIndex) {
             Some(DynamicState::PrimitiveRestartIndex(value)) => *value,
             _ => width_restart,
@@ -176,13 +145,9 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
         }
     }
     Ok(TessPlan {
-        pipeline,
-        vertex_module: vertex.module,
-        vertex_stage: vertex.stage,
-        control_module: control.module,
-        control_stage: control.stage,
-        evaluation_module: evaluation.module,
-        evaluation_stage: evaluation.stage,
+        vertex,
+        control,
+        evaluation,
         control_points,
         index_buffer,
         index_type,
@@ -191,6 +156,10 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
         call,
         read_buffers,
     })
+}
+
+pub fn event_has_tessellation(capture: &Capture, event: &lampas_frame::Event) -> bool {
+    crate::shader_probe::has_stage(capture, event, STAGE_TESSELLATION_EVALUATION)
 }
 
 fn options_of(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
@@ -209,16 +178,6 @@ fn options_of(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
         variant: None,
         overrides: Default::default(),
     }
-}
-
-fn shader_code(capture: &Capture, module: ObjectId) -> Result<Vec<u32>, Error> {
-    let Some(entry) = capture.objects.get(module) else {
-        return Err(Error::MissingObject(module.raw()));
-    };
-    let Object::Shader(shader) = &entry.object else {
-        return Err(Error::MissingObject(module.raw()));
-    };
-    Ok(shader.code.clone())
 }
 
 pub fn extract_tessellation(
@@ -331,7 +290,7 @@ pub fn extract_tessellation(
     let needs_forwarding = instances > 1 || instance_base != 0;
     let mut vertex_forward = None;
     if needs_forwarding {
-        let vertex_code = shader_code(capture, plan.vertex_module)?;
+        let vertex_code = crate::shader_probe::stage_code(capture, &plan.vertex)?;
         let forwarded = lampas_shader::gsout::forward_instance(&vertex_code, instance_base)
             .map_err(|error| {
                 Error::UnsupportedCapture(format!("instance forwarding instrumentation: {error}"))
@@ -345,7 +304,7 @@ pub fn extract_tessellation(
         vertex_forward = Some(forwarded);
     }
     let instance_location = vertex_forward.as_ref().map(|forwarded| forwarded.location);
-    let control_code = shader_code(capture, plan.control_module)?;
+    let control_code = crate::shader_probe::stage_code(capture, &plan.control)?;
     let mapping = lampas_shader::tcsout::PatchMapping {
         span: patches,
         patch_base: 0,
@@ -363,21 +322,21 @@ pub fn extract_tessellation(
     let mut control_modules = Vec::new();
     if let Some(forwarded) = &vertex_forward {
         control_modules.push(InstrumentedModule {
-            pipeline: plan.pipeline,
-            destination: plan.pipeline,
-            stage: plan.vertex_stage,
-            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
-            original: plan.vertex_module,
+            pipeline: plan.vertex.target,
+            destination: plan.vertex.target,
+            stage: plan.vertex.stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.vertex.target.raw()),
+            original: plan.vertex.module,
             spirv: forwarded.spirv.clone(),
             spec_id: 0,
         });
     }
     control_modules.push(InstrumentedModule {
-        pipeline: plan.pipeline,
-        destination: plan.pipeline,
-        stage: plan.control_stage,
-        module: ObjectId::from_raw(0x7fff_3000 + plan.pipeline.raw()),
-        original: plan.control_module,
+        pipeline: plan.control.target,
+        destination: plan.control.target,
+        stage: plan.control.stage,
+        module: ObjectId::from_raw(0x7fff_3000 + plan.control.target.raw()),
+        original: plan.control.module,
         spirv: control.spirv.clone(),
         spec_id: control.spec_id,
     });
@@ -395,7 +354,7 @@ pub fn extract_tessellation(
         crate::replay::execute_instrumented(capture, &options(), &control_instrumentation, None)?;
     merge_validation(&mut validation, control_executed.validation);
     let control_bytes = control_executed.value;
-    let evaluation_code = shader_code(capture, plan.evaluation_module)?;
+    let evaluation_code = crate::shader_probe::stage_code(capture, &plan.evaluation)?;
     let evaluation_forward = match instance_location {
         Some(location) => Some(
             lampas_shader::tcsout::forward_instance(&control_code, location).map_err(|error| {
@@ -463,32 +422,32 @@ pub fn extract_tessellation(
     let mut evaluation_modules = Vec::new();
     if let Some(forwarded) = &vertex_forward {
         evaluation_modules.push(InstrumentedModule {
-            pipeline: plan.pipeline,
-            destination: plan.pipeline,
-            stage: plan.vertex_stage,
-            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
-            original: plan.vertex_module,
+            pipeline: plan.vertex.target,
+            destination: plan.vertex.target,
+            stage: plan.vertex.stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.vertex.target.raw()),
+            original: plan.vertex.module,
             spirv: forwarded.spirv.clone(),
             spec_id: 0,
         });
     }
     if let Some(forward) = &evaluation_forward {
         evaluation_modules.push(InstrumentedModule {
-            pipeline: plan.pipeline,
-            destination: plan.pipeline,
-            stage: plan.control_stage,
-            module: ObjectId::from_raw(0x7fff_4000 + plan.pipeline.raw()),
-            original: plan.control_module,
+            pipeline: plan.control.target,
+            destination: plan.control.target,
+            stage: plan.control.stage,
+            module: ObjectId::from_raw(0x7fff_4000 + plan.control.target.raw()),
+            original: plan.control.module,
             spirv: forward.spirv.clone(),
             spec_id: 0,
         });
     }
     evaluation_modules.push(InstrumentedModule {
-        pipeline: plan.pipeline,
-        destination: plan.pipeline,
-        stage: plan.evaluation_stage,
-        module: ObjectId::from_raw(0x7fff_5000 + plan.pipeline.raw()),
-        original: plan.evaluation_module,
+        pipeline: plan.evaluation.target,
+        destination: plan.evaluation.target,
+        stage: plan.evaluation.stage,
+        module: ObjectId::from_raw(0x7fff_5000 + plan.evaluation.target.raw()),
+        original: plan.evaluation.module,
         spirv: output.spirv.clone(),
         spec_id: output.spec_id,
     });

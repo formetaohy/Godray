@@ -1388,7 +1388,7 @@ pub fn custom_resolve(
     })
 }
 
-pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>) -> ShaderObject {
+pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>, link_group: u32) -> ShaderObject {
     let set_layouts = if info.p_set_layouts.is_null() {
         Vec::new()
     } else {
@@ -1424,10 +1424,15 @@ pub fn shader_object(info: &vk::ShaderCreateInfoEXT<'_>) -> ShaderObject {
     } else {
         unsafe { std::slice::from_raw_parts(info.p_code.cast::<u8>(), info.code_size) }.to_vec()
     };
+    let mut flags = info.flags.as_raw();
+    if link_group == 0 {
+        flags &= !lampas_model::vulkan::SHADER_LINK_STAGE_FLAG;
+    }
     ShaderObject {
-        flags: info.flags.as_raw(),
+        flags,
         stage: info.stage.as_raw(),
         next_stage: info.next_stage.as_raw(),
+        link_group,
         code_type: info.code_type.as_raw() as u32,
         code,
         entry_point: c_string(info.p_name),

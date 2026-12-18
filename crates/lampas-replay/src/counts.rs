@@ -40,13 +40,16 @@ pub fn instrument(
             alternate,
             bind_point,
         },
-        ProbeBinding::ShaderObject => {
-            ShaderProbeBinding::ShaderObjects(vec![ShaderObjectBinding {
-                original: target.pipeline,
-                alternate,
-                stage: target.stage_flag,
-            }])
-        }
+        ProbeBinding::ShaderObject => ShaderProbeBinding::ShaderObjects(
+            crate::shader_probe::shader_object_alternates(capture, target.pipeline, 0x7fff_5000)?
+                .into_iter()
+                .map(|(original, alternate, stage)| ShaderObjectBinding {
+                    original,
+                    alternate,
+                    stage,
+                })
+                .collect(),
+        ),
     };
     let probe = ShaderProbe {
         binding,

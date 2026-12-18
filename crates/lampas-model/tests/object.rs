@@ -993,6 +993,7 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
         flags: 0,
         stage: 0x10,
         next_stage: 0,
+        link_group: 7,
         code_type: 0,
         code: vec![1, 2, 3],
         entry_point: "main".to_owned(),
@@ -1011,6 +1012,7 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
     let Object::ShaderObject(decoded) = round_trip_object(Object::ShaderObject(shader)) else {
         panic!("expected shader object");
     };
+    assert_eq!(decoded.link_group, 7);
     assert_eq!(
         decoded.custom_resolve,
         Some(CustomResolve {

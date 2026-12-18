@@ -100,6 +100,10 @@ impl MappingBuild {
         let _ = &self.banks;
         (&self.header as *const RawShaderMappingInfo).cast::<c_void>()
     }
+
+    pub fn set_next(&mut self, next: *const c_void) {
+        self.header.p_next = next;
+    }
 }
 
 fn embedded_sampler(source: &MappingSource) -> Option<&Sampler> {

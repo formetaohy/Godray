@@ -126,7 +126,9 @@ pub(crate) fn apply_scene(
             }
             Object::ShaderObject(shader) => {
                 let replacement = shader_object_replacement(id, shader, words)?;
-                scene.replace_shader_object(context, id, &replacement)?;
+                let mut patches = std::collections::BTreeMap::new();
+                patches.insert(id, replacement);
+                scene.replace_shader_object_group(context, capture, &patches)?;
             }
             _ => {
                 return Err(Error::InvalidOverride(format!(
@@ -330,6 +332,7 @@ mod tests {
             flags: 0,
             stage: 0x10,
             next_stage: 0,
+            link_group: 0,
             code_type: SHADER_CODE_TYPE_SPIRV,
             code: vec![],
             entry_point: "main".to_owned(),

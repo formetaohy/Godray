@@ -130,21 +130,6 @@ pub fn collect(
                 module_id.raw()
             )));
         };
-        if shader_object
-            && matches!(
-                module_stage,
-                ShaderStage::RayGeneration
-                    | ShaderStage::Intersection
-                    | ShaderStage::AnyHit
-                    | ShaderStage::ClosestHit
-                    | ShaderStage::Miss
-                    | ShaderStage::Callable
-            )
-        {
-            return Err(Error::UnsupportedCapture(
-                "shader object shader messages do not support ray tracing stages".to_owned(),
-            ));
-        }
         if stage.is_some_and(|requested| requested != module_stage) {
             continue;
         }
@@ -210,16 +195,24 @@ pub fn collect(
         ));
     }
     let binding = if shader_object {
-        ShaderProbeBinding::ShaderObjects(
-            modules
-                .iter()
-                .map(|module| ShaderObjectBinding {
-                    original: module.original,
-                    alternate: module.destination,
-                    stage: module.stage,
-                })
-                .collect(),
-        )
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bindings = Vec::new();
+        for module in &modules {
+            for (original, alternate, stage) in crate::shader_probe::shader_object_alternates(
+                capture,
+                module.original,
+                0x7fff_4000,
+            )? {
+                if seen.insert(original) {
+                    bindings.push(ShaderObjectBinding {
+                        original,
+                        alternate,
+                        stage,
+                    });
+                }
+            }
+        }
+        ShaderProbeBinding::ShaderObjects(bindings)
     } else {
         ShaderProbeBinding::Pipeline {
             original: target_id,

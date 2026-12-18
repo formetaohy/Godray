@@ -274,9 +274,7 @@ fn read_index(data: &[u8], byte: u64, width: u64) -> Option<u32> {
 }
 
 struct VertexPlan {
-    pipeline: ObjectId,
-    stage_module: ObjectId,
-    stage: u32,
+    stage: crate::shader_probe::StageRef,
     call: DrawCall,
     indexed: bool,
     topology: u32,
@@ -296,57 +294,35 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
         .find(|candidate| candidate.id.raw() == event)
         .ok_or(Error::MissingEvent(event))?;
     let call = entry.draw.clone().ok_or(Error::MissingEvent(event))?;
-    let pipeline = entry.pipeline.ok_or(Error::MissingEvent(event))?;
-    let Some(object) = capture.objects.get(pipeline) else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    let Object::GraphicsPipeline(graphics) = &object.object else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    if graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == STAGE_MESH_EXT || stage.stage == STAGE_TASK_EXT)
+    let pipeline = crate::shader_probe::graphics_pipeline(capture, entry)?;
+    if crate::shader_probe::has_stage(capture, entry, STAGE_MESH_EXT)
+        || crate::shader_probe::has_stage(capture, entry, STAGE_TASK_EXT)
     {
         return Err(Error::UnsupportedCapture(
             "vertex export applies to mesh pipelines through mesh extraction".to_owned(),
         ));
     }
     let geometry_flag = lampas_shader::ShaderStage::Geometry.vulkan_flag();
-    if graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == geometry_flag)
-    {
+    if crate::shader_probe::has_stage(capture, entry, geometry_flag) {
         return Err(Error::UnsupportedCapture(
             "vertex export of pipelines with a geometry shader".to_owned(),
         ));
     }
     let vertex_stage_flag = lampas_shader::ShaderStage::Vertex.vulkan_flag();
-    let stage = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_TESSELLATION_EVALUATION)
-        .or_else(|| {
-            graphics
-                .stages
-                .iter()
-                .find(|stage| stage.stage == vertex_stage_flag)
-        })
-        .ok_or_else(|| {
+    let stage_flag =
+        match crate::shader_probe::has_stage(capture, entry, STAGE_TESSELLATION_EVALUATION) {
+            true => STAGE_TESSELLATION_EVALUATION,
+            false => vertex_stage_flag,
+        };
+    let stage =
+        crate::shader_probe::stage_ref_opt(capture, entry, stage_flag)?.ok_or_else(|| {
             Error::UnsupportedCapture(
                 "vertex export found no vertex or tessellation evaluation shader stage".to_owned(),
             )
         })?;
     let state = entry.state.as_ref().ok_or(Error::MissingEvent(event))?;
-    let topology = match state.dynamic_gated(graphics, DynamicKind::PrimitiveTopology) {
-        Some(DynamicState::PrimitiveTopology(value)) => *value,
-        _ => graphics.topology,
-    };
-    let restart_enable = match state.dynamic_gated(graphics, DynamicKind::PrimitiveRestartEnable) {
-        Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
-        _ => graphics.primitive_restart,
-    };
+    let topology = crate::shader_probe::topology(state, pipeline, event)?;
+    let restart_enable = crate::shader_probe::primitive_restart_enable(state, pipeline);
     let mut restart = None;
     let mut index_type = 1u32;
     let mut index_offset = 0u64;
@@ -395,15 +371,9 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
         }
         _ => {}
     }
-    let patch_control_points = match state.dynamic_gated(graphics, DynamicKind::PatchControlPoints)
-    {
-        Some(DynamicState::PatchControlPoints(points)) => *points,
-        _ => graphics.patch_control_points,
-    };
+    let patch_control_points = crate::shader_probe::patch_control_points(state, pipeline);
     Ok(VertexPlan {
-        pipeline,
-        stage_module: stage.module,
-        stage: stage.stage,
+        stage,
         call,
         indexed,
         topology,
@@ -521,13 +491,8 @@ pub fn extract_vertex(
         vertex_base: low as u32,
         instance_base: first_instance,
     };
-    let Some(shader_entry) = capture.objects.get(plan.stage_module) else {
-        return Err(Error::MissingObject(plan.stage_module.raw()));
-    };
-    let Object::Shader(shader) = &shader_entry.object else {
-        return Err(Error::MissingObject(plan.stage_module.raw()));
-    };
-    let instrumented = lampas_shader::vsout::instrument_vertex(&shader.code, &mapping, None)
+    let code = crate::shader_probe::stage_code(capture, &plan.stage)?;
+    let instrumented = lampas_shader::vsout::instrument_vertex(&code, &mapping, None)
         .map_err(|error| Error::UnsupportedCapture(format!("vertex instrumentation: {error}")))?;
     let stride = u64::from(instrumented.output.stride);
     let size = total
@@ -535,11 +500,11 @@ pub fn extract_vertex(
         .ok_or_else(|| Error::UnsupportedCapture("vertex export size overflow".to_owned()))?;
     let instrumentation = Instrumentation {
         modules: vec![InstrumentedModule {
-            pipeline: plan.pipeline,
-            destination: plan.pipeline,
-            stage: plan.stage,
-            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
-            original: plan.stage_module,
+            pipeline: plan.stage.target,
+            destination: plan.stage.target,
+            stage: plan.stage.stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.stage.target.raw()),
+            original: plan.stage.module,
             spirv: instrumented.spirv.clone(),
             spec_id: instrumented.output.spec_id,
         }],

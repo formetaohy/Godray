@@ -655,7 +655,11 @@ fn emit_record_write(
         &mut out,
         Op::Load,
         uint,
-        vec![Operand::IdRef(capacity_pointer)],
+        vec![
+            Operand::IdRef(capacity_pointer),
+            Operand::MemoryAccess(MemoryAccess::ALIGNED),
+            Operand::LiteralBit32(4),
+        ],
     );
     let boolean = emitter.boolean();
     let fits = emitter.append(
@@ -889,7 +893,12 @@ pub fn instrument_geometry(
                     }
                     Op::Return => {
                         if entries.contains(&function_id) {
-                            return_sites.push((function_index, block_index, instruction_index));
+                            let after_end_primitive = instruction_index > 0
+                                && block.instructions[instruction_index - 1].class.opcode
+                                    == Op::EndPrimitive;
+                            if !after_end_primitive {
+                                return_sites.push((function_index, block_index, instruction_index));
+                            }
                         }
                     }
                     Op::EmitStreamVertex | Op::EndStreamPrimitive => {

@@ -234,11 +234,11 @@ fn instrument_rewrites_mesh_output_and_assigns_aligned_slot_layout() {
     assert_eq!(layout.indices_offset, MESH_HEADER_BYTES);
     assert_eq!(layout.indices_bytes, 16);
     assert_eq!(layout.vertex_data_offset, 48);
-    assert_eq!(layout.primitive_data_offset, 120);
+    assert_eq!(layout.primitive_data_offset, 144);
     assert_eq!(layout.indices_per_primitive, 3);
     assert_eq!(layout.max_vertices, 3);
     assert_eq!(layout.max_primitives, 1);
-    assert_eq!(layout.meshlet_stride, 132);
+    assert_eq!(layout.meshlet_stride, 148);
 
     assert_eq!(layout.index_slot.as_ref().unwrap().variable, 14);
     let index_slot = layout.index_slot.unwrap();
@@ -269,7 +269,7 @@ fn instrument_rewrites_mesh_output_and_assigns_aligned_slot_layout() {
     assert_eq!(vertex.name, "vertex");
     assert_eq!(vertex.location, Some(0));
     assert_eq!(vertex.offset, 48);
-    assert_eq!(vertex.stride, 24);
+    assert_eq!(vertex.stride, 32);
     assert_eq!(vertex.array_length, 3);
     assert_eq!(vertex.leaf.len(), 2);
     assert_eq!(vertex.leaf[0].path, vec![0]);
@@ -303,7 +303,7 @@ fn instrument_rewrites_mesh_output_and_assigns_aligned_slot_layout() {
     assert_eq!(primitive.name, "primitive");
     assert_eq!(primitive.location, Some(1));
     assert!(primitive.flat);
-    assert_eq!(primitive.offset, 128);
+    assert_eq!(primitive.offset, 144);
     assert_eq!(primitive.stride, 4);
     assert_eq!(primitive.array_length, 1);
     assert_eq!(

@@ -120,33 +120,50 @@ pub(crate) fn apply_instrumentation(
     }
     let info = vk::BufferDeviceAddressInfo::default().buffer(state.buffer);
     let address = context.buffer_address(&info)?;
-    for module in &instrumentation.modules {
-        let shader_object = matches!(
-            capture
-                .objects
-                .get(module.pipeline)
-                .map(|entry| &entry.object),
-            Some(Object::ShaderObject(_))
-        );
-        if shader_object {
-            continue;
-        }
-        let create = vk::ShaderModuleCreateInfo::default().code(&module.spirv);
-        let handle = check("vkCreateShaderModule", unsafe {
-            context.device.create_shader_module(&create, None)
-        })?;
-        scene.shaders.insert(module.module, handle);
-        scene.register_owner(module.module, scene.owner(module.pipeline)?);
-    }
-    let mut groups: std::collections::BTreeMap<(ObjectId, ObjectId), Vec<&InstrumentedModule>> =
+    let mut pipeline_groups: std::collections::BTreeMap<
+        (ObjectId, ObjectId),
+        Vec<&InstrumentedModule>,
+    > = std::collections::BTreeMap::new();
+    let mut shader_object_groups: std::collections::BTreeMap<ObjectId, Vec<&InstrumentedModule>> =
         std::collections::BTreeMap::new();
     for module in &instrumentation.modules {
-        groups
-            .entry((module.pipeline, module.destination))
-            .or_default()
-            .push(module);
+        let Some(object) = capture
+            .objects
+            .get(module.pipeline)
+            .map(|entry| &entry.object)
+        else {
+            return Err(Error::MissingObject(module.pipeline.raw()));
+        };
+        match object {
+            Object::ShaderObject(_) => {
+                let members =
+                    crate::shader_probe::shader_object_link_group(capture, module.pipeline)?;
+                let Some(anchor) = members.first().copied() else {
+                    return Err(Error::MissingObject(module.pipeline.raw()));
+                };
+                if !members.contains(&module.pipeline) {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "shader object {} is missing from its linked shader object group",
+                        module.pipeline.raw()
+                    )));
+                }
+                shader_object_groups.entry(anchor).or_default().push(module);
+            }
+            _ => {
+                let create = vk::ShaderModuleCreateInfo::default().code(&module.spirv);
+                let handle = check("vkCreateShaderModule", unsafe {
+                    context.device.create_shader_module(&create, None)
+                })?;
+                scene.shaders.insert(module.module, handle);
+                scene.register_owner(module.module, scene.owner(module.pipeline)?);
+                pipeline_groups
+                    .entry((module.pipeline, module.destination))
+                    .or_default()
+                    .push(module);
+            }
+        }
     }
-    for ((pipeline_id, destination), modules) in groups {
+    for ((pipeline_id, destination), modules) in pipeline_groups {
         let Some(entry) = capture.objects.get(pipeline_id) else {
             return Err(Error::MissingObject(pipeline_id.raw()));
         };
@@ -221,38 +238,98 @@ pub(crate) fn apply_instrumentation(
                     unsafe { context.device.destroy_pipeline(previous, None) };
                 }
             }
-            Object::ShaderObject(shader) => {
-                if modules.len() != 1 {
-                    return Err(Error::UnsupportedCapture(format!(
-                        "shader object {} instrumentation grouped {} modules into one destination",
-                        pipeline_id.raw(),
-                        modules.len()
-                    )));
-                }
-                if shader.linked() {
-                    return Err(Error::UnsupportedCapture(format!(
-                        "shader object {} uses linked stages, which lampas cannot instrument",
-                        pipeline_id.raw()
-                    )));
-                }
-                if shader.code_type != SHADER_CODE_TYPE_SPIRV {
-                    return Err(Error::UnsupportedCapture(format!(
-                        "shader object {} does not carry SPIR-V code, which instrumentation requires",
-                        pipeline_id.raw()
-                    )));
-                }
-                let module = modules[0];
-                let mut patched = shader.clone();
-                patched.code = module
-                    .spirv
-                    .iter()
-                    .flat_map(|word| word.to_le_bytes())
-                    .collect();
-                merge_specialization(&mut patched.specialization, module.spec_id, address);
-                scene.register_owner(destination, scene.owner(pipeline_id)?);
-                scene.replace_shader_object(context, destination, &patched)?;
-            }
             _ => return Err(Error::MissingObject(pipeline_id.raw())),
+        }
+    }
+    for modules in shader_object_groups.values() {
+        let first = modules[0];
+        let members = crate::shader_probe::shader_object_link_group(capture, first.pipeline)?;
+        let mut mode: Option<Option<u32>> = None;
+        for module in modules {
+            if !members.contains(&module.pipeline) {
+                return Err(Error::UnsupportedCapture(
+                    "shader object instrumentation grouped modules from different linked shader object groups"
+                        .to_owned(),
+                ));
+            }
+            let current = if module.destination == module.pipeline {
+                None
+            } else {
+                Some(module.destination.raw().wrapping_sub(module.pipeline.raw()))
+            };
+            match mode {
+                None => mode = Some(current),
+                Some(existing) if existing != current => {
+                    return Err(Error::UnsupportedCapture(
+                        "shader object instrumentation mixes alternate and in-place shader object replacements"
+                            .to_owned(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let mut patches = std::collections::BTreeMap::new();
+        for module in modules {
+            let Some(Object::ShaderObject(shader)) = capture
+                .objects
+                .get(module.pipeline)
+                .map(|entry| &entry.object)
+            else {
+                return Err(Error::MissingObject(module.pipeline.raw()));
+            };
+            if shader.code_type != SHADER_CODE_TYPE_SPIRV {
+                return Err(Error::UnsupportedCapture(format!(
+                    "shader object {} does not carry SPIR-V code, which instrumentation requires",
+                    module.pipeline.raw()
+                )));
+            }
+            if module.stage != 0 && shader.stage != 0 && shader.stage & module.stage == 0 {
+                return Err(Error::UnsupportedCapture(format!(
+                    "shader object {} was created for stage flags {:#x}, not {:#x}",
+                    module.pipeline.raw(),
+                    shader.stage,
+                    module.stage
+                )));
+            }
+            let mut patched = shader.clone();
+            patched.code = module
+                .spirv
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            merge_specialization(&mut patched.specialization, module.spec_id, address);
+            if patches.insert(module.pipeline, patched).is_some() {
+                return Err(Error::UnsupportedCapture(format!(
+                    "shader object {} received more than one instrumented replacement",
+                    module.pipeline.raw()
+                )));
+            }
+        }
+        match mode.expect("shader object module group is not empty") {
+            None => scene.replace_shader_object_group(context, capture, &patches)?,
+            Some(base) => {
+                let owner = scene.owner(first.pipeline)?;
+                let mut entries = Vec::with_capacity(members.len());
+                for member in &members {
+                    if scene.owner(*member)? != owner {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "linked shader object group of {} spans multiple captured devices",
+                            member.raw()
+                        )));
+                    }
+                    let model = match patches.get(member) {
+                        Some(patched) => patched.clone(),
+                        None => match capture.objects.get(*member).map(|entry| &entry.object) {
+                            Some(Object::ShaderObject(original)) => original.clone(),
+                            _ => return Err(Error::MissingObject(member.raw())),
+                        },
+                    };
+                    let destination = ObjectId::from_raw(base.wrapping_add(member.raw()));
+                    scene.register_owner(destination, owner);
+                    entries.push((destination, model));
+                }
+                scene.install_shader_object_group(context, owner, &entries)?;
+            }
         }
     }
     Ok(state)

@@ -501,11 +501,39 @@ pub unsafe extern "system" fn create_shaders(
     }
     let infos = unsafe { std::slice::from_raw_parts(create_infos, create_info_count as usize) };
     let created = unsafe { std::slice::from_raw_parts(shaders, create_info_count as usize) };
-    for (info, shader) in infos.iter().zip(created.iter()) {
-        let object = Object::ShaderObject(translate::shader_object(info));
-        state::register_object_shared(
+    let ids: Vec<lampas_core::ObjectId> = created
+        .iter()
+        .map(|shader| state::allocate_object_id(ObjectKind::ShaderObject, handle_of(*shader)))
+        .collect();
+    let linked: Vec<lampas_core::ObjectId> = infos
+        .iter()
+        .zip(ids.iter())
+        .filter(|(info, _)| {
+            vk::ShaderCreateFlagsEXT::from_raw(info.flags.as_raw())
+                .contains(vk::ShaderCreateFlagsEXT::LINK_STAGE)
+        })
+        .map(|(_, id)| *id)
+        .collect();
+    let link_group = if create_info_count > 1 && linked.len() > 1 {
+        linked
+            .iter()
+            .map(|id| id.raw())
+            .min()
+            .expect("linked shader object set is not empty")
+    } else {
+        0
+    };
+    for ((info, shader), id) in infos.iter().zip(created.iter()).zip(ids.iter()) {
+        let linked_member = vk::ShaderCreateFlagsEXT::from_raw(info.flags.as_raw())
+            .contains(vk::ShaderCreateFlagsEXT::LINK_STAGE)
+            && link_group != 0;
+        let object = Object::ShaderObject(translate::shader_object(
+            info,
+            if linked_member { link_group } else { 0 },
+        ));
+        state::register_allocated_object_shared(
+            *id,
             device,
-            ObjectKind::ShaderObject,
             handle_of(*shader),
             object,
             ResourceEntry::Other,

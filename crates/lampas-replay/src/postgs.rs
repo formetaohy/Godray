@@ -24,24 +24,13 @@ pub struct GeometryExtraction {
     pub validation: Option<ValidationReport>,
 }
 
-pub fn pipeline_has_geometry(capture: &Capture, pipeline: ObjectId) -> bool {
-    capture
-        .objects
-        .get(pipeline)
-        .is_some_and(|entry| match &entry.object {
-            Object::GraphicsPipeline(graphics) => graphics
-                .stages
-                .iter()
-                .any(|stage| stage.stage == STAGE_GEOMETRY),
-            _ => false,
-        })
+pub fn event_has_geometry(capture: &Capture, event: &lampas_frame::Event) -> bool {
+    crate::shader_probe::has_stage(capture, event, STAGE_GEOMETRY)
 }
 
 struct GeometryPlan {
-    pipeline: ObjectId,
-    stage_module: ObjectId,
-    stage: u32,
-    producer_module: Option<(ObjectId, u32)>,
+    stage: crate::shader_probe::StageRef,
+    producer: Option<crate::shader_probe::StageRef>,
     call: DrawCall,
     indexed: bool,
     topology: u32,
@@ -60,54 +49,29 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<GeometryPlan, Error
         .find(|candidate| candidate.id.raw() == event)
         .ok_or(Error::MissingEvent(event))?;
     let call = entry.draw.clone().ok_or(Error::MissingEvent(event))?;
-    let pipeline = entry.pipeline.ok_or(Error::MissingEvent(event))?;
-    let Some(object) = capture.objects.get(pipeline) else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    let Object::GraphicsPipeline(graphics) = &object.object else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    if graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == STAGE_MESH_EXT || stage.stage == STAGE_TASK_EXT)
+    let pipeline = crate::shader_probe::graphics_pipeline(capture, entry)?;
+    if crate::shader_probe::has_stage(capture, entry, STAGE_MESH_EXT)
+        || crate::shader_probe::has_stage(capture, entry, STAGE_TASK_EXT)
     {
         return Err(Error::UnsupportedCapture(
             "geometry extraction applies to mesh pipelines through mesh extraction".to_owned(),
         ));
     }
-    if graphics
-        .stages
-        .iter()
-        .any(|stage| stage.stage == STAGE_TESSELLATION_EVALUATION)
-    {
+    if crate::shader_probe::has_stage(capture, entry, STAGE_TESSELLATION_EVALUATION) {
         return Err(Error::UnsupportedCapture(
             "geometry extraction of tessellated pipelines; input patch expansion is not statically countable".to_owned(),
         ));
     }
-    let stage = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == STAGE_GEOMETRY)
-        .ok_or_else(|| {
+    let stage =
+        crate::shader_probe::stage_ref_opt(capture, entry, STAGE_GEOMETRY)?.ok_or_else(|| {
             Error::UnsupportedCapture(
                 "geometry extraction found no geometry shader stage".to_owned(),
             )
         })?;
-    let producer_module = graphics
-        .stages
-        .iter()
-        .find(|candidate| candidate.stage == STAGE_VERTEX)
-        .map(|candidate| (candidate.module, candidate.stage));
+    let producer = crate::shader_probe::stage_ref_opt(capture, entry, STAGE_VERTEX)?;
     let state = entry.state.as_ref().ok_or(Error::MissingEvent(event))?;
-    let topology = match state.dynamic_gated(graphics, DynamicKind::PrimitiveTopology) {
-        Some(DynamicState::PrimitiveTopology(value)) => *value,
-        _ => graphics.topology,
-    };
-    let restart_enable = match state.dynamic_gated(graphics, DynamicKind::PrimitiveRestartEnable) {
-        Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
-        _ => graphics.primitive_restart,
-    };
+    let topology = crate::shader_probe::topology(state, pipeline, event)?;
+    let restart_enable = crate::shader_probe::primitive_restart_enable(state, pipeline);
     let mut restart = None;
     let mut index_type = 1u32;
     let mut index_offset = 0u64;
@@ -162,10 +126,8 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<GeometryPlan, Error
         }
     }
     Ok(GeometryPlan {
-        pipeline,
-        stage_module: stage.module,
-        stage: stage.stage,
-        producer_module,
+        stage,
+        producer,
         call,
         indexed,
         topology,
@@ -193,16 +155,6 @@ fn options_of(event: u32, depth: u32, frame: u32, validate: bool) -> Options {
         variant: None,
         overrides: Default::default(),
     }
-}
-
-fn shader_code(capture: &Capture, module: ObjectId) -> Result<Vec<u32>, Error> {
-    let Some(entry) = capture.objects.get(module) else {
-        return Err(Error::MissingObject(module.raw()));
-    };
-    let Object::Shader(shader) = &entry.object else {
-        return Err(Error::MissingObject(module.raw()));
-    };
-    Ok(shader.code.clone())
 }
 
 fn primitives_in_run(topology: u32, elements: u32) -> u64 {
@@ -280,7 +232,7 @@ pub fn extract_geometry(
     validate: bool,
 ) -> Result<GeometryExtraction, Error> {
     let plan = plan(capture, frame, event)?;
-    let code = shader_code(capture, plan.stage_module)?;
+    let code = crate::shader_probe::stage_code(capture, &plan.stage)?;
     let output_probe = lampas_shader::gsout::geometry_modes(&code)
         .map_err(|error| Error::UnsupportedCapture(format!("geometry modes: {error}")))?;
     if !topology_compatible(output_probe.input, plan.topology) {
@@ -330,8 +282,8 @@ pub fn extract_geometry(
     let instance_base = subs.iter().map(|sub| sub.first_instance).min().unwrap_or(0);
     let mut modules = Vec::new();
     let mut instance_location = None;
-    if let Some((producer_module, producer_stage)) = plan.producer_module {
-        let producer_code = shader_code(capture, producer_module)?;
+    if let Some(producer) = plan.producer {
+        let producer_code = crate::shader_probe::stage_code(capture, &producer)?;
         if let Some(forwarded) = lampas_shader::gsout::forward_instance(
             &producer_code,
             instance_base,
@@ -341,11 +293,11 @@ pub fn extract_geometry(
         })? {
             instance_location = Some(forwarded.location);
             modules.push(InstrumentedModule {
-                pipeline: plan.pipeline,
-                destination: plan.pipeline,
-                stage: producer_stage,
-                module: ObjectId::from_raw(0x7fff_4100 + plan.pipeline.raw()),
-                original: producer_module,
+                pipeline: producer.target,
+                destination: producer.target,
+                stage: producer.stage,
+                module: ObjectId::from_raw(0x7fff_4100 + producer.target.raw()),
+                original: producer.module,
                 spirv: forwarded.spirv,
                 spec_id: 0,
             });
@@ -404,7 +356,7 @@ pub fn extract_geometry(
     let max_vertices = u64::from(output.mode.max_vertices.max(1));
     let capacity = total_primitives
         .saturating_mul(invocations)
-        .saturating_mul(max_vertices.saturating_add(1));
+        .saturating_mul(max_vertices.saturating_add(2));
     if capacity > (1u64 << 26) {
         return Err(Error::UnsupportedCapture(
             "geometry extraction record count exceeds memory bounds".to_owned(),
@@ -425,11 +377,11 @@ pub fn extract_geometry(
         )
         .ok_or_else(|| Error::UnsupportedCapture("geometry extraction size overflow".to_owned()))?;
     modules.push(InstrumentedModule {
-        pipeline: plan.pipeline,
-        destination: plan.pipeline,
-        stage: plan.stage,
-        module: ObjectId::from_raw(0x7fff_4000 + plan.pipeline.raw()),
-        original: plan.stage_module,
+        pipeline: plan.stage.target,
+        destination: plan.stage.target,
+        stage: plan.stage.stage,
+        module: ObjectId::from_raw(0x7fff_4000 + plan.stage.target.raw()),
+        original: plan.stage.module,
         spirv: output.spirv.clone(),
         spec_id: output.spec_id,
     });

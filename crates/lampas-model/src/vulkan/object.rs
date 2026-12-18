@@ -2896,6 +2896,7 @@ pub struct ShaderObject {
     pub flags: u32,
     pub stage: u32,
     pub next_stage: u32,
+    pub link_group: u32,
     pub code_type: u32,
     pub code: Vec<u8>,
     pub entry_point: String,
@@ -2925,6 +2926,7 @@ impl ShaderObject {
         writer.u32(self.flags);
         writer.u32(self.stage);
         writer.u32(self.next_stage);
+        writer.u32(self.link_group);
         writer.u32(self.code_type);
         put_bytes(writer, &self.code)?;
         writer.string(&self.entry_point)?;
@@ -2957,6 +2959,7 @@ impl ShaderObject {
             flags: reader.u32()?,
             stage: reader.u32()?,
             next_stage: reader.u32()?,
+            link_group: reader.u32()?,
             code_type: reader.u32()?,
             code: get_bytes(reader)?,
             entry_point: reader.string()?,

@@ -67,6 +67,13 @@ struct BufferDeviceAddressAlignmentAllocateInfoValve {
     alignment: u32,
 }
 
+#[repr(C)]
+struct RequiredSubgroupSizeRaw {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    required_subgroup_size: u32,
+}
+
 pub fn preserved_store(op: u32) -> u32 {
     match op {
         STORE_OP_DONT_CARE | STORE_OP_NONE => STORE_OP_STORE,
@@ -1075,14 +1082,34 @@ impl Scene {
                 )?;
             }
         }
+        let mut shader_object_groups: BTreeMap<
+            u32,
+            Vec<(ObjectId, lampas_model::vulkan::ShaderObject)>,
+        > = BTreeMap::new();
         for entry in capture.objects.iter() {
             if let Object::ShaderObject(shader) = &entry.object {
-                scene.create_shader_object(
-                    federation.object_realm(capture, entry.id)?,
-                    entry.id,
-                    shader,
-                )?;
+                let key = if shader.link_group == 0 {
+                    entry.id.raw()
+                } else {
+                    shader.link_group
+                };
+                shader_object_groups
+                    .entry(key)
+                    .or_default()
+                    .push((entry.id, shader.clone()));
             }
+        }
+        for entries in shader_object_groups.values() {
+            let owner = scene.owner(entries[0].0)?;
+            for (id, _) in entries {
+                if scene.owner(*id)? != owner {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "linked shader object group of {} spans multiple captured devices",
+                        id.raw()
+                    )));
+                }
+            }
+            scene.install_shader_object_group(federation.realm(owner), owner, entries)?;
         }
         scene.resolve_nvx_image_view_queries(federation, capture, warnings)?;
         for (content_frame, id) in capture.contents.keys().copied() {
@@ -3841,151 +3868,279 @@ impl Scene {
         Ok(())
     }
 
-    pub(crate) fn replace_shader_object(
+    pub(crate) fn install_shader_object_group(
         &mut self,
         context: &Context,
-        id: ObjectId,
-        shader: &lampas_model::vulkan::ShaderObject,
+        owner: usize,
+        entries: &[(ObjectId, lampas_model::vulkan::ShaderObject)],
     ) -> Result<(), Error> {
-        let owner = self.owner(id)?;
-        let old = self.shader_objects.remove(&id);
-        match self.create_shader_object(context, id, shader) {
-            Ok(()) => {
-                if let Some(old) = old {
-                    let destroy = self
-                        .shader_object_destroys
-                        .get(owner)
-                        .copied()
-                        .flatten()
-                        .ok_or(Error::UnsupportedCommand("destroying shader objects"))?;
-                    unsafe { destroy(context.device.handle(), old, std::ptr::null()) };
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if let Some(old) = old {
-                    self.shader_objects.insert(id, old);
-                }
-                Err(error)
+        let replaced: Vec<ObjectId> = entries
+            .iter()
+            .filter_map(|(id, _)| self.shader_objects.contains_key(id).then_some(*id))
+            .collect();
+        let destroy = if replaced.is_empty() {
+            None
+        } else {
+            Some(
+                self.shader_object_destroys
+                    .get(owner)
+                    .copied()
+                    .flatten()
+                    .ok_or(Error::UnsupportedCommand("destroying shader objects"))?,
+            )
+        };
+        let handles = self.create_shader_object_group(context, owner, entries)?;
+        for id in replaced {
+            if let Some(old) = self.shader_objects.remove(&id)
+                && let Some(destroy) = destroy
+            {
+                unsafe { destroy(context.device.handle(), old, std::ptr::null()) };
             }
         }
+        for ((id, _), handle) in entries.iter().zip(handles) {
+            self.shader_objects.insert(*id, handle);
+        }
+        Ok(())
     }
 
-    fn create_shader_object(
+    pub(crate) fn replace_shader_object_group(
         &mut self,
         context: &Context,
-        id: ObjectId,
-        shader: &lampas_model::vulkan::ShaderObject,
+        capture: &Capture,
+        patches: &BTreeMap<ObjectId, lampas_model::vulkan::ShaderObject>,
     ) -> Result<(), Error> {
+        let Some((&first, _)) = patches.iter().next() else {
+            return Ok(());
+        };
+        let members = crate::shader_probe::shader_object_link_group(capture, first)?;
+        if patches.keys().any(|id| !members.contains(id)) {
+            return Err(Error::UnsupportedCapture(
+                "shader object replacements cross different linked shader object groups".to_owned(),
+            ));
+        }
+        let owner = self.owner(members[0])?;
+        let mut entries = Vec::with_capacity(members.len());
+        for member in &members {
+            if self.owner(*member)? != owner {
+                return Err(Error::UnsupportedCapture(format!(
+                    "linked shader object group of {} spans multiple captured devices",
+                    member.raw()
+                )));
+            }
+            let replacement = match patches.get(member) {
+                Some(patched) => patched.clone(),
+                None => match capture.objects.get(*member).map(|entry| &entry.object) {
+                    Some(Object::ShaderObject(shader)) => shader.clone(),
+                    _ => return Err(Error::MissingObject(member.raw())),
+                },
+            };
+            entries.push((*member, replacement));
+        }
+        self.install_shader_object_group(context, owner, &entries)
+    }
+
+    fn create_shader_object_group(
+        &self,
+        context: &Context,
+        owner: usize,
+        entries: &[(ObjectId, lampas_model::vulkan::ShaderObject)],
+    ) -> Result<Vec<vk::ShaderEXT>, Error> {
+        if entries.is_empty() {
+            return Err(Error::UnsupportedCapture(
+                "shader object group is empty".to_owned(),
+            ));
+        }
         let create = context
             .optional
             .create_shaders
             .ok_or(Error::UnsupportedCommand("shader objects"))?;
-        let set_layouts: Vec<vk::DescriptorSetLayout> = shader
-            .set_layouts
+        let count = u32::try_from(entries.len()).map_err(|_| {
+            Error::UnsupportedCapture("shader object group is too large".to_owned())
+        })?;
+        let set_layouts: Vec<Vec<vk::DescriptorSetLayout>> = entries
             .iter()
-            .map(|layout| {
-                self.set_layouts
-                    .get(layout)
-                    .copied()
-                    .ok_or(Error::MissingObject(layout.raw()))
-            })
-            .collect::<Result<_, _>>()?;
-        let push_constants: Vec<vk::PushConstantRange> = shader
-            .push_constants
-            .iter()
-            .map(|range| {
-                vk::PushConstantRange::default()
-                    .stage_flags(vk::ShaderStageFlags::from_raw(range.stages))
-                    .offset(range.offset)
-                    .size(range.size)
-            })
-            .collect();
-        let map_entries: Vec<vk::SpecializationMapEntry> = shader
-            .specialization
-            .constants
-            .iter()
-            .map(|constant| {
-                vk::SpecializationMapEntry::default()
-                    .constant_id(constant.id)
-                    .offset(constant.offset)
-                    .size(constant.size as usize)
-            })
-            .collect();
-        let mut specialization = vk::SpecializationInfo::default()
-            .map_entries(&map_entries)
-            .data(&shader.specialization.data);
-        let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(shader.required_subgroup_size.unwrap_or(0));
-        let entry_point = std::ffi::CString::new(shader.entry_point.as_bytes())
-            .map_err(|_| Error::UnsupportedCommand("shader object entry point"))?;
-        let mut info = vk::ShaderCreateInfoEXT::default()
-            .flags(vk::ShaderCreateFlagsEXT::from_raw(shader.flags))
-            .stage(vk::ShaderStageFlags::from_raw(shader.stage))
-            .next_stage(vk::ShaderStageFlags::from_raw(shader.next_stage))
-            .code_type(vk::ShaderCodeTypeEXT::from_raw(shader.code_type as i32))
-            .code(&shader.code)
-            .name(&entry_point)
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&push_constants);
-        if !shader.specialization.data.is_empty() {
-            info = info.specialization_info(&specialization);
-        } else {
-            specialization = vk::SpecializationInfo::default();
-            info = info.specialization_info(&specialization);
-        }
-        if shader.required_subgroup_size.is_some() {
-            info = info.push_next(&mut subgroup);
-        }
-        let mapping =
-            crate::mapping::MappingBuild::build(&shader.mappings, &self.ycbcr_conversions)?;
-        if let Some(mapping) = mapping.as_ref() {
-            info.p_next = mapping.as_ptr();
-        }
-        let resolve_formats: Vec<vk::Format> = shader
-            .custom_resolve
-            .as_ref()
-            .map(|resolve| {
-                resolve
-                    .color_formats
+            .map(|(_, shader)| {
+                shader
+                    .set_layouts
                     .iter()
-                    .map(|format| vk::Format::from_raw(*format as i32))
+                    .map(|layout| {
+                        self.set_layouts
+                            .get(layout)
+                            .copied()
+                            .ok_or(Error::MissingObject(layout.raw()))
+                    })
                     .collect()
             })
-            .unwrap_or_default();
-        let mut custom_resolve = shader.custom_resolve.as_ref().map(|resolve| {
-            crate::address::CustomResolveCreateInfoExt {
-                s_type: crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
-                p_next: info.p_next,
-                custom_resolve: u32::from(resolve.enabled),
-                color_attachment_count: resolve.color_formats.len() as u32,
-                p_color_attachment_formats: resolve_formats.as_ptr(),
-                depth_attachment_format: vk::Format::from_raw(resolve.depth_format as i32),
-                stencil_attachment_format: vk::Format::from_raw(resolve.stencil_format as i32),
-            }
-        });
-        if let Some(resolve) = custom_resolve.as_mut() {
-            resolve.p_next = info.p_next;
-            info.p_next = (resolve as *const crate::address::CustomResolveCreateInfoExt).cast();
+            .collect::<Result<_, _>>()?;
+        let push_constants: Vec<Vec<vk::PushConstantRange>> = entries
+            .iter()
+            .map(|(_, shader)| {
+                shader
+                    .push_constants
+                    .iter()
+                    .map(|range| {
+                        vk::PushConstantRange::default()
+                            .stage_flags(vk::ShaderStageFlags::from_raw(range.stages))
+                            .offset(range.offset)
+                            .size(range.size)
+                    })
+                    .collect()
+            })
+            .collect();
+        let map_entries: Vec<Vec<vk::SpecializationMapEntry>> = entries
+            .iter()
+            .map(|(_, shader)| {
+                shader
+                    .specialization
+                    .constants
+                    .iter()
+                    .map(|constant| {
+                        vk::SpecializationMapEntry::default()
+                            .constant_id(constant.id)
+                            .offset(constant.offset)
+                            .size(constant.size as usize)
+                    })
+                    .collect()
+            })
+            .collect();
+        let entry_points: Vec<std::ffi::CString> = entries
+            .iter()
+            .map(|(_, shader)| {
+                std::ffi::CString::new(shader.entry_point.as_bytes())
+                    .map_err(|_| Error::UnsupportedCommand("shader object entry point"))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut mappings: Vec<Option<crate::mapping::MappingBuild>> =
+            Vec::with_capacity(entries.len());
+        for (_, shader) in entries {
+            mappings.push(crate::mapping::MappingBuild::build(
+                &shader.mappings,
+                &self.ycbcr_conversions,
+            )?);
         }
-        let mut created = vk::ShaderEXT::null();
+        let resolve_formats: Vec<Vec<vk::Format>> = entries
+            .iter()
+            .map(|(_, shader)| {
+                shader
+                    .custom_resolve
+                    .as_ref()
+                    .map(|resolve| {
+                        resolve
+                            .color_formats
+                            .iter()
+                            .map(|format| vk::Format::from_raw(*format as i32))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut subgroups: Vec<Option<RequiredSubgroupSizeRaw>> = entries
+            .iter()
+            .map(|(_, shader)| {
+                shader.required_subgroup_size.map(|size| RequiredSubgroupSizeRaw {
+                    s_type: vk::StructureType::PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+                        .as_raw(),
+                    p_next: std::ptr::null(),
+                    required_subgroup_size: size,
+                })
+            })
+            .collect();
+        let mut custom_resolves: Vec<Option<crate::address::CustomResolveCreateInfoExt>> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (_, shader))| {
+                shader.custom_resolve.as_ref().map(|resolve| {
+                    crate::address::CustomResolveCreateInfoExt {
+                        s_type: crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        custom_resolve: u32::from(resolve.enabled),
+                        color_attachment_count: resolve_formats[index].len() as u32,
+                        p_color_attachment_formats: resolve_formats[index].as_ptr(),
+                        depth_attachment_format: vk::Format::from_raw(resolve.depth_format as i32),
+                        stencil_attachment_format: vk::Format::from_raw(
+                            resolve.stencil_format as i32,
+                        ),
+                    }
+                })
+            })
+            .collect();
+        let mut next_chain: Vec<*const std::ffi::c_void> = vec![std::ptr::null(); entries.len()];
+        for (index, head) in next_chain.iter_mut().enumerate() {
+            let mut link: *const std::ffi::c_void = std::ptr::null();
+            if let Some(mapping) = mappings[index].as_mut() {
+                mapping.set_next(link);
+                link = mapping.as_ptr();
+            }
+            if let Some(subgroup) = subgroups[index].as_mut() {
+                subgroup.p_next = link;
+                link = (subgroup as *const RequiredSubgroupSizeRaw).cast();
+            }
+            if let Some(resolve) = custom_resolves[index].as_mut() {
+                resolve.p_next = link;
+                link = (resolve as *const crate::address::CustomResolveCreateInfoExt).cast();
+            }
+            *head = link;
+        }
+        let specialization_infos: Vec<vk::SpecializationInfo<'_>> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (_, shader))| {
+                let info = vk::SpecializationInfo::default().map_entries(&map_entries[index]);
+                if shader.specialization.data.is_empty() {
+                    info
+                } else {
+                    info.data(&shader.specialization.data)
+                }
+            })
+            .collect();
+        let infos: Vec<vk::ShaderCreateInfoEXT<'_>> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (_, shader))| {
+                let mut info = vk::ShaderCreateInfoEXT::default()
+                    .flags(vk::ShaderCreateFlagsEXT::from_raw(shader.flags))
+                    .stage(vk::ShaderStageFlags::from_raw(shader.stage))
+                    .next_stage(vk::ShaderStageFlags::from_raw(shader.next_stage))
+                    .code_type(vk::ShaderCodeTypeEXT::from_raw(shader.code_type as i32))
+                    .code(&shader.code)
+                    .name(&entry_points[index])
+                    .set_layouts(&set_layouts[index])
+                    .push_constant_ranges(&push_constants[index])
+                    .specialization_info(&specialization_infos[index]);
+                info.p_next = next_chain[index];
+                info
+            })
+            .collect();
+        let mut handles = vec![vk::ShaderEXT::null(); entries.len()];
         let result = unsafe {
             create(
                 context.device.handle(),
-                1,
-                &info,
+                count,
+                infos.as_ptr(),
                 std::ptr::null(),
-                &mut created,
+                handles.as_mut_ptr(),
             )
         };
         if result != vk::Result::SUCCESS {
+            if let Some(destroy) = self.shader_object_destroys.get(owner).copied().flatten() {
+                for handle in handles {
+                    if handle != vk::ShaderEXT::null() {
+                        unsafe { destroy(context.device.handle(), handle, std::ptr::null()) };
+                    }
+                }
+            }
             return Err(Error::Vulkan {
                 call: "vkCreateShadersEXT",
                 source: result,
             });
         }
-        self.shader_objects.insert(id, created);
-        Ok(())
+        if handles.contains(&vk::ShaderEXT::null()) {
+            return Err(Error::Vulkan {
+                call: "vkCreateShadersEXT",
+                source: vk::Result::ERROR_UNKNOWN,
+            });
+        }
+        Ok(handles)
     }
 
     fn create_render_pass(

@@ -19,11 +19,8 @@ pub struct CageExtraction {
 }
 
 struct CagePlan {
-    pipeline: ObjectId,
-    vertex_module: ObjectId,
-    vertex_stage: u32,
-    stage_module: ObjectId,
-    stage: u32,
+    vertex: crate::shader_probe::StageRef,
+    stage: crate::shader_probe::StageRef,
     patch_control_points: u32,
     index_buffer: Option<ObjectId>,
     index_type: u32,
@@ -41,37 +38,21 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<CagePlan, Error> {
         .find(|candidate| candidate.id.raw() == event)
         .ok_or(Error::MissingEvent(event))?;
     let call = entry.draw.clone().ok_or(Error::MissingEvent(event))?;
-    let pipeline = entry.pipeline.ok_or(Error::MissingEvent(event))?;
-    let Some(object) = capture.objects.get(pipeline) else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
-    let Object::GraphicsPipeline(graphics) = &object.object else {
-        return Err(Error::MissingObject(pipeline.raw()));
-    };
+    let pipeline = crate::shader_probe::graphics_pipeline(capture, entry)?;
     let control_flag = lampas_shader::ShaderStage::TessellationControl.vulkan_flag();
     let vertex_flag = lampas_shader::ShaderStage::Vertex.vulkan_flag();
-    let vertex = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == vertex_flag)
-        .ok_or_else(|| {
+    let vertex =
+        crate::shader_probe::stage_ref_opt(capture, entry, vertex_flag)?.ok_or_else(|| {
             Error::UnsupportedCapture("control cage export found no vertex shader stage".to_owned())
         })?;
-    let stage = graphics
-        .stages
-        .iter()
-        .find(|stage| stage.stage == control_flag)
-        .ok_or_else(|| {
+    let stage =
+        crate::shader_probe::stage_ref_opt(capture, entry, control_flag)?.ok_or_else(|| {
             Error::UnsupportedCapture(
                 "control cage export found no tessellation control shader stage".to_owned(),
             )
         })?;
     let state = entry.state.as_ref().ok_or(Error::MissingEvent(event))?;
-    let patch_control_points = match state.dynamic_gated(graphics, DynamicKind::PatchControlPoints)
-    {
-        Some(DynamicState::PatchControlPoints(points)) => *points,
-        _ => graphics.patch_control_points,
-    };
+    let patch_control_points = crate::shader_probe::patch_control_points(state, pipeline);
     if patch_control_points == 0 {
         return Err(Error::UnsupportedCapture(
             "control cage export requires tessellation patch primitives".to_owned(),
@@ -91,11 +72,7 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<CagePlan, Error> {
             1_000_264_000 => 0xff,
             _ => 0xffff_ffff,
         };
-        let restart_enable =
-            match state.dynamic_gated(graphics, DynamicKind::PrimitiveRestartEnable) {
-                Some(DynamicState::PrimitiveRestartEnable(enable)) => *enable,
-                _ => graphics.primitive_restart,
-            };
+        let restart_enable = crate::shader_probe::primitive_restart_enable(state, pipeline);
         let value = match state.dynamic(DynamicKind::PrimitiveRestartIndex) {
             Some(DynamicState::PrimitiveRestartIndex(value)) => *value,
             _ => width_restart,
@@ -138,11 +115,8 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<CagePlan, Error> {
         }
     }
     Ok(CagePlan {
-        pipeline,
-        vertex_module: vertex.module,
-        vertex_stage: vertex.stage,
-        stage_module: stage.module,
-        stage: stage.stage,
+        vertex,
+        stage,
         patch_control_points,
         index_buffer,
         index_type,
@@ -278,14 +252,8 @@ pub fn extract_cage(
     let mut modules = Vec::new();
     let mut instance_location = None;
     if needs_forwarding {
-        let vertex_entry = capture.objects.get(plan.vertex_module);
-        let Some(vertex_entry) = vertex_entry else {
-            return Err(Error::MissingObject(plan.vertex_module.raw()));
-        };
-        let Object::Shader(vertex_shader) = &vertex_entry.object else {
-            return Err(Error::MissingObject(plan.vertex_module.raw()));
-        };
-        let forwarded = lampas_shader::gsout::forward_instance(&vertex_shader.code, instance_base)
+        let vertex_code = crate::shader_probe::stage_code(capture, &plan.vertex)?;
+        let forwarded = lampas_shader::gsout::forward_instance(&vertex_code, instance_base)
             .map_err(|error| {
                 Error::UnsupportedCapture(format!("instance forwarding instrumentation: {error}"))
             })?
@@ -297,28 +265,23 @@ pub fn extract_cage(
             })?;
         instance_location = Some(forwarded.location);
         modules.push(InstrumentedModule {
-            pipeline: plan.pipeline,
-            destination: plan.pipeline,
-            stage: plan.vertex_stage,
-            module: ObjectId::from_raw(0x7fff_2000 + plan.pipeline.raw()),
-            original: plan.vertex_module,
+            pipeline: plan.vertex.target,
+            destination: plan.vertex.target,
+            stage: plan.vertex.stage,
+            module: ObjectId::from_raw(0x7fff_2000 + plan.vertex.target.raw()),
+            original: plan.vertex.module,
             spirv: forwarded.spirv,
             spec_id: 0,
         });
     }
-    let Some(shader_entry) = capture.objects.get(plan.stage_module) else {
-        return Err(Error::MissingObject(plan.stage_module.raw()));
-    };
-    let Object::Shader(shader) = &shader_entry.object else {
-        return Err(Error::MissingObject(plan.stage_module.raw()));
-    };
+    let control_code = crate::shader_probe::stage_code(capture, &plan.stage)?;
     let mapping = lampas_shader::tcsout::PatchMapping {
         span: patches,
         patch_base: 0,
         instance_span: patches / instances.max(1),
         instance_input: instance_location,
     };
-    let instrumented = lampas_shader::tcsout::instrument_control(&shader.code, &mapping, None)
+    let instrumented = lampas_shader::tcsout::instrument_control(&control_code, &mapping, None)
         .map_err(|error| {
             Error::UnsupportedCapture(format!("control cage instrumentation: {error}"))
         })?;
@@ -328,11 +291,11 @@ pub fn extract_cage(
         .checked_mul(stride)
         .ok_or_else(|| Error::UnsupportedCapture("control cage export size overflow".to_owned()))?;
     modules.push(InstrumentedModule {
-        pipeline: plan.pipeline,
-        destination: plan.pipeline,
-        stage: plan.stage,
-        module: ObjectId::from_raw(0x7fff_3000 + plan.pipeline.raw()),
-        original: plan.stage_module,
+        pipeline: plan.stage.target,
+        destination: plan.stage.target,
+        stage: plan.stage.stage,
+        module: ObjectId::from_raw(0x7fff_3000 + plan.stage.target.raw()),
+        original: plan.stage.module,
         spirv: instrumented.spirv.clone(),
         spec_id: instrumented.spec_id,
     });

@@ -100,11 +100,11 @@ pub use object::{
     PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage, PipelineStage,
     PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline,
     RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading,
-    SHADER_CODE_TYPE_BINARY, SHADER_CODE_TYPE_SPIRV, Sampler, SamplerCustomBorderColor,
-    SamplerYcbcrConversion, Semaphore, SemaphoreExternal, Shader, ShaderGroup, ShaderObject,
-    ShadingRateReference, Specialization, SpecializationConstant, SubpassDependency,
-    SubpassShadingPipeline, Swapchain, Tensor, TensorView, VertexAttribute, VertexBinding,
-    pipeline_state,
+    SHADER_CODE_TYPE_BINARY, SHADER_CODE_TYPE_SPIRV, SHADER_LINK_STAGE_FLAG, Sampler,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal, Shader,
+    ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
+    SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor, TensorView, VertexAttribute,
+    VertexBinding, pipeline_state,
 };
 pub use present_timing::{
     PastPresentationTiming, PresentStageTime, PresentTimingEvent, TimeDomainEntry,

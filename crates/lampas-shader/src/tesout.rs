@@ -150,7 +150,16 @@ impl<'a> Emitter<'a> {
             pointer_type,
             vec![Operand::IdRef(address)],
         );
-        self.append(out, Op::Load, uint, vec![Operand::IdRef(pointer)])
+        self.append(
+            out,
+            Op::Load,
+            uint,
+            vec![
+                Operand::IdRef(pointer),
+                Operand::MemoryAccess(MemoryAccess::ALIGNED),
+                Operand::LiteralBit32(4),
+            ],
+        )
     }
 }
 
