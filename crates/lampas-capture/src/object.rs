@@ -1209,9 +1209,14 @@ unsafe fn capture_resource_descriptors(
     count: u32,
     resources: *const std::ffi::c_void,
     descriptors: *const std::ffi::c_void,
-) -> bool {
-    if !tables().capturing() || resources.is_null() || descriptors.is_null() || count == 0 {
-        return false;
+) -> Result<(), String> {
+    if !tables().capturing() || count == 0 {
+        return Ok(());
+    }
+    if resources.is_null() || descriptors.is_null() {
+        return Err(
+            "vkWriteResourceDescriptorsEXT passed a null array with a non zero count".to_owned(),
+        );
     }
     let resources = unsafe {
         std::slice::from_raw_parts(
@@ -1227,14 +1232,47 @@ unsafe fn capture_resource_descriptors(
     };
     let mut targets = Vec::with_capacity(count as usize);
     for resource in resources {
-        if resource.s_type != RESOURCE_DESCRIPTOR_INFO_EXT || resource.data.is_null() {
-            return false;
+        if resource.s_type != RESOURCE_DESCRIPTOR_INFO_EXT {
+            return Err(format!(
+                "resource descriptor structure type {} is not VkResourceDescriptorInfoEXT",
+                resource.s_type
+            ));
         }
         let kind = vk::DescriptorType::from_raw(resource.descriptor_type);
+        let supported = matches!(
+            kind,
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
+                | vk::DescriptorType::SAMPLED_IMAGE
+                | vk::DescriptorType::STORAGE_IMAGE
+                | vk::DescriptorType::INPUT_ATTACHMENT
+                | vk::DescriptorType::STORAGE_BUFFER
+                | vk::DescriptorType::UNIFORM_BUFFER
+                | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                | vk::DescriptorType::STORAGE_TEXEL_BUFFER
+        ) || resource.descriptor_type as u32
+            == lampas_model::vulkan::tensor::DESCRIPTOR_TYPE_TENSOR_ARM as u32;
+        if !supported {
+            let name =
+                lampas_model::vulkan::names::descriptor_type(resource.descriptor_type as u32)
+                    .unwrap_or("unknown");
+            return Err(format!(
+                "descriptor type {} ({name}) is not supported in resource heaps",
+                resource.descriptor_type
+            ));
+        }
+        if resource.data.is_null() {
+            return Err(format!(
+                "descriptor type {} carries no descriptor data",
+                resource.descriptor_type
+            ));
+        }
         if kind == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR {
             let range = unsafe { &*resource.data };
             let Some(structure) = state::acceleration_structure_at_address(range.address) else {
-                return false;
+                return Err(format!(
+                    "acceleration structure descriptor address 0x{:x} does not belong to a captured acceleration structure",
+                    range.address
+                ));
             };
             targets.push(ResourceDescriptor::AccelerationStructure {
                 structure,
@@ -1253,11 +1291,11 @@ unsafe fn capture_resource_descriptors(
                 != lampas_model::vulkan::tensor::STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM
                 || !info.p_next.is_null()
             {
-                return false;
+                return Err("tensor descriptor carries an unsupported structure chain".to_owned());
             }
             let tensor = state::object_id_of(ObjectKind::Tensor, info.tensor as usize);
             if tensor.is_none() {
-                return false;
+                return Err("tensor descriptor references an untracked tensor".to_owned());
             }
             targets.push(ResourceDescriptor::Tensor {
                 tensor,
@@ -1275,11 +1313,13 @@ unsafe fn capture_resource_descriptors(
         ) {
             let info = unsafe { &*(resource.data as *const ImageDescriptorInfoRaw) };
             if info.s_type != IMAGE_DESCRIPTOR_INFO_EXT || info.view.is_null() {
-                return false;
+                return Err("image descriptor carries no image view create info".to_owned());
             }
             let view = unsafe { &*(info.view as *const vk::ImageViewCreateInfo<'_>) };
             let Some(chain) = (unsafe { image_view_chain(view.p_next) }) else {
-                return false;
+                return Err(
+                    "image descriptor view carries an unsupported structure chain".to_owned(),
+                );
             };
             let (usage, min_lod, slice) = (chain.usage, chain.min_lod, chain.slice);
             let ycbcr_conversion = match chain.ycbcr {
@@ -1287,7 +1327,9 @@ unsafe fn capture_resource_descriptors(
                     let conversion =
                         state::object_id_of(ObjectKind::SamplerYcbcrConversion, handle);
                     if conversion == ObjectId::NONE {
-                        return false;
+                        return Err(
+                            "image descriptor references an untracked YCbCr conversion".to_owned()
+                        );
                     }
                     Some(conversion)
                 }
@@ -1295,7 +1337,7 @@ unsafe fn capture_resource_descriptors(
             };
             let image = state::object_id_of(ObjectKind::Image, handle_of(view.image));
             if image == ObjectId::NONE {
-                return false;
+                return Err("image descriptor references an untracked image".to_owned());
             }
             targets.push(ResourceDescriptor::Image {
                 image,
@@ -1327,15 +1369,20 @@ unsafe fn capture_resource_descriptors(
             vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
                 let info = unsafe { &*(resource.data as *const TexelBufferDescriptorInfoRaw) };
                 if info.s_type != TEXEL_BUFFER_DESCRIPTOR_INFO_EXT {
-                    return false;
+                    return Err(
+                        "texel buffer descriptor carries an unexpected structure".to_owned()
+                    );
                 }
                 (&info.address_range, info.format as u32)
             }
-            _ => return false,
+            _ => unreachable!("descriptor type support was checked above"),
         };
         let Some((buffer, offset)) = state::buffer_span_at_address(range.address, range.size)
         else {
-            return false;
+            return Err(format!(
+                "descriptor address range 0x{:x}+0x{:x} does not belong to a captured buffer",
+                range.address, range.size
+            ));
         };
         targets.push(ResourceDescriptor::Buffer {
             buffer,
@@ -1348,16 +1395,16 @@ unsafe fn capture_resource_descriptors(
     let mut ranges = Vec::with_capacity(descriptors.len());
     for range in descriptors {
         if range.address.is_null() || range.size == 0 {
-            return false;
+            return Err("descriptor host address range is null or empty".to_owned());
         }
         let Some((memory, offset)) =
             state::memory_at_pointer(range.address as usize, range.size as u64)
         else {
-            return false;
+            return Err("descriptor host address range lies outside captured memory".to_owned());
         };
         let owners = state::memory_buffer_owners(memory);
         if owners.is_empty() {
-            return false;
+            return Err("descriptor host address range has no captured buffer owner".to_owned());
         }
         for owner in owners {
             state::reference_resource(owner);
@@ -1384,7 +1431,7 @@ unsafe fn capture_resource_descriptors(
         samplers: Vec::new(),
         ranges,
     });
-    true
+    Ok(())
 }
 
 unsafe fn capture_sampler_descriptors(
@@ -1462,11 +1509,19 @@ pub unsafe extern "system" fn write_resource_descriptors(
     };
     let result = unsafe { write(device, count, resources, descriptors) };
     if result == vk::Result::SUCCESS
-        && !unsafe { capture_resource_descriptors(count, resources, descriptors) }
+        && let Err(reason) = unsafe { capture_resource_descriptors(count, resources, descriptors) }
     {
+        let ranges = unsafe { crate::command::host_ranges_detail(count, descriptors) };
+        let detail = match ranges {
+            Some(ranges) => format!(
+                " ({reason}; {})",
+                ranges.trim_start_matches(' ').trim_end_matches(')')
+            ),
+            None => format!(" ({reason})"),
+        };
         crate::capability::audit_descriptor_heap_command_detail(
             "vkWriteResourceDescriptorsEXT",
-            unsafe { crate::command::host_ranges_detail(count, descriptors) },
+            Some(detail),
         );
     }
     result

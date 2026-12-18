@@ -120,14 +120,11 @@ impl Relocation {
             return Ok(());
         }
         if let Some(&(existing_size, existing_captured)) = self.inverse_addresses.get(&replay) {
-            if existing_captured != captured {
-                return Err(Error::Windows(format!(
-                    "Direct3D 12 replay buffer address relocation conflicts at 0x{captured:x} -> 0x{replay:x}"
-                )));
-            }
-            let merged = existing_size.max(size);
-            self.addresses.insert(captured, (merged, replay));
-            self.inverse_addresses.insert(replay, (merged, captured));
+            self.addresses.insert(captured, (size, replay));
+            self.inverse_addresses.insert(
+                replay,
+                (existing_size.max(size), existing_captured.min(captured)),
+            );
             return Ok(());
         }
         self.addresses.insert(captured, (size, replay));
@@ -10157,7 +10154,16 @@ mod tests {
         assert_eq!(relocation.addresses[&0x1000], (128, 0x2000));
         assert_eq!(relocation.inverse_addresses[&0x2000], (128, 0x1000));
         assert!(relocation.insert_address(0x1000, 0x3000, 64).is_err());
-        assert!(relocation.insert_address(0x4000, 0x2000, 64).is_err());
+        relocation.insert_address(0x4000, 0x2000, 32).unwrap();
+        assert_eq!(relocation.addresses[&0x1000], (128, 0x2000));
+        assert_eq!(relocation.addresses[&0x4000], (32, 0x2000));
+        assert_eq!(relocation.inverse_addresses[&0x2000], (128, 0x1000));
+        assert_eq!(lookup_address(&relocation.addresses, 0x4000), Some(0x2000));
+        assert_eq!(lookup_address(&relocation.addresses, 0x4010), Some(0x2010));
+        assert_eq!(lookup_address(&relocation.addresses, 0x4020), None);
+        let mut data = 0x2000u64.to_le_bytes().to_vec();
+        relocation.inverse(&mut data, 0);
+        assert_eq!(u64::from_le_bytes(data.try_into().unwrap()), 0x1000);
     }
 
     #[test]

@@ -4,6 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use lampas_model::ContentStage;
+use lampas_model::direct3d as md;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FENCE_FLAG_SHARED, D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER, D3D12_HEAP_FLAG_SHARED,
+    D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+};
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -192,6 +200,103 @@ fn multi_adapter_capture_and_replay_hardware() {
         "capture must hold two frames, got {}",
         loaded.frames.len()
     );
+    let shared_heap_flags =
+        (D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0) as u32;
+    let (shared_heap, _) = loaded
+        .heaps
+        .iter()
+        .find(|(_, heap)| heap.flags & shared_heap_flags == shared_heap_flags)
+        .expect("capture must hold the cross-adapter shared heap");
+    let allow_cross_adapter = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 as u32;
+    let placed: Vec<_> = loaded
+        .resources
+        .values()
+        .filter(|resource| {
+            matches!(
+                resource.resource.placement,
+                md::ResourcePlacement::Placed { heap, offset: 0 } if heap == *shared_heap
+            ) && resource.resource.flags & allow_cross_adapter != 0
+        })
+        .collect();
+    assert_eq!(
+        placed.len(),
+        2,
+        "capture must hold one placed resource per adapter on the shared heap"
+    );
+    let mut placed_pattern = vec![0u8; 4096];
+    for row in 0..16usize {
+        for column in 0..16usize {
+            let offset = row * 256 + column * 4;
+            placed_pattern[offset..offset + 4].copy_from_slice(&[32, 160, 64, 255]);
+        }
+    }
+    let mut placed_contents = 0usize;
+    for resource in &placed {
+        if let Some(bytes) = loaded.contents.iter().find_map(|((_, id, stage), bytes)| {
+            (*id == resource.id && *stage == ContentStage::End).then_some(bytes)
+        }) {
+            assert_eq!(bytes, &placed_pattern, "placed shared heap buffer content");
+            placed_contents += 1;
+        }
+    }
+    assert!(
+        placed_contents >= 1,
+        "capture must hold the placed shared heap buffer content"
+    );
+    assert!(
+        loaded.resources.values().any(|resource| {
+            matches!(
+                &resource.resource.kind,
+                md::ResourceKind::Texture(texture)
+                    if texture.layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR.0 as u32
+            ) && resource.resource.flags & allow_cross_adapter != 0
+        }),
+        "capture must hold the ROW_MAJOR cross-adapter shared texture"
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("opened external shared resource")),
+        "capture must record the exterior shared texture open: {:?}",
+        loaded.warnings
+    );
+    let fence_flags = (D3D12_FENCE_FLAG_SHARED.0 | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER.0) as u32;
+    let shared_fence = loaded
+        .fences
+        .iter()
+        .find(|(_, fence)| fence.flags & fence_flags == fence_flags)
+        .map(|(id, _)| *id)
+        .expect("capture must hold the cross-adapter shared fence");
+    for frame in loaded.frames.values() {
+        let signaled = frame.submissions.iter().any(|submission| {
+            matches!(
+                submission,
+                md::Submission::Signal { fence, .. } if *fence == shared_fence
+            )
+        });
+        let waited = frame.submissions.iter().any(|submission| {
+            matches!(
+                submission,
+                md::Submission::Wait { fence, .. } if *fence == shared_fence
+            )
+        });
+        assert!(
+            signaled && waited,
+            "frame must record cross-adapter fence signal and wait"
+        );
+        assert!(
+            frame.commands().any(|command| matches!(
+                command,
+                md::Command::CopyBufferRegion {
+                    destination,
+                    size: 4096,
+                    ..
+                } if placed.iter().any(|resource| resource.id == *destination)
+            )),
+            "frame must copy into the placed shared heap buffer"
+        );
+    }
 
     let capture_arg = capture_path.to_string_lossy().into_owned();
     let output = lampas(&registry, &["replay", &capture_arg, "--validate"]);

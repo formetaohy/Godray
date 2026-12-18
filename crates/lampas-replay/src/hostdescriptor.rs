@@ -185,7 +185,11 @@ fn apply_sampler_one(
     }
     let infos: Vec<vk::SamplerCreateInfo<'static>> =
         builds.iter().map(|build| *build.info()).collect();
-    let mut mapped = Vec::with_capacity(write.ranges.len());
+    let mut mapped: std::collections::BTreeMap<
+        lampas_core::ObjectId,
+        (*mut std::ffi::c_void, u64),
+    > = std::collections::BTreeMap::new();
+    let mut mapped_order = Vec::new();
     let result = (|| -> Result<(), Error> {
         let mut host_ranges = Vec::with_capacity(write.ranges.len());
         for range in &write.ranges {
@@ -201,16 +205,23 @@ fn apply_sampler_one(
                     "descriptor heap sampler write range exceeds captured memory",
                 ));
             }
-            let pointer = unsafe {
-                context
-                    .device
-                    .map_memory(memory, 0, size.max(1), vk::MemoryMapFlags::empty())
-                    .map_err(|source| Error::Vulkan {
-                        call: "vkMapMemory",
-                        source,
-                    })?
+            let pointer = match mapped.get(&range.memory) {
+                Some((pointer, _)) => *pointer,
+                None => {
+                    let pointer = unsafe {
+                        context
+                            .device
+                            .map_memory(memory, 0, size.max(1), vk::MemoryMapFlags::empty())
+                            .map_err(|source| Error::Vulkan {
+                                call: "vkMapMemory",
+                                source,
+                            })?
+                    };
+                    mapped.insert(range.memory, (pointer, size));
+                    mapped_order.push(range.memory);
+                    pointer
+                }
             };
-            mapped.push(memory);
             host_ranges.push(HostAddressRangeMut {
                 address: unsafe { pointer.add(range.offset as usize) },
                 size: range.size as usize,
@@ -232,8 +243,12 @@ fn apply_sampler_one(
         }
         Ok(())
     })();
-    for memory in mapped {
-        unsafe { context.device.unmap_memory(memory) };
+    for memory in mapped_order {
+        if mapped.remove(&memory).is_some()
+            && let Ok(handle) = scene.memory(memory)
+        {
+            unsafe { context.device.unmap_memory(handle) };
+        }
     }
     result
 }
