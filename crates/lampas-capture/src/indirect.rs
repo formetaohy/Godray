@@ -649,6 +649,9 @@ pub fn shader_written(
                 storage_buffers(&resolved.bindings, &mut shader_buffers);
             }
         }
+        let pushed: Vec<DescriptorBindingContent> =
+            scan.pushed_descriptors.iter().cloned().collect();
+        storage_buffers(&pushed, &mut shader_buffers);
     }
     writes
         && targets

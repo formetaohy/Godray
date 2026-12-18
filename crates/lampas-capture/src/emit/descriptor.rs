@@ -187,7 +187,6 @@ pub fn bind_descriptor_buffers(
         for binding in buffers.iter().filter(|binding| !binding.buffer.is_none()) {
             state.use_resource(binding.buffer);
         }
-        state.descriptor_buffers_bound = true;
     });
     buffers
 }
@@ -216,11 +215,11 @@ fn emit_set_descriptor_buffer_offsets(
                 .descriptor_buffers
                 .insert((set.buffer, set.offset, set.layout));
         }
-        state.descriptor_buffers_bound = true;
         for set in sets {
             if !set.buffer.is_none() {
                 state.use_resource(set.buffer);
             }
+            state.bind_descriptor_buffer_set(bind_point, set);
             if let Ok(resolved) = crate::state::resolve_descriptor_buffer_set_shared(
                 set.buffer, set.offset, set.layout,
             ) {
@@ -337,11 +336,12 @@ fn emit_embedded_samplers(
     layout: ObjectId,
     set: u32,
 ) {
-    emit_command(entry, |_state, writer| {
+    emit_command(entry, |state, writer| {
         writer.u8(tag::BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS);
         writer.u32(bind_point);
         put_object(writer, layout);
         writer.u32(set);
+        state.bind_embedded_samplers(bind_point, set);
     });
 }
 
@@ -400,7 +400,7 @@ fn emit_push_descriptor_set(
                 .expect("lampas descriptor binding fits the capture format");
         }
         note_binding_resources(state, bindings);
-        crate::emit::collect_storage_targets(bindings, &mut state.storage_targets);
+        state.push_descriptor_bindings(bind_point, set, bindings);
     });
 }
 

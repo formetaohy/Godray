@@ -67,7 +67,8 @@ pub use raytracing::{
 pub use resource::{
     HeapDesc, HeapType, ProtectedSessionDesc, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, ResourceClear, ResourceDesc, ResourceKind,
-    ResourcePlacement, TEXTURE_LAYOUT_GUID, TextureDesc, TextureDimension,
+    ResourcePlacement, TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    TEXTURE_LAYOUT_GUID, TextureDesc, TextureDimension,
 };
 pub use state_object::{
     IdentifierKind, NodeId, NodeOutputOverride, NodeOverrides, OutputLinkageElement, ShaderExport,

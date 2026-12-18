@@ -1051,6 +1051,33 @@ impl Capture {
             }
             return Ok(());
         }
+        if let md::Submission::HostTextureWrite {
+            resource,
+            data,
+            row_pitch,
+            ..
+        } = submission
+        {
+            let entry = self.resource(*resource)?;
+            if entry.created > frame {
+                return Err(Error::MissingResource {
+                    resource: resource.raw(),
+                });
+            }
+            if entry.resource.is_buffer() {
+                return Err(Error::Windows(format!(
+                    "direct3d frame {frame} host texture write targets buffer resource {}",
+                    resource.raw()
+                )));
+            }
+            if *row_pitch == 0 || data.is_empty() {
+                return Err(Error::Windows(format!(
+                    "direct3d frame {frame} host texture write to resource {} has an empty or unpitched payload",
+                    resource.raw()
+                )));
+            }
+            return Ok(());
+        }
         if let md::Submission::VideoEncoderCpuResolve {
             encoder,
             input,
@@ -1105,6 +1132,7 @@ impl Capture {
                 }
             }
             md::Submission::HostWrite { .. }
+            | md::Submission::HostTextureWrite { .. }
             | md::Submission::VideoEncoderCpuResolve { .. }
             | md::Submission::VideoDeviceExecuteExtensionCommand { .. } => {}
             md::Submission::Signal { fence, .. } | md::Submission::Wait { fence, .. } => {

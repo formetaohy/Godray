@@ -604,6 +604,7 @@ fn collect_shader_targets(
 ) -> BTreeSet<ObjectId> {
     let mut sets = BTreeSet::new();
     let mut triplets = BTreeSet::new();
+    let mut pushed = Vec::new();
     let mut targets = BTreeSet::new();
     let mut any = false;
     let mut conservative = false;
@@ -612,6 +613,7 @@ fn collect_shader_targets(
         conservative |= scan.conservative_shader_writes;
         sets.extend(scan.descriptor_sets.iter().copied());
         triplets.extend(scan.descriptor_buffers.iter().copied());
+        pushed.extend(scan.pushed_descriptors.iter().cloned());
         targets.extend(scan.storage_targets.iter().copied());
     }
     if !any {
@@ -620,6 +622,7 @@ fn collect_shader_targets(
     if !conservative {
         return targets;
     }
+    crate::emit::collect_storage_targets(&pushed, &mut targets);
     for set in sets {
         if set.is_none() {
             continue;

@@ -546,6 +546,19 @@ fn windows_error(operation: &'static str) -> impl Fn(windows::core::Error) -> Er
     move |error| Error::Windows(format!("{operation} failed: {error}"))
 }
 
+fn standard_swizzle_supported(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&mut options as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+        )
+    }
+    .is_ok()
+        && options.StandardSwizzle64KBSupported.0 != 0
+}
+
 fn bytes_to_guid(bytes: [u8; 16]) -> windows::core::GUID {
     let mut guid = windows::core::GUID::default();
     unsafe {
@@ -1728,6 +1741,19 @@ fn create_resource(
     warnings: &mut Vec<String>,
 ) -> Result<ReplayResource, Error> {
     let mut effective = desc.clone();
+    let standard_swizzle = matches!(
+        &effective.kind,
+        md::ResourceKind::Texture(texture)
+            if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+    );
+    if standard_swizzle && !standard_swizzle_supported(&state.device) {
+        warnings.push(
+            "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly".to_owned(),
+        );
+        if let md::ResourceKind::Texture(texture) = &mut effective.kind {
+            texture.layout = 0;
+        }
+    }
     let guid_layout = matches!(
         &effective.kind,
         md::ResourceKind::Texture(texture) if texture.guid_layout().is_some()
@@ -8428,6 +8454,50 @@ fn run_commands_until(
                 let mut data = data.clone();
                 state.relocation.forward(&mut data, *offset);
                 map_write_range(&entry.resource, *offset, &data)?;
+            }
+            md::Submission::HostTextureWrite {
+                resource,
+                subresource,
+                destination_box,
+                row_pitch,
+                depth_pitch,
+                data,
+            } => {
+                let entry = state
+                    .resources
+                    .get(resource)
+                    .ok_or(Error::MissingResource {
+                        resource: resource.raw(),
+                    })?;
+                if entry.desc.is_buffer() {
+                    return Err(Error::Windows(format!(
+                        "host texture write targets buffer resource {}",
+                        resource.raw()
+                    )));
+                }
+                let bounds = destination_box.map(|bounds| D3D12_BOX {
+                    left: bounds.left,
+                    top: bounds.top,
+                    front: bounds.front,
+                    right: bounds.right,
+                    bottom: bounds.bottom,
+                    back: bounds.back,
+                });
+                unsafe {
+                    entry.resource.WriteToSubresource(
+                        *subresource,
+                        bounds.as_ref().map(std::ptr::from_ref),
+                        data.as_ptr().cast(),
+                        *row_pitch,
+                        *depth_pitch,
+                    )
+                }
+                .map_err(|error| {
+                    Error::Windows(format!(
+                        "host texture write to resource {} subresource {subresource} failed: {error}",
+                        resource.raw()
+                    ))
+                })?;
             }
             md::Submission::Execute { queue, commands } => {
                 if commands.is_empty() {

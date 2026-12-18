@@ -781,6 +781,35 @@ fn direct3d_records_round_trip() {
             data: vec![1, 2, 3],
         },
     });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::HostTextureWrite {
+            resource: id(3),
+            subresource: 2,
+            destination_box: Some(md::Box3D {
+                left: 1,
+                top: 2,
+                front: 0,
+                right: 3,
+                bottom: 4,
+                back: 1,
+            }),
+            row_pitch: 16,
+            depth_pitch: 32,
+            data: vec![4, 5, 6, 7],
+        },
+    });
+    round_trip(md::Record::Submission {
+        frame: 1,
+        submission: md::Submission::HostTextureWrite {
+            resource: id(4),
+            subresource: 0,
+            destination_box: None,
+            row_pitch: 8,
+            depth_pitch: 8,
+            data: vec![8, 9],
+        },
+    });
     round_trip(md::Record::Queue {
         id: id(20),
         queue: md::QueueDesc {
@@ -1142,13 +1171,13 @@ fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
     );
     let mut writer = Writer::new();
     writer.u32(1);
-    writer.u8(9);
+    writer.u8(10);
     let bytes = writer.finish();
     assert!(matches!(
         md::Record::decode(lampas_format::ids::D3D_SUBMISSION, &bytes),
         Err(Error::UnknownTag {
             kind: "direct3d submission",
-            value: 9
+            value: 10
         })
     ));
     assert!(matches!(

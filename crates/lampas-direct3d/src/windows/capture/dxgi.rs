@@ -428,7 +428,6 @@ unsafe fn wrap_swapchain_locked(
         },
     );
     guard.mode = super::FrameMode::Present;
-    guard.frames = 0;
     let table = swapchain_table();
     unsafe { wrap_object(raw, Kind::Swapchain, id, table) }
 }

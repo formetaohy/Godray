@@ -673,8 +673,6 @@ pub fn bind_shaders(
         for shader in recorded_shaders.iter().copied().filter(|id| !id.is_none()) {
             state.use_resource(shader);
         }
-        if recorded_shaders.iter().any(|id| !id.is_none()) {
-            state.note_conservative_shader_writes();
-        }
+        state.bind_shader_objects(&recorded_stages, &recorded_shaders);
     });
 }

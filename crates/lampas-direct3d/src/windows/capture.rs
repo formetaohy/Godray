@@ -13,6 +13,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use lampas_core::{CallStack, ObjectId};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
+
+use crate::standard_swizzle::StandardSwizzle2d;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -302,6 +304,8 @@ struct MappedBuffer {
     pointer: usize,
     shadow: Option<Vec<u8>>,
     maps: u32,
+    subresource: u32,
+    standard_swizzle: Option<StandardSwizzle2d>,
 }
 
 struct LiveResource {
@@ -5488,6 +5492,13 @@ unsafe extern "system" fn device_create_placed_resource3(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+    let resource_layout = unsafe { (*desc).layout as u32 };
+    if uncopyable_texture_layout(resource_layout) {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    }
     let parsed = resource::resource_from_heap_placement2(
         unsafe { &*desc },
         &heap_desc,
@@ -5598,6 +5609,13 @@ unsafe extern "system" fn device_create_placed_resource2(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+    let resource_layout = unsafe { (*desc).Layout.0 as u32 };
+    if uncopyable_texture_layout(resource_layout) {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    }
     let parsed = resource::resource_from_heap_placement1(
         unsafe { &*desc },
         &heap_desc,
@@ -5690,6 +5708,13 @@ unsafe extern "system" fn device_create_reserved_resource2(
     };
     let legacy_state = barrier_state::layout_to_legacy_state(layout)
         .unwrap_or(D3D12_RESOURCE_STATE_COMMON.0 as u32);
+    let resource_layout = unsafe { (*desc).Layout.0 as u32 };
+    if uncopyable_texture_layout(resource_layout) {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    }
     let parsed = resource::resource_from_heap_placement(
         unsafe { &*desc },
         &heap,
@@ -6920,6 +6945,303 @@ unsafe fn register_resource(
     (id, wrapped)
 }
 
+fn standard_swizzle_layout_of(
+    desc: &md::ResourceDesc,
+    subresource: u32,
+) -> Option<StandardSwizzle2d> {
+    let md::ResourceKind::Texture(texture) = &desc.kind else {
+        return None;
+    };
+    if texture.layout != md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        || texture.dimension != md::TextureDimension::Texture2D
+        || texture.mip_levels.max(1) != 1
+        || texture.sample_count > 1
+    {
+        return None;
+    }
+    let layers = u32::from(texture.depth_or_array_size.max(1));
+    if subresource >= layers {
+        return None;
+    }
+    let format = desc.pixel_format()?;
+    let width = u32::try_from(texture.width).ok()?;
+    StandardSwizzle2d::new(format, width, texture.height).ok()
+}
+
+fn standard_swizzle_canonical(
+    layout: StandardSwizzle2d,
+    pointer: usize,
+) -> Result<Vec<u8>, String> {
+    if pointer == 0 {
+        return Err("standard swizzle mapping has a null pointer".to_owned());
+    }
+    let swizzled = usize::try_from(layout.swizzled_bytes())
+        .map_err(|_| "standard swizzle mapping size exceeds this host".to_owned())?;
+    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, swizzled) };
+    layout.unswizzle(bytes)
+}
+
+#[derive(Clone, Copy)]
+struct SubresourceGrid {
+    extent: [u32; 3],
+    element_bytes: u32,
+    block_width: u32,
+    block_height: u32,
+    row_bytes: u32,
+    rows: u32,
+}
+
+fn subresource_grid(desc: &md::ResourceDesc, subresource: u32) -> Result<SubresourceGrid, String> {
+    let md::ResourceKind::Texture(texture) = &desc.kind else {
+        return Err("Direct3D 12 subresource write targets a buffer".to_owned());
+    };
+    if desc.plane_count() != 1 {
+        return Err(
+            "Direct3D 12 WriteToSubresource does not support multiplanar or depth-stencil textures"
+                .to_owned(),
+        );
+    }
+    if texture.sample_count > 1 {
+        return Err(
+            "Direct3D 12 WriteToSubresource does not support multisampled textures".to_owned(),
+        );
+    }
+    let format = desc
+        .pixel_format()
+        .ok_or_else(|| "Direct3D 12 WriteToSubresource texture has no pixel format".to_owned())?;
+    if format.is_multiplanar() || format.is_depth() || format.combines_depth_stencil() {
+        return Err(format!(
+            "Direct3D 12 WriteToSubresource does not support {} textures",
+            format.name()
+        ));
+    }
+    let mips = u32::from(texture.mip_levels.max(1));
+    let width = u32::try_from(texture.width)
+        .map_err(|_| "Direct3D 12 texture width exceeds u32".to_owned())?;
+    let (mip, base_depth) = match texture.dimension {
+        md::TextureDimension::Texture3D => {
+            if subresource >= mips {
+                return Err(format!(
+                    "Direct3D 12 subresource {subresource} is outside {mips} mips"
+                ));
+            }
+            (subresource, u32::from(texture.depth_or_array_size.max(1)))
+        }
+        md::TextureDimension::Texture1D | md::TextureDimension::Texture2D => {
+            let layers = u32::from(texture.depth_or_array_size.max(1));
+            let layer = subresource / mips;
+            if layer >= layers {
+                return Err(format!(
+                    "Direct3D 12 subresource {subresource} exceeds array size {layers}"
+                ));
+            }
+            (subresource % mips, 1)
+        }
+    };
+    let extent = [
+        width.checked_shr(mip).unwrap_or(0).max(1),
+        texture.height.checked_shr(mip).unwrap_or(0).max(1),
+        base_depth.checked_shr(mip).unwrap_or(0).max(1),
+    ];
+    let block = format.block();
+    let block_width = block.width.max(1);
+    let block_height = block.height.max(1);
+    let chunks_x = extent[0].div_ceil(block_width);
+    let rows = extent[1].div_ceil(block_height);
+    let row_bytes = chunks_x
+        .checked_mul(block.bytes)
+        .ok_or_else(|| "Direct3D 12 texture row bytes overflow".to_owned())?;
+    Ok(SubresourceGrid {
+        extent,
+        element_bytes: block.bytes,
+        block_width,
+        block_height,
+        row_bytes,
+        rows,
+    })
+}
+
+fn checked_pitch(value: u32, minimum: u32, label: &str) -> Result<u32, String> {
+    if value == 0 {
+        return Ok(minimum);
+    }
+    if value < minimum {
+        return Err(format!(
+            "Direct3D 12 WriteToSubresource {label} {value} is smaller than {minimum}"
+        ));
+    }
+    Ok(value)
+}
+
+unsafe fn capture_write_to_subresource_data(
+    desc: &md::ResourceDesc,
+    subresource: u32,
+    bounds: Option<&md::Box3D>,
+    source: *const c_void,
+    row_pitch: u32,
+    depth_pitch: u32,
+) -> Result<(Option<md::Box3D>, u32, u32, Vec<u8>), String> {
+    if source.is_null() {
+        return Err("Direct3D 12 WriteToSubresource received null source data".to_owned());
+    }
+    let grid = subresource_grid(desc, subresource)?;
+    let source = source.cast::<u8>();
+    if let Some(bounds) = bounds {
+        if grid.block_width != 1 || grid.block_height != 1 {
+            return Err("Direct3D 12 WriteToSubresource sub-box capture does not support block-compressed textures".to_owned());
+        }
+        if bounds.left >= bounds.right
+            || bounds.top >= bounds.bottom
+            || bounds.front >= bounds.back
+            || bounds.right > grid.extent[0]
+            || bounds.bottom > grid.extent[1]
+            || bounds.back > grid.extent[2]
+        {
+            return Err(format!(
+                "Direct3D 12 WriteToSubresource received an invalid box {}..{} {}..{} {}..{} for extent {}x{}x{}",
+                bounds.left,
+                bounds.right,
+                bounds.top,
+                bounds.bottom,
+                bounds.front,
+                bounds.back,
+                grid.extent[0],
+                grid.extent[1],
+                grid.extent[2]
+            ));
+        }
+        let width = bounds.right - bounds.left;
+        let rows = bounds.bottom - bounds.top;
+        let depth = bounds.back - bounds.front;
+        let row_bytes = width
+            .checked_mul(grid.element_bytes)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource row size overflow".to_owned())?;
+        let row_pitch = checked_pitch(row_pitch, row_bytes, "row pitch")?;
+        let depth_pitch = if depth > 1 {
+            let minimum = row_pitch
+                .checked_mul(rows)
+                .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
+            checked_pitch(depth_pitch, minimum, "depth pitch")?
+        } else {
+            depth_pitch
+        };
+        let slice_bytes = (row_bytes as usize)
+            .checked_mul(rows as usize)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
+        let total = slice_bytes
+            .checked_mul(depth as usize)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
+        let mut data = vec![0u8; total];
+        for z in 0..depth {
+            for y in 0..rows {
+                let source_offset =
+                    (z as usize) * (depth_pitch as usize) + (y as usize) * (row_pitch as usize);
+                let destination = (z as usize * rows as usize + y as usize) * row_bytes as usize;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.add(source_offset),
+                        data.as_mut_ptr().add(destination),
+                        row_bytes as usize,
+                    );
+                }
+            }
+        }
+        let deepest = row_bytes
+            .checked_mul(rows)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
+        Ok((Some(*bounds), row_bytes, deepest, data))
+    } else {
+        let row_pitch = checked_pitch(row_pitch, grid.row_bytes, "row pitch")?;
+        let depth = grid.extent[2];
+        let depth_pitch = if depth > 1 {
+            let minimum = row_pitch
+                .checked_mul(grid.rows)
+                .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
+            checked_pitch(depth_pitch, minimum, "depth pitch")?
+        } else {
+            depth_pitch
+        };
+        let slice_bytes = (grid.row_bytes as usize)
+            .checked_mul(grid.rows as usize)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
+        let total = slice_bytes
+            .checked_mul(depth as usize)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
+        let mut data = vec![0u8; total];
+        for z in 0..depth {
+            for y in 0..grid.rows {
+                let source_offset =
+                    (z as usize) * (depth_pitch as usize) + (y as usize) * (row_pitch as usize);
+                let destination =
+                    (z as usize * grid.rows as usize + y as usize) * grid.row_bytes as usize;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.add(source_offset),
+                        data.as_mut_ptr().add(destination),
+                        grid.row_bytes as usize,
+                    );
+                }
+            }
+        }
+        let deepest = grid
+            .row_bytes
+            .checked_mul(grid.rows)
+            .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
+        Ok((None, grid.row_bytes, deepest, data))
+    }
+}
+
+fn record_mapped_texture_changes(state: &mut State, resource_id: u32, frame: u32) {
+    let Some((pointer, layout, subresource)) = state
+        .resources
+        .get(&resource_id)
+        .and_then(|resource| resource.mapped.as_ref())
+        .and_then(|mapped| {
+            mapped
+                .standard_swizzle
+                .map(|layout| (mapped.pointer, layout, mapped.subresource))
+        })
+    else {
+        return;
+    };
+    if pointer == 0 {
+        return;
+    }
+    let current = match standard_swizzle_canonical(layout, pointer) {
+        Ok(current) => current,
+        Err(message) => {
+            abort_capture(&message);
+        }
+    };
+    let previous = state
+        .resources
+        .get(&resource_id)
+        .and_then(|resource| resource.mapped.as_ref())
+        .and_then(|mapped| mapped.shadow.clone());
+    if previous.as_deref() == Some(current.as_slice()) {
+        return;
+    }
+    if let Some(resource) = state.resources.get_mut(&resource_id)
+        && let Some(mapped) = resource.mapped.as_mut()
+    {
+        mapped.shadow = Some(current.clone());
+    }
+    if previous.is_none() {
+        return;
+    }
+    state.records.push(md::Record::Submission {
+        frame,
+        submission: md::Submission::HostTextureWrite {
+            resource: ObjectId::from_raw(resource_id),
+            subresource,
+            destination_box: None,
+            row_pitch: layout.row_bytes(),
+            depth_pitch: layout.depth_pitch(),
+            data: current,
+        },
+    });
+}
+
 fn sync_mapped_changes(
     state: &mut State,
     resource_id: u32,
@@ -6951,13 +7273,10 @@ fn sync_mapped_changes(
 }
 
 fn record_mapped_changes(state: &mut State, resource_id: u32, begin: usize, end: usize) {
-    if state.active.is_none() {
-        return;
-    }
-    let changes = sync_mapped_changes(state, resource_id, begin, end);
     let Some(frame) = state.active.as_ref().map(|active| active.frame) else {
         return;
     };
+    let changes = sync_mapped_changes(state, resource_id, begin, end);
     let resource = ObjectId::from_raw(resource_id);
     for (offset, data) in changes {
         state.records.push(md::Record::Submission {
@@ -6972,9 +7291,9 @@ fn record_mapped_changes(state: &mut State, resource_id: u32, begin: usize, end:
 }
 
 fn flush_mapped_buffers(state: &mut State) {
-    if state.active.is_none() {
+    let Some(frame) = state.active.as_ref().map(|active| active.frame) else {
         return;
-    }
+    };
     let ids: Vec<u32> = state
         .resources
         .iter()
@@ -6982,25 +7301,48 @@ fn flush_mapped_buffers(state: &mut State) {
         .map(|(id, _)| *id)
         .collect();
     for id in ids {
-        let (pointer, size) = {
-            let Some(resource) = state.resources.get(&id) else {
-                continue;
-            };
-            let Some(mapped) = resource.mapped.as_ref() else {
-                continue;
-            };
-            let size = resource.desc.buffer_size().unwrap_or(0) as usize;
-            (mapped.pointer, size)
+        let Some((pointer, is_buffer, swizzle, shadow_len)) =
+            state.resources.get(&id).and_then(|resource| {
+                resource.mapped.as_ref().map(|mapped| {
+                    (
+                        mapped.pointer,
+                        resource.desc.is_buffer(),
+                        mapped.standard_swizzle,
+                        mapped.shadow.as_ref().map(Vec::len),
+                    )
+                })
+            })
+        else {
+            continue;
         };
         if pointer == 0 {
             continue;
         }
-        if state
+        if let Some(layout) = swizzle {
+            if shadow_len.is_none() {
+                let canonical = match standard_swizzle_canonical(layout, pointer) {
+                    Ok(canonical) => canonical,
+                    Err(message) => abort_capture(&message),
+                };
+                if let Some(resource) = state.resources.get_mut(&id)
+                    && let Some(mapped) = resource.mapped.as_mut()
+                {
+                    mapped.shadow = Some(canonical);
+                }
+                continue;
+            }
+            record_mapped_texture_changes(state, id, frame);
+            continue;
+        }
+        if !is_buffer {
+            continue;
+        }
+        let size = state
             .resources
             .get(&id)
-            .and_then(|resource| resource.mapped.as_ref())
-            .is_some_and(|mapped| mapped.shadow.is_none())
-        {
+            .and_then(|resource| resource.desc.buffer_size())
+            .unwrap_or(0) as usize;
+        if shadow_len.is_none() {
             let shadow = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
             if let Some(resource) = state.resources.get_mut(&id)
                 && let Some(mapped) = resource.mapped.as_mut()
@@ -7009,13 +7351,7 @@ fn flush_mapped_buffers(state: &mut State) {
             }
             continue;
         }
-        let end = state
-            .resources
-            .get(&id)
-            .and_then(|resource| resource.mapped.as_ref())
-            .and_then(|mapped| mapped.shadow.as_ref())
-            .map_or(0, Vec::len);
-        record_mapped_changes(state, id, 0, end);
+        record_mapped_changes(state, id, 0, shadow_len.unwrap_or(0));
     }
 }
 
@@ -7025,8 +7361,8 @@ unsafe fn wrap_resource_handle(raw: *mut c_void, id: u32) -> *mut c_void {
     table[std::mem::offset_of!(ID3D12Resource_Vtbl, Map) / 8] = resource_map as *const () as usize;
     table[std::mem::offset_of!(ID3D12Resource_Vtbl, Unmap) / 8] =
         resource_unmap as *const () as usize;
-    let write_slot = std::mem::offset_of!(ID3D12Resource_Vtbl, WriteToSubresource) / 8;
-    table[write_slot] = blocker(write_slot);
+    table[std::mem::offset_of!(ID3D12Resource_Vtbl, WriteToSubresource) / 8] =
+        resource_write_to_subresource as *const () as usize;
     set_common(&mut table);
     unsafe { wrap_object(raw, Kind::Resource, id, table) }
 }
@@ -7051,37 +7387,97 @@ unsafe extern "system" fn resource_map(
     if guard.finished {
         return result;
     }
-    let Some((size, is_buffer)) = guard.resources.get(&wrapper.object_id).map(|resource| {
-        (
-            usize::try_from(resource.desc.buffer_size().unwrap_or(0))
-                .expect("captured Direct3D 12 buffer size fits the host"),
-            resource.desc.is_buffer(),
-        )
-    }) else {
+    let Some(desc) = guard
+        .resources
+        .get(&wrapper.object_id)
+        .map(|resource| resource.desc.clone())
+    else {
         return result;
     };
-    if !is_buffer || subresource != 0 {
+    let active = guard.active.is_some();
+    if desc.is_buffer() {
+        if subresource != 0 {
+            return result;
+        }
+        let size = usize::try_from(desc.buffer_size().unwrap_or(0))
+            .expect("captured Direct3D 12 buffer size fits the host");
+        let Some(resource) = guard.resources.get_mut(&wrapper.object_id) else {
+            return result;
+        };
+        if let Some(mapped) = resource.mapped.as_mut() {
+            if mapped.subresource != 0 || mapped.standard_swizzle.is_some() {
+                drop(guard);
+                abort_capture("Direct3D 12 mapped a buffer after a texture subresource mapping");
+            }
+            mapped.pointer = pointer as usize;
+            mapped.maps += 1;
+            if active && mapped.shadow.is_none() {
+                mapped.shadow = Some(
+                    unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec(),
+                );
+            }
+            return result;
+        }
+        let shadow = active
+            .then(|| unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec());
+        resource.mapped = Some(MappedBuffer {
+            pointer: pointer as usize,
+            shadow,
+            maps: 1,
+            subresource: 0,
+            standard_swizzle: None,
+        });
         return result;
     }
-    let active = guard.active.is_some();
+    let Some(layout) = standard_swizzle_layout_of(&desc, subresource) else {
+        let standard_swizzle = matches!(
+            &desc.kind,
+            md::ResourceKind::Texture(texture)
+                if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        );
+        if standard_swizzle
+            && guard
+                .fault_keys
+                .insert(("standard swizzle texture mapping".to_owned(), 0))
+        {
+            guard.records.push(md::Record::Warning(
+                "a Direct3D 12 standard swizzle texture outside single-mip 2D arrays was mapped, but its CPU layout is not converted; writes made through the mapping between frame boundaries are not recorded".to_owned(),
+            ));
+        }
+        return result;
+    };
+    let canonical = if active {
+        match standard_swizzle_canonical(layout, pointer as usize) {
+            Ok(canonical) => Some(canonical),
+            Err(message) => {
+                drop(guard);
+                abort_capture(&message);
+            }
+        }
+    } else {
+        None
+    };
     let Some(resource) = guard.resources.get_mut(&wrapper.object_id) else {
         return result;
     };
     if let Some(mapped) = resource.mapped.as_mut() {
+        if mapped.subresource != subresource || mapped.standard_swizzle != Some(layout) {
+            drop(guard);
+            abort_capture("Direct3D 12 mapped multiple texture subresources at once");
+        }
         mapped.pointer = pointer as usize;
         mapped.maps += 1;
-        if active && mapped.shadow.is_none() {
-            mapped.shadow =
-                Some(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec());
+        if canonical.is_some() && mapped.shadow.is_none() {
+            mapped.shadow = canonical;
         }
         return result;
     }
-    let shadow =
-        active.then(|| unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec());
     resource.mapped = Some(MappedBuffer {
         pointer: pointer as usize,
-        shadow,
+        shadow: canonical,
         maps: 1,
+        subresource,
+        standard_swizzle: Some(layout),
     });
     result
 }
@@ -7092,34 +7488,47 @@ unsafe extern "system" fn resource_unmap(
     written_range: *const D3D12_RANGE,
 ) {
     let wrapper = unsafe { wrapper_from(this) };
-    if subresource == 0 {
+    {
         let mut guard = state();
         if !guard.finished {
-            let active = guard.active.is_some();
-            let mapped_size = guard
+            let frame = guard.active.as_ref().map(|active| active.frame);
+            let mapped = guard
                 .resources
                 .get(&wrapper.object_id)
+                .filter(|resource| {
+                    resource
+                        .mapped
+                        .as_ref()
+                        .is_some_and(|mapped| mapped.subresource == subresource)
+                })
                 .and_then(|resource| {
                     resource.mapped.as_ref().map(|mapped| {
-                        mapped.shadow.as_ref().map_or_else(
-                            || resource.desc.buffer_size().unwrap_or(0) as usize,
-                            Vec::len,
+                        (
+                            mapped.standard_swizzle,
+                            mapped.shadow.as_ref().map(Vec::len),
+                            resource.desc.buffer_size().unwrap_or(0) as usize,
                         )
                     })
                 });
-            if let Some(size) = mapped_size {
-                let (begin, end) = if written_range.is_null() {
-                    (0, size)
-                } else {
-                    let range = unsafe { *written_range };
-                    if range.End <= range.Begin {
-                        (0, 0)
-                    } else {
-                        (range.Begin.min(size), range.End.min(size))
+            if let Some((swizzle, shadow_len, buffer_size)) = mapped {
+                if let Some(frame) = frame {
+                    if swizzle.is_some() {
+                        record_mapped_texture_changes(&mut guard, wrapper.object_id, frame);
+                    } else if let Some(size) = shadow_len.or(Some(buffer_size)) {
+                        let (begin, end) = if written_range.is_null() {
+                            (0, size)
+                        } else {
+                            let range = unsafe { *written_range };
+                            if range.End <= range.Begin {
+                                (0, 0)
+                            } else {
+                                (range.Begin.min(size), range.End.min(size))
+                            }
+                        };
+                        if end > begin {
+                            record_mapped_changes(&mut guard, wrapper.object_id, begin, end);
+                        }
                     }
-                };
-                if active && end > begin {
-                    record_mapped_changes(&mut guard, wrapper.object_id, begin, end);
                 }
                 if let Some(resource) = guard.resources.get_mut(&wrapper.object_id)
                     && let Some(mapped) = resource.mapped.as_mut()
@@ -7134,6 +7543,86 @@ unsafe extern "system" fn resource_unmap(
     }
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Resource_Vtbl) };
     unsafe { (vtable.Unmap)(wrapper.inner, subresource, written_range) };
+}
+
+unsafe extern "system" fn resource_write_to_subresource(
+    this: *mut c_void,
+    subresource: u32,
+    destination_box: *const D3D12_BOX,
+    source_data: *const c_void,
+    row_pitch: u32,
+    depth_pitch: u32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Resource_Vtbl) };
+    let result = unsafe {
+        (vtable.WriteToSubresource)(
+            wrapper.inner,
+            subresource,
+            destination_box,
+            source_data,
+            row_pitch,
+            depth_pitch,
+        )
+    };
+    if result.0 < 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let Some(frame) = guard.active.as_ref().map(|active| active.frame) else {
+        return result;
+    };
+    let Some(desc) = guard
+        .resources
+        .get(&wrapper.object_id)
+        .map(|resource| resource.desc.clone())
+    else {
+        return result;
+    };
+    let bounds = if destination_box.is_null() {
+        None
+    } else {
+        let value = unsafe { &*destination_box };
+        Some(md::Box3D {
+            left: value.left,
+            top: value.top,
+            front: value.front,
+            right: value.right,
+            bottom: value.bottom,
+            back: value.back,
+        })
+    };
+    let captured = match unsafe {
+        capture_write_to_subresource_data(
+            &desc,
+            subresource,
+            bounds.as_ref(),
+            source_data,
+            row_pitch,
+            depth_pitch,
+        )
+    } {
+        Ok(captured) => captured,
+        Err(message) => {
+            drop(guard);
+            abort_capture(&message);
+        }
+    };
+    guard.records.push(md::Record::Submission {
+        frame,
+        submission: md::Submission::HostTextureWrite {
+            resource: ObjectId::from_raw(wrapper.object_id),
+            subresource,
+            destination_box: captured.0,
+            row_pitch: captured.1,
+            depth_pitch: captured.2,
+            data: captured.3,
+        },
+    });
+    result
 }
 
 unsafe extern "system" fn device_create_heap(
@@ -7255,6 +7744,13 @@ unsafe extern "system" fn device_create_placed_resource(
         unsafe { *output = wrapped };
         return result;
     }
+    let resource_layout = unsafe { (*desc).Layout.0 as u32 };
+    if uncopyable_texture_layout(resource_layout) {
+        let wrapped = unsafe { foreign_resource_creation(&mut guard, raw, resource_layout) };
+        drop(guard);
+        unsafe { *output = wrapped };
+        return result;
+    }
     let parsed = resource::resource_from_heap_placement(
         unsafe { &*desc },
         &heap_desc,
@@ -7355,10 +7851,7 @@ unsafe extern "system" fn device_create_reserved_resource(
 }
 
 fn uncopyable_texture_layout(layout: u32) -> bool {
-    layout != D3D12_TEXTURE_LAYOUT_UNKNOWN.0 as u32
-        && layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR.0 as u32
-        && layout != 2
-        && layout != md::TEXTURE_LAYOUT_GUID
+    !matches!(layout, 0..=4)
 }
 
 unsafe fn foreign_resource_creation(
@@ -13447,11 +13940,18 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     for resource in guard.resources.values_mut() {
         let size = resource.desc.buffer_size().unwrap_or(0) as usize;
         if let Some(mapped) = resource.mapped.as_mut() {
-            mapped.shadow = if mapped.pointer != 0 && resource.desc.is_buffer() {
+            mapped.shadow = if mapped.pointer == 0 {
+                None
+            } else if resource.desc.is_buffer() {
                 Some(
                     unsafe { std::slice::from_raw_parts(mapped.pointer as *const u8, size) }
                         .to_vec(),
                 )
+            } else if let Some(layout) = mapped.standard_swizzle {
+                match standard_swizzle_canonical(layout, mapped.pointer) {
+                    Ok(canonical) => Some(canonical),
+                    Err(message) => abort_capture(&message),
+                }
             } else {
                 None
             };
@@ -14757,5 +15257,92 @@ mod tests {
             ),
             Some((embedded, 0))
         );
+    }
+
+    fn standard_swizzle_texture_desc() -> (md::ResourceDesc, usize) {
+        let desc = md::ResourceDesc {
+            name: String::new(),
+            heap: md::HeapType::Custom {
+                cpu_page_property: 2,
+                memory_pool: 1,
+            },
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Texture(md::TextureDesc {
+                dimension: md::TextureDimension::Texture2D,
+                width: 8,
+                height: 4,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: lampas_image::PixelFormat::R8G8B8A8Unorm
+                    .dxgi_code()
+                    .unwrap(),
+                sample_count: 1,
+                sample_quality: 0,
+                layout: md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
+                layout_guid: None,
+                sampler_feedback_mip_region: [0, 0, 0],
+            }),
+            placement: md::ResourcePlacement::Committed,
+        };
+        (desc, 32 * 4)
+    }
+
+    #[test]
+    fn standard_swizzle_subresource_geometry_and_cpu_writes_map_to_canonical_rows() {
+        let (desc, canonical_bytes) = standard_swizzle_texture_desc();
+        let grid = subresource_grid(&desc, 0).unwrap();
+        assert_eq!(grid.extent, [8, 4, 1]);
+        assert_eq!(grid.row_bytes, 32);
+        assert_eq!(grid.rows, 4);
+        let layout = standard_swizzle_layout_of(&desc, 0).unwrap();
+        assert_eq!(layout.canonical_bytes() as usize, canonical_bytes);
+        assert_eq!(layout.row_bytes(), 32);
+        assert!(standard_swizzle_layout_of(&desc, 1).is_none());
+
+        let linear: Vec<u8> = (0..canonical_bytes as u8).collect();
+        let (bounds, row_pitch, depth_pitch, captured) = unsafe {
+            capture_write_to_subresource_data(&desc, 0, None, linear.as_ptr().cast(), 32, 128)
+        }
+        .unwrap();
+        assert!(bounds.is_none());
+        assert_eq!(row_pitch, 32);
+        assert_eq!(depth_pitch, 128);
+        assert_eq!(captured, linear);
+
+        let mut box_source = [0u8; 32];
+        for row in 0..2usize {
+            box_source[row * 16..row * 16 + 8]
+                .copy_from_slice(&linear[32 + 4 + row * 32..32 + 12 + row * 32]);
+        }
+        let bounds = md::Box3D {
+            left: 1,
+            top: 1,
+            front: 0,
+            right: 3,
+            bottom: 3,
+            back: 1,
+        };
+        let (captured_bounds, row_pitch, depth_pitch, captured) = unsafe {
+            capture_write_to_subresource_data(
+                &desc,
+                0,
+                Some(&bounds),
+                box_source.as_ptr().cast(),
+                16,
+                32,
+            )
+        }
+        .unwrap();
+        assert_eq!(captured_bounds, Some(bounds));
+        assert_eq!(row_pitch, 8);
+        assert_eq!(depth_pitch, 16);
+        assert_eq!(&captured[0..8], &box_source[0..8]);
+        assert_eq!(&captured[8..16], &box_source[16..24]);
     }
 }

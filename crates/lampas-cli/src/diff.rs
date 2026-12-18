@@ -471,6 +471,28 @@ fn d3d12_digest(capture: &lampas_direct3d::file::Capture, frame: u32) -> FrameDi
                         ],
                     });
                 }
+                d3d12::Submission::HostTextureWrite {
+                    resource,
+                    subresource,
+                    data,
+                    ..
+                } => {
+                    event_id += 1;
+                    events.push(EventDigest {
+                        id: event_id,
+                        label: "HostTextureWrite".to_owned(),
+                        fields: vec![
+                            ("kind".to_owned(), "HostTextureWrite".to_owned()),
+                            ("resource".to_owned(), catalog.label(*resource)),
+                            ("subresource".to_owned(), subresource.to_string()),
+                            ("bytes".to_owned(), data.len().to_string()),
+                            (
+                                "hash".to_owned(),
+                                format!("{:016x}", lampas_frame::diff::hash(data)),
+                            ),
+                        ],
+                    });
+                }
                 other => {
                     event_id += 1;
                     let mut event = debug_event(&catalog, event_id, &format!("{other:?}"));

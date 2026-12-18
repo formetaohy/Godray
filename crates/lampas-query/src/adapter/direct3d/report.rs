@@ -2666,6 +2666,32 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 queue: "host".to_owned(),
                 detail: format!("{}@{offset} bytes {}", resource.raw(), data.len()),
             },
+            md::Submission::HostTextureWrite {
+                resource,
+                subresource,
+                destination_box,
+                data,
+                ..
+            } => SubmissionInfo {
+                sequence,
+                kind: "host-texture-write".to_owned(),
+                queue: "host".to_owned(),
+                detail: match destination_box {
+                    Some(bounds) => format!(
+                        "{} subresource {subresource} box {}x{}x{} bytes {}",
+                        resource.raw(),
+                        bounds.right.saturating_sub(bounds.left),
+                        bounds.bottom.saturating_sub(bounds.top),
+                        bounds.back.saturating_sub(bounds.front),
+                        data.len()
+                    ),
+                    None => format!(
+                        "{} subresource {subresource} bytes {}",
+                        resource.raw(),
+                        data.len()
+                    ),
+                },
+            },
             md::Submission::VideoEncoderCpuResolve {
                 encoder,
                 input,

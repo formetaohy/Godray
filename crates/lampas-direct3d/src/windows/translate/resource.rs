@@ -207,13 +207,16 @@ pub fn resource_from_windows2(
                 windows.Dimension.0
             ));
         };
-        if !heap.is_device_local() {
+        let layout = windows.Layout.0 as u32;
+        if !heap.is_device_local()
+            && !(layout == lampas_model::direct3d::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+                && heap.is_cpu_accessible())
+        {
             return Err(
                 "the captured program created a Direct3D 12 texture in a non-default heap, which this capture cannot record"
                     .to_owned(),
             );
         }
-        let layout = windows.Layout.0 as u32;
         let layout_guid = if layout == lampas_model::direct3d::TEXTURE_LAYOUT_GUID {
             let guid = crate::windows::agility::guid_to_model(desc.layout_guid);
             if guid == [0u8; 16] {
@@ -222,7 +225,8 @@ pub fn resource_from_windows2(
             Some(guid)
         } else if windows.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
             && windows.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
-            && windows.Layout.0 != 2
+            && layout != lampas_model::direct3d::TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+            && layout != lampas_model::direct3d::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
         {
             return Err(format!(
                 "the captured program created a Direct3D 12 texture with layout {}, which this capture cannot copy",
@@ -560,6 +564,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed, desc);
+    }
+
+    #[test]
+    fn standard_swizzle_layout_survives_windows_descriptors_and_accepts_cpu_heaps() {
+        let mut desc = texture_desc([0, 0, 0]);
+        if let ResourceKind::Texture(texture) = &mut desc.kind {
+            texture.layout = lampas_model::direct3d::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
+        }
+        let windows = resource_to_windows(&desc);
+        assert_eq!(
+            windows.Layout.0,
+            lampas_model::direct3d::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE as i32
+        );
+        let parsed = resource_from_windows(
+            &windows,
+            &heap_properties(HeapType::Default),
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed, desc);
+        let cpu_heap = HeapType::Custom {
+            cpu_page_property: 2,
+            memory_pool: 1,
+        };
+        let parsed = resource_from_windows(
+            &windows,
+            &heap_properties(cpu_heap),
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed.heap, cpu_heap);
+        if let ResourceKind::Texture(texture) = &mut desc.kind {
+            texture.layout = 0;
+        }
+        let windows = resource_to_windows(&desc);
+        assert!(
+            resource_from_windows(
+                &windows,
+                &heap_properties(cpu_heap),
+                D3D12_HEAP_FLAGS(0),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                ResourcePlacement::Committed,
+            )
+            .is_err()
+        );
     }
 
     #[test]

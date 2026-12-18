@@ -1,7 +1,7 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
-use super::command::Command;
+use super::command::{Box3D, Command};
 use super::{get_option_object, put_option_object};
 use crate::error::{Error, Result};
 
@@ -368,6 +368,14 @@ pub enum Submission {
         offset: u64,
         data: Vec<u8>,
     },
+    HostTextureWrite {
+        resource: ObjectId,
+        subresource: u32,
+        destination_box: Option<Box3D>,
+        row_pitch: u32,
+        depth_pitch: u32,
+        data: Vec<u8>,
+    },
     VideoEncoderCpuResolve {
         encoder: ObjectId,
         input: crate::direct3d::VideoEncoderCpuResolveInput,
@@ -390,6 +398,7 @@ impl Submission {
             | Self::UpdateTileMappings { queue, .. }
             | Self::CopyTileMappings { queue, .. } => *queue,
             Self::HostWrite { .. }
+            | Self::HostTextureWrite { .. }
             | Self::VideoEncoderCpuResolve { .. }
             | Self::VideoDeviceExecuteExtensionCommand { .. } => ObjectId::NONE,
         }
@@ -478,6 +487,29 @@ impl Submission {
                 parameters.encode(writer)?;
                 output.encode(writer)?;
             }
+            Self::HostTextureWrite {
+                resource,
+                subresource,
+                destination_box,
+                row_pitch,
+                depth_pitch,
+                data,
+            } => {
+                writer.u8(9);
+                writer.u32(resource.raw());
+                writer.u32(*subresource);
+                match destination_box {
+                    Some(bounds) => {
+                        writer.bool(true);
+                        bounds.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
+                writer.u32(*row_pitch);
+                writer.u32(*depth_pitch);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
         }
         Ok(())
     }
@@ -542,6 +574,25 @@ impl Submission {
                 extension_command,
                 parameters,
                 output,
+            })
+        } else if tag == 9 {
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let subresource = reader.u32()?;
+            let destination_box = if reader.bool()? {
+                Some(crate::direct3d::Box3D::decode(reader)?)
+            } else {
+                None
+            };
+            let row_pitch = reader.u32()?;
+            let depth_pitch = reader.u32()?;
+            let data = reader.bytes()?;
+            Ok(Self::HostTextureWrite {
+                resource,
+                subresource,
+                destination_box,
+                row_pitch,
+                depth_pitch,
+                data,
             })
         } else {
             Err(Error::UnknownTag {

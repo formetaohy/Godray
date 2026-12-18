@@ -113,6 +113,8 @@ impl TextureDimension {
     }
 }
 
+pub const TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE: u32 = 2;
+pub const TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE: u32 = 3;
 pub const TEXTURE_LAYOUT_GUID: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]

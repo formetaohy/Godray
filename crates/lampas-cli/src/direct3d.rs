@@ -1047,6 +1047,20 @@ fn calls_text(capture: &Capture, frame: u32) -> String {
                     );
                     count += 1;
                 }
+                md::Submission::HostTextureWrite {
+                    resource,
+                    subresource,
+                    data,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{sequence} host 0 host-texture-write {} subresource {subresource} bytes {}",
+                        resource.raw(),
+                        data.len()
+                    );
+                    count += 1;
+                }
                 md::Submission::VideoEncoderCpuResolve {
                     encoder,
                     input,

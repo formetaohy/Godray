@@ -114,7 +114,8 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
                 structural.insert(copy.destination);
                 structural.insert(copy.source);
             }
-            md::Submission::HostWrite { resource, .. } => {
+            md::Submission::HostWrite { resource, .. }
+            | md::Submission::HostTextureWrite { resource, .. } => {
                 structural.insert(*resource);
             }
             md::Submission::VideoEncoderCpuResolve { input, .. } => {
