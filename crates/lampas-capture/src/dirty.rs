@@ -606,14 +606,19 @@ fn collect_shader_targets(
     let mut triplets = BTreeSet::new();
     let mut targets = BTreeSet::new();
     let mut any = false;
+    let mut conservative = false;
     for scan in scans.values() {
         any |= scan.shader_writes;
+        conservative |= scan.conservative_shader_writes;
         sets.extend(scan.descriptor_sets.iter().copied());
         triplets.extend(scan.descriptor_buffers.iter().copied());
         targets.extend(scan.storage_targets.iter().copied());
     }
     if !any {
         return BTreeSet::new();
+    }
+    if !conservative {
+        return targets;
     }
     for set in sets {
         if set.is_none() {

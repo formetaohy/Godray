@@ -616,7 +616,7 @@ pub fn trace_rays(
                 state.use_resource(region.buffer);
             }
         }
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 
@@ -655,7 +655,7 @@ pub fn trace_rays_indirect(
                 state.use_resource(region.buffer);
             }
         }
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 
@@ -679,7 +679,7 @@ pub fn trace_rays_indirect2(entry: &crate::state::RecordingEntry, address: vk::D
         if !dispatch.buffer.is_none() {
             state.use_resource(dispatch.buffer);
         }
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 

@@ -1162,6 +1162,128 @@ fn direct3d_records_reject_unknown_chunk_and_discriminant_tags() {
 }
 
 #[test]
+fn direct3d_stream_pipeline_graphics_variants_match_graphics_pipeline() {
+    let graphics = md::PipelineDesc::Graphics(Box::new(md::GraphicsPipeline {
+        root_signature: Some(id(8)),
+        vs: vec![1],
+        ps: vec![2],
+        ds: Vec::new(),
+        hs: Vec::new(),
+        gs: Vec::new(),
+        stream_output: md::StreamOutput {
+            entries: Vec::new(),
+            buffer_strides: Vec::new(),
+            rasterized_stream: 0,
+        },
+        blend_state: md::BlendDesc {
+            alpha_to_coverage_enable: false,
+            independent_blend_enable: false,
+            render_targets: [md::RenderTargetBlend {
+                blend_enable: true,
+                logic_op_enable: false,
+                src_blend: 1,
+                dest_blend: 2,
+                blend_op: 1,
+                src_blend_alpha: 1,
+                dest_blend_alpha: 2,
+                blend_op_alpha: 1,
+                logic_op: 0,
+                render_target_write_mask: 0,
+            }; 8],
+        },
+        sample_mask: u32::MAX,
+        rasterizer_state: md::RasterizerDesc {
+            fill_mode: 3,
+            cull_mode: 2,
+            front_counter_clockwise: false,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip_enable: true,
+            multisample_enable: false,
+            antialiased_line_enable: false,
+            forced_sample_count: 0,
+            conservative_raster: 0,
+        },
+        depth_stencil_state: md::DepthStencilDesc {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            stencil_enable: true,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            front_face: md::DepthStencilOp {
+                stencil_fail_op: 1,
+                stencil_depth_fail_op: 1,
+                stencil_pass_op: 3,
+                stencil_func: 2,
+            },
+            back_face: md::DepthStencilOp {
+                stencil_fail_op: 1,
+                stencil_depth_fail_op: 1,
+                stencil_pass_op: 3,
+                stencil_func: 2,
+            },
+        },
+        input_layout: Vec::new(),
+        ib_strip_cut_value: 0,
+        primitive_topology_type: 4,
+        num_render_targets: 1,
+        rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+        dsv_format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        node_mask: 0,
+        cached_pso: vec![9],
+        flags: 0,
+    }));
+    let view = graphics.graphics().unwrap();
+    let rasterizer_state = view.rasterizer_state;
+    let depth_stencil_state = view.depth_stencil_state;
+    let blend_state = view.blend_state.clone();
+    let stream = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+        subobjects: vec![
+            md::PipelineSubobject::RootSignature {
+                root_signature: Some(id(8)),
+            },
+            md::PipelineSubobject::VertexShader(vec![1]),
+            md::PipelineSubobject::PixelShader(vec![2]),
+            md::PipelineSubobject::Blend(Box::new(blend_state)),
+            md::PipelineSubobject::Rasterizer(rasterizer_state),
+            md::PipelineSubobject::DepthStencil(depth_stencil_state),
+            md::PipelineSubobject::CachedPso(vec![9]),
+        ],
+    }));
+    for variant in [
+        md::GraphicsPipelineVariant::DepthTestDisabled,
+        md::GraphicsPipelineVariant::StencilTestDisabled,
+        md::GraphicsPipelineVariant::CullingDisabled,
+        md::GraphicsPipelineVariant::WriteMaskDisabled { slot: 0 },
+        md::GraphicsPipelineVariant::BlendDisabled { slot: 0 },
+    ] {
+        let left_pipeline = graphics.with_graphics_variant(variant).unwrap();
+        let right_pipeline = stream.with_graphics_variant(variant).unwrap();
+        let left = left_pipeline.graphics().unwrap();
+        let right = right_pipeline.graphics().unwrap();
+        assert_eq!(left.depth_stencil_state, right.depth_stencil_state);
+        assert_eq!(left.rasterizer_state, right.rasterizer_state);
+        assert_eq!(left.blend_state, right.blend_state);
+    }
+    let edited = stream
+        .with_graphics_variant(md::GraphicsPipelineVariant::CullingDisabled)
+        .unwrap();
+    let md::PipelineDesc::Stream(stream) = edited else {
+        panic!("expected pipeline state stream");
+    };
+    assert!(
+        !stream
+            .subobjects
+            .iter()
+            .any(|subobject| matches!(subobject, md::PipelineSubobject::CachedPso(_)))
+    );
+}
+
+#[test]
 fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
     let address = md::BufferAddress {
         resource: id(1),

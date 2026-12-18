@@ -48,6 +48,7 @@ mod query;
 mod queue;
 mod readback;
 mod scan;
+mod shaderaccess;
 mod sparse;
 mod state;
 mod timelines;

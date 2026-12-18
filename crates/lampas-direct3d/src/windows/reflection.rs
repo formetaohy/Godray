@@ -186,15 +186,12 @@ fn convert_shader(
 }
 
 pub fn reflect_shader(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Reflection>, String> {
-    match lampas_shader::dxbc::reflect::reflection(bytecode) {
-        Ok(Some(mut reflection)) => {
-            reflection.stage = stage;
-            return Ok(Some(reflection));
-        }
+    match lampas_shader::direct3d::reflection(bytecode, stage) {
+        Ok(Some(reflection)) => return Ok(Some(reflection)),
         Ok(None) => {}
         Err(error) => return Err(error.to_string()),
     }
-    if lampas_shader::dxbc::is_container(bytecode) {
+    if !lampas_shader::dxil::is_dxil_container(bytecode) {
         return Ok(None);
     }
     let interface = super::dxc::create_shader_reflection_interface(bytecode)?;

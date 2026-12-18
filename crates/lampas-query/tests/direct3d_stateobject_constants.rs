@@ -230,5 +230,8 @@ fn decodes_state_object_local_record_constants() {
     let capture = Capture::load(&path, Verification::Complete).unwrap();
     let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None).unwrap();
     assert!(text.contains("value=(3.0,4.0,5.0,6.0)"), "{text}");
-    assert!(text.contains("(7.0,8.0,9.0,10.0)"), "{text}");
+    assert!(
+        text.contains("[(7.0,?,?,?),(8.0,?,?,?),(9.0,?,?,?),(10.0,?,?,?)]"),
+        "{text}"
+    );
 }

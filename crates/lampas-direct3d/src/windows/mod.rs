@@ -83,36 +83,7 @@ pub(super) fn claim_capture_api(api: u8) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplayVariantKind {
-    DepthTestDisabled,
-    StencilTestDisabled,
-    CullingDisabled,
-    WriteMaskDisabled { slot: u32 },
-    BlendDisabled { slot: u32 },
-}
-
-impl ReplayVariantKind {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::DepthTestDisabled => "depthTestDisabled",
-            Self::StencilTestDisabled => "stencilTestDisabled",
-            Self::CullingDisabled => "cullingDisabled",
-            Self::WriteMaskDisabled { .. } => "writeMaskDisabled",
-            Self::BlendDisabled { .. } => "blendDisabled",
-        }
-    }
-
-    pub const fn blocker(self) -> &'static str {
-        match self {
-            Self::DepthTestDisabled => "depth test",
-            Self::StencilTestDisabled => "stencil test",
-            Self::CullingDisabled => "face culling",
-            Self::WriteMaskDisabled { .. } => "color write mask",
-            Self::BlendDisabled { .. } => "blend",
-        }
-    }
-}
+pub use lampas_model::direct3d::GraphicsPipelineVariant as ReplayVariantKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplayVariant {

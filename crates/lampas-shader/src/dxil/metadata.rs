@@ -127,11 +127,20 @@ pub struct NodeReflection {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SamplerResource {
+    pub name: String,
+    pub space: u32,
+    pub register: u32,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DxilMetadata {
     pub validator: (i64, i64),
     pub shader_model: String,
     pub cbuffers: Vec<CBufferResource>,
     pub textures: Vec<TextureResource>,
+    pub samplers: Vec<SamplerResource>,
     pub structs: Vec<StructAnnotation>,
     pub nodes: Vec<NodeReflection>,
 }
@@ -501,12 +510,40 @@ fn node_reflections(module: &Module) -> Vec<NodeReflection> {
     out
 }
 
+fn sampler_resources(module: &Module) -> Vec<SamplerResource> {
+    let mut out = Vec::new();
+    for tuple in module.named("dx.resources") {
+        let Some(top) = module.md_node(u64::from(tuple)) else {
+            continue;
+        };
+        let Some(list) = top.get(3).and_then(|entry| module.md_node(*entry)) else {
+            continue;
+        };
+        for entry in list {
+            let Some(record) = module.md_node(entry) else {
+                continue;
+            };
+            if record.len() < 6 {
+                continue;
+            }
+            out.push(SamplerResource {
+                name: module.md_string(record[2]).unwrap_or_default(),
+                space: module.md_int(record[3]).unwrap_or(0) as u32,
+                register: module.md_int(record[4]).unwrap_or(0) as u32,
+                count: module.md_int(record[5]).unwrap_or(0) as u32,
+            });
+        }
+    }
+    out
+}
+
 pub fn decode(module: &Module) -> Result<DxilMetadata> {
     Ok(DxilMetadata {
         validator: validator_version(module),
         shader_model: shader_model(module),
         cbuffers: cbuffer_resources(module),
         textures: texture_resources(module),
+        samplers: sampler_resources(module),
         structs: type_annotations(module),
         nodes: node_reflections(module),
     })

@@ -47,9 +47,10 @@ pub use meta_command::{
 pub use pipeline::{
     BlendDesc, CachedPipeline, CommandSignature, ComputePipeline, DepthStencilDesc,
     DepthStencilDesc1, DepthStencilDesc2, DepthStencilOp, DepthStencilOp1, GraphicsPipeline,
-    GraphicsPipelineView, IndirectArgument, InputElement, PipelineDesc, PipelineSubobject,
-    RasterizerDesc, RasterizerDesc1, RasterizerDesc2, RenderTargetBlend, RootSignature,
-    RootSignatureLibrary, StreamOutput, StreamOutputEntry, StreamPipeline, ViewInstanceLocation,
+    GraphicsPipelineVariant, GraphicsPipelineView, IndirectArgument, InputElement, PipelineDesc,
+    PipelineSubobject, RasterizerDesc, RasterizerDesc1, RasterizerDesc2, RenderTargetBlend,
+    RootSignature, RootSignatureLibrary, StreamOutput, StreamOutputEntry, StreamPipeline,
+    ViewInstanceLocation,
 };
 pub use query::{QueryHeapDesc, QueryResult};
 pub use queue::{

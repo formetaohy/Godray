@@ -95,6 +95,8 @@ pub fn execute_generated_commands(
         {
             state.use_resource(preprocess.buffer);
         }
-        state.shader_writes = action.is_some();
+        if action.is_some() {
+            state.note_conservative_shader_writes();
+        }
     });
 }

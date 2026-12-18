@@ -39,16 +39,19 @@ fn dxc_compute_cbuffer_layout_matches_hlsl_rules() {
     assert_eq!(members.len(), 7);
     let (world_offset, world) = member(&cbuffer.layout, 0);
     assert_eq!(world_offset, 0);
-    let LayoutType::Array {
-        stride,
-        length,
-        element,
-    } = world
-    else {
-        panic!("expected array of columns, got {world:?}");
-    };
-    assert_eq!((*stride, *length), (16, Some(4)));
-    assert!(f32vec(element, 4));
+    assert_eq!(
+        world,
+        &LayoutType::Matrix {
+            scalar: lampas_shader::interface::ScalarType {
+                kind: ScalarKind::Float,
+                width: 32
+            },
+            rows: 4,
+            columns: 4,
+            stride: 16,
+            row_major: false,
+        }
+    );
     let (offset_offset, offset) = member(&cbuffer.layout, 1);
     assert_eq!(offset_offset, 64);
     assert!(f32vec(offset, 3));
@@ -75,7 +78,7 @@ fn dxc_compute_cbuffer_layout_matches_hlsl_rules() {
     assert!(matches!(
         **element,
         LayoutType::Scalar(lampas_shader::interface::ScalarType {
-            kind: ScalarKind::UnsignedInt,
+            kind: ScalarKind::SignedInt,
             width: 32
         })
     ));
@@ -105,16 +108,19 @@ fn dxc_compute_cbuffer_layout_matches_hlsl_rules() {
     assert_eq!(inner_members[1].offset, 8);
     let (rotation_offset, rotation) = member(&cbuffer.layout, 5);
     assert_eq!(rotation_offset, 192);
-    let LayoutType::Array {
-        stride,
-        length,
-        element,
-    } = rotation
-    else {
-        panic!("expected array of rows, got {rotation:?}");
-    };
-    assert_eq!((*stride, *length), (16, Some(3)));
-    assert!(f32vec(element, 3));
+    assert_eq!(
+        rotation,
+        &LayoutType::Matrix {
+            scalar: lampas_shader::interface::ScalarType {
+                kind: ScalarKind::Float,
+                width: 32
+            },
+            rows: 3,
+            columns: 3,
+            stride: 16,
+            row_major: true,
+        }
+    );
     let (tail_offset, tail) = member(&cbuffer.layout, 6);
     assert_eq!(tail_offset, 236);
     assert!(matches!(

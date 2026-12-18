@@ -657,4 +657,27 @@ attributes #2 = { nounwind }
         super::assemble_container(&instrumented.ir)
             .expect("instrumented domain container must validate");
     }
+
+    #[test]
+    fn instrumented_library_counts_pass_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures/hit_lib63.dxil");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let ir = super::disassemble_ir(&bytes).expect("library disassembly");
+        let export = lampas_shader::dxil::trace::library_exports(&ir)
+            .expect("library exports")
+            .into_iter()
+            .next()
+            .expect("library has an export");
+        let instrumented =
+            lampas_shader::dxil::counts::instrument_library(&ir, &export.name, export.stage, 0)
+                .expect("library count instrumentation");
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented library container must validate");
+    }
 }

@@ -2,6 +2,7 @@ pub mod abort;
 pub mod bda;
 pub mod binding;
 pub mod counts;
+pub mod direct3d;
 pub mod dxbc;
 pub mod dxil;
 pub mod error;

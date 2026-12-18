@@ -16,3 +16,18 @@ pub use model::{command_description, command_resources, descriptor_resource};
 pub use reflection::reflection_text;
 pub use report::shader_disassembly;
 pub use report::*;
+
+pub(crate) fn reflect_bytecode(
+    bytecode: &[u8],
+    stage: lampas_shader::reflect::ShaderStage,
+) -> Result<Option<lampas_shader::dxbc::reflect::Reflection>, String> {
+    match lampas_shader::direct3d::reflection(bytecode, stage) {
+        Ok(Some(reflection)) => return Ok(Some(reflection)),
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if !lampas_shader::dxil::is_dxil_container(bytecode) {
+        return Ok(None);
+    }
+    lampas_direct3d::windows::reflect_d3d12_shader(bytecode, stage)
+}

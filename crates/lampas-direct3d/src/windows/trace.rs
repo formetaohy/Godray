@@ -153,6 +153,7 @@ fn pipeline_bytecode(
     pipeline: ObjectId,
     stage: TraceStage,
     description: &md::PipelineDesc,
+    word: &'static str,
 ) -> Result<Vec<u8>, Error> {
     let bytecode = match description {
         md::PipelineDesc::Graphics(graphics) if is_graphics_stage(stage) => {
@@ -162,7 +163,7 @@ fn pipeline_bytecode(
         md::PipelineDesc::Stream(stream) => stream_stage_shader(stream, stage).unwrap_or(&[]),
         _ => {
             return Err(windows_error(format!(
-                "Direct3D 12 pipeline {} cannot run a {} shader trace",
+                "Direct3D 12 pipeline {} cannot run a {} {word}",
                 pipeline.raw(),
                 stage.name()
             )));
@@ -222,6 +223,16 @@ pub(super) fn scan_binding(
     commands: &[&md::Command],
     index: usize,
     stage: TraceStage,
+) -> Result<ShaderBinding, Error> {
+    scan_binding_mode(capture, commands, index, stage, "shader trace")
+}
+
+fn scan_binding_mode(
+    capture: &crate::file::Capture,
+    commands: &[&md::Command],
+    index: usize,
+    stage: TraceStage,
+    word: &'static str,
 ) -> Result<ShaderBinding, Error> {
     let mut pipeline = None;
     let mut state_object = None;
@@ -283,13 +294,13 @@ pub(super) fn scan_binding(
     }
     if let Some(bound_state_object) = state_object {
         return Err(windows_error(format!(
-            "Direct3D 12 state object {} shader trace requires SetProgram with a generic program",
+            "Direct3D 12 state object {} {word} requires SetProgram with a generic program",
             bound_state_object.raw()
         )));
     }
     let pipeline = pipeline.ok_or_else(|| {
         windows_error(format!(
-            "Direct3D 12 event has no bound pipeline for {} trace",
+            "Direct3D 12 event has no bound pipeline for {} {word}",
             stage.name()
         ))
     })?;
@@ -300,7 +311,7 @@ pub(super) fn scan_binding(
     }
     .ok_or_else(|| {
         windows_error(format!(
-            "Direct3D 12 event has no bound root signature for {} trace",
+            "Direct3D 12 event has no bound root signature for {} {word}",
             stage.name()
         ))
     })?;
@@ -444,6 +455,7 @@ fn scan_state_object(
     capture: &crate::file::Capture,
     commands: &[&md::Command],
     index: usize,
+    word: &'static str,
 ) -> Result<ObjectId, Error> {
     let mut bound = None;
     let mut program = None;
@@ -480,9 +492,9 @@ fn scan_state_object(
             }
         }
     }
-    Err(windows_error(
-        "Direct3D 12 ray tracing shader trace requires a bound raytracing state object",
-    ))
+    Err(windows_error(format!(
+        "Direct3D 12 ray tracing {word} requires a bound raytracing state object"
+    )))
 }
 
 fn raygen_export_name(
@@ -686,6 +698,41 @@ fn find_global_root_signature(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+enum PlanMode {
+    Trace {
+        invocation: Invocation,
+        capacity: u32,
+    },
+    Counts,
+}
+
+impl PlanMode {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Trace { .. } => "shader trace",
+            Self::Counts => "shader instrumentation",
+        }
+    }
+
+    fn parameters(self) -> (Option<Invocation>, u32) {
+        match self {
+            Self::Trace {
+                invocation,
+                capacity,
+            } => (Some(invocation), capacity),
+            Self::Counts => (None, 0),
+        }
+    }
+
+    fn error_prefix(self) -> &'static str {
+        match self {
+            Self::Trace { .. } => "Direct3D 12 shader trace instrumentation",
+            Self::Counts => "Direct3D 12 shader instrumentation",
+        }
+    }
+}
+
 struct StateObjectTraceData {
     patches: BTreeMap<ObjectId, StateObjectPatch>,
     root_blob: Vec<u8>,
@@ -694,12 +741,12 @@ struct StateObjectTraceData {
     instrumented: TracedShader,
 }
 
-fn prepare_state_object_trace_data(
+fn prepare_state_object_data(
     capture: &crate::file::Capture,
     state_object: ObjectId,
     candidate: &ExportCandidate,
-    invocation: Invocation,
-    capacity: u32,
+    stage: TraceStage,
+    mode: PlanMode,
 ) -> Result<StateObjectTraceData, Error> {
     let library = capture
         .state_objects
@@ -729,8 +776,9 @@ fn prepare_state_object_trace_data(
             )?;
             if root.library.is_some() {
                 return Err(windows_error(format!(
-                    "Direct3D 12 root signature {} is created from a library and cannot be extended for shader trace",
-                    root_signature.raw()
+                    "Direct3D 12 root signature {} is created from a library and cannot be extended for {}",
+                    root_signature.raw(),
+                    mode.word()
                 )));
             }
             (
@@ -758,8 +806,9 @@ fn prepare_state_object_trace_data(
             let embedded =
                 root_signature::embedded_root_signature_blob(library).ok_or_else(|| {
                     windows_error(format!(
-                        "Direct3D 12 state object {} has no global root signature or shader-embedded root signature to extend for shader trace",
-                        state_object.raw()
+                        "Direct3D 12 state object {} has no global root signature or shader-embedded root signature to extend for {}",
+                        state_object.raw(),
+                        mode.word()
                     ))
                 })?;
             (
@@ -774,21 +823,61 @@ fn prepare_state_object_trace_data(
     };
     let (root_parameter, occupied) = inspect_root_signature(&blob)?;
     let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
-    let instrumented = lampas_shader::dxil::trace::instrument_library(
-        &ir,
-        &candidate.original_name,
-        invocation,
-        capacity,
-        occupied,
-    )
-    .map_err(|error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")))?;
-    let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+    let (instrumented_ir, uav_slot, traced) = match mode {
+        PlanMode::Trace {
+            invocation,
+            capacity,
+        } => {
+            let instrumented = lampas_shader::dxil::trace::instrument_library(
+                &ir,
+                &candidate.original_name,
+                invocation,
+                capacity,
+                occupied,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: instrumented.points,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: Some(instrumented.counter_offset),
+                    counts: None,
+                },
+            )
+        }
+        PlanMode::Counts => {
+            let instrumented = lampas_shader::dxil::counts::instrument_library(
+                &ir,
+                &candidate.original_name,
+                stage,
+                occupied,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: Some(instrumented.plan),
+                },
+            )
+        }
+    };
+    let assembled = super::dxc::assemble_container(&instrumented_ir).map_err(windows_error)?;
     let assembled = if root_signature::contains_root_signature(&assembled) {
         root_signature::strip_root_signature(&assembled).map_err(windows_error)?
     } else {
         assembled
     };
-    let extended_blob = materialize_root_signature(&blob, instrumented.uav_slot)?;
+    let extended_blob = materialize_root_signature(&blob, uav_slot)?;
     let root_patch = match root_patch {
         (owner, RootSignaturePatch::Serialized { subobject, .. }) => (
             owner,
@@ -816,14 +905,7 @@ fn prepare_state_object_trace_data(
         root_blob: extended_blob,
         root_node_mask: node_mask,
         root_parameter,
-        instrumented: TracedShader {
-            bytecode: Vec::new(),
-            points: instrumented.points,
-            uav_slot: instrumented.uav_slot,
-            buffer_bytes: instrumented.buffer_bytes,
-            counter_offset: Some(instrumented.counter_offset),
-            counts: None,
-        },
+        instrumented: traced,
     })
 }
 
@@ -1104,19 +1186,20 @@ fn plan_work_graph_trace(
     commands: &[&md::Command],
     index: usize,
     stage: TraceStage,
-    invocation: Invocation,
     export: Option<&str>,
-    capacity: u32,
     input: &md::DispatchGraphInput,
+    mode: PlanMode,
 ) -> Result<TracePlan, Error> {
     if matches!(input, md::DispatchGraphInput::MlirProgram(_)) {
-        return Err(windows_error(
-            "Direct3D 12 work graph shader trace does not support MLIR programs",
-        ));
+        return Err(windows_error(format!(
+            "Direct3D 12 work graph {} does not support MLIR programs",
+            mode.word()
+        )));
     }
     if stage != TraceStage::Compute {
         return Err(windows_error(format!(
-            "Direct3D 12 work graph shader trace supports only compute node shaders, not {}",
+            "Direct3D 12 work graph {} supports only compute node shaders, not {}",
+            mode.word(),
             stage.name()
         )));
     }
@@ -1135,9 +1218,10 @@ fn plan_work_graph_trace(
         }
     }
     let identifier = identifier.ok_or_else(|| {
-        windows_error(
-            "Direct3D 12 DispatchGraph shader trace requires SetProgram with a work graph program",
-        )
+        windows_error(format!(
+            "Direct3D 12 DispatchGraph {} requires SetProgram with a work graph program",
+            mode.word()
+        ))
     })?;
     let (state_object, program_name, captured_program_identifier) =
         find_captured_program(capture, &identifier)?;
@@ -1175,19 +1259,19 @@ fn plan_work_graph_trace(
         stage,
         export,
     )?;
-    let data =
-        prepare_state_object_trace_data(capture, state_object, &candidate, invocation, capacity)?;
+    let data = prepare_state_object_data(capture, state_object, &candidate, stage, mode)?;
     if captured_program_identifier.len() != 32 {
         return Err(windows_error(format!(
             "Direct3D 12 work graph program identifier has {} bytes, expected 32",
             captured_program_identifier.len()
         )));
     }
+    let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline: state_object,
-        invocation: Some(invocation),
+        invocation,
         capacity,
         instrumented: data.instrumented,
         target: TraceTarget::WorkGraph {
@@ -1209,9 +1293,8 @@ fn plan_generic_program_trace(
     program_name: &str,
     program_identifier: &md::ProgramIdentifier,
     stage: TraceStage,
-    invocation: Invocation,
     export: Option<&str>,
-    capacity: u32,
+    mode: PlanMode,
 ) -> Result<TracePlan, Error> {
     let object = capture
         .state_objects
@@ -1237,19 +1320,19 @@ fn plan_generic_program_trace(
         stage,
         export,
     )?;
-    let data =
-        prepare_state_object_trace_data(capture, state_object, &candidate, invocation, capacity)?;
+    let data = prepare_state_object_data(capture, state_object, &candidate, stage, mode)?;
     if captured_program_identifier.len() != 32 {
         return Err(windows_error(format!(
             "Direct3D 12 generic program identifier has {} bytes, expected 32",
             captured_program_identifier.len()
         )));
     }
+    let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline: state_object,
-        invocation: Some(invocation),
+        invocation,
         capacity,
         instrumented: data.instrumented,
         target: TraceTarget::GenericProgram {
@@ -1264,31 +1347,33 @@ fn plan_generic_program_trace(
     })
 }
 
-pub(super) fn plan_trace(
+fn plan_instrumented(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
     stage: TraceStage,
-    invocation: Invocation,
     export: Option<&str>,
-    capacity: u32,
+    mode: PlanMode,
 ) -> Result<TracePlan, Error> {
+    let word = mode.word();
     if !supports_dxbc_stage(stage) && !supports_mesh_stage(stage) && !supports_ray_stage(stage) {
         return Err(windows_error(format!(
-            "Direct3D 12 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute, task, mesh and ray tracing stages, not {}",
+            "Direct3D 12 {word} supports only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute, task, mesh and ray tracing stages, not {}",
             stage.name()
         )));
     }
-    if invocation.stage() != stage {
+    if let PlanMode::Trace { invocation, .. } = mode
+        && invocation.stage() != stage
+    {
         return Err(windows_error(
             "Direct3D 12 shader trace stage does not match its invocation",
         ));
     }
     let frame_entry = capture.check_replayable(frame)?;
     if event == 0 {
-        return Err(windows_error(
-            "Direct3D 12 shader trace event ids start at 1",
-        ));
+        return Err(windows_error(format!(
+            "Direct3D 12 {word} event ids start at 1"
+        )));
     }
     let commands: Vec<&md::Command> = frame_entry.commands().collect();
     let index = usize::try_from(event - 1)
@@ -1303,16 +1388,15 @@ pub(super) fn plan_trace(
             commands.as_slice(),
             index,
             stage,
-            invocation,
             export,
-            capacity,
             input,
+            mode,
         );
     }
     if supports_ray_stage(stage) {
         let md::Command::DispatchRays { desc } = command else {
             return Err(windows_error(format!(
-                "Direct3D 12 ray tracing shader trace requires a DispatchRays event, but event {event} is not DispatchRays"
+                "Direct3D 12 ray tracing {word} requires a DispatchRays event, but event {event} is not DispatchRays"
             )));
         };
         return plan_raytracing_trace(
@@ -1322,10 +1406,9 @@ pub(super) fn plan_trace(
             commands.as_slice(),
             index,
             stage,
-            invocation,
             export,
-            capacity,
             desc,
+            mode,
         );
     }
     match stage {
@@ -1336,7 +1419,7 @@ pub(super) fn plan_trace(
             ) =>
         {
             return Err(windows_error(format!(
-                "Direct3D 12 compute shader trace requires a dispatch event, but event {event} is not a dispatch"
+                "Direct3D 12 compute {word} requires a dispatch event, but event {event} is not a dispatch"
             )));
         }
         TraceStage::Mesh | TraceStage::Task
@@ -1346,175 +1429,7 @@ pub(super) fn plan_trace(
             ) =>
         {
             return Err(windows_error(format!(
-                "Direct3D 12 {} shader trace requires a DispatchMesh event, but event {event} is not a mesh dispatch",
-                stage.name()
-            )));
-        }
-        stage
-            if is_graphics_stage(stage)
-                && !matches!(stage, TraceStage::Task | TraceStage::Mesh)
-                && !matches!(
-                    command,
-                    md::Command::DrawInstanced { .. }
-                        | md::Command::DrawIndexedInstanced { .. }
-                        | md::Command::ExecuteIndirect { .. }
-                ) =>
-        {
-            return Err(windows_error(format!(
-                "Direct3D 12 {} shader trace requires a draw event, but event {event} is not a draw",
-                stage.name()
-            )));
-        }
-        _ => {}
-    }
-    let (pipeline, root_signature) = match scan_binding(capture, &commands, index, stage)? {
-        ShaderBinding::GenericProgram {
-            state_object,
-            program_name,
-            program_identifier,
-        } => {
-            return plan_generic_program_trace(
-                capture,
-                event,
-                state_object,
-                &program_name,
-                &program_identifier,
-                stage,
-                invocation,
-                export,
-                capacity,
-            );
-        }
-        ShaderBinding::Pipeline {
-            pipeline,
-            root_signature,
-        } => (pipeline, root_signature),
-    };
-    if export.is_some() {
-        return Err(windows_error(
-            "--export requires a Direct3D 12 state object or work graph event",
-        ));
-    }
-    let pipeline_desc = capture
-        .pipelines
-        .get(&pipeline)
-        .ok_or(Error::MissingPipeline {
-            pipeline: pipeline.raw(),
-        })?;
-    let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc)?;
-    let root = capture
-        .root_signatures
-        .get(&root_signature)
-        .ok_or(Error::MissingRootSignature {
-            root_signature: root_signature.raw(),
-        })?;
-    if root.library.is_some() {
-        return Err(windows_error(format!(
-            "Direct3D 12 root signature {} is created from a library and cannot be extended for shader trace",
-            root_signature.raw()
-        )));
-    }
-    let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
-    let instrumented = if lampas_shader::dxil::is_dxil_container(&bytecode) {
-        let ir = super::dxc::disassemble_ir(&bytecode).map_err(windows_error)?;
-        let instrumented =
-            lampas_shader::dxil::trace::instrument(&ir, invocation, capacity, occupied).map_err(
-                |error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")),
-            )?;
-        let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-        TracedShader {
-            bytecode: assembled,
-            points: instrumented.points,
-            uav_slot: instrumented.uav_slot,
-            buffer_bytes: instrumented.buffer_bytes,
-            counter_offset: Some(instrumented.counter_offset),
-            counts: None,
-        }
-    } else {
-        let instrumented =
-            dxbc_trace::instrument_reserved(&bytecode, invocation, capacity, occupied).map_err(
-                |error| windows_error(format!("Direct3D 12 shader trace instrumentation: {error}")),
-            )?;
-        TracedShader {
-            bytecode: instrumented.bytecode,
-            points: instrumented.points,
-            uav_slot: instrumented.uav_slot,
-            buffer_bytes: (u64::from(capacity) + 1)
-                * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES),
-            counter_offset: None,
-            counts: None,
-        }
-    };
-    Ok(TracePlan {
-        event,
-        stage,
-        pipeline,
-        invocation: Some(invocation),
-        capacity,
-        instrumented,
-        target: TraceTarget::Pipeline {
-            pipeline,
-            root_signature,
-            root_parameter,
-        },
-    })
-}
-
-pub(super) fn plan_counts(
-    capture: &crate::file::Capture,
-    frame: u32,
-    event: u32,
-    stage: TraceStage,
-    export: Option<&str>,
-) -> Result<TracePlan, Error> {
-    if export.is_some() {
-        return Err(windows_error(
-            "--export requires a Direct3D 12 state object or work graph event, which shader instrumentation does not support",
-        ));
-    }
-    if supports_ray_stage(stage) {
-        return Err(windows_error(format!(
-            "Direct3D 12 shader instrumentation supports pipeline stages, not {}",
-            stage.name()
-        )));
-    }
-    if !supports_dxbc_stage(stage) && !supports_mesh_stage(stage) {
-        return Err(windows_error(format!(
-            "Direct3D 12 shader instrumentation supports only pipeline stages, not {}",
-            stage.name()
-        )));
-    }
-    let frame_entry = capture.check_replayable(frame)?;
-    if event == 0 {
-        return Err(windows_error(
-            "Direct3D 12 shader instrumentation event ids start at 1",
-        ));
-    }
-    let commands: Vec<&md::Command> = frame_entry.commands().collect();
-    let index = usize::try_from(event - 1)
-        .ok()
-        .filter(|index| *index < commands.len())
-        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
-    let command = commands[index];
-    match stage {
-        TraceStage::Compute
-            if !matches!(
-                command,
-                md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
-            ) =>
-        {
-            return Err(windows_error(format!(
-                "Direct3D 12 compute shader instrumentation requires a dispatch event, but event {event} is not a dispatch"
-            )));
-        }
-        TraceStage::Mesh | TraceStage::Task
-            if !matches!(
-                command,
-                md::Command::DispatchMesh { .. } | md::Command::ExecuteIndirect { .. }
-            ) =>
-        {
-            return Err(windows_error(format!(
-                "Direct3D 12 {} shader instrumentation requires a DispatchMesh event, but event {event} is not a mesh dispatch",
+                "Direct3D 12 {} {word} requires a DispatchMesh event, but event {event} is not a mesh dispatch",
                 stage.name()
             )));
         }
@@ -1528,30 +1443,47 @@ pub(super) fn plan_counts(
                 ) =>
         {
             return Err(windows_error(format!(
-                "Direct3D 12 {} shader instrumentation requires a draw event, but event {event} is not a draw",
+                "Direct3D 12 {} {word} requires a draw event, but event {event} is not a draw",
                 stage.name()
             )));
         }
         _ => {}
     }
-    let (pipeline, root_signature) = match scan_binding(capture, &commands, index, stage)? {
-        ShaderBinding::Pipeline {
-            pipeline,
-            root_signature,
-        } => (pipeline, root_signature),
-        ShaderBinding::GenericProgram { .. } => {
-            return Err(windows_error(
-                "Direct3D 12 shader instrumentation does not support generic programs yet",
-            ));
-        }
-    };
+    let (pipeline, root_signature) =
+        match scan_binding_mode(capture, &commands, index, stage, word)? {
+            ShaderBinding::GenericProgram {
+                state_object,
+                program_name,
+                program_identifier,
+            } => {
+                return plan_generic_program_trace(
+                    capture,
+                    event,
+                    state_object,
+                    &program_name,
+                    &program_identifier,
+                    stage,
+                    export,
+                    mode,
+                );
+            }
+            ShaderBinding::Pipeline {
+                pipeline,
+                root_signature,
+            } => (pipeline, root_signature),
+        };
+    if export.is_some() {
+        return Err(windows_error(
+            "--export requires a Direct3D 12 state object or work graph event",
+        ));
+    }
     let pipeline_desc = capture
         .pipelines
         .get(&pipeline)
         .ok_or(Error::MissingPipeline {
             pipeline: pipeline.raw(),
         })?;
-    let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc)?;
+    let bytecode = pipeline_bytecode(pipeline, stage, pipeline_desc, word)?;
     let root = capture
         .root_signatures
         .get(&root_signature)
@@ -1560,47 +1492,19 @@ pub(super) fn plan_counts(
         })?;
     if root.library.is_some() {
         return Err(windows_error(format!(
-            "Direct3D 12 root signature {} is created from a library and cannot be extended for shader instrumentation",
+            "Direct3D 12 root signature {} is created from a library and cannot be extended for {word}",
             root_signature.raw()
         )));
     }
     let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
-    let instrumented = if lampas_shader::dxil::is_dxil_container(&bytecode) {
-        let ir = super::dxc::disassemble_ir(&bytecode).map_err(windows_error)?;
-        let instrumented =
-            lampas_shader::dxil::counts::instrument(&ir, occupied).map_err(|error| {
-                windows_error(format!("Direct3D 12 shader instrumentation: {error}"))
-            })?;
-        let assembled = super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-        TracedShader {
-            bytecode: assembled,
-            points: Vec::new(),
-            uav_slot: instrumented.uav_slot,
-            buffer_bytes: instrumented.buffer_bytes,
-            counter_offset: None,
-            counts: Some(instrumented.plan),
-        }
-    } else {
-        let instrumented = lampas_shader::dxbc::counts::instrument_reserved(&bytecode, occupied)
-            .map_err(|error| {
-                windows_error(format!("Direct3D 12 shader instrumentation: {error}"))
-            })?;
-        let buffer_bytes = instrumented.plan.buffer_bytes();
-        TracedShader {
-            bytecode: instrumented.bytecode,
-            points: Vec::new(),
-            uav_slot: instrumented.uav_slot,
-            buffer_bytes,
-            counter_offset: None,
-            counts: Some(instrumented.plan),
-        }
-    };
+    let instrumented = instrument_pipeline_shader(&bytecode, occupied, mode)?;
+    let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline,
-        invocation: None,
-        capacity: 0,
+        invocation,
+        capacity,
         instrumented,
         target: TraceTarget::Pipeline {
             pipeline,
@@ -1610,6 +1514,121 @@ pub(super) fn plan_counts(
     })
 }
 
+fn instrument_pipeline_shader(
+    bytecode: &[u8],
+    occupied: u32,
+    mode: PlanMode,
+) -> Result<TracedShader, Error> {
+    if lampas_shader::dxil::is_dxil_container(bytecode) {
+        let ir = super::dxc::disassemble_ir(bytecode).map_err(windows_error)?;
+        match mode {
+            PlanMode::Trace {
+                invocation,
+                capacity,
+            } => {
+                let instrumented =
+                    lampas_shader::dxil::trace::instrument(&ir, invocation, capacity, occupied)
+                        .map_err(|error| {
+                            windows_error(format!("{}: {error}", mode.error_prefix()))
+                        })?;
+                let assembled =
+                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+                Ok(TracedShader {
+                    bytecode: assembled,
+                    points: instrumented.points,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: Some(instrumented.counter_offset),
+                    counts: None,
+                })
+            }
+            PlanMode::Counts => {
+                let instrumented = lampas_shader::dxil::counts::instrument(&ir, occupied)
+                    .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+                let assembled =
+                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+                Ok(TracedShader {
+                    bytecode: assembled,
+                    points: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: Some(instrumented.plan),
+                })
+            }
+        }
+    } else {
+        match mode {
+            PlanMode::Trace {
+                invocation,
+                capacity,
+            } => {
+                let instrumented =
+                    dxbc_trace::instrument_reserved(bytecode, invocation, capacity, occupied)
+                        .map_err(|error| {
+                            windows_error(format!("{}: {error}", mode.error_prefix()))
+                        })?;
+                Ok(TracedShader {
+                    bytecode: instrumented.bytecode,
+                    points: instrumented.points,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: (u64::from(capacity) + 1)
+                        * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES),
+                    counter_offset: None,
+                    counts: None,
+                })
+            }
+            PlanMode::Counts => {
+                let instrumented = lampas_shader::dxbc::counts::instrument_reserved(
+                    bytecode, occupied,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+                let buffer_bytes = instrumented.plan.buffer_bytes();
+                Ok(TracedShader {
+                    bytecode: instrumented.bytecode,
+                    points: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes,
+                    counter_offset: None,
+                    counts: Some(instrumented.plan),
+                })
+            }
+        }
+    }
+}
+
+pub(super) fn plan_trace(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    invocation: Invocation,
+    export: Option<&str>,
+    capacity: u32,
+) -> Result<TracePlan, Error> {
+    plan_instrumented(
+        capture,
+        frame,
+        event,
+        stage,
+        export,
+        PlanMode::Trace {
+            invocation,
+            capacity,
+        },
+    )
+}
+
+pub(super) fn plan_counts(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    export: Option<&str>,
+) -> Result<TracePlan, Error> {
+    plan_instrumented(capture, frame, event, stage, export, PlanMode::Counts)
+}
+
 fn plan_raytracing_trace(
     capture: &crate::file::Capture,
     frame: u32,
@@ -1617,12 +1636,11 @@ fn plan_raytracing_trace(
     commands: &[&md::Command],
     index: usize,
     stage: TraceStage,
-    invocation: Invocation,
     export: Option<&str>,
-    capacity: u32,
     desc: &md::DispatchRaysDesc,
+    mode: PlanMode,
 ) -> Result<TracePlan, Error> {
-    let state_object = scan_state_object(capture, commands, index)?;
+    let state_object = scan_state_object(capture, commands, index, mode.word())?;
     let object = capture
         .state_objects
         .get(&state_object)
@@ -1646,8 +1664,7 @@ fn plan_raytracing_trace(
         stage,
         export,
     )?;
-    let data =
-        prepare_state_object_trace_data(capture, state_object, &candidate, invocation, capacity)?;
+    let data = prepare_state_object_data(capture, state_object, &candidate, stage, mode)?;
     let StateObjectTraceData {
         patches,
         root_blob,
@@ -1678,11 +1695,12 @@ fn plan_raytracing_trace(
             captured_identifier.len()
         )));
     }
+    let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline: state_object,
-        invocation: Some(invocation),
+        invocation,
         capacity,
         instrumented: shader,
         target: TraceTarget::Raytracing {

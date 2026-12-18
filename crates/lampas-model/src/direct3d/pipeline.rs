@@ -817,6 +817,214 @@ fn decode_depth_stencil_op1(reader: &mut Reader<'_>) -> Result<DepthStencilOp1> 
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsPipelineVariant {
+    DepthTestDisabled,
+    StencilTestDisabled,
+    CullingDisabled,
+    WriteMaskDisabled { slot: u32 },
+    BlendDisabled { slot: u32 },
+}
+
+impl GraphicsPipelineVariant {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DepthTestDisabled => "depthTestDisabled",
+            Self::StencilTestDisabled => "stencilTestDisabled",
+            Self::CullingDisabled => "cullingDisabled",
+            Self::WriteMaskDisabled { .. } => "writeMaskDisabled",
+            Self::BlendDisabled { .. } => "blendDisabled",
+        }
+    }
+
+    pub const fn blocker(self) -> &'static str {
+        match self {
+            Self::DepthTestDisabled => "depth test",
+            Self::StencilTestDisabled => "stencil test",
+            Self::CullingDisabled => "face culling",
+            Self::WriteMaskDisabled { .. } => "color write mask",
+            Self::BlendDisabled { .. } => "blend",
+        }
+    }
+}
+
+impl PipelineDesc {
+    pub fn with_graphics_variant(&self, variant: GraphicsPipelineVariant) -> Option<PipelineDesc> {
+        if let GraphicsPipelineVariant::WriteMaskDisabled { slot }
+        | GraphicsPipelineVariant::BlendDisabled { slot } = variant
+            && slot >= 8
+        {
+            return None;
+        }
+        match self {
+            Self::Compute(_) => None,
+            Self::Graphics(graphics) => {
+                let mut edited = graphics.as_ref().clone();
+                edited.cached_pso.clear();
+                match variant {
+                    GraphicsPipelineVariant::DepthTestDisabled => {
+                        edited.depth_stencil_state.depth_enable = false;
+                    }
+                    GraphicsPipelineVariant::StencilTestDisabled => {
+                        edited.depth_stencil_state.stencil_enable = false;
+                    }
+                    GraphicsPipelineVariant::CullingDisabled => {
+                        edited.rasterizer_state.cull_mode = 1;
+                    }
+                    GraphicsPipelineVariant::WriteMaskDisabled { slot } => {
+                        edited.blend_state.render_targets[slot as usize].render_target_write_mask =
+                            0xf;
+                    }
+                    GraphicsPipelineVariant::BlendDisabled { slot } => {
+                        edited.blend_state.render_targets[slot as usize].blend_enable = false;
+                    }
+                }
+                Some(Self::Graphics(Box::new(edited)))
+            }
+            Self::Stream(stream) => {
+                if self.compute_only() {
+                    return None;
+                }
+                let mut edited = stream.as_ref().clone();
+                edited
+                    .subobjects
+                    .retain(|subobject| !matches!(subobject, PipelineSubobject::CachedPso(_)));
+                let mut found_depth = false;
+                let mut found_raster = false;
+                let mut found_blend = false;
+                for subobject in &mut edited.subobjects {
+                    match (variant, subobject) {
+                        (
+                            GraphicsPipelineVariant::DepthTestDisabled,
+                            PipelineSubobject::DepthStencil(state),
+                        ) => {
+                            state.depth_enable = false;
+                            found_depth = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::DepthTestDisabled,
+                            PipelineSubobject::DepthStencil1(state),
+                        ) => {
+                            state.depth_enable = false;
+                            found_depth = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::DepthTestDisabled,
+                            PipelineSubobject::DepthStencil2(state),
+                        ) => {
+                            state.depth_enable = false;
+                            found_depth = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::StencilTestDisabled,
+                            PipelineSubobject::DepthStencil(state),
+                        ) => {
+                            state.stencil_enable = false;
+                            found_depth = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::StencilTestDisabled,
+                            PipelineSubobject::DepthStencil1(state),
+                        ) => {
+                            state.stencil_enable = false;
+                            found_depth = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::StencilTestDisabled,
+                            PipelineSubobject::DepthStencil2(state),
+                        ) => {
+                            state.stencil_enable = false;
+                            found_depth = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::CullingDisabled,
+                            PipelineSubobject::Rasterizer(state),
+                        ) => {
+                            state.cull_mode = 1;
+                            found_raster = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::CullingDisabled,
+                            PipelineSubobject::Rasterizer1(state),
+                        ) => {
+                            state.cull_mode = 1;
+                            found_raster = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::CullingDisabled,
+                            PipelineSubobject::Rasterizer2(state),
+                        ) => {
+                            state.cull_mode = 1;
+                            found_raster = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::WriteMaskDisabled { slot },
+                            PipelineSubobject::Blend(blend),
+                        ) => {
+                            blend.render_targets[slot as usize].render_target_write_mask = 0xf;
+                            found_blend = true;
+                        }
+                        (
+                            GraphicsPipelineVariant::BlendDisabled { slot },
+                            PipelineSubobject::Blend(blend),
+                        ) => {
+                            blend.render_targets[slot as usize].blend_enable = false;
+                            found_blend = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !found_depth
+                    && matches!(
+                        variant,
+                        GraphicsPipelineVariant::DepthTestDisabled
+                            | GraphicsPipelineVariant::StencilTestDisabled
+                    )
+                {
+                    let mut state = default_depth_stencil_state();
+                    match variant {
+                        GraphicsPipelineVariant::DepthTestDisabled => state.depth_enable = false,
+                        GraphicsPipelineVariant::StencilTestDisabled => {
+                            state.stencil_enable = false;
+                        }
+                        _ => {}
+                    }
+                    edited
+                        .subobjects
+                        .push(PipelineSubobject::DepthStencil(state));
+                }
+                if !found_raster && matches!(variant, GraphicsPipelineVariant::CullingDisabled) {
+                    let mut state = default_rasterizer_state();
+                    state.cull_mode = 1;
+                    edited.subobjects.push(PipelineSubobject::Rasterizer(state));
+                }
+                if !found_blend
+                    && matches!(
+                        variant,
+                        GraphicsPipelineVariant::WriteMaskDisabled { .. }
+                            | GraphicsPipelineVariant::BlendDisabled { .. }
+                    )
+                {
+                    let mut blend = default_blend_state();
+                    match variant {
+                        GraphicsPipelineVariant::WriteMaskDisabled { slot } => {
+                            blend.render_targets[slot as usize].render_target_write_mask = 0xf;
+                        }
+                        GraphicsPipelineVariant::BlendDisabled { slot } => {
+                            blend.render_targets[slot as usize].blend_enable = false;
+                        }
+                        _ => {}
+                    }
+                    edited
+                        .subobjects
+                        .push(PipelineSubobject::Blend(Box::new(blend)));
+                }
+                Some(Self::Stream(Box::new(edited)))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PipelineDesc {
     Graphics(Box<GraphicsPipeline>),

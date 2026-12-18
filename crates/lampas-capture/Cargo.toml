@@ -18,6 +18,7 @@ lampas-format = { workspace = true }
 lampas-image = { workspace = true }
 lampas-model = { workspace = true }
 lampas-multisample = { workspace = true }
+lampas-shader = { workspace = true }
 thiserror = { workspace = true }
 xxhash-rust = { workspace = true }
 

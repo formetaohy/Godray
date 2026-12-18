@@ -629,14 +629,17 @@ pub unsafe extern "system" fn create_shader_module(
     if !state::tables().capturing() {
         return result;
     }
-    let object = Object::Shader(translate::shader(unsafe { &*create_info }));
-    state::register_object_shared(
+    let shader = translate::shader(unsafe { &*create_info });
+    let code = shader.code.clone();
+    let object = Object::Shader(shader);
+    let id = state::register_object_shared(
         device,
         ObjectKind::Shader,
         handle_of(unsafe { *shader_module }),
         object,
         ResourceEntry::Other,
     );
+    crate::shaderaccess::note_shader_module(id, &code);
     result
 }
 

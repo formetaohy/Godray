@@ -53,6 +53,6 @@ pub fn launch(
             state.use_resource(*resource);
             state.storage_targets.push(*resource);
         }
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }

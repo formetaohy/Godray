@@ -1396,42 +1396,7 @@ impl ReplayState {
                         .map_err(windows_error("CreateComputePipelineState"))?
                 }
                 md::PipelineDesc::Stream(_) => {
-                    let mut resolve_root = |root: ObjectId| -> *mut c_void {
-                        state
-                            .roots
-                            .get(&root)
-                            .map_or(std::ptr::null_mut(), Interface::as_raw)
-                    };
-                    let mut resolve_session = |session: ObjectId| -> *mut c_void {
-                        state
-                            .shader_cache_sessions
-                            .get(&session)
-                            .map_or(std::ptr::null_mut(), Interface::as_raw)
-                    };
-                    let built = pipeline::BuiltStreamPipeline::build(
-                        desc,
-                        &mut resolve_root,
-                        &mut resolve_session,
-                    )
-                    .map_err(Error::Windows)?;
-                    let raw_device = Interface::as_raw(&state.device);
-                    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device2_Vtbl) };
-                    let mut raw: *mut c_void = std::ptr::null_mut();
-                    let result = unsafe {
-                        (vtable.CreatePipelineState)(
-                            raw_device,
-                            &built.desc,
-                            &ID3D12PipelineState::IID,
-                            &mut raw,
-                        )
-                    };
-                    if result.0 < 0 || raw.is_null() {
-                        return Err(Error::Windows(format!(
-                            "CreatePipelineState failed: 0x{:08x}",
-                            result.0
-                        )));
-                    }
-                    unsafe { ID3D12PipelineState::from_raw(raw) }
+                    create_stream_pipeline_from_description(&state, desc)?
                 }
             };
             state.pipelines.insert(id, pipeline);
@@ -4954,6 +4919,39 @@ fn read_mesh_mirror(state: &mut ReplayState) -> Result<Vec<u8>, Error> {
     map_read(&readback, mirror.size)
 }
 
+fn create_stream_pipeline_from_description(
+    state: &ReplayState,
+    desc: &md::PipelineDesc,
+) -> Result<ID3D12PipelineState, Error> {
+    let mut resolve_root = |root: ObjectId| -> *mut c_void {
+        state
+            .roots
+            .get(&root)
+            .map_or(std::ptr::null_mut(), Interface::as_raw)
+    };
+    let mut resolve_session = |session: ObjectId| -> *mut c_void {
+        state
+            .shader_cache_sessions
+            .get(&session)
+            .map_or(std::ptr::null_mut(), Interface::as_raw)
+    };
+    let built = pipeline::BuiltStreamPipeline::build(desc, &mut resolve_root, &mut resolve_session)
+        .map_err(Error::Windows)?;
+    let raw_device = Interface::as_raw(&state.device);
+    let vtable = unsafe { &**(raw_device as *const *const ID3D12Device2_Vtbl) };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let result = unsafe {
+        (vtable.CreatePipelineState)(raw_device, &built.desc, &ID3D12PipelineState::IID, &mut raw)
+    };
+    if result.0 < 0 || raw.is_null() {
+        return Err(Error::Windows(format!(
+            "CreatePipelineState failed: 0x{:08x}",
+            result.0
+        )));
+    }
+    Ok(unsafe { ID3D12PipelineState::from_raw(raw) })
+}
+
 fn create_stream_pipeline_state(
     state: &ReplayState,
     mut subobjects: Vec<md::PipelineSubobject>,
@@ -8310,8 +8308,6 @@ fn run_commands(
     run_commands_until(state, capture, frame, frame_entry, None, None)
 }
 
-const D3D12_CULL_NONE: u32 = 1;
-
 fn create_variant_graphics_pipeline(
     state: &mut ReplayState,
     capture: &Capture,
@@ -8323,49 +8319,31 @@ fn create_variant_graphics_pipeline(
             pipeline: pipeline.raw(),
         });
     };
-    let md::PipelineDesc::Graphics(graphics) = desc else {
+    let Some(variant) = desc.with_graphics_variant(kind) else {
         return Ok(None);
     };
-    let mut variant = graphics.as_ref().clone();
-    variant.cached_pso.clear();
-    match kind {
-        ReplayVariantKind::DepthTestDisabled => {
-            variant.depth_stencil_state.depth_enable = false;
-        }
-        ReplayVariantKind::StencilTestDisabled => {
-            variant.depth_stencil_state.stencil_enable = false;
-        }
-        ReplayVariantKind::CullingDisabled => {
-            variant.rasterizer_state.cull_mode = D3D12_CULL_NONE;
-        }
-        ReplayVariantKind::WriteMaskDisabled { slot } => {
-            let Some(target) = variant.blend_state.render_targets.get_mut(slot as usize) else {
-                return Ok(None);
-            };
-            target.render_target_write_mask = 0xf;
-        }
-        ReplayVariantKind::BlendDisabled { slot } => {
-            let Some(target) = variant.blend_state.render_targets.get_mut(slot as usize) else {
-                return Ok(None);
-            };
-            target.blend_enable = false;
-        }
-    }
     apply_default_psdb(
         state,
         capture.psdb_bindings.get(&pipeline).copied().flatten(),
     )?;
-    let root_raw = variant.root_signature.map_or(std::ptr::null_mut(), |root| {
-        state
-            .roots
-            .get(&root)
-            .map_or(std::ptr::null_mut(), Interface::as_raw)
-    });
-    let description = md::PipelineDesc::Graphics(Box::new(variant));
-    let built =
-        pipeline::BuiltGraphicsPipeline::build(&description, root_raw).map_err(Error::Windows)?;
-    let ps = unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
-        .map_err(windows_error("CreateGraphicsPipelineState"))?;
+    let ps = match &variant {
+        md::PipelineDesc::Graphics(_) => {
+            let root_raw = variant
+                .root_signature()
+                .map_or(std::ptr::null_mut(), |root| {
+                    state
+                        .roots
+                        .get(&root)
+                        .map_or(std::ptr::null_mut(), Interface::as_raw)
+                });
+            let built = pipeline::BuiltGraphicsPipeline::build(&variant, root_raw)
+                .map_err(Error::Windows)?;
+            unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
+                .map_err(windows_error("CreateGraphicsPipelineState"))?
+        }
+        md::PipelineDesc::Stream(_) => create_stream_pipeline_from_description(state, &variant)?,
+        md::PipelineDesc::Compute(_) => return Ok(None),
+    };
     Ok(Some(ps))
 }
 

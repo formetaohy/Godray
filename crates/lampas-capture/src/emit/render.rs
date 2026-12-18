@@ -449,27 +449,29 @@ pub fn begin_render_pass(
             .expect("lampas pass locations fit the capture format");
         }
         let views = framebuffer_views_shared(framebuffer, &attachments);
-        if views.is_empty() {
+        let (pass_attachment_count, pass_layouts) = {
+            let pending = tables().pending_read();
+            match pending.get(&render_pass).map(|entry| &entry.object) {
+                Some(Object::RenderPass(pass)) => (
+                    pass.attachments.len(),
+                    pass.attachments
+                        .iter()
+                        .map(|attachment| crate::state::AttachmentLayouts {
+                            color: attachment.initial_layout,
+                            stencil: attachment.stencil_initial_layout,
+                        })
+                        .collect::<Vec<crate::state::AttachmentLayouts>>(),
+                ),
+                _ => (0, Vec::new()),
+            }
+        };
+        if views.is_empty() && pass_attachment_count > 0 {
             crate::state::warning_now(format!(
                 "render pass {} was begun through framebuffer {}, which carries no attachment view in the capture, so its attachments stay unreached and their content is left out",
                 render_pass, framebuffer
             ));
         }
         let written_attachments = written_attachment_indices(render_pass);
-        let pass_layouts = {
-            let pending = tables().pending_read();
-            match pending.get(&render_pass).map(|entry| &entry.object) {
-                Some(Object::RenderPass(pass)) => pass
-                    .attachments
-                    .iter()
-                    .map(|attachment| crate::state::AttachmentLayouts {
-                        color: attachment.initial_layout,
-                        stencil: attachment.stencil_initial_layout,
-                    })
-                    .collect::<Vec<crate::state::AttachmentLayouts>>(),
-                _ => Vec::new(),
-            }
-        };
         for (index, view) in views.iter().enumerate() {
             let Some(initial) = pass_layouts.get(index).copied() else {
                 continue;

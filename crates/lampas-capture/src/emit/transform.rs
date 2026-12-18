@@ -193,6 +193,6 @@ pub fn draw_indirect_byte_count(
         writer.u32(counter_offset);
         writer.u32(vertex_stride);
         state.use_resource(counter);
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }

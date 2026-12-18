@@ -1193,6 +1193,7 @@ dependencies = [
  "lampas-image",
  "lampas-model",
  "lampas-multisample",
+ "lampas-shader",
  "libc",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",

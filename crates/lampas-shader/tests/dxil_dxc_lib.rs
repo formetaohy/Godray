@@ -65,7 +65,7 @@ fn dxc_library_hit_cbuffer_layouts_match_hlsl_rules() {
     else {
         panic!("expected struct");
     };
-    assert_eq!(*per_ray_size, 128, "per ray size");
+    assert_eq!(*per_ray_size, 112, "per ray size");
     let (inner_offset, inner) = member(&per_ray.layout, 0);
     assert_eq!(inner_offset, 0);
     let LayoutType::Struct {
@@ -80,25 +80,23 @@ fn dxc_library_hit_cbuffer_layouts_match_hlsl_rules() {
     assert_eq!(inner_members.len(), 3);
     assert_eq!(inner_members[0].offset, 0);
     assert_eq!(inner_members[1].offset, 16);
-    let LayoutType::Array {
+    let LayoutType::Matrix {
+        rows,
+        columns,
         stride,
-        length,
-        element,
+        row_major,
+        ..
     } = &inner_members[1].ty
     else {
-        panic!(
-            "expected matrix columns array, got {:?}",
-            inner_members[1].ty
-        );
+        panic!("expected matrix, got {:?}", inner_members[1].ty);
     };
-    assert_eq!((*stride, *length), (16, Some(4)));
-    assert!(f32vec(element, 4));
+    assert_eq!((*rows, *columns, *stride, *row_major), (4, 4, 16, false));
     assert_eq!(inner_members[2].offset, 80);
     let LayoutType::Array { stride, length, .. } = &inner_members[2].ty else {
         panic!("expected int array, got {:?}", inner_members[2].ty);
     };
     assert_eq!((*stride, *length), (16, Some(2)));
     let (uv_offset, uv) = member(&per_ray.layout, 1);
-    assert_eq!(uv_offset, 112);
+    assert_eq!(uv_offset, 100);
     assert!(f32vec(uv, 2));
 }

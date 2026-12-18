@@ -717,6 +717,7 @@ pub struct RecordingScan {
     pub structured_indirect: JournalSnapshot<StructuredIndirectRequest>,
     pub transfer_writes: JournalSnapshot<WriteNote>,
     pub shader_writes: bool,
+    pub conservative_shader_writes: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -824,6 +825,10 @@ pub struct RecordingState {
     pub structured_indirect: JournalVec<StructuredIndirectRequest>,
     pub transfer_writes: JournalVec<WriteNote>,
     pub shader_writes: bool,
+    pub conservative_shader_writes: bool,
+    pub bound_pipelines: BTreeMap<u32, ObjectId>,
+    pub bound_descriptor_sets: BTreeMap<(u32, u32), ObjectId>,
+    pub descriptor_buffers_bound: bool,
     pub commands: u32,
 }
 
@@ -847,12 +852,73 @@ impl RecordingState {
             structured_indirect: JournalVec::new(),
             transfer_writes: JournalVec::new(),
             shader_writes: false,
+            conservative_shader_writes: false,
+            bound_pipelines: BTreeMap::new(),
+            bound_descriptor_sets: BTreeMap::new(),
+            descriptor_buffers_bound: false,
             commands: 0,
         }
     }
 
     pub fn use_resource(&mut self, resource: ObjectId) {
         self.resources.push(resource);
+    }
+
+    pub fn bind_pipeline(&mut self, bind_point: u32, pipeline: ObjectId) {
+        if pipeline.is_none() {
+            self.bound_pipelines.remove(&bind_point);
+        } else {
+            self.bound_pipelines.insert(bind_point, pipeline);
+        }
+    }
+
+    pub fn bind_descriptor_sets(&mut self, bind_point: u32, first_set: u32, sets: &[ObjectId]) {
+        for (index, set) in sets.iter().enumerate() {
+            let Some(slot) = first_set.checked_add(index as u32) else {
+                self.conservative_shader_writes = true;
+                continue;
+            };
+            if set.is_none() {
+                self.bound_descriptor_sets.remove(&(bind_point, slot));
+            } else {
+                self.bound_descriptor_sets.insert((bind_point, slot), *set);
+            }
+        }
+    }
+
+    pub fn note_conservative_shader_writes(&mut self) {
+        self.shader_writes = true;
+        self.conservative_shader_writes = true;
+    }
+
+    pub fn note_shader_writes(&mut self, bind_point: u32) {
+        self.shader_writes = true;
+        if self.descriptor_buffers_bound {
+            self.conservative_shader_writes = true;
+            return;
+        }
+        let Some(pipeline) = self.bound_pipelines.get(&bind_point).copied() else {
+            self.conservative_shader_writes = true;
+            return;
+        };
+        let Some(writable) = crate::shaderaccess::pipeline_writable(pipeline) else {
+            self.conservative_shader_writes = true;
+            return;
+        };
+        if writable.is_empty() {
+            return;
+        }
+        let mut targets = Vec::new();
+        for ((bound_point, set), set_id) in self.bound_descriptor_sets.clone() {
+            if bound_point != bind_point {
+                continue;
+            }
+            let Some(bindings) = descriptor_bindings(set_id) else {
+                continue;
+            };
+            crate::shaderaccess::collect_targets(&bindings, &writable, set, &mut targets);
+        }
+        self.storage_targets.extend(targets);
     }
 }
 
@@ -918,6 +984,7 @@ impl RecordingBuffer {
             structured_indirect: self.state.structured_indirect.seal(),
             transfer_writes: self.state.transfer_writes.seal(),
             shader_writes: self.state.shader_writes,
+            conservative_shader_writes: self.state.conservative_shader_writes,
         });
         self.scan_cache = Some(Arc::clone(&scan));
         scan
@@ -3440,6 +3507,8 @@ pub struct Layer {
     pub indirect_blocked: BTreeSet<u32>,
     pub host_written: BTreeSet<ObjectId>,
     pub acquired_semaphores: HashMap<ObjectId, AcquiredSemaphore>,
+    pub frame_used_resources: BTreeSet<ObjectId>,
+    pub frame_waited_semaphores: BTreeMap<usize, BTreeSet<ObjectId>>,
 }
 
 #[derive(Clone, Copy)]
@@ -3535,6 +3604,8 @@ impl Layer {
             host_written: BTreeSet::new(),
             indirect_blocked: BTreeSet::new(),
             acquired_semaphores: HashMap::new(),
+            frame_used_resources: BTreeSet::new(),
+            frame_waited_semaphores: BTreeMap::new(),
         }
     }
 

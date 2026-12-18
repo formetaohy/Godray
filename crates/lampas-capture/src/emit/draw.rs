@@ -23,7 +23,7 @@ pub fn draw(
         writer.u32(instance_count);
         writer.u32(first_vertex);
         writer.u32(first_instance);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -45,7 +45,7 @@ pub fn draw_indexed(
         writer.u32(first_index);
         writer.i32(vertex_offset);
         writer.u32(first_instance);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -69,7 +69,7 @@ pub fn draw_indirect(
         writer.u32(stride);
         writer.bool(indexed);
         state.use_resource(buffer);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -99,7 +99,7 @@ pub fn draw_indirect_count(
         writer.bool(indexed);
         state.use_resource(buffer);
         state.use_resource(count_buffer);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -132,7 +132,7 @@ pub fn draw_multi(
             writer.u32(element.first_vertex);
             writer.u32(element.vertex_count);
         }
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -175,7 +175,7 @@ pub fn draw_multi_indexed(
             writer.u32(element.index_count);
             writer.i32(element.vertex_offset);
         }
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -188,7 +188,7 @@ pub fn dispatch(entry: &crate::state::RecordingEntry, x: u32, y: u32, z: u32) {
         writer.u32(x);
         writer.u32(y);
         writer.u32(z);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::COMPUTE.as_raw() as u32);
     });
 }
 
@@ -206,7 +206,7 @@ pub fn dispatch_indirect(
         put_object(writer, buffer);
         writer.u64(offset);
         state.use_resource(buffer);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::COMPUTE.as_raw() as u32);
     });
 }
 
@@ -230,7 +230,7 @@ pub fn dispatch_base(
         writer.u32(group_count_x);
         writer.u32(group_count_y);
         writer.u32(group_count_z);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::COMPUTE.as_raw() as u32);
     });
 }
 
@@ -243,7 +243,7 @@ pub fn draw_mesh_tasks(entry: &crate::state::RecordingEntry, x: u32, y: u32, z: 
         writer.u32(x);
         writer.u32(y);
         writer.u32(z);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -255,7 +255,7 @@ pub fn draw_mesh_tasks_nv(entry: &crate::state::RecordingEntry, task_count: u32,
         writer.u8(tag::DRAW_MESH_TASKS_NV);
         writer.u32(task_count);
         writer.u32(first_task);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -277,7 +277,7 @@ pub fn draw_mesh_tasks_indirect(
         writer.u32(draw_count);
         writer.u32(stride);
         state.use_resource(buffer);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -305,7 +305,7 @@ pub fn draw_mesh_tasks_indirect_count(
         writer.u32(stride);
         state.use_resource(buffer);
         state.use_resource(count_buffer);
-        state.shader_writes = true;
+        state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
 }
 
@@ -384,10 +384,12 @@ pub fn bind_pipeline(
         }
     };
     let pipeline = state::object_id_of(kind, handle_of(pipeline));
-    emit_command(entry, |_state, writer| {
+    let bind_point_raw = bind_point.as_raw() as u32;
+    emit_command(entry, |state, writer| {
         writer.u8(tag::BIND_PIPELINE);
-        writer.u32(bind_point.as_raw() as u32);
+        writer.u32(bind_point_raw);
         put_object(writer, pipeline);
+        state.bind_pipeline(bind_point_raw, pipeline);
     });
 }
 
@@ -670,6 +672,9 @@ pub fn bind_shaders(
         }
         for shader in recorded_shaders.iter().copied().filter(|id| !id.is_none()) {
             state.use_resource(shader);
+        }
+        if recorded_shaders.iter().any(|id| !id.is_none()) {
+            state.note_conservative_shader_writes();
         }
     });
 }

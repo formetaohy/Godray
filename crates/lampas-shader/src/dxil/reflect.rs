@@ -3,6 +3,7 @@ use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
 use crate::dxil::metadata::{self, DxilMetadata};
 use crate::dxil::module::{self, Module};
 use crate::error::Result;
+use crate::layout::LayoutType;
 use crate::reflect::ShaderStage;
 
 use super::rdat::{self, RuntimeData};
@@ -138,8 +139,7 @@ pub fn parse_runtime_data(code: &[u8]) -> Result<Option<RuntimeData>> {
     rdat::parse(chunk).map(Some)
 }
 
-fn dxil_bitcode(code: &[u8]) -> Option<&[u8]> {
-    let chunk = container_chunk(code, b"DXIL")?;
+fn chunk_bitcode(chunk: &[u8]) -> Option<&[u8]> {
     if chunk.get(8..12)? != b"DXIL" {
         return None;
     }
@@ -149,10 +149,20 @@ fn dxil_bitcode(code: &[u8]) -> Option<&[u8]> {
     chunk.get(start..start.checked_add(size)?)
 }
 
-pub fn dxil_metadata(code: &[u8]) -> Result<Option<(Module, DxilMetadata)>> {
-    let Some(bitcode) = dxil_bitcode(code) else {
-        return Ok(None);
-    };
+fn dxil_bitcode(code: &[u8]) -> Option<&[u8]> {
+    chunk_bitcode(container_chunk(code, b"DXIL")?)
+}
+
+fn reflection_bitcode(code: &[u8]) -> Option<&[u8]> {
+    for fourcc in [b"ILDB", b"STAT", b"DXIL"] {
+        if let Some(bitcode) = container_chunk(code, fourcc).and_then(chunk_bitcode) {
+            return Some(bitcode);
+        }
+    }
+    None
+}
+
+fn metadata_from_bitcode(bitcode: &[u8]) -> Result<Option<(Module, DxilMetadata)>> {
     if bitcode.len() < 4 {
         return Ok(None);
     }
@@ -161,10 +171,51 @@ pub fn dxil_metadata(code: &[u8]) -> Result<Option<(Module, DxilMetadata)>> {
     Ok(Some((module, metadata)))
 }
 
+pub fn dxil_metadata(code: &[u8]) -> Result<Option<(Module, DxilMetadata)>> {
+    let Some(bitcode) = dxil_bitcode(code) else {
+        return Ok(None);
+    };
+    metadata_from_bitcode(bitcode)
+}
+
+fn reflection_metadata(code: &[u8]) -> Result<Option<(Module, DxilMetadata)>> {
+    let Some(bitcode) = reflection_bitcode(code) else {
+        return Ok(None);
+    };
+    metadata_from_bitcode(bitcode)
+}
+
+fn binding_name(name: &str, fallback: &str) -> String {
+    if name.is_empty() {
+        fallback.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn cleaned_cbuffer_name(layout: Option<&LayoutType>, resource: &str, register: u32) -> String {
+    if !resource.is_empty() {
+        return resource.to_owned();
+    }
+    if let Some(LayoutType::Struct { name, .. }) = layout
+        && !name.is_empty()
+        && name != "struct"
+        && name != "anon"
+    {
+        return name.clone();
+    }
+    format!("cb{register}")
+}
+
 fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
     let mut bindings = Vec::new();
     let mut constant_buffers = Vec::new();
     for resource in &metadata.textures {
+        let fallback = if resource.class == 1 {
+            format!("u{}", resource.register)
+        } else {
+            format!("t{}", resource.register)
+        };
         let kind = if resource.kind == rdat::KIND_ACCELERATION_STRUCTURE {
             BindingKind::AccelerationStructure
         } else if resource.class == 1 {
@@ -199,24 +250,35 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
             }
         };
         bindings.push(ResourceBinding {
-            name: resource.name.clone(),
+            name: binding_name(&resource.name, &fallback),
             kind,
             register: resource.register,
             space: resource.space,
             count: resource.count.max(1),
         });
     }
-    for cbuffer in &metadata.cbuffers {
+    for sampler in &metadata.samplers {
         bindings.push(ResourceBinding {
-            name: cbuffer.name.clone(),
+            name: binding_name(&sampler.name, &format!("s{}", sampler.register)),
+            kind: BindingKind::Sampler { comparison: false },
+            register: sampler.register,
+            space: sampler.space,
+            count: sampler.count.max(1),
+        });
+    }
+    for cbuffer in &metadata.cbuffers {
+        let layout = metadata::cbuffer_layout(module, &metadata.structs, cbuffer);
+        let name = cleaned_cbuffer_name(layout.as_ref(), &cbuffer.name, cbuffer.register);
+        bindings.push(ResourceBinding {
+            name: name.clone(),
             kind: BindingKind::UniformBuffer,
             register: cbuffer.register,
             space: cbuffer.space,
             count: cbuffer.count.max(1),
         });
-        if let Some(layout) = metadata::cbuffer_layout(module, &metadata.structs, cbuffer) {
+        if let Some(layout) = layout {
             constant_buffers.push(ConstantBuffer {
-                name: cbuffer.name.clone(),
+                name,
                 register: cbuffer.register,
                 space: cbuffer.space,
                 layout,
@@ -241,12 +303,12 @@ pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
             constant_buffers: Vec::new(),
             bindings: resource_bindings(&data),
         };
-        if let Some((module, metadata)) = dxil_metadata(code)? {
+        if let Some((module, metadata)) = reflection_metadata(code)? {
             reflection.constant_buffers = metadata_reflection(&module, &metadata).constant_buffers;
         }
         return Ok(Some(reflection));
     }
-    match dxil_metadata(code)? {
+    match reflection_metadata(code)? {
         Some((module, metadata)) => {
             let mut reflection = metadata_reflection(&module, &metadata);
             reflection.stage = stage;
@@ -262,7 +324,7 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
     };
     let data = rdat::parse(chunk)?;
     let mut constant_buffers = Vec::new();
-    if let Some((module, metadata)) = dxil_metadata(code)? {
+    if let Some((module, metadata)) = reflection_metadata(code)? {
         constant_buffers = metadata_reflection(&module, &metadata).constant_buffers;
     }
     Ok(Some(LibraryReflection {

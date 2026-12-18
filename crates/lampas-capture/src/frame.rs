@@ -42,6 +42,7 @@ struct SnapshotJobRequest {
     flush: bool,
     frame_index: u32,
     relay: BTreeMap<ObjectId, crate::state::AcquiredSemaphore>,
+    available: BTreeSet<ObjectId>,
 }
 
 impl SnapshotGroup {
@@ -532,7 +533,11 @@ impl Layer {
         }
         let snapshot_targets = captures_frame.then(|| {
             let mut targets = BTreeSet::new();
+            let mut first_use = BTreeSet::new();
             for id in &scan.resources {
+                if self.frame_used_resources.insert(*id) {
+                    first_use.insert(*id);
+                }
                 if self.frame.insert(*id) {
                     targets.insert(*id);
                 }
@@ -554,7 +559,7 @@ impl Layer {
             }
             crate::state::acceleration_inputs(&mut targets);
             crate::state::micromap_inputs(&mut targets);
-            targets
+            (targets, first_use)
         });
         self.scan_watches();
         if captures_frame {
@@ -578,7 +583,13 @@ impl Layer {
             sequences.push(self.next_sequence());
         }
         let family = queue_data.as_ref().map(|data| data.info.family);
-        let mut target_set = snapshot_targets.unwrap_or_default();
+        let first_use = snapshot_targets
+            .as_ref()
+            .map(|(_, first_use)| first_use.clone())
+            .unwrap_or_default();
+        let mut target_set = snapshot_targets
+            .map(|(targets, _)| targets)
+            .unwrap_or_default();
         if captures_frame {
             self.commit_indirect(resolved_indirect, &scan.scans, &mut target_set);
         }
@@ -604,14 +615,34 @@ impl Layer {
             scans: scan.scans,
             job: None,
         });
+        let queue_handle_raw = queue.as_raw() as usize;
+        let waited_now: BTreeSet<ObjectId> = if captures_frame {
+            submits
+                .iter()
+                .flat_map(|submit| submit.waits.iter())
+                .map(|wait| wait.semaphore)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let waited_before = if captures_frame {
+            let waited = self
+                .frame_waited_semaphores
+                .entry(queue_handle_raw)
+                .or_default()
+                .clone();
+            self.frame_waited_semaphores
+                .entry(queue_handle_raw)
+                .or_default()
+                .extend(waited_now.iter().copied());
+            waited
+        } else {
+            BTreeSet::new()
+        };
         if !reserve.targets.is_empty() || !instance_pointers.is_empty() || !dgc_tokens.is_empty() {
             let mut relay = BTreeMap::new();
+            let mut available = BTreeSet::new();
             if captures_frame {
-                let waited: BTreeSet<ObjectId> = submits
-                    .iter()
-                    .flat_map(|submit| submit.waits.iter())
-                    .map(|wait| wait.semaphore)
-                    .collect();
                 let resources = tables().resources_read();
                 for id in &reserve.targets {
                     let Some(ResourceEntry::Image {
@@ -620,15 +651,15 @@ impl Layer {
                     else {
                         continue;
                     };
-                    let Some(acquired) = self
-                        .acquired_semaphores
-                        .get(id)
-                        .copied()
-                        .filter(|acquired| waited.contains(&acquired.canonical))
-                    else {
+                    let Some(acquired) = self.acquired_semaphores.get(id).copied() else {
                         continue;
                     };
-                    relay.insert(*id, acquired);
+                    if waited_now.contains(&acquired.canonical) {
+                        relay.insert(*id, acquired);
+                    } else if waited_before.contains(&acquired.canonical) && first_use.contains(id)
+                    {
+                        available.insert(*id);
+                    }
                 }
             }
             let mut job = self.snapshot_job(SnapshotJobRequest {
@@ -639,6 +670,7 @@ impl Layer {
                 flush: false,
                 frame_index: self.frame_index,
                 relay,
+                available,
             });
             job.instance_pointers = instance_pointers;
             job.dgc_tokens = dgc_tokens;
@@ -1011,6 +1043,7 @@ impl Layer {
                     flush: false,
                     frame_index: self.capture_last(),
                     relay: BTreeMap::new(),
+                    available: BTreeSet::new(),
                 }));
             }
             self.boundary_taken = true;
@@ -1091,6 +1124,7 @@ impl Layer {
             flush,
             frame_index: self.frame_index,
             relay: BTreeMap::new(),
+            available: BTreeSet::new(),
         });
         job.instance_pointers = crate::scan::frame_instance_pointers(&self.frame_recordings);
         job.dgc_tokens = crate::scan::frame_dgc_tokens(&self.frame_recordings);
@@ -1139,6 +1173,7 @@ impl Layer {
             flush,
             frame_index,
             relay,
+            available,
         } = request;
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
         let queries = if stage == ContentStage::End {
@@ -1232,10 +1267,14 @@ impl Layer {
                         group_sparse(&mut grouped, device, family, owner, id);
                         continue;
                     }
-                    if swapchain && stage == ContentStage::Start && !relay.contains_key(&id) {
+                    if swapchain
+                        && stage == ContentStage::Start
+                        && !relay.contains_key(&id)
+                        && !available.contains(&id)
+                    {
                         skipped_presented = true;
                         warnings.push(format!(
-                            "swapchain image #{id} starts the captured frame but its acquire semaphore is not waited by the frame submission, so its start content was not captured"
+                            "swapchain image #{id} starts the captured frame but its acquire semaphore is not waited by this frame submission or an earlier submission on the same queue, so its start content was not captured"
                         ));
                         continue;
                     }
@@ -1806,6 +1845,8 @@ impl Layer {
         self.frame.clear();
         self.frame_queries.clear();
         self.clock_devices.clear();
+        self.frame_used_resources.clear();
+        self.frame_waited_semaphores.clear();
         tables()
             .descriptor_sequences
             .write()
@@ -2179,6 +2220,8 @@ impl Layer {
         self.acceleration_declared.clear();
         self.indirect_blocked.clear();
         self.acquired_semaphores.clear();
+        self.frame_used_resources.clear();
+        self.frame_waited_semaphores.clear();
         crate::hostpointer::clear();
         crate::state::reset_external_semaphores();
         crate::state::reset_external_memory_handles();

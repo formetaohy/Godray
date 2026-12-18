@@ -241,7 +241,17 @@ fn parse_constants(
         let ty = current_type;
         let constant = match record.code {
             CST_UNDEF => Constant::Undef { ty },
-            CST_NULL => Constant::Null { ty },
+            CST_NULL => {
+                if matches!(types.get(ty as usize), Some(IrType::Integer(_))) {
+                    Constant::Integer {
+                        ty,
+                        value: 0,
+                        raw: 0,
+                    }
+                } else {
+                    Constant::Null { ty }
+                }
+            }
             CST_INTEGER => {
                 let raw = record.fields.first().copied().unwrap_or(0);
                 Constant::Integer {

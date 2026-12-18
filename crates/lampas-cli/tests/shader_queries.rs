@@ -677,6 +677,179 @@ fn direct3d11_reflection_and_constants_cli() {
     );
 }
 
+#[test]
+fn direct3d12_stripped_dxil_reflection_and_constants_cli() {
+    let dir = TempDir::new("d3d12-stripped-dxil");
+    let capture = dir.path().join("d3d12.lcap");
+    let shader = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lampas-shader/tests/fixtures/stripped_cbuffer_cs.dxil"
+    ))
+    .expect("stripped DXIL fixture");
+    let mut data = vec![0u8; 272];
+    for (index, value) in [5.0f32, 6.0, 7.0, 8.0].into_iter().enumerate() {
+        let offset = 64 + index * 4;
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    data[80..84].copy_from_slice(&2.5f32.to_le_bytes());
+    for (index, value) in [9.0f32, 10.0].into_iter().enumerate() {
+        let offset = 256 + index * 4;
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    data[264..268].copy_from_slice(&7u32.to_le_bytes());
+    let records = vec![
+        md3::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md3::Record::CaptureInfo(md3::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "godot.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md3::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md3::ResourceDesc {
+                name: "frame".to_owned(),
+                heap: md3::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md3::ResourceKind::Buffer { size: 272 },
+                placement: md3::ResourcePlacement::Committed,
+            },
+        },
+        md3::Record::RootSignature {
+            id: id(20),
+            root_signature: md3::RootSignature {
+                node_mask: 0,
+                blob: root_signature_blob(),
+                library: None,
+            },
+        },
+        md3::Record::Pipeline {
+            id: id(10),
+            pipeline: compute_pipeline(shader),
+        },
+        md3::Record::DescriptorHeap {
+            id: id(30),
+            heap: md3::DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
+            },
+        },
+        md3::Record::Descriptor {
+            frame: 1,
+            heap: id(30),
+            index: 0,
+            descriptor: md3::Descriptor::ConstantBufferView {
+                buffer: Some(id(1)),
+                offset: 0,
+                size: 272,
+            },
+        },
+        md3::Record::Queue {
+            id: id(40),
+            queue: md3::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md3::Record::FrameBegin(1),
+        md3::Record::Submission {
+            frame: 1,
+            submission: md3::Submission::Execute {
+                queue: id(40),
+                commands: vec![
+                    md3::Command::SetPipelineState {
+                        pipeline: Some(id(10)),
+                    },
+                    md3::Command::SetComputeRootSignature {
+                        root_signature: Some(id(20)),
+                    },
+                    md3::Command::SetComputeRootDescriptorTable {
+                        root_parameter: 0,
+                        base: md3::DescriptorRef {
+                            heap: id(30),
+                            index: 0,
+                        },
+                    },
+                    md3::Command::Dispatch { x: 1, y: 1, z: 1 },
+                ],
+            },
+        },
+        md3::Record::FrameEnd(1),
+        md3::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data,
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+
+    let reflection = run_command(format!("reflection {quoted_capture}"));
+    assert_success(&reflection, "shader pipeline:10:cs stage=compute");
+    assert_success(
+        &reflection,
+        "binding pipeline:10:cs kind=\"uniform buffer\" set=0 binding=0 array=scalar name=Frame size=272",
+    );
+    assert_success(
+        &reflection,
+        "binding pipeline:10:cs kind=\"sampled image\" set=0 binding=0 array=scalar name=t0",
+    );
+    assert_success(
+        &reflection,
+        "binding pipeline:10:cs kind=\"storage buffer\" set=0 binding=0 array=scalar name=u0",
+    );
+    assert_success(
+        &reflection,
+        "binding pipeline:10:cs kind=sampler set=0 binding=0 array=scalar name=s0",
+    );
+    assert_success(
+        &reflection,
+        "layout pipeline:10:cs binding=0:0 path=member0 offset=0 size=64 type=floatx4[4] stride=16",
+    );
+    assert_success(
+        &reflection,
+        "layout pipeline:10:cs binding=0:0 path=member3 offset=96 size=48 type=float[3] stride=16",
+    );
+    assert_success(
+        &reflection,
+        "layout pipeline:10:cs binding=0:0 path=member6 offset=256 size=8 type=floatx2",
+    );
+
+    let constants = run_command(format!("constants {quoted_capture} 4"));
+    assert_success(
+        &constants,
+        "constant stage=compute kind=constantBuffer name=Frame offset=0 size=272 set=0 binding=0 resource=1",
+    );
+    assert_success(
+        &constants,
+        "value stage=compute kind=constantBuffer path=member1 offset=64 type=floatx4 value=(5.0,6.0,7.0,8.0)",
+    );
+    assert_success(
+        &constants,
+        "value stage=compute kind=constantBuffer path=member2 offset=80 type=float value=2.5",
+    );
+    assert_success(
+        &constants,
+        "value stage=compute kind=constantBuffer path=member7 offset=264 type=uint value=7",
+    );
+}
+
 fn compute_pipeline(shader: Vec<u8>) -> md3::PipelineDesc {
     md3::PipelineDesc::Compute(Box::new(md3::ComputePipeline {
         root_signature: Some(id(20)),

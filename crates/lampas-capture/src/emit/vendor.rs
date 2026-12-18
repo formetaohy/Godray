@@ -39,7 +39,7 @@ pub fn draw_cluster(entry: &crate::state::RecordingEntry, group_count: [u32; 3])
         for value in group_count {
             writer.u32(value);
         }
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 
@@ -57,7 +57,7 @@ pub fn draw_cluster_indirect(
         put_object(writer, buffer);
         writer.u64(offset);
         state.use_resource(buffer);
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 
@@ -67,7 +67,7 @@ pub fn subpass_shading(entry: &crate::state::RecordingEntry) {
     }
     emit_command(entry, |state, writer| {
         writer.u8(tag::SUBPASS_SHADING);
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 
@@ -95,7 +95,7 @@ pub fn dispatch_tile(entry: &crate::state::RecordingEntry) {
     }
     emit_command(entry, |state, writer| {
         writer.u8(tag::DISPATCH_TILE);
-        state.shader_writes = true;
+        state.note_conservative_shader_writes();
     });
 }
 

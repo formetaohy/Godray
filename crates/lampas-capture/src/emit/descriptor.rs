@@ -61,6 +61,7 @@ fn emit_bind_descriptor_sets(
         for set in sets.iter().copied().filter(|set| !set.is_none()) {
             state.descriptor_sets.insert(set);
         }
+        state.bind_descriptor_sets(bind_point, first_set, sets);
     });
 }
 
@@ -186,6 +187,7 @@ pub fn bind_descriptor_buffers(
         for binding in buffers.iter().filter(|binding| !binding.buffer.is_none()) {
             state.use_resource(binding.buffer);
         }
+        state.descriptor_buffers_bound = true;
     });
     buffers
 }
@@ -214,6 +216,7 @@ fn emit_set_descriptor_buffer_offsets(
                 .descriptor_buffers
                 .insert((set.buffer, set.offset, set.layout));
         }
+        state.descriptor_buffers_bound = true;
         for set in sets {
             if !set.buffer.is_none() {
                 state.use_resource(set.buffer);

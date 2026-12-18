@@ -3411,13 +3411,11 @@ impl Scene {
             })
         };
         let migrated = migrated.map(|format| vk::Format::from_raw(format as i32));
-        let usage = if migrated.is_some() || emulated.is_some() {
-            vk::ImageUsageFlags::from_raw(image.usage)
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-        } else {
-            vk::ImageUsageFlags::from_raw(image.usage)
-        };
+        let mut usage =
+            vk::ImageUsageFlags::from_raw(image.usage) | vk::ImageUsageFlags::TRANSFER_DST;
+        if migrated.is_some() || emulated.is_some() {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
         let format = if let Some(emulated) = &emulated {
             vk::Format::from_raw(emulated.storage().vulkan_code() as i32)
         } else {

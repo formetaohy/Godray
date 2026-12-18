@@ -1,32 +1,13 @@
 use lampas_direct3d::file::Capture;
 use lampas_model::direct3d as md;
 use lampas_shader::BindingKind;
-use lampas_shader::dxbc::reflect::{self, Reflection};
+use lampas_shader::dxbc::reflect::Reflection;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
 
 fn reflect_bytecode(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Reflection>, String> {
-    match reflect::reflection(bytecode) {
-        Ok(Some(mut reflection)) => {
-            reflection.stage = stage;
-            return Ok(Some(reflection));
-        }
-        Ok(None) => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    if lampas_shader::dxbc::is_container(bytecode) {
-        return Ok(None);
-    }
-    match lampas_shader::dxil::reflect::reflection(bytecode) {
-        Ok(Some(mut reflection)) => {
-            reflection.stage = stage;
-            return Ok(Some(reflection));
-        }
-        Ok(None) => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    lampas_direct3d::windows::reflect_d3d12_shader(bytecode, stage)
+    super::reflect_bytecode(bytecode, stage)
 }
 
 fn convert(

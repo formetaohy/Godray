@@ -311,7 +311,7 @@ fn verify_direct(registry: &Path, capture_path: &Path, directory: &Path) {
         "two triangles export two primitives"
     );
     let obj_path = directory.join("export.obj");
-    export_obj_via_cli(registry, capture_path, event, &obj_path);
+    export_obj_via_cli(registry, capture_path, frame, event, &obj_path);
     let obj = std::fs::read_to_string(&obj_path).expect("obj exists");
     let vertices: Vec<&str> = obj.lines().filter(|line| line.starts_with("v ")).collect();
     let faces: Vec<&str> = obj.lines().filter(|line| line.starts_with("f ")).collect();
@@ -459,7 +459,7 @@ fn verify_indirect(registry: &Path, capture_path: &Path, directory: &Path) {
         "three triangles export three primitives"
     );
     let obj_path = directory.join("export.obj");
-    export_obj_via_cli(registry, capture_path, event, &obj_path);
+    export_obj_via_cli(registry, capture_path, frame, event, &obj_path);
     let obj = std::fs::read_to_string(&obj_path).expect("obj exists");
     let vertices: Vec<&str> = obj.lines().filter(|line| line.starts_with("v ")).collect();
     let faces: Vec<&str> = obj.lines().filter(|line| line.starts_with("f ")).collect();
@@ -467,9 +467,10 @@ fn verify_indirect(registry: &Path, capture_path: &Path, directory: &Path) {
     assert_eq!(faces.len(), 3, "cli obj exports three faces");
 }
 
-fn export_obj_via_cli(registry: &Path, capture_path: &Path, event: u32, out: &Path) {
+fn export_obj_via_cli(registry: &Path, capture_path: &Path, frame: u32, event: u32, out: &Path) {
     let capture_arg = capture_path.to_string_lossy().into_owned();
     let out_arg = out.to_string_lossy().into_owned();
+    let frame_arg = frame.to_string();
     let event_arg = event.to_string();
     let output = lampas(
         registry,
@@ -477,6 +478,8 @@ fn export_obj_via_cli(registry: &Path, capture_path: &Path, event: u32, out: &Pa
             "geometry",
             &capture_arg,
             &event_arg,
+            "--frame",
+            &frame_arg,
             "--out",
             &out_arg,
             "--force",
@@ -702,7 +705,7 @@ fn verify_indirect_count(registry: &Path, capture_path: &Path, directory: &Path)
         "two triangles export two primitives"
     );
     let obj_path = directory.join("export.obj");
-    export_obj_via_cli(registry, capture_path, event, &obj_path);
+    export_obj_via_cli(registry, capture_path, frame, event, &obj_path);
     let obj = std::fs::read_to_string(&obj_path).expect("obj exists");
     let vertices: Vec<&str> = obj.lines().filter(|line| line.starts_with("v ")).collect();
     let faces: Vec<&str> = obj.lines().filter(|line| line.starts_with("f ")).collect();
