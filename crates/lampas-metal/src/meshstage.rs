@@ -1,7 +1,9 @@
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
+use lampas_shader::metallib::container::{Library, replace_bitcode};
 
+use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
 use crate::probe::{
     IndirectTracePlan, indirect_slot_range, resource_inherit_buffers, resource_inherit_pipeline,
@@ -25,7 +27,7 @@ pub struct MeshStagePlan {
     pub event: u32,
     pub pipeline: ObjectId,
     pub threadgroups: [u32; 3],
-    pub source: String,
+    pub instrumented: InstrumentedShader,
     pub mesh_output: lampas_shader::meshout::MeshOutput,
     pub object_output: Option<lampas_shader::meshout::TaskOutput>,
     pub mesh_buffer_index: u32,
@@ -413,6 +415,19 @@ fn library_source(
     ))
 }
 
+fn metallib_bitcode<'a>(library: &'a Library, name: &str, label: &str) -> Result<&'a [u8], Error> {
+    let function = library
+        .functions
+        .iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| metal(format!("Metal metallib has no function {name} for {label}")))?;
+    function.bitcode.as_deref().ok_or_else(|| {
+        metal(format!(
+            "Metal metallib function {name} carries no AIR bitcode for {label}"
+        ))
+    })
+}
+
 pub fn plan_meshstage_capture(
     capture: &Capture,
     event: u32,
@@ -443,46 +458,138 @@ pub fn plan_meshstage_capture(
             pipeline.raw()
         ))
     })?;
-    let (mesh_name, source, options) = library_source(capture, mesh_function)?;
-    let mut reserved = Vec::new();
-    let instrumented_mesh = lampas_shader::msl::meshshading::instrument_mesh_output(
-        &source, &mesh_name, &reserved, &options,
-    )
-    .map_err(|error| {
-        metal(format!(
-            "Metal mesh shader capture instrumentation: {error}"
-        ))
-    })?;
-    reserved.push(instrumented_mesh.buffer_index);
-    let (source, object_output, object_buffer_index) = match mesh.object_function {
-        Some(object_function) => {
-            let (object_name, object_source, options) = library_source(capture, object_function)?;
-            if object_source != source && object_source != instrumented_mesh.source {
-                return Err(metal(format!(
-                    "Metal mesh pipeline {} object and mesh functions live in different libraries; capture requires them in one library source",
-                    pipeline.raw()
-                )));
-            }
-            let instrumented_object = lampas_shader::msl::meshshading::instrument_object_output(
-                &instrumented_mesh.source,
-                &object_name,
-                &reserved,
-                &options,
+    let mesh_entry = capture
+        .functions
+        .get(&mesh_function)
+        .ok_or(Error::MissingObject {
+            kind: "function",
+            id: mesh_function.raw(),
+        })?;
+    let mesh_library = capture
+        .libraries
+        .get(&mesh_entry.library)
+        .ok_or(Error::MissingObject {
+            kind: "library",
+            id: mesh_entry.library.raw(),
+        })?;
+    let (instrumented, mesh_output, object_output, mesh_buffer_index, object_buffer_index) =
+        if mesh_library.source {
+            let (mesh_name, source, options) = library_source(capture, mesh_function)?;
+            let mut reserved = Vec::new();
+            let instrumented_mesh = lampas_shader::msl::meshshading::instrument_mesh_output(
+                &source, &mesh_name, &reserved, &options,
             )
             .map_err(|error| {
                 metal(format!(
-                    "Metal object shader capture instrumentation: {error}"
+                    "Metal mesh shader capture instrumentation: {error}"
                 ))
             })?;
+            reserved.push(instrumented_mesh.buffer_index);
+            let (source, object_output, object_buffer_index) = match mesh.object_function {
+                Some(object_function) => {
+                    let (object_name, object_source, options) =
+                        library_source(capture, object_function)?;
+                    if object_source != source && object_source != instrumented_mesh.source {
+                        return Err(metal(format!(
+                            "Metal mesh pipeline {} object and mesh functions live in different libraries; capture requires them in one library source",
+                            pipeline.raw()
+                        )));
+                    }
+                    let instrumented_object =
+                        lampas_shader::msl::meshshading::instrument_object_output(
+                            &instrumented_mesh.source,
+                            &object_name,
+                            &reserved,
+                            &options,
+                        )
+                        .map_err(|error| {
+                            metal(format!(
+                                "Metal object shader capture instrumentation: {error}"
+                            ))
+                        })?;
+                    (
+                        instrumented_object.source,
+                        Some(instrumented_object.output),
+                        Some(instrumented_object.buffer_index),
+                    )
+                }
+                None => (instrumented_mesh.source, None, None),
+            };
             (
-                instrumented_object.source,
-                Some(instrumented_object.output),
-                Some(instrumented_object.buffer_index),
+                InstrumentedShader::Source(source),
+                instrumented_mesh.output,
+                object_output,
+                instrumented_mesh.buffer_index,
+                object_buffer_index,
             )
-        }
-        None => (instrumented_mesh.source, None, None),
-    };
-    let mesh_output = instrumented_mesh.output;
+        } else {
+            let library = Library::parse(&mesh_library.data)
+                .map_err(|error| metal(format!("Metal metallib parsing: {error}")))?;
+            let mesh_bitcode = metallib_bitcode(&library, &mesh_entry.name, "mesh capture")?;
+            let mut reserved = Vec::new();
+            let instrumented_mesh = lampas_shader::metallib::air::mesh::instrument_mesh_output(
+                mesh_bitcode,
+                &mesh_entry.name,
+                &reserved,
+            )
+            .map_err(|error| {
+                metal(format!(
+                    "Metal mesh shader capture instrumentation: {error}"
+                ))
+            })?;
+            reserved.push(instrumented_mesh.buffer_index);
+            let mut updated = replace_bitcode(
+                &mesh_library.data,
+                &mesh_entry.name,
+                &instrumented_mesh.bitcode,
+            )
+            .map_err(|error| metal(format!("Metal metallib rewriting: {error}")))?;
+            let mut object_output = None;
+            let mut object_buffer_index = None;
+            if let Some(object_function) = mesh.object_function {
+                let object_entry =
+                    capture
+                        .functions
+                        .get(&object_function)
+                        .ok_or(Error::MissingObject {
+                            kind: "function",
+                            id: object_function.raw(),
+                        })?;
+                if object_entry.library != mesh_entry.library {
+                    return Err(metal(format!(
+                        "Metal mesh pipeline {} object and mesh functions live in different libraries; capture requires them in one library",
+                        pipeline.raw()
+                    )));
+                }
+                let library = Library::parse(&updated)
+                    .map_err(|error| metal(format!("Metal metallib parsing: {error}")))?;
+                let object_bitcode =
+                    metallib_bitcode(&library, &object_entry.name, "object capture")?;
+                let instrumented_object =
+                    lampas_shader::metallib::air::mesh::instrument_object_output(
+                        object_bitcode,
+                        &object_entry.name,
+                        &reserved,
+                    )
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal object shader capture instrumentation: {error}"
+                        ))
+                    })?;
+                updated =
+                    replace_bitcode(&updated, &object_entry.name, &instrumented_object.bitcode)
+                        .map_err(|error| metal(format!("Metal metallib rewriting: {error}")))?;
+                object_output = Some(instrumented_object.output);
+                object_buffer_index = Some(instrumented_object.buffer_index);
+            }
+            (
+                InstrumentedShader::Metallib(updated),
+                instrumented_mesh.output,
+                object_output,
+                instrumented_mesh.buffer_index,
+                object_buffer_index,
+            )
+        };
 
     let [x, y, z] = scan.threadgroups;
     let meshlets = u64::from(x)
@@ -513,10 +620,10 @@ pub fn plan_meshstage_capture(
         event,
         pipeline,
         threadgroups: scan.threadgroups,
-        source,
+        instrumented,
         mesh_output,
         object_output,
-        mesh_buffer_index: instrumented_mesh.buffer_index,
+        mesh_buffer_index,
         object_buffer_index,
         mesh_buffer_bytes,
         object_buffer_bytes,

@@ -318,7 +318,12 @@ fn plans_indirect_command_buffer_mesh_capture() {
     assert!(!indirect.inherit_buffers);
     let plan = meshstage::plan_meshstage_capture(&capture, 2, &scan).expect("icb plan");
     assert_eq!(plan.indirect, Some(indirect));
-    assert!(plan.source.contains("__lampas_mesh_buffer"));
+    assert!(
+        plan.instrumented
+            .source()
+            .expect("source")
+            .contains("__lampas_mesh_buffer")
+    );
 }
 
 #[test]

@@ -1066,13 +1066,7 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
                     block_count = record.fields.first().copied().unwrap_or(0) as u32;
                     continue;
                 }
-                if matches!(
-                    record.code,
-                    FUNC_DEBUG_LOC | FUNC_DEBUG_LOC_AGAIN | 61..=66 | 3
-                ) {
-                    if record.code == 3 {
-                        return Err(malformed("blockaddress users are not supported"));
-                    }
+                if matches!(record.code, FUNC_DEBUG_LOC | FUNC_DEBUG_LOC_AGAIN | 61..=66) {
                     continue;
                 }
                 let next = types_all.len() as u32;

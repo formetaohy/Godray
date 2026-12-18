@@ -3,10 +3,9 @@ use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::message::{
-    HEADER_BYTES, MAX_CAPACITY, MessageArgument, MessageSite, PREFIX_WORDS, RECORD_BYTES,
-    RECORD_WORDS,
+    HEADER_BYTES, MAX_CAPACITY, MessageFormatArgument as FormatArgument, MessageSite, PREFIX_WORDS,
+    RECORD_BYTES, RECORD_WORDS, parse_format,
 };
-use crate::printf::{self, Conversion, ParsedSpecifier};
 use crate::trace::{ScalarKind, TraceStage};
 
 use super::{
@@ -22,7 +21,6 @@ const METHOD_NAMES: [&str; 6] = [
     "log_fault",
     "log_with_type",
 ];
-const MAX_FIELD: usize = 4096;
 const MAX_PAYLOAD_WORDS: u32 = RECORD_WORDS - PREFIX_WORDS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,11 +37,6 @@ pub struct Instrumented {
     pub source: String,
     pub sites: Vec<MessageSite>,
     pub buffer_index: u32,
-}
-
-struct FormatArgument {
-    argument: MessageArgument,
-    size: u32,
 }
 
 struct ParsedCall {
@@ -247,88 +240,6 @@ fn decode_string_literal(text: &str) -> Result<String> {
         }
     }
     Ok(out)
-}
-
-fn parse_format(format: &str) -> Result<Vec<FormatArgument>> {
-    let bytes = format.as_bytes();
-    let mut arguments = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            index += 1;
-            continue;
-        }
-        index += 1;
-        if bytes.get(index) == Some(&b'%') {
-            index += 1;
-            continue;
-        }
-        match printf::parse_specifier(bytes, index, MAX_FIELD) {
-            ParsedSpecifier::Valid {
-                end,
-                spec,
-                exceeded_limit,
-            } => {
-                if exceeded_limit {
-                    return Err(Error::MessageFormat(
-                        "format field is above the supported limit".to_owned(),
-                    ));
-                }
-                if spec.conversion == Conversion::Pointer {
-                    return Err(Error::MessageUnsupported(
-                        "Metal shader messages do not support pointer format specifiers".to_owned(),
-                    ));
-                }
-                let (kind, size) = if spec.conversion.is_float() {
-                    (
-                        if spec.size >= 8 {
-                            ScalarKind::Float64
-                        } else {
-                            ScalarKind::Float32
-                        },
-                        spec.size as u32,
-                    )
-                } else if spec.conversion.is_signed() {
-                    (
-                        if spec.size >= 8 {
-                            ScalarKind::Int64
-                        } else {
-                            ScalarKind::Int32
-                        },
-                        spec.size as u32,
-                    )
-                } else {
-                    (
-                        if spec.size >= 8 {
-                            ScalarKind::Uint64
-                        } else {
-                            ScalarKind::Uint32
-                        },
-                        spec.size as u32,
-                    )
-                };
-                arguments.push(FormatArgument {
-                    argument: MessageArgument {
-                        kind,
-                        components: spec.components as u32,
-                    },
-                    size,
-                });
-                index = end;
-            }
-            ParsedSpecifier::Incomplete { .. } => {
-                return Err(Error::MessageFormat(
-                    "format string ends inside a specifier".to_owned(),
-                ));
-            }
-            ParsedSpecifier::Unsupported { .. } => {
-                return Err(Error::MessageFormat(
-                    "unsupported format specifier".to_owned(),
-                ));
-            }
-        }
-    }
-    Ok(arguments)
 }
 
 fn split_arguments(

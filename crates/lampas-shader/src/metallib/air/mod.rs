@@ -3,11 +3,15 @@ pub mod bitwrite;
 mod build;
 mod decode;
 mod edit;
+mod emit;
 mod encode;
 pub mod instrument;
 pub mod interface;
 pub mod ir;
+pub mod mesh;
+pub mod message;
 mod print;
+pub mod tess;
 
 use crate::error::Result;
 

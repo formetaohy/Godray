@@ -76,6 +76,96 @@ impl MessageArgument {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageFormatArgument {
+    pub argument: MessageArgument,
+    pub size: u32,
+}
+
+const MAX_FORMAT_FIELD: usize = 4096;
+
+pub fn parse_format(format: &str) -> Result<Vec<MessageFormatArgument>> {
+    let bytes = format.as_bytes();
+    let mut arguments = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            index += 1;
+            continue;
+        }
+        match printf::parse_specifier(bytes, index, MAX_FORMAT_FIELD) {
+            printf::ParsedSpecifier::Valid {
+                end,
+                spec,
+                exceeded_limit,
+            } => {
+                if exceeded_limit {
+                    return Err(Error::MessageFormat(
+                        "format field is above the supported limit".to_owned(),
+                    ));
+                }
+                if spec.conversion == printf::Conversion::Pointer {
+                    return Err(Error::MessageUnsupported(
+                        "Metal shader messages do not support pointer format specifiers".to_owned(),
+                    ));
+                }
+                let (kind, size) = if spec.conversion.is_float() {
+                    (
+                        if spec.size >= 8 {
+                            ScalarKind::Float64
+                        } else {
+                            ScalarKind::Float32
+                        },
+                        spec.size as u32,
+                    )
+                } else if spec.conversion.is_signed() {
+                    (
+                        if spec.size >= 8 {
+                            ScalarKind::Int64
+                        } else {
+                            ScalarKind::Int32
+                        },
+                        spec.size as u32,
+                    )
+                } else {
+                    (
+                        if spec.size >= 8 {
+                            ScalarKind::Uint64
+                        } else {
+                            ScalarKind::Uint32
+                        },
+                        spec.size as u32,
+                    )
+                };
+                arguments.push(MessageFormatArgument {
+                    argument: MessageArgument {
+                        kind,
+                        components: spec.components as u32,
+                    },
+                    size,
+                });
+                index = end;
+            }
+            printf::ParsedSpecifier::Incomplete { .. } => {
+                return Err(Error::MessageFormat(
+                    "format string ends inside a specifier".to_owned(),
+                ));
+            }
+            printf::ParsedSpecifier::Unsupported { .. } => {
+                return Err(Error::MessageFormat(
+                    "unsupported format specifier".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(arguments)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageSite {
     pub site: u32,

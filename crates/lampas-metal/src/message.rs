@@ -1,6 +1,8 @@
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
 use lampas_shader::message::{MAX_CAPACITY, Message, MessageSite, decode_records};
+use lampas_shader::metallib::air;
+use lampas_shader::metallib::container::{Library, replace_bitcode};
 use lampas_shader::msl::message as msl_message;
 use lampas_shader::trace::TraceStage;
 
@@ -239,6 +241,38 @@ fn event_stages(
     Ok((pipeline, stages))
 }
 
+fn instrument_bitcode(
+    data: &[u8],
+    function: &str,
+    stage: TraceStage,
+    site_base: u32,
+    capacity: u32,
+    reserved: &[u32],
+) -> Result<(Vec<u8>, u32, Vec<MessageSite>), Error> {
+    let library = Library::parse(data)
+        .map_err(|error| Error::Metal(format!("Metal metallib parsing: {error}")))?;
+    let entry = library
+        .functions
+        .iter()
+        .find(|entry| entry.name == function)
+        .ok_or_else(|| {
+            Error::Metal(format!(
+                "Metal metallib has no function {function} for shader messages"
+            ))
+        })?;
+    let bitcode = entry.bitcode.as_ref().ok_or_else(|| {
+        Error::Metal(format!(
+            "Metal metallib function {function} carries no AIR bitcode"
+        ))
+    })?;
+    let instrumented =
+        air::message::instrument_messages(bitcode, function, stage, site_base, capacity, reserved)
+            .map_err(|error| Error::Metal(format!("Metal shader messages: {error}")))?;
+    let updated = replace_bitcode(data, function, &instrumented.bitcode)
+        .map_err(|error| Error::Metal(format!("Metal metallib rewriting: {error}")))?;
+    Ok((updated, instrumented.buffer_index, instrumented.sites))
+}
+
 pub fn plan(
     capture: &Capture,
     frame: u32,
@@ -267,38 +301,53 @@ pub fn plan(
             kind: "library",
             id: function.library.raw(),
         })?;
-    if !library.source {
-        return Err(metal(format!(
-            "Metal shader messages require function {} to come from a captured MSL source library; library {} stores a metallib",
-            function_id.raw(),
-            function.library.raw()
-        )));
-    }
-    let source = std::str::from_utf8(&library.data)
-        .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
-    let options = crate::msl_compile_options(library);
-    let instrumented = msl_message::instrument(
-        source,
-        &msl_message::Config {
-            function: function.name.clone(),
+    if library.source {
+        let source = std::str::from_utf8(&library.data)
+            .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
+        let options = crate::msl_compile_options(library);
+        let instrumented = msl_message::instrument(
+            source,
+            &msl_message::Config {
+                function: function.name.clone(),
+                stage,
+                site_base,
+                capacity,
+                reserved_buffers: reserved.into_iter().collect(),
+            },
+            &options,
+        )
+        .map_err(|error| metal(format!("Metal shader messages: {error}")))?;
+        return Ok(StagePlan {
+            pipeline,
+            shader: function_id,
             stage,
-            site_base,
+            event,
             capacity,
-            reserved_buffers: reserved.into_iter().collect(),
-        },
-        &options,
-    )
-    .map_err(|error| metal(format!("Metal shader messages: {error}")))?;
+            sites: instrumented.sites,
+            buffer_index: instrumented.buffer_index,
+            instrumented: InstrumentedShader::Source(instrumented.source),
+            indirect,
+        });
+    }
+    let reserved: Vec<u32> = reserved.into_iter().collect();
+    let (metallib, buffer_index, sites) = instrument_bitcode(
+        &library.data,
+        &function.name,
+        stage,
+        site_base,
+        capacity,
+        &reserved,
+    )?;
     Ok(StagePlan {
         pipeline,
         shader: function_id,
         stage,
         event,
         capacity,
-        sites: instrumented.sites,
-        buffer_index: instrumented.buffer_index,
-        instrumented: InstrumentedShader::Source(instrumented.source),
+        sites,
+        buffer_index,
+        instrumented: InstrumentedShader::Metallib(metallib),
         indirect,
     })
 }

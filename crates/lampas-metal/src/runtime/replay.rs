@@ -3246,17 +3246,37 @@ impl Replay {
                 plan.pipeline.raw()
             ))
         })?;
-        let options = probe_compile_options(capture, mesh_function_id, false, &plan.source)?;
-        let source = NSString::from_str(&plan.source);
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source, options.as_deref())
-            .map_err(|error| {
-                metal(format!(
-                    "Metal mesh shader capture compilation failed: {}",
-                    ns_error(&error)
-                ))
-            })?;
+        let library = match &plan.instrumented {
+            crate::InstrumentedShader::Source(source_text) => {
+                let options = probe_compile_options(capture, mesh_function_id, false, source_text)?;
+                let source = NSString::from_str(source_text);
+                self.device
+                    .newLibraryWithSource_options_error(&source, options.as_deref())
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal mesh shader capture compilation failed: {}",
+                            ns_error(&error)
+                        ))
+                    })?
+            }
+            crate::InstrumentedShader::Metallib(data) => {
+                let path = temp_path();
+                std::fs::write(&path, data)?;
+                let path_text = path
+                    .to_str()
+                    .ok_or_else(|| metal("Metal instrumented library path is not UTF-8"))?;
+                let path_ns = NSString::from_str(path_text);
+                let url = NSURL::fileURLWithPath(&path_ns);
+                let result = self.device.newLibraryWithURL_error(&url);
+                let _ = std::fs::remove_file(&path);
+                result.map_err(|error| {
+                    metal(format!(
+                        "Metal mesh shader capture library load failed: {}",
+                        ns_error(&error)
+                    ))
+                })?
+            }
+        };
         let captured_mesh = capture.functions.get(&mesh_function_id).ok_or_else(|| {
             metal(format!(
                 "Metal mesh shader capture pipeline {} has no captured mesh function",
@@ -3464,22 +3484,38 @@ impl Replay {
                 plan.pipeline.raw()
             )));
         };
-        let options = probe_compile_options(
-            capture,
-            vertex.vertex_function,
-            false,
-            &plan.instrumented.source,
-        )?;
-        let source = NSString::from_str(&plan.instrumented.source);
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source, options.as_deref())
-            .map_err(|error| {
-                metal(format!(
-                    "Metal tessellation capture compilation failed: {}",
-                    ns_error(&error)
-                ))
-            })?;
+        let library = match &plan.shader {
+            crate::InstrumentedShader::Source(source_text) => {
+                let options =
+                    probe_compile_options(capture, vertex.vertex_function, false, source_text)?;
+                let source = NSString::from_str(source_text);
+                self.device
+                    .newLibraryWithSource_options_error(&source, options.as_deref())
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal tessellation capture compilation failed: {}",
+                            ns_error(&error)
+                        ))
+                    })?
+            }
+            crate::InstrumentedShader::Metallib(data) => {
+                let path = temp_path();
+                std::fs::write(&path, data)?;
+                let path_text = path
+                    .to_str()
+                    .ok_or_else(|| metal("Metal instrumented library path is not UTF-8"))?;
+                let path_ns = NSString::from_str(path_text);
+                let url = NSURL::fileURLWithPath(&path_ns);
+                let result = self.device.newLibraryWithURL_error(&url);
+                let _ = std::fs::remove_file(&path);
+                result.map_err(|error| {
+                    metal(format!(
+                        "Metal tessellation capture library load failed: {}",
+                        ns_error(&error)
+                    ))
+                })?
+            }
+        };
         let captured = capture
             .functions
             .get(&vertex.vertex_function)
@@ -3529,7 +3565,7 @@ impl Replay {
         *self.mesh_mirror.borrow_mut() = Some(MeshMirrorState {
             event: plan.event,
             pipeline: plan.pipeline,
-            buffer_index: plan.instrumented.buffer_index as usize,
+            buffer_index: plan.buffer_index as usize,
             buffer,
             library,
             function,
@@ -3738,7 +3774,8 @@ impl Replay {
         let capacity = usize::try_from(plan.capacity)
             .map_err(|_| metal("Metal shader messages capacity exceeds addressable memory"))?;
         let length = capacity
-            .checked_mul(MESSAGE_RECORD_BYTES as usize)
+            .checked_add(1)
+            .and_then(|slots| slots.checked_mul(MESSAGE_RECORD_BYTES as usize))
             .and_then(|bytes| bytes.checked_add(MESSAGE_HEADER_BYTES as usize))
             .ok_or_else(|| metal("Metal shader messages buffer size overflows address space"))?;
         self.prepare_probe(

@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
-use lampas_shader::msltess::{TessInstrumentSpec, TessInstrumented};
+use lampas_shader::metallib::container::{Library, replace_bitcode};
+use lampas_shader::msltess::{TessInstrumentSpec, TessOutput};
 
+use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
 use crate::probe::{
     IndirectTracePlan, indirect_slot_range, resource_inherit_buffers, resource_inherit_pipeline,
@@ -25,7 +27,9 @@ pub struct TessExtraction {
 pub struct TessPlan {
     pub event: u32,
     pub pipeline: ObjectId,
-    pub instrumented: TessInstrumented,
+    pub shader: InstrumentedShader,
+    pub output: TessOutput,
+    pub buffer_index: u32,
     pub buffer_bytes: u64,
     pub patch_control_points: u32,
     pub patch_start: u32,
@@ -401,48 +405,95 @@ pub fn plan_tess_capture(capture: &Capture, frame: u32, event: u32) -> Result<Te
             kind: "library",
             id: entry.library.raw(),
         })?;
-    if !library.source {
-        return Err(metal(format!(
-            "Metal function {} is compiled from a metallib without embedded source; tessellation capture cannot instrument it",
-            entry.name
-        )));
-    }
-    let source = std::str::from_utf8(&library.data)
-        .map_err(|_| metal("Metal tessellation capture shader source is not valid UTF-8"))?;
     let mut reserved_buffers = BTreeSet::new();
     if let Some(descriptor) = &vertex.vertex_descriptor {
         for attribute in descriptor.attributes.iter().flatten() {
             reserved_buffers.insert(attribute.buffer_index);
         }
     }
-    let options = crate::msl_compile_options(library);
-    let instrumented = lampas_shader::msltess::instrument_tess_output(
-        source,
-        &entry.name,
-        &reserved_buffers.into_iter().collect::<Vec<_>>(),
-        &TessInstrumentSpec {
-            max_records: MAX_TESS_RECORDS,
-            patch_start: draw.patch_start,
-            patch_count: draw.patch_count,
-            control_points: draw.control_points,
-            base_instance: draw.base_instance,
-        },
-        &options,
-    )
-    .map_err(|error| {
-        metal(format!(
-            "Metal tessellation capture instrumentation: {error}"
-        ))
-    })?;
+    let reserved = reserved_buffers.into_iter().collect::<Vec<_>>();
+    let spec = TessInstrumentSpec {
+        max_records: MAX_TESS_RECORDS,
+        patch_start: draw.patch_start,
+        patch_count: draw.patch_count,
+        control_points: draw.control_points,
+        base_instance: draw.base_instance,
+    };
+    let (shader, output, buffer_index) = if library.source {
+        let source = std::str::from_utf8(&library.data)
+            .map_err(|_| metal("Metal tessellation capture shader source is not valid UTF-8"))?;
+        let options = crate::msl_compile_options(library);
+        let instrumented = lampas_shader::msltess::instrument_tess_output(
+            source,
+            &entry.name,
+            &reserved,
+            &spec,
+            &options,
+        )
+        .map_err(|error| {
+            metal(format!(
+                "Metal tessellation capture instrumentation: {error}"
+            ))
+        })?;
+        (
+            InstrumentedShader::Source(instrumented.source),
+            instrumented.output,
+            instrumented.buffer_index,
+        )
+    } else {
+        let parsed = Library::parse(&library.data)
+            .map_err(|error| metal(format!("Metal metallib parsing: {error}")))?;
+        let function = parsed
+            .functions
+            .iter()
+            .find(|function| function.name == entry.name)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal metallib has no function {} for tessellation capture",
+                    entry.name
+                ))
+            })?;
+        let bitcode = function.bitcode.as_deref().ok_or_else(|| {
+            metal(format!(
+                "Metal metallib function {} carries no AIR bitcode for tessellation capture",
+                entry.name
+            ))
+        })?;
+        let instrumented = lampas_shader::metallib::air::tess::instrument_tess_output(
+            bitcode,
+            &entry.name,
+            &reserved,
+            &spec,
+        )
+        .map_err(|error| {
+            metal(format!(
+                "Metal tessellation capture instrumentation: {error}"
+            ))
+        })?;
+        let updated = replace_bitcode(&library.data, &entry.name, &instrumented.bitcode)
+            .map_err(|error| metal(format!("Metal metallib rewriting: {error}")))?;
+        (
+            InstrumentedShader::Metallib(updated),
+            instrumented.output,
+            instrumented.buffer_index,
+        )
+    };
     let records_bytes = MAX_TESS_RECORDS
-        .checked_mul(u64::from(instrumented.output.stride.max(16)))
+        .checked_add(1)
+        .and_then(|records| records.checked_mul(u64::from(output.stride.max(16))))
         .ok_or_else(|| metal("Metal tessellation capture record stride overflows"))?;
     let mut buffer_end = u64::from(lampas_shader::msltess::POSTTES_COUNTER_BYTES)
         .checked_add(records_bytes)
         .ok_or_else(|| metal("Metal tessellation capture buffer size overflows address space"))?;
-    if let Some(cage) = &instrumented.output.cage {
+    if let Some(cage) = &output.cage {
         let cage_end = u64::from(cage.base_offset)
-            .checked_add(u64::from(cage.patch_stride) * u64::from(cage.capacity))
+            .checked_add(
+                u64::from(cage.patch_stride)
+                    .checked_mul(u64::from(cage.capacity).saturating_add(1))
+                    .ok_or_else(|| {
+                        metal("Metal tessellation capture cage buffer size overflows")
+                    })?,
+            )
             .ok_or_else(|| metal("Metal tessellation capture cage buffer size overflows"))?;
         buffer_end = buffer_end.max(cage_end);
     }
@@ -452,7 +503,9 @@ pub fn plan_tess_capture(capture: &Capture, frame: u32, event: u32) -> Result<Te
     Ok(TessPlan {
         event,
         pipeline,
-        instrumented,
+        shader,
+        output,
+        buffer_index,
         buffer_bytes,
         patch_control_points: draw.control_points,
         patch_start: draw.patch_start,

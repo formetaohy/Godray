@@ -265,7 +265,12 @@ fn plans_indirect_patch_draw_capture() {
     assert_eq!((indirect.start, indirect.count), (0, 2));
     assert!(!indirect.inherit_pipeline_state);
     assert!(!indirect.inherit_buffers);
-    assert!(plan.instrumented.source.contains("__lampas_tess_buf"));
+    assert!(
+        plan.shader
+            .source()
+            .expect("source")
+            .contains("__lampas_tess_buf")
+    );
 }
 
 #[test]
@@ -279,14 +284,15 @@ fn plans_buffer_read_patch_control_point_cage() {
         3,
     );
     let plan = tess::plan_tess_capture(&capture, 1, 1).expect("plan");
-    let cage = plan.instrumented.output.cage.as_ref().expect("cage");
+    let cage = plan.output.cage.as_ref().expect("cage");
     assert_eq!(cage.control_points, 3);
     assert!(
-        plan.instrumented
-            .source
+        plan.shader
+            .source()
+            .expect("source")
             .contains("control_points[metal::ulong(__lampas_tess_patch) * 3ul + 2u].z"),
         "{}",
-        plan.instrumented.source
+        plan.shader.source().expect("source")
     );
 }
 
@@ -320,8 +326,9 @@ fn merges_indirect_range_with_multiple_patch_draws() {
     assert_eq!(indirect.buffer, id(10));
     assert_eq!((indirect.start, indirect.count), (0, 2));
     assert!(
-        plan.instrumented
-            .source
+        plan.shader
+            .source()
+            .expect("source")
             .contains("__lampas_tess_patch < 2u")
     );
 }

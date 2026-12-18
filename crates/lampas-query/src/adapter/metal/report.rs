@@ -1458,7 +1458,7 @@ fn export_tess_obj_text(
     use std::fmt::Write as _;
     let extraction = lampas_metal::tess_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("tessellation capture: {error}")))?;
-    let output = &extraction.plan.instrumented.output;
+    let output = &extraction.plan.output;
     let record_count;
     let export = if cage {
         if instance != 0 {
@@ -1608,7 +1608,7 @@ pub fn geometry_text(
         use std::fmt::Write as _;
         let extraction = lampas_metal::tess_capture(capture, frame, event)
             .map_err(|error| metal_error(format!("tessellation capture: {error}")))?;
-        let output = &extraction.plan.instrumented.output;
+        let output = &extraction.plan.output;
         let records = lampas_shader::msltess::decode_tess_records(output, &extraction.bytes);
         let patches: std::collections::BTreeSet<u32> =
             records.iter().map(|record| record.patch).collect();

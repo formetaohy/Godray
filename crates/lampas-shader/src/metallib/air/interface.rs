@@ -40,6 +40,13 @@ pub struct OutputDescriptor {
     pub location_index: Option<u32>,
     pub location_count: Option<u32>,
     pub render_target: Option<u32>,
+    pub data_index: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchInfo {
+    pub domain: String,
+    pub control_points: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +100,7 @@ pub struct EntryPoint {
     pub stage: ShaderStage,
     pub outputs: Vec<OutputDescriptor>,
     pub arguments: Vec<ArgumentDescriptor>,
+    pub patch: Option<PatchInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -174,6 +182,7 @@ pub fn parse(module: &Module) -> Interface {
             };
             let outputs = parse_outputs(module, entry[1]);
             let arguments = parse_arguments(module, entry[2]);
+            let patch = parse_patch(module, &entry[3..]);
             interface.entries.push(EntryPoint {
                 function,
                 function_value,
@@ -181,10 +190,58 @@ pub fn parse(module: &Module) -> Interface {
                 stage,
                 outputs,
                 arguments,
+                patch,
             });
         }
     }
     interface
+}
+
+fn parse_patch(module: &Module, extra: &[MdRef]) -> Option<PatchInfo> {
+    let mut domain = None;
+    let mut control_points = 0;
+    for reference in extra {
+        let Some(MetadataItem::Node { operands, .. }) = module.metadata.resolve(*reference) else {
+            continue;
+        };
+        let mut index = 0usize;
+        while index < operands.len() {
+            let Some(tag) = md_string(module, operands[index]) else {
+                index += 1;
+                continue;
+            };
+            match tag {
+                "air.patch" => {
+                    if let Some(value) = operands
+                        .get(index + 1)
+                        .and_then(|value| md_string(module, *value))
+                    {
+                        domain = Some(value.to_owned());
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                "air.patch_control_point" => {
+                    if let Some(value) = operands
+                        .get(index + 1)
+                        .and_then(|value| md_integer(module, *value))
+                        .and_then(|value| u32::try_from(value).ok())
+                    {
+                        control_points = value;
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+    }
+    Some(PatchInfo {
+        domain: domain?,
+        control_points,
+    })
 }
 
 fn named_node<'a>(module: &'a Module, name: &str) -> Option<&'a [MdRef]> {
@@ -249,6 +306,7 @@ fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescri
     let mut location_index = None;
     let mut location_count = None;
     let mut render_target = None;
+    let mut data_index = None;
     let mut index = 0usize;
     while index < fields.len() {
         let reference = fields[index];
@@ -263,6 +321,14 @@ fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescri
                     .and_then(|value| md_integer(module, *value))
             {
                 render_target = u32::try_from(value).ok();
+            }
+            if matches!(text, "air.mesh_vertex_data" | "air.mesh_primitive_data")
+                && let Some(value) = fields
+                    .get(index)
+                    .and_then(|value| md_integer(module, *value))
+            {
+                data_index = u32::try_from(value).ok();
+                index += 1;
             }
             continue;
         }
@@ -316,6 +382,7 @@ fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescri
         location_index,
         location_count,
         render_target,
+        data_index,
     })
 }
 

@@ -77,15 +77,44 @@ impl Code {
         )
     }
 
+    pub fn load_aligned(&mut self, result_ty: u32, pointer: u32, alignment: u64) -> u32 {
+        self.add(
+            Instruction::Load {
+                result_ty,
+                pointer,
+                alignment,
+                volatile: false,
+                ordering: 0,
+                syncscope: 0,
+            },
+            Some(result_ty),
+        )
+    }
+
     pub fn store(&mut self, value: u32, pointer: u32) {
+        self.store_aligned(value, pointer, 3);
+    }
+
+    pub fn store_aligned(&mut self, value: u32, pointer: u32, alignment: u64) {
         self.void(Instruction::Store {
             value,
             pointer,
-            alignment: 3,
+            alignment,
             volatile: false,
             ordering: 0,
             syncscope: 0,
         });
+    }
+
+    pub fn extract_value(&mut self, aggregate: u32, indices: &[u64], result_ty: u32) -> u32 {
+        self.add(
+            Instruction::ExtractValue {
+                aggregate,
+                indices: indices.to_vec(),
+                result_ty,
+            },
+            Some(result_ty),
+        )
     }
 
     pub fn binop(&mut self, kind: BinopKind, result_ty: u32, lhs: u32, rhs: u32) -> u32 {

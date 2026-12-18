@@ -323,7 +323,7 @@ fn plan_rejects_metallib_and_bad_events() {
     capture.libraries.get_mut(&id(1)).unwrap().data = b"metallib".to_vec();
     assert!(matches!(
         message::plan(&capture, 1, 5, TraceStage::Vertex, 0, 8),
-        Err(metal_file::Error::Metal(message)) if message.contains("captured MSL source library")
+        Err(metal_file::Error::Metal(message)) if message.contains("metallib parsing")
     ));
     let capture = load(&dir, "valid.lcap", MSL);
     assert!(matches!(
