@@ -96,19 +96,18 @@ pub(super) fn staging_desc(desc: &md::ResourceDesc) -> (&'static str, md::Resour
     }
 }
 
-unsafe fn create_staging(
+unsafe fn create_resource(
     device: &ID3D11Device,
     desc: &md::ResourceDesc,
 ) -> Result<ID3D11Resource, String> {
-    let (kind, staging) = staging_desc(desc);
-    match &staging.kind {
+    match &desc.kind {
         md::ResourceKind::Buffer(buffer) => {
             let windows_desc = buffer_desc_to_windows(buffer);
             let mut resource: Option<ID3D11Buffer> = None;
             unsafe {
                 device
                     .CreateBuffer(&windows_desc, None, Some(&mut resource))
-                    .map_err(|error| format!("CreateBuffer staging failed: {error}"))?;
+                    .map_err(|error| format!("CreateBuffer failed: {error}"))?;
             }
             let resource = resource.ok_or_else(|| "CreateBuffer returned no buffer".to_owned())?;
             Ok(ID3D11Resource::from(resource))
@@ -119,7 +118,7 @@ unsafe fn create_staging(
             unsafe {
                 device
                     .CreateTexture1D(&windows_desc, None, Some(&mut resource))
-                    .map_err(|error| format!("CreateTexture1D {kind} staging failed: {error}"))?;
+                    .map_err(|error| format!("CreateTexture1D failed: {error}"))?;
             }
             let resource =
                 resource.ok_or_else(|| "CreateTexture1D returned no texture".to_owned())?;
@@ -131,7 +130,7 @@ unsafe fn create_staging(
             unsafe {
                 device
                     .CreateTexture2D(&windows_desc, None, Some(&mut resource))
-                    .map_err(|error| format!("CreateTexture2D {kind} staging failed: {error}"))?;
+                    .map_err(|error| format!("CreateTexture2D failed: {error}"))?;
             }
             let resource =
                 resource.ok_or_else(|| "CreateTexture2D returned no texture".to_owned())?;
@@ -143,13 +142,21 @@ unsafe fn create_staging(
             unsafe {
                 device
                     .CreateTexture3D(&windows_desc, None, Some(&mut resource))
-                    .map_err(|error| format!("CreateTexture3D {kind} staging failed: {error}"))?;
+                    .map_err(|error| format!("CreateTexture3D failed: {error}"))?;
             }
             let resource =
                 resource.ok_or_else(|| "CreateTexture3D returned no texture".to_owned())?;
             Ok(ID3D11Resource::from(resource))
         }
     }
+}
+
+unsafe fn create_staging(
+    device: &ID3D11Device,
+    desc: &md::ResourceDesc,
+) -> Result<ID3D11Resource, String> {
+    let (_, staging) = staging_desc(desc);
+    unsafe { create_resource(device, &staging) }
 }
 
 pub(super) fn content_readable(desc: &md::ResourceDesc) -> bool {
@@ -188,10 +195,11 @@ pub(super) unsafe fn read_contents_keyed(
     resource: *mut c_void,
     desc: &md::ResourceDesc,
     key: u64,
+    held: bool,
 ) -> Result<Vec<u8>, String> {
     let has_keyed_mutex =
         resource_misc_flags(desc) & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32 != 0;
-    let mutex = if has_keyed_mutex {
+    let mutex = if has_keyed_mutex && !held {
         query_keyed_mutex(resource)
     } else {
         None
@@ -480,6 +488,27 @@ pub(super) unsafe fn write_contents(
     desc: &md::ResourceDesc,
     data: &[u8],
 ) -> Result<(), String> {
+    let (usage, cpu_access_flags) = usage_of(&desc.kind);
+    if usage == D3D11_USAGE_STAGING.0 as u32
+        && cpu_access_flags & D3D11_CPU_ACCESS_WRITE.0 as u32 == 0
+    {
+        let mut source_desc = desc.clone();
+        set_usage(&mut source_desc.kind, D3D11_USAGE_DEFAULT.0 as u32);
+        let source = unsafe { create_resource(device, &source_desc)? };
+        unsafe {
+            write_contents(
+                device,
+                context,
+                Interface::as_raw(&source),
+                &source_desc,
+                data,
+            )?
+        };
+        let destination = unsafe { resource_view(resource) };
+        let source_view = unsafe { resource_view(Interface::as_raw(&source)) };
+        unsafe { context.CopyResource(&*destination, &*source_view) };
+        return Ok(());
+    }
     if let md::ResourceKind::Texture2D(texture) = &desc.kind
         && texture.sample_count > 1
     {
@@ -626,6 +655,31 @@ fn usage_of(kind: &md::ResourceKind) -> (u32, u32) {
         md::ResourceKind::Texture1D(texture) => (texture.usage, texture.cpu_access_flags),
         md::ResourceKind::Texture2D(texture) => (texture.usage, texture.cpu_access_flags),
         md::ResourceKind::Texture3D(texture) => (texture.usage, texture.cpu_access_flags),
+    }
+}
+
+fn set_usage(kind: &mut md::ResourceKind, usage: u32) {
+    match kind {
+        md::ResourceKind::Buffer(buffer) => {
+            buffer.usage = usage;
+            buffer.cpu_access_flags = 0;
+            buffer.misc_flags = 0;
+        }
+        md::ResourceKind::Texture1D(texture) => {
+            texture.usage = usage;
+            texture.cpu_access_flags = 0;
+            texture.misc_flags = 0;
+        }
+        md::ResourceKind::Texture2D(texture) => {
+            texture.usage = usage;
+            texture.cpu_access_flags = 0;
+            texture.misc_flags = 0;
+        }
+        md::ResourceKind::Texture3D(texture) => {
+            texture.usage = usage;
+            texture.cpu_access_flags = 0;
+            texture.misc_flags = 0;
+        }
     }
 }
 

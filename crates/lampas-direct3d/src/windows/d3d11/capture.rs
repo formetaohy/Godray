@@ -315,6 +315,7 @@ struct State {
     shared_handles: BTreeMap<(u8, usize), SharedTarget>,
     shared_names: BTreeMap<(u8, Vec<u16>), SharedTarget>,
     keyed_mutex_keys: BTreeMap<u32, u64>,
+    keyed_mutex_held: BTreeSet<u32>,
     decoder_buffers: BTreeMap<(u32, i32), (usize, u32)>,
     released_decoder_buffers: BTreeMap<(u32, i32), Vec<u8>>,
     stacks: BTreeMap<CallStack, u32>,
@@ -338,6 +339,10 @@ impl State {
 
     fn keyed_mutex_key(&self, resource: u32) -> u64 {
         self.keyed_mutex_keys.get(&resource).copied().unwrap_or(0)
+    }
+
+    fn keyed_mutex_acquired(&self, resource: u32) -> bool {
+        self.keyed_mutex_held.contains(&resource)
     }
 }
 
@@ -421,6 +426,7 @@ pub(crate) fn attach() -> Result<(), String> {
         shared_handles: BTreeMap::new(),
         shared_names: BTreeMap::new(),
         keyed_mutex_keys: BTreeMap::new(),
+        keyed_mutex_held: BTreeSet::new(),
         decoder_buffers: BTreeMap::new(),
         released_decoder_buffers: BTreeMap::new(),
         stacks: BTreeMap::new(),
@@ -459,6 +465,7 @@ pub(crate) unsafe extern "system" fn create_device_hook(
         *mut D3D_FEATURE_LEVEL,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
+    let adapter = crate::windows::capture::unwrap_capture_pointer(adapter);
     let result = unsafe {
         original(
             adapter,
@@ -535,6 +542,7 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
         *mut D3D_FEATURE_LEVEL,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
+    let adapter = crate::windows::capture::unwrap_capture_pointer(adapter);
     let result = unsafe {
         original(
             adapter,
@@ -639,6 +647,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.shared_handles.clear();
     guard.shared_names.clear();
     guard.keyed_mutex_keys.clear();
+    guard.keyed_mutex_held.clear();
     guard.decoder_buffers.clear();
     guard.released_decoder_buffers.clear();
 }
@@ -1282,6 +1291,15 @@ unsafe extern "system" fn wrapper_query_interface(
     }
     let wrapper = unsafe { wrapper_from(this) };
     let iid = unsafe { &*riid };
+    if wrapper.kind == Kind::Device && crate::windows::capture::is_dxgi_device_iid(iid) {
+        let raw = unsafe { raw_query_interface_object(wrapper.inner, iid) };
+        let Some(raw) = raw else {
+            return HRESULT(-2147467262);
+        };
+        let wrapped = unsafe { crate::windows::capture::wrap_dxgi_device_raw(raw) };
+        unsafe { *output = wrapped };
+        return HRESULT(0);
+    }
     if wrapper.interfaces.contains(iid) {
         wrapper.refs.fetch_add(1, Ordering::AcqRel);
         unsafe { *output = this };
@@ -1532,6 +1550,7 @@ unsafe extern "system" fn dxgi_keyed_mutex_acquire(
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIKeyedMutex_Vtbl) };
     let result = unsafe { (vtable.AcquireSync)(wrapper.inner, key, milliseconds) };
     if result.0 >= 0 {
+        state().keyed_mutex_held.insert(wrapper.object_id);
         append_active_command(md::Command::AcquireKeyedMutex {
             resource: ObjectId::from_raw(wrapper.object_id),
             key,
@@ -1546,7 +1565,10 @@ unsafe extern "system" fn dxgi_keyed_mutex_release(this: *mut c_void, key: u64) 
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIKeyedMutex_Vtbl) };
     let result = unsafe { (vtable.ReleaseSync)(wrapper.inner, key) };
     if result.0 >= 0 {
-        state().keyed_mutex_keys.insert(wrapper.object_id, key);
+        let mut guard = state();
+        guard.keyed_mutex_keys.insert(wrapper.object_id, key);
+        guard.keyed_mutex_held.remove(&wrapper.object_id);
+        drop(guard);
         append_active_command(md::Command::ReleaseKeyedMutex {
             resource: ObjectId::from_raw(wrapper.object_id),
             key,
@@ -5563,14 +5585,10 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         .collect();
     let mut start = BTreeMap::new();
     for (id, inner, desc) in resources {
+        let key = guard.keyed_mutex_key(id);
+        let held = guard.keyed_mutex_acquired(id);
         let data = unsafe {
-            content::read_contents_keyed(
-                &device,
-                &context,
-                inner as *mut c_void,
-                &desc,
-                guard.keyed_mutex_key(id),
-            )
+            content::read_contents_keyed(&device, &context, inner as *mut c_void, &desc, key, held)
         }
         .map_err(|message| {
             format!("Direct3D 11 capture could not read resource {id} start content: {message}")
@@ -5605,14 +5623,10 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
         .collect();
     let mut end = BTreeMap::new();
     for (id, inner, desc) in &resources {
+        let key = guard.keyed_mutex_key(*id);
+        let held = guard.keyed_mutex_acquired(*id);
         let data = unsafe {
-            content::read_contents_keyed(
-                &device,
-                &context,
-                *inner as *mut c_void,
-                desc,
-                guard.keyed_mutex_key(*id),
-            )
+            content::read_contents_keyed(&device, &context, *inner as *mut c_void, desc, key, held)
         }
         .map_err(|message| {
             format!("Direct3D 11 capture could not read resource {id} end content: {message}")

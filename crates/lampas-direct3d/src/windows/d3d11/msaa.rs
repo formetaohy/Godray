@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use windows::core::{BOOL, Interface};
 
 use crate::layout::msaa_slice_base;
-use crate::windows::multisample::{ColorPath, MsaaKind, MsaaPlan};
+use crate::windows::multisample::{ColorPath, MsaaKind, MsaaPlan, RESTORE_BUFFER_PADDING};
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.dxbc"));
 const EXTRACT_COLOR_F4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/extract_color_f4.dxbc"));
@@ -666,6 +666,13 @@ pub(super) fn write_contents(
     if total == 0 {
         return Ok(());
     }
+    let padded_total = layout
+        .total_bytes
+        .checked_add(RESTORE_BUFFER_PADDING)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| "Direct3D 11 multisampled restore buffer exceeds 4 GiB".to_owned())?;
+    let mut upload_bytes = vec![0u8; padded_total as usize];
+    upload_bytes[..data.len()].copy_from_slice(data);
     let resource = ManuallyDrop::new(unsafe { ID3D11Resource::from_raw(resource_raw) });
     let mut deferred: Option<ID3D11DeviceContext> = None;
     unsafe { device.CreateDeferredContext(0, Some(&mut deferred)) }
@@ -674,13 +681,13 @@ pub(super) fn write_contents(
         deferred.ok_or_else(|| "CreateDeferredContext returned no context".to_owned())?;
     let upload = create_buffer(
         device,
-        total,
+        padded_total,
         D3D11_USAGE_DEFAULT,
         BIND_SHADER_RESOURCE,
         0,
         BUFFER_ALLOW_RAW_VIEWS,
         0,
-        Some(data),
+        Some(&upload_bytes),
     )?;
     let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(39),
@@ -688,7 +695,7 @@ pub(super) fn write_contents(
         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
             BufferEx: D3D11_BUFFEREX_SRV {
                 FirstElement: 0,
-                NumElements: total / 4,
+                NumElements: padded_total / 4,
                 Flags: D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32,
             },
         },

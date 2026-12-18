@@ -4,16 +4,20 @@ use std::sync::atomic::Ordering;
 
 use lampas_core::ObjectId;
 use lampas_model::direct3d as md;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE, DXGI_FORMAT};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FULLSCREEN_DESC, IDXGIDeviceSubObject, IDXGIFactory,
-    IDXGIFactory_Vtbl, IDXGIFactory1, IDXGIFactory2, IDXGIFactory2_Vtbl, IDXGIFactory3,
-    IDXGIFactory4, IDXGIFactory5, IDXGIFactory6, IDXGIFactory7, IDXGIFactory7_Vtbl, IDXGIObject,
-    IDXGISwapChain, IDXGISwapChain_Vtbl, IDXGISwapChain1, IDXGISwapChain1_Vtbl, IDXGISwapChain2,
-    IDXGISwapChain3, IDXGISwapChain3_Vtbl, IDXGISwapChain4, IDXGISwapChain4_Vtbl,
+    DXGI_GPU_PREFERENCE, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FULLSCREEN_DESC, IDXGIAdapter,
+    IDXGIAdapter_Vtbl, IDXGIAdapter1, IDXGIAdapter2, IDXGIAdapter3, IDXGIAdapter4,
+    IDXGIAdapter4_Vtbl, IDXGIDevice, IDXGIDevice_Vtbl, IDXGIDevice1, IDXGIDevice2, IDXGIDevice3,
+    IDXGIDevice4, IDXGIDevice4_Vtbl, IDXGIDeviceSubObject, IDXGIFactory, IDXGIFactory_Vtbl,
+    IDXGIFactory1, IDXGIFactory1_Vtbl, IDXGIFactory2, IDXGIFactory2_Vtbl, IDXGIFactory3,
+    IDXGIFactory4, IDXGIFactory4_Vtbl, IDXGIFactory5, IDXGIFactory6, IDXGIFactory6_Vtbl,
+    IDXGIFactory7, IDXGIFactory7_Vtbl, IDXGIObject, IDXGIObject_Vtbl, IDXGISwapChain,
+    IDXGISwapChain_Vtbl, IDXGISwapChain1, IDXGISwapChain1_Vtbl, IDXGISwapChain2, IDXGISwapChain3,
+    IDXGISwapChain3_Vtbl, IDXGISwapChain4, IDXGISwapChain4_Vtbl,
 };
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -62,6 +66,39 @@ pub(super) fn swapchain_candidates() -> Vec<GUID> {
     ]
 }
 
+pub(super) fn device_candidates() -> Vec<GUID> {
+    vec![
+        IDXGIObject::IID,
+        IDXGIDevice::IID,
+        IDXGIDevice1::IID,
+        IDXGIDevice2::IID,
+        IDXGIDevice3::IID,
+        IDXGIDevice4::IID,
+    ]
+}
+
+pub(super) fn is_device_iid(iid: &GUID) -> bool {
+    [
+        IDXGIDevice::IID,
+        IDXGIDevice1::IID,
+        IDXGIDevice2::IID,
+        IDXGIDevice3::IID,
+        IDXGIDevice4::IID,
+    ]
+    .contains(iid)
+}
+
+pub(super) fn adapter_candidates() -> Vec<GUID> {
+    vec![
+        IDXGIObject::IID,
+        IDXGIAdapter::IID,
+        IDXGIAdapter1::IID,
+        IDXGIAdapter2::IID,
+        IDXGIAdapter3::IID,
+        IDXGIAdapter4::IID,
+    ]
+}
+
 fn swapchain_table_length() -> usize {
     std::mem::size_of::<IDXGISwapChain4_Vtbl>() / 8
 }
@@ -100,14 +137,181 @@ unsafe fn original_factory_2()
 unsafe fn wrap_factory(raw: *mut c_void) -> *mut c_void {
     let slots = factory_table_length();
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(IDXGIFactory_Vtbl, EnumAdapters) / 8] =
+        factory_enum_adapters as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory1_Vtbl, EnumAdapters1) / 8] =
+        factory_enum_adapters1 as *const () as usize;
     table[std::mem::offset_of!(IDXGIFactory_Vtbl, CreateSwapChain) / 8] =
         factory_create_swap_chain as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory_Vtbl, CreateSoftwareAdapter) / 8] =
+        factory_create_software_adapter as *const () as usize;
     table[std::mem::offset_of!(IDXGIFactory2_Vtbl, CreateSwapChainForHwnd) / 8] =
         factory_create_swap_chain_for_hwnd as *const () as usize;
     table[std::mem::offset_of!(IDXGIFactory2_Vtbl, CreateSwapChainForComposition) / 8] =
         factory_create_swap_chain_for_composition as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory4_Vtbl, EnumAdapterByLuid) / 8] =
+        factory_enum_adapter_by_luid as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory4_Vtbl, EnumWarpAdapter) / 8] =
+        factory_enum_warp_adapter as *const () as usize;
+    table[std::mem::offset_of!(IDXGIFactory6_Vtbl, EnumAdapterByGpuPreference) / 8] =
+        factory_enum_adapter_by_gpu_preference as *const () as usize;
     set_common(&mut table);
     unsafe { wrap_object(raw, Kind::Factory, 0, table) }
+}
+
+fn dxgi_device_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<IDXGIDevice4_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(IDXGIObject_Vtbl, GetParent) / 8] =
+        device_get_parent as *const () as usize;
+    table[std::mem::offset_of!(IDXGIDevice_Vtbl, GetAdapter) / 8] =
+        device_get_adapter as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+fn dxgi_adapter_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<IDXGIAdapter4_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(IDXGIObject_Vtbl, GetParent) / 8] =
+        adapter_get_parent as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+pub(super) unsafe fn wrap_dxgi_device(raw: *mut c_void) -> *mut c_void {
+    let table = dxgi_device_table();
+    unsafe { wrap_object(raw, Kind::DxgiDevice, 0, table) }
+}
+
+pub(super) unsafe fn wrap_dxgi_adapter(raw: *mut c_void) -> *mut c_void {
+    let table = dxgi_adapter_table();
+    unsafe { wrap_object(raw, Kind::DxgiAdapter, 0, table) }
+}
+
+unsafe fn wrap_adapter_output(result: HRESULT, output: *mut *mut c_void) -> HRESULT {
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = unsafe { wrap_dxgi_adapter(raw) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_get_parent(
+    this: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIDevice_Vtbl) };
+    let result = unsafe { (vtable.base__.GetParent)(wrapper.inner, riid, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn device_get_adapter(
+    this: *mut c_void,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIDevice_Vtbl) };
+    let result = unsafe { (vtable.GetAdapter)(wrapper.inner, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn adapter_get_parent(
+    this: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIAdapter_Vtbl) };
+    let result = unsafe { (vtable.base__.GetParent)(wrapper.inner, riid, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
+    }
+    let raw = unsafe { *output };
+    if raw.is_null() {
+        return result;
+    }
+    let wrapped = unsafe { wrap_factory(raw) };
+    unsafe { *output = wrapped };
+    result
+}
+
+unsafe extern "system" fn factory_enum_adapters(
+    this: *mut c_void,
+    index: u32,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory_Vtbl) };
+    let result = unsafe { (vtable.EnumAdapters)(wrapper.inner, index, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn factory_enum_adapters1(
+    this: *mut c_void,
+    index: u32,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory1_Vtbl) };
+    let result = unsafe { (vtable.EnumAdapters1)(wrapper.inner, index, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn factory_create_software_adapter(
+    this: *mut c_void,
+    module: HMODULE,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory_Vtbl) };
+    let result = unsafe { (vtable.CreateSoftwareAdapter)(wrapper.inner, module, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn factory_enum_adapter_by_luid(
+    this: *mut c_void,
+    luid: LUID,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory4_Vtbl) };
+    let result = unsafe { (vtable.EnumAdapterByLuid)(wrapper.inner, luid, riid, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn factory_enum_warp_adapter(
+    this: *mut c_void,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory4_Vtbl) };
+    let result = unsafe { (vtable.EnumWarpAdapter)(wrapper.inner, riid, output) };
+    unsafe { wrap_adapter_output(result, output) }
+}
+
+unsafe extern "system" fn factory_enum_adapter_by_gpu_preference(
+    this: *mut c_void,
+    index: u32,
+    preference: DXGI_GPU_PREFERENCE,
+    riid: *const GUID,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory6_Vtbl) };
+    let result = unsafe {
+        (vtable.EnumAdapterByGpuPreference)(wrapper.inner, index, preference, riid, output)
+    };
+    unsafe { wrap_adapter_output(result, output) }
 }
 
 unsafe fn wrap_factory_output(result: HRESULT, output: *mut *mut c_void) -> HRESULT {

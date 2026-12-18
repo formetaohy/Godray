@@ -290,18 +290,32 @@ pub(crate) fn plan(desc: &md::ResourceDesc) -> Result<MsaaPlan, String> {
     })
 }
 
+pub(crate) const RESTORE_BUFFER_PADDING: u64 = 16;
+
 pub(crate) fn layout_sync_access(layout: u32) -> (u32, u32) {
     match layout {
+        0xFFFF_FFFF => (
+            D3D12_BARRIER_SYNC_NONE.0 as u32,
+            D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+        ),
         2 => (
             D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32,
             D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32,
+        ),
+        3 | 20 | 26 => (
+            D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
         ),
         4 => (
             D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32,
             D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32,
         ),
+        5 => (
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32,
+        ),
         6 | 21 | 27 => (
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+            D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
             D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
         ),
         7 | 22 | 28 => (
@@ -311,6 +325,42 @@ pub(crate) fn layout_sync_access(layout: u32) -> (u32, u32) {
         8 | 23 | 29 => (
             D3D12_BARRIER_SYNC_COPY.0 as u32,
             D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32,
+        ),
+        9 => (
+            D3D12_BARRIER_SYNC_RESOLVE.0 as u32,
+            D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32,
+        ),
+        10 => (
+            D3D12_BARRIER_SYNC_RESOLVE.0 as u32,
+            D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32,
+        ),
+        11 => (
+            D3D12_BARRIER_SYNC_ALL.0 as u32,
+            D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32,
+        ),
+        12 => (
+            D3D12_BARRIER_SYNC_VIDEO_DECODE.0 as u32,
+            D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ.0 as u32,
+        ),
+        13 => (
+            D3D12_BARRIER_SYNC_VIDEO_DECODE.0 as u32,
+            D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE.0 as u32,
+        ),
+        14 => (
+            D3D12_BARRIER_SYNC_VIDEO_PROCESS.0 as u32,
+            D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ.0 as u32,
+        ),
+        15 => (
+            D3D12_BARRIER_SYNC_VIDEO_PROCESS.0 as u32,
+            D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE.0 as u32,
+        ),
+        16 => (
+            D3D12_BARRIER_SYNC_VIDEO_ENCODE.0 as u32,
+            D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ.0 as u32,
+        ),
+        17 => (
+            D3D12_BARRIER_SYNC_VIDEO_ENCODE.0 as u32,
+            D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE.0 as u32,
         ),
         _ => (
             D3D12_BARRIER_SYNC_ALL.0 as u32,
@@ -1241,5 +1291,31 @@ impl Multisampler {
             }
         }
         Ok(keep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_sync_access_maps_undefined_and_resolve_layouts() {
+        assert_eq!(
+            layout_sync_access(u32::MAX),
+            (
+                D3D12_BARRIER_SYNC_NONE.0 as u32,
+                D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+            )
+        );
+        assert_eq!(
+            layout_sync_access(9),
+            (
+                D3D12_BARRIER_SYNC_RESOLVE.0 as u32,
+                D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32,
+            )
+        );
+        assert_eq!(layout_sync_access(22), layout_sync_access(7));
+        assert_eq!(layout_sync_access(23), layout_sync_access(8));
+        assert_eq!(layout_sync_access(26), layout_sync_access(3));
     }
 }

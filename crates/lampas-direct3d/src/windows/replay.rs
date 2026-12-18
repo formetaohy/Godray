@@ -2254,6 +2254,25 @@ fn map_write(resource: &ID3D12Resource, data: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+fn create_restore_staging(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource, Error> {
+    let size = (data.len() as u64)
+        .checked_add(multisample::RESTORE_BUFFER_PADDING)
+        .ok_or_else(|| Error::Windows("multisample restore staging size overflow".to_owned()))?;
+    let length = usize::try_from(size).map_err(|_| {
+        Error::Windows("multisample restore staging size exceeds this host".to_owned())
+    })?;
+    let mut padded = vec![0u8; length];
+    padded[..data.len()].copy_from_slice(data);
+    let staging = create_buffer(
+        device,
+        md::HeapType::Upload,
+        size,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    map_write(&staging, &padded)?;
+    Ok(staging)
+}
+
 fn map_write_range(resource: &ID3D12Resource, offset: u64, data: &[u8]) -> Result<(), Error> {
     let mut pointer: *mut c_void = std::ptr::null_mut();
     unsafe {
@@ -2952,13 +2971,7 @@ fn upload_start(state: &mut ReplayState, capture: &Capture, frame: u32) -> Resul
                     data.len()
                 )));
             }
-            let staging = create_buffer(
-                &state.device,
-                md::HeapType::Upload,
-                expected,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )?;
-            map_write(&staging, data)?;
+            let staging = create_restore_staging(&state.device, data)?;
             jobs.push(Job::Msaa { id, staging, plan });
         } else {
             let (layouts, total) =
@@ -5437,13 +5450,7 @@ fn record_event_edit(
                 data.len()
             )));
         }
-        let staging = create_buffer(
-            &state.device,
-            md::HeapType::Upload,
-            expected,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-        )?;
-        map_write(&staging, data)?;
+        let staging = create_restore_staging(&state.device, data)?;
         let (target_state, target_layout) = match &plan.kind {
             multisample::MsaaKind::Color { .. } => {
                 (D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, 2u32)

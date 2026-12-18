@@ -54,7 +54,15 @@ fn wrapper_registry() -> MutexGuard<'static, BTreeMap<usize, WrapperEntry>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
+pub(crate) fn is_dxgi_device_iid(iid: &GUID) -> bool {
+    dxgi::is_device_iid(iid)
+}
+
+pub(crate) unsafe fn wrap_dxgi_device_raw(raw: *mut c_void) -> *mut c_void {
+    unsafe { dxgi::wrap_dxgi_device(raw) }
+}
+
+pub(crate) fn unwrap_capture_pointer(pointer: *mut c_void) -> *mut c_void {
     if pointer.is_null() {
         return pointer;
     }
@@ -64,6 +72,10 @@ fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
     }
     drop(registry);
     crate::windows::d3d11::unwrap_pointer(pointer).unwrap_or(pointer)
+}
+
+fn unwrap_object_pointer(pointer: *mut c_void) -> *mut c_void {
+    unwrap_capture_pointer(pointer)
 }
 
 unsafe fn raw_add_ref(inner: *mut c_void) -> u32 {
@@ -95,6 +107,8 @@ enum Kind {
     Heap,
     Factory,
     Swapchain,
+    DxgiDevice,
+    DxgiAdapter,
     StateObject,
     StateObjectProperties,
     MetaCommand,
@@ -126,6 +140,8 @@ impl Kind {
             self,
             Self::Factory
                 | Self::Swapchain
+                | Self::DxgiDevice
+                | Self::DxgiAdapter
                 | Self::StateObjectProperties
                 | Self::Debug
                 | Self::ApplicationIdentity
@@ -152,6 +168,8 @@ impl Kind {
             Self::Heap => "heap",
             Self::Factory => "dxgi factory",
             Self::Swapchain => "swap chain",
+            Self::DxgiDevice => "dxgi device",
+            Self::DxgiAdapter => "dxgi adapter",
             Self::StateObject => "state object",
             Self::StateObjectProperties => "state object properties",
             Self::MetaCommand => "meta command",
@@ -992,6 +1010,7 @@ unsafe extern "system" fn create_device_hook(
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
     unsafe { force_dred_settings() };
+    let adapter = unwrap_capture_pointer(adapter);
     let result = unsafe { original(adapter, level, riid, out) };
     if result.0 < 0 || out.is_null() {
         return result;
@@ -2019,6 +2038,14 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::Swapchain => {
             candidates.truncate(1);
             candidates.extend(dxgi::swapchain_candidates());
+        }
+        Kind::DxgiDevice => {
+            candidates.truncate(1);
+            candidates.extend(dxgi::device_candidates());
+        }
+        Kind::DxgiAdapter => {
+            candidates.truncate(1);
+            candidates.extend(dxgi::adapter_candidates());
         }
         Kind::StateObject => {
             candidates.push(ID3D12Pageable::IID);
@@ -13655,7 +13682,7 @@ fn capture_query_results(guard: &mut State) -> Result<Vec<md::QueryResult>, Stri
             };
         }
         unsafe { internal.list.Close() }
-            .map_err(|error| format!("Close internal list failed: {error}"))?;
+            .map_err(|error| format!("Close internal query list failed: {error}"))?;
         let list_raw = Interface::as_raw(&internal.list);
         let queue_raw = Interface::as_raw(&internal.queue);
         unsafe { execute_queue(queue_raw, &[list_raw]) };
@@ -14285,7 +14312,7 @@ fn read_live(
                 }
             }
             unsafe { list.Close() }
-                .map_err(|error| format!("Close internal list failed: {error}"))?;
+                .map_err(|error| format!("Close internal readback list failed: {error}"))?;
             let queue_raw = Interface::as_raw(queue);
             unsafe { execute_queue(queue_raw, &[list_raw]) };
         }

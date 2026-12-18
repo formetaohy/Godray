@@ -43,12 +43,36 @@ const SHARED_RESOURCE_FLAGS: u32 = 0x2 | 0x100 | 0x800 | 0x100000 | 0x200000;
 
 pub(super) type EventEditMap<'a> = BTreeMap<u32, Vec<(ObjectId, &'a [u8])>>;
 
-fn replay_resource_desc(desc: &md::ResourceDesc) -> md::ResourceDesc {
+fn view_cast_typeless(format: u32) -> Option<u32> {
+    match format {
+        27..=29 => Some(27),
+        87 | 90 | 91 => Some(90),
+        _ => None,
+    }
+}
+
+fn replay_resource_desc(
+    capture: &Capture,
+    id: ObjectId,
+    desc: &md::ResourceDesc,
+) -> md::ResourceDesc {
     let mut desc = desc.clone();
     match &mut desc.kind {
         md::ResourceKind::Buffer(buffer) => buffer.misc_flags &= !SHARED_RESOURCE_FLAGS,
         md::ResourceKind::Texture1D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
-        md::ResourceKind::Texture2D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
+        md::ResourceKind::Texture2D(texture) => {
+            texture.misc_flags &= !SHARED_RESOURCE_FLAGS;
+            let family = view_cast_typeless(texture.format);
+            let needs_typeless = family.is_some()
+                && capture.views.values().any(|view| {
+                    view.resource == id
+                        && view.desc.format != texture.format
+                        && view_cast_typeless(view.desc.format) == family
+                });
+            if needs_typeless && let Some(typeless) = family {
+                texture.format = typeless;
+            }
+        }
         md::ResourceKind::Texture3D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
     }
     desc
@@ -569,7 +593,7 @@ impl Scene {
 
     fn create_resources(&mut self, capture: &Capture) -> Result<(), Error> {
         for (&id, entry) in &capture.resources {
-            let replay_desc = replay_resource_desc(&entry.resource);
+            let replay_desc = replay_resource_desc(capture, id, &entry.resource);
             let reserve = match &replay_desc.kind {
                 md::ResourceKind::Buffer(desc) => {
                     let windows_desc = translate::buffer_desc_to_windows(desc);
@@ -5670,4 +5694,20 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
         validation,
         samples,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_cast_typeless_maps_srgb_and_unorm_families() {
+        assert_eq!(view_cast_typeless(28), Some(27));
+        assert_eq!(view_cast_typeless(29), Some(27));
+        assert_eq!(view_cast_typeless(27), Some(27));
+        assert_eq!(view_cast_typeless(87), Some(90));
+        assert_eq!(view_cast_typeless(90), Some(90));
+        assert_eq!(view_cast_typeless(91), Some(90));
+        assert_eq!(view_cast_typeless(10), None);
+    }
 }
