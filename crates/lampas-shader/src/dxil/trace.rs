@@ -130,14 +130,7 @@ fn instrument_module(
         counter_address: (capacity + 1) * RECORD_BYTES,
         type_defs: &type_defs,
     };
-    let preserve_control_flow = invocation.stage() == TraceStage::Task;
-    module.transform_function(
-        &entry_symbol,
-        &handle_lines,
-        &guard,
-        &mut emitter,
-        preserve_control_flow,
-    )?;
+    module.transform_function(&entry_symbol, &handle_lines, &guard, &mut emitter)?;
     let points = emitter.points;
     if !points.is_empty() {
         module.ensure_declaration(
@@ -953,7 +946,6 @@ impl ModuleText {
         handle: &[String],
         guard: &[String],
         emitter: &mut Emitter<'_>,
-        preserve_control_flow: bool,
     ) -> Result<()> {
         let start = self
             .body
@@ -992,88 +984,54 @@ impl ModuleText {
         }
         body.extend(handle.iter().cloned());
         body.extend(guard.iter().cloned());
-        if preserve_control_flow {
-            let mut trace_blocks = 0u32;
-            let mut pending = Vec::new();
-            let mut block_label = Some("0".to_owned());
-            let mut split_predecessors = Vec::new();
-            for line in code {
-                let trimmed = line.trim_start();
-                if let Some(number) = label_comment_number(trimmed) {
-                    body.push(line);
-                    block_label = Some(number.to_string());
-                    continue;
-                }
-                if is_terminator(trimmed) {
-                    if !pending.is_empty() {
-                        let label = append_trace_block(
-                            &mut body,
-                            std::mem::take(&mut pending),
-                            &mut trace_blocks,
-                        );
-                        if let Some(old) = &block_label {
-                            split_predecessors.push((old.clone(), label));
-                        }
-                    }
-                    body.push(line);
-                    continue;
-                }
-                body.push(line.clone());
-                if let Some(code) = emitter.instruction(&line) {
-                    pending.extend(code);
-                }
+        let mut trace_blocks = 0u32;
+        let mut pending = Vec::new();
+        let mut block_label = Some("0".to_owned());
+        let mut split_predecessors = Vec::new();
+        for line in code {
+            let trimmed = line.trim_start();
+            if let Some(number) = label_comment_number(trimmed) {
+                body.push(line);
+                block_label = Some(number.to_string());
+                continue;
             }
-            if !pending.is_empty() {
-                let label = append_trace_block(&mut body, pending, &mut trace_blocks);
-                if let Some(old) = block_label {
-                    split_predecessors.push((old, label));
-                }
-            }
-            for line in &mut body {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with('%')
-                    && trimmed
-                        .split_once(" = ")
-                        .is_some_and(|(_, rest)| rest.starts_with("phi "))
-                {
-                    for (old, new) in &split_predecessors {
-                        *line = line
-                            .replace(&format!(", %{old} ]"), &format!(", {new} ]"))
-                            .replace(&format!(", %{old}]"), &format!(", {new}]"));
+            if is_terminator(trimmed) {
+                if !pending.is_empty() {
+                    let label = append_trace_block(
+                        &mut body,
+                        std::mem::take(&mut pending),
+                        &mut trace_blocks,
+                    );
+                    if let Some(old) = &block_label {
+                        split_predecessors.push((old.clone(), label));
                     }
                 }
+                body.push(line);
+                continue;
             }
-        } else {
-            body.push("  br i1 %tr.gm, label %tr.body, label %tr.reject".to_owned());
-            body.push("tr.reject:".to_owned());
-            body.push("  ret void".to_owned());
-            body.push("tr.body:".to_owned());
-            let mut phi_code = Vec::new();
-            for line in code {
-                let is_phi = line.trim_start().starts_with('%')
-                    && line
-                        .split_once(" = ")
-                        .is_some_and(|(_, rest)| rest.starts_with("phi "));
-                if is_phi {
-                    let fixed = line
-                        .replace(", %0 ]", ", %tr.body ]")
-                        .replace(", %0]", ", %tr.body]");
-                    body.push(fixed);
-                    if let Some(code) = emitter.instruction(&line) {
-                        phi_code.extend(code);
-                    }
-                    continue;
-                }
-                if !phi_code.is_empty() {
-                    body.append(&mut phi_code);
-                }
-                body.push(line.clone());
-                if let Some(code) = emitter.instruction(&line) {
-                    body.extend(code);
-                }
+            body.push(line.clone());
+            if let Some(code) = emitter.instruction(&line) {
+                pending.extend(code);
             }
-            if !phi_code.is_empty() {
-                body.append(&mut phi_code);
+        }
+        if !pending.is_empty() {
+            let label = append_trace_block(&mut body, pending, &mut trace_blocks);
+            if let Some(old) = block_label {
+                split_predecessors.push((old, label));
+            }
+        }
+        for line in &mut body {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('%')
+                && trimmed
+                    .split_once(" = ")
+                    .is_some_and(|(_, rest)| rest.starts_with("phi "))
+            {
+                for (old, new) in &split_predecessors {
+                    *line = line
+                        .replace(&format!(", %{old} ]"), &format!(", {new} ]"))
+                        .replace(&format!(", %{old}]"), &format!(", {new}]"));
+                }
             }
         }
         let mut mapping = BTreeMap::new();
@@ -1178,12 +1136,14 @@ attributes #2 = { nounwind }
                 .ir
                 .contains("%tr.h = call %dx.types.Handle @dx.op.createHandle")
         );
-        assert!(result.ir.contains("tr.reject:"));
+        assert!(!result.ir.contains("tr.reject:"));
+        assert!(!result.ir.contains("%tr.body:"));
         assert!(
             result
                 .ir
-                .contains("br i1 %tr.gm, label %tr.body, label %tr.reject")
+                .contains("br i1 %tr.gm, label %tr.trace.0, label %tr.skip.0")
         );
+        assert!(result.ir.contains("tr.trace.0:"));
         assert!(result.ir.contains("!\"\""));
         assert!(result.ir.contains("i32 6"));
         assert_eq!(result.points.len(), 3);
@@ -1355,10 +1315,12 @@ define void @main() {
         assert!(result.ir.contains("i32 1, !\"SV_Position\""));
         assert!(result.ir.contains("i8 1, i8 0"));
         assert!(result.ir.contains("i64 8589934608"));
+        assert!(!result.ir.contains("tr.reject:"));
+        assert!(!result.ir.contains("%tr.body:"));
         assert!(
             result
                 .ir
-                .contains("br i1 %tr.gm, label %tr.body, label %tr.reject")
+                .contains("br i1 %tr.gm, label %tr.trace.0, label %tr.skip.0")
         );
         assert_eq!(result.points.len(), 2);
         assert_eq!(

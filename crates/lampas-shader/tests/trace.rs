@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use lampas_shader::Error;
 use lampas_shader::rewrite::load_module;
 use lampas_shader::trace::{
@@ -187,6 +189,10 @@ fn instrument_guards_compute_entry_and_traces_scalar_results() {
         .unwrap();
     assert_eq!(function.blocks.len(), 3);
     let guard = &function.blocks[0];
+    assert_eq!(
+        guard.label.as_ref().and_then(|label| label.result_id),
+        Some(20)
+    );
     assert!(
         guard
             .instructions
@@ -194,6 +200,15 @@ fn instrument_guards_compute_entry_and_traces_scalar_results() {
             .any(|instruction| instruction.class.opcode == Op::Variable
                 && instruction.result_id == Some(21))
     );
+    assert!(
+        guard
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::Store)
+    );
+    assert!(guard.instructions.iter().any(
+        |instruction| instruction.class.opcode == Op::IAdd && instruction.result_id == Some(22)
+    ));
     assert!(
         guard
             .instructions
@@ -206,23 +221,32 @@ fn instrument_guards_compute_entry_and_traces_scalar_results() {
             .iter()
             .any(|instruction| instruction.class.opcode == Op::BranchConditional)
     );
-    let body = &function.blocks[1];
-    assert_eq!(
-        body.label.as_ref().and_then(|label| label.result_id),
-        Some(20)
-    );
     assert!(
-        !body
+        !guard
             .instructions
             .iter()
-            .any(|instruction| instruction.class.opcode == Op::Variable)
+            .any(|instruction| instruction.class.opcode == Op::Return)
     );
-    let stores = body
+    let emitted = &function.blocks[1];
+    let stores = emitted
         .instructions
         .iter()
         .filter(|instruction| instruction.class.opcode == Op::Store)
         .count();
     assert!(stores >= 3);
+    assert!(
+        emitted
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::Branch)
+    );
+    let merge = &function.blocks[2];
+    assert!(
+        merge
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::Return)
+    );
 }
 
 fn fragment_output_module() -> Vec<u32> {
@@ -583,19 +607,12 @@ fn assert_guard(module: &rspirv::dr::Module, expected: &[BuiltIn], extra_op: Opt
         .iter()
         .find(|function| function.def_id() == Some(1))
         .unwrap();
-    assert_eq!(function.blocks.len(), 3);
     let guard = &function.blocks[0];
     assert!(
         guard
             .instructions
             .iter()
-            .any(|instruction| instruction.class.opcode == Op::SelectionMerge)
-    );
-    assert!(
-        guard
-            .instructions
-            .iter()
-            .any(|instruction| instruction.class.opcode == Op::BranchConditional)
+            .any(|instruction| instruction.class.opcode == Op::Store)
     );
     if let Some(op) = extra_op {
         assert!(
@@ -908,4 +925,115 @@ fn instrument_guards_ray_tracing_stages_by_launch_id() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::NoStageEntry { stage: "miss" }));
+}
+
+fn branched_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeBool, &[4]));
+    words.extend(inst(Op::TypeFunction, &[5, 2]));
+    words.extend(inst(Op::Constant, &[3, 6, 0]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 5]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::IAdd, &[3, 7, 6, 6]));
+    words.extend(inst(Op::IEqual, &[4, 8, 7, 6]));
+    words.extend(inst(Op::SelectionMerge, &[30, 0]));
+    words.extend(inst(Op::BranchConditional, &[8, 21, 22]));
+    words.extend(inst(Op::Label, &[21]));
+    words.extend(inst(Op::IAdd, &[3, 9, 7, 6]));
+    words.extend(inst(Op::Branch, &[30]));
+    words.extend(inst(Op::Label, &[22]));
+    words.extend(inst(Op::IAdd, &[3, 10, 6, 7]));
+    words.extend(inst(Op::Branch, &[30]));
+    words.extend(inst(Op::Label, &[30]));
+    words.extend(inst(Op::Phi, &[3, 11, 9, 21, 10, 22]));
+    words.extend(inst(Op::IAdd, &[3, 12, 11, 11]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+#[test]
+fn instrument_preserves_branches_and_remaps_phi_predecessors() {
+    let source = branched_module();
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            capacity: 4,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    let module = load_module(&instrumented.spirv).unwrap();
+    let function = module
+        .functions
+        .iter()
+        .find(|function| function.def_id() == Some(1))
+        .unwrap();
+    let labels: BTreeSet<u32> = function
+        .blocks
+        .iter()
+        .filter_map(|block| block.label.as_ref().and_then(|label| label.result_id))
+        .collect();
+    assert!(labels.contains(&21));
+    assert!(labels.contains(&22));
+    assert!(labels.contains(&30));
+    let phi = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter())
+        .find(|instruction| instruction.class.opcode == Op::Phi)
+        .expect("merge phi");
+    let parents: Vec<u32> = phi
+        .operands
+        .chunks(2)
+        .filter_map(|pair| match pair.get(1) {
+            Some(Operand::IdRef(parent)) => Some(*parent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parents.len(), 2);
+    for parent in parents {
+        let block = function
+            .blocks
+            .iter()
+            .find(|block| block.label.as_ref().and_then(|label| label.result_id) == Some(parent))
+            .unwrap_or_else(|| panic!("phi predecessor {parent} is not a block label"));
+        let terminates_to_merge = block.instructions.last().is_some_and(|instruction| {
+            instruction.class.opcode == Op::Branch
+                && matches!(
+                    instruction.operands.as_slice(),
+                    [Operand::IdRef(target)] if *target == 30
+                )
+        });
+        assert!(
+            terminates_to_merge,
+            "phi predecessor {parent} does not branch to 30"
+        );
+    }
+    let entry = function
+        .blocks
+        .iter()
+        .find(|block| block.label.as_ref().and_then(|label| label.result_id) == Some(20))
+        .unwrap();
+    assert!(entry.instructions.iter().any(
+        |instruction| instruction.class.opcode == Op::IAdd && instruction.result_id == Some(7)
+    ));
+    assert!(
+        !entry
+            .instructions
+            .iter()
+            .any(|instruction| instruction.class.opcode == Op::Return)
+    );
 }

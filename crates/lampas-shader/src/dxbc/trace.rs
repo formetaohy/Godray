@@ -48,7 +48,7 @@ const NAME_POSITION: u32 = 1;
 const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
 
-const EXTRA_TEMPS: u32 = 5;
+const EXTRA_TEMPS: u32 = 6;
 pub const RECORD_BYTES: u32 = 64;
 const PAYLOAD_WORD: u32 = 2;
 const MAX_UAV_SLOTS: u32 = 8;
@@ -507,7 +507,7 @@ fn build_guard(
     signature_inputs: &mut Vec<SignatureInput>,
 ) -> Result<Vec<u32>> {
     let mut out = Vec::new();
-    let match_temp = base_temp + 1;
+    let match_temp = base_temp + 5;
     let compare_temp = base_temp + 2;
     let allocate_input = |used: &mut BTreeSet<u32>| -> Result<u32> {
         let register = (0..32u32)
@@ -837,16 +837,6 @@ fn build_guard(
             )));
         }
     }
-    let before = out.len();
-    emit(
-        &mut out,
-        OP_IF,
-        1 << 18,
-        &[src_temp_component(match_temp, 0)],
-    );
-    emit(&mut out, OP_RET, 0, &[]);
-    emit(&mut out, OP_ENDIF, 0, &[]);
-    debug_assert!(out.len() > before);
     emit(
         &mut out,
         OP_MOV,
@@ -1150,6 +1140,7 @@ pub fn instrument_reserved(
     output.push(tokens[0]);
     output.push(0);
     let scratch_temp = base_temp + 4;
+    let match_temp = base_temp + 5;
     let mut points = Vec::new();
     let mut inserted = false;
     for instruction in &instructions {
@@ -1223,6 +1214,7 @@ pub fn instrument_reserved(
             kind,
             components,
         });
+        emit(&mut output, OP_IF, 0, &[src_temp_component(match_temp, 0)]);
         emit_point(
             &mut output,
             uav_slot,
@@ -1232,6 +1224,7 @@ pub fn instrument_reserved(
             trace_dest,
             model,
         );
+        emit(&mut output, OP_ENDIF, 0, &[]);
     }
     if !inserted {
         output.extend_from_slice(&new_decls);
@@ -1644,7 +1637,9 @@ pub fn instrument_hull_output(code: &[u8], reserved_uav_slots: u32) -> Result<Hu
 
 #[cfg(test)]
 mod tests {
-    use super::{NAME_POSITION, RECORD_BYTES, SignatureInput, instrument, instrument_reserved};
+    use super::{
+        NAME_POSITION, OP_IF, OP_RET, RECORD_BYTES, SignatureInput, instrument, instrument_reserved,
+    };
     use crate::dxbc::checksum::dxbc_checksum;
     use crate::error::Error;
     use crate::trace::{Invocation, ScalarKind};
@@ -1786,6 +1781,39 @@ mod tests {
         assert!(start.is_some());
         assert!(result.bytecode.len() > code.len());
         assert_eq!(RECORD_BYTES, 64);
+    }
+
+    #[test]
+    fn guard_gates_trace_writes_without_skipping_shader_returns() {
+        let program = stage_program(0x0000_0050, &[mov_literal(0, 1)]);
+        let result = instrument(&container(&program), Invocation::Fragment { x: 0, y: 0 }, 8)
+            .expect("fragment instrumentation");
+        assert_eq!(result.points.len(), 1);
+        let tokens = shex_tokens(&result.bytecode);
+        let mut cursor = 2usize;
+        let mut returns = 0;
+        let mut if_zero = 0;
+        let mut if_nonzero = 0;
+        while cursor < tokens.len() {
+            let token = tokens[cursor];
+            let length = (token >> 24) as usize;
+            assert!(length > 0);
+            match token & 0x7ff {
+                value if value == u32::from(OP_RET) => returns += 1,
+                value if value == u32::from(OP_IF) => {
+                    if token & (1 << 18) == 0 {
+                        if_zero += 1;
+                    } else {
+                        if_nonzero += 1;
+                    }
+                }
+                _ => {}
+            }
+            cursor += length;
+        }
+        assert_eq!(returns, 1);
+        assert_eq!(if_zero, 1);
+        assert_eq!(if_nonzero, 0);
     }
 
     #[test]

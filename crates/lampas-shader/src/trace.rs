@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use lampas_core::ObjectId;
 use rspirv::binary::Disassemble;
@@ -9,8 +9,8 @@ use rspirv::spirv::{
 
 use crate::error::{Error, Result};
 use crate::rewrite::{
-    DecorationIndex, EditModule, Insertions, TypeIndex, TypeNode, apply_insertions,
-    emit_address_spec_constant, inst, prepare_physical_module, resolve_instrument_spec_id,
+    DecorationIndex, EditModule, TypeIndex, TypeNode, emit_address_spec_constant, inst,
+    prepare_physical_module, resolve_instrument_spec_id,
 };
 
 pub const RECORD_BYTES: u32 = 64;
@@ -443,25 +443,24 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
         }
     }
 
-    let mut emitter = TraceEmitter::new(&mut edit, base, config.capacity, entry);
-    let mut insertions = Insertions::default();
-    for (target, info, result_id, point) in pending {
-        let mut instructions = Vec::new();
-        emitter.emit(&mut instructions, info, result_id, point)?;
-        insertions.after(target.0, target.1, target.2, instructions);
-    }
-    apply_insertions(&mut edit.module, insertions);
-
-    let original_label = entry_label(&edit, entry)?;
-    let mut guard = build_guard(
+    let active = create_active_variable(&mut edit, entry);
+    let guard = build_guard(
         &mut edit,
         &types,
         &decorations,
         entry,
-        original_label,
+        active,
         config.invocation,
     )?;
-    install_guard(&mut edit, entry, &mut guard)?;
+    let mut emitter = TraceEmitter::new(&mut edit, base, config.capacity, entry);
+    let mut emissions: HashMap<(usize, usize, usize), Vec<Instruction>> = HashMap::new();
+    for (target, info, result_id, point) in pending {
+        let mut instructions = Vec::new();
+        emitter.emit(&mut instructions, info, result_id, point)?;
+        emissions.entry(target).or_default().extend(instructions);
+    }
+    gate_recordings(&mut edit, active, emissions);
+    install_guard(&mut edit, entry, &guard)?;
 
     Ok(Instrumented {
         spirv: edit.assemble(),
@@ -784,26 +783,152 @@ impl<'a> TraceEmitter<'a> {
     }
 }
 
-struct Guard {
-    instructions: Vec<Instruction>,
-    merge_label: Word,
+fn create_active_variable(edit: &mut EditModule, entry: Word) -> Word {
+    let boolean = edit.type_bool();
+    let false_value = edit.constant_bool(false);
+    let pointer = edit.type_pointer(StorageClass::Private, boolean);
+    let active = edit.fresh_id();
+    edit.module.types_global_values.push(inst(
+        Op::Variable,
+        Some(pointer),
+        Some(active),
+        vec![
+            Operand::StorageClass(StorageClass::Private),
+            Operand::IdRef(false_value),
+        ],
+    ));
+    if edit.version_at_least(1, 4) {
+        edit.append_entry_point_interface(entry, active);
+    }
+    active
 }
 
-fn entry_label(edit: &EditModule, entry: Word) -> Result<Word> {
-    let function = edit
+fn gate_recordings(
+    edit: &mut EditModule,
+    active: Word,
+    mut emissions: HashMap<(usize, usize, usize), Vec<Instruction>>,
+) {
+    if emissions.is_empty() {
+        return;
+    }
+    let boolean = edit.type_bool();
+    for function_index in 0..edit.module.functions.len() {
+        if !emissions
+            .keys()
+            .any(|(function, _, _)| *function == function_index)
+        {
+            continue;
+        }
+        let mut old_blocks = std::mem::take(&mut edit.module.functions[function_index].blocks);
+        let mut new_blocks = Vec::with_capacity(old_blocks.len());
+        let mut label_map = BTreeMap::new();
+        for (block_index, block) in old_blocks.drain(..).enumerate() {
+            let original_label = block
+                .label
+                .as_ref()
+                .and_then(|label| label.result_id)
+                .expect("parsed SPIR-V block carries a label");
+            let mut current_label = original_label;
+            let mut current = Vec::new();
+            for (instruction_index, instruction) in block.instructions.into_iter().enumerate() {
+                current.push(instruction);
+                let Some(code) =
+                    emissions.remove(&(function_index, block_index, instruction_index))
+                else {
+                    continue;
+                };
+                if code.is_empty() {
+                    continue;
+                }
+                let load = edit.fresh_id();
+                let emit_label = edit.fresh_id();
+                let merge_label = edit.fresh_id();
+                current.push(inst(
+                    Op::Load,
+                    Some(boolean),
+                    Some(load),
+                    vec![Operand::IdRef(active)],
+                ));
+                current.push(inst(
+                    Op::SelectionMerge,
+                    None,
+                    None,
+                    vec![
+                        Operand::IdRef(merge_label),
+                        Operand::SelectionControl(SelectionControl::NONE),
+                    ],
+                ));
+                current.push(inst(
+                    Op::BranchConditional,
+                    None,
+                    None,
+                    vec![
+                        Operand::IdRef(load),
+                        Operand::IdRef(emit_label),
+                        Operand::IdRef(merge_label),
+                    ],
+                ));
+                new_blocks.push(Block {
+                    label: Some(inst(Op::Label, None, Some(current_label), vec![])),
+                    instructions: std::mem::take(&mut current),
+                });
+                let mut emitted = code;
+                emitted.push(inst(
+                    Op::Branch,
+                    None,
+                    None,
+                    vec![Operand::IdRef(merge_label)],
+                ));
+                new_blocks.push(Block {
+                    label: Some(inst(Op::Label, None, Some(emit_label), vec![])),
+                    instructions: emitted,
+                });
+                current_label = merge_label;
+            }
+            new_blocks.push(Block {
+                label: Some(inst(Op::Label, None, Some(current_label), vec![])),
+                instructions: current,
+            });
+            label_map.insert(original_label, current_label);
+        }
+        for block in &mut new_blocks {
+            for instruction in &mut block.instructions {
+                if instruction.class.opcode != Op::Phi {
+                    continue;
+                }
+                for pair in instruction.operands.chunks_mut(2) {
+                    if let Some(Operand::IdRef(label)) = pair.get_mut(1)
+                        && let Some(replacement) = label_map.get(label)
+                    {
+                        *label = *replacement;
+                    }
+                }
+            }
+        }
+        edit.module.functions[function_index].blocks = new_blocks;
+    }
+}
+
+fn install_guard(edit: &mut EditModule, entry: Word, guard: &[Instruction]) -> Result<()> {
+    let function_index = edit
         .module
         .functions
         .iter()
-        .find(|function| function.def_id() == Some(entry))
+        .position(|function| function.def_id() == Some(entry))
         .ok_or(Error::TraceEntry { function: entry })?;
-    function
+    let first = edit.module.functions[function_index]
         .blocks
-        .first()
-        .ok_or(Error::TraceEntry { function: entry })?
-        .label
-        .as_ref()
-        .and_then(|label| label.result_id)
-        .ok_or(Error::TraceEntry { function: entry })
+        .first_mut()
+        .ok_or(Error::TraceEntry { function: entry })?;
+    let insert_at = first
+        .instructions
+        .iter()
+        .rposition(|instruction| matches!(instruction.class.opcode, Op::Variable | Op::Phi))
+        .map_or(0, |index| index + 1);
+    first
+        .instructions
+        .splice(insert_at..insert_at, guard.iter().cloned());
+    Ok(())
 }
 
 fn load_input(
@@ -943,9 +1068,9 @@ fn build_guard(
     types: &TypeIndex,
     decorations: &DecorationIndex,
     entry: Word,
-    original_label: Word,
+    active: Word,
     invocation: Invocation,
-) -> Result<Guard> {
+) -> Result<Vec<Instruction>> {
     let mut out = Vec::new();
     let boolean = edit.type_bool();
     let condition = match invocation {
@@ -1219,71 +1344,13 @@ fn build_guard(
             [x, y, z],
         )?,
     };
-    let merge_label = edit.fresh_id();
     out.push(inst(
-        Op::SelectionMerge,
+        Op::Store,
         None,
         None,
-        vec![
-            Operand::IdRef(merge_label),
-            Operand::SelectionControl(SelectionControl::NONE),
-        ],
+        vec![Operand::IdRef(active), Operand::IdRef(condition)],
     ));
-    out.push(inst(
-        Op::BranchConditional,
-        None,
-        None,
-        vec![
-            Operand::IdRef(condition),
-            Operand::IdRef(original_label),
-            Operand::IdRef(merge_label),
-        ],
-    ));
-    Ok(Guard {
-        instructions: out,
-        merge_label,
-    })
-}
-
-fn install_guard(edit: &mut EditModule, entry: Word, guard: &mut Guard) -> Result<()> {
-    let function_index = edit
-        .module
-        .functions
-        .iter()
-        .position(|function| function.def_id() == Some(entry))
-        .ok_or(Error::TraceEntry { function: entry })?;
-    let guard_label = edit.fresh_id();
-    let function = &mut edit.module.functions[function_index];
-    let first = function
-        .blocks
-        .first_mut()
-        .ok_or(Error::TraceEntry { function: entry })?;
-    let mut moved = Vec::new();
-    let mut instructions = Vec::with_capacity(first.instructions.len());
-    for instruction in first.instructions.drain(..) {
-        if instruction.class.opcode == Op::Variable {
-            moved.push(instruction);
-        } else {
-            instructions.push(instruction);
-        }
-    }
-    first.instructions = instructions;
-    let mut guard_instructions = moved;
-    guard_instructions.append(&mut guard.instructions);
-    let merge_label = guard.merge_label;
-    let function = &mut edit.module.functions[function_index];
-    function.blocks.insert(
-        0,
-        Block {
-            label: Some(inst(Op::Label, None, Some(guard_label), vec![])),
-            instructions: guard_instructions,
-        },
-    );
-    function.blocks.push(Block {
-        label: Some(inst(Op::Label, None, Some(merge_label), vec![])),
-        instructions: vec![inst(Op::Return, None, None, vec![])],
-    });
-    Ok(())
+    Ok(out)
 }
 
 fn emit(
