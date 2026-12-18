@@ -51,6 +51,13 @@ pub enum ArrayShape {
     Runtime,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WriteMode {
+    #[default]
+    General,
+    AtomicCommutative,
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub group: u32,
@@ -61,4 +68,5 @@ pub struct Binding {
     pub name: String,
     pub buffer_size: Option<BufferSize>,
     pub layout: Option<crate::layout::LayoutType>,
+    pub write_mode: WriteMode,
 }

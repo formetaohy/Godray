@@ -336,6 +336,24 @@ pub struct DescriptorSlotState {
     pub dynamic_offsets: Vec<u32>,
 }
 
+fn is_reflected_descriptor(kind: lampas_model::vulkan::DescriptorKind) -> bool {
+    use lampas_model::vulkan::DescriptorKind;
+    matches!(
+        kind,
+        DescriptorKind::Sampler
+            | DescriptorKind::CombinedImageSampler
+            | DescriptorKind::SampledImage
+            | DescriptorKind::StorageImage
+            | DescriptorKind::UniformTexelBuffer
+            | DescriptorKind::StorageTexelBuffer
+            | DescriptorKind::UniformBuffer
+            | DescriptorKind::StorageBuffer
+            | DescriptorKind::UniformBufferDynamic
+            | DescriptorKind::StorageBufferDynamic
+            | DescriptorKind::AccelerationStructure
+    )
+}
+
 impl DescriptorSlotState {
     fn entries<'a>(
         &'a self,
@@ -6502,8 +6520,11 @@ impl<'a> Walker<'a> {
         sbt_regions: Option<&[lampas_model::vulkan::SbtRegion]>,
     ) -> Result<Vec<ResourceEdge>, crate::Error> {
         let mut edges = Vec::new();
+        let reflected = self
+            .heap
+            .reflected_bindings(self.capture, &self.state, bind_point);
         for slot in self.state.slots_at(bind_point) {
-            self.slot_edges(slot, bind_point, &mut edges)?;
+            self.slot_edges(slot, bind_point, &reflected, &mut edges)?;
         }
         self.bda_edges(bind_point, &mut edges);
         self.heap.add_edges(
@@ -6522,13 +6543,24 @@ impl<'a> Walker<'a> {
         &self,
         slot: &DescriptorSlotState,
         bind_point: u32,
+        reflected: &crate::heap::ReflectedBindings,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
         let sequence = self.capture.descriptor_sequence(self.submission);
         let entries = slot.entries(self.capture, sequence);
         for binding in &entries {
+            let usage = reflected
+                .bindings
+                .get(&(slot.slot, binding.binding))
+                .copied();
+            if usage.is_none()
+                && reflected.complete
+                && is_reflected_descriptor(binding.descriptor_type)
+            {
+                continue;
+            }
             let dynamic = self.state.dynamic_offset(slot, self.capture, binding)?;
-            self.binding_edge(binding, dynamic, bind_point, edges)?;
+            self.binding_edge(binding, dynamic, bind_point, usage, edges)?;
         }
         Ok(())
     }
@@ -7220,8 +7252,11 @@ impl<'a> Walker<'a> {
                 .detailed(crate::access::INDEX_INPUT_READ),
             );
         }
+        let reflected =
+            self.heap
+                .reflected_bindings(self.capture, &self.state, GRAPHICS_BIND_POINT);
         for slot in &self.state.descriptor_sets {
-            self.slot_edges(slot, GRAPHICS_BIND_POINT, &mut edges)?;
+            self.slot_edges(slot, GRAPHICS_BIND_POINT, &reflected, &mut edges)?;
         }
         self.bda_edges(GRAPHICS_BIND_POINT, &mut edges);
         self.heap.add_edges(
@@ -7335,44 +7370,78 @@ impl<'a> Walker<'a> {
         binding: &DescriptorBindingContent,
         dynamic: Option<u32>,
         bind_point: u32,
+        reflected: Option<crate::heap::BindingUse>,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
-        let access = if binding.descriptor_type.writable() {
-            ResourceAccess::ReadWrite
-        } else {
-            ResourceAccess::Read
-        };
         let stages = self.pipeline_shader_stages(bind_point);
-        let detail = match binding.descriptor_type {
-            lampas_model::vulkan::DescriptorKind::UniformBuffer
-            | lampas_model::vulkan::DescriptorKind::UniformBufferDynamic
-            | lampas_model::vulkan::DescriptorKind::InlineUniformBlock => {
-                crate::access::uniform_read_detail(stages)
-            }
-            lampas_model::vulkan::DescriptorKind::Sampler
-            | lampas_model::vulkan::DescriptorKind::CombinedImageSampler
-            | lampas_model::vulkan::DescriptorKind::SampledImage
-            | lampas_model::vulkan::DescriptorKind::UniformTexelBuffer => {
-                crate::access::sampled_read_detail(stages)
-            }
-            lampas_model::vulkan::DescriptorKind::InputAttachment => {
-                crate::access::INPUT_ATTACHMENT_READ_DETAIL
-            }
-            lampas_model::vulkan::DescriptorKind::AccelerationStructure
-            | lampas_model::vulkan::DescriptorKind::PartitionedAccelerationStructure => {
+        let (access, detail) = match reflected {
+            Some(crate::heap::BindingUse::StorageWrite) => (
+                ResourceAccess::ReadWrite,
+                crate::access::storage_readwrite_detail(stages),
+            ),
+            Some(crate::heap::BindingUse::StorageAtomicWrite) => (
+                ResourceAccess::Write,
+                crate::access::storage_atomic_write_detail(stages),
+            ),
+            Some(crate::heap::BindingUse::StorageRead) => (
+                ResourceAccess::Read,
+                crate::access::storage_read_detail(stages),
+            ),
+            Some(crate::heap::BindingUse::Uniform) => (
+                ResourceAccess::Read,
+                crate::access::uniform_read_detail(stages),
+            ),
+            Some(crate::heap::BindingUse::Sampled | crate::heap::BindingUse::Sampler) => (
+                ResourceAccess::Read,
+                crate::access::sampled_read_detail(stages),
+            ),
+            Some(crate::heap::BindingUse::AccelerationStructure) => (
+                ResourceAccess::Read,
                 crate::access::AccessDetail::of(
                     stages,
                     crate::access::bits::ACCELERATION_STRUCTURE_READ,
                     crate::access::bits::NONE,
-                )
-            }
-            lampas_model::vulkan::DescriptorKind::StorageImage
-            | lampas_model::vulkan::DescriptorKind::StorageTexelBuffer
-            | lampas_model::vulkan::DescriptorKind::StorageBuffer
-            | lampas_model::vulkan::DescriptorKind::StorageBufferDynamic
-            | lampas_model::vulkan::DescriptorKind::Tensor
-            | lampas_model::vulkan::DescriptorKind::Mutable => {
-                crate::access::storage_readwrite_detail(stages)
+                ),
+            ),
+            None => {
+                let access = if binding.descriptor_type.writable() {
+                    ResourceAccess::ReadWrite
+                } else {
+                    ResourceAccess::Read
+                };
+                let detail = match binding.descriptor_type {
+                    lampas_model::vulkan::DescriptorKind::UniformBuffer
+                    | lampas_model::vulkan::DescriptorKind::UniformBufferDynamic
+                    | lampas_model::vulkan::DescriptorKind::InlineUniformBlock => {
+                        crate::access::uniform_read_detail(stages)
+                    }
+                    lampas_model::vulkan::DescriptorKind::Sampler
+                    | lampas_model::vulkan::DescriptorKind::CombinedImageSampler
+                    | lampas_model::vulkan::DescriptorKind::SampledImage
+                    | lampas_model::vulkan::DescriptorKind::UniformTexelBuffer => {
+                        crate::access::sampled_read_detail(stages)
+                    }
+                    lampas_model::vulkan::DescriptorKind::InputAttachment => {
+                        crate::access::INPUT_ATTACHMENT_READ_DETAIL
+                    }
+                    lampas_model::vulkan::DescriptorKind::AccelerationStructure
+                    | lampas_model::vulkan::DescriptorKind::PartitionedAccelerationStructure => {
+                        crate::access::AccessDetail::of(
+                            stages,
+                            crate::access::bits::ACCELERATION_STRUCTURE_READ,
+                            crate::access::bits::NONE,
+                        )
+                    }
+                    lampas_model::vulkan::DescriptorKind::StorageImage
+                    | lampas_model::vulkan::DescriptorKind::StorageTexelBuffer
+                    | lampas_model::vulkan::DescriptorKind::StorageBuffer
+                    | lampas_model::vulkan::DescriptorKind::StorageBufferDynamic
+                    | lampas_model::vulkan::DescriptorKind::Tensor
+                    | lampas_model::vulkan::DescriptorKind::Mutable => {
+                        crate::access::storage_readwrite_detail(stages)
+                    }
+                };
+                (access, detail)
             }
         };
         let (resource, span) = match &binding.content {

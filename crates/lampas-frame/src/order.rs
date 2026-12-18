@@ -1394,6 +1394,11 @@ impl Track {
                     if drained_read {
                         continue;
                     }
+                    if previous.writes == access::bits::SHADER_ATOMIC_WRITE
+                        && access.writes == access::bits::SHADER_ATOMIC_WRITE
+                    {
+                        continue;
+                    }
                     if self.unordered(
                         *previous, access, key, stop, order, barriers, families, instances,
                         resource,

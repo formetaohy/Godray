@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 use lampas_core::ObjectId;
-use lampas_image::ImageAspect;
+use lampas_image::{AspectLayout, ImageAspect, SubresourceGeometry};
 use lampas_model::vulkan::layout::{REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, aspect_flag};
 use lampas_model::vulkan::{Content, ContentLayer, ContentSnapshot, LayoutRange, SubresourceRange};
 
@@ -22,9 +22,14 @@ enum Job {
     },
     Image {
         image: ObjectId,
-        format: lampas_image::PixelFormat,
+        aspect: ImageAspect,
+        layer_index: usize,
+        mip_level: u32,
+        array_layer: u32,
+        data_offset: u64,
+        data_size: u64,
+        offset: [u32; 3],
         extent: [u32; 3],
-        layer: ContentLayer,
     },
     Memory {
         memory: ObjectId,
@@ -141,20 +146,36 @@ pub fn upload(
         let realm = chunk.realm;
         stats.account(realm, chunk.bytes);
         let transfer = transfer_for(&mut transfers, federation, capture, frame, realm)?;
+        let context = federation.realm(realm);
         let mut lease = transfer.acquire()?;
-        write_chunk(
-            lease.memory().cast(),
-            &chunk,
-            &contents,
-            scene,
-            patcher,
-            &mut patched,
-        )?;
-        let device = &federation.realm(realm).device;
+        let dedicated = (chunk.bytes > lease.capacity())
+            .then(|| create_staging(context, chunk.bytes))
+            .transpose()?;
+        let (staging, pointer) = match &dedicated {
+            Some(staging) => {
+                let mapped = check("vkMapMemory", unsafe {
+                    context.device.map_memory(
+                        staging.memory,
+                        0,
+                        vk::WHOLE_SIZE,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                })?;
+                (staging.buffer, mapped.cast::<u8>())
+            }
+            None => (lease.buffer(), lease.memory()),
+        };
+        write_chunk(pointer, &chunk, &contents, scene, patcher, &mut patched)?;
+        if let Some(staging) = dedicated {
+            unsafe { context.device.unmap_memory(staging.memory) };
+            lease.defer(crate::transfer::Garbage::Buffer(staging.buffer));
+            lease.defer(crate::transfer::Garbage::Memory(staging.memory));
+        }
+        let command = lease.command();
         record_chunk(
-            device,
-            lease.command(),
-            lease.buffer(),
+            &context.device,
+            command,
+            staging,
             &mut chunk,
             scene,
             &mut plan,
@@ -314,23 +335,24 @@ impl Plan {
                         if layers.is_empty() {
                             continue;
                         }
-                        plan.remaining_layers.insert(*id, layers.len());
+                        let mut pieces = 0usize;
                         if !snapshot.layouts.is_empty() {
                             plan.layouts.insert(*id, snapshot.layouts.clone());
                         }
-                        for layer in layers {
-                            push(
+                        for (layer_index, layer) in layers.iter().enumerate() {
+                            pieces += push_image_layer(
                                 &mut plan,
                                 &mut chunk,
                                 scene,
-                                Job::Image {
-                                    image: *id,
-                                    format: *format,
-                                    extent: *extent,
-                                    layer: layer.clone(),
-                                },
-                                layer.data.len() as u64,
+                                *id,
+                                *format,
+                                *extent,
+                                layer_index,
+                                layer,
                             )?;
+                        }
+                        if pieces != 0 {
+                            plan.remaining_layers.insert(*id, pieces);
                         }
                     }
                     Content::Memory { ranges, .. } => {
@@ -396,6 +418,99 @@ impl Plan {
             self.chunks.push(sealed);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_image_layer(
+    plan: &mut Plan,
+    chunk: &mut Chunk,
+    scene: &Scene,
+    image: ObjectId,
+    format: lampas_image::PixelFormat,
+    extent: [u32; 3],
+    layer_index: usize,
+    layer: &ContentLayer,
+) -> Result<usize, Error> {
+    let (geometry, layout) = geometry_with_layout(image, format, extent, layer)?;
+    if geometry.bytes() == 0 {
+        return Ok(0);
+    }
+    let row_bytes = u64::from(geometry.row_bytes);
+    let rows = u64::from(geometry.rows);
+    let slices = geometry.slices;
+    let copy_extent = geometry.copy_extent;
+    let slice_bytes = row_bytes * rows;
+    let row_scale = if layout.plane().is_some() {
+        1
+    } else {
+        layout.subsample_height.max(1)
+    };
+    let depth_scale = layout.element_depth.max(1);
+    let mut pieces = 0usize;
+    if slice_bytes <= STAGING_CHUNK_BYTES {
+        let per_job = (STAGING_CHUNK_BYTES / slice_bytes).max(1);
+        let mut slice = 0u32;
+        while slice < slices {
+            let count = per_job.min(u64::from(slices - slice)) as u32;
+            let z = slice * depth_scale;
+            let depth = (count * depth_scale).min(copy_extent[2] - z);
+            let data_offset = u64::from(slice) * slice_bytes;
+            let data_size = u64::from(count) * slice_bytes;
+            push(
+                plan,
+                chunk,
+                scene,
+                Job::Image {
+                    image,
+                    aspect: layer.aspect,
+                    layer_index,
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    data_offset,
+                    data_size,
+                    offset: [0, 0, z],
+                    extent: [copy_extent[0], copy_extent[1], depth],
+                },
+                data_size,
+            )?;
+            pieces += 1;
+            slice += count;
+        }
+        return Ok(pieces);
+    }
+    let per_job_rows = (STAGING_CHUNK_BYTES / row_bytes).max(1);
+    for slice in 0..slices {
+        let z = slice * depth_scale;
+        let depth = depth_scale.min(copy_extent[2] - z);
+        let mut row = 0u32;
+        while row < geometry.rows {
+            let count = per_job_rows.min(u64::from(geometry.rows - row)) as u32;
+            let y = row * row_scale;
+            let height = (count * row_scale).min(copy_extent[1] - y);
+            let data_offset = u64::from(slice) * slice_bytes + u64::from(row) * row_bytes;
+            let data_size = u64::from(count) * row_bytes;
+            push(
+                plan,
+                chunk,
+                scene,
+                Job::Image {
+                    image,
+                    aspect: layer.aspect,
+                    layer_index,
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    data_offset,
+                    data_size,
+                    offset: [0, y, z],
+                    extent: [copy_extent[0], height, depth],
+                },
+                data_size,
+            )?;
+            pieces += 1;
+            row += count;
+        }
+    }
+    Ok(pieces)
 }
 
 fn push(
@@ -466,14 +581,13 @@ pub(crate) fn create_staging(context: &Context, size: u64) -> Result<Staging, Er
 }
 
 fn write_chunk(
-    pointer: *mut std::ffi::c_void,
+    base: *mut u8,
     chunk: &Chunk,
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     scene: &Scene,
     patcher: &mut Patcher,
     patched: &mut Patched,
 ) -> Result<(), Error> {
-    let base = pointer.cast::<u8>();
     for (job, offset) in &chunk.jobs {
         let (source, length): (&[u8], usize) = match job {
             Job::Buffer {
@@ -498,7 +612,39 @@ fn write_chunk(
                 };
                 (bytes, length)
             }
-            Job::Image { layer, .. } => (layer.data.as_slice(), layer.data.len()),
+            Job::Image {
+                image,
+                layer_index,
+                data_offset,
+                data_size,
+                ..
+            } => {
+                let snapshot = contents
+                    .get(image)
+                    .ok_or(Error::MissingObject(image.raw()))?;
+                let Content::Image { layers, .. } = &snapshot.content else {
+                    return Err(Error::MissingContent(*image));
+                };
+                let layer = layers
+                    .get(*layer_index)
+                    .ok_or(Error::MissingContent(*image))?;
+                let available = layer.data.len() as u64;
+                let overflow = |captured: u64| Error::OverflowingContent {
+                    resource: image.raw(),
+                    captured,
+                    available,
+                };
+                let start = usize::try_from(*data_offset).map_err(|_| overflow(*data_offset))?;
+                let length = usize::try_from(*data_size).map_err(|_| overflow(*data_size))?;
+                let end = start
+                    .checked_add(length)
+                    .ok_or_else(|| overflow(*data_offset))?;
+                let bytes = layer
+                    .data
+                    .get(start..end)
+                    .ok_or_else(|| overflow(*data_offset))?;
+                (bytes, bytes.len())
+            }
             Job::Memory {
                 memory,
                 range,
@@ -632,17 +778,39 @@ fn record_chunk(
             }
             Job::Image {
                 image,
-                format,
-                extent,
-                layer,
+                aspect,
+                mip_level,
+                array_layer,
+                offset: image_offset,
+                extent: image_extent,
+                ..
             } => {
                 let handle = scene
                     .images
                     .get(image)
                     .copied()
                     .ok_or(Error::MissingObject(image.raw()))?;
-                let geometry = layer_geometry(*image, *format, *extent, layer)?;
-                let region = upload_region(layer, *offset, geometry);
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(*offset)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(aspect_flags(*aspect))
+                            .mip_level(*mip_level)
+                            .base_array_layer(*array_layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: image_offset[0] as i32,
+                        y: image_offset[1] as i32,
+                        z: image_offset[2] as i32,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: image_extent[0],
+                        height: image_extent[1],
+                        depth: image_extent[2],
+                    });
                 unsafe {
                     device.cmd_copy_buffer_to_image(
                         command_buffer,
@@ -763,7 +931,16 @@ pub(crate) fn layer_geometry(
     format: lampas_image::PixelFormat,
     extent: [u32; 3],
     layer: &ContentLayer,
-) -> Result<lampas_image::SubresourceGeometry, Error> {
+) -> Result<SubresourceGeometry, Error> {
+    Ok(geometry_with_layout(image, format, extent, layer)?.0)
+}
+
+fn geometry_with_layout(
+    image: ObjectId,
+    format: lampas_image::PixelFormat,
+    extent: [u32; 3],
+    layer: &ContentLayer,
+) -> Result<(SubresourceGeometry, AspectLayout), Error> {
     let layout = format
         .aspect_layout(layer.aspect)
         .ok_or(Error::UnreadableFormat {
@@ -779,7 +956,7 @@ pub(crate) fn layer_geometry(
             aspect: layer.aspect.name(),
         });
     }
-    Ok(geometry)
+    Ok((geometry, layout))
 }
 
 pub(crate) fn upload_region(

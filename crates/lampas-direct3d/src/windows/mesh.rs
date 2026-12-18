@@ -539,7 +539,7 @@ pub fn plan_mesh_capture(
         .ok_or(Error::MissingPipeline {
             pipeline: pipeline.raw(),
         })?;
-    let md::PipelineDesc::Graphics(graphics) = description else {
+    let Some(graphics) = description.graphics() else {
         return Err(windows_error(format!(
             "Direct3D 12 mesh capture of event {event} requires a graphics pipeline"
         )));
@@ -691,7 +691,7 @@ pub fn plan_mesh_capture(
                 "Direct3D 12 control cage export requires a hull shader in the pipeline",
             ));
         }
-        let info = hull_metadata(&graphics.hs, "hull shader")?;
+        let info = hull_metadata(graphics.hs, "hull shader")?;
         if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
             return Err(windows_error(
                 "Direct3D 12 control cage export requires patch list topology",
@@ -717,8 +717,8 @@ pub fn plan_mesh_capture(
             ));
         }
         let output_control_points = info.output_control_points.max(1);
-        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(&graphics.hs) {
-            let ir = super::dxc::disassemble_ir(&graphics.hs).map_err(windows_error)?;
+        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(graphics.hs) {
+            let ir = super::dxc::disassemble_ir(graphics.hs).map_err(windows_error)?;
             let instrumented = lampas_shader::dxil::meshout::instrument_control_output(
                 &ir,
                 output_control_points,
@@ -730,9 +730,9 @@ pub fn plan_mesh_capture(
             let bytecode =
                 super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
             (instrumented.output, bytecode)
-        } else if lampas_shader::dxbc::is_container(&graphics.hs) {
+        } else if lampas_shader::dxbc::is_container(graphics.hs) {
             let instrumented = lampas_shader::dxbc::meshstage::instrument_control_output(
-                &graphics.hs,
+                graphics.hs,
                 output_control_points,
                 occupied,
             )
@@ -763,7 +763,7 @@ pub fn plan_mesh_capture(
             true,
         )
     } else if !graphics.gs.is_empty() {
-        let info = geometry_metadata(&graphics.gs)?;
+        let info = geometry_metadata(graphics.gs)?;
         let (addressing, ticketed, capacity) = if scan.topology >= D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE
         {
             if graphics.hs.is_empty() {
@@ -784,7 +784,7 @@ pub fn plan_mesh_capture(
                     "Direct3D 12 geometry shader tessellation capture found no complete patch",
                 ));
             }
-            let hull = hull_metadata(&graphics.hs, "hull shader")?;
+            let hull = hull_metadata(graphics.hs, "hull shader")?;
             let bound =
                 tessellation_primitive_bound(hull.domain, hull.max_tess_factor.clamp(1.0, 64.0));
             let capacity = u64::from(patches)
@@ -819,8 +819,8 @@ pub fn plan_mesh_capture(
             data_offset,
             metadata_offset,
             metadata_bytes,
-        ) = if lampas_shader::dxil::is_dxil_container(&graphics.gs) {
-            let ir = super::dxc::disassemble_ir(&graphics.gs).map_err(windows_error)?;
+        ) = if lampas_shader::dxil::is_dxil_container(graphics.gs) {
+            let ir = super::dxc::disassemble_ir(graphics.gs).map_err(windows_error)?;
             let instrumented =
                 lampas_shader::dxil::meshout::instrument_geometry_output(&ir, addressing, occupied)
                     .map_err(|error| {
@@ -839,9 +839,9 @@ pub fn plan_mesh_capture(
                 instrumented.metadata_offset,
                 instrumented.metadata_bytes,
             )
-        } else if lampas_shader::dxbc::is_container(&graphics.gs) {
+        } else if lampas_shader::dxbc::is_container(graphics.gs) {
             let instrumented = lampas_shader::dxbc::meshstage::instrument_geometry_output(
-                &graphics.gs,
+                graphics.gs,
                 addressing,
                 occupied,
             )
@@ -894,8 +894,8 @@ pub fn plan_mesh_capture(
                 "Direct3D 12 tessellation export requires a hull shader alongside the domain shader",
             ));
         }
-        let hull = hull_metadata(&graphics.hs, "hull shader")?;
-        let (domain_type, domain_input_control_points) = domain_metadata(&graphics.ds)?;
+        let hull = hull_metadata(graphics.hs, "hull shader")?;
+        let (domain_type, domain_input_control_points) = domain_metadata(graphics.ds)?;
         if domain_type != hull.domain {
             return Err(windows_error(
                 "Direct3D 12 hull and domain shaders declare different tessellation domains",
@@ -945,8 +945,8 @@ pub fn plan_mesh_capture(
             ));
         }
         let (output, bytecode, data_offset, meta_offset, meta_stride, buffer_bytes) =
-            if lampas_shader::dxil::is_dxil_container(&graphics.ds) {
-                let ir = super::dxc::disassemble_ir(&graphics.ds).map_err(windows_error)?;
+            if lampas_shader::dxil::is_dxil_container(graphics.ds) {
+                let ir = super::dxc::disassemble_ir(graphics.ds).map_err(windows_error)?;
                 let instrumented =
                     lampas_shader::dxil::meshout::instrument_domain_output(&ir, capacity, occupied)
                         .map_err(|error| {
@@ -964,9 +964,9 @@ pub fn plan_mesh_capture(
                     instrumented.meta_stride,
                     instrumented.buffer_bytes,
                 )
-            } else if lampas_shader::dxbc::is_container(&graphics.ds) {
+            } else if lampas_shader::dxbc::is_container(graphics.ds) {
                 let instrumented = lampas_shader::dxbc::meshstage::instrument_domain_output(
-                    &graphics.ds,
+                    graphics.ds,
                     capacity,
                     occupied,
                 )
@@ -1016,8 +1016,8 @@ pub fn plan_mesh_capture(
             vertex_base: low,
             instance_base: 0,
         };
-        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(&graphics.vs) {
-            let ir = super::dxc::disassemble_ir(&graphics.vs).map_err(windows_error)?;
+        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(graphics.vs) {
+            let ir = super::dxc::disassemble_ir(graphics.vs).map_err(windows_error)?;
             let instrumented = lampas_shader::dxil::meshout::instrument_output(
                 &ir, mapping, occupied,
             )
@@ -1027,9 +1027,9 @@ pub fn plan_mesh_capture(
             let bytecode =
                 super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
             (instrumented.output, bytecode)
-        } else if lampas_shader::dxbc::is_container(&graphics.vs) {
+        } else if lampas_shader::dxbc::is_container(graphics.vs) {
             let instrumented = lampas_shader::dxbc::meshout::instrument_vertex_output(
-                &graphics.vs,
+                graphics.vs,
                 mapping,
                 occupied,
             )

@@ -436,7 +436,7 @@ pub fn constants_text(
             },
         ));
     };
-    let graphics = !matches!(pipeline, md::PipelineDesc::Compute(_));
+    let graphics = !pipeline.compute_only();
     let root_id = if graphics {
         state.graphics_root.or_else(|| pipeline.root_signature())
     } else {

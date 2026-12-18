@@ -61,7 +61,7 @@ pub(crate) fn entry_bindings<'a>(
     let bindings = index
         .and_then(|index| reflection.bindings_of(index))
         .unwrap_or_default();
-    if bindings.is_empty() && !reflection.bindings.is_empty() && index.is_none() {
+    if bindings.is_empty() && !reflection.bindings.is_empty() {
         return reflection.bindings.iter().collect();
     }
     bindings

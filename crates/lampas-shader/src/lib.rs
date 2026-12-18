@@ -25,7 +25,7 @@ pub mod trace;
 pub mod vsout;
 
 pub use bda::BdaUse;
-pub use binding::{ArrayShape, Binding, BindingKind, BufferSize};
+pub use binding::{ArrayShape, Binding, BindingKind, BufferSize, WriteMode};
 pub use error::{Error, Result};
 pub use interface::{
     MeshBuiltIn, MeshInterface, OutputVariable, PayloadShape, ScalarKind, ScalarType, SpecOverride,

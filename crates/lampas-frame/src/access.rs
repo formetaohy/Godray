@@ -136,13 +136,14 @@ pub mod bits {
     pub const SAMPLER_HEAP_READ: u64 = 1 << 57;
     pub const RESOURCE_HEAP_READ: u64 = 1 << 58;
     pub const INVOCATION_MASK_READ: u64 = 1 << 59;
+    pub const SHADER_ATOMIC_WRITE: u64 = 1 << 60;
     pub const VIDEO_DECODE_READ: u64 = 1 << 35;
     pub const VIDEO_DECODE_WRITE: u64 = 1 << 36;
     pub const VIDEO_ENCODE_READ: u64 = 1 << 37;
     pub const VIDEO_ENCODE_WRITE: u64 = 1 << 38;
 
     pub const SHADER_READS: u64 = SHADER_SAMPLED_READ | SHADER_STORAGE_READ;
-    pub const SHADER_WRITES: u64 = SHADER_STORAGE_WRITE;
+    pub const SHADER_WRITES: u64 = SHADER_STORAGE_WRITE | SHADER_ATOMIC_WRITE;
     pub const TRANSFER_READS: u64 = TRANSFER_READ;
     pub const TRANSFER_WRITES: u64 = TRANSFER_WRITE;
     pub const DEVICE_READS: u64 = INDIRECT_COMMAND_READ
@@ -502,6 +503,10 @@ pub fn storage_read_detail(stages: u64) -> AccessDetail {
 
 pub fn storage_write_detail(stages: u64) -> AccessDetail {
     AccessDetail::of(stages, bits::NONE, bits::SHADER_STORAGE_WRITE)
+}
+
+pub fn storage_atomic_write_detail(stages: u64) -> AccessDetail {
+    AccessDetail::of(stages, bits::NONE, bits::SHADER_ATOMIC_WRITE)
 }
 
 pub fn storage_readwrite_detail(stages: u64) -> AccessDetail {

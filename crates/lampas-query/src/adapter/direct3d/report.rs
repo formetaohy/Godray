@@ -1670,15 +1670,16 @@ fn geometry_input(
         None
     };
     let (input_layout, strip_cut_value) = if let Some(pipeline_id) = state.pipeline {
-        let Some(md::PipelineDesc::Graphics(graphics)) = capture.pipelines.get(&pipeline_id) else {
+        let Some(graphics) = capture
+            .pipelines
+            .get(&pipeline_id)
+            .and_then(md::PipelineDesc::graphics)
+        else {
             return Err(d3d12_error(format!(
                 "event {event} has no graphics pipeline"
             )));
         };
-        (
-            graphics.input_layout.as_slice(),
-            graphics.ib_strip_cut_value,
-        )
+        (graphics.input_layout, graphics.ib_strip_cut_value)
     } else if let Some(graphics) = program_graphics.as_ref() {
         (
             graphics.input_layout.as_slice(),

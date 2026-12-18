@@ -7,7 +7,7 @@ use lampas_model::vulkan::{
     Content, ContentStage, DescriptorKind, MappingSource, Object, ResourceDescriptor, SbtRegion,
     ShaderMapping,
 };
-use lampas_shader::{ArrayShape, Binding, BindingKind, Reflection};
+use lampas_shader::{ArrayShape, Binding, BindingKind, Reflection, WriteMode};
 
 use crate::access::{self, AccessDetail};
 use crate::capture::{Capture, FrameOp};
@@ -179,6 +179,57 @@ struct Stage<'a> {
     object: bool,
     mappings: &'a [ShaderMapping],
     device: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingUse {
+    Sampler,
+    Sampled,
+    AccelerationStructure,
+    Uniform,
+    StorageRead,
+    StorageAtomicWrite,
+    StorageWrite,
+}
+
+impl BindingUse {
+    fn of(kind: BindingKind, mode: WriteMode) -> Self {
+        match kind {
+            BindingKind::Sampler { .. } => Self::Sampler,
+            BindingKind::SampledImage { .. } => Self::Sampled,
+            BindingKind::AccelerationStructure => Self::AccelerationStructure,
+            BindingKind::UniformBuffer => Self::Uniform,
+            BindingKind::StorageBuffer { read_only: true }
+            | BindingKind::StorageImage { read_only: true } => Self::StorageRead,
+            BindingKind::StorageBuffer { read_only: false }
+            | BindingKind::StorageImage { read_only: false } => match mode {
+                WriteMode::AtomicCommutative => Self::StorageAtomicWrite,
+                WriteMode::General => Self::StorageWrite,
+            },
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        use BindingUse::{
+            AccelerationStructure, Sampled, Sampler, StorageAtomicWrite, StorageRead, StorageWrite,
+            Uniform,
+        };
+        match (self, other) {
+            (StorageWrite, _) | (_, StorageWrite) => StorageWrite,
+            (StorageAtomicWrite, StorageAtomicWrite) => StorageAtomicWrite,
+            (StorageAtomicWrite, _) | (_, StorageAtomicWrite) => StorageWrite,
+            (StorageRead, _) | (_, StorageRead) => StorageRead,
+            (Uniform, _) | (_, Uniform) => Uniform,
+            (AccelerationStructure, _) | (_, AccelerationStructure) => AccelerationStructure,
+            (Sampled, _) | (_, Sampled) => Sampled,
+            (Sampler, _) => Sampler,
+        }
+    }
+}
+
+pub(crate) struct ReflectedBindings {
+    pub(crate) complete: bool,
+    pub(crate) bindings: BTreeMap<(u32, u32), BindingUse>,
 }
 
 type BufferContentCache = BTreeMap<(u32, u64, ObjectId), Option<Rc<Vec<u8>>>>;
@@ -449,6 +500,50 @@ impl HeapModel {
             .map(Rc::new);
         self.reflections.borrow_mut().insert(module, parsed.clone());
         parsed
+    }
+
+    pub(crate) fn reflected_bindings(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        bind_point: u32,
+    ) -> ReflectedBindings {
+        let stages = active_stages(capture, state, bind_point);
+        if stages.is_empty() {
+            return ReflectedBindings {
+                complete: false,
+                bindings: BTreeMap::new(),
+            };
+        }
+        let mut complete = true;
+        let mut bindings: BTreeMap<(u32, u32), BindingUse> = BTreeMap::new();
+        for stage in stages {
+            let Some(reflection) = self.reflection(capture, stage.module, stage.object) else {
+                complete = false;
+                continue;
+            };
+            let resolved = reflection
+                .entry_points
+                .iter()
+                .position(|entry| entry.name == stage.entry_point)
+                .or_else(|| (reflection.entry_points.len() == 1).then_some(0));
+            if resolved.is_none() {
+                complete = false;
+                continue;
+            }
+            let list = entry_bindings(&reflection, stage.entry_point);
+            if list.is_empty() && !reflection.bindings.is_empty() {
+                complete = false;
+            }
+            for binding in list {
+                let usage = BindingUse::of(binding.kind, binding.write_mode);
+                bindings
+                    .entry((binding.group, binding.binding))
+                    .and_modify(|existing| *existing = existing.merge(usage))
+                    .or_insert(usage);
+            }
+        }
+        ReflectedBindings { complete, bindings }
     }
 
     pub(crate) fn buffer_bytes(
@@ -1206,7 +1301,7 @@ fn entry_bindings(reflection: &Reflection, entry_point: &str) -> Vec<Binding> {
         .and_then(|index| reflection.bindings_of(index))
         .map(|bindings| bindings.into_iter().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
-    if bindings.is_empty() && !reflection.bindings.is_empty() && index.is_none() {
+    if bindings.is_empty() && !reflection.bindings.is_empty() {
         return reflection.bindings.clone();
     }
     bindings

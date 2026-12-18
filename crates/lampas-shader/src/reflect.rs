@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use rspirv::binary::Disassemble;
-use rspirv::dr::Module;
+use rspirv::dr::{Instruction, Module, Operand};
 use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
-use crate::binding::{ArrayShape, Binding, BindingKind};
+use crate::binding::{ArrayShape, Binding, BindingKind, WriteMode};
 use crate::error::{Error, Result};
 use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutType};
@@ -310,6 +310,7 @@ fn collect_bindings(
     constants: &ConstantIndex,
 ) -> Result<Vec<Binding>> {
     let comparison_samplers = collect_comparison_samplers(module, types);
+    let commutative_atomics = collect_commutative_atomics(module, types);
     let mut solver = LayoutSolver::new(types, decorations, constants);
     let mut layout = LayoutBuilder::new(types, names, member_names, decorations, constants);
     let mut bindings = Vec::new();
@@ -334,10 +335,12 @@ fn collect_bindings(
             {
                 binding.layout = layout.binding_layout(pointee, &binding.name);
             }
+            if commutative_atomics.contains(&variable) {
+                binding.write_mode = WriteMode::AtomicCommutative;
+            }
             bindings.push(binding);
         }
     }
-    let _ = module;
     bindings.sort_by_key(|binding| (binding.group, binding.binding, binding.variable));
     Ok(bindings)
 }
@@ -350,6 +353,240 @@ fn sorted_variables(types: &TypeIndex) -> Vec<(u32, (u32, StorageClass))> {
         .collect();
     variables.sort_by_key(|(id, _)| *id);
     variables
+}
+
+#[derive(Clone, Copy)]
+enum Root {
+    Global(u32),
+    Local(u32),
+}
+
+fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u32> {
+    let storage: HashSet<u32> = types
+        .variables
+        .iter()
+        .filter(|(_, (_, class))| matches!(class, StorageClass::StorageBuffer))
+        .map(|(id, _)| *id)
+        .collect();
+    if storage.is_empty() {
+        return HashSet::new();
+    }
+    let mut has_call = false;
+    let mut has_pointer_merge = false;
+    let mut local_vars: HashSet<u32> = HashSet::new();
+    let mut chains: HashMap<u32, u32> = HashMap::new();
+    let mut inspect = |instruction: &Instruction| match instruction.class.opcode {
+        Op::FunctionCall => has_call = true,
+        Op::Phi | Op::Select => {
+            if let Some(result_type) = instruction.result_type
+                && matches!(
+                    types.node(result_type),
+                    Some(TypeNode::Pointer {
+                        storage: StorageClass::StorageBuffer,
+                        ..
+                    })
+                )
+            {
+                has_pointer_merge = true;
+            }
+        }
+        Op::Variable => {
+            if let (Some(result_id), Some(Operand::StorageClass(StorageClass::Function))) =
+                (instruction.result_id, instruction.operands.first())
+            {
+                local_vars.insert(result_id);
+            }
+        }
+        Op::AccessChain
+        | Op::InBoundsAccessChain
+        | Op::PtrAccessChain
+        | Op::InBoundsPtrAccessChain
+        | Op::CopyObject
+        | Op::Bitcast => {
+            if let Some(result_id) = instruction.result_id
+                && let Some(base) = instruction.operands.first().and_then(id_ref)
+                && (instruction.class.opcode != Op::Bitcast
+                    || instruction.result_type.is_some_and(|result_type| {
+                        matches!(types.node(result_type), Some(TypeNode::Pointer { .. }))
+                    }))
+            {
+                chains.insert(result_id, base);
+            }
+        }
+        _ => {}
+    };
+    for instruction in &module.types_global_values {
+        inspect(instruction);
+    }
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                inspect(instruction);
+            }
+        }
+    }
+    if has_call || has_pointer_merge {
+        return HashSet::new();
+    }
+    let root_of = |mut id: u32| -> Option<Root> {
+        for _ in 0..64 {
+            if storage.contains(&id) {
+                return Some(Root::Global(id));
+            }
+            if local_vars.contains(&id) {
+                return Some(Root::Local(id));
+            }
+            id = *chains.get(&id)?;
+        }
+        None
+    };
+    let mut tainted_locals: HashSet<u32> = HashSet::new();
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if instruction.class.opcode == Op::Variable {
+                    continue;
+                }
+                for (index, operand) in instruction.operands.iter().enumerate() {
+                    if let Some(id) = id_ref(operand)
+                        && local_vars.contains(&id)
+                        && !(instruction.class.opcode == Op::Store && index == 0)
+                    {
+                        tainted_locals.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    let mut general: HashSet<u32> = HashSet::new();
+    let mut results: HashMap<u32, u32> = HashMap::new();
+    let mut atomic_counts: HashMap<u32, usize> = HashMap::new();
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if instruction.class.opcode == Op::Variable {
+                    continue;
+                }
+                let mut roots: Vec<(usize, u32)> = Vec::new();
+                for (index, operand) in instruction.operands.iter().enumerate() {
+                    if let Some(id) = id_ref(operand)
+                        && let Some(Root::Global(variable)) = root_of(id)
+                    {
+                        roots.push((index, variable));
+                    }
+                }
+                if roots.is_empty() {
+                    continue;
+                }
+                let opcode = instruction.class.opcode;
+                match opcode {
+                    Op::AccessChain
+                    | Op::InBoundsAccessChain
+                    | Op::PtrAccessChain
+                    | Op::InBoundsPtrAccessChain
+                    | Op::CopyObject
+                    | Op::Bitcast => {
+                        for (index, variable) in roots {
+                            if index != 0 {
+                                general.insert(variable);
+                            }
+                        }
+                    }
+                    Op::Load | Op::ArrayLength | Op::AtomicLoad => {
+                        for (_, variable) in roots {
+                            general.insert(variable);
+                        }
+                    }
+                    Op::Store | Op::CopyMemory | Op::CopyMemorySized => {
+                        for (_, variable) in roots {
+                            general.insert(variable);
+                        }
+                    }
+                    opcode if commutative_atomic(opcode) => {
+                        for (index, variable) in roots {
+                            if index == 0
+                                && let Some(result_id) = instruction.result_id
+                            {
+                                results.insert(result_id, variable);
+                                *atomic_counts.entry(variable).or_default() += 1;
+                            } else {
+                                general.insert(variable);
+                            }
+                        }
+                    }
+                    opcode if atomic_write(opcode) => {
+                        for (_, variable) in roots {
+                            general.insert(variable);
+                        }
+                    }
+                    _ => {
+                        for (_, variable) in roots {
+                            general.insert(variable);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                for (index, operand) in instruction.operands.iter().enumerate() {
+                    let Some(id) = id_ref(operand) else {
+                        continue;
+                    };
+                    let Some(&variable) = results.get(&id) else {
+                        continue;
+                    };
+                    let safe = instruction.class.opcode == Op::Store
+                        && index == 1
+                        && instruction
+                            .operands
+                            .first()
+                            .and_then(id_ref)
+                            .and_then(root_of)
+                            .is_some_and(|root| match root {
+                                Root::Local(local) => !tainted_locals.contains(&local),
+                                Root::Global(_) => false,
+                            });
+                    if !safe {
+                        general.insert(variable);
+                    }
+                }
+            }
+        }
+    }
+    atomic_counts
+        .into_keys()
+        .filter(|variable| !general.contains(variable))
+        .collect()
+}
+
+fn commutative_atomic(opcode: Op) -> bool {
+    matches!(
+        opcode,
+        Op::AtomicIAdd
+            | Op::AtomicIIncrement
+            | Op::AtomicSMin
+            | Op::AtomicUMin
+            | Op::AtomicSMax
+            | Op::AtomicUMax
+            | Op::AtomicAnd
+            | Op::AtomicOr
+            | Op::AtomicXor
+    )
+}
+
+fn atomic_write(opcode: Op) -> bool {
+    matches!(
+        opcode,
+        Op::AtomicStore
+            | Op::AtomicExchange
+            | Op::AtomicCompareExchange
+            | Op::AtomicCompareExchangeWeak
+            | Op::AtomicIDecrement
+            | Op::AtomicISub
+    )
 }
 
 fn collect_comparison_samplers(module: &Module, types: &TypeIndex) -> HashSet<u32> {
@@ -466,6 +703,7 @@ fn variable_binding(
         name: names.get(&variable).cloned().unwrap_or_default(),
         buffer_size,
         layout: None,
+        write_mode: WriteMode::General,
     }))
 }
 

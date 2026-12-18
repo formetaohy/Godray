@@ -4610,28 +4610,87 @@ fn prepare_trace(
 
 fn create_mesh_mirror_pipeline(
     state: &ReplayState,
-    graphics: &md::GraphicsPipeline,
+    description: &md::PipelineDesc,
     root_raw: *mut c_void,
     stage: &crate::windows::mesh::MirrorStage,
     vs: Vec<u8>,
     target: &[u8],
 ) -> Result<ID3D12PipelineState, Error> {
-    let mut traced = graphics.clone();
-    traced.vs = vs;
-    match stage {
-        crate::windows::mesh::MirrorStage::Vertex { .. } => {}
-        crate::windows::mesh::MirrorStage::Geometry { .. } => traced.gs = target.to_vec(),
-        crate::windows::mesh::MirrorStage::Domain { .. } => traced.ds = target.to_vec(),
-        crate::windows::mesh::MirrorStage::Hull { .. } => traced.hs = target.to_vec(),
+    match description {
+        md::PipelineDesc::Graphics(graphics) => {
+            let mut traced = graphics.as_ref().clone();
+            traced.vs = vs;
+            match stage {
+                crate::windows::mesh::MirrorStage::Vertex { .. } => {}
+                crate::windows::mesh::MirrorStage::Geometry { .. } => traced.gs = target.to_vec(),
+                crate::windows::mesh::MirrorStage::Domain { .. } => traced.ds = target.to_vec(),
+                crate::windows::mesh::MirrorStage::Hull { .. } => traced.hs = target.to_vec(),
+            }
+            traced.cached_pso.clear();
+            let built = pipeline::BuiltGraphicsPipeline::build(
+                &md::PipelineDesc::Graphics(Box::new(traced)),
+                root_raw,
+            )
+            .map_err(Error::Windows)?;
+            unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
+                .map_err(windows_error("CreateGraphicsPipelineState"))
+        }
+        md::PipelineDesc::Stream(stream) => {
+            let mut subobjects = stream.subobjects.clone();
+            let mut replaced_vs = false;
+            let mut replaced_target =
+                matches!(stage, crate::windows::mesh::MirrorStage::Vertex { .. });
+            for subobject in &mut subobjects {
+                match subobject {
+                    md::PipelineSubobject::VertexShader(bytes) => {
+                        *bytes = vs.clone();
+                        replaced_vs = true;
+                    }
+                    md::PipelineSubobject::GeometryShader(bytes)
+                        if matches!(stage, crate::windows::mesh::MirrorStage::Geometry { .. }) =>
+                    {
+                        *bytes = target.to_vec();
+                        replaced_target = true;
+                    }
+                    md::PipelineSubobject::DomainShader(bytes)
+                        if matches!(stage, crate::windows::mesh::MirrorStage::Domain { .. }) =>
+                    {
+                        *bytes = target.to_vec();
+                        replaced_target = true;
+                    }
+                    md::PipelineSubobject::HullShader(bytes)
+                        if matches!(stage, crate::windows::mesh::MirrorStage::Hull { .. }) =>
+                    {
+                        *bytes = target.to_vec();
+                        replaced_target = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !replaced_vs {
+                subobjects.push(md::PipelineSubobject::VertexShader(vs));
+            }
+            if !replaced_target {
+                let target = target.to_vec();
+                match stage {
+                    crate::windows::mesh::MirrorStage::Geometry { .. } => {
+                        subobjects.push(md::PipelineSubobject::GeometryShader(target));
+                    }
+                    crate::windows::mesh::MirrorStage::Domain { .. } => {
+                        subobjects.push(md::PipelineSubobject::DomainShader(target));
+                    }
+                    crate::windows::mesh::MirrorStage::Hull { .. } => {
+                        subobjects.push(md::PipelineSubobject::HullShader(target));
+                    }
+                    crate::windows::mesh::MirrorStage::Vertex { .. } => {}
+                }
+            }
+            create_stream_pipeline_state(state, subobjects, root_raw)
+        }
+        md::PipelineDesc::Compute(_) => Err(Error::Windows(
+            "Direct3D 12 pipeline is not a graphics pipeline for mesh capture".to_owned(),
+        )),
     }
-    traced.cached_pso.clear();
-    let built = pipeline::BuiltGraphicsPipeline::build(
-        &md::PipelineDesc::Graphics(Box::new(traced)),
-        root_raw,
-    )
-    .map_err(Error::Windows)?;
-    unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
-        .map_err(windows_error("CreateGraphicsPipelineState"))
 }
 
 fn prepare_mesh_mirror(
@@ -4656,7 +4715,7 @@ fn prepare_mesh_mirror(
         .ok_or(Error::MissingPipeline {
             pipeline: plan.pipeline.raw(),
         })?;
-    let md::PipelineDesc::Graphics(graphics) = description else {
+    let Some(graphics) = description.graphics() else {
         return Err(Error::Windows(format!(
             "Direct3D 12 pipeline {} is not a graphics pipeline for mesh capture",
             plan.pipeline.raw()
@@ -4675,15 +4734,15 @@ fn prepare_mesh_mirror(
     if matches!(plan.stage, crate::windows::mesh::MirrorStage::Vertex { .. }) {
         let pipeline = create_mesh_mirror_pipeline(
             state,
-            graphics,
+            description,
             root_raw,
             &plan.stage,
             plan.bytecode.clone(),
             &plan.bytecode,
         )?;
         pipelines.push(pipeline);
-    } else if lampas_shader::dxil::is_dxil_container(&graphics.vs) {
-        let vs_ir = super::dxc::disassemble_ir(&graphics.vs).map_err(|error| {
+    } else if lampas_shader::dxil::is_dxil_container(graphics.vs) {
+        let vs_ir = super::dxc::disassemble_ir(graphics.vs).map_err(|error| {
             Error::Windows(format!("Direct3D 12 vertex shader disassembly: {error}"))
         })?;
         let mut template: Option<ID3D12PipelineState> = None;
@@ -4708,11 +4767,11 @@ fn prepare_mesh_mirror(
                 Some(ir) => super::dxc::assemble_container(ir).map_err(|error| {
                     Error::Windows(format!("Direct3D 12 vertex shader assembly: {error}"))
                 })?,
-                None => graphics.vs.clone(),
+                None => graphics.vs.to_vec(),
             };
             let pipeline = create_mesh_mirror_pipeline(
                 state,
-                graphics,
+                description,
                 root_raw,
                 &plan.stage,
                 vs,
@@ -4723,16 +4782,16 @@ fn prepare_mesh_mirror(
             }
             pipelines.push(pipeline);
         }
-    } else if lampas_shader::dxbc::is_container(&graphics.vs) {
+    } else if lampas_shader::dxbc::is_container(graphics.vs) {
         let mut template: Option<ID3D12PipelineState> = None;
         for index in 0..passes.len() {
             let specialized = if passes.len() > 1 {
-                lampas_shader::dxbc::meshstage::specialize_instance_id(&graphics.vs, index as u32)
+                lampas_shader::dxbc::meshstage::specialize_instance_id(graphics.vs, index as u32)
                     .map_err(|error| {
-                    Error::Windows(format!(
-                        "Direct3D 12 vertex shader instance specialization: {error}"
-                    ))
-                })?
+                        Error::Windows(format!(
+                            "Direct3D 12 vertex shader instance specialization: {error}"
+                        ))
+                    })?
             } else {
                 None
             };
@@ -4743,10 +4802,10 @@ fn prepare_mesh_mirror(
                 continue;
             }
             let is_template = specialized.is_none();
-            let vs = specialized.unwrap_or_else(|| graphics.vs.clone());
+            let vs = specialized.unwrap_or_else(|| graphics.vs.to_vec());
             let pipeline = create_mesh_mirror_pipeline(
                 state,
-                graphics,
+                description,
                 root_raw,
                 &plan.stage,
                 vs,
@@ -4895,34 +4954,26 @@ fn read_mesh_mirror(state: &mut ReplayState) -> Result<Vec<u8>, Error> {
     map_read(&readback, mirror.size)
 }
 
-fn build_mirror_stream_pipeline(
+fn create_stream_pipeline_state(
     state: &ReplayState,
-    description: &md::StreamPipeline,
-    mesh_bytecode: Option<&[u8]>,
-    task_bytecode: Option<&[u8]>,
+    mut subobjects: Vec<md::PipelineSubobject>,
     root_raw: *mut c_void,
 ) -> Result<ID3D12PipelineState, Error> {
-    let mut traced = description.clone();
-    traced.subobjects.retain_mut(|subobject| match subobject {
-        md::PipelineSubobject::CachedPso(_) | md::PipelineSubobject::RootSignature { .. } => false,
-        md::PipelineSubobject::SerializedRootSignature(_) => false,
-        md::PipelineSubobject::MeshShader(bytes) if mesh_bytecode.is_some() => {
-            *bytes = mesh_bytecode.expect("checked mesh bytecode").to_vec();
-            true
-        }
-        md::PipelineSubobject::AmplificationShader(bytes) if task_bytecode.is_some() => {
-            *bytes = task_bytecode.expect("checked task bytecode").to_vec();
-            true
-        }
-        _ => true,
+    subobjects.retain(|subobject| {
+        !matches!(
+            subobject,
+            md::PipelineSubobject::CachedPso(_)
+                | md::PipelineSubobject::RootSignature { .. }
+                | md::PipelineSubobject::SerializedRootSignature(_)
+        )
     });
-    traced.subobjects.insert(
+    subobjects.insert(
         0,
         md::PipelineSubobject::RootSignature {
             root_signature: None,
         },
     );
-    let desc = md::PipelineDesc::Stream(Box::new(traced));
+    let desc = md::PipelineDesc::Stream(Box::new(md::StreamPipeline { subobjects }));
     let mut resolve_root = |root: ObjectId| -> *mut c_void {
         state
             .roots
@@ -4955,6 +5006,28 @@ fn build_mirror_stream_pipeline(
         )));
     }
     Ok(unsafe { ID3D12PipelineState::from_raw(raw) })
+}
+
+fn build_mirror_stream_pipeline(
+    state: &ReplayState,
+    description: &md::StreamPipeline,
+    mesh_bytecode: Option<&[u8]>,
+    task_bytecode: Option<&[u8]>,
+    root_raw: *mut c_void,
+) -> Result<ID3D12PipelineState, Error> {
+    let mut subobjects = description.subobjects.clone();
+    for subobject in &mut subobjects {
+        match subobject {
+            md::PipelineSubobject::MeshShader(bytes) if mesh_bytecode.is_some() => {
+                *bytes = mesh_bytecode.expect("checked mesh bytecode").to_vec();
+            }
+            md::PipelineSubobject::AmplificationShader(bytes) if task_bytecode.is_some() => {
+                *bytes = task_bytecode.expect("checked task bytecode").to_vec();
+            }
+            _ => {}
+        }
+    }
+    create_stream_pipeline_state(state, subobjects, root_raw)
 }
 
 fn prepare_mesh_shader_mirror(

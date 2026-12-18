@@ -824,7 +824,282 @@ pub enum PipelineDesc {
     Stream(Box<StreamPipeline>),
 }
 
+#[derive(Clone, Debug)]
+pub struct GraphicsPipelineView<'a> {
+    pub root_signature: Option<ObjectId>,
+    pub vs: &'a [u8],
+    pub ps: &'a [u8],
+    pub ds: &'a [u8],
+    pub hs: &'a [u8],
+    pub gs: &'a [u8],
+    pub input_layout: &'a [InputElement],
+    pub ib_strip_cut_value: u32,
+    pub primitive_topology_type: u32,
+    pub blend_state: BlendDesc,
+    pub sample_mask: u32,
+    pub rasterizer_state: RasterizerDesc,
+    pub depth_stencil_state: DepthStencilDesc,
+}
+
+fn default_render_target_blend() -> RenderTargetBlend {
+    RenderTargetBlend {
+        blend_enable: false,
+        logic_op_enable: false,
+        src_blend: 1,
+        dest_blend: 0,
+        blend_op: 1,
+        src_blend_alpha: 1,
+        dest_blend_alpha: 0,
+        blend_op_alpha: 1,
+        logic_op: 0,
+        render_target_write_mask: 0,
+    }
+}
+
+fn default_blend_state() -> BlendDesc {
+    let mut targets = [default_render_target_blend(); 8];
+    targets[0].render_target_write_mask = 0xf;
+    BlendDesc {
+        alpha_to_coverage_enable: false,
+        independent_blend_enable: false,
+        render_targets: targets,
+    }
+}
+
+fn default_rasterizer_state() -> RasterizerDesc {
+    RasterizerDesc {
+        fill_mode: 3,
+        cull_mode: 3,
+        front_counter_clockwise: false,
+        depth_bias: 0,
+        depth_bias_clamp: 0.0,
+        slope_scaled_depth_bias: 0.0,
+        depth_clip_enable: true,
+        multisample_enable: false,
+        antialiased_line_enable: false,
+        forced_sample_count: 0,
+        conservative_raster: 0,
+    }
+}
+
+fn default_depth_stencil_op() -> DepthStencilOp {
+    DepthStencilOp {
+        stencil_fail_op: 1,
+        stencil_depth_fail_op: 1,
+        stencil_pass_op: 1,
+        stencil_func: 8,
+    }
+}
+
+fn default_depth_stencil_state() -> DepthStencilDesc {
+    DepthStencilDesc {
+        depth_enable: true,
+        depth_write_mask: 1,
+        depth_func: 2,
+        stencil_enable: false,
+        stencil_read_mask: 0xff,
+        stencil_write_mask: 0xff,
+        front_face: default_depth_stencil_op(),
+        back_face: default_depth_stencil_op(),
+    }
+}
+
+impl GraphicsPipeline {
+    pub fn view(&self) -> GraphicsPipelineView<'_> {
+        GraphicsPipelineView {
+            root_signature: self.root_signature,
+            vs: &self.vs,
+            ps: &self.ps,
+            ds: &self.ds,
+            hs: &self.hs,
+            gs: &self.gs,
+            input_layout: &self.input_layout,
+            ib_strip_cut_value: self.ib_strip_cut_value,
+            primitive_topology_type: self.primitive_topology_type,
+            blend_state: self.blend_state.clone(),
+            sample_mask: self.sample_mask,
+            rasterizer_state: self.rasterizer_state,
+            depth_stencil_state: self.depth_stencil_state,
+        }
+    }
+}
+
 impl PipelineDesc {
+    pub fn graphics(&self) -> Option<GraphicsPipelineView<'_>> {
+        match self {
+            Self::Graphics(graphics) => Some(graphics.view()),
+            Self::Compute(_) => None,
+            Self::Stream(stream) => {
+                let mut root_signature = None;
+                let mut vs: &[u8] = &[];
+                let mut ps: &[u8] = &[];
+                let mut ds: &[u8] = &[];
+                let mut hs: &[u8] = &[];
+                let mut gs: &[u8] = &[];
+                let mut input_layout: &[InputElement] = &[];
+                let mut ib_strip_cut_value = 0;
+                let mut primitive_topology_type = 0;
+                let mut blend_state = default_blend_state();
+                let mut sample_mask = u32::MAX;
+                let mut rasterizer_state = default_rasterizer_state();
+                let mut depth_stencil_state = default_depth_stencil_state();
+                for subobject in &stream.subobjects {
+                    match subobject {
+                        PipelineSubobject::RootSignature {
+                            root_signature: value,
+                        } => {
+                            root_signature = *value;
+                        }
+                        PipelineSubobject::VertexShader(bytes) => vs = bytes,
+                        PipelineSubobject::PixelShader(bytes) => ps = bytes,
+                        PipelineSubobject::DomainShader(bytes) => ds = bytes,
+                        PipelineSubobject::HullShader(bytes) => hs = bytes,
+                        PipelineSubobject::GeometryShader(bytes) => gs = bytes,
+                        PipelineSubobject::InputLayout(elements) => input_layout = elements,
+                        PipelineSubobject::IbStripCutValue(value) => ib_strip_cut_value = *value,
+                        PipelineSubobject::PrimitiveTopology(value) => {
+                            primitive_topology_type = *value;
+                        }
+                        PipelineSubobject::Blend(blend) => blend_state = blend.as_ref().clone(),
+                        PipelineSubobject::SampleMask(value) => sample_mask = *value,
+                        PipelineSubobject::Rasterizer(rasterizer) => {
+                            rasterizer_state = *rasterizer;
+                        }
+                        PipelineSubobject::Rasterizer1(rasterizer) => {
+                            rasterizer_state = RasterizerDesc {
+                                fill_mode: rasterizer.fill_mode,
+                                cull_mode: rasterizer.cull_mode,
+                                front_counter_clockwise: rasterizer.front_counter_clockwise,
+                                depth_bias: rasterizer.depth_bias as i32,
+                                depth_bias_clamp: rasterizer.depth_bias_clamp,
+                                slope_scaled_depth_bias: rasterizer.slope_scaled_depth_bias,
+                                depth_clip_enable: rasterizer.depth_clip_enable,
+                                multisample_enable: rasterizer.multisample_enable,
+                                antialiased_line_enable: rasterizer.antialiased_line_enable,
+                                forced_sample_count: rasterizer.forced_sample_count,
+                                conservative_raster: rasterizer.conservative_raster,
+                            };
+                        }
+                        PipelineSubobject::Rasterizer2(rasterizer) => {
+                            rasterizer_state = RasterizerDesc {
+                                fill_mode: rasterizer.fill_mode,
+                                cull_mode: rasterizer.cull_mode,
+                                front_counter_clockwise: rasterizer.front_counter_clockwise,
+                                depth_bias: rasterizer.depth_bias as i32,
+                                depth_bias_clamp: rasterizer.depth_bias_clamp,
+                                slope_scaled_depth_bias: rasterizer.slope_scaled_depth_bias,
+                                depth_clip_enable: rasterizer.depth_clip_enable,
+                                multisample_enable: false,
+                                antialiased_line_enable: false,
+                                forced_sample_count: rasterizer.forced_sample_count,
+                                conservative_raster: rasterizer.conservative_raster,
+                            };
+                        }
+                        PipelineSubobject::DepthStencil(state) => depth_stencil_state = *state,
+                        PipelineSubobject::DepthStencil1(state) => {
+                            depth_stencil_state = DepthStencilDesc {
+                                depth_enable: state.depth_enable,
+                                depth_write_mask: state.depth_write_mask,
+                                depth_func: state.depth_func,
+                                stencil_enable: state.stencil_enable,
+                                stencil_read_mask: state.stencil_read_mask,
+                                stencil_write_mask: state.stencil_write_mask,
+                                front_face: DepthStencilOp {
+                                    stencil_fail_op: state.front_face.stencil_fail_op,
+                                    stencil_depth_fail_op: state.front_face.stencil_depth_fail_op,
+                                    stencil_pass_op: state.front_face.stencil_pass_op,
+                                    stencil_func: state.front_face.stencil_func,
+                                },
+                                back_face: DepthStencilOp {
+                                    stencil_fail_op: state.back_face.stencil_fail_op,
+                                    stencil_depth_fail_op: state.back_face.stencil_depth_fail_op,
+                                    stencil_pass_op: state.back_face.stencil_pass_op,
+                                    stencil_func: state.back_face.stencil_func,
+                                },
+                            };
+                        }
+                        PipelineSubobject::DepthStencil2(state) => {
+                            depth_stencil_state = DepthStencilDesc {
+                                depth_enable: state.depth_enable,
+                                depth_write_mask: state.depth_write_mask,
+                                depth_func: state.depth_func,
+                                stencil_enable: state.stencil_enable,
+                                stencil_read_mask: state.front_face.stencil_read_mask,
+                                stencil_write_mask: state.front_face.stencil_write_mask,
+                                front_face: DepthStencilOp {
+                                    stencil_fail_op: state.front_face.stencil_fail_op,
+                                    stencil_depth_fail_op: state.front_face.stencil_depth_fail_op,
+                                    stencil_pass_op: state.front_face.stencil_pass_op,
+                                    stencil_func: state.front_face.stencil_func,
+                                },
+                                back_face: DepthStencilOp {
+                                    stencil_fail_op: state.back_face.stencil_fail_op,
+                                    stencil_depth_fail_op: state.back_face.stencil_depth_fail_op,
+                                    stencil_pass_op: state.back_face.stencil_pass_op,
+                                    stencil_func: state.back_face.stencil_func,
+                                },
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                if vs.is_empty() && ps.is_empty() && ds.is_empty() && hs.is_empty() && gs.is_empty()
+                {
+                    return None;
+                }
+                Some(GraphicsPipelineView {
+                    root_signature,
+                    vs,
+                    ps,
+                    ds,
+                    hs,
+                    gs,
+                    input_layout,
+                    ib_strip_cut_value,
+                    primitive_topology_type,
+                    blend_state,
+                    sample_mask,
+                    rasterizer_state,
+                    depth_stencil_state,
+                })
+            }
+        }
+    }
+
+    pub fn compute_only(&self) -> bool {
+        match self {
+            Self::Graphics(_) => false,
+            Self::Compute(_) => true,
+            Self::Stream(stream) => {
+                let mut compute = false;
+                for subobject in &stream.subobjects {
+                    match subobject {
+                        PipelineSubobject::ComputeShader(bytes) if !bytes.is_empty() => {
+                            compute = true;
+                        }
+                        PipelineSubobject::VertexShader(bytes)
+                        | PipelineSubobject::PixelShader(bytes)
+                        | PipelineSubobject::DomainShader(bytes)
+                        | PipelineSubobject::HullShader(bytes)
+                        | PipelineSubobject::GeometryShader(bytes)
+                            if !bytes.is_empty() =>
+                        {
+                            return false;
+                        }
+                        PipelineSubobject::AmplificationShader(bytes)
+                        | PipelineSubobject::MeshShader(bytes)
+                            if !bytes.is_empty() =>
+                        {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                compute
+            }
+        }
+    }
+
     pub fn root_signature(&self) -> Option<ObjectId> {
         match self {
             Self::Graphics(graphics) => graphics.root_signature,

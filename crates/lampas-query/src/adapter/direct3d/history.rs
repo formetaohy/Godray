@@ -296,7 +296,7 @@ fn aspect_probes(
 }
 
 fn tests_from_graphics(
-    graphics: &md::GraphicsPipeline,
+    graphics: &md::GraphicsPipelineView<'_>,
     bindings: &Bindings,
     color_slot: Option<u32>,
 ) -> HistoryTests {
@@ -344,14 +344,21 @@ fn plan_for_draw(capture: &Capture, request: &HistoryRequest, bindings: &Binding
         .iter()
         .position(|resource| *resource == request.image)
         .map(|index| index as u32);
-    let Some(graphics) = bindings
-        .pipeline
-        .and_then(|pipeline| capture.pipelines.get(&pipeline))
-        .and_then(|desc| match desc {
-            md::PipelineDesc::Graphics(graphics) => Some(graphics),
-            _ => None,
-        })
-    else {
+    let graphics = if let Some(pipeline_id) = bindings.pipeline {
+        let Some(graphics) = capture
+            .pipelines
+            .get(&pipeline_id)
+            .and_then(md::PipelineDesc::graphics)
+        else {
+            return ProbePlan {
+                probes: std::mem::take(&mut probes),
+                blockers: Vec::new(),
+                tests: None,
+                color_slot,
+            };
+        };
+        graphics
+    } else {
         return ProbePlan {
             probes: std::mem::take(&mut probes),
             blockers: Vec::new(),
@@ -359,7 +366,7 @@ fn plan_for_draw(capture: &Capture, request: &HistoryRequest, bindings: &Binding
             color_slot,
         };
     };
-    let tests = tests_from_graphics(graphics, bindings, color_slot);
+    let tests = tests_from_graphics(&graphics, bindings, color_slot);
     let mut blockers = history::analytic_blockers(&tests, request.aspect);
     if request.aspect == ImageAspect::Stencil
         && graphics.depth_stencil_state.stencil_write_mask == 0
@@ -725,7 +732,7 @@ mod tests {
             blend(0x7, true, false),
             0xffff_ffff,
         );
-        let tests = tests_from_graphics(&pipeline, &bindings, Some(0));
+        let tests = tests_from_graphics(&pipeline.view(), &bindings, Some(0));
         assert!(tests.depth_test);
         assert!(tests.depth_write);
         assert_eq!(tests.depth_compare, 1);
@@ -757,7 +764,7 @@ mod tests {
         );
         let mut zero_mask = pipeline;
         zero_mask.blend_state.render_targets[0].render_target_write_mask = 0;
-        let tests = tests_from_graphics(&zero_mask, &bindings, Some(0));
+        let tests = tests_from_graphics(&zero_mask.view(), &bindings, Some(0));
         assert_eq!(
             analytic_blockers(&tests, ImageAspect::Color),
             vec!["color write mask", "blend keeps destination"]
