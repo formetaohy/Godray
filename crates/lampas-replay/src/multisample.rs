@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ash::vk;
 use lampas_core::ObjectId;
@@ -29,10 +29,11 @@ impl ImageRestore {
 fn image_restores(
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     warnings: &mut Vec<String>,
+    excluded: &BTreeSet<ObjectId>,
 ) -> BTreeMap<ObjectId, ImageRestore> {
     let mut images: BTreeMap<ObjectId, ImageRestore> = BTreeMap::new();
     for (id, snapshot) in contents {
-        if !snapshot.is_complete() {
+        if excluded.contains(id) || !snapshot.is_complete() {
             continue;
         }
         let Content::Image {
@@ -90,8 +91,9 @@ pub fn restore_multisampled(
     contents: &BTreeMap<ObjectId, ContentSnapshot>,
     warnings: &mut Vec<String>,
     transfers: &mut [Option<crate::transfer::Transfer>],
+    excluded: &BTreeSet<ObjectId>,
 ) -> Result<MultisampleStats, Error> {
-    let images = image_restores(contents, warnings);
+    let images = image_restores(contents, warnings, excluded);
     if images.is_empty() {
         return Ok(MultisampleStats::default());
     }

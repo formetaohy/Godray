@@ -654,6 +654,7 @@ fn execute_core_with(
     let mut patcher = crate::patch::Patcher::build(capture, frame, &scene, &scan, &model)?;
     trace("create descriptors");
     descriptor::create_descriptors(&mut scene, &federation, capture)?;
+    let deferred_contents = crate::content::schedule_start_contents(capture, frame, &model);
     trace("upload contents");
     let (transfers, multisample, content) = crate::content::upload(
         &mut scene,
@@ -662,6 +663,7 @@ fn execute_core_with(
         frame,
         &mut warnings,
         &mut patcher,
+        &deferred_contents,
     )?;
     if let Some(Probe::Mesh(_, Some(patch))) = probe {
         write_mesh_patch(&mut scene, &federation, capture, frame, patch)?;
@@ -759,6 +761,7 @@ fn execute_core_with(
         edits_active: false,
         gpa_samples: HashMap::new(),
         gpa_results_warned: false,
+        deferred_contents,
     };
     replayer.mark_host_descriptor_spans(capture, frame);
     let instrumentation_realm = match probe {
@@ -1140,6 +1143,7 @@ struct Replayer {
     edits_active: bool,
     gpa_samples: HashMap<(ObjectId, u32), u32>,
     gpa_results_warned: bool,
+    deferred_contents: crate::content::DeferredStartContents,
 }
 
 enum PreparedEditKind {
@@ -9046,6 +9050,7 @@ impl Replayer {
                 self.pending_host_descriptors = rest.to_vec();
                 self.apply_host_descriptor(capture, &event)?;
             }
+            self.apply_deferred_start_contents(capture, frame, sequence)?;
             match operations[*index] {
                 crate::schedule::Operation::Submit(_) => {
                     let item = recorded[*index]
@@ -9070,6 +9075,7 @@ impl Replayer {
         for event in std::mem::take(&mut self.pending_host_descriptors) {
             self.apply_host_descriptor(capture, &event)?;
         }
+        self.apply_deferred_start_contents(capture, frame, u64::MAX)?;
         self.sync_custom_border_colors(capture, frame, u64::MAX)?;
         if !pending_writes.is_empty() {
             let batch = std::mem::take(&mut pending_writes);
@@ -9225,6 +9231,36 @@ impl Replayer {
             staged.push((realm, self.host_write_staging.len() - 1));
         }
         Ok(staged)
+    }
+
+    fn apply_deferred_start_contents(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        sequence: u64,
+    ) -> Result<(), Error> {
+        let ids = self.deferred_contents.due(sequence);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.deferred_contents.remove(&ids);
+        self.federation.wait_idle()?;
+        let Replayer {
+            scene,
+            federation,
+            warnings,
+            patcher,
+            transfers,
+            content,
+            multisample,
+            ..
+        } = self;
+        let stats = crate::content::upload_deferred(
+            scene, federation, capture, frame, warnings, patcher, transfers, content, &ids,
+        )?;
+        multisample.images += stats.images;
+        multisample.sample_layers += stats.sample_layers;
+        federation.wait_idle()
     }
 
     fn apply_trailing_host_writes(

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ash::vk;
 use lampas_core::ObjectId;
@@ -103,6 +103,117 @@ impl ContentStats {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DeferredStartContents {
+    pub by_sequence: BTreeMap<u64, BTreeSet<ObjectId>>,
+    pub ids: BTreeSet<ObjectId>,
+}
+
+impl DeferredStartContents {
+    pub fn due(&self, sequence: u64) -> BTreeSet<ObjectId> {
+        self.by_sequence
+            .range(..=sequence)
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect()
+    }
+
+    pub fn remove(&mut self, ids: &BTreeSet<ObjectId>) {
+        for id in ids {
+            self.ids.remove(id);
+        }
+        self.by_sequence.retain(|_, pending| {
+            pending.retain(|id| !ids.contains(id));
+            !pending.is_empty()
+        });
+    }
+}
+
+pub fn schedule_start_contents(
+    capture: &lampas_frame::Capture,
+    frame: u32,
+    model: &lampas_frame::Frame,
+) -> DeferredStartContents {
+    let mut first_use: BTreeMap<ObjectId, u64> = BTreeMap::new();
+    let mut record = |id: ObjectId, sequence: u64| {
+        if id.is_none() {
+            return;
+        }
+        first_use
+            .entry(id)
+            .and_modify(|current| *current = (*current).min(sequence))
+            .or_insert(sequence);
+    };
+    for event in &model.events {
+        if event.kind == lampas_frame::EventKind::Snapshot
+            || event.queue == lampas_frame::HOST_QUEUE
+        {
+            continue;
+        }
+        for edge in &event.edges {
+            record(edge.resource, event.submission);
+        }
+        for attachment in &event.attachments {
+            record(attachment.image, event.submission);
+        }
+        if let Some(target) = event.depth_target {
+            record(target, event.submission);
+        }
+        for target in &event.targets {
+            record(*target, event.submission);
+        }
+    }
+    let mut entries: Vec<(ObjectId, u64, ObjectId, u64, u64)> = Vec::new();
+    for entry in capture.objects.iter() {
+        let Some(content) = capture.resource_content(frame, entry.id) else {
+            continue;
+        };
+        let Some(start) = content.start.as_ref() else {
+            continue;
+        };
+        if !start.is_complete() {
+            continue;
+        }
+        let Some(binding) = entry.object.memory() else {
+            continue;
+        };
+        let Some(memory) = binding.memory else {
+            continue;
+        };
+        if binding.size == 0 {
+            continue;
+        }
+        let use_sequence = first_use.get(&entry.id).copied().unwrap_or(0);
+        entries.push((
+            entry.id,
+            use_sequence,
+            memory,
+            binding.offset,
+            binding.offset.saturating_add(binding.size),
+        ));
+    }
+    defer_aliased_start_contents(entries)
+}
+
+fn defer_aliased_start_contents(
+    mut entries: Vec<(ObjectId, u64, ObjectId, u64, u64)>,
+) -> DeferredStartContents {
+    entries.sort_by_key(|(id, sequence, ..)| (*sequence, *id));
+    let mut accepted: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut deferred = DeferredStartContents::default();
+    for (id, sequence, memory, start, end) in entries {
+        let ranges = accepted.entry(memory).or_default();
+        let overlaps = ranges
+            .iter()
+            .any(|(other_start, other_end)| start < *other_end && *other_start < end);
+        ranges.push((start, end));
+        if overlaps {
+            deferred.ids.insert(id);
+            deferred.by_sequence.entry(sequence).or_default().insert(id);
+        }
+    }
+    deferred
+}
+
 pub fn upload(
     scene: &mut Scene,
     federation: &crate::federation::Federation,
@@ -110,6 +221,7 @@ pub fn upload(
     frame: u32,
     warnings: &mut Vec<String>,
     patcher: &mut Patcher,
+    deferred: &DeferredStartContents,
 ) -> Result<
     (
         Vec<Option<crate::transfer::Transfer>>,
@@ -127,25 +239,83 @@ pub fn upload(
     let mut transfers: Vec<Option<crate::transfer::Transfer>> =
         (0..federation.realms.len()).map(|_| None).collect();
     let mut stats = ContentStats::default();
-    let multisample = crate::multisample::restore_multisampled(
+    let multisample = upload_plan(
         scene,
         federation,
         capture,
         frame,
-        &contents,
         warnings,
+        patcher,
         &mut transfers,
+        &mut stats,
+        &contents,
+        &deferred.ids,
     )?;
-    let mut plan = Plan::build(scene, &contents, warnings)?;
+    scene.start_contents = contents;
+    Ok((transfers, multisample, stats))
+}
+
+pub fn upload_deferred(
+    scene: &mut Scene,
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
+    warnings: &mut Vec<String>,
+    patcher: &mut Patcher,
+    transfers: &mut Vec<Option<crate::transfer::Transfer>>,
+    stats: &mut ContentStats,
+    ids: &BTreeSet<ObjectId>,
+) -> Result<crate::multisample::MultisampleStats, Error> {
+    let contents: BTreeMap<ObjectId, ContentSnapshot> = scene
+        .start_contents
+        .iter()
+        .filter(|(id, _)| ids.contains(id))
+        .map(|(id, snapshot)| (*id, snapshot.clone()))
+        .collect();
+    if contents.is_empty() {
+        return Ok(crate::multisample::MultisampleStats::default());
+    }
+    upload_plan(
+        scene,
+        federation,
+        capture,
+        frame,
+        warnings,
+        patcher,
+        transfers,
+        stats,
+        &contents,
+        &BTreeSet::new(),
+    )
+}
+
+fn upload_plan(
+    scene: &mut Scene,
+    federation: &crate::federation::Federation,
+    capture: &lampas_frame::Capture,
+    frame: u32,
+    warnings: &mut Vec<String>,
+    patcher: &mut Patcher,
+    transfers: &mut Vec<Option<crate::transfer::Transfer>>,
+    stats: &mut ContentStats,
+    contents: &BTreeMap<ObjectId, ContentSnapshot>,
+    excluded: &BTreeSet<ObjectId>,
+) -> Result<crate::multisample::MultisampleStats, Error> {
+    if transfers.len() < federation.realms.len() {
+        transfers.resize_with(federation.realms.len(), || None);
+    }
+    let multisample = crate::multisample::restore_multisampled(
+        scene, federation, capture, frame, contents, warnings, transfers, excluded,
+    )?;
+    let mut plan = Plan::build(scene, contents, warnings, excluded)?;
     if plan.chunks.is_empty() {
-        scene.start_contents = contents;
-        return Ok((transfers, multisample, stats));
+        return Ok(multisample);
     }
     let mut patched = Patched::default();
     for mut chunk in std::mem::take(&mut plan.chunks) {
         let realm = chunk.realm;
         stats.account(realm, chunk.bytes);
-        let transfer = transfer_for(&mut transfers, federation, capture, frame, realm)?;
+        let transfer = transfer_for(transfers, federation, capture, frame, realm)?;
         let context = federation.realm(realm);
         let mut lease = transfer.acquire()?;
         let dedicated = (chunk.bytes > lease.capacity())
@@ -165,7 +335,7 @@ pub fn upload(
             }
             None => (lease.buffer(), lease.memory()),
         };
-        write_chunk(pointer, &chunk, &contents, scene, patcher, &mut patched)?;
+        write_chunk(pointer, &chunk, contents, scene, patcher, &mut patched)?;
         if let Some(staging) = dedicated {
             unsafe { context.device.unmap_memory(staging.memory) };
             lease.defer(crate::transfer::Garbage::Buffer(staging.buffer));
@@ -179,13 +349,12 @@ pub fn upload(
             &mut chunk,
             scene,
             &mut plan,
-            &contents,
+            contents,
             &mut lease,
         )?;
         lease.submit()?;
     }
-    scene.start_contents = contents;
-    Ok((transfers, multisample, stats))
+    Ok(multisample)
 }
 
 #[derive(Default)]
@@ -262,6 +431,7 @@ impl Plan {
         scene: &Scene,
         contents: &BTreeMap<ObjectId, ContentSnapshot>,
         warnings: &mut Vec<String>,
+        excluded: &BTreeSet<ObjectId>,
     ) -> Result<Self, Error> {
         let mut plan = Self {
             chunks: Vec::new(),
@@ -271,6 +441,9 @@ impl Plan {
         let mut chunk = Chunk::new();
         for memory_first in [true, false] {
             for (id, snapshot) in contents {
+                if excluded.contains(id) {
+                    continue;
+                }
                 let memory = matches!(snapshot.content, Content::Memory { .. });
                 if memory != memory_first {
                     continue;
@@ -995,5 +1168,52 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
         ImageAspect::Plane0 => vk::ImageAspectFlags::PLANE_0,
         ImageAspect::Plane1 => vk::ImageAspectFlags::PLANE_1,
         ImageAspect::Plane2 => vk::ImageAspectFlags::PLANE_2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliased_start_contents_are_deferred_to_the_later_first_use() {
+        let memory = ObjectId::from_raw(7);
+        let schedule = defer_aliased_start_contents(vec![
+            (ObjectId::from_raw(30), 540, memory, 4096, 8192),
+            (ObjectId::from_raw(10), 263, memory, 4096, 12288),
+            (ObjectId::from_raw(20), 300, memory, 16384, 32768),
+            (ObjectId::from_raw(40), 600, memory, 24576, 32768),
+        ]);
+        assert_eq!(schedule.ids.len(), 2);
+        assert!(schedule.ids.contains(&ObjectId::from_raw(30)));
+        assert!(schedule.ids.contains(&ObjectId::from_raw(40)));
+        assert_eq!(
+            schedule.due(540),
+            [ObjectId::from_raw(30)].into_iter().collect()
+        );
+        assert_eq!(
+            schedule.due(600),
+            [ObjectId::from_raw(30), ObjectId::from_raw(40)]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    #[test]
+    fn disjoint_memory_ranges_upload_start_contents_immediately() {
+        let memory = ObjectId::from_raw(7);
+        let schedule = defer_aliased_start_contents(vec![
+            (ObjectId::from_raw(10), 100, memory, 0, 4096),
+            (ObjectId::from_raw(20), 200, memory, 4096, 8192),
+            (
+                ObjectId::from_raw(30),
+                300,
+                ObjectId::from_raw(8),
+                4096,
+                8192,
+            ),
+        ]);
+        assert!(schedule.ids.is_empty());
+        assert!(schedule.by_sequence.is_empty());
     }
 }
