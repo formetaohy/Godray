@@ -399,6 +399,7 @@ pub fn constants_text(
     for command in commands.iter().take(event as usize - 1) {
         state.apply(command);
     }
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     if let Some(state_object) = state.state_object {
         return state_object_constants_text(
             capture,
@@ -408,6 +409,7 @@ pub fn constants_text(
             state_object,
             &state,
             stage_filter,
+            &search,
         );
     }
     let Some(pipeline_id) = state.pipeline else {
@@ -443,7 +445,6 @@ pub fn constants_text(
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();
     let mut resolved = Vec::new();
-    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     for (stage, _name, visibility, bytecode) in stage_for_pipeline(pipeline) {
         if stage_filter.is_some_and(|requested| requested != stage) {
             continue;
@@ -1110,6 +1111,7 @@ fn state_object_constants_text(
     state_object: ObjectId,
     state: &ConstantState,
     stage_filter: Option<ShaderStage>,
+    search: &DebugSearch,
 ) -> Result<String, Error> {
     let object = capture
         .state_objects
@@ -1119,8 +1121,8 @@ fn state_object_constants_text(
                 state_object: state_object.raw(),
             },
         ))?;
-    let graph = state_graph(capture, state_object)?;
-    let exports = export_reflections(&graph);
+    let graph = state_graph(capture, state_object, search)?;
+    let exports = export_reflections(&graph, search);
     let is_raytracing =
         object.desc.object_type == 1 || matches!(command, md::Command::DispatchRays { .. });
     if !is_raytracing {

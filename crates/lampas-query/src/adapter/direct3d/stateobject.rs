@@ -8,6 +8,7 @@ use lampas_shader::dxil::state::LibraryRuntime;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::Error;
+use crate::adapter::debug::DebugSearch;
 
 const MAX_DEPTH: u32 = 16;
 
@@ -40,6 +41,7 @@ fn collect(
     graph: &mut StateGraph,
     depth: u32,
     chain: &mut BTreeSet<ObjectId>,
+    search: &DebugSearch,
 ) -> Result<(), Error> {
     if depth > MAX_DEPTH {
         return Err(unsupported(
@@ -57,7 +59,7 @@ fn collect(
         ));
     };
     if let Some(base) = object.base {
-        collect(capture, base, graph, depth + 1, chain)?;
+        collect(capture, base, graph, depth + 1, chain, search)?;
     }
     let mut subobject_names: BTreeMap<usize, String> = BTreeMap::new();
     for (index, subobject) in object.desc.subobjects.iter().enumerate() {
@@ -84,7 +86,7 @@ fn collect(
                     continue;
                 }
                 graph.libraries.push(library.clone());
-                if let Some(runtime) = library_runtime(library)? {
+                if let Some(runtime) = library_runtime(library, search)? {
                     merge_library_runtime(graph, &runtime, exports, subobject_names.get(&index));
                 }
             }
@@ -93,7 +95,7 @@ fn collect(
                 exports,
             } => {
                 if let Some(collection) = collection {
-                    collect(capture, *collection, graph, depth + 1, chain)?;
+                    collect(capture, *collection, graph, depth + 1, chain, search)?;
                 }
                 let _ = exports;
             }
@@ -162,8 +164,17 @@ fn collect(
     Ok(())
 }
 
-fn library_runtime(code: &[u8]) -> Result<Option<LibraryRuntime>, Error> {
-    match lampas_shader::dxil::state::library_runtime(code) {
+fn library_runtime(code: &[u8], search: &DebugSearch) -> Result<Option<LibraryRuntime>, Error> {
+    let reflection = match search.library_reflection(code, ShaderStage::Compute) {
+        Ok(Some(reflection)) => reflection,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                format!("Direct3D 12 library reflection failed: {error}"),
+            )));
+        }
+    };
+    match lampas_shader::dxil::state::library_runtime(code, reflection) {
         Ok(runtime) => Ok(runtime),
         Err(error) => Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
             format!("Direct3D 12 library reflection failed: {error}"),
@@ -215,10 +226,14 @@ fn exports_for(associations: &[(String, Vec<String>)], subobject: &str) -> Vec<S
     out
 }
 
-pub fn state_graph(capture: &Capture, id: ObjectId) -> Result<StateGraph, Error> {
+pub fn state_graph(
+    capture: &Capture,
+    id: ObjectId,
+    search: &DebugSearch,
+) -> Result<StateGraph, Error> {
     let mut graph = StateGraph::default();
     let mut chain = BTreeSet::new();
-    collect(capture, id, &mut graph, 0, &mut chain)?;
+    collect(capture, id, &mut graph, 0, &mut chain, search)?;
     Ok(graph)
 }
 
@@ -228,10 +243,14 @@ pub struct ExportReflection {
     pub constant_buffers: Vec<lampas_shader::dxbc::reflect::ConstantBuffer>,
 }
 
-pub fn export_reflections(graph: &StateGraph) -> Vec<ExportReflection> {
+pub fn export_reflections(graph: &StateGraph, search: &DebugSearch) -> Vec<ExportReflection> {
     let mut out = Vec::new();
     for library in &graph.libraries {
-        let Ok(Some(runtime)) = lampas_shader::dxil::state::library_runtime(library) else {
+        let Ok(Some(reflection)) = search.library_reflection(library, ShaderStage::Compute) else {
+            continue;
+        };
+        let Ok(Some(runtime)) = lampas_shader::dxil::state::library_runtime(library, reflection)
+        else {
             continue;
         };
         for (name, stage) in &runtime.export_stage {

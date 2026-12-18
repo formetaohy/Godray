@@ -42,13 +42,11 @@ fn function_stage(shader_kind: u32) -> ShaderStage {
     }
 }
 
-pub fn library_runtime(code: &[u8]) -> Result<Option<LibraryRuntime>> {
+pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option<LibraryRuntime>> {
     let Some(chunk) = reflect::container_chunk(code, b"RDAT") else {
         return Ok(None);
     };
     let data = rdat::parse(chunk)?;
-    let library: LibraryReflection = reflect::library_reflection(code, ShaderStage::Compute)?
-        .unwrap_or_else(|| unreachable!("the RDAT chunk was located"));
     let mut runtime = LibraryRuntime {
         constant_buffers: library.reflection.constant_buffers,
         ..LibraryRuntime::default()

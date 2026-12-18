@@ -43,4 +43,18 @@ impl<'a> DebugSearch<'a> {
         lampas_shader::direct3d::reflection_with_debug(bytecode, stage, &self.files, &self.roots)
             .map_err(|error| error.to_string())
     }
+
+    pub fn library_reflection(
+        &self,
+        bytecode: &[u8],
+        stage: ShaderStage,
+    ) -> Result<Option<lampas_shader::dxil::reflect::LibraryReflection>, String> {
+        lampas_shader::direct3d::library_reflection_with_debug(
+            bytecode,
+            stage,
+            &self.files,
+            &self.roots,
+        )
+        .map_err(|error| error.to_string())
+    }
 }

@@ -282,6 +282,29 @@ pub fn reflection_with_debug(
     }
 }
 
+pub fn library_reflection_with_debug(
+    bytecode: &[u8],
+    stage: ShaderStage,
+    files: &[(&str, &[u8])],
+    search_roots: &[PathBuf],
+) -> Result<Option<dxil::LibraryReflection>> {
+    let Some(mut library) = dxil::library_reflection(bytecode, stage)? else {
+        return Ok(None);
+    };
+    let Some(path) = pdb::debug_path(bytecode) else {
+        return Ok(Some(library));
+    };
+    let Some(bytes) = resolve_debug_bytes(&path, files, search_roots) else {
+        return Ok(Some(library));
+    };
+    if let Some(container) = pdb::debug_container(&bytes)
+        && let Some(debug) = dxil::debug_reflection(&container, stage)?
+    {
+        library.reflection = merge(Some(library.reflection), debug, stage);
+    }
+    Ok(Some(library))
+}
+
 pub fn reflection_with_pdb(
     bytecode: &[u8],
     stage: ShaderStage,

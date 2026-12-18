@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{Capture, write};
 use lampas_format::reader::Verification;
+use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
 struct Scratch {
@@ -171,6 +172,234 @@ fn direct3d_capture_embeds_sidecar_pdb_from_search_directories() {
     let text = lampas_query::adapter::direct3d::reflection_text(&capture, None, &[]);
     assert!(text.contains("name=Frame"), "{text}");
     assert!(text.contains("world"), "{text}");
+}
+
+fn state_object_capture_records(library: Vec<u8>, pdb: &[u8], pdb_name: &str) -> Vec<md::Record> {
+    vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::DebugFile(md::DebugFile {
+            path: pdb_name.to_owned(),
+            data: pdb.to_vec(),
+        }),
+        md::Record::StateObject {
+            id: ObjectId::from_raw(6),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 1,
+                    roots: Vec::new(),
+                    subobjects: vec![md::StateSubobject::DxilLibrary {
+                        library,
+                        exports: Vec::new(),
+                    }],
+                },
+            },
+        },
+    ]
+}
+
+fn root_constants_signature(register: u32, space: u32, count: u32) -> Vec<u8> {
+    let words: &[u32] = &[2, 1, 24, 0, 0, 0, 1, 0, 0x24, register, space, count];
+    let mut blob = Vec::new();
+    for word in words {
+        blob.extend_from_slice(&word.to_le_bytes());
+    }
+    blob
+}
+
+#[test]
+fn direct3d_state_object_constants_use_sidecar_pdb_layouts() {
+    let scratch = Scratch::new("state-constants");
+    let library = std::fs::read(fixture("stripped_library.dxil")).unwrap();
+    let pdb = std::fs::read(fixture("stripped_library.pdb")).unwrap();
+    let identifier = [0x42u8; 32];
+    let mut record = identifier.to_vec();
+    for word in 0..8u32 {
+        record.extend_from_slice(&(0x3f80_0000 + word).to_le_bytes());
+    }
+    record.resize(64, 0);
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "rays.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::DebugFile(md::DebugFile {
+            path: "stripped_library.pdb".to_owned(),
+            data: pdb,
+        }),
+        md::Record::RootSignature {
+            id: ObjectId::from_raw(4),
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: root_constants_signature(0, 1, 20),
+                library: None,
+            },
+        },
+        md::Record::Resource {
+            id: ObjectId::from_raw(5),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "rays".to_owned(),
+                heap: md::HeapType::Upload,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 256 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::StateObject {
+            id: ObjectId::from_raw(6),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 1,
+                    roots: Vec::new(),
+                    subobjects: vec![
+                        md::StateSubobject::DxilLibrary {
+                            library,
+                            exports: Vec::new(),
+                        },
+                        md::StateSubobject::GlobalRootSignature {
+                            root_signature: Some(ObjectId::from_raw(4)),
+                        },
+                    ],
+                },
+            },
+        },
+        md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+            state_object: ObjectId::from_raw(6),
+            kind: md::IdentifierKind::Shader,
+            name: "main".to_owned(),
+            data: identifier.to_vec(),
+        }),
+        md::Record::Queue {
+            id: ObjectId::from_raw(20),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 10_000_000,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(20),
+                commands: vec![
+                    md::Command::SetStateObject {
+                        state_object: Some(ObjectId::from_raw(6)),
+                    },
+                    md::Command::SetComputeRootSignature {
+                        root_signature: Some(ObjectId::from_raw(4)),
+                    },
+                    md::Command::SetComputeRoot32BitConstants {
+                        root_parameter: 0,
+                        values: (0..20u32)
+                            .map(|index| if index == 0 { 0x3f80_0000 } else { 0 })
+                            .collect(),
+                        offset: 0,
+                    },
+                    md::Command::DispatchRays {
+                        desc: md::DispatchRaysDesc {
+                            ray_generation: Some(md::BufferRange {
+                                address: md::BufferAddress {
+                                    resource: ObjectId::from_raw(5),
+                                    offset: 0,
+                                },
+                                size: 64,
+                            }),
+                            miss: None,
+                            hit_group: None,
+                            callable: None,
+                            width: 1,
+                            height: 1,
+                            depth: 1,
+                        },
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: ObjectId::from_raw(5),
+            data: record,
+        },
+    ];
+    let path = scratch.dir.join("rays.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None, &[]).unwrap();
+    assert!(text.contains("name=Frame"), "{text}");
+    assert!(text.contains("world"), "{text}");
+    assert!(text.contains("uv"), "{text}");
+    assert!(text.contains("1.0"), "{text}");
+}
+
+#[test]
+fn direct3d_state_object_libraries_restore_sidecar_pdb_layouts() {
+    for (library_name, pdb_name) in [
+        ("stripped_library.dxil", "stripped_library.pdb"),
+        ("stripped_node_library.dxil", "stripped_node_library.pdb"),
+    ] {
+        let scratch = Scratch::new("state-pdb");
+        let library = std::fs::read(fixture(library_name)).unwrap();
+        let pdb = std::fs::read(fixture(pdb_name)).unwrap();
+        let without = state_object_capture_records(library.clone(), &[], pdb_name);
+        let path = scratch.dir.join("without.lcap");
+        write(&path, &without).unwrap();
+        let capture = Capture::load(&path, Verification::Complete).unwrap();
+        let inferred = lampas_query::adapter::direct3d::reflection_text(&capture, None, &[]);
+        assert!(inferred.contains("member0"), "{inferred}");
+        assert!(!inferred.contains("world"), "{inferred}");
+        assert!(!inferred.contains("scale"), "{inferred}");
+
+        let records = state_object_capture_records(library, &pdb, pdb_name);
+        let path = scratch.dir.join("with.lcap");
+        write(&path, &records).unwrap();
+        let capture = Capture::load(&path, Verification::Complete).unwrap();
+        let restored = lampas_query::adapter::direct3d::reflection_text(&capture, None, &[]);
+        if library_name == "stripped_library.dxil" {
+            assert!(restored.contains("state:6:library:0"), "{restored}");
+            assert!(restored.contains("ray generation"), "{restored}");
+            assert!(restored.contains("name=Frame"), "{restored}");
+            assert!(restored.contains("world"), "{restored}");
+            assert!(restored.contains("uv"), "{restored}");
+        } else {
+            assert!(restored.contains("state:6:library:0"), "{restored}");
+            assert!(restored.contains("node"), "{restored}");
+            assert!(restored.contains("name=Frame"), "{restored}");
+            assert!(restored.contains("scale"), "{restored}");
+            assert!(restored.contains("offset"), "{restored}");
+        }
+    }
 }
 
 fn pipeline_capture_records(dxil: Vec<u8>) -> Vec<md::Record> {

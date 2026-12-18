@@ -15,6 +15,55 @@ fn reflect_bytecode(
     super::reflect_bytecode(bytecode, stage, search)
 }
 
+fn bindings_from_reflection(reflection: &Reflection) -> Vec<BindingReflection> {
+    let mut bindings = Vec::new();
+    let mut used_buffers = std::collections::BTreeSet::new();
+    for binding in &reflection.bindings {
+        let buffer = if binding.kind == BindingKind::UniformBuffer {
+            reflection
+                .constant_buffers
+                .iter()
+                .find(|buffer| buffer.space == binding.space && buffer.register == binding.register)
+        } else {
+            None
+        };
+        if let Some(buffer) = buffer {
+            used_buffers.insert((buffer.space, buffer.register));
+        }
+        bindings.push(BindingReflection {
+            kind: binding.kind.name().to_owned(),
+            set: binding.space,
+            binding: binding.register,
+            array: if binding.count <= 1 {
+                "scalar".to_owned()
+            } else {
+                binding.count.to_string()
+            },
+            name: binding.name.clone(),
+            size: buffer.map(|buffer| buffer.layout.size()),
+            layout: buffer.map(|buffer| buffer.layout.clone()),
+        });
+    }
+    for buffer in &reflection.constant_buffers {
+        if used_buffers.contains(&(buffer.space, buffer.register)) {
+            continue;
+        }
+        bindings.push(BindingReflection {
+            kind: "uniform buffer".to_owned(),
+            set: buffer.space,
+            binding: buffer.register,
+            array: "scalar".to_owned(),
+            name: buffer.name.clone(),
+            size: Some(buffer.layout.size()),
+            layout: Some(buffer.layout.clone()),
+        });
+    }
+    bindings.sort_by(|left, right| {
+        (left.set, left.binding, &left.name).cmp(&(right.set, right.binding, &right.name))
+    });
+    bindings
+}
+
 fn convert(
     label: String,
     stage: ShaderStage,
@@ -23,50 +72,7 @@ fn convert(
     let stage_name = stage.name();
     match result {
         Ok(Some(reflection)) => {
-            let mut bindings = Vec::new();
-            let mut used_buffers = std::collections::BTreeSet::new();
-            for binding in &reflection.bindings {
-                let buffer = if binding.kind == BindingKind::UniformBuffer {
-                    reflection.constant_buffers.iter().find(|buffer| {
-                        buffer.space == binding.space && buffer.register == binding.register
-                    })
-                } else {
-                    None
-                };
-                if let Some(buffer) = buffer {
-                    used_buffers.insert((buffer.space, buffer.register));
-                }
-                bindings.push(BindingReflection {
-                    kind: binding.kind.name().to_owned(),
-                    set: binding.space,
-                    binding: binding.register,
-                    array: if binding.count <= 1 {
-                        "scalar".to_owned()
-                    } else {
-                        binding.count.to_string()
-                    },
-                    name: binding.name.clone(),
-                    size: buffer.map(|buffer| buffer.layout.size()),
-                    layout: buffer.map(|buffer| buffer.layout.clone()),
-                });
-            }
-            for buffer in &reflection.constant_buffers {
-                if used_buffers.contains(&(buffer.space, buffer.register)) {
-                    continue;
-                }
-                bindings.push(BindingReflection {
-                    kind: "uniform buffer".to_owned(),
-                    set: buffer.space,
-                    binding: buffer.register,
-                    array: "scalar".to_owned(),
-                    name: buffer.name.clone(),
-                    size: Some(buffer.layout.size()),
-                    layout: Some(buffer.layout.clone()),
-                });
-            }
-            bindings.sort_by(|left, right| {
-                (left.set, left.binding, &left.name).cmp(&(right.set, right.binding, &right.name))
-            });
+            let bindings = bindings_from_reflection(&reflection);
             ShaderReflection {
                 label,
                 stage: Some(stage_name.to_owned()),
@@ -270,7 +276,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
         for subobject in &state_object.desc.subobjects {
             if let md::StateSubobject::DxilLibrary { library, .. } = subobject {
                 let label = format!("state:{}:library:{index}", id.raw());
-                shaders.push(library_shader_reflection(label, library));
+                shaders.push(library_shader_reflection(label, library, &search));
                 index += 1;
             }
         }
@@ -278,7 +284,11 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
     shaders
 }
 
-fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection {
+fn library_shader_reflection(
+    label: String,
+    library: &[u8],
+    search: &DebugSearch,
+) -> ShaderReflection {
     if library.is_empty() {
         return ShaderReflection {
             label,
@@ -289,7 +299,7 @@ fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection 
             issue: Some("DXIL library is empty".to_owned()),
         };
     }
-    let result = lampas_shader::dxil::reflect::library_reflection(library, ShaderStage::Compute);
+    let result = search.library_reflection(library, ShaderStage::Compute);
     match result {
         Ok(Some(library)) => {
             let entries = library
@@ -324,24 +334,7 @@ fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection 
                     }
                 })
                 .collect();
-            let bindings = library
-                .reflection
-                .bindings
-                .iter()
-                .map(|binding| BindingReflection {
-                    kind: binding.kind.name().to_owned(),
-                    set: binding.space,
-                    binding: binding.register,
-                    array: if binding.count <= 1 {
-                        "scalar".to_owned()
-                    } else {
-                        binding.count.to_string()
-                    },
-                    name: binding.name.clone(),
-                    size: None,
-                    layout: None,
-                })
-                .collect();
+            let bindings = bindings_from_reflection(&library.reflection);
             ShaderReflection {
                 label,
                 stage: Some("library".to_owned()),
@@ -365,7 +358,7 @@ fn library_shader_reflection(label: String, library: &[u8]) -> ShaderReflection 
             entries: Vec::new(),
             bindings: Vec::new(),
             push_constants: Vec::new(),
-            issue: Some(error.to_string()),
+            issue: Some(error),
         },
     }
 }

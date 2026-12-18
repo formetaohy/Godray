@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use lampas_shader::direct3d::{reflection, reflection_with_pdb, reflection_with_search_path};
+use lampas_shader::direct3d::{
+    library_reflection_with_debug, reflection, reflection_with_pdb, reflection_with_search_path,
+};
 use lampas_shader::dxil::pdb;
 use lampas_shader::layout::{LayoutOrigin, LayoutType};
 use lampas_shader::reflect::ShaderStage;
@@ -109,6 +111,64 @@ fn debug_search_path_resolves_container_pdb_relative_to_capture() {
             .iter()
             .any(|member| member.name == "world")
     );
+}
+
+const LIBRARY: &[u8] = include_bytes!("fixtures/stripped_library.dxil");
+const LIBRARY_PDB: &[u8] = include_bytes!("fixtures/stripped_library.pdb");
+const NODE_LIBRARY: &[u8] = include_bytes!("fixtures/stripped_node_library.dxil");
+const NODE_LIBRARY_PDB: &[u8] = include_bytes!("fixtures/stripped_node_library.pdb");
+
+#[test]
+fn stripped_dxil_libraries_restore_declared_layouts_from_sidecar_pdb() {
+    assert_eq!(
+        pdb::debug_path(LIBRARY).as_deref(),
+        Some("stripped_library.pdb")
+    );
+    assert_eq!(
+        pdb::debug_path(NODE_LIBRARY).as_deref(),
+        Some("stripped_node_library.pdb")
+    );
+    let files = [("stripped_library.pdb", LIBRARY_PDB)];
+    let library = library_reflection_with_debug(LIBRARY, ShaderStage::RayGeneration, &files, &[])
+        .expect("library reflection parses")
+        .expect("library reflection is present");
+    let buffer = &library.reflection.constant_buffers[0];
+    assert_eq!(buffer.name, "Frame");
+    assert_eq!(
+        buffer
+            .layout
+            .members()
+            .iter()
+            .map(|member| (member.name.as_str(), member.origin))
+            .collect::<Vec<_>>(),
+        [
+            ("world", LayoutOrigin::Declared),
+            ("uv", LayoutOrigin::Declared)
+        ]
+    );
+    assert_eq!(library.functions[0].unmangled_name, "main");
+    assert_eq!(library.functions[0].shader_kind, 7);
+
+    let files = [("stripped_node_library.pdb", NODE_LIBRARY_PDB)];
+    let library = library_reflection_with_debug(NODE_LIBRARY, ShaderStage::Node, &files, &[])
+        .expect("node library reflection parses")
+        .expect("node library reflection is present");
+    let buffer = &library.reflection.constant_buffers[0];
+    assert_eq!(buffer.name, "Frame");
+    assert_eq!(
+        buffer
+            .layout
+            .members()
+            .iter()
+            .map(|member| (member.name.as_str(), member.origin))
+            .collect::<Vec<_>>(),
+        [
+            ("scale", LayoutOrigin::Declared),
+            ("offset", LayoutOrigin::Declared)
+        ]
+    );
+    assert_eq!(library.functions[0].unmangled_name, "main");
+    assert_eq!(library.functions[0].shader_kind, 15);
 }
 
 #[test]

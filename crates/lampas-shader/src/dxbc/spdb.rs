@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 
 use crate::binding::BindingKind;
@@ -713,6 +713,269 @@ pub(crate) fn fit_cbuffer_layout(layout: &mut LayoutType, extent: u32) {
     *size = extent.max(computed);
 }
 
+fn hlsl_tokens(source: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = source.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+        } else if ch == '/' && chars.clone().nth(1) == Some('/') {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    break;
+                }
+            }
+        } else if ch == '/' && chars.clone().nth(1) == Some('*') {
+            chars.next();
+            chars.next();
+            let mut previous = '\0';
+            for next in chars.by_ref() {
+                if previous == '*' && next == '/' {
+                    break;
+                }
+                previous = next;
+            }
+        } else if ch == '"' {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '\\' {
+                    chars.next();
+                } else if next == '"' {
+                    break;
+                }
+            }
+        } else if ch == '#' {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    break;
+                }
+            }
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut ident = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    ident.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ident);
+        } else if ch.is_ascii_digit() {
+            let mut number = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_alphanumeric() || next == '.' {
+                    number.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(number);
+        } else {
+            tokens.push(ch.to_string());
+            chars.next();
+        }
+    }
+    tokens
+}
+
+fn trailing_number(token: &str) -> Option<u32> {
+    let digits: String = token
+        .chars()
+        .skip_while(|character| !character.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn parse_binding_register(tokens: &[String]) -> Option<(u32, u32)> {
+    let start = tokens.iter().position(|token| token == "register")?;
+    if tokens.get(start + 1).map(String::as_str) != Some("(") {
+        return None;
+    }
+    let mut register = None;
+    let mut space = 0u32;
+    let mut depth = 0usize;
+    let mut index = start + 2;
+    while let Some(token) = tokens.get(index) {
+        match token.as_str() {
+            "(" => depth += 1,
+            ")" if depth == 0 => break,
+            ")" => depth -= 1,
+            "," if depth == 0 => {}
+            "space" => {
+                let next = tokens.get(index + 1)?;
+                if next == "(" {
+                    space = tokens.get(index + 2)?.parse().ok()?;
+                    index += 3;
+                } else {
+                    space = trailing_number(next)?;
+                    index += 1;
+                }
+            }
+            token if depth == 0 => {
+                if register.is_none()
+                    && (token.starts_with('b') || token.starts_with('t'))
+                    && let Some(value) = trailing_number(token)
+                {
+                    register = Some(value);
+                } else if let Some(value) = token.strip_prefix("space").and_then(trailing_number) {
+                    space = value;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    register.map(|register| (space, register))
+}
+
+struct SourceCbuffer {
+    name: String,
+    identifiers: BTreeSet<String>,
+    register: Option<(u32, u32)>,
+}
+
+fn parse_source_cbuffers(source: &str) -> Vec<SourceCbuffer> {
+    let tokens = hlsl_tokens(source);
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < tokens.len() {
+        let keyword = tokens[cursor].as_str();
+        if keyword != "cbuffer" && keyword != "tbuffer" {
+            cursor += 1;
+            continue;
+        }
+        let Some(name) = tokens.get(cursor + 1).cloned() else {
+            break;
+        };
+        let mut header = Vec::new();
+        let mut index = cursor + 2;
+        while let Some(token) = tokens.get(index) {
+            if token == "{" {
+                break;
+            }
+            header.push(token.clone());
+            index += 1;
+        }
+        if tokens.get(index).map(String::as_str) != Some("{") {
+            cursor = index.saturating_add(1);
+            continue;
+        }
+        let register = parse_binding_register(&header);
+        index += 1;
+        let mut depth = 1usize;
+        let mut identifiers = BTreeSet::new();
+        while let Some(token) = tokens.get(index) {
+            match token.as_str() {
+                "{" => depth += 1,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                token => {
+                    if token.chars().next().is_some_and(|character| {
+                        character.is_ascii_alphabetic() || character == '_'
+                    }) && token
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                    {
+                        identifiers.insert(token.to_owned());
+                    }
+                }
+            }
+            index += 1;
+        }
+        if !name.is_empty() {
+            out.push(SourceCbuffer {
+                name,
+                identifiers,
+                register,
+            });
+        }
+        cursor = index.saturating_add(1);
+    }
+    out
+}
+
+fn pdb_sources<'s, S: pdb::Source<'s> + 's>(pdb: &mut pdb::PDB<'s, S>) -> Vec<String> {
+    let names: Vec<pdb::StreamIndex> = match pdb.pdb_information() {
+        Ok(info) => match info.stream_names() {
+            Ok(streams) => streams
+                .iter()
+                .filter(|stream| {
+                    let name = stream.name.as_bytes();
+                    name.starts_with(b"/src/files/")
+                        || (!name.starts_with(b"/") && !name.starts_with(b"\\") && !name.is_empty())
+                })
+                .map(|stream| stream.stream_id)
+                .collect(),
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    let mut sources = Vec::new();
+    for index in names {
+        if let Ok(Some(stream)) = pdb.raw_stream(index) {
+            let text = String::from_utf8_lossy(stream.as_ref()).into_owned();
+            if text.contains("cbuffer") || text.contains("tbuffer") {
+                sources.push(text);
+            }
+        }
+    }
+    sources
+}
+
+fn recover_cbuffer_names<'s, S: pdb::Source<'s> + 's>(
+    pdb: &mut pdb::PDB<'s, S>,
+    cbuffers: &BTreeMap<(u32, u32), Vec<Variable>>,
+) -> BTreeMap<(u32, u32), String> {
+    let declarations: Vec<SourceCbuffer> = pdb_sources(pdb)
+        .iter()
+        .flat_map(|source| parse_source_cbuffers(source))
+        .collect();
+    let mut names = BTreeMap::new();
+    for ((space, register), variables) in cbuffers {
+        let names_set: BTreeSet<&str> = variables
+            .iter()
+            .map(|variable| variable.name.as_str())
+            .collect();
+        if names_set.is_empty() {
+            continue;
+        }
+        let scored: Vec<((usize, bool), &str)> = declarations
+            .iter()
+            .filter_map(|declaration| {
+                let matched = names_set
+                    .iter()
+                    .filter(|name| declaration.identifiers.contains(**name))
+                    .count();
+                (matched > 0).then_some((
+                    (matched, declaration.register == Some((*space, *register))),
+                    declaration.name.as_str(),
+                ))
+            })
+            .collect();
+        let Some(best_key) = scored.iter().map(|(key, _)| *key).max() else {
+            continue;
+        };
+        let best_names: BTreeSet<&str> = scored
+            .iter()
+            .filter(|(key, _)| *key == best_key)
+            .map(|(_, name)| *name)
+            .collect();
+        if best_names.len() == 1
+            && (best_key.0 == names_set.len() || declarations.len() == 1)
+            && let Some(name) = best_names.first()
+        {
+            names.insert((*space, *register), (*name).to_owned());
+        }
+    }
+    names
+}
+
 fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> {
     let mut pdb = pdb::PDB::open(Cursor::new(pdb_bytes)).ok()?;
     let tpi = {
@@ -793,8 +1056,13 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
             _ => {}
         }
     }
+    let cbuffer_names = recover_cbuffer_names(&mut pdb, &cbuffers);
     let mut constant_buffers = Vec::new();
     for ((space, register), variables) in cbuffers {
+        let recovered = cbuffer_names
+            .get(&(space, register))
+            .cloned()
+            .unwrap_or_default();
         let mut members = Vec::new();
         for variable in variables {
             let Some(ty) = resolve_layout(&types, variable.ty, 0) else {
@@ -826,12 +1094,21 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
             .map(|member| member.offset.saturating_add(member.ty.size()))
             .max()
             .unwrap_or(0);
+        if !recovered.is_empty() {
+            bindings.push(ResourceBinding {
+                name: recovered.clone(),
+                kind: BindingKind::UniformBuffer,
+                register,
+                space,
+                count: 1,
+            });
+        }
         constant_buffers.push(ConstantBuffer {
-            name: String::new(),
+            name: recovered.clone(),
             register,
             space,
             layout: LayoutType::Struct {
-                name: String::new(),
+                name: recovered,
                 members,
                 size,
             },

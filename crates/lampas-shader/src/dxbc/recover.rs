@@ -221,21 +221,34 @@ fn declaration_range_count(indices: &[u32]) -> u32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixRole {
+    RowMajor,
+    ColumnMajor,
+}
+
 #[derive(Default)]
 struct SlotUsage {
     mask: u8,
     reads: BTreeSet<u8>,
     hints: [u8; 4],
+    row_major_evidence: bool,
+    column_major_evidence: bool,
 }
 
 impl SlotUsage {
-    fn record(&mut self, mask: u8, hint: Option<u8>) {
+    fn record(&mut self, mask: u8, hint: Option<u8>, role: Option<MatrixRole>) {
         self.mask |= mask;
         self.reads.insert(mask);
         if let Some(hint) = hint {
             for component in mask_bits(mask) {
                 self.hints[component as usize] |= hint;
             }
+        }
+        match role {
+            Some(MatrixRole::RowMajor) => self.row_major_evidence = true,
+            Some(MatrixRole::ColumnMajor) => self.column_major_evidence = true,
+            None => {}
         }
     }
 }
@@ -440,6 +453,52 @@ fn element_layout(mask: u8, hints: &[u8; 4]) -> LayoutType {
     }
 }
 
+fn unused_gap(entry: &ConstantBufferUsage, covered: &BTreeMap<u32, u8>, from: u32) -> Option<u32> {
+    let mut slot = from;
+    while slot < entry.count && !entry.slots.contains_key(&slot) && !covered.contains_key(&slot) {
+        slot += 1;
+    }
+    (slot < entry.count).then_some(slot - from)
+}
+
+fn matrix_role(
+    op_name: &str,
+    parsed: &[Operand],
+    dest_index: Option<usize>,
+    operand_index: usize,
+) -> Option<MatrixRole> {
+    let source_start = dest_index?.checked_add(1)?;
+    if operand_index < source_start {
+        return None;
+    }
+    let source_position = operand_index - source_start;
+    let sources = parsed.get(source_start..).unwrap_or(&[]);
+    match op_name {
+        "dp2" | "dp3" | "dp4" => match source_position {
+            0 => Some(MatrixRole::RowMajor),
+            1 => Some(MatrixRole::ColumnMajor),
+            _ => None,
+        },
+        "mad" => {
+            let other_position = match source_position {
+                0 => Some(1),
+                1 => Some(0),
+                _ => None,
+            };
+            let other = other_position.and_then(|position| sources.get(position))?;
+            if other.component_mask().count_ones() != 1 {
+                return None;
+            }
+            match source_position {
+                0 => Some(MatrixRole::ColumnMajor),
+                1 => Some(MatrixRole::RowMajor),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
     let mut members = Vec::new();
     let mut covered: BTreeMap<u32, u8> = BTreeMap::new();
@@ -482,7 +541,7 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
     }
 
     let mut matrix_slots = BTreeSet::new();
-    let ordered: Vec<(u32, u8, ScalarType)> = entry
+    let ordered: Vec<(u32, u8, ScalarType, bool, bool)> = entry
         .slots
         .iter()
         .filter_map(|(&slot, usage)| {
@@ -501,14 +560,18 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
             if !mask_scalar_consistent(&usage.hints, read_mask) {
                 return None;
             }
-            Some((slot, (read_mask, scalar_for_hints(&usage.hints, read_mask))))
+            Some((
+                slot,
+                read_mask,
+                scalar_for_hints(&usage.hints, read_mask),
+                usage.row_major_evidence,
+                usage.column_major_evidence,
+            ))
         })
-        .map(|(slot, (mask, scalar))| (slot, mask, scalar))
         .collect();
     let mut cursor = 0usize;
     while cursor < ordered.len() {
-        let (start_slot, mask, scalar) = ordered[cursor];
-        let rows = mask.count_ones();
+        let (_, mask, scalar, _, _) = ordered[cursor];
         let mut end = cursor + 1;
         while end < ordered.len()
             && ordered[end].0 == ordered[end - 1].0 + 1
@@ -517,30 +580,60 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
         {
             end += 1;
         }
-        let mut offset = 0usize;
-        let run = end - cursor;
-        while offset < run {
-            let columns = (run - offset).min(4);
-            if columns < 2 {
-                break;
+        let mut chunk_start = cursor;
+        while chunk_start < end {
+            let mut chunk_end = chunk_start;
+            let mut row_evidence = false;
+            let mut column_evidence = false;
+            while chunk_end < end && chunk_end - chunk_start < 4 {
+                let candidate = &ordered[chunk_end];
+                let next_row = row_evidence || candidate.3;
+                let next_column = column_evidence || candidate.4;
+                if chunk_end > chunk_start && next_row && next_column {
+                    break;
+                }
+                row_evidence = next_row;
+                column_evidence = next_column;
+                chunk_end += 1;
             }
-            let slot = start_slot + offset as u32;
-            members.push(LayoutMember {
-                name: format!("{name}[{slot}]"),
-                offset: slot.saturating_mul(16),
-                ty: LayoutType::Matrix {
-                    scalar,
-                    rows,
-                    columns: columns as u32,
-                    stride: 16,
-                    row_major: false,
-                },
-                origin: LayoutOrigin::Inferred,
-            });
-            for inner in 0..columns as u32 {
-                matrix_slots.insert(slot + inner);
+            let row_major = row_evidence && !column_evidence;
+            let explicit_orientation = row_evidence ^ column_evidence;
+            let count = chunk_end - chunk_start;
+            let mut units = count;
+            let slot = ordered[chunk_start].0;
+            if explicit_orientation && chunk_end == end {
+                let last_slot = ordered[end - 1].0;
+                if let Some(gap) = unused_gap(entry, &covered, last_slot + 1) {
+                    let gap = usize::try_from(gap).unwrap_or(usize::MAX);
+                    let remaining = 4 - count;
+                    if gap <= remaining {
+                        units += gap;
+                    }
+                }
             }
-            offset += columns;
+            let shape = if row_major {
+                (units as u32, mask.count_ones(), true)
+            } else {
+                (mask.count_ones(), units as u32, false)
+            };
+            if shape.0 >= 2 && shape.1 >= 2 {
+                members.push(LayoutMember {
+                    name: format!("{name}[{slot}]"),
+                    offset: slot.saturating_mul(16),
+                    ty: LayoutType::Matrix {
+                        scalar,
+                        rows: shape.0,
+                        columns: shape.1,
+                        stride: 16,
+                        row_major: shape.2,
+                    },
+                    origin: LayoutOrigin::Inferred,
+                });
+                for inner in 0..units as u32 {
+                    matrix_slots.insert(slot + inner);
+                }
+            }
+            chunk_start = chunk_end;
         }
         cursor = end;
     }
@@ -989,14 +1082,15 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                         None => (base, None),
                     };
                     let usage = entry.dynamic.entry(base).or_default();
-                    usage.record(mask, hint);
+                    usage.record(mask, hint, None);
                     if let Some(max) = max {
                         let current = entry.dynamic_max.entry(base).or_insert(max);
                         *current = (*current).max(max);
                     }
                 } else {
+                    let role = matrix_role(op_name, &parsed, dest_index, index);
                     let usage = entry.slots.entry(base).or_default();
-                    usage.record(mask, hint);
+                    usage.record(mask, hint, role);
                 }
             } else if let Some(hint) = hint
                 && operand.register_type == OPERAND_TEMP

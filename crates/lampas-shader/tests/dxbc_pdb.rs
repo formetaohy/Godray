@@ -41,9 +41,16 @@ fn assert_probe_reflection(reflection: &lampas_shader::dxbc::reflect::Reflection
         .iter()
         .find(|buffer| buffer.space == 0 && buffer.register == 0)
         .expect("Frame constant buffer");
-    let LayoutType::Struct { members, size, .. } = &frame.layout else {
+    assert_eq!(frame.name, "Frame");
+    let LayoutType::Struct {
+        name: layout_name,
+        members,
+        size,
+    } = &frame.layout
+    else {
         panic!("Frame layout is a struct");
     };
+    assert_eq!(layout_name, "Frame");
     assert_eq!(*size, 272);
     let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
     assert_eq!(
@@ -170,9 +177,16 @@ fn assert_probe_reflection(reflection: &lampas_shader::dxbc::reflect::Reflection
         .iter()
         .find(|buffer| buffer.space == 1 && buffer.register == 2)
         .expect("Extra constant buffer");
-    let LayoutType::Struct { members, size, .. } = &extra.layout else {
+    assert_eq!(extra.name, "Extra");
+    let LayoutType::Struct {
+        name: extra_name,
+        members,
+        size,
+    } = &extra.layout
+    else {
         panic!("Extra layout is a struct");
     };
+    assert_eq!(extra_name, "Extra");
     assert_eq!(*size, 96);
     assert_eq!(
         members
@@ -194,6 +208,14 @@ fn assert_probe_reflection(reflection: &lampas_shader::dxbc::reflect::Reflection
             .iter()
             .all(|member| member.origin == LayoutOrigin::Declared)
     );
+    let uniform_names: Vec<&str> = reflection
+        .bindings
+        .iter()
+        .filter(|binding| binding.kind == BindingKind::UniformBuffer)
+        .map(|binding| binding.name.as_str())
+        .collect();
+    assert!(uniform_names.contains(&"Frame"), "{uniform_names:?}");
+    assert!(uniform_names.contains(&"Extra"), "{uniform_names:?}");
 }
 
 #[test]

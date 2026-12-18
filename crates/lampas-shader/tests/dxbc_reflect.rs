@@ -497,6 +497,19 @@ fn real_stripped_shader_infers_bounded_dynamic_array_and_trailing_member() {
         .find(|member| member.name == "values")
         .expect("declared values");
     assert_eq!(values.ty, declared_values.ty);
+    let basis = inferred.constant_buffers[0]
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.offset == 0)
+        .expect("leading row-major matrix");
+    let declared_basis = declared.constant_buffers[0]
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.name == "basis")
+        .expect("declared basis");
+    assert_eq!(basis.ty, declared_basis.ty);
     let marker = members
         .iter()
         .find(|member| member.offset == 192)
@@ -508,6 +521,26 @@ fn real_stripped_shader_infers_bounded_dynamic_array_and_trailing_member() {
         .find(|member| member.name == "marker")
         .expect("declared marker");
     assert_eq!(marker.ty, declared_marker.ty);
+}
+
+const MATRIX_PROBE: &[u8] = include_bytes!("fixtures/dxbc_matrix_probe.cso");
+const MATRIX_PROBE_PDB: &[u8] = include_bytes!("fixtures/dxbc_matrix_probe.pdb");
+
+#[test]
+fn real_stripped_shader_infers_matrix_orientation_and_unused_columns() {
+    let inferred = reflection(MATRIX_PROBE)
+        .unwrap()
+        .expect("inferred reflection");
+    let declared = reflection_with_pdb(MATRIX_PROBE, ShaderStage::Fragment, MATRIX_PROBE_PDB)
+        .unwrap()
+        .expect("declared reflection");
+    let inferred = inferred.constant_buffers[0].layout.members();
+    let declared = declared.constant_buffers[0].layout.members();
+    assert_eq!(inferred.len(), declared.len());
+    for (member, expected) in inferred.iter().zip(declared) {
+        assert_eq!(member.offset, expected.offset);
+        assert_eq!(member.ty, expected.ty, "{}", expected.name);
+    }
 }
 
 #[test]
