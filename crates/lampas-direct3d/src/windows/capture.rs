@@ -7,7 +7,7 @@ use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use lampas_core::{CallStack, ObjectId};
@@ -213,6 +213,7 @@ struct Wrapper {
     interfaces: Vec<GUID>,
     commands: Mutex<Vec<md::Command>>,
     command_stacks: Mutex<Vec<u32>>,
+    descriptor_cursor: AtomicU64,
     self_pointer: AtomicUsize,
     proxies: Mutex<Vec<usize>>,
     _storage: Box<[usize]>,
@@ -424,6 +425,8 @@ struct State {
     query_heaps: BTreeMap<u32, LiveQueryHeap>,
     query_types: BTreeMap<u32, u32>,
     descriptors: BTreeMap<(u32, u32), md::Descriptor>,
+    descriptor_sequence: u64,
+    descriptor_writes: Vec<(u64, md::DescriptorWrite)>,
     meta_commands: BTreeMap<u32, LiveMetaCommand>,
     shader_cache_sessions: BTreeMap<u32, usize>,
     default_psdb: Option<md::PsdbBinding>,
@@ -613,6 +616,8 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         query_heaps: BTreeMap::new(),
         query_types: BTreeMap::new(),
         descriptors: BTreeMap::new(),
+        descriptor_sequence: 0,
+        descriptor_writes: Vec::new(),
         meta_commands: BTreeMap::new(),
         shader_cache_sessions: BTreeMap::new(),
         default_psdb: None,
@@ -1787,6 +1792,8 @@ fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
     guard.descriptor_heaps.clear();
     guard.descriptors.clear();
+    guard.descriptor_sequence = 0;
+    guard.descriptor_writes.clear();
     guard.queues.clear();
     guard.fences.clear();
     guard.query_heaps.clear();
@@ -2196,6 +2203,7 @@ unsafe fn wrap_object(
         interfaces,
         commands: Mutex::new(Vec::new()),
         command_stacks: Mutex::new(Vec::new()),
+        descriptor_cursor: AtomicU64::new(0),
         self_pointer: AtomicUsize::new(0),
         proxies: Mutex::new(Vec::new()),
         _storage: storage,
@@ -4100,16 +4108,33 @@ fn record_command(
                 return;
             }
             let stack = guard.capture_stack();
-            wrapper
+            let mut commands = wrapper
                 .commands
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(command);
-            wrapper
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut stacks = wrapper
                 .command_stacks
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(stack);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cursor = wrapper.descriptor_cursor.load(Ordering::Relaxed);
+            let start = guard
+                .descriptor_writes
+                .partition_point(|(sequence, _)| *sequence <= cursor);
+            if start < guard.descriptor_writes.len() {
+                let writes: Vec<md::DescriptorWrite> = guard.descriptor_writes[start..]
+                    .iter()
+                    .map(|(_, write)| write.clone())
+                    .collect();
+                let sequence = guard
+                    .descriptor_writes
+                    .last()
+                    .map_or(cursor, |(sequence, _)| *sequence);
+                wrapper.descriptor_cursor.store(sequence, Ordering::Relaxed);
+                commands.push(md::Command::DescriptorWrites { writes });
+                stacks.push(0);
+            }
+            commands.push(command);
+            stacks.push(stack);
         }
         Err(message) => {
             if foreign_take() {
@@ -8291,6 +8316,34 @@ unsafe extern "system" fn device_evict(
     unsafe { (vtable.Evict)(wrapper.inner, pointers.len() as u32, pointers.as_ptr()) }
 }
 
+fn write_descriptor_slot(
+    state: &mut State,
+    heap: u32,
+    index: u32,
+    descriptor: Option<md::Descriptor>,
+) {
+    match &descriptor {
+        Some(descriptor) => {
+            state.descriptors.insert((heap, index), descriptor.clone());
+        }
+        None => {
+            state.descriptors.remove(&(heap, index));
+        }
+    }
+    state.descriptor_sequence += 1;
+    let sequence = state.descriptor_sequence;
+    state.descriptor_writes.push((
+        sequence,
+        md::DescriptorWrite {
+            reference: md::DescriptorRef {
+                heap: ObjectId::from_raw(heap),
+                index,
+            },
+            descriptor,
+        },
+    ));
+}
+
 fn store_descriptor(
     state: &mut State,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -8298,7 +8351,7 @@ fn store_descriptor(
 ) -> Result<(), String> {
     match state.resolve_cpu_handle(dest) {
         Ok((heap, index)) => {
-            state.descriptors.insert((heap, index), descriptor);
+            write_descriptor_slot(state, heap, index, Some(descriptor));
             Ok(())
         }
         Err(_) if foreign_take() => {
@@ -8590,15 +8643,7 @@ fn copy_descriptor_range(
         return Err("Direct3D 12 descriptor copy exceeds the target heap".to_owned());
     }
     for (offset, value) in source.iter().enumerate() {
-        let key = (heap, index + offset as u32);
-        match value {
-            Some(descriptor) => {
-                state.descriptors.insert(key, descriptor.clone());
-            }
-            None => {
-                state.descriptors.remove(&key);
-            }
-        }
+        write_descriptor_slot(state, heap, index + offset as u32, value.clone());
     }
     Ok(())
 }
@@ -12507,19 +12552,20 @@ unsafe extern "system" fn queue_execute_command_lists(
         unsafe { execute_queue(wrapper.inner, &real_lists) };
         return;
     }
-    apply_descriptor_copies(&mut guard.descriptors, &commands);
     flush_mapped_buffers(&mut guard);
     poll_live_trigger(&mut guard);
     if guard.mode == FrameMode::Legacy {
         guard.frames += 1;
         let frame = guard.frames;
         if frame < guard.settings.first {
+            apply_descriptor_copies(&mut guard.descriptors, &commands);
             apply_states(&mut guard, &commands);
             drop(guard);
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
         }
         if frame > guard.settings.last {
+            apply_descriptor_copies(&mut guard.descriptors, &commands);
             drop(guard);
             unsafe { execute_queue(wrapper.inner, &real_lists) };
             return;
@@ -12528,6 +12574,7 @@ unsafe extern "system" fn queue_execute_command_lists(
             drop(guard);
             abort_capture(&message);
         }
+        apply_descriptor_copies(&mut guard.descriptors, &commands);
         if let State {
             active, resources, ..
         } = &mut *guard
@@ -12562,6 +12609,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         drop(guard);
         abort_capture(&message);
     }
+    apply_descriptor_copies(&mut guard.descriptors, &commands);
     record_present_submission(&mut guard, submission, &stacks);
     drop(guard);
     unsafe { execute_queue(wrapper.inner, &real_lists) };
@@ -13347,6 +13395,22 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         .collect();
     guard.records.push(md::Record::FrameBegin(frame));
     let record_start = guard.records.len() - 1;
+    let valid_resources: BTreeSet<u32> = live.iter().map(|resource| resource.id).collect();
+    let descriptors: Vec<(u32, u32, md::Descriptor)> = guard
+        .descriptors
+        .iter()
+        .filter(|(_, descriptor)| descriptor_resources_valid(descriptor, &valid_resources))
+        .map(|((heap, index), descriptor)| (*heap, *index, descriptor.clone()))
+        .collect();
+    for (heap, index, descriptor) in descriptors {
+        guard.records.push(md::Record::Descriptor {
+            frame,
+            heap: ObjectId::from_raw(heap),
+            index,
+            descriptor,
+        });
+    }
+    guard.descriptor_writes.clear();
     let fence_values: Vec<(ObjectId, u64)> = guard
         .fences
         .values()
@@ -13434,28 +13498,6 @@ fn finish_frame(
         guard.records.push(md::Record::Present { frame, present });
     }
     guard.records.push(md::Record::FrameEnd(frame));
-    let valid_resources: BTreeSet<u32> = guard
-        .records
-        .iter()
-        .filter_map(|record| match record {
-            md::Record::Resource { id, .. } => Some(id.raw()),
-            _ => None,
-        })
-        .collect();
-    let descriptors: Vec<(u32, u32, md::Descriptor)> = guard
-        .descriptors
-        .iter()
-        .filter(|(_, descriptor)| descriptor_resources_valid(descriptor, &valid_resources))
-        .map(|((heap, index), descriptor)| (*heap, *index, descriptor.clone()))
-        .collect();
-    for (heap, index, descriptor) in descriptors {
-        guard.records.push(md::Record::Descriptor {
-            frame,
-            heap: ObjectId::from_raw(heap),
-            index,
-            descriptor,
-        });
-    }
     for resource in &live {
         let id = ObjectId::from_raw(resource.id);
         if let Some(data) = start.remove(&resource.id) {
@@ -13490,6 +13532,7 @@ fn finish_frame(
             resource.layouts = current.clone();
         }
     }
+    guard.descriptor_writes.clear();
     if frame != guard.settings.last {
         return Ok(None);
     }

@@ -5577,6 +5577,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     let context = ManuallyDrop::new(unsafe {
         ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
     });
+    let initial_commands = super::snapshot::capture(&guard.objects, &context)?;
     let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
         .resources
         .values()
@@ -5596,11 +5597,12 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         start.insert(id, data);
     }
     guard.records.push(md::Record::FrameBegin(frame));
+    let initial_stacks = vec![0; initial_commands.len()];
     guard.active = Some(ActiveFrame {
         frame,
         start,
-        commands: Vec::new(),
-        command_stacks: Vec::new(),
+        commands: initial_commands,
+        command_stacks: initial_stacks,
     });
     Ok(())
 }

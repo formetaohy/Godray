@@ -463,6 +463,39 @@ impl Descriptor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DescriptorWrite {
+    pub reference: DescriptorRef,
+    pub descriptor: Option<Descriptor>,
+}
+
+impl DescriptorWrite {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.reference.encode(writer);
+        match &self.descriptor {
+            Some(descriptor) => {
+                writer.bool(true);
+                descriptor.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let reference = DescriptorRef::decode(reader)?;
+        let descriptor = if reader.bool()? {
+            Some(Descriptor::decode(reader)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            reference,
+            descriptor,
+        })
+    }
+}
+
 fn put_optional_srv(writer: &mut Writer, value: Option<SrvDesc>) {
     match value {
         Some(desc) => {

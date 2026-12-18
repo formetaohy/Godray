@@ -6,6 +6,7 @@ mod msaa;
 mod query;
 mod replay;
 mod shader;
+mod snapshot;
 mod trace;
 mod translate;
 

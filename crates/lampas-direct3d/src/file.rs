@@ -874,7 +874,7 @@ impl Capture {
         }
         for (&meta_command, entry) in &capture.meta_commands {
             if !entry.creation.references.is_empty() {
-                capture.validate_meta_payload(None, &entry.creation)?;
+                capture.validate_meta_payload(None, &entry.creation, None)?;
             }
             let _ = meta_command;
         }
@@ -966,8 +966,13 @@ impl Capture {
                 .get(&frame)
                 .expect("enumerated frame exists")
                 .clone();
+            let mut descriptors: BTreeSet<md::DescriptorRef> = capture
+                .descriptors_for_frame(frame)
+                .keys()
+                .copied()
+                .collect();
             for submission in &entry.submissions {
-                capture.validate_submission(frame, submission)?;
+                capture.validate_submission(frame, submission, &mut descriptors)?;
             }
             if let Some(present) = entry.present {
                 capture.require_swapchain(present.swapchain)?;
@@ -1019,7 +1024,12 @@ impl Capture {
         Ok(capture)
     }
 
-    fn validate_submission(&self, frame: u32, submission: &md::Submission) -> Result<(), Error> {
+    fn validate_submission(
+        &self,
+        frame: u32,
+        submission: &md::Submission,
+        descriptors: &mut BTreeSet<md::DescriptorRef>,
+    ) -> Result<(), Error> {
         if let md::Submission::HostWrite {
             resource,
             offset,
@@ -1091,7 +1101,7 @@ impl Capture {
         match submission {
             md::Submission::Execute { commands, .. } => {
                 for command in commands {
-                    self.validate_command(frame, command)?;
+                    self.validate_command(frame, command, descriptors)?;
                 }
             }
             md::Submission::HostWrite { .. }
@@ -1131,7 +1141,12 @@ impl Capture {
         Ok(())
     }
 
-    fn validate_command(&self, frame: u32, command: &md::Command) -> Result<(), Error> {
+    fn validate_command(
+        &self,
+        frame: u32,
+        command: &md::Command,
+        descriptors: &mut BTreeSet<md::DescriptorRef>,
+    ) -> Result<(), Error> {
         match command {
             md::Command::Barrier(md::ResourceBarrier::Transition { resource, .. }) => {
                 self.require_resource(*resource)?;
@@ -1216,7 +1231,7 @@ impl Capture {
             } => {}
             md::Command::SetGraphicsRootDescriptorTable { base, .. }
             | md::Command::SetComputeRootDescriptorTable { base, .. } => {
-                self.require_descriptor_ref(frame, *base)?;
+                self.require_descriptor_ref_in(frame, *base, descriptors)?;
             }
             md::Command::SetGraphicsRootBufferView { resource, .. }
             | md::Command::SetComputeRootBufferView { resource, .. } => {
@@ -1241,15 +1256,15 @@ impl Capture {
                 depth_stencil,
             } => {
                 for target in render_targets {
-                    self.require_descriptor_ref(frame, *target)?;
+                    self.require_descriptor_ref_in(frame, *target, descriptors)?;
                 }
                 if let Some(target) = depth_stencil {
-                    self.require_descriptor_ref(frame, *target)?;
+                    self.require_descriptor_ref_in(frame, *target, descriptors)?;
                 }
             }
             md::Command::ClearDepthStencilView { view, .. }
             | md::Command::ClearRenderTargetView { view, .. } => {
-                self.require_descriptor_ref(frame, *view)?;
+                self.require_descriptor_ref_in(frame, *view, descriptors)?;
             }
             md::Command::ClearUnorderedAccessViewUint {
                 gpu_view,
@@ -1263,8 +1278,8 @@ impl Capture {
                 resource,
                 ..
             } => {
-                self.require_descriptor_ref(frame, *gpu_view)?;
-                self.require_descriptor_ref(frame, *cpu_view)?;
+                self.require_descriptor_ref_in(frame, *gpu_view, descriptors)?;
+                self.require_descriptor_ref_in(frame, *cpu_view, descriptors)?;
                 self.require_resource(*resource)?;
             }
             md::Command::ResolveSubresource {
@@ -1480,14 +1495,14 @@ impl Capture {
                 ..
             } => {
                 for target in render_targets {
-                    self.require_descriptor_ref(frame, target.view)?;
+                    self.require_descriptor_ref_in(frame, target.view, descriptors)?;
                     if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
                         self.require_resource(resolve.source)?;
                         self.require_resource(resolve.destination)?;
                     }
                 }
                 if let Some(depth) = depth_stencil {
-                    self.require_descriptor_ref(frame, depth.view)?;
+                    self.require_descriptor_ref_in(frame, depth.view, descriptors)?;
                     for ending in [&depth.depth_ending, &depth.stencil_ending] {
                         if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
                             self.require_resource(resolve.source)?;
@@ -1521,7 +1536,7 @@ impl Capture {
                 payload,
             } => {
                 self.require_meta_command(*meta_command)?;
-                self.validate_meta_payload(Some(frame), payload)?;
+                self.validate_meta_payload(Some(frame), payload, Some(descriptors))?;
             }
             md::Command::CopyBufferRegions { regions } => {
                 for region in regions {
@@ -1636,6 +1651,17 @@ impl Capture {
                 for conversion in conversions {
                     self.require_buffer_address(conversion.source)?;
                     self.require_buffer_address(conversion.destination)?;
+                }
+            }
+            md::Command::DescriptorWrites { writes } => {
+                for write in writes {
+                    self.require_descriptor_bounds(write.reference, 1)?;
+                    if let Some(descriptor) = &write.descriptor {
+                        self.require_descriptor_content(descriptor)?;
+                        descriptors.insert(write.reference);
+                    } else {
+                        descriptors.remove(&write.reference);
+                    }
                 }
             }
             md::Command::CopyDescriptors { ranges, .. } => {
@@ -2133,6 +2159,7 @@ impl Capture {
         &self,
         frame: Option<u32>,
         payload: &md::MetaCommandPayload,
+        descriptors: Option<&BTreeSet<md::DescriptorRef>>,
     ) -> Result<(), Error> {
         for reference in &payload.references {
             let offset = reference.offset() as usize;
@@ -2151,7 +2178,12 @@ impl Capture {
                 }
                 md::MetaCommandReference::CpuDescriptor { descriptor, .. }
                 | md::MetaCommandReference::GpuDescriptor { descriptor, .. } => match frame {
-                    Some(frame) => self.require_descriptor_ref(frame, *descriptor)?,
+                    Some(frame) => match descriptors {
+                        Some(descriptors) => {
+                            self.require_descriptor_ref_in(frame, *descriptor, descriptors)?;
+                        }
+                        None => self.require_descriptor_ref(frame, *descriptor)?,
+                    },
                     None => self.require_descriptor_heap(descriptor.heap)?,
                 },
             }
@@ -2447,6 +2479,63 @@ impl Capture {
                 reference.heap.raw(),
                 reference.index
             )));
+        }
+        Ok(())
+    }
+
+    fn require_descriptor_ref_in(
+        &self,
+        frame: u32,
+        reference: md::DescriptorRef,
+        descriptors: &BTreeSet<md::DescriptorRef>,
+    ) -> Result<(), Error> {
+        self.require_descriptor_heap(reference.heap)?;
+        if !self.descriptors.contains_key(&(frame, reference)) && !descriptors.contains(&reference)
+        {
+            return Err(Error::Windows(format!(
+                "direct3d frame {frame} command references unrecorded descriptor {}:{}",
+                reference.heap.raw(),
+                reference.index
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_descriptor_content(&self, descriptor: &md::Descriptor) -> Result<(), Error> {
+        match descriptor {
+            md::Descriptor::ConstantBufferView { buffer, .. } => {
+                if let Some(buffer) = buffer {
+                    self.require_resource(*buffer)?;
+                }
+            }
+            md::Descriptor::ShaderResourceView { resource, .. }
+            | md::Descriptor::RenderTargetView { resource, .. }
+            | md::Descriptor::DepthStencilView { resource, .. } => {
+                if let Some(resource) = resource {
+                    self.require_resource(*resource)?;
+                }
+            }
+            md::Descriptor::UnorderedAccessView {
+                resource,
+                counter_resource,
+                ..
+            } => {
+                if let Some(resource) = resource {
+                    self.require_resource(*resource)?;
+                }
+                if let Some(resource) = counter_resource {
+                    self.require_resource(*resource)?;
+                }
+            }
+            md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+                if let Some(resource) = resource {
+                    self.require_resource(*resource)?;
+                }
+                if let Some(feedback) = feedback {
+                    self.require_resource(*feedback)?;
+                }
+            }
+            md::Descriptor::Sampler(_) => {}
         }
         Ok(())
     }

@@ -35,8 +35,8 @@ pub use command::{
     Viewport,
 };
 pub use descriptor::{
-    Descriptor, DescriptorHeapDesc, DescriptorRef, DsvDesc, DsvDimension, RtvDesc, RtvDimension,
-    SamplerBorderColor, SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
+    Descriptor, DescriptorHeapDesc, DescriptorRef, DescriptorWrite, DsvDesc, DsvDimension, RtvDesc,
+    RtvDimension, SamplerBorderColor, SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
 pub use diagnostics::{
     D3dAutoBreadcrumb, D3dDredAllocation, D3dFaultReport, D3dPageFault, DumpFileConfig,

@@ -1803,6 +1803,9 @@ pub enum Command {
     VideoSetProtectedSession {
         session: Option<ObjectId>,
     },
+    DescriptorWrites {
+        writes: Vec<super::DescriptorWrite>,
+    },
 }
 
 impl Command {
@@ -2683,6 +2686,13 @@ impl Command {
                 writer.u8(92);
                 put_option_object(writer, *session);
             }
+            Self::DescriptorWrites { writes } => {
+                writer.u8(93);
+                writer.count(writes.len())?;
+                for write in writes {
+                    write.encode(writer)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3351,6 +3361,14 @@ impl Command {
             92 => Ok(Self::VideoSetProtectedSession {
                 session: get_option_object(reader)?,
             }),
+            93 => {
+                let count = reader.count()?;
+                let mut writes = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    writes.push(super::DescriptorWrite::decode(reader)?);
+                }
+                Ok(Self::DescriptorWrites { writes })
+            }
             value => Err(Error::UnknownTag {
                 kind: "direct3d command",
                 value: u32::from(value),

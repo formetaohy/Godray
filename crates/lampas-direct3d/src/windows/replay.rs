@@ -2074,6 +2074,66 @@ fn create_resource(
     })
 }
 
+fn clear_descriptor(state: &ReplayState, reference: md::DescriptorRef) -> Result<(), Error> {
+    let heap = state
+        .descriptor_heaps
+        .get(&reference.heap)
+        .ok_or(Error::MissingDescriptorHeap {
+            heap: reference.heap.raw(),
+        })?;
+    let handle = state.cpu_handle(reference)?;
+    let device_raw = Interface::as_raw(&state.device);
+    let vtable = device_vtable(&state.device);
+    match heap.desc.heap_type {
+        0 => unsafe {
+            (vtable.CreateShaderResourceView)(
+                device_raw,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                handle,
+            )
+        },
+        1 => {
+            let desc = D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+            };
+            unsafe { (vtable.CreateSampler)(device_raw, &desc, handle) };
+        }
+        2 => unsafe {
+            (vtable.CreateRenderTargetView)(
+                device_raw,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                handle,
+            )
+        },
+        3 => unsafe {
+            (vtable.CreateDepthStencilView)(
+                device_raw,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                handle,
+            )
+        },
+        heap_type => {
+            return Err(Error::Windows(format!(
+                "descriptor heap {} has unsupported type {heap_type}",
+                reference.heap.raw()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn create_descriptor(
     state: &ReplayState,
     reference: md::DescriptorRef,
@@ -6976,6 +7036,16 @@ fn record_command(
                     md::DispatchGraphInput::MlirProgram(_) => unreachable!("MLIR handled above"),
                 }
                 unsafe { list10.DispatchGraph(&native) };
+            }
+        }
+        md::Command::DescriptorWrites { writes } => {
+            for write in writes {
+                match &write.descriptor {
+                    Some(descriptor) => {
+                        create_descriptor(state, write.reference, descriptor)?;
+                    }
+                    None => clear_descriptor(state, write.reference)?,
+                }
             }
         }
         md::Command::CopyDescriptors { heap_type, ranges } => {

@@ -771,6 +771,7 @@ unsafe fn perform_present(
             guard.frames = frame;
         }
         guard.frame_submissions = 0;
+        guard.descriptor_writes.clear();
     }
     if let Some(wrapped) = released_buffer {
         unsafe { raw_release(wrapped) };

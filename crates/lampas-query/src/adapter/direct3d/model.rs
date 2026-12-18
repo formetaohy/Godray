@@ -566,7 +566,8 @@ pub fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -
                     .map(|reference| reference.resource),
             );
         }
-        md::Command::CopyDescriptors { .. }
+        md::Command::DescriptorWrites { .. }
+        | md::Command::CopyDescriptors { .. }
         | md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
@@ -1365,6 +1366,12 @@ pub fn command_description(command: &md::Command) -> String {
                     item.destination.offset
                 )
             )
+        ),
+        md::Command::DescriptorWrites { writes } => format!(
+            "descriptor-writes count {} first {}:{}",
+            writes.len(),
+            writes.first().map_or(0, |write| write.reference.heap.raw()),
+            writes.first().map_or(0, |write| write.reference.index)
         ),
         md::Command::CopyDescriptors { heap_type, ranges } => format!(
             "copy-descriptors type {heap_type} ranges {} descriptors {}",
