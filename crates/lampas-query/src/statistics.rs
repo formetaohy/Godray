@@ -60,6 +60,7 @@ pub struct Statistics {
     pub kind: String,
     pub name: String,
     pub stage: ContentStage,
+    pub event: Option<u32>,
     pub selection: Selection,
     pub data: StatisticsData,
 }

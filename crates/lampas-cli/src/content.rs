@@ -23,6 +23,18 @@ pub struct ExportedSet {
     pub bytes: u64,
 }
 
+pub(crate) fn aspect_choice(value: crate::AspectArg) -> AspectChoice {
+    match value {
+        crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
+        crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
+        crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
+        crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
+        crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
+        crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
+        crate::AspectArg::Planes => AspectChoice::Recombined,
+    }
+}
+
 pub fn target(
     capture: &Capture,
     capture_path: &Path,
@@ -69,6 +81,17 @@ pub fn statistics(
     selection: Selection,
 ) -> Result<Statistics, Error> {
     let content = snapshot(capture, frame, id, stage)?;
+    statistics_snapshot(capture, id, stage, None, content, selection)
+}
+
+pub fn statistics_snapshot(
+    capture: &Capture,
+    id: ObjectId,
+    stage: ContentStage,
+    event: Option<u32>,
+    content: &lampas_model::vulkan::ContentSnapshot,
+    selection: Selection,
+) -> Result<Statistics, Error> {
     let kind = capture
         .objects
         .get(id)
@@ -127,6 +150,7 @@ pub fn statistics(
         kind,
         name,
         stage,
+        event,
         selection,
         data,
     })
@@ -144,6 +168,16 @@ pub fn export(
 ) -> Result<Exported, Error> {
     let id = target(capture, capture_path, frame, id)?;
     let content = snapshot(capture, frame, id, stage)?;
+    write_content(capture, &content.content, selection, out, force)
+}
+
+pub fn export_snapshot(
+    capture: &Capture,
+    content: &lampas_model::vulkan::ContentSnapshot,
+    selection: Selection,
+    out: &Path,
+    force: bool,
+) -> Result<Exported, Error> {
     write_content(capture, &content.content, selection, out, force)
 }
 
@@ -186,6 +220,28 @@ pub fn export_all(
 ) -> Result<ExportedSet, Error> {
     let id = target(capture, capture_path, frame, id)?;
     let content = snapshot(capture, frame, id, stage)?;
+    export_all_snapshot(
+        capture,
+        id,
+        stage,
+        content,
+        aspect,
+        depth_slice,
+        directory,
+        force,
+    )
+}
+
+pub fn export_all_snapshot(
+    capture: &Capture,
+    id: ObjectId,
+    stage: ContentStage,
+    content: &lampas_model::vulkan::ContentSnapshot,
+    aspect: Option<AspectChoice>,
+    depth_slice: Option<u32>,
+    directory: &Path,
+    force: bool,
+) -> Result<ExportedSet, Error> {
     std::fs::create_dir_all(directory)?;
     let Content::Image {
         image,

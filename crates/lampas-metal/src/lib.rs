@@ -216,6 +216,30 @@ pub fn replay(
 }
 
 #[cfg(target_os = "macos")]
+pub fn event_content(
+    capture: &file::Capture,
+    frame: u32,
+    event: u32,
+    resource: ObjectId,
+    validate: bool,
+) -> Result<Vec<u8>, file::Error> {
+    runtime::event_content(capture, frame, event, resource, validate)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn event_content(
+    _capture: &file::Capture,
+    _frame: u32,
+    _event: u32,
+    _resource: ObjectId,
+    _validate: bool,
+) -> Result<Vec<u8>, file::Error> {
+    Err(file::Error::Metal(
+        "Metal replay is only available on macOS".to_owned(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
 pub fn profile(
     capture: &file::Capture,
     frame: u32,

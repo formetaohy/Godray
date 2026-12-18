@@ -160,6 +160,8 @@ pub(crate) fn dispatch(
             layer,
             sample,
             aspect,
+            event,
+            validate,
             ..
         } => {
             if !is_metal(capture)? {
@@ -173,308 +175,42 @@ pub(crate) fn dispatch(
                     .presented_image(index)
                     .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?,
             };
-            let entry = data.resource(resource)?;
             let stage = match stage {
                 ContentStageArg::Start => ContentStage::Start,
                 ContentStageArg::End => ContentStage::End,
             };
-            match &entry.resource.kind {
-                md::ResourceKind::IndirectCommandBuffer(_) => {
-                    return Err(metal_error(format!(
-                        "Metal resource {resource} is an indirect command buffer and has no content"
-                    )));
+            let aspect_choice = aspect.map(metal_aspect_choice);
+            data.resource(resource)?;
+            let replayed;
+            let content = match event {
+                Some(event) => {
+                    crate::replay_target::ensure_local(capture)?;
+                    metal_check_resource_content(&data, resource)?;
+                    metal_check_event(&data, capture, index, *event)?;
+                    replayed =
+                        lampas_metal::event_content(&data, index, *event, resource, *validate)?;
+                    replayed.as_slice()
                 }
-                md::ResourceKind::AccelerationStructure(_) => {
-                    return Err(metal_error(format!(
-                        "Metal resource {resource} is an acceleration structure and has no content"
-                    )));
+                None => {
+                    metal_check_resource_content(&data, resource)?;
+                    data.content(index, resource, stage)
+                        .ok_or(Error::MissingContent(resource.raw(), stage))?
                 }
-                _ => {}
-            }
-            let content = data
-                .content(index, resource, stage)
-                .ok_or(Error::MissingContent(resource.raw(), stage))?;
-            let aspect_choice = aspect.map(|value| match value {
-                crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
-                crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
-                crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
-                crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
-                crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
-                crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
-                crate::AspectArg::Planes => AspectChoice::Recombined,
-            });
-            match &entry.resource.kind {
-                md::ResourceKind::Buffer(_) => {
-                    if *mip != 0
-                        || *layer != 0
-                        || *sample != 0
-                        || slice.is_some()
-                        || aspect_choice.is_some()
-                    {
-                        return Err(metal_error(format!(
-                            "Metal resource {resource} is a buffer and has no subresources"
-                        )));
-                    }
-                    if let Some(directory) = dir {
-                        std::fs::create_dir_all(directory)?;
-                        let path = directory.join(format!("{}-buffer.raw", resource.raw()));
-                        crate::content::write_file(&path, content, *force)?;
-                        Ok(Some(format!(
-                            "wrote {} files=1 size={}\n",
-                            directory.display(),
-                            crate::format::bytes(content.len() as u64)
-                        )))
-                    } else {
-                        let out = out.as_ref().ok_or(Error::MissingDestination)?;
-                        crate::content::require_raw_extension(out)?;
-                        crate::content::write_file(out, content, *force)?;
-                        Ok(Some(format!(
-                            "wrote {} {} buffer\n",
-                            out.display(),
-                            crate::format::bytes(content.len() as u64)
-                        )))
-                    }
-                }
-                md::ResourceKind::Texture(texture) => {
-                    let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
-                        metal_error(format!(
-                            "Metal texture format {} has no pixel decoder",
-                            texture.pixel_format
-                        ))
-                    })?;
-                    let primary = layout::primary_aspect(format).ok_or_else(|| {
-                        metal_error(format!(
-                            "Metal texture format {format} has no exportable aspect"
-                        ))
-                    })?;
-                    let export_aspect = match aspect_choice {
-                        None => primary,
-                        Some(AspectChoice::Aspect(chosen)) if chosen == primary => chosen,
-                        Some(AspectChoice::Aspect(chosen)) => {
-                            return Err(Error::MissingSubresourceAspect {
-                                id: resource.raw(),
-                                mip: *mip,
-                                layer: *layer,
-                                aspect: chosen.name(),
-                            });
-                        }
-                        Some(AspectChoice::Recombined) => {
-                            return Err(metal_error(format!(
-                                "Metal texture {resource} cannot recombine planes"
-                            )));
-                        }
-                    };
-                    let slices = layout::texture_layout(texture).map_err(metal_error)?;
-                    let multisample = texture.sample_count > 1;
-                    if !multisample && *sample != 0 {
-                        return Err(metal_error(format!(
-                            "Metal texture {resource} has no sample {sample}"
-                        )));
-                    }
-                    if let Some(directory) = dir {
-                        std::fs::create_dir_all(directory)?;
-                        let mut files = 0usize;
-                        let mut bytes = 0u64;
-                        for slice_layout in &slices {
-                            let start = slice_layout.offset as usize;
-                            let end = start + slice_layout.len as usize;
-                            let data = content
-                                .get(start..end)
-                                .ok_or(Error::IncompleteContent(resource.raw()))?;
-                            if let Some(depth_slice) = *slice {
-                                if slice_layout.slices <= 1 {
-                                    return Err(Error::NotVolumetric {
-                                        depth: slice_layout.depth,
-                                    });
-                                }
-                                if format.block().width != 1
-                                    || format.block().height != 1
-                                    || format.block().depth != 1
-                                {
-                                    return Err(metal_error(format!(
-                                        "Metal compressed texture {resource} cannot select a depth slice"
-                                    )));
-                                }
-                                if depth_slice >= slice_layout.slices {
-                                    return Err(metal_error(format!(
-                                        "Metal texture {resource} has no depth slice {depth_slice}"
-                                    )));
-                                }
-                                let plane_bytes =
-                                    slice_layout.row_bytes as usize * slice_layout.rows as usize;
-                                let offset = depth_slice as usize * plane_bytes;
-                                if offset + plane_bytes > data.len() {
-                                    return Err(Error::IncompleteContent(resource.raw()));
-                                }
-                                let path = directory.join(format!(
-                                    "{}-mip{}-layer{}-slice{depth_slice}.raw",
-                                    resource.raw(),
-                                    slice_layout.mip,
-                                    slice_layout.layer
-                                ));
-                                crate::content::write_file(
-                                    &path,
-                                    &data[offset..offset + plane_bytes],
-                                    *force,
-                                )?;
-                                files += 1;
-                                bytes += plane_bytes as u64;
-                            } else {
-                                let path = if multisample {
-                                    directory.join(format!(
-                                        "{}-sample{}-mip{}-layer{}.raw",
-                                        resource.raw(),
-                                        slice_layout.sample,
-                                        slice_layout.mip,
-                                        slice_layout.layer
-                                    ))
-                                } else {
-                                    directory.join(format!(
-                                        "{}-mip{}-layer{}.raw",
-                                        resource.raw(),
-                                        slice_layout.mip,
-                                        slice_layout.layer
-                                    ))
-                                };
-                                crate::content::write_file(&path, data, *force)?;
-                                files += 1;
-                                bytes += data.len() as u64;
-                            }
-                        }
-                        Ok(Some(format!(
-                            "wrote {} files={files} size={}\n",
-                            directory.display(),
-                            crate::format::bytes(bytes)
-                        )))
-                    } else {
-                        let selected = if multisample {
-                            slices
-                                .iter()
-                                .find(|candidate| {
-                                    candidate.mip == *mip
-                                        && candidate.layer == *layer
-                                        && candidate.sample == *sample
-                                })
-                                .ok_or_else(|| {
-                                    if *sample >= texture.sample_count {
-                                        metal_error(format!(
-                                            "Metal multisampled texture {resource} has no sample {sample}"
-                                        ))
-                                    } else {
-                                        Error::MissingSubresource {
-                                            id: resource.raw(),
-                                            mip: *mip,
-                                            layer: *layer,
-                                        }
-                                    }
-                                })?
-                        } else {
-                            slices
-                                .iter()
-                                .find(|candidate| {
-                                    candidate.mip == *mip && candidate.layer == *layer
-                                })
-                                .ok_or(Error::MissingSubresource {
-                                    id: resource.raw(),
-                                    mip: *mip,
-                                    layer: *layer,
-                                })?
-                        };
-                        let start = selected.offset as usize;
-                        let end = start + selected.len as usize;
-                        let data = content
-                            .get(start..end)
-                            .ok_or(Error::IncompleteContent(resource.raw()))?;
-                        let out = out.as_ref().ok_or(Error::MissingDestination)?;
-                        let plane_bytes = selected.row_bytes as usize * selected.rows as usize;
-                        if let Some(depth_slice) = slice {
-                            if selected.slices <= 1 {
-                                return Err(Error::NotVolumetric {
-                                    depth: selected.depth,
-                                });
-                            }
-                            if format.block().width != 1
-                                || format.block().height != 1
-                                || format.block().depth != 1
-                            {
-                                return Err(metal_error(format!(
-                                    "Metal compressed texture {resource} cannot select a depth slice"
-                                )));
-                            }
-                            let offset = (*depth_slice as usize)
-                                .checked_mul(plane_bytes)
-                                .ok_or_else(|| metal_error("Metal depth slice offset overflow"))?;
-                            if offset + plane_bytes > data.len() {
-                                return Err(metal_error(format!(
-                                    "Metal texture {resource} has no depth slice {depth_slice}"
-                                )));
-                            }
-                            let plane = &data[offset..offset + plane_bytes];
-                            let exported = write_texture_image(
-                                selected.width,
-                                selected.height,
-                                1,
-                                format,
-                                export_aspect,
-                                plane,
-                                out,
-                                *force,
-                            )?;
-                            Ok(Some(format!(
-                                "wrote {} {} {}\n",
-                                out.display(),
-                                crate::format::bytes(exported.bytes),
-                                exported.format
-                            )))
-                        } else {
-                            let extension = out
-                                .extension()
-                                .and_then(|value| value.to_str())
-                                .map(str::to_lowercase)
-                                .unwrap_or_default();
-                            if extension == "raw" {
-                                crate::content::write_file(out, data, *force)?;
-                                Ok(Some(format!(
-                                    "wrote {} {} {}\n",
-                                    out.display(),
-                                    crate::format::bytes(data.len() as u64),
-                                    texture_type_name(texture.texture_type)
-                                )))
-                            } else {
-                                if selected.slices > 1 && extension != "dds" {
-                                    return Err(Error::MultiSlice {
-                                        id: resource.raw(),
-                                        slices: selected.slices,
-                                        path: out.clone(),
-                                    });
-                                }
-                                let exported = write_texture_image(
-                                    selected.width,
-                                    selected.height,
-                                    selected.depth,
-                                    format,
-                                    export_aspect,
-                                    data,
-                                    out,
-                                    *force,
-                                )?;
-                                Ok(Some(format!(
-                                    "wrote {} {} {}\n",
-                                    out.display(),
-                                    crate::format::bytes(exported.bytes),
-                                    exported.format
-                                )))
-                            }
-                        }
-                    }
-                }
-                md::ResourceKind::IndirectCommandBuffer(_) => Err(metal_error(format!(
-                    "Metal resource {resource} is an indirect command buffer and has no content"
-                ))),
-                md::ResourceKind::AccelerationStructure(_) => Err(metal_error(format!(
-                    "Metal resource {resource} is an acceleration structure and has no content"
-                ))),
-            }
+            };
+            let text = export_content(
+                &data,
+                resource,
+                content,
+                *mip,
+                *layer,
+                *sample,
+                aspect_choice,
+                *slice,
+                dir.as_deref(),
+                out.as_deref(),
+                *force,
+            )?;
+            Ok(Some(text))
         }
         Command::Stats {
             capture,
@@ -485,6 +221,8 @@ pub(crate) fn dispatch(
             sample,
             aspect,
             slice,
+            event,
+            validate,
             ..
         } => {
             if !is_metal(capture)? {
@@ -498,6 +236,7 @@ pub(crate) fn dispatch(
                     .presented_image(index)
                     .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?,
             };
+            let stage: ContentStage = (*stage).into();
             let selection = Selection {
                 mip_level: *mip,
                 array_layer: *layer,
@@ -506,7 +245,23 @@ pub(crate) fn dispatch(
                     .map(|value| AspectChoice::Aspect(lampas_image::ImageAspect::from(value))),
                 depth_slice: *slice,
             };
-            let statistics = statistics(&data, resource, (*stage).into(), index, selection)?;
+            data.resource(resource)?;
+            let replayed;
+            let content = match event {
+                Some(event) => {
+                    crate::replay_target::ensure_local(capture)?;
+                    metal_check_resource_content(&data, resource)?;
+                    metal_check_event(&data, capture, index, *event)?;
+                    replayed =
+                        lampas_metal::event_content(&data, index, *event, resource, *validate)?;
+                    replayed.as_slice()
+                }
+                None => {
+                    metal_check_resource_content(&data, resource)?;
+                    data_content(&data, index, resource, stage)?
+                }
+            };
+            let statistics = statistics_data(&data, resource, content, stage, *event, selection)?;
             Ok(Some(lampas_query::adapter::query_report::statistics_text(
                 &statistics,
             )))
@@ -1269,16 +1024,339 @@ fn disassemble_libraries(capture: &Capture, directory: &Path, force: bool) -> Re
     Ok(written)
 }
 
-fn statistics(
+fn metal_aspect_choice(value: crate::AspectArg) -> AspectChoice {
+    match value {
+        crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
+        crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
+        crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
+        crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
+        crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
+        crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
+        crate::AspectArg::Planes => AspectChoice::Recombined,
+    }
+}
+
+fn metal_check_resource_content(capture: &Capture, resource: ObjectId) -> Result<(), Error> {
+    let entry = capture.resource(resource)?;
+    match &entry.resource.kind {
+        md::ResourceKind::IndirectCommandBuffer(_) => Err(metal_error(format!(
+            "Metal resource {resource} is an indirect command buffer and has no content"
+        ))),
+        md::ResourceKind::AccelerationStructure(_) => Err(metal_error(format!(
+            "Metal resource {resource} is an acceleration structure and has no content"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn metal_check_event(capture: &Capture, path: &Path, frame: u32, event: u32) -> Result<(), Error> {
+    let count = capture
+        .frames
+        .get(&frame)
+        .map(|entry| entry.commands.len() as u32)
+        .unwrap_or(0);
+    if event == 0 || event > count {
+        return Err(Error::MissingEvent {
+            path: path.to_path_buf(),
+            event,
+        });
+    }
+    Ok(())
+}
+
+fn export_content(
     capture: &Capture,
     resource: ObjectId,
+    content: &[u8],
+    mip: u32,
+    layer: u32,
+    sample: u32,
+    aspect_choice: Option<AspectChoice>,
+    slice: Option<u32>,
+    dir: Option<&Path>,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    metal_check_resource_content(capture, resource)?;
+    let entry = capture.resource(resource)?;
+    match &entry.resource.kind {
+        md::ResourceKind::Buffer(_) => {
+            if mip != 0 || layer != 0 || sample != 0 || slice.is_some() || aspect_choice.is_some() {
+                return Err(metal_error(format!(
+                    "Metal resource {resource} is a buffer and has no subresources"
+                )));
+            }
+            if let Some(directory) = dir {
+                std::fs::create_dir_all(directory)?;
+                let path = directory.join(format!("{}-buffer.raw", resource.raw()));
+                crate::content::write_file(&path, content, force)?;
+                Ok(format!(
+                    "wrote {} files=1 size={}\n",
+                    directory.display(),
+                    crate::format::bytes(content.len() as u64)
+                ))
+            } else {
+                let out = out.ok_or(Error::MissingDestination)?;
+                crate::content::require_raw_extension(out)?;
+                crate::content::write_file(out, content, force)?;
+                Ok(format!(
+                    "wrote {} {} buffer\n",
+                    out.display(),
+                    crate::format::bytes(content.len() as u64)
+                ))
+            }
+        }
+        md::ResourceKind::Texture(texture) => {
+            let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
+                metal_error(format!(
+                    "Metal texture format {} has no pixel decoder",
+                    texture.pixel_format
+                ))
+            })?;
+            let primary = layout::primary_aspect(format).ok_or_else(|| {
+                metal_error(format!(
+                    "Metal texture format {format} has no exportable aspect"
+                ))
+            })?;
+            let export_aspect = match aspect_choice {
+                None => primary,
+                Some(AspectChoice::Aspect(chosen)) if chosen == primary => chosen,
+                Some(AspectChoice::Aspect(chosen)) => {
+                    return Err(Error::MissingSubresourceAspect {
+                        id: resource.raw(),
+                        mip,
+                        layer,
+                        aspect: chosen.name(),
+                    });
+                }
+                Some(AspectChoice::Recombined) => {
+                    return Err(metal_error(format!(
+                        "Metal texture {resource} cannot recombine planes"
+                    )));
+                }
+            };
+            let slices = layout::texture_layout(texture).map_err(metal_error)?;
+            let multisample = texture.sample_count > 1;
+            if !multisample && sample != 0 {
+                return Err(metal_error(format!(
+                    "Metal texture {resource} has no sample {sample}"
+                )));
+            }
+            if let Some(directory) = dir {
+                std::fs::create_dir_all(directory)?;
+                let mut files = 0usize;
+                let mut bytes = 0u64;
+                for slice_layout in &slices {
+                    let start = slice_layout.offset as usize;
+                    let end = start + slice_layout.len as usize;
+                    let data = content
+                        .get(start..end)
+                        .ok_or(Error::IncompleteContent(resource.raw()))?;
+                    if let Some(depth_slice) = slice {
+                        if slice_layout.slices <= 1 {
+                            return Err(Error::NotVolumetric {
+                                depth: slice_layout.depth,
+                            });
+                        }
+                        if format.block().width != 1
+                            || format.block().height != 1
+                            || format.block().depth != 1
+                        {
+                            return Err(metal_error(format!(
+                                "Metal compressed texture {resource} cannot select a depth slice"
+                            )));
+                        }
+                        if depth_slice >= slice_layout.slices {
+                            return Err(metal_error(format!(
+                                "Metal texture {resource} has no depth slice {depth_slice}"
+                            )));
+                        }
+                        let plane_bytes =
+                            slice_layout.row_bytes as usize * slice_layout.rows as usize;
+                        let offset = depth_slice as usize * plane_bytes;
+                        if offset + plane_bytes > data.len() {
+                            return Err(Error::IncompleteContent(resource.raw()));
+                        }
+                        let path = directory.join(format!(
+                            "{}-mip{}-layer{}-slice{depth_slice}.raw",
+                            resource.raw(),
+                            slice_layout.mip,
+                            slice_layout.layer
+                        ));
+                        crate::content::write_file(
+                            &path,
+                            &data[offset..offset + plane_bytes],
+                            force,
+                        )?;
+                        files += 1;
+                        bytes += plane_bytes as u64;
+                    } else {
+                        let path = if multisample {
+                            directory.join(format!(
+                                "{}-sample{}-mip{}-layer{}.raw",
+                                resource.raw(),
+                                slice_layout.sample,
+                                slice_layout.mip,
+                                slice_layout.layer
+                            ))
+                        } else {
+                            directory.join(format!(
+                                "{}-mip{}-layer{}.raw",
+                                resource.raw(),
+                                slice_layout.mip,
+                                slice_layout.layer
+                            ))
+                        };
+                        crate::content::write_file(&path, data, force)?;
+                        files += 1;
+                        bytes += data.len() as u64;
+                    }
+                }
+                Ok(format!(
+                    "wrote {} files={files} size={}\n",
+                    directory.display(),
+                    crate::format::bytes(bytes)
+                ))
+            } else {
+                let selected = if multisample {
+                    slices
+                        .iter()
+                        .find(|candidate| {
+                            candidate.mip == mip
+                                && candidate.layer == layer
+                                && candidate.sample == sample
+                        })
+                        .ok_or_else(|| {
+                            if sample >= texture.sample_count {
+                                metal_error(format!(
+                                    "Metal multisampled texture {resource} has no sample {sample}"
+                                ))
+                            } else {
+                                Error::MissingSubresource {
+                                    id: resource.raw(),
+                                    mip,
+                                    layer,
+                                }
+                            }
+                        })?
+                } else {
+                    slices
+                        .iter()
+                        .find(|candidate| candidate.mip == mip && candidate.layer == layer)
+                        .ok_or(Error::MissingSubresource {
+                            id: resource.raw(),
+                            mip,
+                            layer,
+                        })?
+                };
+                let start = selected.offset as usize;
+                let end = start + selected.len as usize;
+                let data = content
+                    .get(start..end)
+                    .ok_or(Error::IncompleteContent(resource.raw()))?;
+                let out = out.ok_or(Error::MissingDestination)?;
+                let plane_bytes = selected.row_bytes as usize * selected.rows as usize;
+                if let Some(depth_slice) = slice {
+                    if selected.slices <= 1 {
+                        return Err(Error::NotVolumetric {
+                            depth: selected.depth,
+                        });
+                    }
+                    if format.block().width != 1
+                        || format.block().height != 1
+                        || format.block().depth != 1
+                    {
+                        return Err(metal_error(format!(
+                            "Metal compressed texture {resource} cannot select a depth slice"
+                        )));
+                    }
+                    let offset = (depth_slice as usize)
+                        .checked_mul(plane_bytes)
+                        .ok_or_else(|| metal_error("Metal depth slice offset overflow"))?;
+                    if offset + plane_bytes > data.len() {
+                        return Err(metal_error(format!(
+                            "Metal texture {resource} has no depth slice {depth_slice}"
+                        )));
+                    }
+                    let plane = &data[offset..offset + plane_bytes];
+                    let exported = write_texture_image(
+                        selected.width,
+                        selected.height,
+                        1,
+                        format,
+                        export_aspect,
+                        plane,
+                        out,
+                        force,
+                    )?;
+                    Ok(format!(
+                        "wrote {} {} {}\n",
+                        out.display(),
+                        crate::format::bytes(exported.bytes),
+                        exported.format
+                    ))
+                } else {
+                    let extension = out
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .map(str::to_lowercase)
+                        .unwrap_or_default();
+                    if extension == "raw" {
+                        crate::content::write_file(out, data, force)?;
+                        Ok(format!(
+                            "wrote {} {} {}\n",
+                            out.display(),
+                            crate::format::bytes(data.len() as u64),
+                            texture_type_name(texture.texture_type)
+                        ))
+                    } else {
+                        if selected.slices > 1 && extension != "dds" {
+                            return Err(Error::MultiSlice {
+                                id: resource.raw(),
+                                slices: selected.slices,
+                                path: out.to_path_buf(),
+                            });
+                        }
+                        let exported = write_texture_image(
+                            selected.width,
+                            selected.height,
+                            selected.depth,
+                            format,
+                            export_aspect,
+                            data,
+                            out,
+                            force,
+                        )?;
+                        Ok(format!(
+                            "wrote {} {} {}\n",
+                            out.display(),
+                            crate::format::bytes(exported.bytes),
+                            exported.format
+                        ))
+                    }
+                }
+            }
+        }
+        md::ResourceKind::IndirectCommandBuffer(_) => Err(metal_error(format!(
+            "Metal resource {resource} is an indirect command buffer and has no content"
+        ))),
+        md::ResourceKind::AccelerationStructure(_) => Err(metal_error(format!(
+            "Metal resource {resource} is an acceleration structure and has no content"
+        ))),
+    }
+}
+
+fn statistics_data(
+    capture: &Capture,
+    resource: ObjectId,
+    content: &[u8],
     stage: ContentStage,
-    frame: u32,
+    event: Option<u32>,
     selection: Selection,
 ) -> Result<lampas_query::statistics::Statistics, Error> {
     use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
     let entry = capture.resource(resource)?;
-    let content = match &entry.resource.kind {
+    match &entry.resource.kind {
         md::ResourceKind::IndirectCommandBuffer(_) => {
             return Err(metal_error(format!(
                 "Metal resource {resource} is an indirect command buffer and has no content"
@@ -1289,8 +1367,8 @@ fn statistics(
                 "Metal resource {resource} is an acceleration structure and has no content"
             )));
         }
-        _ => data_content(capture, frame, resource, stage)?,
-    };
+        _ => {}
+    }
     let (kind, name) = match &entry.resource.kind {
         md::ResourceKind::Buffer(_) => ("buffer".to_owned(), entry.resource.name.clone()),
         md::ResourceKind::Texture(texture) => (
@@ -1429,6 +1507,7 @@ fn statistics(
         kind,
         name,
         stage,
+        event,
         selection,
         data: content,
     })

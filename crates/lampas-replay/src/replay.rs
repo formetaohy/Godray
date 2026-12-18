@@ -14,9 +14,9 @@ use lampas_model::vulkan::indirect::{
 use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Attachment, BufferBarrier, BuildGeometry, BuildRange, BuildRanges,
-    Command, Content, DescriptorBindingContent, DescriptorContent, DynamicState, ImageBarrier,
-    MemoryBarrier, Object, SbtRegion, SemaphoreSignal, Submission, SubmissionKind,
-    SubresourceRange,
+    Command, Completeness, Content, ContentLayer, ContentSamples, ContentSnapshot,
+    DescriptorBindingContent, DescriptorContent, DynamicState, ImageBarrier, MemoryBarrier, Object,
+    SbtRegion, SemaphoreSignal, Submission, SubmissionKind, SubresourceRange,
 };
 
 use crate::context::{
@@ -395,6 +395,17 @@ pub fn read_pixels(
     let (mut replayer, model) = execute(capture, options)?;
     let validation = validation_report(&replayer.federation);
     let value = replayer.read_pixels(capture, model.frame, probes)?;
+    Ok(ProbeResult { value, validation })
+}
+
+pub fn read_content(
+    capture: &Capture,
+    options: &Options,
+    resource: ObjectId,
+) -> Result<ProbeResult<ContentSnapshot>, Error> {
+    let (mut replayer, model) = execute(capture, options)?;
+    let validation = validation_report(&replayer.federation);
+    let value = replayer.read_content(capture, model.frame, resource)?;
     Ok(ProbeResult { value, validation })
 }
 
@@ -10382,61 +10393,223 @@ impl Replayer {
         extractor.destroy(device);
         Ok(values)
     }
-    fn readback(
+    fn read_content(
         &mut self,
         capture: &Capture,
         frame: u32,
-        target: Option<ObjectId>,
-    ) -> Result<Readback, Error> {
-        let image = match target {
-            Some(image) => image,
-            None => capture
-                .presented_image(frame)
-                .ok_or(Error::NoPresentedImage)?,
-        };
-        let readback_realm = self.scene.owner(image)?;
-        let readback = self.federation.realm(readback_realm);
-        let snapshot = capture
-            .content_at(frame, image, lampas_model::vulkan::ContentStage::End)
-            .ok_or(Error::MissingContent(image))?;
-        if !snapshot.is_complete() {
-            return Err(Error::IncompleteContent(image));
-        }
-        let converted = match self.scene.emulated_image(image) {
-            Some(_) => Some(self.scene.convert_content(image, snapshot)?),
-            None => None,
-        };
-        let snapshot = converted.as_ref().unwrap_or(snapshot);
-        let Content::Image {
-            format,
-            extent,
-            layers,
-            samples,
-            source_samples,
-            ..
-        } = &snapshot.content
-        else {
-            return Err(Error::MissingContent(image));
-        };
-        let replayed_samples = self
-            .scene
-            .image_samples
-            .get(&image)
-            .copied()
-            .unwrap_or(vk::SampleCountFlags::TYPE_1);
-        let multisampled = replayed_samples != vk::SampleCountFlags::TYPE_1 || *source_samples > 1;
-        if multisampled {
-            if *source_samples > samples.stored_samples() {
-                return Err(Error::MultisampledReadback(image));
+        resource: ObjectId,
+    ) -> Result<ContentSnapshot, Error> {
+        let entry = capture
+            .objects
+            .get(resource)
+            .ok_or(Error::MissingObject(resource.raw()))?;
+        match &entry.object {
+            Object::Buffer(buffer) => {
+                let data = if buffer.size == 0 {
+                    Vec::new()
+                } else {
+                    let mut reads = self.read_buffers(
+                        capture,
+                        frame,
+                        &[BufferRange {
+                            buffer: resource,
+                            offset: 0,
+                            size: buffer.size,
+                        }],
+                    )?;
+                    reads.pop().map(|read| read.data).unwrap_or_default()
+                };
+                Ok(ContentSnapshot {
+                    stage: lampas_model::vulkan::ContentStage::End,
+                    layouts: Vec::new(),
+                    content: Content::Buffer {
+                        buffer: resource,
+                        data,
+                    },
+                    completeness: Completeness::complete(),
+                })
             }
-            return self.readback_multisample(capture, frame, image, format, extent, layers);
+            Object::Image(image) => {
+                let template = capture
+                    .resource_content(frame, resource)
+                    .and_then(|content| content.preferred());
+                self.read_live_image(capture, frame, resource, image, template)
+            }
+            _ => Err(Error::UnsupportedObject {
+                id: resource.raw(),
+                operation: "content readback",
+            }),
         }
+    }
+
+    fn read_live_image(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        id: ObjectId,
+        image: &lampas_model::vulkan::Image,
+        template: Option<&ContentSnapshot>,
+    ) -> Result<ContentSnapshot, Error> {
+        let emulated = self.scene.emulated_image(id).map(|entry| entry.storage());
+        let template_image =
+            template
+                .filter(|snapshot| snapshot.is_complete())
+                .and_then(|snapshot| match &snapshot.content {
+                    Content::Image {
+                        format,
+                        extent,
+                        source_samples,
+                        samples,
+                        layers,
+                        ..
+                    } => Some((*format, *extent, *source_samples, *samples, layers)),
+                    _ => None,
+                });
+        let (format, extent, source_samples, samples, mut layers) =
+            if let Some((template_format, extent, source_samples, samples, template_layers)) =
+                template_image
+            {
+                let format = emulated.unwrap_or(template_format);
+                let layers = template_layers
+                    .iter()
+                    .map(|layer| {
+                        let geometry = format
+                            .aspect_layout(layer.aspect)
+                            .ok_or(Error::UnreadableFormat {
+                                id,
+                                format: format.name(),
+                            })?
+                            .geometry(extent, layer.mip_level);
+                        Ok(ContentLayer {
+                            mip_level: layer.mip_level,
+                            array_layer: layer.array_layer,
+                            sample: layer.sample,
+                            aspect: layer.aspect,
+                            row_pitch: geometry.row_bytes,
+                            data: Vec::new(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                (format, extent, source_samples, samples, layers)
+            } else {
+                let format = match emulated {
+                    Some(format) => format,
+                    None => PixelFormat::from_vulkan_code(image.effective_format()).ok_or(
+                        Error::UnreadableFormat {
+                            id,
+                            format: "an unrecognized Vulkan format",
+                        },
+                    )?,
+                };
+                let extent = image.extent;
+                let source_samples = image.samples.max(1);
+                let samples = if source_samples > 1 {
+                    ContentSamples::Sampled {
+                        samples: source_samples,
+                    }
+                } else {
+                    ContentSamples::Single
+                };
+                let mut layers = Vec::new();
+                for aspect in lampas_image::ImageAspect::ALL {
+                    let Some(layout) = format.aspect_layout(aspect) else {
+                        continue;
+                    };
+                    for mip in 0..image.mip_levels {
+                        let geometry = layout.geometry(extent, mip);
+                        for array in 0..image.array_layers {
+                            if source_samples > 1 {
+                                for sample in 0..source_samples {
+                                    layers.push(ContentLayer {
+                                        mip_level: mip,
+                                        array_layer: array,
+                                        sample,
+                                        aspect,
+                                        row_pitch: geometry.row_bytes,
+                                        data: Vec::new(),
+                                    });
+                                }
+                            } else {
+                                layers.push(ContentLayer {
+                                    mip_level: mip,
+                                    array_layer: array,
+                                    sample: 0,
+                                    aspect,
+                                    row_pitch: geometry.row_bytes,
+                                    data: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                (format, extent, source_samples, samples, layers)
+            };
+        if layers.is_empty() {
+            return Err(Error::MissingContent(id));
+        }
+        let data = if image.samples > 1 || samples.stored_samples() > 1 || source_samples > 1 {
+            self.read_live_image_samples(capture, frame, id, format, extent, &layers)?
+        } else {
+            self.read_live_image_planes(capture, frame, id, format, extent, &layers)?
+        };
+        for (layer, data) in layers.iter_mut().zip(data) {
+            layer.data = data;
+        }
+        Ok(ContentSnapshot {
+            stage: lampas_model::vulkan::ContentStage::End,
+            layouts: Vec::new(),
+            content: Content::Image {
+                image: id,
+                format,
+                extent,
+                source_samples,
+                samples,
+                layers,
+            },
+            completeness: Completeness::complete(),
+        })
+    }
+
+    fn read_live_image_planes(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        image: ObjectId,
+        format: PixelFormat,
+        extent: [u32; 3],
+        layers: &[ContentLayer],
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let mut offsets = Vec::with_capacity(layers.len());
+        let mut sizes = Vec::with_capacity(layers.len());
         let mut total = 0u64;
         for layer in layers {
+            let geometry = format
+                .aspect_layout(layer.aspect)
+                .ok_or(Error::UnreadableFormat {
+                    id: image,
+                    format: format.name(),
+                })?
+                .geometry(extent, layer.mip_level);
+            if geometry.row_bytes != layer.row_pitch {
+                return Err(Error::ContentGeometry {
+                    id: image,
+                    mip_level: layer.mip_level,
+                    array_layer: layer.array_layer,
+                    aspect: layer.aspect.name(),
+                });
+            }
+            let size = usize::try_from(geometry.bytes()).map_err(|_| {
+                Error::UnsupportedCapture(format!(
+                    "image #{image} mip {} content exceeds addressable memory",
+                    layer.mip_level
+                ))
+            })?;
             offsets.push(total);
-            total = align(total + layer.data.len() as u64);
+            sizes.push(size);
+            total = align(total + geometry.bytes());
         }
+        let readback_realm = self.scene.owner(image)?;
+        let readback = self.federation.realm(readback_realm);
         let buffer = create_readback_buffer(readback, total.max(1))?;
         let handle = self.scene.image(image)?;
         let mut transitions = Vec::new();
@@ -10486,7 +10659,7 @@ impl Replayer {
                                 id: image,
                                 format: format.name(),
                             })?;
-                    let geometry = layout.geometry(*extent, layer.mip_level);
+                    let geometry = layout.geometry(extent, layer.mip_level);
                     let copy = vk::BufferImageCopy::default()
                         .buffer_offset(*offset)
                         .buffer_row_length(0)
@@ -10532,27 +10705,59 @@ impl Replayer {
                 Ok::<(), Error>(())
             })??;
         }
-        let pointer = check("vkMapMemory", unsafe {
+        let mapped = check("vkMapMemory", unsafe {
             readback
                 .device
                 .map_memory(buffer.memory, 0, total.max(1), vk::MemoryMapFlags::empty())
         })?;
         let data =
-            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize).to_vec() };
+            unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize) }.to_vec();
         unsafe {
             readback.device.unmap_memory(buffer.memory);
             readback.device.destroy_buffer(buffer.buffer, None);
             readback.device.free_memory(buffer.memory, None);
         }
+        Ok(sizes
+            .iter()
+            .zip(offsets.iter())
+            .map(|(size, offset)| data[*offset as usize..*offset as usize + *size].to_vec())
+            .collect())
+    }
+
+    fn readback(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        target: Option<ObjectId>,
+    ) -> Result<Readback, Error> {
+        let image = match target {
+            Some(image) => image,
+            None => capture
+                .presented_image(frame)
+                .ok_or(Error::NoPresentedImage)?,
+        };
+        let snapshot = self.read_content(capture, frame, image)?;
+        let Content::Image {
+            format,
+            extent,
+            layers,
+            ..
+        } = snapshot.content
+        else {
+            return Err(Error::UnsupportedObject {
+                id: image.raw(),
+                operation: "image readback",
+            });
+        };
         let first = layers.first().ok_or(Error::MissingContent(image))?;
-        let mip = format.level_extent(*extent, first.mip_level);
+        let mip = format.level_extent(extent, first.mip_level);
         Ok(Readback {
             image,
             width: mip[0],
             height: mip[1],
-            format: *format,
+            format,
             aspect: first.aspect,
-            pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
+            pixels: first.data.clone(),
         })
     }
 
@@ -10629,23 +10834,38 @@ impl Replayer {
         })
     }
 
-    fn readback_multisample(
+    fn read_live_image_samples(
         &mut self,
         capture: &Capture,
         frame: u32,
         image: ObjectId,
-        format: &PixelFormat,
-        extent: &[u32; 3],
-        layers: &[lampas_model::vulkan::ContentLayer],
-    ) -> Result<Readback, Error> {
+        format: PixelFormat,
+        extent: [u32; 3],
+        layers: &[ContentLayer],
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let extraction = self.federation.realm(self.scene.owner(image)?);
-        let width = extent[0].max(1);
-        let height = extent[1].max(1);
         let mut offsets = Vec::with_capacity(layers.len());
+        let mut sizes = Vec::with_capacity(layers.len());
         let mut total = 0u64;
         for layer in layers {
+            let packing = lampas_multisample::SamplePacking::of(format, layer.aspect).ok_or(
+                Error::UnreadableSample {
+                    id: image,
+                    format: format.name(),
+                    aspect: layer.aspect.name(),
+                },
+            )?;
+            let mip = format.level_extent(extent, layer.mip_level);
+            let size = packing.padded_plane_bytes(mip[0].max(1), mip[1].max(1));
+            let size = usize::try_from(size).map_err(|_| {
+                Error::UnsupportedCapture(format!(
+                    "image #{image} mip {} content exceeds addressable memory",
+                    layer.mip_level
+                ))
+            })?;
             offsets.push(total);
-            total = align(total + layer.data.len() as u64);
+            sizes.push(size);
+            total = align(total + size as u64);
         }
         let buffer = create_extraction_buffer(extraction, total.max(1))?;
         let handle = self.scene.image(image)?;
@@ -10671,7 +10891,7 @@ impl Replayer {
         let mut sets: Vec<vk::DescriptorSet> = Vec::new();
         let mut recordable = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
-            let Some(packing) = lampas_multisample::SamplePacking::of(*format, layer.aspect) else {
+            let Some(packing) = lampas_multisample::SamplePacking::of(format, layer.aspect) else {
                 return Err(Error::UnreadableSample {
                     id: image,
                     format: format.name(),
@@ -10783,7 +11003,7 @@ impl Replayer {
                         &mut buffer_info,
                     );
                     device.update_descriptor_sets(&writes, &[]);
-                    let mip = format.level_extent(*extent, layer.mip_level);
+                    let mip = format.level_extent(extent, layer.mip_level);
                     extractor
                         .record(
                             device,
@@ -10841,25 +11061,21 @@ impl Replayer {
         unsafe { device.destroy_descriptor_pool(pool, None) };
         extractor.destroy(device);
         recorded?;
-        let pointer = check("vkMapMemory", unsafe {
+        let mapped = check("vkMapMemory", unsafe {
             device.map_memory(buffer.memory, 0, total.max(1), vk::MemoryMapFlags::empty())
         })?;
         let data =
-            unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), total as usize).to_vec() };
+            unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize) }.to_vec();
         unsafe {
             device.unmap_memory(buffer.memory);
             device.destroy_buffer(buffer.buffer, None);
             device.free_memory(buffer.memory, None);
         }
-        let first = layers.first().ok_or(Error::MissingContent(image))?;
-        Ok(Readback {
-            image,
-            width,
-            height,
-            format: *format,
-            aspect: first.aspect,
-            pixels: data[offsets[0] as usize..offsets[0] as usize + first.data.len()].to_vec(),
-        })
+        Ok(sizes
+            .iter()
+            .zip(offsets.iter())
+            .map(|(size, offset)| data[*offset as usize..*offset as usize + *size].to_vec())
+            .collect())
     }
 }
 

@@ -139,6 +139,8 @@ pub(crate) fn dispatch(
             layer,
             sample,
             aspect,
+            event,
+            validate,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -175,6 +177,69 @@ pub(crate) fn dispatch(
                 crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
                 crate::AspectArg::Planes => AspectChoice::Recombined,
             });
+            if let Some(event) = event {
+                crate::replay_target::ensure_local(capture)?;
+                let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+                if query.event(*event).is_none() {
+                    return Err(Error::MissingEvent {
+                        path: capture.clone(),
+                        event: *event,
+                    });
+                }
+                let outcome = lampas_direct3d::windows::replay_d3d11(
+                    &data,
+                    index,
+                    &lampas_direct3d::windows::ReplayOptions {
+                        compare: false,
+                        validate: *validate,
+                        boundary: Some(*event),
+                        readback: vec![resource],
+                        variant: None,
+                    },
+                )?;
+                if let Some(validation) = &outcome.comparison.validation
+                    && validation.errors > 0
+                {
+                    return Err(Error::Direct3D11Validation {
+                        count: validation.errors,
+                        messages: validation.messages.join("\n"),
+                    });
+                }
+                let bytes = outcome.readback.get(&resource).ok_or_else(|| {
+                    d3d_error(format!(
+                        "Direct3D 11 replay produced no content for resource {id} at event {event}"
+                    ))
+                })?;
+                if let Some(directory) = dir {
+                    let exported =
+                        export_all_data(&data, resource, bytes, aspect, *force, directory)?;
+                    return Ok(Some(format!(
+                        "wrote {} files={} size={}\n",
+                        directory.display(),
+                        exported.files.len(),
+                        crate::format::bytes(exported.bytes)
+                    )));
+                }
+                let out = out.as_ref().ok_or(Error::MissingDestination)?;
+                let selection = Selection {
+                    mip_level: *mip,
+                    array_layer: *layer,
+                    sample: *sample,
+                    aspect,
+                    depth_slice: *slice,
+                };
+                let exported = export_data(entry, resource.raw(), bytes, selection, out, *force)?;
+                let format = if exported.format == "image" {
+                    entry.resource.kind.kind_name()
+                } else {
+                    exported.format
+                };
+                return Ok(Some(format!(
+                    "wrote {} {} {format}\n",
+                    out.display(),
+                    crate::format::bytes(exported.bytes)
+                )));
+            }
             if let Some(directory) = dir {
                 let exported =
                     export_all(&data, resource, stage, index, aspect, *force, directory)?;
@@ -215,6 +280,8 @@ pub(crate) fn dispatch(
             sample,
             aspect,
             slice,
+            event,
+            validate,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -229,6 +296,8 @@ pub(crate) fn dispatch(
                     .ok_or_else(|| Error::NoPresentedImage(capture.clone()))?
                     .raw(),
             };
+            let resource = ObjectId::from_raw(id);
+            let stage: ContentStage = (*stage).into();
             let selection = Selection {
                 mip_level: *mip,
                 array_layer: *layer,
@@ -237,13 +306,43 @@ pub(crate) fn dispatch(
                     .map(|value| AspectChoice::Aspect(lampas_image::ImageAspect::from(value))),
                 depth_slice: *slice,
             };
-            let statistics = statistics(
-                &data,
-                ObjectId::from_raw(id),
-                (*stage).into(),
-                index,
-                selection,
-            )?;
+            let statistics = if let Some(event) = event {
+                crate::replay_target::ensure_local(capture)?;
+                let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+                if query.event(*event).is_none() {
+                    return Err(Error::MissingEvent {
+                        path: capture.clone(),
+                        event: *event,
+                    });
+                }
+                let outcome = lampas_direct3d::windows::replay_d3d11(
+                    &data,
+                    index,
+                    &lampas_direct3d::windows::ReplayOptions {
+                        compare: false,
+                        validate: *validate,
+                        boundary: Some(*event),
+                        readback: vec![resource],
+                        variant: None,
+                    },
+                )?;
+                if let Some(validation) = &outcome.comparison.validation
+                    && validation.errors > 0
+                {
+                    return Err(Error::Direct3D11Validation {
+                        count: validation.errors,
+                        messages: validation.messages.join("\n"),
+                    });
+                }
+                let bytes = outcome.readback.get(&resource).ok_or_else(|| {
+                    d3d_error(format!(
+                        "Direct3D 11 replay produced no content for resource {id} at event {event}"
+                    ))
+                })?;
+                statistics_data(&data, resource, bytes, stage, Some(*event), selection)?
+            } else {
+                statistics(&data, resource, stage, index, selection)?
+            };
             Ok(Some(lampas_query::adapter::query_report::statistics_text(
                 &statistics,
             )))
@@ -1494,8 +1593,6 @@ fn statistics(
     frame: u32,
     selection: Selection,
 ) -> Result<lampas_query::statistics::Statistics, Error> {
-    use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
-    let entry = capture.resource(resource)?;
     let data = capture.content(frame, resource, stage).ok_or_else(|| {
         d3d_error(format!(
             "resource {} has no {} content",
@@ -1506,6 +1603,19 @@ fn statistics(
             }
         ))
     })?;
+    statistics_data(capture, resource, data, stage, None, selection)
+}
+
+fn statistics_data(
+    capture: &d3d11::Capture,
+    resource: ObjectId,
+    data: &[u8],
+    stage: ContentStage,
+    event: Option<u32>,
+    selection: Selection,
+) -> Result<lampas_query::statistics::Statistics, Error> {
+    use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
+    let entry = capture.resource(resource)?;
     let kind = entry.resource.kind.kind_name().to_owned();
     let name = capture.names.get(&resource).cloned().unwrap_or_default();
     let content = if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
@@ -1538,6 +1648,7 @@ fn statistics(
         kind,
         name,
         stage,
+        event,
         selection,
         data: content,
     })
@@ -1699,7 +1810,6 @@ fn export_all(
     force: bool,
     directory: &Path,
 ) -> Result<ExportedSet, Error> {
-    let entry = capture.resource(resource)?;
     let data = capture.content(frame, resource, stage).ok_or_else(|| {
         d3d_error(format!(
             "resource {} has no {} content",
@@ -1710,6 +1820,18 @@ fn export_all(
             }
         ))
     })?;
+    export_all_data(capture, resource, data, aspect, force, directory)
+}
+
+fn export_all_data(
+    capture: &d3d11::Capture,
+    resource: ObjectId,
+    data: &[u8],
+    aspect: Option<AspectChoice>,
+    force: bool,
+    directory: &Path,
+) -> Result<ExportedSet, Error> {
+    let entry = capture.resource(resource)?;
     std::fs::create_dir_all(directory)?;
     if let md::ResourceKind::Buffer(_) = &entry.resource.kind {
         let path = directory.join(format!("{}-buffer.raw", resource.raw()));

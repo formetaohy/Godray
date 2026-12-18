@@ -48,13 +48,29 @@ fn same_environment(recorded: &CaptureEnvironment, current: &CaptureEnvironment)
     }
 }
 
+fn raw_environment(capture: &Path) -> Result<CaptureEnvironment, Error> {
+    let mut file = lampas_format::RawFile::open(capture)?;
+    Ok(file.capture_environment()?)
+}
+
+pub(crate) fn ensure_local(capture: &Path) -> Result<(), Error> {
+    let recorded = raw_environment(capture)?;
+    let current = CaptureEnvironment::current();
+    if same_environment(&recorded, &current) {
+        return Ok(());
+    }
+    Err(Error::EnvironmentMismatch {
+        recorded: recorded.describe(),
+        current: current.describe(),
+    })
+}
+
 pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
     let Some(capture) = capture_path(command) else {
         return Ok(None);
     };
     let target = target_args(command).expect("every replay command carries replay target options");
-    let mut file = lampas_format::RawFile::open(capture)?;
-    let recorded = file.capture_environment()?;
+    let recorded = raw_environment(capture)?;
     let current = CaptureEnvironment::current();
     if same_environment(&recorded, &current) {
         return Ok(None);

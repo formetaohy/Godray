@@ -29,6 +29,7 @@ fn statistics_text_formats_buffer_and_image_reports() {
         kind: "buffer".to_owned(),
         name: "constants".to_owned(),
         stage: ContentStage::Start,
+        event: None,
         selection: Selection::flat(),
         data: StatisticsData::Buffer(buffer_statistics(&[1, 2, 2, 4])),
     };
@@ -41,6 +42,7 @@ fn statistics_text_formats_buffer_and_image_reports() {
         kind: "texture2d".to_owned(),
         name: String::new(),
         stage: ContentStage::End,
+        event: None,
         selection: Selection {
             mip_level: 1,
             array_layer: 2,
@@ -71,5 +73,13 @@ fn statistics_text_formats_buffer_and_image_reports() {
     assert_eq!(
         statistics_text(&image),
         "resource 4 texture2d - stage=end format=VK_FORMAT_R8_UNORM aspect=color extent=2x1x1 mip=1 layer=2 sample=0\npixels=2 nonzeroPixels=1 bounds=1,0,0..1,0,0\nchannel r min=0 max=0.5 mean=0.25 nonzero=1 nan=0 posInf=0 negInf=0\n"
+    );
+    let mut event_image = image;
+    event_image.event = Some(47);
+    assert!(
+        statistics_text(&event_image)
+            .starts_with("resource 4 texture2d - event=47 format=VK_FORMAT_R8_UNORM "),
+        "{}",
+        statistics_text(&event_image)
     );
 }

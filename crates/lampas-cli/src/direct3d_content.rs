@@ -11,6 +11,18 @@ use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use lampas_query::adapter::direct3d::sampling::{TextureSlice, select_slice, texture_slices};
 use lampas_query::statistics::{Statistics, StatisticsData, buffer_statistics};
 
+pub(crate) fn aspect_choice(value: crate::AspectArg) -> AspectChoice {
+    match value {
+        crate::AspectArg::Color => AspectChoice::Aspect(ImageAspect::Color),
+        crate::AspectArg::Depth => AspectChoice::Aspect(ImageAspect::Depth),
+        crate::AspectArg::Stencil => AspectChoice::Aspect(ImageAspect::Stencil),
+        crate::AspectArg::Plane0 => AspectChoice::Aspect(ImageAspect::Plane0),
+        crate::AspectArg::Plane1 => AspectChoice::Aspect(ImageAspect::Plane1),
+        crate::AspectArg::Plane2 => AspectChoice::Aspect(ImageAspect::Plane2),
+        crate::AspectArg::Planes => AspectChoice::Recombined,
+    }
+}
+
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(file::Error::Windows(message.into()))
 }
@@ -132,7 +144,6 @@ pub(crate) fn statistics(
     frame: u32,
     selection: Selection,
 ) -> Result<Statistics, Error> {
-    let entry = capture.resource(resource)?;
     let data = capture.content(frame, resource, stage).ok_or_else(|| {
         d3d_error(format!(
             "resource {} has no {} content",
@@ -143,6 +154,18 @@ pub(crate) fn statistics(
             }
         ))
     })?;
+    statistics_data(capture, resource, data, stage, None, selection)
+}
+
+pub(crate) fn statistics_data(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
+    stage: ContentStage,
+    event: Option<u32>,
+    selection: Selection,
+) -> Result<Statistics, Error> {
+    let entry = capture.resource(resource)?;
     let kind = entry.resource.kind.kind_name().to_owned();
     let name = entry.name.clone();
     let content = match &entry.resource.kind {
@@ -185,6 +208,7 @@ pub(crate) fn statistics(
         kind,
         name,
         stage,
+        event,
         selection,
         data: content,
     })
@@ -406,7 +430,6 @@ pub(crate) fn export_all(
     directory: &Path,
     force: bool,
 ) -> Result<ExportedSet, Error> {
-    let entry = capture.resource(resource)?;
     let data = capture.content(frame, resource, stage).ok_or_else(|| {
         d3d_error(format!(
             "resource {} has no {} content",
@@ -417,6 +440,19 @@ pub(crate) fn export_all(
             }
         ))
     })?;
+    export_all_data(capture, resource, data, stage, aspect, directory, force)
+}
+
+pub(crate) fn export_all_data(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
+    stage: ContentStage,
+    aspect: Option<AspectChoice>,
+    directory: &Path,
+    force: bool,
+) -> Result<ExportedSet, Error> {
+    let entry = capture.resource(resource)?;
     std::fs::create_dir_all(directory)?;
     if entry.resource.is_buffer() {
         let path = directory.join(format!("{}-buffer.raw", resource.raw()));

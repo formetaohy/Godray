@@ -6471,6 +6471,40 @@ impl Replay {
     }
 }
 
+pub fn event_content(
+    capture: &file::Capture,
+    frame: u32,
+    event: u32,
+    resource: ObjectId,
+    _validate: bool,
+) -> Result<Vec<u8>, file::Error> {
+    if capture
+        .event_edits
+        .keys()
+        .any(|(edit_frame, _, _)| *edit_frame == frame)
+    {
+        return Err(file::Error::InvalidOverride(
+            "content edits by event cannot be combined with a replay boundary".to_owned(),
+        ));
+    }
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    if event == 0 || event as usize > frame_data.commands.len() {
+        return Err(file::Error::InvalidOverride(format!(
+            "event {event} does not exist in frame {frame} with {} event(s)",
+            frame_data.commands.len()
+        )));
+    }
+    let replay = Replay::create(capture, frame)?;
+    replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
+    replay.execute(capture, frame, &frame_data.commands, Some(event))?;
+    replay.read_resource(capture, resource).map_err(metal)
+}
+
 pub fn replay(
     capture: &file::Capture,
     frame: u32,

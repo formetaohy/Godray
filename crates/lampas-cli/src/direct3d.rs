@@ -101,6 +101,8 @@ pub(crate) fn dispatch(
             layer,
             sample,
             aspect,
+            event,
+            validate,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -121,6 +123,79 @@ pub(crate) fn dispatch(
                 ContentStageArg::Start => ContentStage::Start,
                 ContentStageArg::End => ContentStage::End,
             };
+            if let Some(event) = event {
+                crate::replay_target::ensure_local(capture)?;
+                let query = lampas_query::adapter::direct3d::query_frame(&data, index);
+                if query.event(*event).is_none() {
+                    return Err(Error::MissingEvent {
+                        path: capture.clone(),
+                        event: *event,
+                    });
+                }
+                let outcome = lampas_direct3d::windows::replay(
+                    &data,
+                    index,
+                    &lampas_direct3d::windows::ReplayOptions {
+                        compare: false,
+                        validate: *validate,
+                        boundary: Some(*event),
+                        readback: vec![resource],
+                        variant: None,
+                    },
+                )?;
+                if let Some(validation) = &outcome.comparison.validation
+                    && validation.errors > 0
+                {
+                    return Err(Error::Direct3DValidation {
+                        count: validation.errors,
+                        messages: validation.messages.join("\n"),
+                    });
+                }
+                let bytes = outcome.readback.get(&resource).ok_or_else(|| {
+                    Error::Direct3D(FileError::Windows(format!(
+                        "Direct3D 12 replay produced no content for resource {id} at event {event}"
+                    )))
+                })?;
+                let aspect_choice = aspect.map(crate::direct3d_content::aspect_choice);
+                if let Some(directory) = dir {
+                    let exported = crate::direct3d_content::export_all_data(
+                        &data,
+                        resource,
+                        bytes,
+                        stage,
+                        aspect_choice,
+                        directory,
+                        *force,
+                    )?;
+                    return Ok(Some(format!(
+                        "wrote {} files={} size={}\n",
+                        directory.display(),
+                        exported.files.len(),
+                        crate::format::bytes(exported.bytes)
+                    )));
+                }
+                let out = out.as_ref().ok_or(Error::MissingDestination)?;
+                let selection = crate::content::Selection {
+                    mip_level: *mip,
+                    array_layer: *layer,
+                    sample: *sample,
+                    aspect: aspect_choice,
+                    depth_slice: *slice,
+                };
+                let exported = crate::direct3d_content::export_data(
+                    &data, resource, bytes, selection, out, *force,
+                )?;
+                let format = if exported.format == "image" {
+                    kind
+                } else {
+                    exported.format
+                };
+                return Ok(Some(format!(
+                    "wrote {} {} {format}\n",
+                    out.display(),
+                    crate::format::bytes(exported.bytes)
+                )));
+            }
             if let Some(directory) = dir {
                 let resource_desc = &data.resource(resource)?.resource;
                 if resource_desc.is_buffer()
@@ -218,6 +293,8 @@ pub(crate) fn dispatch(
             sample,
             aspect,
             slice,
+            event,
+            validate,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -233,6 +310,7 @@ pub(crate) fn dispatch(
                     .raw(),
             };
             let resource = ObjectId::from_raw(id);
+            let stage: ContentStage = (*stage).into();
             let selection = crate::content::Selection {
                 mip_level: *mip,
                 array_layer: *layer,
@@ -242,13 +320,50 @@ pub(crate) fn dispatch(
                 }),
                 depth_slice: *slice,
             };
-            let statistics = crate::direct3d_content::statistics(
-                &data,
-                resource,
-                (*stage).into(),
-                index,
-                selection,
-            )?;
+            let statistics = if let Some(event) = event {
+                crate::replay_target::ensure_local(capture)?;
+                let query = lampas_query::adapter::direct3d::query_frame(&data, index);
+                if query.event(*event).is_none() {
+                    return Err(Error::MissingEvent {
+                        path: capture.clone(),
+                        event: *event,
+                    });
+                }
+                let outcome = lampas_direct3d::windows::replay(
+                    &data,
+                    index,
+                    &lampas_direct3d::windows::ReplayOptions {
+                        compare: false,
+                        validate: *validate,
+                        boundary: Some(*event),
+                        readback: vec![resource],
+                        variant: None,
+                    },
+                )?;
+                if let Some(validation) = &outcome.comparison.validation
+                    && validation.errors > 0
+                {
+                    return Err(Error::Direct3DValidation {
+                        count: validation.errors,
+                        messages: validation.messages.join("\n"),
+                    });
+                }
+                let bytes = outcome.readback.get(&resource).ok_or_else(|| {
+                    Error::Direct3D(FileError::Windows(format!(
+                        "Direct3D 12 replay produced no content for resource {id} at event {event}"
+                    )))
+                })?;
+                crate::direct3d_content::statistics_data(
+                    &data,
+                    resource,
+                    bytes,
+                    stage,
+                    Some(*event),
+                    selection,
+                )?
+            } else {
+                crate::direct3d_content::statistics(&data, resource, stage, index, selection)?
+            };
             Ok(Some(lampas_query::adapter::query_report::statistics_text(
                 &statistics,
             )))

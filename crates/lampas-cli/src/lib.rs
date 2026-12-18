@@ -599,9 +599,16 @@ enum Command {
             long,
             value_enum,
             default_value = "end",
-            help = "Capture stage to export"
+            help = "Capture stage to export; ignored when --event is given"
         )]
         stage: ContentStageArg,
+        #[arg(
+            long,
+            help = "Export the resource content right after this event executes by replaying the frame"
+        )]
+        event: Option<u32>,
+        #[arg(long, help = "Enable the validation layer during event replay")]
+        validate: bool,
         #[arg(
             long,
             default_value_t = 0,
@@ -659,9 +666,16 @@ enum Command {
             long,
             value_enum,
             default_value = "end",
-            help = "Capture stage to inspect"
+            help = "Capture stage to inspect; ignored when --event is given"
         )]
         stage: ContentStageArg,
+        #[arg(
+            long,
+            help = "Summarize the resource content right after this event executes by replaying the frame"
+        )]
+        event: Option<u32>,
+        #[arg(long, help = "Enable the validation layer during event replay")]
+        validate: bool,
         #[arg(long, default_value_t = 0, help = "Mip level to inspect")]
         mip: u32,
         #[arg(long, default_value_t = 0, help = "Array layer to inspect")]

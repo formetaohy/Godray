@@ -43,6 +43,173 @@ pub(crate) fn dispatch(
     session: &mut Session,
 ) -> Result<Option<String>, Error> {
     match command {
+        Command::Content {
+            capture,
+            resource,
+            stage,
+            dir,
+            slice,
+            out,
+            force,
+            mip,
+            layer,
+            sample,
+            aspect,
+            event,
+            validate,
+            ..
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let Some(event) = event else {
+                return Ok(None);
+            };
+            crate::replay_target::ensure_local(capture)?;
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let depth = model
+                .events
+                .iter()
+                .find(|candidate| candidate.id.raw() == *event)
+                .map(|candidate| candidate.depth)
+                .ok_or_else(|| Error::MissingEvent {
+                    path: capture.clone(),
+                    event: *event,
+                })?;
+            let stage: lampas_model::ContentStage = (*stage).into();
+            let mut data = entry.borrow_mut();
+            let resource_id = crate::content::target(&data, capture, index, *resource)?;
+            data.attach_content(capture, |frame_id, _, candidate| {
+                frame_id == index && candidate == lampas_model::ContentStage::Start
+            })?;
+            let options = lampas_replay::Options {
+                compare: false,
+                validate: *validate,
+                profile: false,
+                boundary: Some(lampas_replay::Boundary {
+                    event: *event,
+                    depth,
+                    resource: Some(resource_id),
+                    probe: None,
+                }),
+                target: None,
+                frame: Some(index),
+                variant: None,
+                overrides: Default::default(),
+            };
+            let result = lampas_replay::read_content(&data, &options, resource_id)?;
+            let aspect_choice = aspect.map(crate::content::aspect_choice);
+            let text = if let Some(directory) = dir {
+                let exported = crate::content::export_all_snapshot(
+                    &data,
+                    resource_id,
+                    stage,
+                    &result.value,
+                    aspect_choice,
+                    *slice,
+                    directory,
+                    *force,
+                )?;
+                format!(
+                    "wrote {} files={} size={}\n",
+                    directory.display(),
+                    exported.files.len(),
+                    crate::format::bytes(exported.bytes)
+                )
+            } else {
+                let out = out.as_ref().ok_or(Error::MissingDestination)?;
+                let selection = crate::content::Selection {
+                    mip_level: *mip,
+                    array_layer: *layer,
+                    sample: *sample,
+                    aspect: aspect_choice,
+                    depth_slice: *slice,
+                };
+                let exported =
+                    crate::content::export_snapshot(&data, &result.value, selection, out, *force)?;
+                format!(
+                    "wrote {} {} {}\n",
+                    out.display(),
+                    crate::format::bytes(exported.bytes),
+                    exported.format
+                )
+            };
+            Ok(Some(crate::finish_probe(text, result.validation.as_ref())?))
+        }
+        Command::Stats {
+            capture,
+            resource,
+            stage,
+            mip,
+            layer,
+            sample,
+            aspect,
+            slice,
+            event,
+            validate,
+            ..
+        } => {
+            if !is_vulkan(capture)? {
+                return Ok(None);
+            }
+            let Some(event) = event else {
+                return Ok(None);
+            };
+            crate::replay_target::ensure_local(capture)?;
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let depth = model
+                .events
+                .iter()
+                .find(|candidate| candidate.id.raw() == *event)
+                .map(|candidate| candidate.depth)
+                .ok_or_else(|| Error::MissingEvent {
+                    path: capture.clone(),
+                    event: *event,
+                })?;
+            let stage: lampas_model::ContentStage = (*stage).into();
+            let mut data = entry.borrow_mut();
+            let resource_id = crate::content::target(&data, capture, index, *resource)?;
+            data.attach_content(capture, |frame_id, _, candidate| {
+                frame_id == index && candidate == lampas_model::ContentStage::Start
+            })?;
+            let options = lampas_replay::Options {
+                compare: false,
+                validate: *validate,
+                profile: false,
+                boundary: Some(lampas_replay::Boundary {
+                    event: *event,
+                    depth,
+                    resource: Some(resource_id),
+                    probe: None,
+                }),
+                target: None,
+                frame: Some(index),
+                variant: None,
+                overrides: Default::default(),
+            };
+            let result = lampas_replay::read_content(&data, &options, resource_id)?;
+            let selection = crate::content::Selection {
+                mip_level: *mip,
+                array_layer: *layer,
+                sample: *sample,
+                aspect: aspect.map(|value| crate::content::AspectChoice::Aspect(value.into())),
+                depth_slice: *slice,
+            };
+            let statistics = crate::content::statistics_snapshot(
+                &data,
+                resource_id,
+                stage,
+                Some(*event),
+                &result.value,
+                selection,
+            )?;
+            let text = lampas_query::adapter::query_report::statistics_text(&statistics);
+            Ok(Some(crate::finish_probe(text, result.validation.as_ref())?))
+        }
         Command::Stack {
             capture,
             event,

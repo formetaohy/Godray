@@ -9,6 +9,6 @@ mod state;
 unsafe extern "C" {}
 
 pub use replay::{
-    mesh_capture, meshstage_capture, profile, replay, shader_instrumentation, shader_trace,
-    tess_capture,
+    event_content, mesh_capture, meshstage_capture, profile, replay, shader_instrumentation,
+    shader_trace, tess_capture,
 };

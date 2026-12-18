@@ -131,12 +131,15 @@ pub fn statistics_text(statistics: &Statistics) -> String {
     } else {
         quote(&statistics.name)
     };
-    let stage = match statistics.stage {
-        lampas_model::ContentStage::Start => "start",
-        lampas_model::ContentStage::End => "end",
+    let origin = match statistics.event {
+        Some(event) => format!("event={event}"),
+        None => match statistics.stage {
+            lampas_model::ContentStage::Start => "stage=start".to_owned(),
+            lampas_model::ContentStage::End => "stage=end".to_owned(),
+        },
     };
     let mut out = format!(
-        "resource {} {} {} stage={stage}",
+        "resource {} {} {} {origin}",
         statistics.resource.raw(),
         statistics.kind,
         name
