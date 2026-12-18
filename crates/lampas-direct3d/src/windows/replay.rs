@@ -1861,7 +1861,7 @@ fn create_resource(
     let clear_pointer = clear.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let vtable = device_vtable(&state.device);
     let session_pointer = protected.map_or(std::ptr::null_mut(), Interface::as_raw);
-    let initial_state = if effective.is_buffer() {
+    let initial_state = if effective.is_buffer() && !effective.is_acceleration_structure_buffer() {
         D3D12_RESOURCE_STATE_COMMON
     } else {
         D3D12_RESOURCE_STATES(effective.initial_state as i32)
@@ -4515,12 +4515,11 @@ fn prepare_trace(
         }
         d3d_trace::TraceTarget::Raytracing {
             state_object,
-            export,
             patches,
             root_blob,
             root_node_mask,
             root_parameter,
-            captured_identifier,
+            identifiers,
         } => {
             let (bound, root_signature, keep_alive) = build_traced_state_object(
                 state,
@@ -4530,10 +4529,12 @@ fn prepare_trace(
                 root_blob,
                 *root_node_mask,
             )?;
-            let traced_identifier = object_shader_identifier(&bound, export)?;
-            state
-                .relocation
-                .redirect_identifier(captured_identifier, &traced_identifier)?;
+            for identifier in identifiers {
+                let traced_identifier = object_shader_identifier(&bound, &identifier.export)?;
+                state
+                    .relocation
+                    .redirect_identifier(identifier.captured(), &traced_identifier)?;
+            }
             (
                 *root_parameter,
                 root_signature,

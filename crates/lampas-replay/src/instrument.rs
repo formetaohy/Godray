@@ -227,7 +227,9 @@ pub(crate) fn apply_instrumentation(
                 }
             }
             Object::RayTracingPipeline(pipeline) => {
-                let mut patched: lampas_model::vulkan::RayTracingPipeline = pipeline.clone();
+                let mut patched: lampas_model::vulkan::RayTracingPipeline =
+                    lampas_frame::raytracing::flatten(capture, pipeline)
+                        .map_err(|error| Error::UnsupportedCapture(error.to_string()))?;
                 for module in &modules {
                     match module.patch {
                         ModulePatch::Stage => {

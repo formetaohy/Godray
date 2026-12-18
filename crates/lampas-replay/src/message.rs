@@ -72,9 +72,11 @@ pub fn collect(
                     )]
                 }
                 Object::RayTracingPipeline(pipeline) => {
+                    let layout = lampas_frame::raytracing::layout(capture, pipeline)
+                        .map_err(|error| Error::UnsupportedCapture(error.to_string()))?;
                     crate::shader_probe::ray_tracing_message_stages(
                         pipeline_id,
-                        pipeline,
+                        &layout,
                         stage,
                         group,
                     )?

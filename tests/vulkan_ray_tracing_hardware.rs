@@ -66,10 +66,17 @@ fn compile_shaders(directory: &Path) -> Result<(), String> {
     };
     let shaders = [
         ("rgen", "ray_tracing_probe.rgen.glsl", "raygen.spv"),
+        (
+            "rgen",
+            "ray_tracing_probe.linked.rgen.glsl",
+            "linked_raygen.spv",
+        ),
         ("rmiss", "ray_tracing_probe.miss_a.glsl", "miss_a.spv"),
         ("rmiss", "ray_tracing_probe.miss_b.glsl", "miss_b.spv"),
         ("rahit", "ray_tracing_probe.ahit.glsl", "ahit.spv"),
         ("rchit", "ray_tracing_probe.chit.glsl", "chit.spv"),
+        ("rchit", "ray_tracing_probe.pchit.glsl", "pchit.spv"),
+        ("rint", "ray_tracing_probe.isect.glsl", "isect.spv"),
         ("rcall", "ray_tracing_probe.call.glsl", "call.spv"),
     ];
     for (stage, fixture, output_name) in shaders {
@@ -529,5 +536,290 @@ fn ray_tracing_pipeline_trace_instrumentation_messages_hardware() {
         "out of range shader group was accepted:\nstdout:{}\nstderr:{}",
         text(&out_of_range.stdout),
         text(&out_of_range.stderr)
+    );
+
+    let linked_pipeline = capture
+        .objects
+        .iter()
+        .find_map(|entry| match &entry.object {
+            lampas_model::vulkan::Object::RayTracingPipeline(pipeline)
+                if !pipeline.libraries.is_empty() =>
+            {
+                Some(entry.id)
+            }
+            _ => None,
+        })
+        .expect("capture holds a linked ray tracing pipeline");
+    let linked_event = model
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Dispatch && event.pipeline == Some(linked_pipeline))
+        .expect("capture holds the linked ray tracing dispatch");
+    let linked_event_arg = linked_event.id.raw().to_string();
+    let linked_line = pipelines
+        .lines()
+        .find(|line| line.starts_with(&format!("{} rt ", linked_pipeline.raw())))
+        .expect("pipelines lists the linked pipeline");
+    assert!(
+        linked_line.contains("groups=8[")
+            && linked_line.contains("4:triangles:ch=5,ah=4,is=-")
+            && linked_line.contains("5:triangles:ch=5,ah=-,is=-")
+            && linked_line.contains("6:procedural:ch=7,ah=-,is=6")
+            && linked_line.contains("7:procedural:ch=7,ah=4,is=6")
+            && linked_line.contains("libraries=")
+            && linked_line.contains("interface=4/8"),
+        "linked ray tracing pipeline did not resolve library stages and groups:\n{linked_line}"
+    );
+    let linked_draw = run_ok(
+        &registry,
+        &[
+            "draw",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+        ],
+        "linked ray tracing draw",
+    );
+    assert!(
+        linked_draw.contains("rt stages=")
+            && linked_draw.contains("groups=8[")
+            && linked_draw.contains("6:procedural:ch=7,ah=-,is=6")
+            && linked_draw.contains("7:procedural:ch=7,ah=4,is=6"),
+        "linked ray tracing draw did not resolve library stages and groups:\n{linked_draw}"
+    );
+
+    let linked_trace_cases: [(&str, Option<u32>, &str, &str); 6] = [
+        ("ray-generation", None, "50", "100"),
+        ("miss", Some(1), "44", "88"),
+        ("miss", Some(2), "45", "90"),
+        ("closest-hit", Some(4), "42", "84"),
+        ("closest-hit", Some(5), "42", "84"),
+        ("closest-hit", Some(6), "48", "96"),
+    ];
+    for (stage, group, first, second) in linked_trace_cases {
+        let mut arguments = vec![
+            "trace",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            stage,
+            "--invocation",
+            "0",
+            "0",
+            "0",
+            "--validate",
+        ];
+        let group_arg = group.map(|group| group.to_string());
+        if let Some(group) = group_arg.as_deref() {
+            arguments.push("--group");
+            arguments.push(group);
+        }
+        let trace = run_ok(&registry, &arguments, &format!("linked {stage} trace"));
+        let group_text = group
+            .map(|group| format!(" group {group}"))
+            .unwrap_or_default();
+        assert!(
+            trace.contains("trace pipeline ")
+                && trace.contains(&format!("stage {stage}{group_text} invocation "))
+                && trace.contains(&format!("=> {first}"))
+                && trace.contains(&format!("=> {second}"))
+                && trace.contains("validate active messages=0"),
+            "linked {stage} trace failed:\n{trace}"
+        );
+    }
+    let intersection_trace = run_ok(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "intersection",
+            "--group",
+            "6",
+            "--invocation",
+            "0",
+            "0",
+            "0",
+            "--validate",
+        ],
+        "linked intersection trace",
+    );
+    assert!(
+        intersection_trace
+            .contains("stage intersection group 6 invocation intersection launch 0,0,0")
+            && intersection_trace.contains("validate active messages=0"),
+        "linked intersection trace failed:\n{intersection_trace}"
+    );
+    for (stage, group) in [
+        ("intersection", 6),
+        ("closest-hit", 5),
+        ("closest-hit", 7),
+        ("any-hit", 7),
+    ] {
+        let intersection = run_ok(
+            &registry,
+            &[
+                "instrumentation",
+                &capture_arg,
+                "--frame",
+                &frame_arg,
+                "--event",
+                &linked_event_arg,
+                "--stage",
+                stage,
+                "--group",
+                &group.to_string(),
+                "--validate",
+            ],
+            &format!("linked {stage} instrumentation"),
+        );
+        assert!(
+            intersection.contains(&format!(
+                "instrumentation frame {frame} event {linked_event_arg} stage {stage} group {group} pipeline "
+            )) && intersection.contains("blocks ")
+                && intersection.contains("instructions ")
+                && intersection.contains("validate active messages=0"),
+            "linked {stage} instrumentation failed:\n{intersection}"
+        );
+    }
+    let linked_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--validate",
+        ],
+        "linked ray tracing messages",
+    );
+    assert!(
+        linked_messages.contains(&format!(
+            "messages event={linked_event_arg} pipeline={} sites=8 count=12",
+            linked_pipeline.raw()
+        )) && linked_messages.contains("text=\"linked-raygen value=50 product=100\"")
+            && linked_messages.contains("text=\"intersection primitive=0\"")
+            && linked_messages.contains("text=\"procedural-hit value=48 product=96\"")
+            && linked_messages.contains("text=\"closest-hit value=42 product=84\"")
+            && linked_messages.contains("text=\"any-hit value=43 product=86\"")
+            && linked_messages.contains("text=\"miss-a value=44 product=88\"")
+            && linked_messages.contains("text=\"miss-b value=45 product=90\"")
+            && linked_messages.contains("text=\"callable value=46 product=92\"")
+            && linked_messages.contains("validate active messages=0"),
+        "linked ray tracing messages failed:\n{linked_messages}"
+    );
+    let procedural_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "6",
+            "--validate",
+        ],
+        "linked procedural hit group messages",
+    );
+    assert!(
+        procedural_messages.contains("group=6 sites=2 count=2")
+            && procedural_messages.contains("text=\"intersection primitive=0\"")
+            && procedural_messages.contains("text=\"procedural-hit value=48 product=96\"")
+            && !procedural_messages.contains("any-hit")
+            && !procedural_messages.contains("closest-hit value=42"),
+        "linked procedural hit group isolation failed:\n{procedural_messages}"
+    );
+    let shared_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "7",
+            "--validate",
+        ],
+        "linked shared procedural group messages",
+    );
+    assert!(
+        shared_messages.contains("group=7 sites=3 count=3")
+            && shared_messages.contains("text=\"intersection primitive=0\"")
+            && shared_messages.contains("text=\"any-hit value=43 product=86\"")
+            && shared_messages.contains("text=\"procedural-hit value=48 product=96\"")
+            && !shared_messages.contains("closest-hit value=42"),
+        "linked shared procedural group isolation failed:\n{shared_messages}"
+    );
+    let shared_triangle = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "5",
+            "--validate",
+        ],
+        "linked shared triangle group messages",
+    );
+    assert!(
+        shared_triangle.contains("group=5 sites=1 count=1")
+            && shared_triangle.contains("text=\"closest-hit value=42 product=84\"")
+            && !shared_triangle.contains("any-hit"),
+        "linked shared triangle group isolation failed:\n{shared_triangle}"
+    );
+    let ambiguous_linked = lampas(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "miss",
+            "--invocation",
+            "0",
+            "0",
+            "0",
+        ],
+    );
+    assert!(
+        !ambiguous_linked.status.success()
+            && text(&ambiguous_linked.stderr).contains("--group")
+            && text(&ambiguous_linked.stderr).contains("(1,2)"),
+        "linked ambiguous miss trace did not require --group:\nstdout:{}\nstderr:{}",
+        text(&ambiguous_linked.stdout),
+        text(&ambiguous_linked.stderr)
+    );
+    let linked_out_of_range = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &linked_event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "9",
+        ],
+    );
+    assert!(
+        !linked_out_of_range.status.success()
+            && text(&linked_out_of_range.stderr).contains("has no shader group 9"),
+        "linked out of range shader group was accepted:\nstdout:{}\nstderr:{}",
+        text(&linked_out_of_range.stdout),
+        text(&linked_out_of_range.stderr)
     );
 }

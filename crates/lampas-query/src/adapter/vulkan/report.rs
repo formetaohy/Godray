@@ -643,7 +643,13 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
             ));
         }
         Some(Object::RayTracingPipeline(pipeline)) => {
-            let stages = pipeline
+            let layout = lampas_frame::raytracing::layout(capture, pipeline).unwrap_or_else(|_| {
+                lampas_frame::raytracing::RayTracingLayout {
+                    stages: pipeline.stages.clone(),
+                    groups: pipeline.groups.clone(),
+                }
+            });
+            let stages = layout
                 .stages
                 .iter()
                 .map(|stage| {
@@ -656,7 +662,7 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            let groups = ray_tracing_groups_text(pipeline);
+            let groups = ray_tracing_groups_text(&layout);
             out.push_str(&format!(
                 "pipeline {} rt stages={stages} groups={groups} layout={} recursion={} flags={:#x}\n",
                 label(
@@ -1092,8 +1098,8 @@ fn pipeline_static_lines(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> V
     lines
 }
 
-fn ray_tracing_groups_text(pipeline: &lampas_model::vulkan::RayTracingPipeline) -> String {
-    if pipeline.groups.is_empty() {
+fn ray_tracing_groups_text(layout: &lampas_frame::raytracing::RayTracingLayout) -> String {
+    if layout.groups.is_empty() {
         return "0".to_owned();
     }
     let reference = |index: u32| {
@@ -1103,7 +1109,7 @@ fn ray_tracing_groups_text(pipeline: &lampas_model::vulkan::RayTracingPipeline) 
             index.to_string()
         }
     };
-    let groups = pipeline
+    let groups = layout
         .groups
         .iter()
         .enumerate()
@@ -1130,7 +1136,7 @@ fn ray_tracing_groups_text(pipeline: &lampas_model::vulkan::RayTracingPipeline) 
         })
         .collect::<Vec<_>>()
         .join(";");
-    format!("{}[{groups}]", pipeline.groups.len())
+    format!("{}[{groups}]", layout.groups.len())
 }
 
 pub fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> String {
@@ -1294,7 +1300,14 @@ pub fn pipelines(capture: &Capture) -> String {
                 rows += 1;
             }
             Object::RayTracingPipeline(pipeline) => {
-                let stages = pipeline
+                let layout =
+                    lampas_frame::raytracing::layout(capture, pipeline).unwrap_or_else(|_| {
+                        lampas_frame::raytracing::RayTracingLayout {
+                            stages: pipeline.stages.clone(),
+                            groups: pipeline.groups.clone(),
+                        }
+                    });
+                let stages = layout
                     .stages
                     .iter()
                     .map(|stage| {
@@ -1307,7 +1320,7 @@ pub fn pipelines(capture: &Capture) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                let groups = ray_tracing_groups_text(pipeline);
+                let groups = ray_tracing_groups_text(&layout);
                 let mut details = format!(
                     "layout={} recursion={} flags={:#x} groups={groups}",
                     label(capture, pipeline.layout),
@@ -1323,6 +1336,12 @@ pub fn pipelines(capture: &Capture) -> String {
                             .map(|library| label(capture, *library))
                             .collect::<Vec<_>>()
                             .join(",")
+                    ));
+                }
+                if let Some(interface) = pipeline.library_interface {
+                    details.push_str(&format!(
+                        " interface={}/{}",
+                        interface.max_payload_size, interface.max_hit_attribute_size
                     ));
                 }
                 if !pipeline.binaries.is_empty() {

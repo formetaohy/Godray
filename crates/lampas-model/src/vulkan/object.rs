@@ -2382,6 +2382,14 @@ impl ShaderGroup {
     }
 }
 
+pub const SHADER_UNUSED: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RayTracingPipelineInterface {
+    pub max_payload_size: u32,
+    pub max_hit_attribute_size: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct RayTracingPipeline {
     pub layout: ObjectId,
@@ -2392,11 +2400,20 @@ pub struct RayTracingPipeline {
     pub max_recursion_depth: u32,
     pub dynamic_states: Vec<u32>,
     pub libraries: Vec<ObjectId>,
+    pub library_interface: Option<RayTracingPipelineInterface>,
     pub allow_cluster_acceleration_structure: bool,
     pub binaries: Vec<ObjectId>,
 }
 
 impl RayTracingPipeline {
+    pub fn links_libraries(&self) -> bool {
+        !self.libraries.is_empty()
+    }
+
+    pub fn is_library(&self) -> bool {
+        self.flags & LIBRARY_FLAG != 0
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.layout.raw());
         put_vec(writer, &self.stages, |writer, stage| stage.encode(writer))?;
@@ -2415,6 +2432,14 @@ impl RayTracingPipeline {
             writer.u32(library.raw());
             Ok(())
         })?;
+        match self.library_interface {
+            Some(interface) => {
+                writer.bool(true);
+                writer.u32(interface.max_payload_size);
+                writer.u32(interface.max_hit_attribute_size);
+            }
+            None => writer.bool(false),
+        }
         writer.bool(self.allow_cluster_acceleration_structure);
         put_vec(writer, &self.binaries, |writer, id| {
             writer.u32(id.raw());
@@ -2432,6 +2457,14 @@ impl RayTracingPipeline {
             max_recursion_depth: reader.u32()?,
             dynamic_states: get_vec(reader, |reader| Ok(reader.u32()?))?,
             libraries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            library_interface: if reader.bool()? {
+                Some(RayTracingPipelineInterface {
+                    max_payload_size: reader.u32()?,
+                    max_hit_attribute_size: reader.u32()?,
+                })
+            } else {
+                None
+            },
             allow_cluster_acceleration_structure: reader.bool()?,
             binaries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
         })

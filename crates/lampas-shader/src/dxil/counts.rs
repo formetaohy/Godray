@@ -182,6 +182,7 @@ fn instrument_module(
         }
         body.push(line);
     }
+    super::text::renumber_body(&mut body);
     module.body.splice(start + 1..end, body);
     let buffer_bytes = plan.buffer_bytes();
     let ir = module.finish();

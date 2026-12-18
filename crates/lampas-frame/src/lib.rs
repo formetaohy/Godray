@@ -12,6 +12,7 @@ pub mod heap;
 pub mod history;
 pub mod meshgeom;
 pub mod order;
+pub mod raytracing;
 pub mod span;
 pub mod sparse;
 pub mod stream;

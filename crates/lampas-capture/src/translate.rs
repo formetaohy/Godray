@@ -3089,6 +3089,12 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
             .collect()
         })
         .unwrap_or_default();
+    let library_interface = unsafe { info.p_library_interface.as_ref() }.map(|interface| {
+        lampas_model::vulkan::RayTracingPipelineInterface {
+            max_payload_size: interface.max_pipeline_ray_payload_size,
+            max_hit_attribute_size: interface.max_pipeline_ray_hit_attribute_size,
+        }
+    });
     RayTracingPipeline {
         layout: crate::state::object_id_of(
             ObjectKind::PipelineLayout,
@@ -3101,6 +3107,7 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
         max_recursion_depth: info.max_pipeline_ray_recursion_depth,
         dynamic_states,
         libraries,
+        library_interface,
         allow_cluster_acceleration_structure,
         binaries: pipeline_binaries(info.p_next),
     }

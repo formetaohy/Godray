@@ -266,7 +266,11 @@ pub fn resource_from_windows2(
         })
     };
     let clear = clear.map(clear_from_windows);
-    let initial_state = if windows.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+    let initial_state = if windows.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && windows.Flags.0 as u32
+            & lampas_model::direct3d::RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE
+            == 0
+    {
         D3D12_RESOURCE_STATE_COMMON.0 as u32
     } else {
         initial_state.0 as u32

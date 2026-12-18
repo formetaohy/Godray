@@ -1486,8 +1486,11 @@ impl Replayer {
             .get(alternate)
             .cloned()
             .ok_or(Error::MissingShaderGroupHandles(*alternate))?;
-        let expected = pipeline.groups.len() * original_handles.handle_size;
-        if pipeline.groups.is_empty()
+        let pipeline_layout = lampas_frame::raytracing::layout(capture, pipeline)
+            .map_err(|error| Error::UnsupportedCapture(error.to_string()))?;
+        let group_count = pipeline_layout.groups.len();
+        let expected = group_count * original_handles.handle_size;
+        if group_count == 0
             || original_handles.handle_size == 0
             || alternate_handles.handle_size != original_handles.handle_size
             || original_handles.captured.len() != expected

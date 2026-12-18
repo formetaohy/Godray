@@ -40,6 +40,17 @@ pub(super) struct TracePlan {
     pub target: TraceTarget,
 }
 
+pub(super) struct RayTracingIdentifier {
+    pub export: String,
+    pub captured: Vec<u8>,
+}
+
+impl RayTracingIdentifier {
+    pub fn captured(&self) -> &[u8] {
+        &self.captured
+    }
+}
+
 pub(super) enum TraceTarget {
     Pipeline {
         pipeline: ObjectId,
@@ -48,12 +59,11 @@ pub(super) enum TraceTarget {
     },
     Raytracing {
         state_object: ObjectId,
-        export: String,
         patches: BTreeMap<ObjectId, StateObjectPatch>,
         root_blob: Vec<u8>,
         root_node_mask: u32,
         root_parameter: u32,
-        captured_identifier: Vec<u8>,
+        identifiers: Vec<RayTracingIdentifier>,
     },
     WorkGraph {
         state_object: ObjectId,
@@ -1939,6 +1949,51 @@ pub(super) fn conclude_messages(
         .map_err(|error| windows_error(format!("Direct3D 12 shader message decoding: {error}")))
 }
 
+fn raytracing_identifiers(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+) -> Result<Vec<RayTracingIdentifier>, Error> {
+    let mut names: Vec<&str> = capture
+        .state_object_identifiers
+        .keys()
+        .filter_map(|(object, kind, name)| {
+            (*object == state_object && *kind == md::IdentifierKind::Shader)
+                .then_some(name.as_str())
+        })
+        .collect();
+    names.sort_unstable();
+    if names.is_empty() {
+        return Err(windows_error(format!(
+            "Direct3D 12 capture did not record any shader identifiers for state object {}",
+            state_object.raw()
+        )));
+    }
+    let mut identifiers = Vec::with_capacity(names.len());
+    for export in names {
+        let captured = capture
+            .state_object_identifiers
+            .get(&(state_object, md::IdentifierKind::Shader, export.to_owned()))
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 12 capture did not record shader identifier for state object {} export {export:?}",
+                    state_object.raw()
+                ))
+            })?
+            .clone();
+        if captured.len() != 32 {
+            return Err(windows_error(format!(
+                "Direct3D 12 shader identifier for export {export:?} has {} bytes, expected 32",
+                captured.len()
+            )));
+        }
+        identifiers.push(RayTracingIdentifier {
+            export: export.to_owned(),
+            captured,
+        });
+    }
+    Ok(identifiers)
+}
+
 fn plan_raytracing_trace(
     capture: &crate::file::Capture,
     frame: u32,
@@ -1974,6 +2029,7 @@ fn plan_raytracing_trace(
         stage,
         export,
     )?;
+    let identifiers = raytracing_identifiers(capture, state_object)?;
     let data = prepare_state_object_data(capture, state_object, &candidate, stage, mode)?;
     let StateObjectTraceData {
         patches,
@@ -1982,29 +2038,6 @@ fn plan_raytracing_trace(
         root_parameter,
         instrumented: shader,
     } = data;
-    let captured_identifier = capture
-        .state_object_identifiers
-        .iter()
-        .find_map(|((object, kind, name), data)| {
-            (*object == state_object
-                && *kind == md::IdentifierKind::Shader
-                && *name == candidate.export_name)
-                .then(|| data.clone())
-        })
-        .ok_or_else(|| {
-            windows_error(format!(
-                "Direct3D 12 capture did not record shader identifier for state object {} export {:?}",
-                state_object.raw(),
-                candidate.export_name
-            ))
-        })?;
-    if captured_identifier.len() != 32 {
-        return Err(windows_error(format!(
-            "Direct3D 12 shader identifier for export {:?} has {} bytes, expected 32",
-            candidate.export_name,
-            captured_identifier.len()
-        )));
-    }
     let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
@@ -2015,12 +2048,11 @@ fn plan_raytracing_trace(
         instrumented: shader,
         target: TraceTarget::Raytracing {
             state_object,
-            export: candidate.export_name,
             patches,
             root_blob,
             root_node_mask,
             root_parameter,
-            captured_identifier,
+            identifiers,
         },
     })
 }

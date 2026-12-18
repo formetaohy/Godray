@@ -148,6 +148,7 @@ fn find_physical(
             || !has_extension(instance, physical, ash::khr::ray_tracing_pipeline::NAME)?
             || !has_extension(instance, physical, ash::khr::acceleration_structure::NAME)?
             || !has_extension(instance, physical, ash::khr::deferred_host_operations::NAME)?
+            || !has_extension(instance, physical, vk::KHR_PIPELINE_LIBRARY_NAME)?
         {
             continue;
         }
@@ -293,20 +294,81 @@ fn read_spirv(directory: &std::path::Path, name: &str) -> Result<Vec<u32>, Strin
 
 struct AccelerationResources {
     blas: vk::AccelerationStructureKHR,
+    aabb_blas: vk::AccelerationStructureKHR,
     tlas: vk::AccelerationStructureKHR,
     blas_buffer: vk::Buffer,
     blas_memory: vk::DeviceMemory,
+    aabb_blas_buffer: vk::Buffer,
+    aabb_blas_memory: vk::DeviceMemory,
     tlas_buffer: vk::Buffer,
     tlas_memory: vk::DeviceMemory,
     vertex_buffer: vk::Buffer,
     vertex_memory: vk::DeviceMemory,
     vertex_address: vk::DeviceAddress,
+    box_buffer: vk::Buffer,
+    box_memory: vk::DeviceMemory,
+    box_address: vk::DeviceAddress,
     instance_buffer: vk::Buffer,
     instance_memory: vk::DeviceMemory,
     instance_address: vk::DeviceAddress,
     scratch_buffer: vk::Buffer,
     scratch_memory: vk::DeviceMemory,
     scratch_address: vk::DeviceAddress,
+}
+
+fn create_bottom_level(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: &ash::Device,
+    acceleration: &ash::khr::acceleration_structure::Device,
+    geometry: &[vk::AccelerationStructureGeometryKHR<'_>],
+    label: &str,
+) -> Result<
+    (
+        vk::AccelerationStructureKHR,
+        vk::Buffer,
+        vk::DeviceMemory,
+        vk::DeviceAddress,
+        u64,
+    ),
+    String,
+> {
+    let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .geometries(geometry);
+    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    unsafe {
+        acceleration.get_acceleration_structure_build_sizes(
+            vk::AccelerationStructureBuildTypeKHR::DEVICE,
+            &info,
+            &[1],
+            &mut sizes,
+        )
+    };
+    let (buffer, memory, _) = create_address_buffer(
+        instance,
+        physical,
+        device,
+        sizes.acceleration_structure_size.max(1),
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let create = vk::AccelerationStructureCreateInfoKHR::default()
+        .buffer(buffer)
+        .offset(0)
+        .size(sizes.acceleration_structure_size.max(1))
+        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+    let structure = unsafe { acceleration.create_acceleration_structure(&create, None) }
+        .map_err(|error| format!("create {label} BLAS: {error}"))?;
+    let address = unsafe {
+        acceleration.get_acceleration_structure_device_address(
+            &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                .acceleration_structure(structure),
+        )
+    };
+    Ok((structure, buffer, memory, address, sizes.build_scratch_size))
 }
 
 fn create_acceleration_resources(
@@ -342,61 +404,65 @@ fn create_acceleration_resources(
     let blas_geometry = [vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })];
-    let blas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
-        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-        .geometries(&blas_geometry);
-    let mut blas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-    unsafe {
-        acceleration.get_acceleration_structure_build_sizes(
-            vk::AccelerationStructureBuildTypeKHR::DEVICE,
-            &blas_info,
-            &[1],
-            &mut blas_sizes,
-        )
-    };
-    let (blas_buffer, blas_memory, _) = create_address_buffer(
+    let (blas, blas_buffer, blas_memory, blas_address, blas_scratch) = create_bottom_level(
         instance,
         physical,
         device,
-        blas_sizes.acceleration_structure_size.max(1),
-        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        acceleration,
+        &blas_geometry,
+        "triangle",
     )?;
-    let blas_create = vk::AccelerationStructureCreateInfoKHR::default()
-        .buffer(blas_buffer)
-        .offset(0)
-        .size(blas_sizes.acceleration_structure_size.max(1))
-        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
-    let blas = unsafe { acceleration.create_acceleration_structure(&blas_create, None) }
-        .map_err(|error| format!("create BLAS: {error}"))?;
-    let blas_address = unsafe {
-        acceleration.get_acceleration_structure_device_address(
-            &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(blas),
-        )
-    };
 
-    let transform = |x: f32| vk::TransformMatrixKHR {
-        matrix: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    let bounds: [f32; 6] = [-0.25, -0.25, -0.25, 0.25, 0.25, 0.25];
+    let box_bytes: Vec<u8> = bounds
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let (box_buffer, box_memory, box_address) = create_address_buffer(
+        instance,
+        physical,
+        device,
+        box_bytes.len() as u64,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
+    write_mapped(device, box_memory, 0, &box_bytes)?;
+    let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+        .data(vk::DeviceOrHostAddressConstKHR {
+            device_address: box_address,
+        })
+        .stride(size_of::<[f32; 6]>() as u64);
+    let aabb_geometry = [vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::AABBS)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs })];
+    let (aabb_blas, aabb_blas_buffer, aabb_blas_memory, aabb_blas_address, aabb_scratch) =
+        create_bottom_level(
+            instance,
+            physical,
+            device,
+            acceleration,
+            &aabb_geometry,
+            "AABB",
+        )?;
+
+    let transform = |x: f32, y: f32| vk::TransformMatrixKHR {
+        matrix: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0],
+    };
+    let instance_desc = |transform, id, offset, structure: vk::DeviceAddress| {
+        vk::AccelerationStructureInstanceKHR {
+            transform,
+            instance_custom_index_and_mask: vk::Packed24_8::new(id, 0xff),
+            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(offset, 0),
+            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                device_handle: structure,
+            },
+        }
     };
     let instances_data = [
-        vk::AccelerationStructureInstanceKHR {
-            transform: transform(-1.5),
-            instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xff),
-            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, 0),
-            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                device_handle: blas_address,
-            },
-        },
-        vk::AccelerationStructureInstanceKHR {
-            transform: transform(1.5),
-            instance_custom_index_and_mask: vk::Packed24_8::new(1, 0xff),
-            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(1, 0),
-            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                device_handle: blas_address,
-            },
-        },
+        instance_desc(transform(-1.5, 0.0), 0, 0, blas_address),
+        instance_desc(transform(1.5, 0.0), 1, 1, blas_address),
+        instance_desc(transform(0.0, 4.0), 2, 2, aabb_blas_address),
+        instance_desc(transform(3.0, 4.0), 3, 3, aabb_blas_address),
     ];
     let instance_bytes = unsafe {
         std::slice::from_raw_parts(
@@ -432,7 +498,7 @@ fn create_acceleration_resources(
         acceleration.get_acceleration_structure_build_sizes(
             vk::AccelerationStructureBuildTypeKHR::DEVICE,
             &tlas_info,
-            &[2],
+            &[4],
             &mut tlas_sizes,
         )
     };
@@ -458,8 +524,8 @@ fn create_acceleration_resources(
             .min_acceleration_structure_scratch_offset_alignment
             .max(1),
     );
-    let scratch_size = blas_sizes
-        .build_scratch_size
+    let scratch_size = blas_scratch
+        .max(aabb_scratch)
         .max(tlas_sizes.build_scratch_size)
         .max(1);
     let (scratch_buffer, scratch_memory, scratch_base) = create_address_buffer(
@@ -473,14 +539,20 @@ fn create_acceleration_resources(
     let scratch_address = align_up(scratch_base, scratch_alignment);
     Ok(AccelerationResources {
         blas,
+        aabb_blas,
         tlas,
         blas_buffer,
         blas_memory,
+        aabb_blas_buffer,
+        aabb_blas_memory,
         tlas_buffer,
         tlas_memory,
         vertex_buffer,
         vertex_memory,
         vertex_address,
+        box_buffer,
+        box_memory,
+        box_address,
         instance_buffer,
         instance_memory,
         instance_address,
@@ -496,6 +568,23 @@ fn record_acceleration_builds(
     command: vk::CommandBuffer,
     resources: &AccelerationResources,
 ) {
+    let barrier =
+        |src: vk::AccessFlags, dst: vk::AccessFlags, dst_stage: vk::PipelineStageFlags| {
+            let memory = vk::MemoryBarrier::default()
+                .src_access_mask(src)
+                .dst_access_mask(dst);
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[memory],
+                    &[],
+                    &[],
+                );
+            }
+        };
     let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
         .vertex_format(vk::Format::R32G32B32_SFLOAT)
         .vertex_data(vk::DeviceOrHostAddressConstKHR {
@@ -520,20 +609,36 @@ fn record_acceleration_builds(
     unsafe {
         acceleration.cmd_build_acceleration_structures(command, &[blas_info], &[&[blas_range]]);
     }
-    let build_to_build = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
-        .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
+    barrier(
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+    );
+    let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+        .data(vk::DeviceOrHostAddressConstKHR {
+            device_address: resources.box_address,
+        })
+        .stride(size_of::<[f32; 6]>() as u64);
+    let aabb_geometry = [vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::AABBS)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs })];
+    let aabb_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .dst_acceleration_structure(resources.aabb_blas)
+        .geometries(&aabb_geometry)
+        .scratch_data(vk::DeviceOrHostAddressKHR {
+            device_address: resources.scratch_address,
+        });
     unsafe {
-        device.cmd_pipeline_barrier(
-            command,
-            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
-            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
-            vk::DependencyFlags::empty(),
-            &[build_to_build],
-            &[],
-            &[],
-        );
+        acceleration.cmd_build_acceleration_structures(command, &[aabb_info], &[&[blas_range]]);
     }
+    barrier(
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
+    );
     let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
         .array_of_pointers(false)
         .data(vk::DeviceOrHostAddressConstKHR {
@@ -551,24 +656,22 @@ fn record_acceleration_builds(
         .scratch_data(vk::DeviceOrHostAddressKHR {
             device_address: resources.scratch_address,
         });
-    let tlas_range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(2);
+    let tlas_range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(4);
     unsafe {
         acceleration.cmd_build_acceleration_structures(command, &[tlas_info], &[&[tlas_range]]);
     }
-    let build_to_trace = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
-        .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
-    unsafe {
-        device.cmd_pipeline_barrier(
-            command,
-            vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
-            vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-            vk::DependencyFlags::empty(),
-            &[build_to_trace],
-            &[],
-            &[],
-        );
-    }
+    barrier(
+        vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
+        vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+    );
+}
+
+struct SbtGroups<'a> {
+    raygen: usize,
+    miss: &'a [usize],
+    hit: &'a [usize],
+    callable: usize,
 }
 
 fn create_sbt(
@@ -578,6 +681,7 @@ fn create_sbt(
     handles: &[u8],
     handle_size: usize,
     properties: &vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'_>,
+    groups: SbtGroups<'_>,
 ) -> Result<
     (
         vk::Buffer,
@@ -591,8 +695,14 @@ fn create_sbt(
     let record_size = align_up(handle_size as u64, handle_alignment);
     let raygen_offset = 0u64;
     let miss_offset = align_up(record_size, base_alignment);
-    let hit_offset = align_up(miss_offset + record_size * 2, base_alignment);
-    let callable_offset = align_up(hit_offset + record_size * 2, base_alignment);
+    let hit_offset = align_up(
+        miss_offset + record_size * groups.miss.len() as u64,
+        base_alignment,
+    );
+    let callable_offset = align_up(
+        hit_offset + record_size * groups.hit.len() as u64,
+        base_alignment,
+    );
     let payload = callable_offset + record_size;
     let total = base_alignment + payload;
     let (buffer, memory, address) = create_address_buffer(
@@ -621,12 +731,20 @@ fn create_sbt(
                 bytes.len(),
             );
         };
-        place(raygen_offset, group(0)?);
-        place(miss_offset, group(1)?);
-        place(miss_offset + record_size, group(2)?);
-        place(hit_offset, group(3)?);
-        place(hit_offset + record_size, group(5)?);
-        place(callable_offset, group(4)?);
+        place(raygen_offset, group(groups.raygen)?);
+        for (index, group_index) in groups.miss.iter().enumerate() {
+            place(
+                miss_offset + record_size * index as u64,
+                group(*group_index)?,
+            );
+        }
+        for (index, group_index) in groups.hit.iter().enumerate() {
+            place(
+                hit_offset + record_size * index as u64,
+                group(*group_index)?,
+            );
+        }
+        place(callable_offset, group(groups.callable)?);
         device.unmap_memory(memory);
     }
     Ok((
@@ -641,12 +759,12 @@ fn create_sbt(
             vk::StridedDeviceAddressRegionKHR {
                 device_address: aligned_base + miss_offset,
                 stride: record_size,
-                size: record_size * 2,
+                size: record_size * groups.miss.len() as u64,
             },
             vk::StridedDeviceAddressRegionKHR {
                 device_address: aligned_base + hit_offset,
                 stride: record_size,
-                size: record_size * 2,
+                size: record_size * groups.hit.len() as u64,
             },
             vk::StridedDeviceAddressRegionKHR {
                 device_address: aligned_base + callable_offset,
@@ -669,6 +787,9 @@ fn run() -> Result<(), String> {
         ("ahit", vk::ShaderStageFlags::ANY_HIT_KHR),
         ("chit", vk::ShaderStageFlags::CLOSEST_HIT_KHR),
         ("call", vk::ShaderStageFlags::CALLABLE_KHR),
+        ("linked_raygen", vk::ShaderStageFlags::RAYGEN_KHR),
+        ("isect", vk::ShaderStageFlags::INTERSECTION_KHR),
+        ("pchit", vk::ShaderStageFlags::CLOSEST_HIT_KHR),
     ]
     .into_iter()
     .map(|(name, stage)| Ok((read_spirv(&directory, name)?, stage)))
@@ -711,6 +832,7 @@ fn run() -> Result<(), String> {
         ash::khr::acceleration_structure::NAME.as_ptr(),
         ash::khr::ray_tracing_pipeline::NAME.as_ptr(),
         ash::khr::deferred_host_operations::NAME.as_ptr(),
+        vk::KHR_PIPELINE_LIBRARY_NAME.as_ptr(),
     ];
     let device_create = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_create)
@@ -794,16 +916,14 @@ fn run() -> Result<(), String> {
         .push_next(&mut acceleration_write);
     unsafe { device.update_descriptor_sets(&[descriptor_write], &[]) };
 
-    let stages: Vec<vk::PipelineShaderStageCreateInfo> = shader_modules
-        .iter()
-        .zip(codes.iter())
-        .map(|(module, (_, stage))| {
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(*stage)
-                .module(*module)
-                .name(c"main")
-        })
-        .collect();
+    let stage = |index: usize| {
+        let (module, (_, stage)) = (&shader_modules[index], &codes[index]);
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(*stage)
+            .module(*module)
+            .name(c"main")
+    };
+    let stages: Vec<vk::PipelineShaderStageCreateInfo> = (0..6).map(stage).collect();
     let unused = vk::SHADER_UNUSED_KHR;
     let general = |shader: u32| {
         vk::RayTracingShaderGroupCreateInfoKHR::default()
@@ -820,6 +940,14 @@ fn run() -> Result<(), String> {
             .closest_hit_shader(closest_hit)
             .any_hit_shader(any_hit)
             .intersection_shader(unused)
+    };
+    let procedural = |closest_hit: u32, any_hit: u32, intersection: u32| {
+        vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::PROCEDURAL_HIT_GROUP)
+            .general_shader(unused)
+            .closest_hit_shader(closest_hit)
+            .any_hit_shader(any_hit)
+            .intersection_shader(intersection)
     };
     let groups = [
         general(0),
@@ -864,6 +992,101 @@ fn run() -> Result<(), String> {
         &handles,
         handle_size,
         &found.properties,
+        SbtGroups {
+            raygen: 0,
+            miss: &[1, 2],
+            hit: &[3, 5],
+            callable: 4,
+        },
+    )?;
+    let interface = vk::RayTracingPipelineInterfaceCreateInfoKHR::default()
+        .max_pipeline_ray_payload_size(4)
+        .max_pipeline_ray_hit_attribute_size(8);
+    let library_groups = [general(0), general(1), general(2), general(3)];
+    let library_stage_modules = [6usize, 1, 2, 5];
+    let library_stages: Vec<vk::PipelineShaderStageCreateInfo> =
+        library_stage_modules.into_iter().map(stage).collect();
+    let library_info = vk::RayTracingPipelineCreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+        .stages(&library_stages)
+        .groups(&library_groups)
+        .max_pipeline_ray_recursion_depth(2)
+        .layout(layout)
+        .library_interface(&interface)
+        .base_pipeline_index(-1);
+    let hit_groups = [
+        hit(1, 0),
+        hit(1, unused),
+        procedural(3, unused, 2),
+        procedural(3, 0, 2),
+    ];
+    let hit_stage_modules = [3usize, 4, 7, 8];
+    let hit_stages: Vec<vk::PipelineShaderStageCreateInfo> =
+        hit_stage_modules.into_iter().map(stage).collect();
+    let hit_library_info = vk::RayTracingPipelineCreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+        .stages(&hit_stages)
+        .groups(&hit_groups)
+        .max_pipeline_ray_recursion_depth(2)
+        .layout(layout)
+        .library_interface(&interface)
+        .base_pipeline_index(-1);
+    let libraries = unsafe {
+        ray_tracing_device.create_ray_tracing_pipelines(
+            vk::DeferredOperationKHR::null(),
+            vk::PipelineCache::null(),
+            &[library_info, hit_library_info],
+            None,
+        )
+    }
+    .map_err(|(_, error)| format!("ray tracing pipeline libraries: {error}"))?;
+    if libraries.len() != 2 {
+        return Err("ray tracing pipeline library creation returned fewer pipelines".to_owned());
+    }
+    let library_handles = [libraries[0], libraries[1]];
+    let linked_library_info =
+        vk::PipelineLibraryCreateInfoKHR::default().libraries(&library_handles);
+    let linked_info = vk::RayTracingPipelineCreateInfoKHR::default()
+        .max_pipeline_ray_recursion_depth(2)
+        .layout(layout)
+        .library_info(&linked_library_info)
+        .library_interface(&interface)
+        .base_pipeline_index(-1);
+    let linked_pipeline = unsafe {
+        ray_tracing_device.create_ray_tracing_pipelines(
+            vk::DeferredOperationKHR::null(),
+            vk::PipelineCache::null(),
+            &[linked_info],
+            None,
+        )
+    }
+    .map_err(|(_, error)| format!("linked ray tracing pipeline: {error}"))?
+    .into_iter()
+    .next()
+    .ok_or_else(|| "linked ray tracing pipeline creation returned no pipeline".to_owned())?;
+    let linked_group_count = 8usize;
+    let linked_handles = unsafe {
+        ray_tracing_device.get_ray_tracing_shader_group_handles(
+            linked_pipeline,
+            0,
+            linked_group_count as u32,
+            handle_size * linked_group_count,
+        )
+    }
+    .map_err(|error| format!("linked shader group handles: {error}"))?;
+    let (linked_sbt_buffer, linked_sbt_memory, linked_regions) = create_sbt(
+        &instance,
+        found.physical,
+        &device,
+        &linked_handles,
+        handle_size,
+        &found.properties,
+        SbtGroups {
+            raygen: 0,
+            miss: &[1, 2],
+            hit: &[4, 5, 6, 7],
+            callable: 3,
+        },
     )?;
 
     let formats =
@@ -1040,6 +1263,29 @@ fn run() -> Result<(), String> {
                 1,
                 1,
             );
+            device.cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::RAY_TRACING_KHR,
+                linked_pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::RAY_TRACING_KHR,
+                layout,
+                0,
+                &[descriptor_set],
+                &[],
+            );
+            ray_tracing_device.cmd_trace_rays(
+                command,
+                &linked_regions[0],
+                &linked_regions[1],
+                &linked_regions[2],
+                &linked_regions[3],
+                1,
+                1,
+                1,
+            );
             let clear = vk::ClearValue {
                 color: vk::ClearColorValue {
                     float32: [0.25, 0.5, 0.75, 1.0],
@@ -1089,13 +1335,18 @@ fn run() -> Result<(), String> {
     unsafe {
         device.device_wait_idle().ok();
         acceleration_device.destroy_acceleration_structure(resources.tlas, None);
+        acceleration_device.destroy_acceleration_structure(resources.aabb_blas, None);
         acceleration_device.destroy_acceleration_structure(resources.blas, None);
         device.destroy_buffer(resources.tlas_buffer, None);
         device.free_memory(resources.tlas_memory, None);
+        device.destroy_buffer(resources.aabb_blas_buffer, None);
+        device.free_memory(resources.aabb_blas_memory, None);
         device.destroy_buffer(resources.blas_buffer, None);
         device.free_memory(resources.blas_memory, None);
         device.destroy_buffer(resources.vertex_buffer, None);
         device.free_memory(resources.vertex_memory, None);
+        device.destroy_buffer(resources.box_buffer, None);
+        device.free_memory(resources.box_memory, None);
         device.destroy_buffer(resources.instance_buffer, None);
         device.free_memory(resources.instance_memory, None);
         device.destroy_buffer(resources.scratch_buffer, None);
@@ -1109,6 +1360,11 @@ fn run() -> Result<(), String> {
             device.destroy_image_view(view, None);
         }
         swapchain_device.destroy_swapchain(swapchain, None);
+        device.destroy_buffer(linked_sbt_buffer, None);
+        device.free_memory(linked_sbt_memory, None);
+        device.destroy_pipeline(linked_pipeline, None);
+        device.destroy_pipeline(library_handles[0], None);
+        device.destroy_pipeline(library_handles[1], None);
         device.destroy_buffer(sbt_buffer, None);
         device.free_memory(sbt_memory, None);
         device.destroy_pipeline(pipeline, None);

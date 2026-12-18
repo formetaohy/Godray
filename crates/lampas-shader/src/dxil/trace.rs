@@ -180,21 +180,6 @@ fn append_trace_block(body: &mut Vec<String>, code: Vec<String>, index: &mut u32
     format!("%tr.skip.{id}")
 }
 
-fn label_comment_number(trimmed: &str) -> Option<u32> {
-    let rest = trimmed.strip_prefix("; <label>:")?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
-}
-
-fn replace_label_comment_number(line: &str, number: u32) -> String {
-    let indent = &line[..line.len() - line.trim_start().len()];
-    let Some(rest) = line.trim_start().strip_prefix("; <label>:") else {
-        return line.to_owned();
-    };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    format!("{indent}; <label>:{number}{}", &rest[digits..])
-}
-
 fn is_terminator(trimmed: &str) -> bool {
     trimmed.starts_with("br ")
         || trimmed.starts_with("switch ")
@@ -648,37 +633,6 @@ fn boolean_literal(value: &str) -> Option<&'static str> {
     }
 }
 
-fn renumber_numbers(text: &str, mapping: &BTreeMap<u32, u32>) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let start = index + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > start
-                && let Ok(number) = text[start..end].parse::<u32>()
-                && let Some(assigned) = mapping.get(&number)
-            {
-                out.push('%');
-                out.push_str(&assigned.to_string());
-                index = end;
-                continue;
-            }
-        }
-        let ch = text[index..]
-            .chars()
-            .next()
-            .expect("valid character boundary");
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
 impl ModuleText {
     pub(crate) fn ensure_shader_flags(
         &mut self,
@@ -990,7 +944,7 @@ impl ModuleText {
         let mut split_predecessors = Vec::new();
         for line in code {
             let trimmed = line.trim_start();
-            if let Some(number) = label_comment_number(trimmed) {
+            if let Some(number) = super::text::label_comment_number(trimmed) {
                 body.push(line);
                 block_label = Some(number.to_string());
                 continue;
@@ -1034,40 +988,10 @@ impl ModuleText {
                 }
             }
         }
-        let mut mapping = BTreeMap::new();
-        let mut next = 1u32;
-        for line in &body {
-            let trimmed = line.trim_start();
-            if let Some(number) = label_comment_number(trimmed) {
-                mapping.entry(number).or_insert_with(|| {
-                    let assigned = next;
-                    next += 1;
-                    assigned
-                });
-            } else if let Some((result, _)) = parse_assignment(trimmed)
-                && let Some(number) = result.strip_prefix('%')
-                && !number.is_empty()
-                && number.bytes().all(|byte| byte.is_ascii_digit())
-                && let Ok(number) = number.parse::<u32>()
-            {
-                mapping.entry(number).or_insert_with(|| {
-                    let assigned = next;
-                    next += 1;
-                    assigned
-                });
-            }
-        }
+        let mapping = super::text::renumber_body(&mut body);
         if mapping.iter().any(|(old, new)| old != new) {
-            for line in &mut body {
-                if let Some(number) = label_comment_number(line.trim_start())
-                    && let Some(new) = mapping.get(&number)
-                {
-                    *line = replace_label_comment_number(line, *new);
-                }
-                *line = renumber_numbers(line, &mapping);
-            }
             for point in &mut emitter.points {
-                point.instruction = renumber_numbers(&point.instruction, &mapping);
+                point.instruction = super::text::renumber_numbers(&point.instruction, &mapping);
             }
         }
         self.body.splice(start + 1..end, body);

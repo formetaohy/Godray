@@ -888,7 +888,10 @@ impl Scene {
             let Some(captured) = capture.shader_group_handles(*id) else {
                 continue;
             };
-            let group_count = pipeline.groups.len();
+            let group_count = lampas_frame::raytracing::layout(capture, pipeline)
+                .map_err(|error| Error::UnsupportedCapture(error.to_string()))?
+                .groups
+                .len();
             if group_count == 0 || captured.len() % group_count != 0 {
                 return Err(Error::MissingShaderGroupHandles(*id));
             }
@@ -2285,23 +2288,34 @@ fn compile_ray_tracing(
                 .ok_or(Error::MissingObject(library.raw()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
     let layout = pipeline_layout(tables, pipeline.layout)?;
+    let library_interface = pipeline.library_interface.map(|interface| {
+        vk::RayTracingPipelineInterfaceCreateInfoKHR::default()
+            .max_pipeline_ray_payload_size(interface.max_payload_size)
+            .max_pipeline_ray_hit_attribute_size(interface.max_hit_attribute_size)
+    });
+    let mut library_chain = vk::PipelineLibraryCreateInfoKHR::default();
     let mut info = vk::RayTracingPipelineCreateInfoKHR::default()
         .flags(replay_pipeline_flags(pipeline.flags))
-        .stages(&stages)
-        .groups(&groups)
         .max_pipeline_ray_recursion_depth(pipeline.max_recursion_depth)
         .layout(layout);
+    if !stages.is_empty() {
+        info = info.stages(&stages);
+    }
+    if !groups.is_empty() {
+        info = info.groups(&groups);
+    }
+    if let Some(interface) = library_interface.as_ref() {
+        info = info.library_interface(interface);
+    }
+    if !library_handles.is_empty() {
+        library_chain = library_chain.libraries(&library_handles);
+        info = info.library_info(&library_chain);
+    }
     let mut chain: *const std::ffi::c_void = std::ptr::null();
     if !dynamic_states.is_empty() {
         dynamic.p_next = chain;
         chain = (&dynamic as *const vk::PipelineDynamicStateCreateInfo<'_>).cast();
-    }
-    if !library_handles.is_empty() {
-        library_chain = library_chain.libraries(&library_handles);
-        library_chain.p_next = chain;
-        chain = (&library_chain as *const vk::PipelineLibraryCreateInfoKHR<'_>).cast();
     }
     info.p_next = chain;
     let cluster = crate::address::RayTracingPipelineClusterAccelerationStructureCreateInfoNv {
@@ -3189,6 +3203,7 @@ mod tests {
             max_recursion_depth: 1,
             dynamic_states: Vec::new(),
             libraries,
+            library_interface: None,
             allow_cluster_acceleration_structure: false,
             binaries: Vec::new(),
         }

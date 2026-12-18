@@ -5189,12 +5189,6 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
         if pipeline.is_null() {
             continue;
         }
-        if !info.p_library_interface.is_null() {
-            state::blocker_now(
-                "vkCreateRayTracingPipelinesKHR split a pipeline library into a deferred host build, which lampas cannot replay"
-                    .to_owned(),
-            );
-        }
         let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline(info));
         state::register_object_shared(
             device,

@@ -1172,6 +1172,7 @@ impl Command {
             | Self::Trace { frame, .. }
             | Self::Messages { frame, .. }
             | Self::Constants { frame, .. }
+            | Self::Instrumentation { frame, .. }
             | Self::Submissions { frame, .. }
             | Self::Timing { frame, .. }
             | Self::Minimize { frame, .. }
