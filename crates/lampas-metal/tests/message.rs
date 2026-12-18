@@ -256,7 +256,9 @@ fn plans_messages_for_every_stage_with_global_site_base() {
     assert_eq!(vertex.buffer_index, 0);
     assert!(
         vertex
-            .instrumented_source
+            .instrumented
+            .source()
+            .expect("source")
             .contains("metal::atomic_fetch_add_explicit")
     );
     let fragment = message::plan(&capture, 1, 5, TraceStage::Fragment, 7, 8).unwrap();
@@ -272,7 +274,9 @@ fn plans_messages_for_every_stage_with_global_site_base() {
     assert_eq!(compute.buffer_index, 1);
     assert!(
         compute
-            .instrumented_source
+            .instrumented
+            .source()
+            .expect("source")
             .contains("__lampas_message_buffer [[buffer(1)]]")
     );
 }

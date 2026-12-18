@@ -4,6 +4,7 @@ use lampas_shader::message::{MAX_CAPACITY, Message, MessageSite, decode_records}
 use lampas_shader::msl::message as msl_message;
 use lampas_shader::trace::TraceStage;
 
+use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
 use crate::probe::{IndirectTracePlan, reserved_buffers, resolve_target};
 
@@ -24,7 +25,7 @@ pub struct StagePlan {
     pub capacity: u32,
     pub sites: Vec<MessageSite>,
     pub buffer_index: u32,
-    pub instrumented_source: String,
+    pub instrumented: InstrumentedShader,
     pub indirect: Option<IndirectTracePlan>,
 }
 
@@ -297,7 +298,7 @@ pub fn plan(
         capacity,
         sites: instrumented.sites,
         buffer_index: instrumented.buffer_index,
-        instrumented_source: instrumented.source,
+        instrumented: InstrumentedShader::Source(instrumented.source),
         indirect,
     })
 }

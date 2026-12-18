@@ -12,7 +12,7 @@ const METADATA_BLOCK: u32 = bitcode::METADATA_BLOCK;
 const METADATA_ATTACHMENT_BLOCK: u32 = bitcode::METADATA_ATTACHMENT_BLOCK;
 const TYPE_BLOCK: u32 = bitcode::TYPE_BLOCK;
 const STRTAB_BLOCK: u32 = 23;
-const METADATA_KIND_BLOCK: u32 = 22;
+const PARAMATTR_GROUP_BLOCK: u32 = 10;
 
 const MODULE_VERSION: u32 = 1;
 const MODULE_TRIPLE: u32 = 2;
@@ -79,6 +79,25 @@ const FUNC_INST_FREEZE: u32 = 58;
 const FUNC_INST_ATOMICRMW: u32 = 59;
 const FUNC_INST_BITINSERT: u32 = 67;
 const FUNC_INST_BITEXTRACT: u32 = 68;
+
+fn unwrap_bitcode(data: &[u8]) -> Result<&[u8]> {
+    if data.starts_with(b"BC\xc0\xde") {
+        return Ok(data);
+    }
+    if data.len() >= 20 && data.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]) {
+        let offset = u32::from_le_bytes(data[8..12].try_into().expect("four bytes")) as usize;
+        let size = u32::from_le_bytes(data[12..16].try_into().expect("four bytes")) as usize;
+        return data
+            .get(
+                offset
+                    ..offset
+                        .checked_add(size)
+                        .ok_or_else(|| malformed("bitcode wrapper size overflow"))?,
+            )
+            .ok_or_else(|| malformed("bitcode wrapper slice is out of bounds"));
+    }
+    Err(malformed("missing LLVM bitcode magic"))
+}
 
 fn malformed(message: &'static str) -> Error {
     Error::BitcodeMalformed(message)
@@ -415,9 +434,12 @@ fn decode_constant(record: &Record, ty: u32, types: &[Type]) -> Constant {
     }
 }
 
-fn parse_constants(block: &Block, module: &mut Module) -> Result<()> {
-    let mut current_type = module
-        .types
+fn parse_constants_block(
+    block: &Block,
+    types: &[Type],
+    out: &mut Vec<ConstantEntry>,
+) -> Result<()> {
+    let mut current_type = types
         .iter()
         .position(|ty| matches!(ty, Type::Integer(32)))
         .map(|index| index as u32)
@@ -427,9 +449,11 @@ fn parse_constants(block: &Block, module: &mut Module) -> Result<()> {
             current_type = record.fields.first().copied().unwrap_or(0) as u32;
             continue;
         }
-        let constant = decode_constant(record, current_type, &module.types);
-        module.value_kinds.push(ValueKind::Constant(constant));
-        module.value_types.push(current_type);
+        let constant = decode_constant(record, current_type, types);
+        out.push(ConstantEntry {
+            ty: current_type,
+            constant,
+        });
     }
     Ok(())
 }
@@ -444,6 +468,7 @@ fn read_strtab(strtab: &[u8], offset: u64, size: u64) -> String {
 }
 
 pub fn decode(data: &[u8]) -> Result<Module> {
+    let data = unwrap_bitcode(data)?;
     let tree = bitcode::parse(data)?;
     let mut module = Module::default();
     let mut strtab: Vec<u8> = Vec::new();
@@ -474,16 +499,22 @@ pub fn decode(data: &[u8]) -> Result<Module> {
             MODULE_SOURCE_FILENAME => module.source_filename = text(&record.fields),
             MODULE_SECTIONNAME => module.sections.push(text(&record.fields)),
             MODULE_COMDAT => {
-                let name = if module.version >= 2 {
-                    read_strtab(
-                        &strtab,
-                        record.fields.get(1).copied().unwrap_or(0),
+                let (name, kind) = if module.version >= 2 {
+                    (
+                        read_strtab(
+                            &strtab,
+                            record.fields.first().copied().unwrap_or(0),
+                            record.fields.get(1).copied().unwrap_or(0),
+                        ),
                         record.fields.get(2).copied().unwrap_or(0),
                     )
                 } else {
-                    text(&record.fields[1..])
+                    (
+                        text(&record.fields),
+                        record.fields.last().copied().unwrap_or(0),
+                    )
                 };
-                module.comdats.push(name);
+                module.comdats.push(Comdat { name, kind });
             }
             _ => {}
         }
@@ -499,188 +530,201 @@ pub fn decode(data: &[u8]) -> Result<Module> {
                         }
                     }
                 }
-                METADATA_KIND_BLOCK => {}
+                PARAMATTR_GROUP_BLOCK => {
+                    for record in block.records() {
+                        if record.code == 3 {
+                            module.attribute_groups.push(record.fields.clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
-    decode_metadata(&mut module, module_block);
 
     let mut body_slots: Vec<u32> = Vec::new();
     for entry in &module_block.entries {
-        match entry {
-            Entry::Block(block) => {
-                if block.id == CONSTANTS_BLOCK {
-                    parse_constants(block, &mut module)?;
+        let Entry::Record(record) = entry else {
+            continue;
+        };
+        let fields = &record.fields;
+        match record.code {
+            MODULE_FUNCTION => {
+                let (rest, name) = if module.version >= 2 {
+                    (
+                        2usize,
+                        read_strtab(
+                            &strtab,
+                            fields.first().copied().unwrap_or(0),
+                            fields.get(1).copied().unwrap_or(0),
+                        ),
+                    )
+                } else {
+                    (0usize, text(&fields[17..]))
+                };
+                let is_proto = fields.get(rest + 2).copied().unwrap_or(0) != 0;
+                let slot = module.value_kinds.len() as u32;
+                if !is_proto {
+                    body_slots.push(slot);
                 }
+                let section = fields.get(rest + 6).copied().unwrap_or(0) as usize;
+                let comdat = fields.get(rest + 14).copied().unwrap_or(0) as usize;
+                let type_id = fields.get(rest).copied().unwrap_or(0) as u32;
+                let address_space = fields.get(rest + 16).copied().unwrap_or(0) as u32;
+                module.globals.push(GlobalValue {
+                    kind: GlobalKind::Function,
+                    name,
+                    type_id,
+                    constant: false,
+                    initializer: None,
+                    linkage: fields.get(rest + 3).copied().unwrap_or(0),
+                    visibility: fields.get(rest + 7).copied().unwrap_or(0),
+                    unnamed_addr: fields.get(rest + 9).copied().unwrap_or(0),
+                    thread_local: 0,
+                    alignment: fields.get(rest + 5).copied().unwrap_or(0),
+                    section: (section > 0).then(|| section - 1),
+                    dll_storage: fields.get(rest + 11).copied().unwrap_or(0),
+                    comdat: (comdat > 0).then(|| comdat - 1),
+                    attributes: fields.get(rest + 4).copied().unwrap_or(0),
+                    dso_local: fields.get(rest + 15).copied().unwrap_or(0),
+                    is_proto,
+                    calling_convention: fields.get(rest + 1).copied().unwrap_or(0),
+                    aliasee: 0,
+                    address_space,
+                    metadata: Vec::new(),
+                });
+                let global_index = module.globals.len() - 1;
+                module.value_kinds.push(ValueKind::Global(global_index));
+                module.value_types.push(pointer_type_for(
+                    &mut module.types,
+                    type_id,
+                    address_space,
+                ));
             }
-            Entry::Record(record) => {
-                let fields = &record.fields;
-                match record.code {
-                    MODULE_FUNCTION => {
-                        let (rest, name) = if module.version >= 2 {
-                            (
-                                2usize,
-                                read_strtab(
-                                    &strtab,
-                                    fields.first().copied().unwrap_or(0),
-                                    fields.get(1).copied().unwrap_or(0),
-                                ),
-                            )
-                        } else {
-                            (0usize, text(&fields[17..]))
-                        };
-                        let is_proto = fields.get(rest + 2).copied().unwrap_or(0) != 0;
-                        let slot = module.value_kinds.len() as u32;
-                        if !is_proto {
-                            body_slots.push(slot);
-                        }
-                        let section = fields.get(rest + 6).copied().unwrap_or(0) as usize;
-                        let comdat = fields.get(rest + 14).copied().unwrap_or(0) as usize;
-                        let type_id = fields.get(rest).copied().unwrap_or(0) as u32;
-                        module.globals.push(GlobalValue {
-                            kind: GlobalKind::Function,
-                            name,
-                            type_id,
-                            constant: false,
-                            initializer: None,
-                            linkage: fields.get(rest + 3).copied().unwrap_or(0),
-                            visibility: fields.get(rest + 7).copied().unwrap_or(0),
-                            unnamed_addr: fields.get(rest + 9).copied().unwrap_or(0),
-                            thread_local: 0,
-                            alignment: fields.get(rest + 5).copied().unwrap_or(0),
-                            section: (section > 0).then(|| section - 1),
-                            dll_storage: fields.get(rest + 11).copied().unwrap_or(0),
-                            comdat: (comdat > 0).then(|| comdat - 1),
-                            attributes: fields.get(rest + 4).copied().unwrap_or(0),
-                            dso_local: fields.get(rest + 15).copied().unwrap_or(0),
-                            is_proto,
-                            calling_convention: fields.get(rest + 1).copied().unwrap_or(0),
-                            aliasee: 0,
-                            address_space: fields.get(rest + 16).copied().unwrap_or(0) as u32,
-                            metadata: Vec::new(),
-                        });
-                        module
-                            .value_kinds
-                            .push(ValueKind::Global(module.globals.len() - 1));
-                        module.global_slots.push(slot);
-                        module
-                            .value_types
-                            .push(pointer_type_for(&mut module.types, type_id, 0));
-                    }
-                    MODULE_GLOBALVAR => {
-                        let (rest, name) = if module.version >= 2 {
-                            (
-                                2usize,
-                                read_strtab(
-                                    &strtab,
-                                    fields.first().copied().unwrap_or(0),
-                                    fields.get(1).copied().unwrap_or(0),
-                                ),
-                            )
-                        } else {
-                            (0usize, text(&fields[15..]))
-                        };
-                        let slot = module.value_kinds.len() as u32;
-                        let section = fields.get(rest + 5).copied().unwrap_or(0) as usize;
-                        let initid = fields.get(rest + 2).copied().unwrap_or(0);
-                        let comdat = if module.version >= 2 {
-                            fields.get(rest + 11).copied().unwrap_or(0) as usize
-                        } else {
-                            0
-                        };
-                        let type_id = fields.get(rest).copied().unwrap_or(0) as u32;
-                        let flags = fields.get(rest + 1).copied().unwrap_or(0);
-                        let address_space = if flags & 2 != 0 {
-                            (flags >> 2) as u32
-                        } else {
-                            0
-                        };
-                        module.globals.push(GlobalValue {
-                            kind: GlobalKind::Variable,
-                            name,
-                            type_id,
-                            constant: fields.get(rest + 1).copied().unwrap_or(0) & 1 != 0,
-                            initializer: (initid > 0).then_some(initid - 1),
-                            linkage: fields.get(rest + 3).copied().unwrap_or(0),
-                            visibility: fields.get(rest + 6).copied().unwrap_or(0),
-                            unnamed_addr: fields.get(rest + 8).copied().unwrap_or(0),
-                            thread_local: fields.get(rest + 7).copied().unwrap_or(0),
-                            alignment: fields.get(rest + 4).copied().unwrap_or(0),
-                            section: (section > 0).then(|| section - 1),
-                            dll_storage: fields.get(rest + 10).copied().unwrap_or(0),
-                            comdat: (comdat > 0).then(|| comdat - 1),
-                            attributes: fields.get(rest + 12).copied().unwrap_or(0),
-                            dso_local: fields.get(rest + 13).copied().unwrap_or(0),
-                            is_proto: initid == 0,
-                            calling_convention: 0,
-                            aliasee: 0,
-                            address_space,
-                            metadata: Vec::new(),
-                        });
-                        module
-                            .value_kinds
-                            .push(ValueKind::Global(module.globals.len() - 1));
-                        module.global_slots.push(slot);
-                        module.value_types.push(pointer_type_for(
-                            &mut module.types,
-                            type_id,
-                            address_space,
-                        ));
-                    }
-                    MODULE_ALIAS | MODULE_ALIAS_OLD | MODULE_IFUNC => {
-                        let rest = if module.version >= 2 { 2usize } else { 0 };
-                        let name = if module.version >= 2 {
-                            read_strtab(
-                                &strtab,
-                                fields.first().copied().unwrap_or(0),
-                                fields.get(1).copied().unwrap_or(0),
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let slot = module.value_kinds.len() as u32;
-                        let type_id = fields.get(rest).copied().unwrap_or(0) as u32;
-                        let kind = if record.code == MODULE_IFUNC {
-                            GlobalKind::IFunc
-                        } else {
-                            GlobalKind::Alias
-                        };
-                        module.globals.push(GlobalValue {
-                            kind,
-                            name,
-                            type_id,
-                            constant: false,
-                            initializer: None,
-                            linkage: fields.get(rest + 3).copied().unwrap_or(0),
-                            visibility: fields.get(rest + 4).copied().unwrap_or(0),
-                            unnamed_addr: 0,
-                            thread_local: 0,
-                            alignment: 0,
-                            section: None,
-                            dll_storage: 0,
-                            comdat: None,
-                            attributes: 0,
-                            dso_local: 0,
-                            is_proto: false,
-                            calling_convention: 0,
-                            aliasee: fields.get(rest + 2).copied().unwrap_or(0),
-                            address_space: fields.get(rest + 1).copied().unwrap_or(0) as u32,
-                            metadata: Vec::new(),
-                        });
-                        module
-                            .value_kinds
-                            .push(ValueKind::Global(module.globals.len() - 1));
-                        module.global_slots.push(slot);
-                        module
-                            .value_types
-                            .push(pointer_type_for(&mut module.types, type_id, 0));
-                    }
-                    _ => {}
-                }
+            MODULE_GLOBALVAR => {
+                let (rest, name) = if module.version >= 2 {
+                    (
+                        2usize,
+                        read_strtab(
+                            &strtab,
+                            fields.first().copied().unwrap_or(0),
+                            fields.get(1).copied().unwrap_or(0),
+                        ),
+                    )
+                } else {
+                    (0usize, text(&fields[15..]))
+                };
+                let section = fields.get(rest + 5).copied().unwrap_or(0) as usize;
+                let initid = fields.get(rest + 2).copied().unwrap_or(0);
+                let comdat = if module.version >= 2 {
+                    fields.get(rest + 11).copied().unwrap_or(0) as usize
+                } else {
+                    0
+                };
+                let type_id = fields.get(rest).copied().unwrap_or(0) as u32;
+                let flags = fields.get(rest + 1).copied().unwrap_or(0);
+                let address_space = if flags & 2 != 0 {
+                    (flags >> 2) as u32
+                } else {
+                    0
+                };
+                module.globals.push(GlobalValue {
+                    kind: GlobalKind::Variable,
+                    name,
+                    type_id,
+                    constant: flags & 1 != 0,
+                    initializer: (initid > 0).then_some(initid - 1),
+                    linkage: fields.get(rest + 3).copied().unwrap_or(0),
+                    visibility: fields.get(rest + 6).copied().unwrap_or(0),
+                    unnamed_addr: fields.get(rest + 8).copied().unwrap_or(0),
+                    thread_local: fields.get(rest + 7).copied().unwrap_or(0),
+                    alignment: fields.get(rest + 4).copied().unwrap_or(0),
+                    section: (section > 0).then(|| section - 1),
+                    dll_storage: fields.get(rest + 10).copied().unwrap_or(0),
+                    comdat: (comdat > 0).then(|| comdat - 1),
+                    attributes: fields.get(rest + 12).copied().unwrap_or(0),
+                    dso_local: fields.get(rest + 13).copied().unwrap_or(0),
+                    is_proto: initid == 0,
+                    calling_convention: 0,
+                    aliasee: 0,
+                    address_space,
+                    metadata: Vec::new(),
+                });
+                let global_index = module.globals.len() - 1;
+                module.value_kinds.push(ValueKind::Global(global_index));
+                module.value_types.push(pointer_type_for(
+                    &mut module.types,
+                    type_id,
+                    address_space,
+                ));
+            }
+            MODULE_ALIAS | MODULE_ALIAS_OLD | MODULE_IFUNC => {
+                let rest = if module.version >= 2 { 2usize } else { 0 };
+                let name = if module.version >= 2 {
+                    read_strtab(
+                        &strtab,
+                        fields.first().copied().unwrap_or(0),
+                        fields.get(1).copied().unwrap_or(0),
+                    )
+                } else {
+                    String::new()
+                };
+                let type_id = fields.get(rest).copied().unwrap_or(0) as u32;
+                let kind = if record.code == MODULE_IFUNC {
+                    GlobalKind::IFunc
+                } else {
+                    GlobalKind::Alias
+                };
+                module.globals.push(GlobalValue {
+                    kind,
+                    name,
+                    type_id,
+                    constant: false,
+                    initializer: None,
+                    linkage: fields.get(rest + 3).copied().unwrap_or(0),
+                    visibility: fields.get(rest + 4).copied().unwrap_or(0),
+                    unnamed_addr: 0,
+                    thread_local: 0,
+                    alignment: 0,
+                    section: None,
+                    dll_storage: 0,
+                    comdat: None,
+                    attributes: 0,
+                    dso_local: 0,
+                    is_proto: false,
+                    calling_convention: 0,
+                    aliasee: fields.get(rest + 2).copied().unwrap_or(0),
+                    address_space: fields.get(rest + 1).copied().unwrap_or(0) as u32,
+                    metadata: Vec::new(),
+                });
+                let global_index = module.globals.len() - 1;
+                module.value_kinds.push(ValueKind::Global(global_index));
+                module
+                    .value_types
+                    .push(pointer_type_for(&mut module.types, type_id, 0));
+            }
+            _ => {}
+        }
+    }
+
+    for entry in &module_block.entries {
+        let Entry::Block(block) = entry else {
+            continue;
+        };
+        if block.id == CONSTANTS_BLOCK {
+            let mut entries = Vec::new();
+            parse_constants_block(block, &module.types, &mut entries)?;
+            for entry in entries {
+                module
+                    .value_kinds
+                    .push(ValueKind::Constant(entry.constant.clone()));
+                module.value_types.push(entry.ty);
+                module.constants.push(entry);
             }
         }
     }
+
+    decode_metadata(&mut module, module_block);
 
     let mut functions = Vec::new();
     let mut body_index = 0usize;
@@ -697,135 +741,173 @@ pub fn decode(data: &[u8]) -> Result<Module> {
         functions.push(body);
     }
     module.functions = functions;
-
-    decode_attachments(&mut module, module_block);
     Ok(module)
 }
 
-fn pointer_type_for(types: &mut Vec<Type>, pointee: u32, address_space: u32) -> u32 {
-    if let Some(index) = types.iter().position(|ty| {
-        matches!(
-            ty,
-            Type::Pointer { address_space: a } if *a == address_space
-        )
-    }) {
-        return index as u32;
+fn decode_metadata_strings(fields: &[u64], strings: &mut Vec<String>) -> Result<()> {
+    if fields.len() < 2 {
+        return Err(malformed("METADATA_STRINGS record is truncated"));
     }
-    if let Some(index) = types.iter().position(|ty| {
-        matches!(
-            ty,
-            Type::TypedPointer { pointee: p, address_space: a }
-                if *p == pointee && *a == address_space
-        )
-    }) {
-        return index as u32;
+    let count = fields[0] as usize;
+    let offsets_len = fields[1] as usize;
+    let blob: Vec<u8> = fields[2..]
+        .iter()
+        .filter_map(|value| u8::try_from(*value).ok())
+        .collect();
+    if offsets_len > blob.len() {
+        return Err(malformed("METADATA_STRINGS offsets exceed the blob"));
     }
-    types.push(Type::TypedPointer {
-        pointee,
-        address_space,
-    });
-    types.len() as u32 - 1
+    let mut bit = 0usize;
+    let mut lengths = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if bit + 6 > offsets_len * 8 {
+                return Err(malformed("METADATA_STRINGS lengths are truncated"));
+            }
+            let mut chunk = 0u64;
+            for offset in 0..6 {
+                let position = bit + offset;
+                let byte = blob[position / 8];
+                if (byte >> (position % 8)) & 1 == 1 {
+                    chunk |= 1 << offset;
+                }
+            }
+            bit += 6;
+            value |= (chunk & 0x1f) << shift;
+            if chunk & 0x20 == 0 {
+                break;
+            }
+            shift += 5;
+            if shift > 32 {
+                return Err(malformed("METADATA_STRINGS length overflows"));
+            }
+        }
+        lengths.push(
+            usize::try_from(value).map_err(|_| malformed("metadata string length overflows"))?,
+        );
+    }
+    let mut cursor = offsets_len;
+    for length in lengths {
+        let end = cursor
+            .checked_add(length)
+            .ok_or_else(|| malformed("METADATA_STRINGS length overflows"))?;
+        let slice = blob
+            .get(cursor..end)
+            .ok_or_else(|| malformed("METADATA_STRINGS blob is truncated"))?;
+        strings.push(String::from_utf8_lossy(slice).into_owned());
+        cursor = end;
+    }
+    Ok(())
 }
 
 fn decode_metadata(module: &mut Module, module_block: &Block) {
-    for entry in &module_block.entries {
-        let Entry::Block(block) = entry else { continue };
-        if block.id != METADATA_BLOCK {
-            continue;
-        }
-        let mut records = block.records().peekable();
-        while let Some(record) = records.next() {
-            match record.code {
-                bitcode::METADATA_NAME => {
-                    let name = text(&record.fields);
-                    if let Some(next) = records.next()
-                        && next.code == bitcode::METADATA_NAMED_NODE
-                    {
-                        module.named_metadata.push((name, next.fields.clone()));
-                    }
-                    continue;
-                }
-                bitcode::METADATA_STRING => {
-                    module
-                        .metadata
-                        .push(MetadataItem::String(text(&record.fields)));
-                }
-                35 => {
-                    let count = record.fields.first().copied().unwrap_or(0) as usize;
-                    if record.fields.len() < 1 + count {
-                        continue;
-                    }
-                    let lengths: Vec<u64> = record.fields[1..1 + count].to_vec();
-                    let chars = &record.fields[1 + count..];
-                    let mut cursor = 0usize;
-                    for length in lengths {
-                        let end = cursor + length as usize;
-                        if end > chars.len() {
-                            break;
-                        }
-                        module
-                            .metadata
-                            .push(MetadataItem::String(text(&chars[cursor..end])));
-                        cursor = end;
-                    }
-                }
-                bitcode::METADATA_VALUE => {
-                    module.metadata.push(MetadataItem::Value {
-                        ty: record.fields.first().copied().unwrap_or(0) as u32,
-                        value: record.fields.get(1).copied().unwrap_or(0),
-                    });
-                }
-                bitcode::METADATA_NODE | bitcode::METADATA_DISTINCT_NODE => {
-                    module.metadata.push(MetadataItem::Node {
-                        distinct: record.code == bitcode::METADATA_DISTINCT_NODE,
-                        operands: record.fields.clone(),
-                    });
-                }
-                7..=34 | 36..=53 => {
-                    module.metadata.push(MetadataItem::Node {
-                        distinct: record.fields.first().copied().unwrap_or(0) & 1 != 0,
-                        operands: record.fields.clone(),
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn decode_attachments(module: &mut Module, module_block: &Block) {
+    let mut strings: Vec<String> = Vec::new();
+    let mut items: Vec<MetadataItem> = Vec::new();
+    let mut abs_refs: Vec<MdRef> = Vec::new();
+    let mut named_raw: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut raw_nodes: Vec<(usize, bool, Vec<u64>)> = Vec::new();
+    let mut pending_name: Option<String> = None;
     for entry in &module_block.entries {
         let Entry::Block(block) = entry else { continue };
         if block.id != METADATA_BLOCK {
             continue;
         }
         for record in block.records() {
-            if record.code != 36 || record.fields.is_empty() {
-                continue;
-            }
-            let value_id = record.fields[0] as usize;
-            let mut pairs = Vec::new();
-            let mut cursor = 1usize;
-            while cursor + 1 < record.fields.len() {
-                pairs.push((
-                    record.fields[cursor] as u32,
-                    record.fields[cursor + 1] as u32,
-                ));
-                cursor += 2;
-            }
-            if let Some(ValueKind::Global(global_index)) = module.value_kinds.get(value_id)
-                && let Some(global) = module.globals.get_mut(*global_index)
-            {
-                global.metadata = pairs;
+            match record.code {
+                bitcode::METADATA_NAME => {
+                    pending_name = Some(text(&record.fields));
+                }
+                bitcode::METADATA_NAMED_NODE => {
+                    if let Some(name) = pending_name.take() {
+                        named_raw.push((name, record.fields.clone()));
+                    }
+                }
+                35 => {
+                    let before = strings.len();
+                    if decode_metadata_strings(&record.fields, &mut strings).is_ok() {
+                        for index in before..strings.len() {
+                            abs_refs.push(MdRef::String(index as u32));
+                        }
+                    }
+                }
+                1 => {
+                    let value = String::from_utf8_lossy(
+                        &record
+                            .fields
+                            .iter()
+                            .filter_map(|field| u8::try_from(*field).ok())
+                            .collect::<Vec<u8>>(),
+                    )
+                    .into_owned();
+                    abs_refs.push(MdRef::String(strings.len() as u32));
+                    strings.push(value);
+                }
+                bitcode::METADATA_VALUE => {
+                    let index = items.len() as u32;
+                    items.push(MetadataItem::Value {
+                        ty: record.fields.first().copied().unwrap_or(0) as u32,
+                        value: record.fields.get(1).copied().unwrap_or(0) as u32,
+                    });
+                    abs_refs.push(MdRef::Item(index));
+                }
+                bitcode::METADATA_NODE | bitcode::METADATA_DISTINCT_NODE => {
+                    let index = items.len() as u32;
+                    items.push(MetadataItem::Node {
+                        distinct: record.code == bitcode::METADATA_DISTINCT_NODE,
+                        operands: Vec::new(),
+                    });
+                    raw_nodes.push((
+                        index as usize,
+                        record.code == bitcode::METADATA_DISTINCT_NODE,
+                        record.fields.clone(),
+                    ));
+                    abs_refs.push(MdRef::Item(index));
+                }
+                code => {
+                    let index = items.len() as u32;
+                    items.push(MetadataItem::Other {
+                        code,
+                        fields: record.fields.clone(),
+                    });
+                    abs_refs.push(MdRef::Item(index));
+                }
             }
         }
     }
+    let resolve = |raw: u64| -> MdRef {
+        let id = raw as usize;
+        if id == 0 {
+            MdRef::Null
+        } else {
+            abs_refs.get(id - 1).copied().unwrap_or(MdRef::Null)
+        }
+    };
+    for (index, distinct, fields) in raw_nodes {
+        let operands = fields.iter().map(|raw| resolve(*raw)).collect();
+        items[index] = MetadataItem::Node { distinct, operands };
+    }
+    let mut named = Vec::new();
+    for (name, operands) in named_raw {
+        named.push((
+            name,
+            operands
+                .iter()
+                .map(|raw| abs_refs.get(*raw as usize).copied().unwrap_or(MdRef::Null))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    module.metadata = Metadata {
+        strings,
+        items,
+        named,
+    };
 }
 
 struct Decoder<'a> {
-    types: &'a mut Vec<Type>,
+    module: &'a mut Module,
     value_types: &'a mut Vec<u32>,
-    value_kinds: &'a mut Vec<ValueKind>,
     version: u64,
     next: u32,
 }
@@ -876,11 +958,35 @@ impl<'a> Decoder<'a> {
     }
 
     fn register_result(&mut self, ty: u32) -> u32 {
-        self.value_kinds.push(ValueKind::Instruction);
         self.value_types.push(ty);
         self.next += 1;
         self.next - 1
     }
+}
+
+fn pointer_type_for(types: &mut Vec<Type>, pointee: u32, address_space: u32) -> u32 {
+    if let Some(index) = types.iter().position(|ty| {
+        matches!(
+            ty,
+            Type::Pointer { address_space: a } if *a == address_space
+        )
+    }) {
+        return index as u32;
+    }
+    if let Some(index) = types.iter().position(|ty| {
+        matches!(
+            ty,
+            Type::TypedPointer { pointee: p, address_space: a }
+                if *p == pointee && *a == address_space
+        )
+    }) {
+        return index as u32;
+    }
+    types.push(Type::TypedPointer {
+        pointee,
+        address_space,
+    });
+    types.len() as u32 - 1
 }
 
 fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<FunctionBody> {
@@ -897,14 +1003,24 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
         Some(Type::Function { params, .. }) => params.clone(),
         _ => Vec::new(),
     };
-    let first_local = module.value_types.len() as u32;
+    let module_count = module.value_types.len() as u32;
+    let first_local = module_count;
+    let mut types_all = module.value_types.clone();
+    let mut local_kinds = Vec::new();
     for ty in &arg_types {
-        module.value_kinds.push(ValueKind::Argument);
-        module.value_types.push(*ty);
+        types_all.push(*ty);
+        local_kinds.push(ValueKind::Argument);
     }
+    let mut local_constants: Vec<ConstantEntry> = Vec::new();
+    let mut block_count = 0u32;
+    let version = module.version;
     let mut body = FunctionBody {
         slot,
         first_local,
+        block_count: 0,
+        local_constants: Vec::new(),
+        local_kinds: Vec::new(),
+        local_types: Vec::new(),
         instructions: Vec::new(),
         instruction_values: Vec::new(),
         value_names: Vec::new(),
@@ -914,7 +1030,15 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
     for entry in &block.entries {
         match entry {
             Entry::Block(sub) => match sub.id {
-                CONSTANTS_BLOCK => parse_constants(sub, module)?,
+                CONSTANTS_BLOCK => {
+                    let mut entries = Vec::new();
+                    parse_constants_block(sub, &module.types, &mut entries)?;
+                    for entry in entries {
+                        types_all.push(entry.ty);
+                        local_kinds.push(ValueKind::Constant(entry.constant.clone()));
+                        local_constants.push(entry);
+                    }
+                }
                 VALUE_SYMTAB_BLOCK => {
                     for record in sub.records() {
                         match record.code {
@@ -939,6 +1063,7 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
             },
             Entry::Record(record) => {
                 if record.code == FUNC_DECLAREBLOCKS {
+                    block_count = record.fields.first().copied().unwrap_or(0) as u32;
                     continue;
                 }
                 if matches!(
@@ -950,24 +1075,38 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
                     }
                     continue;
                 }
-                let next = module.value_types.len() as u32;
+                let next = types_all.len() as u32;
                 let mut decoder = Decoder {
-                    types: &mut module.types,
-                    value_types: &mut module.value_types,
-                    value_kinds: &mut module.value_kinds,
-                    version: module.version,
+                    module,
+                    value_types: &mut types_all,
+                    version,
                     next,
                 };
                 let outcome = decode_instruction(record, &mut decoder, &mut bundles)?;
                 let Some((instruction, result_ty)) = outcome else {
                     continue;
                 };
-                let value = result_ty.map(|ty| decoder.register_result(ty));
+                let value = result_ty.map(|ty| {
+                    local_kinds.push(ValueKind::Instruction);
+                    decoder.register_result(ty)
+                });
                 body.instructions.push(instruction);
                 body.instruction_values.push(value);
             }
         }
     }
+    if block_count == 0 {
+        block_count = body
+            .instructions
+            .iter()
+            .filter(|instruction| instruction.is_terminator())
+            .count()
+            .max(1) as u32;
+    }
+    body.block_count = block_count;
+    body.local_constants = local_constants;
+    body.local_kinds = local_kinds;
+    body.local_types = types_all[module_count as usize..].to_vec();
     Ok(body)
 }
 
@@ -989,7 +1128,7 @@ fn decode_instruction(
             let flags = fields.get(slot).copied().unwrap_or(0);
             (
                 Instruction::Binop {
-                    kind: decode_binop(opcode, is_float_type(d.types, lhs_ty)),
+                    kind: decode_binop(opcode, is_float_type(&d.module.types, lhs_ty)),
                     flags,
                     result_type: lhs_ty,
                     operands: [lhs, rhs],
@@ -1041,7 +1180,7 @@ fn decode_instruction(
             };
             let (base, base_ty) = d.value(fields, &mut slot)?;
             let pointee_ty = if pointee_ty == 0 {
-                match d.types.get(base_ty as usize) {
+                match d.module.types.get(base_ty as usize) {
                     Some(Type::TypedPointer { pointee, .. }) => *pointee,
                     _ => 0,
                 }
@@ -1052,7 +1191,11 @@ fn decode_instruction(
             while slot < fields.len() {
                 operands.push(d.plain(fields, &mut slot)?);
             }
-            let result_ty = pointer_type_for(d.types, pointee_ty, 0);
+            let base_address_space = match d.module.types.get(base_ty as usize) {
+                Some(Type::TypedPointer { address_space, .. }) => *address_space,
+                _ => 0,
+            };
+            let result_ty = pointer_type_for(&mut d.module.types, pointee_ty, base_address_space);
             (
                 Instruction::Gep {
                     flags,
@@ -1068,7 +1211,7 @@ fn decode_instruction(
             let indices: Vec<u64> = fields[slot..].to_vec();
             let mut result_ty = aggregate_ty;
             for index in &indices {
-                result_ty = match d.types.get(result_ty as usize) {
+                result_ty = match d.module.types.get(result_ty as usize) {
                     Some(Type::Struct { elements, .. }) => {
                         elements.get(*index as usize).copied().unwrap_or(result_ty)
                     }
@@ -1118,7 +1261,7 @@ fn decode_instruction(
         FUNC_INST_EXTRACTELT => {
             let (vector, vector_ty) = d.value(fields, &mut slot)?;
             let index = d.plain(fields, &mut slot)?;
-            let result_ty = match d.types.get(vector_ty as usize) {
+            let result_ty = match d.module.types.get(vector_ty as usize) {
                 Some(Type::Vector { element, .. }) => *element,
                 _ => vector_ty,
             };
@@ -1190,8 +1333,8 @@ fn decode_instruction(
             let predicate = fields.get(slot).copied().unwrap_or(0);
             slot += 1;
             let flags = fields.get(slot).copied().unwrap_or(0);
-            let floating = is_float_type(d.types, ty);
-            let result_ty = scalar_bool(d.types, ty);
+            let floating = is_float_type(&d.module.types, ty);
+            let result_ty = scalar_bool(&mut d.module.types, ty);
             (
                 Instruction::Cmp {
                     predicate,
@@ -1249,11 +1392,7 @@ fn decode_instruction(
             let mut cases = Vec::new();
             let mut index = 3usize;
             while index + 1 < fields.len() {
-                let case_value = if d.version >= 1 {
-                    (d.next as i64 - fields[index] as i64).max(0) as u32
-                } else {
-                    fields[index] as u32
-                };
+                let case_value = fields[index] as u32;
                 cases.push((case_value, fields[index + 1] as u32));
                 index += 2;
             }
@@ -1302,14 +1441,14 @@ fn decode_instruction(
             };
             let (callee, callee_ty) = d.value(fields, &mut slot)?;
             let function_ty = if function_ty == 0 {
-                match d.types.get(callee_ty as usize) {
+                match d.module.types.get(callee_ty as usize) {
                     Some(Type::TypedPointer { pointee, .. }) => *pointee,
                     _ => callee_ty,
                 }
             } else {
                 function_ty
             };
-            let (param_count, vararg) = match d.types.get(function_ty as usize) {
+            let (param_count, vararg) = match d.module.types.get(function_ty as usize) {
                 Some(Type::Function { params, vararg, .. }) => (params.len(), *vararg),
                 _ => (0, false),
             };
@@ -1327,11 +1466,12 @@ fn decode_instruction(
                 }
             }
             let _ = std::mem::take(bundles);
-            let result_ty = match d.types.get(function_ty as usize) {
+            let result_ty = match d.module.types.get(function_ty as usize) {
                 Some(Type::Function { result, .. }) => *result,
                 _ => 0,
             };
             let void = d
+                .module
                 .types
                 .get(result_ty as usize)
                 .is_some_and(|ty| ty.is_void());
@@ -1412,14 +1552,14 @@ fn decode_instruction(
             let allocated = if (fields[3] >> 6) & 1 != 0 {
                 ty
             } else {
-                match d.types.get(ty as usize) {
+                match d.module.types.get(ty as usize) {
                     Some(Type::TypedPointer { pointee, .. }) => *pointee,
                     _ => ty,
                 }
             };
             let packed = fields[3];
             let result_ty = pointer_type_for(
-                d.types,
+                &mut d.module.types,
                 allocated,
                 fields.get(4).copied().unwrap_or(0) as u32,
             );
@@ -1504,7 +1644,7 @@ fn decode_instruction(
                 (d.plain(fields, &mut slot)?, 0)
             };
             let value = d.plain(fields, &mut slot)?;
-            let result_ty = cmpxchg_result(d.types, value_ty);
+            let result_ty = cmpxchg_result(&mut d.module.types, value_ty);
             (
                 Instruction::CmpXchg {
                     pointer,
@@ -1572,14 +1712,14 @@ fn decode_instruction(
             };
             let (callee, callee_ty) = d.value(fields, &mut slot)?;
             let function_ty = if function_ty == 0 {
-                match d.types.get(callee_ty as usize) {
+                match d.module.types.get(callee_ty as usize) {
                     Some(Type::TypedPointer { pointee, .. }) => *pointee,
                     _ => callee_ty,
                 }
             } else {
                 function_ty
             };
-            let (param_count, vararg) = match d.types.get(function_ty as usize) {
+            let (param_count, vararg) = match d.module.types.get(function_ty as usize) {
                 Some(Type::Function { params, vararg, .. }) => (params.len(), *vararg),
                 _ => (0, false),
             };
@@ -1604,11 +1744,12 @@ fn decode_instruction(
                 ccinfo & 1
             };
             let _ = std::mem::take(bundles);
-            let result_ty = match d.types.get(function_ty as usize) {
+            let result_ty = match d.module.types.get(function_ty as usize) {
                 Some(Type::Function { result, .. }) => *result,
                 _ => 0,
             };
             let void = d
+                .module
                 .types
                 .get(result_ty as usize)
                 .is_some_and(|ty| ty.is_void());
@@ -1649,14 +1790,14 @@ fn decode_instruction(
             };
             let (callee, callee_ty) = d.value(fields, &mut slot)?;
             let function_ty = if function_ty == 0 {
-                match d.types.get(callee_ty as usize) {
+                match d.module.types.get(callee_ty as usize) {
                     Some(Type::TypedPointer { pointee, .. }) => *pointee,
                     _ => callee_ty,
                 }
             } else {
                 function_ty
             };
-            let param_count = match d.types.get(function_ty as usize) {
+            let param_count = match d.module.types.get(function_ty as usize) {
                 Some(Type::Function { params, .. }) => params.len(),
                 _ => 0,
             };
@@ -1667,11 +1808,12 @@ fn decode_instruction(
                 }
                 args.push(d.plain(fields, &mut slot)?);
             }
-            let result_ty = match d.types.get(function_ty as usize) {
+            let result_ty = match d.module.types.get(function_ty as usize) {
                 Some(Type::Function { result, .. }) => *result,
                 _ => 0,
             };
             let void = d
+                .module
                 .types
                 .get(result_ty as usize)
                 .is_some_and(|ty| ty.is_void());
@@ -1717,7 +1859,7 @@ fn decode_instruction(
                 }
                 args.push(d.plain(fields, &mut slot)?);
             }
-            let token = token_type(d.types);
+            let token = token_type(&mut d.module.types);
             (
                 Instruction::CatchPad {
                     catch: record.code == FUNC_INST_CATCHPAD,
@@ -1756,7 +1898,7 @@ fn decode_instruction(
                     handlers.push(*handler as u32);
                 }
             }
-            let token = token_type(d.types);
+            let token = token_type(&mut d.module.types);
             (
                 Instruction::CatchSwitch {
                     parent,

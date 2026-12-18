@@ -1,8 +1,11 @@
 use lampas_core::ObjectId;
+use lampas_shader::metallib::air;
+use lampas_shader::metallib::container::{Library, replace_bitcode};
 use lampas_shader::msl;
 use lampas_shader::trace as shader_trace;
 use lampas_shader::trace::{Invocation, MAX_CAPACITY, Trace, TracePoint, TraceStage};
 
+use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
 use crate::probe::{reserved_buffers, resolve_target};
 
@@ -16,7 +19,7 @@ pub struct TracePlan {
     pub capacity: u32,
     pub buffer_index: u32,
     pub event: u32,
-    pub instrumented_source: String,
+    pub instrumented: InstrumentedShader,
     pub points: Vec<TracePoint>,
     pub indirect: Option<IndirectTracePlan>,
 }
@@ -25,6 +28,40 @@ fn invalid_capacity(capacity: u32) -> Error {
     Error::Metal(format!(
         "Metal shader trace capacity {capacity} is outside 1..={MAX_CAPACITY}"
     ))
+}
+
+fn instrument_bitcode(
+    data: &[u8],
+    function: &str,
+    stage: TraceStage,
+    invocation: Invocation,
+    capacity: u32,
+    reserved: &[u32],
+) -> Result<(Vec<u8>, u32, Vec<TracePoint>), Error> {
+    let library = Library::parse(data)
+        .map_err(|error| Error::Metal(format!("Metal metallib parsing: {error}")))?;
+    let entry = library
+        .functions
+        .iter()
+        .find(|entry| entry.name == function)
+        .ok_or_else(|| {
+            Error::Metal(format!(
+                "Metal metallib has no function {function} for shader trace"
+            ))
+        })?;
+    let bitcode = entry.bitcode.as_ref().ok_or_else(|| {
+        Error::Metal(format!(
+            "Metal metallib function {function} carries no AIR bitcode"
+        ))
+    })?;
+    let instrumented =
+        air::instrument::instrument_trace(bitcode, function, stage, invocation, capacity, reserved)
+            .map_err(|error| {
+                Error::Metal(format!("Metal shader trace instrumentation: {error}"))
+            })?;
+    let updated = replace_bitcode(data, function, &instrumented.bitcode)
+        .map_err(|error| Error::Metal(format!("Metal metallib rewriting: {error}")))?;
+    Ok((updated, instrumented.buffer_index, instrumented.points))
 }
 
 pub fn plan(
@@ -67,39 +104,55 @@ pub fn plan(
             kind: "library",
             id: function.library.raw(),
         })?;
-    if !library.source {
-        return Err(Error::Metal(format!(
-            "Metal shader trace requires function {} to come from a captured MSL source library; library {} stores a metallib",
-            function_id.raw(),
-            function.library.raw()
-        )));
-    }
-    let source = std::str::from_utf8(&library.data)
-        .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
-    let options = crate::msl_compile_options(library);
-    let instrumented = msl::instrument(
-        source,
-        &msl::TraceConfig {
-            function: function.name.clone(),
+    if library.source {
+        let source = std::str::from_utf8(&library.data)
+            .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
+        let options = crate::msl_compile_options(library);
+        let instrumented = msl::instrument(
+            source,
+            &msl::TraceConfig {
+                function: function.name.clone(),
+                stage,
+                invocation,
+                capacity,
+                reserved_buffers: reserved.iter().copied().collect(),
+            },
+            &options,
+        )
+        .map_err(|error| Error::Metal(format!("Metal shader trace instrumentation: {error}")))?;
+        return Ok(TracePlan {
+            pipeline,
+            shader: function_id,
             stage,
             invocation,
             capacity,
-            reserved_buffers: reserved.into_iter().collect(),
-        },
-        &options,
-    )
-    .map_err(|error| Error::Metal(format!("Metal shader trace instrumentation: {error}")))?;
+            buffer_index: instrumented.buffer_index,
+            event,
+            instrumented: InstrumentedShader::Source(instrumented.source),
+            points: instrumented.points,
+            indirect,
+        });
+    }
+    let reserved: Vec<u32> = reserved.into_iter().collect();
+    let (metallib, buffer_index, points) = instrument_bitcode(
+        &library.data,
+        &function.name,
+        stage,
+        invocation,
+        capacity,
+        &reserved,
+    )?;
     Ok(TracePlan {
         pipeline,
         shader: function_id,
         stage,
         invocation,
         capacity,
-        buffer_index: instrumented.buffer_index,
+        buffer_index,
         event,
-        instrumented_source: instrumented.source,
-        points: instrumented.points,
+        instrumented: InstrumentedShader::Metallib(metallib),
+        points,
         indirect,
     })
 }

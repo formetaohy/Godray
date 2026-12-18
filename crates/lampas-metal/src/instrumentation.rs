@@ -1,8 +1,11 @@
 use lampas_core::ObjectId;
 use lampas_shader::counts::{Counters, Plan};
+use lampas_shader::metallib::air;
+use lampas_shader::metallib::container::{Library, replace_bitcode};
 use lampas_shader::msl::counts as msl_counts;
 use lampas_shader::trace::TraceStage;
 
+use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
 use crate::probe::{IndirectTracePlan, reserved_buffers, resolve_target};
 
@@ -11,7 +14,7 @@ pub struct InstrumentationPlan {
     pub shader: ObjectId,
     pub stage: TraceStage,
     pub event: u32,
-    pub instrumented_source: String,
+    pub instrumented: InstrumentedShader,
     pub layout: Plan,
     pub buffer_index: u32,
     pub indirect: Option<IndirectTracePlan>,
@@ -23,6 +26,35 @@ pub struct InstrumentationReport {
     pub stage: TraceStage,
     pub layout: Plan,
     pub counters: Counters,
+}
+
+fn instrument_bitcode(
+    data: &[u8],
+    function: &str,
+    stage: TraceStage,
+    reserved: &[u32],
+) -> Result<(Vec<u8>, u32, Plan), Error> {
+    let library = Library::parse(data)
+        .map_err(|error| Error::Metal(format!("Metal metallib parsing: {error}")))?;
+    let entry = library
+        .functions
+        .iter()
+        .find(|entry| entry.name == function)
+        .ok_or_else(|| {
+            Error::Metal(format!(
+                "Metal metallib has no function {function} for shader instrumentation"
+            ))
+        })?;
+    let bitcode = entry.bitcode.as_ref().ok_or_else(|| {
+        Error::Metal(format!(
+            "Metal metallib function {function} carries no AIR bitcode"
+        ))
+    })?;
+    let instrumented = air::instrument::instrument_counts(bitcode, function, stage, reserved)
+        .map_err(|error| Error::Metal(format!("Metal shader instrumentation: {error}")))?;
+    let updated = replace_bitcode(data, function, &instrumented.bitcode)
+        .map_err(|error| Error::Metal(format!("Metal metallib rewriting: {error}")))?;
+    Ok((updated, instrumented.buffer_index, instrumented.layout))
 }
 
 pub fn plan(
@@ -60,35 +92,43 @@ pub fn plan(
             kind: "library",
             id: function.library.raw(),
         })?;
-    if !library.source {
-        return Err(Error::Metal(format!(
-            "Metal shader instrumentation requires function {} to come from a captured MSL source library; library {} stores a metallib",
-            function_id.raw(),
-            function.library.raw()
-        )));
-    }
-    let source = std::str::from_utf8(&library.data)
-        .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
-    let options = crate::msl_compile_options(library);
-    let instrumented = msl_counts::instrument(
-        source,
-        &msl_counts::Config {
-            function: function.name.clone(),
+    if library.source {
+        let source = std::str::from_utf8(&library.data)
+            .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
+        let options = crate::msl_compile_options(library);
+        let instrumented = msl_counts::instrument(
+            source,
+            &msl_counts::Config {
+                function: function.name.clone(),
+                stage,
+                reserved_buffers: reserved.iter().copied().collect(),
+            },
+            &options,
+        )
+        .map_err(|error| Error::Metal(format!("Metal shader instrumentation: {error}")))?;
+        return Ok(InstrumentationPlan {
+            pipeline,
+            shader: function_id,
             stage,
-            reserved_buffers: reserved.into_iter().collect(),
-        },
-        &options,
-    )
-    .map_err(|error| Error::Metal(format!("Metal shader instrumentation: {error}")))?;
+            event,
+            instrumented: InstrumentedShader::Source(instrumented.source),
+            layout: instrumented.plan,
+            buffer_index: instrumented.buffer_index,
+            indirect,
+        });
+    }
+    let reserved: Vec<u32> = reserved.into_iter().collect();
+    let (metallib, buffer_index, layout) =
+        instrument_bitcode(&library.data, &function.name, stage, &reserved)?;
     Ok(InstrumentationPlan {
         pipeline,
         shader: function_id,
         stage,
         event,
-        instrumented_source: instrumented.source,
-        layout: instrumented.plan,
-        buffer_index: instrumented.buffer_index,
+        instrumented: InstrumentedShader::Metallib(metallib),
+        layout,
+        buffer_index,
         indirect,
     })
 }

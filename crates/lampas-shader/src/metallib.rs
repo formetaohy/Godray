@@ -22,10 +22,17 @@ pub fn reflection(data: &[u8], function: &str) -> Result<Option<Reflection>> {
         .ok_or_else(|| {
             Error::MetallibUnsupported(format!("metal library has no function {function}"))
         })?;
-    let Some(bytes) = &entry.reflection_data else {
+    if let Some(bytes) = &entry.reflection_data {
+        let reflection = reflect::reflect(bytes, function, entry.program)?;
+        if reflection.is_some() {
+            return Ok(reflection);
+        }
+    }
+    let Some(bitcode) = &entry.bitcode else {
         return Err(Error::MetallibUnsupported(format!(
             "metal library function {function} carries no reflection data"
         )));
     };
-    reflect::reflect(bytes, function, entry.program)
+    let module = air::decode(bitcode)?;
+    Ok(air::interface::reflection(&module, function))
 }

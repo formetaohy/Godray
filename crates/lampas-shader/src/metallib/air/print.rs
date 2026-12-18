@@ -2,6 +2,7 @@ use super::ir::*;
 
 pub struct Printer<'a> {
     module: &'a Module,
+    body: Option<&'a FunctionBody>,
     out: String,
 }
 
@@ -150,19 +151,41 @@ impl<'a> Printer<'a> {
     pub fn new(module: &'a Module) -> Self {
         Printer {
             module,
+            body: None,
             out: String::new(),
         }
     }
 
+    fn value_kind(&self, id: u32) -> Option<&ValueKind> {
+        if let Some(body) = self.body
+            && id >= body.first_local
+        {
+            return body.local_kinds.get((id - body.first_local) as usize);
+        }
+        self.module.value_kinds.get(id as usize)
+    }
+
+    fn value_type(&self, id: u32) -> Option<u32> {
+        if let Some(body) = self.body
+            && id >= body.first_local
+        {
+            return body
+                .local_types
+                .get((id - body.first_local) as usize)
+                .copied();
+        }
+        self.module.value_types.get(id as usize).copied()
+    }
+
     fn global_ref(&self, id: u32) -> Option<&GlobalValue> {
-        match self.module.value_kinds.get(id as usize) {
+        match self.value_kind(id) {
             Some(ValueKind::Global(index)) => self.module.globals.get(*index),
             _ => None,
         }
     }
 
     fn constant(&self, id: u32, depth: u32) -> String {
-        let Some(ValueKind::Constant(constant)) = self.module.value_kinds.get(id as usize) else {
+        let Some(ValueKind::Constant(constant)) = self.value_kind(id) else {
             return "zeroinitializer".to_owned();
         };
         if depth > 24 {
@@ -213,12 +236,7 @@ impl<'a> Printer<'a> {
                     .iter()
                     .map(|element| self.typed_operand(*element as u32, depth + 1))
                     .collect();
-                let ty = self
-                    .module
-                    .value_types
-                    .get(id as usize)
-                    .copied()
-                    .unwrap_or(0);
+                let ty = self.value_type(id).unwrap_or(0);
                 match self.module.types.get(ty as usize) {
                     Some(Type::Vector { .. }) => format!("<{}>", parts.join(", ")),
                     Some(Type::Array { .. }) => format!("[{}]", parts.join(", ")),
@@ -262,14 +280,7 @@ impl<'a> Printer<'a> {
                 "{} ({} to {})",
                 cast_name(*opcode),
                 self.typed_operand(*operand as u32, depth + 1),
-                type_name(
-                    &self.module.types,
-                    self.module
-                        .value_types
-                        .get(id as usize)
-                        .copied()
-                        .unwrap_or(0)
-                ),
+                type_name(&self.module.types, self.value_type(id).unwrap_or(0)),
             ),
             Constant::Gep {
                 flags,
@@ -331,7 +342,7 @@ impl<'a> Printer<'a> {
     }
 
     fn trimmed_operand(&self, id: u32, depth: u32) -> String {
-        if let Some(ValueKind::Constant(constant)) = self.module.value_kinds.get(id as usize) {
+        if let Some(ValueKind::Constant(constant)) = self.value_kind(id) {
             match constant {
                 Constant::Integer { value, width } => {
                     let _ = width;
@@ -345,12 +356,7 @@ impl<'a> Printer<'a> {
     }
 
     fn typed_operand(&self, id: u32, depth: u32) -> String {
-        let ty = self
-            .module
-            .value_types
-            .get(id as usize)
-            .copied()
-            .unwrap_or(0);
+        let ty = self.value_type(id).unwrap_or(0);
         format!(
             "{} {}",
             type_name(&self.module.types, ty),
@@ -362,10 +368,7 @@ impl<'a> Printer<'a> {
         if let Some(global) = self.global_ref(id) {
             return format!("@{}", escape_name(&global.name));
         }
-        if matches!(
-            self.module.value_kinds.get(id as usize),
-            Some(ValueKind::Constant(_))
-        ) {
+        if matches!(self.value_kind(id), Some(ValueKind::Constant(_))) {
             return self.constant(id, depth + 1);
         }
         format!("%{id}")
@@ -887,8 +890,8 @@ impl<'a> Printer<'a> {
             self.out
                 .push_str(&format!("target triple = \"{}\"\n\n", module.triple));
         }
-        for (index, global) in module.globals.iter().enumerate() {
-            let slot = module.global_slots.get(index).copied().unwrap_or(0);
+        for global in module.globals.iter() {
+            let slot = 0u32;
             match global.kind {
                 GlobalKind::Variable => {
                     self.render_global_variable(global, slot);
@@ -923,7 +926,7 @@ impl<'a> Printer<'a> {
             if let Some(body) = module
                 .functions
                 .iter()
-                .find(|body| module.global_slots.get(index).copied() == Some(body.slot))
+                .find(|body| body.slot == index as u32)
             {
                 self.render_function(global, body);
             } else {
@@ -986,7 +989,7 @@ impl<'a> Printer<'a> {
         ));
     }
 
-    fn render_function(&mut self, global: &GlobalValue, body: &FunctionBody) {
+    fn render_function(&mut self, global: &GlobalValue, body: &'a FunctionBody) {
         let module = self.module;
         let Some(Type::Function {
             vararg,
@@ -1021,6 +1024,7 @@ impl<'a> Printer<'a> {
             escape_name(&global.name),
             signature.join(", ")
         ));
+        let previous = self.body.replace(body);
         let mut block_index = 0u32;
         let entry_label = body
             .block_names
@@ -1044,43 +1048,55 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&format!("{label}:\n"));
             }
         }
+        self.body = previous;
         self.out.push_str("}\n\n");
     }
 
     fn render_metadata(&mut self) {
-        let module = self.module;
-        for (index, item) in module.metadata.iter().enumerate() {
-            let text = match item {
-                MetadataItem::String(_) => continue,
+        let strings = self.module.metadata.strings.len();
+        for (index, text) in self.module.metadata.strings.iter().enumerate() {
+            self.out.push_str(&format!(
+                "!{} = !{{\"{}\"}}\n",
+                index,
+                text.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
+        for (index, item) in self.module.metadata.items.iter().enumerate() {
+            let id = strings + index;
+            match item {
                 MetadataItem::Value { ty, value } => {
-                    format!(
-                        "!{index} = !{{{} {}}}",
-                        type_name(&module.types, *ty),
-                        self.operand_ref(*value as u32, 0)
-                    )
+                    self.out.push_str(&format!(
+                        "!{id} = !{{{} {}}}\n",
+                        type_name(&self.module.types, *ty),
+                        self.operand_ref(*value, 0)
+                    ));
                 }
                 MetadataItem::Node { distinct, operands } => {
                     let parts: Vec<String> = operands
                         .iter()
-                        .map(|operand| {
-                            if *operand == 0 {
-                                "null".to_owned()
-                            } else {
-                                format!("!{}", operand - 1)
-                            }
+                        .map(|operand| match operand {
+                            MdRef::Null => "null".to_owned(),
+                            MdRef::String(i) => format!("!{i}"),
+                            MdRef::Item(other) => format!("!{}", strings + *other as usize),
                         })
                         .collect();
                     let prefix = if *distinct { "distinct " } else { "" };
-                    format!("!{index} = {prefix}!{{{}}}", parts.join(", "))
+                    self.out
+                        .push_str(&format!("!{id} = {prefix}!{{{}}}\n", parts.join(", ")));
                 }
-            };
-            self.out.push_str(&text);
-            self.out.push('\n');
+                MetadataItem::Other { code, .. } => {
+                    self.out.push_str(&format!("!{id} = !{{!other {code}}}\n"));
+                }
+            }
         }
-        for (name, operands) in &module.named_metadata {
+        for (name, operands) in &self.module.metadata.named {
             let parts: Vec<String> = operands
                 .iter()
-                .map(|operand| format!("!{}", operand.saturating_sub(1)))
+                .map(|operand| match operand {
+                    MdRef::Null => "null".to_owned(),
+                    MdRef::String(i) => format!("!{i}"),
+                    MdRef::Item(other) => format!("!{}", strings + *other as usize),
+                })
                 .collect();
             self.out
                 .push_str(&format!("!{name} = !{{{}}}\n", parts.join(", ")));
@@ -1118,4 +1134,17 @@ pub fn align_decode(encoded: u64) -> u64 {
 
 pub fn disassemble(module: &Module) -> String {
     Printer::new(module).module_text()
+}
+
+pub fn function_instruction_lines<'a>(module: &'a Module, body: &'a FunctionBody) -> Vec<String> {
+    let mut printer = Printer::new(module);
+    printer.body = Some(body);
+    body.instructions
+        .iter()
+        .enumerate()
+        .map(|(position, instruction)| {
+            let value = body.instruction_values.get(position).copied().flatten();
+            printer.render_instruction(instruction, value)
+        })
+        .collect()
 }

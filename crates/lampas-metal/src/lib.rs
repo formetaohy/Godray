@@ -87,6 +87,21 @@ pub fn apply_injection_environment(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstrumentedShader {
+    Source(String),
+    Metallib(Vec<u8>),
+}
+
+impl InstrumentedShader {
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Self::Source(source) => Some(source),
+            Self::Metallib(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
     pub messages: Vec<String>,

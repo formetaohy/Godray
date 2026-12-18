@@ -419,3 +419,244 @@ impl Library {
         Ok(Library { header, functions })
     }
 }
+
+fn read_u16(bytes: &[u8], offset: usize) -> Parse<u16> {
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| malformed("file is truncated"))?;
+    Ok(u16::from_le_bytes(slice.try_into().expect("two bytes")))
+}
+
+fn read_u32_at(bytes: &[u8], offset: usize) -> Parse<u32> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| malformed("file is truncated"))?;
+    Ok(u32::from_le_bytes(slice.try_into().expect("four bytes")))
+}
+
+fn read_u64_at(bytes: &[u8], offset: usize) -> Parse<u64> {
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| malformed("file is truncated"))?;
+    Ok(u64::from_le_bytes(slice.try_into().expect("eight bytes")))
+}
+
+type RelocatedSlice = ((usize, usize), (usize, usize, Vec<u8>));
+
+struct FunctionTags {
+    bitcode_offset: usize,
+    mdsz_offset: Option<usize>,
+    hash_offset: Option<usize>,
+    hash_length: usize,
+    slice: (usize, usize),
+}
+
+fn function_tag_locations(
+    bytes: &[u8],
+    function_list: usize,
+) -> Parse<Vec<(String, FunctionTags)>> {
+    let count = read_u32_at(bytes, function_list)? as usize;
+    if count > 1 << 16 {
+        return Err(malformed("function count is unreasonable"));
+    }
+    let mut cursor = function_list + 4;
+    let mut functions = Vec::new();
+    for _ in 0..count {
+        let _size = read_u32_at(bytes, cursor)?;
+        let mut position = cursor + 4;
+        let mut name = String::new();
+        let mut offt = None;
+        let mut mdsz_value = None;
+        let mut mdsz = 0u64;
+        let mut hash = None;
+        let mut hash_length = 0usize;
+        loop {
+            let tag = bytes
+                .get(position..position + 4)
+                .ok_or_else(|| malformed("function tag is truncated"))?;
+            let tag_name = std::str::from_utf8(tag)
+                .map_err(|_| malformed("function tag name is not ascii"))?
+                .to_owned();
+            position += 4;
+            if tag_name == "ENDT" {
+                break;
+            }
+            let wide = matches!(tag_name.as_str(), "RBUF" | "RBUZ" | "SBUF");
+            let length = if wide {
+                let value = read_u32_at(bytes, position)? as usize;
+                position += 4;
+                value
+            } else {
+                let value = read_u16(bytes, position)? as usize;
+                position += 2;
+                value
+            };
+            let value_start = position;
+            let value_end = value_start
+                .checked_add(length)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| malformed("function tag value is truncated"))?;
+            let value = &bytes[value_start..value_end];
+            match tag_name.as_str() {
+                "NAME" => {
+                    let end = value
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .unwrap_or(value.len());
+                    name = String::from_utf8_lossy(&value[..end]).into_owned();
+                }
+                "OFFT" if value.len() >= 24 => {
+                    let offset =
+                        u64::from_le_bytes(value[16..24].try_into().expect("eight bytes")) as usize;
+                    offt = Some((value_start, offset));
+                }
+                "MDSZ" if value.len() >= 8 => {
+                    mdsz = u64::from_le_bytes(value[0..8].try_into().expect("eight bytes"));
+                    mdsz_value = Some(value_start);
+                }
+                "HASH" => {
+                    hash = Some(value_start);
+                    hash_length = value.len();
+                }
+                _ => {}
+            }
+            position = value_end;
+        }
+        cursor = position;
+        let (offt_value, bitcode_offset) =
+            offt.ok_or_else(|| malformed("function group misses OFFT"))?;
+        let size = usize::try_from(mdsz).map_err(|_| malformed("bitcode size overflow"))?;
+        functions.push((
+            name,
+            FunctionTags {
+                bitcode_offset: offt_value,
+                mdsz_offset: mdsz_value,
+                hash_offset: hash,
+                hash_length,
+                slice: (bitcode_offset, size),
+            },
+        ));
+    }
+    Ok(functions)
+}
+
+fn wrap_bitcode(original: &[u8], raw: &[u8]) -> Vec<u8> {
+    if original.len() >= 20 && original.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]) {
+        let offset = u32::from_le_bytes(original[8..12].try_into().expect("four bytes")) as usize;
+        let mut header = original[..offset.max(20).min(original.len())].to_vec();
+        let size = u32::try_from(raw.len()).expect("bitcode size fits u32");
+        header[12..16].copy_from_slice(&size.to_le_bytes());
+        let mut out = header;
+        out.extend_from_slice(raw);
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+pub fn replace_bitcode(data: &[u8], function: &str, bitcode: &[u8]) -> Parse<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
+    if data.len() < 88 || &data[..4] != b"MTLB" {
+        return Err(malformed("missing MTLB magic"));
+    }
+    let file_size =
+        usize::try_from(read_u64_at(data, 16)?).map_err(|_| malformed("file size overflow"))?;
+    if file_size > data.len() || file_size < 88 {
+        return Err(malformed("library is truncated"));
+    }
+    let data = &data[..file_size];
+    let function_list = usize::try_from(read_u64_at(data, 24)?)
+        .map_err(|_| malformed("function list offset overflow"))?;
+    let functions = function_tag_locations(data, function_list)?;
+    let Some((_, target)) = functions.iter().find(|(name, _)| name == function) else {
+        return Err(malformed("library has no requested function"));
+    };
+    let target_slice = target.slice;
+    let wrapped = wrap_bitcode(
+        data.get(target_slice.0..target_slice.0 + target_slice.1)
+            .ok_or_else(|| malformed("bitcode slice is out of bounds"))?,
+        bitcode,
+    );
+    let mut unique: Vec<(usize, usize)> = functions
+        .iter()
+        .filter(|(_, tags)| tags.slice.1 > 0)
+        .map(|(_, tags)| tags.slice)
+        .collect();
+    unique.sort_by_key(|(start, size)| (*start, *size));
+    unique.dedup();
+    if unique.is_empty() {
+        return Err(malformed("library carries no bitcode"));
+    }
+    let min_start = unique.iter().map(|(start, _)| *start).min().unwrap_or(0);
+    let max_end = unique
+        .iter()
+        .map(|(start, size)| start.saturating_add(*size))
+        .max()
+        .unwrap_or(0);
+    let header_section = usize::try_from(read_u64_at(data, 72)?).unwrap_or(0);
+    let section_base = if header_section > 0 && header_section <= min_start {
+        header_section
+    } else {
+        min_start
+    };
+    let mut section = data
+        .get(section_base..min_start)
+        .ok_or_else(|| malformed("bitcode section prefix is invalid"))?
+        .to_vec();
+    let mut previous_end = min_start;
+    let mut relocated: Vec<RelocatedSlice> = Vec::new();
+    for (start, size) in unique {
+        if start > previous_end {
+            section.extend_from_slice(
+                data.get(previous_end..start)
+                    .ok_or_else(|| malformed("bitcode section gap is invalid"))?,
+            );
+        }
+        let old = data
+            .get(start..start + size)
+            .ok_or_else(|| malformed("bitcode slice is out of bounds"))?;
+        let bytes = if (start, size) == target_slice {
+            wrapped.clone()
+        } else {
+            old.to_vec()
+        };
+        let new_start = section_base + section.len();
+        let new_len = bytes.len();
+        section.extend_from_slice(&bytes);
+        previous_end = start + size;
+        relocated.push(((start, size), (new_start, new_len, bytes)));
+    }
+    if max_end < file_size {
+        section.extend_from_slice(
+            data.get(max_end..file_size)
+                .ok_or_else(|| malformed("library tail is invalid"))?,
+        );
+    }
+    let mut out = Vec::with_capacity(section_base + section.len());
+    out.extend_from_slice(&data[..section_base]);
+    out.extend_from_slice(&section);
+    let new_file_size = out.len() as u64;
+    let new_section_size = section.len() as u64;
+    out[16..24].copy_from_slice(&new_file_size.to_le_bytes());
+    out[80..88].copy_from_slice(&new_section_size.to_le_bytes());
+    for (_, tags) in &functions {
+        let Some((_, (new_start, new_len, bytes))) =
+            relocated.iter().find(|(old, _)| *old == tags.slice)
+        else {
+            continue;
+        };
+        out[tags.bitcode_offset + 16..tags.bitcode_offset + 24]
+            .copy_from_slice(&(*new_start as u64).to_le_bytes());
+        if let Some(mdsz) = tags.mdsz_offset {
+            out[mdsz..mdsz + 8].copy_from_slice(&(*new_len as u64).to_le_bytes());
+        }
+        if let Some(hash) = tags.hash_offset
+            && tags.hash_length == 32
+        {
+            let digest = Sha256::digest(bytes);
+            out[hash..hash + 32].copy_from_slice(&digest);
+        }
+    }
+    Ok(out)
+}

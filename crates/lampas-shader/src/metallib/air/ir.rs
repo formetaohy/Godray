@@ -585,33 +585,183 @@ pub struct Module {
     pub value_kinds: Vec<ValueKind>,
     pub value_types: Vec<u32>,
     pub globals: Vec<GlobalValue>,
-    pub global_slots: Vec<u32>,
+    pub constants: Vec<ConstantEntry>,
     pub triple: String,
     pub datalayout: String,
     pub source_filename: String,
     pub module_asm: String,
     pub sections: Vec<String>,
-    pub comdats: Vec<String>,
-    pub metadata: Vec<MetadataItem>,
-    pub named_metadata: Vec<(String, Vec<u64>)>,
+    pub comdats: Vec<Comdat>,
+    pub metadata: Metadata,
     pub functions: Vec<FunctionBody>,
     pub attribute_lists: Vec<Vec<u64>>,
+    pub attribute_groups: Vec<Vec<u64>>,
     pub version: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ConstantEntry {
+    pub ty: u32,
+    pub constant: Constant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comdat {
+    pub name: String,
+    pub kind: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Metadata {
+    pub strings: Vec<String>,
+    pub items: Vec<MetadataItem>,
+    pub named: Vec<(String, Vec<MdRef>)>,
+}
+
+impl Metadata {
+    pub fn string_id(&mut self, text: &str) -> u32 {
+        if let Some(index) = self.strings.iter().position(|entry| entry == text) {
+            return index as u32;
+        }
+        self.strings.push(text.to_owned());
+        self.strings.len() as u32 - 1
+    }
+
+    pub fn node(&mut self, operands: Vec<MdRef>) -> u32 {
+        self.items.push(MetadataItem::Node {
+            distinct: false,
+            operands,
+        });
+        self.items.len() as u32 - 1
+    }
+
+    pub fn distinct_node(&mut self, operands: Vec<MdRef>) -> u32 {
+        self.items.push(MetadataItem::Node {
+            distinct: true,
+            operands,
+        });
+        self.items.len() as u32 - 1
+    }
+
+    pub fn value(&mut self, ty: u32, value: u32) -> u32 {
+        self.items.push(MetadataItem::Value { ty, value });
+        self.items.len() as u32 - 1
+    }
+
+    pub fn resolve(&self, reference: MdRef) -> Option<&MetadataItem> {
+        match reference {
+            MdRef::Item(index) => self.items.get(index as usize),
+            MdRef::String(_) => None,
+            MdRef::Null => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MdRef {
+    Null,
+    String(u32),
+    Item(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum MetadataItem {
-    String(String),
-    Value { ty: u32, value: u64 },
-    Node { distinct: bool, operands: Vec<u64> },
+    Value {
+        ty: u32,
+        value: u32,
+    },
+    Node {
+        distinct: bool,
+        operands: Vec<MdRef>,
+    },
+    Other {
+        code: u32,
+        fields: Vec<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionBody {
     pub slot: u32,
     pub first_local: u32,
+    pub block_count: u32,
+    pub local_constants: Vec<ConstantEntry>,
+    pub local_kinds: Vec<ValueKind>,
+    pub local_types: Vec<u32>,
     pub instructions: Vec<Instruction>,
     pub instruction_values: Vec<Option<u32>>,
     pub value_names: Vec<(u32, String)>,
     pub block_names: Vec<(u32, String)>,
+}
+
+impl Module {
+    pub fn module_value_count(&self) -> u32 {
+        (self.globals.len() + self.constants.len()) as u32
+    }
+
+    pub fn global(&self, id: u32) -> Option<&GlobalValue> {
+        if (id as usize) < self.globals.len() {
+            self.globals.get(id as usize)
+        } else {
+            None
+        }
+    }
+
+    pub fn module_constant(&self, id: u32) -> Option<&Constant> {
+        let index = (id as usize).checked_sub(self.globals.len())?;
+        self.constants.get(index).map(|entry| &entry.constant)
+    }
+
+    pub fn integer_value(&self, id: u32) -> Option<i64> {
+        if let Some(Constant::Integer { value, .. }) = self.module_constant(id) {
+            return Some(*value);
+        }
+        if let Some(global) = self.global(id)
+            && global.kind == GlobalKind::Variable
+            && let Some(init) = global.initializer
+            && let Ok(init) = u32::try_from(init)
+        {
+            return self.integer_value(init);
+        }
+        None
+    }
+
+    pub fn value_type(&self, body: Option<&FunctionBody>, id: u32) -> Option<u32> {
+        let count = self.module_value_count();
+        if id < count {
+            return self.value_types.get(id as usize).copied();
+        }
+        body.and_then(|body| body.local_types.get((id - count) as usize).copied())
+    }
+
+    pub fn function_type(&self, global: &GlobalValue) -> Option<&Type> {
+        self.types.get(global.type_id as usize)
+    }
+
+    pub fn function_body(&self, global_index: usize) -> Option<&FunctionBody> {
+        self.functions
+            .iter()
+            .find(|body| body.slot as usize == global_index)
+    }
+
+    pub fn function_body_mut(&mut self, global_index: usize) -> Option<&mut FunctionBody> {
+        self.functions
+            .iter_mut()
+            .find(|body| body.slot as usize == global_index)
+    }
+
+    pub fn type_index(&self, ty: &Type) -> Option<u32> {
+        self.types
+            .iter()
+            .position(|candidate| candidate == ty)
+            .map(|index| index as u32)
+    }
+
+    pub fn ensure_type(&mut self, ty: Type) -> u32 {
+        if let Some(index) = self.type_index(&ty) {
+            return index;
+        }
+        self.types.push(ty);
+        self.types.len() as u32 - 1
+    }
 }

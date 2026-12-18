@@ -276,15 +276,25 @@ fn plans_vertex_fragment_and_compute_traces() {
     );
     assert!(
         vertex
-            .instrumented_source
+            .instrumented
+            .source()
+            .expect("source")
             .contains("__lampas_trace_vertex_id [[vertex_id]]")
     );
     assert!(
         vertex
-            .instrumented_source
+            .instrumented
+            .source()
+            .expect("source")
             .contains("__lampas_trace_instance_id [[instance_id]]")
     );
-    assert!(vertex.instrumented_source.contains("[[buffer(2)]]"));
+    assert!(
+        vertex
+            .instrumented
+            .source()
+            .expect("source")
+            .contains("[[buffer(2)]]")
+    );
 
     let fragment = trace::plan(&capture, 1, 5, Invocation::Fragment { x: 1, y: 0 }, 4).unwrap();
     assert_eq!(fragment.shader, id(3));
@@ -293,8 +303,20 @@ fn plans_vertex_fragment_and_compute_traces() {
     assert_eq!(fragment.points.len(), 2);
     assert_eq!(fragment.points[0].instruction, "float x = p.x;");
     assert_eq!(fragment.points[1].instruction, "return float4(x);");
-    assert!(fragment.instrumented_source.contains("(p).x >= 1.0f"));
-    assert!(fragment.instrumented_source.contains("(p).x < 2.0f"));
+    assert!(
+        fragment
+            .instrumented
+            .source()
+            .expect("source")
+            .contains("(p).x >= 1.0f")
+    );
+    assert!(
+        fragment
+            .instrumented
+            .source()
+            .expect("source")
+            .contains("(p).x < 2.0f")
+    );
 
     let compute =
         trace::plan(&capture, 1, 10, Invocation::Compute { x: 1, y: 2, z: 3 }, 8).unwrap();
@@ -306,7 +328,9 @@ fn plans_vertex_fragment_and_compute_traces() {
     assert_eq!(compute.points[0].instruction, "float v = out[gid.x];");
     assert!(
         compute
-            .instrumented_source
+            .instrumented
+            .source()
+            .expect("source")
             .contains("metal::uint((gid).z) == 3u")
     );
 }
@@ -320,8 +344,14 @@ fn plans_shader_instrumentation_for_vertex_fragment_and_compute_events() {
     assert_eq!(vertex.shader, id(2));
     assert_eq!(vertex.stage, TraceStage::Vertex);
     assert_eq!(vertex.buffer_index, 2);
-    assert!(vertex.instrumented_source.contains("[[buffer(2)]]"));
-    assert!(vertex.instrumented_source.contains(
+    assert!(
+        vertex
+            .instrumented
+            .source()
+            .expect("source")
+            .contains("[[buffer(2)]]")
+    );
+    assert!(vertex.instrumented.source().expect("source").contains(
         "metal::atomic_fetch_add_explicit(&__lampas_count_atomic[0u], 1u, metal::memory_order_relaxed);"
     ));
     assert!(
@@ -380,7 +410,7 @@ fn plans_shader_instrumentation_for_vertex_fragment_and_compute_events() {
     let metallib = Capture::load(&metallib_path, lampas_format::Verification::Complete).unwrap();
     assert!(matches!(
         instrumentation::plan(&metallib, 1, 5, TraceStage::Fragment),
-        Err(metal_file::Error::Metal(message)) if message.contains("captured MSL source library")
+        Err(metal_file::Error::Metal(message)) if message.contains("metallib")
     ));
     assert!(matches!(
         instrumentation::plan(&capture, 1, 5, TraceStage::Tile),
@@ -465,7 +495,7 @@ fn plan_rejects_unsupported_inputs() {
     let metallib = Capture::load(&metallib_path, lampas_format::Verification::Complete).unwrap();
     assert!(matches!(
         trace::plan(&metallib, 1, 5, vertex, 4),
-        Err(metal_file::Error::Metal(message)) if message.contains("captured MSL source")
+        Err(metal_file::Error::Metal(message)) if message.contains("metallib")
     ));
 }
 
@@ -970,25 +1000,47 @@ fn plans_mesh_tile_and_indirect_traces() {
     assert_eq!(object.stage, TraceStage::Object);
     assert_eq!(object.buffer_index, 1);
     assert_eq!(object.points[0].instruction, "float o = data[gid.x];");
-    assert!(object.instrumented_source.contains("(gid).x) == 1u"));
+    assert!(
+        object
+            .instrumented
+            .source()
+            .expect("source")
+            .contains("(gid).x) == 1u")
+    );
     assert!(object.indirect.is_none());
 
     let mesh = trace::plan(&capture, 1, 4, Invocation::Mesh { x: 3, y: 4, z: 0 }, 4).unwrap();
     assert_eq!(mesh.shader, id(3));
     assert_eq!(mesh.stage, TraceStage::Mesh);
-    assert!(mesh.instrumented_source.contains("(gid).x) == 3u"));
+    assert!(
+        mesh.instrumented
+            .source()
+            .expect("source")
+            .contains("(gid).x) == 3u")
+    );
 
     let fragment = trace::plan(&capture, 1, 4, Invocation::Fragment { x: 1, y: 0 }, 4).unwrap();
     assert_eq!(fragment.shader, id(4));
     assert_eq!(fragment.stage, TraceStage::Fragment);
-    assert!(fragment.instrumented_source.contains("(p).x >= 1.0f"));
+    assert!(
+        fragment
+            .instrumented
+            .source()
+            .expect("source")
+            .contains("(p).x >= 1.0f")
+    );
 
     let tile = trace::plan(&capture, 1, 7, Invocation::Tile { x: 2, y: 1, z: 0 }, 4).unwrap();
     assert_eq!(tile.pipeline, id(12));
     assert_eq!(tile.shader, id(5));
     assert_eq!(tile.stage, TraceStage::Tile);
     assert_eq!(tile.buffer_index, 1);
-    assert!(tile.instrumented_source.contains("(gid).x) == 2u"));
+    assert!(
+        tile.instrumented
+            .source()
+            .expect("source")
+            .contains("(gid).x) == 2u")
+    );
 
     let vertex_icb = trace::plan(
         &capture,

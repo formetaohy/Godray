@@ -611,3 +611,172 @@ pub fn kernel_reflection() -> Vec<u8> {
         ])
     })
 }
+
+pub fn air_kernel_bitcode() -> Vec<u8> {
+    use crate::metallib::air;
+    use air::ir::*;
+
+    let mut module = Module {
+        triple: "air64_v26-apple-macosx14.0.0".to_owned(),
+        datalayout: "e-p:64:64:64".to_owned(),
+        ..Module::default()
+    };
+    let void_ty = module.ensure_type(Type::Void);
+    let i32_ty = module.ensure_type(Type::Integer(32));
+    let ptr1 = module.ensure_type(Type::TypedPointer {
+        pointee: i32_ty,
+        address_space: 1,
+    });
+    let vec3 = module.ensure_type(Type::Vector {
+        count: 3,
+        element: i32_ty,
+        scalable: false,
+    });
+    let function_ty = module.ensure_type(Type::Function {
+        vararg: false,
+        result: void_ty,
+        params: vec![ptr1, vec3],
+    });
+    let function_ptr = module.ensure_type(Type::TypedPointer {
+        pointee: function_ty,
+        address_space: 0,
+    });
+    module.globals.push(GlobalValue {
+        kind: GlobalKind::Function,
+        name: "main".to_owned(),
+        type_id: function_ty,
+        constant: false,
+        initializer: None,
+        linkage: 0,
+        visibility: 0,
+        unnamed_addr: 0,
+        thread_local: 0,
+        alignment: 0,
+        section: None,
+        dll_storage: 0,
+        comdat: None,
+        attributes: 0,
+        dso_local: 0,
+        is_proto: false,
+        calling_convention: 0,
+        aliasee: 0,
+        address_space: 0,
+        metadata: Vec::new(),
+    });
+    module.value_kinds.push(ValueKind::Global(0));
+    module.value_types.push(function_ptr);
+    for value in [0i64, 1, 4] {
+        module.constants.push(ConstantEntry {
+            ty: i32_ty,
+            constant: Constant::Integer { value, width: 32 },
+        });
+        module
+            .value_kinds
+            .push(ValueKind::Constant(Constant::Integer { value, width: 32 }));
+        module.value_types.push(i32_ty);
+    }
+    let module_count = module.module_value_count();
+    let ptr_arg = module_count;
+    let gid_arg = module_count + 1;
+    let extract = module_count + 2;
+    let gep = module_count + 3;
+    let loaded = module_count + 4;
+    module.functions.push(FunctionBody {
+        slot: 0,
+        first_local: module_count,
+        block_count: 1,
+        local_constants: Vec::new(),
+        local_kinds: vec![
+            ValueKind::Argument,
+            ValueKind::Argument,
+            ValueKind::Instruction,
+            ValueKind::Instruction,
+            ValueKind::Instruction,
+        ],
+        local_types: vec![ptr1, vec3, i32_ty, ptr1, i32_ty],
+        instructions: vec![
+            Instruction::ExtractElement {
+                vector: gid_arg,
+                index: 1,
+                result_ty: i32_ty,
+            },
+            Instruction::Gep {
+                flags: 1,
+                pointee_ty: i32_ty,
+                result_type: ptr1,
+                operands: vec![ptr_arg, extract],
+            },
+            Instruction::Load {
+                result_ty: i32_ty,
+                pointer: gep,
+                alignment: 3,
+                volatile: false,
+                ordering: 0,
+                syncscope: 0,
+            },
+            Instruction::Store {
+                value: loaded,
+                pointer: gep,
+                alignment: 3,
+                volatile: false,
+                ordering: 0,
+                syncscope: 0,
+            },
+            Instruction::Ret { operand: None },
+        ],
+        instruction_values: vec![Some(extract), Some(gep), Some(loaded), None, None],
+        value_names: Vec::new(),
+        block_names: Vec::new(),
+    });
+    let make_int = |module: &mut Module, value: i64| -> MdRef {
+        let id = module
+            .constants
+            .iter()
+            .position(|entry| {
+                matches!(entry.constant, Constant::Integer { value: entry_value, .. } if entry_value == value)
+            })
+            .map(|index| (module.globals.len() + index) as u32)
+            .expect("fixture constant exists");
+        module.i32_metadata(id)
+    };
+    let string = |module: &mut Module, text: &str| module.metadata_string(text);
+    let arg0 = vec![
+        make_int(&mut module, 0),
+        string(&mut module, "air.buffer"),
+        string(&mut module, "air.location_index"),
+        make_int(&mut module, 0),
+        make_int(&mut module, 1),
+        string(&mut module, "air.read_write"),
+        string(&mut module, "air.address_space"),
+        make_int(&mut module, 1),
+        string(&mut module, "air.arg_type_name"),
+        string(&mut module, "uint"),
+        string(&mut module, "air.arg_name"),
+        string(&mut module, "out"),
+    ];
+    let node0 = module.metadata.node(arg0);
+    let arg1 = vec![
+        make_int(&mut module, 1),
+        string(&mut module, "air.thread_position_in_grid"),
+        string(&mut module, "air.arg_type_name"),
+        string(&mut module, "uint3"),
+        string(&mut module, "air.arg_name"),
+        string(&mut module, "gid"),
+    ];
+    let node1 = module.metadata.node(arg1);
+    let inputs = module
+        .metadata
+        .node(vec![MdRef::Item(node0), MdRef::Item(node1)]);
+    let outputs = module.metadata.node(Vec::new());
+    let fn_value = module.metadata.value(function_ptr, 0);
+    let entry = module.metadata.node(vec![
+        MdRef::Item(fn_value),
+        MdRef::Item(outputs),
+        MdRef::Item(inputs),
+    ]);
+    module
+        .metadata
+        .named
+        .push(("air.kernel".to_owned(), vec![MdRef::Item(entry)]));
+    air::encode(&module).expect("fixture kernel encodes")
+}

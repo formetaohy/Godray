@@ -10,6 +10,7 @@ repository.workspace = true
 lampas-core = { workspace = true }
 pdb = { workspace = true }
 rspirv = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

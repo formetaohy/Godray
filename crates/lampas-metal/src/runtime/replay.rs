@@ -1086,7 +1086,7 @@ struct ProbeState {
 }
 
 struct ProbeSpec<'a> {
-    source: &'a str,
+    shader_code: &'a crate::InstrumentedShader,
     shader: ObjectId,
     pipeline: ObjectId,
     stage: TraceStage,
@@ -3545,18 +3545,38 @@ impl Replay {
         spec: ProbeSpec<'_>,
     ) -> Result<(), file::Error> {
         let label = spec.label;
-        let options =
-            probe_compile_options(capture, spec.shader, spec.enable_logging, spec.source)?;
-        let source = NSString::from_str(spec.source);
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source, options.as_deref())
-            .map_err(|error| {
-                metal(format!(
-                    "Metal {label} compilation failed: {}",
-                    ns_error(&error)
-                ))
-            })?;
+        let library = match spec.shader_code {
+            crate::InstrumentedShader::Source(source) => {
+                let options =
+                    probe_compile_options(capture, spec.shader, spec.enable_logging, source)?;
+                let source = NSString::from_str(source);
+                self.device
+                    .newLibraryWithSource_options_error(&source, options.as_deref())
+                    .map_err(|error| {
+                        metal(format!(
+                            "Metal {label} compilation failed: {}",
+                            ns_error(&error)
+                        ))
+                    })?
+            }
+            crate::InstrumentedShader::Metallib(data) => {
+                let path = temp_path();
+                std::fs::write(&path, data)?;
+                let path_text = path
+                    .to_str()
+                    .ok_or_else(|| metal("Metal instrumented library path is not UTF-8"))?;
+                let path_ns = NSString::from_str(path_text);
+                let url = NSURL::fileURLWithPath(&path_ns);
+                let result = self.device.newLibraryWithURL_error(&url);
+                let _ = std::fs::remove_file(&path);
+                result.map_err(|error| {
+                    metal(format!(
+                        "Metal {label} library load failed: {}",
+                        ns_error(&error)
+                    ))
+                })?
+            }
+        };
         let function = capture.functions.get(&spec.shader).ok_or_else(|| {
             metal(format!(
                 "Metal {label} references missing function {}",
@@ -3663,13 +3683,13 @@ impl Replay {
         let capacity = usize::try_from(plan.capacity)
             .map_err(|_| metal("Metal shader trace capacity exceeds addressable memory"))?;
         let length = capacity
-            .checked_add(1)
+            .checked_add(2)
             .and_then(|slots| slots.checked_mul(RECORD_BYTES as usize))
             .ok_or_else(|| metal("Metal shader trace buffer size overflows address space"))?;
         self.prepare_probe(
             capture,
             ProbeSpec {
-                source: &plan.instrumented_source,
+                shader_code: &plan.instrumented,
                 shader: plan.shader,
                 pipeline: plan.pipeline,
                 stage: plan.stage,
@@ -3695,7 +3715,7 @@ impl Replay {
         self.prepare_probe(
             capture,
             ProbeSpec {
-                source: &plan.instrumented_source,
+                shader_code: &plan.instrumented,
                 shader: plan.shader,
                 pipeline: plan.pipeline,
                 stage: plan.stage,
@@ -3724,7 +3744,7 @@ impl Replay {
         self.prepare_probe(
             capture,
             ProbeSpec {
-                source: &plan.instrumented_source,
+                shader_code: &plan.instrumented,
                 shader: plan.shader,
                 pipeline: plan.pipeline,
                 stage: plan.stage,
