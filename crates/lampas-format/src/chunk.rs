@@ -176,10 +176,12 @@ pub mod ids {
     pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
     pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
     pub const METAL_LIBRARY: ChunkId = chunk_id(b"MTLB");
+    pub const METAL_DYNAMIC_LIBRARY: ChunkId = chunk_id(b"MTDY");
     pub const METAL_FUNCTION: ChunkId = chunk_id(b"MTFN");
     pub const METAL_FUNCTION_DESCRIPTOR: ChunkId = chunk_id(b"MTFD");
     pub const METAL_BINARY_FUNCTION: ChunkId = chunk_id(b"MTBF");
     pub const METAL_PIPELINE_LINKING: ChunkId = chunk_id(b"MTPL");
+    pub const METAL_PIPELINE_SPECIALIZATION: ChunkId = chunk_id(b"MTSZ");
     pub const METAL_RENDER_PIPELINE: ChunkId = chunk_id(b"MTRP");
     pub const METAL_COMPUTE_PIPELINE: ChunkId = chunk_id(b"MTCP");
     pub const METAL_DEPTH_STENCIL: ChunkId = chunk_id(b"MTDS");
@@ -200,7 +202,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 157] = [
+    pub const KNOWN: [ChunkId; 159] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -335,10 +337,12 @@ pub mod ids {
         METAL_DEVICE,
         METAL_RESOURCE,
         METAL_LIBRARY,
+        METAL_DYNAMIC_LIBRARY,
         METAL_FUNCTION,
         METAL_FUNCTION_DESCRIPTOR,
         METAL_BINARY_FUNCTION,
         METAL_PIPELINE_LINKING,
+        METAL_PIPELINE_SPECIALIZATION,
         METAL_RENDER_PIPELINE,
         METAL_COMPUTE_PIPELINE,
         METAL_DEPTH_STENCIL,

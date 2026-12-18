@@ -1,4 +1,4 @@
-use std::io::Cursor;
+﻿use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -130,6 +130,9 @@ fn write_capture(path: &Path) {
             library: md::Library {
                 source: true,
                 data: b"source".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -147,7 +150,7 @@ fn write_capture(path: &Path) {
                 vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -563,6 +566,9 @@ fn write_msaa_indirect_capture(path: &Path) {
             library: md::Library {
                 source: true,
                 data: b"source".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -580,7 +586,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                 vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -819,6 +825,9 @@ fragment float4 fs(float4 p [[position]]) {
             library: md::Library {
                 source: true,
                 data: source.as_bytes().to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -843,7 +852,7 @@ fragment float4 fs(float4 p [[position]]) {
                 vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -1344,6 +1353,9 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
             library: md::Library {
                 source: true,
                 data: b"source".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -1372,7 +1384,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                 }),
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -2416,6 +2428,9 @@ fn write_mtl4_capture(path: &Path) {
             library: md::Library {
                 source: true,
                 data: b"source".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -2441,7 +2456,7 @@ fn write_mtl4_capture(path: &Path) {
                 vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -2467,10 +2482,11 @@ fn write_mtl4_capture(path: &Path) {
         md::Record::PipelineLinking {
             pipeline: id(5),
             linking: md::PipelineLinkingDesc::DynamicRender {
-                vertex: Some(md::StageLinkingDesc {
+                vertex: Some(Box::new(md::StageLinkingDesc {
                     max_call_stack_depth: 4,
                     binary_functions: vec![id(7)],
-                }),
+                    preloaded_libraries: Vec::new(),
+                })),
                 fragment: None,
                 tile: None,
                 object: None,

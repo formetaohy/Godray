@@ -96,6 +96,9 @@ fn records() -> Vec<md::Record> {
             library: md::Library {
                 source: true,
                 data: b"vertex float4 v(uint id [[vertex_id]]) { return float4(1); }".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -139,7 +142,7 @@ fn records() -> Vec<md::Record> {
                 }),
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -323,10 +326,11 @@ fn binary_linking_records() -> Vec<md::Record> {
         md::Record::PipelineLinking {
             pipeline: id(5),
             linking: md::PipelineLinkingDesc::DynamicRender {
-                vertex: Some(md::StageLinkingDesc {
+                vertex: Some(Box::new(md::StageLinkingDesc {
                     max_call_stack_depth: 4,
                     binary_functions: vec![id(20)],
-                }),
+                    preloaded_libraries: Vec::new(),
+                })),
                 fragment: None,
                 tile: None,
                 object: None,
@@ -651,6 +655,9 @@ fn indirect_capture_records() -> Vec<md::Record> {
             library: md::Library {
                 source: true,
                 data: b"vertex float4 v(uint id [[vertex_id]]) { return float4(1); }".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -668,7 +675,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                 vertex_descriptor: None,
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -1358,6 +1365,9 @@ fn mesh_tile_records() -> Vec<md::Record> {
             library: md::Library {
                 source: true,
                 data: b"[[object]] void o() {} [[mesh]] void m() {} fragment float4 f() { return float4(1); } kernel void t() {}".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -1417,7 +1427,7 @@ fn mesh_tile_records() -> Vec<md::Record> {
                 fragment_function: Some(id(6)),
                 color_attachments: vec![Some(md::ColorAttachmentDesc {
                     pixel_format: 70,
-                    blending_enabled: false,
+                    blending_state: 0,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 0,
                     rgb_blend_operation: 0,
@@ -1639,6 +1649,220 @@ fn linked_function_records() -> Vec<md::Record> {
         },
     ]);
     records
+}
+
+fn dynamic_and_specialization_records() -> Vec<md::Record> {
+    let mut records = linked_function_records();
+    for record in &mut records {
+        match record {
+            md::Record::Library {
+                id: library_id,
+                library,
+            } if *library_id == id(3) => {
+                library.dynamic_libraries = vec![id(60)];
+            }
+            md::Record::PipelineLinking {
+                pipeline,
+                linking: md::PipelineLinkingDesc::DynamicRender { vertex, .. },
+            } if *pipeline == id(5) => {
+                *vertex = Some(Box::new(md::StageLinkingDesc {
+                    max_call_stack_depth: 2,
+                    binary_functions: Vec::new(),
+                    preloaded_libraries: vec![id(60), id(62)],
+                }));
+            }
+            md::Record::RenderPipeline {
+                id: pipeline_id,
+                pipeline: md::RenderPipelineDesc::Vertex(desc),
+            } if *pipeline_id == id(5) => {
+                let attachment = desc.color_attachments[0].as_mut().unwrap();
+                attachment.pixel_format = md::PIXEL_FORMAT_UNSPECIALIZED;
+                attachment.blending_state = md::BLEND_STATE_UNSPECIALIZED;
+                attachment.source_rgb_blend_factor = md::BLEND_FACTOR_UNSPECIALIZED;
+                attachment.destination_rgb_blend_factor = md::BLEND_FACTOR_UNSPECIALIZED;
+                attachment.rgb_blend_operation = md::BLEND_OPERATION_UNSPECIALIZED;
+                attachment.source_alpha_blend_factor = md::BLEND_FACTOR_UNSPECIALIZED;
+                attachment.destination_alpha_blend_factor = md::BLEND_FACTOR_UNSPECIALIZED;
+                attachment.alpha_blend_operation = md::BLEND_OPERATION_UNSPECIALIZED;
+                attachment.write_mask = md::WRITE_MASK_UNSPECIALIZED;
+            }
+            _ => {}
+        }
+    }
+    let base = records
+        .iter()
+        .find_map(|record| match record {
+            md::Record::RenderPipeline {
+                id: pipeline_id,
+                pipeline,
+            } if *pipeline_id == id(5) => Some(pipeline.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let specialization = md::RenderPipelineSpecialization {
+        base: id(5),
+        color_attachments: vec![Some(md::ColorAttachmentSpecialization {
+            pixel_format: Some(70),
+            blending_state: Some(md::BLEND_STATE_DISABLED),
+            source_rgb_blend_factor: Some(1),
+            destination_rgb_blend_factor: Some(0),
+            rgb_blend_operation: Some(0),
+            source_alpha_blend_factor: Some(1),
+            destination_alpha_blend_factor: Some(0),
+            alpha_blend_operation: Some(0),
+            write_mask: Some(0xf),
+        })],
+    };
+    let mut effective = base;
+    effective.apply_specialization(&specialization);
+    records.extend([
+        md::Record::Library {
+            id: id(61),
+            library: md::Library {
+                source: true,
+                data: b"[[visible]] float helper() { return 1.0; }".to_vec(),
+                library_type: md::LIBRARY_TYPE_DYNAMIC,
+                install_name: Some("libhelper.dylib".to_owned()),
+                dynamic_libraries: Vec::new(),
+            },
+        },
+        md::Record::DynamicLibrary {
+            id: id(60),
+            library: md::DynamicLibrary {
+                install_name: "libhelper.dylib".to_owned(),
+                source: md::DynamicLibrarySource::Library(id(61)),
+            },
+        },
+        md::Record::DynamicLibrary {
+            id: id(62),
+            library: md::DynamicLibrary {
+                install_name: "/tmp/libbinary.dylib".to_owned(),
+                source: md::DynamicLibrarySource::Binary(vec![1, 2, 3, 4]),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(50),
+            pipeline: effective,
+        },
+        md::Record::PipelineSpecialization {
+            pipeline: id(50),
+            specialization,
+        },
+    ]);
+    records
+}
+
+#[test]
+fn metal_capture_validates_dynamic_libraries_and_pipeline_specialization() {
+    let dir = TempDir::new("dynamic-specialization");
+    let path = dir.path().join("capture.lcap");
+    let records = dynamic_and_specialization_records();
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.dynamic_libraries.len(), 2);
+    assert_eq!(capture.pipeline_specializations.len(), 1);
+    assert_eq!(capture.libraries[&id(3)].dynamic_libraries, vec![id(60)]);
+    assert!(summary_contains(&capture, "dynamicLibraries 2"));
+    assert!(summary_contains(&capture, "pipelineSpecializations 1"));
+
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+
+    let mut missing_dynamic = dynamic_and_specialization_records();
+    for record in &mut missing_dynamic {
+        if let md::Record::PipelineLinking {
+            linking: md::PipelineLinkingDesc::DynamicRender { vertex, .. },
+            ..
+        } = record
+            && let Some(stage) = vertex
+        {
+            stage.preloaded_libraries = vec![id(99)];
+        }
+    }
+    let error = write_and_load("missing-dynamic.lcap", missing_dynamic);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut non_dynamic = dynamic_and_specialization_records();
+    for record in &mut non_dynamic {
+        if let md::Record::Library {
+            id: library_id,
+            library,
+        } = record
+            && *library_id == id(61)
+        {
+            library.library_type = md::LIBRARY_TYPE_EXECUTABLE;
+        }
+    }
+    let error = write_and_load("non-dynamic.lcap", non_dynamic);
+    assert!(error.to_string().contains("not dynamic"), "{error}");
+
+    let mut library_cycle = dynamic_and_specialization_records();
+    for record in &mut library_cycle {
+        if let md::Record::Library {
+            id: library_id,
+            library,
+        } = record
+            && *library_id == id(61)
+        {
+            library.dynamic_libraries = vec![id(60)];
+        }
+    }
+    let error = write_and_load("library-cycle.lcap", library_cycle);
+    assert!(error.to_string().contains("cycle"), "{error}");
+
+    let mut missing_base = dynamic_and_specialization_records();
+    for record in &mut missing_base {
+        if let md::Record::PipelineSpecialization { specialization, .. } = record {
+            specialization.base = id(99);
+        }
+    }
+    let error = write_and_load("missing-base.lcap", missing_base);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut already_specialized = dynamic_and_specialization_records();
+    for record in &mut already_specialized {
+        if let md::Record::RenderPipeline {
+            id: pipeline_id,
+            pipeline: md::RenderPipelineDesc::Vertex(desc),
+        } = record
+            && *pipeline_id == id(5)
+            && let Some(attachment) = desc.color_attachments[0].as_mut()
+        {
+            attachment.pixel_format = 70;
+        }
+    }
+    let error = write_and_load("already-specialized.lcap", already_specialized);
+    assert!(error.to_string().contains("already specialized"), "{error}");
+
+    let mut invalid_derived = dynamic_and_specialization_records();
+    for record in &mut invalid_derived {
+        if let md::Record::PipelineSpecialization {
+            pipeline,
+            specialization,
+        } = record
+            && *pipeline == id(50)
+        {
+            specialization.base = id(50);
+        }
+    }
+    let error = write_and_load("derived-specialized.lcap", invalid_derived);
+    assert!(
+        error.to_string().contains("already specialized pipeline"),
+        "{error}"
+    );
+}
+
+fn summary_contains(capture: &Capture, needle: &str) -> bool {
+    file::summary(capture).contains(needle)
 }
 
 #[test]

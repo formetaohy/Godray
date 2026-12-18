@@ -11,11 +11,12 @@ use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
-use objc2_foundation::{NSError, NSRange};
+use objc2_foundation::{NSError, NSRange, NSURL};
 use objc2_metal::{
     MTL4BinaryFunction, MTL4BufferRange, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions,
-    MTL4RenderEncoderOptions, MTLComputePipelineState, MTLDevice, MTLEvent, MTLLibrary,
-    MTLRenderPipelineState, MTLResourceID, MTLScissorRect, MTLSharedEvent, MTLSize, MTLViewport,
+    MTL4RenderEncoderOptions, MTLComputePipelineState, MTLDevice, MTLDynamicLibrary, MTLEvent,
+    MTLLibrary, MTLRenderPipelineState, MTLResourceID, MTLScissorRect, MTLSharedEvent, MTLSize,
+    MTLViewport,
 };
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -1005,6 +1006,18 @@ fn install_compiler(compiler: *mut AnyObject) {
     );
     let _ = hook::install_optional(
         compiler,
+        "newDynamicLibrary:error:",
+        sel!(newDynamicLibrary:error:),
+        replacement_compiler_dynamic_library as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newDynamicLibraryWithURL:error:",
+        sel!(newDynamicLibraryWithURL:error:),
+        replacement_compiler_dynamic_library_url as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
         "newBinaryFunctionWithDescriptor:compilerTaskOptions:error:",
         sel!(newBinaryFunctionWithDescriptor:compilerTaskOptions:error:),
         replacement_compiler_binary_function as *const () as usize,
@@ -1044,6 +1057,18 @@ fn install_compiler(compiler: *mut AnyObject) {
         "newLibraryWithDescriptor:completionHandler:",
         sel!(newLibraryWithDescriptor:completionHandler:),
         replacement_compiler_library_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newDynamicLibrary:completionHandler:",
+        sel!(newDynamicLibrary:completionHandler:),
+        replacement_compiler_dynamic_library_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newDynamicLibraryWithURL:completionHandler:",
+        sel!(newDynamicLibraryWithURL:completionHandler:),
+        replacement_compiler_dynamic_library_url_async as *const () as usize,
     );
     let _ = hook::install_optional(
         compiler,
@@ -1119,6 +1144,8 @@ unsafe extern "C-unwind" fn replacement_compiler_binary_function(
 
 type BinaryCompletion = RcBlock<dyn Fn(*mut ProtocolObject<dyn MTL4BinaryFunction>, *mut NSError)>;
 type LibraryCompletion = RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>;
+type DynamicLibraryCompletion =
+    RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLDynamicLibrary>, *mut NSError)>;
 type RenderCompletion =
     RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLRenderPipelineState>, *mut NSError)>;
 type ComputeCompletion =
@@ -1172,7 +1199,7 @@ unsafe extern "C-unwind" fn replacement_compiler_binary_function_async(
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
@@ -1180,8 +1207,7 @@ unsafe extern "C-unwind" fn replacement_compiler_binary_function_async(
             task_options,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
-    };
-    task
+    }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_library(
@@ -1202,18 +1228,100 @@ unsafe extern "C-unwind" fn replacement_compiler_library(
     );
     let result = unsafe { call(this, sel, descriptor, error) };
     if !result.is_null() {
-        let source = metadata::mtl4_library_source(descriptor);
         state::observe(|capturer| {
-            match source {
-            Some(data) => {
-                metadata::register_library(capturer, result, true, data);
+            match metadata::mtl4_library_capture(capturer, descriptor) {
+                Ok(Some(capture)) => {
+                    metadata::register_library(
+                        capturer,
+                        result,
+                        true,
+                        capture.data,
+                        capture.dynamic_libraries,
+                    );
+                }
+                Ok(None) => capturer.note_blocker(
+                    "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
+                ),
+                Err(message) => capturer.note_blocker(format!(
+                    "Metal 4 compiler library is not captured: {message}"
+                )),
             }
-            None => capturer.note_blocker(
-                "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
-            ),
-        }
         });
         hook::install_library(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_dynamic_library(
+    this: *mut AnyObject,
+    sel: Sel,
+    library: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newDynamicLibrary:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, library, error) };
+    if !result.is_null() {
+        state::observe(
+            |capturer| match capturer.lookup(library as usize, ObjectKind::Library) {
+                Some(library) => {
+                    metadata::register_dynamic_library(
+                        capturer,
+                        result,
+                        md::DynamicLibrarySource::Library(library),
+                    );
+                }
+                None => capturer.note_blocker(
+                    "Metal dynamic library was created from a library that was not captured",
+                ),
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_dynamic_library_url(
+    this: *mut AnyObject,
+    sel: Sel,
+    url: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newDynamicLibraryWithURL:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, url, error) };
+    if !result.is_null() {
+        let path = unsafe { &*(url as *const NSURL) }
+            .path()
+            .map(|path| path.to_string());
+        let data = path.and_then(|path| std::fs::read(path).ok());
+        state::observe(|capturer| match data {
+            Some(data) => {
+                metadata::register_dynamic_library(
+                    capturer,
+                    result,
+                    md::DynamicLibrarySource::Binary(data),
+                );
+            }
+            None => capturer.note_blocker(
+                "Metal dynamic library was loaded from a URL whose bytes could not be read",
+            ),
+        });
     }
     result
 }
@@ -1378,12 +1486,33 @@ unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline(
     let result = unsafe { call(this, sel, descriptor, pipeline, error) };
     if !result.is_null() {
         state::observe(|capturer| {
-            if let Err(message) =
-                register_render_pipeline_capture(capturer, result, descriptor, std::ptr::null_mut())
-            {
-                capturer.note_blocker(format!(
+            let Some(base) = capturer.lookup(pipeline as usize, ObjectKind::RenderPipeline) else {
+                capturer.note_blocker(
+                    "Metal 4 specialized render pipeline base pipeline was not captured",
+                );
+                return;
+            };
+            let Some(base_desc) = capturer.render_pipeline_descs.get(&base).cloned() else {
+                capturer.note_blocker(
+                    "Metal 4 specialized render pipeline base pipeline has no captured descriptor",
+                );
+                return;
+            };
+            match metadata::mtl4_render_pipeline_specialization_capture(
+                base, &base_desc, descriptor,
+            ) {
+                Ok(capture) => {
+                    let id = metadata::register_render_pipeline(capturer, result, capture.desc);
+                    metadata::register_pipeline_specialization(
+                        capturer,
+                        id,
+                        capture.specialization,
+                    );
+                    install_pipeline_state(result);
+                }
+                Err(message) => capturer.note_blocker(format!(
                     "Metal 4 specialized render pipeline is not captured: {message}"
-                ));
+                )),
             }
         });
     }
@@ -1406,7 +1535,18 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
             *mut c_void,
         ) -> *mut AnyObject
     );
-    let source = metadata::mtl4_library_source(descriptor);
+    let mut captured: Option<metadata::LibraryCapture> = None;
+    state::observe(|capturer| {
+        match metadata::mtl4_library_capture(capturer, descriptor) {
+            Ok(Some(capture)) => captured = Some(capture),
+            Ok(None) => capturer.note_blocker(
+                "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
+            ),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 compiler library is not captured: {message}"
+            )),
+        }
+    });
     let Some(original) = (unsafe {
         RcBlock::copy(
             completion as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>,
@@ -1416,35 +1556,137 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
     };
     let wrapper: LibraryCompletion = RcBlock::new(
         move |result: *mut ProtocolObject<dyn MTLLibrary>, error: *mut NSError| {
-            if !result.is_null() {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
                 let pointer = result as *mut AnyObject;
-                match source.as_ref() {
-                    Some(data) => {
-                        let data = data.clone();
-                        state::observe(|capturer| {
-                            metadata::register_library(capturer, pointer, true, data);
-                        });
-                        hook::install_library(pointer);
-                    }
-                    None => state::observe(|capturer| {
-                        capturer.note_blocker(
-                        "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
-                    );
-                    }),
-                }
+                let data = capture.data.clone();
+                let dynamic_libraries = capture.dynamic_libraries.clone();
+                state::observe(|capturer| {
+                    metadata::register_library(capturer, pointer, true, data, dynamic_libraries);
+                });
+                hook::install_library(pointer);
             }
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
             descriptor,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
+    }
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_dynamic_library_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    library: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newDynamicLibrary:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    let mut library_id = None;
+    state::observe(
+        |capturer| match capturer.lookup(library as usize, ObjectKind::Library) {
+            Some(id) => library_id = Some(id),
+            None => capturer.note_blocker(
+                "Metal dynamic library was created from a library that was not captured",
+            ),
+        },
+    );
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTLDynamicLibrary>, *mut NSError)>,
+        )
+    }) else {
+        return unsafe { call(this, sel, library, completion) };
     };
-    task
+    let wrapper: DynamicLibraryCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLDynamicLibrary>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(library) = library_id
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    metadata::register_dynamic_library(
+                        capturer,
+                        pointer,
+                        md::DynamicLibrarySource::Library(library),
+                    );
+                });
+            }
+            original.call((result, error));
+        },
+    );
+    unsafe { call(this, sel, library, RcBlock::as_ptr(&wrapper) as *mut c_void) }
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_dynamic_library_url_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    url: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newDynamicLibraryWithURL:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    let path = unsafe { &*(url as *const NSURL) }
+        .path()
+        .map(|path| path.to_string());
+    let data = path.and_then(|path| std::fs::read(path).ok());
+    if data.is_none() {
+        state::observe(|capturer| {
+            capturer.note_blocker(
+                "Metal dynamic library was loaded from a URL whose bytes could not be read",
+            );
+        });
+    }
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTLDynamicLibrary>, *mut NSError)>,
+        )
+    }) else {
+        return unsafe { call(this, sel, url, completion) };
+    };
+    let wrapper: DynamicLibraryCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLDynamicLibrary>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(data) = data.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                let data = data.clone();
+                state::observe(|capturer| {
+                    metadata::register_dynamic_library(
+                        capturer,
+                        pointer,
+                        md::DynamicLibrarySource::Binary(data),
+                    );
+                });
+            }
+            original.call((result, error));
+        },
+    );
+    unsafe { call(this, sel, url, RcBlock::as_ptr(&wrapper) as *mut c_void) }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_async(
@@ -1500,7 +1742,7 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_async(
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
@@ -1508,8 +1750,7 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_async(
             task_options,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
-    };
-    task
+    }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_async(
@@ -1568,7 +1809,7 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_async(
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
@@ -1576,8 +1817,7 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_async(
             task_options,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
-    };
-    task
+    }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_linking_async(
@@ -1635,7 +1875,7 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_linking_async(
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
@@ -1644,8 +1884,7 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_linking_async(
             task_options,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
-    };
-    task
+    }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_linking_async(
@@ -1706,7 +1945,7 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_linking_async(
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
@@ -1715,8 +1954,7 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_linking_async(
             task_options,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
-    };
-    task
+    }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline_async(
@@ -1737,10 +1975,21 @@ unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline_async(
             *mut c_void,
         ) -> *mut AnyObject
     );
-    let mut captured: Option<metadata::RenderPipelineCapture> = None;
+    let mut captured: Option<metadata::PipelineSpecializationCapture> = None;
     state::observe(|capturer| {
-        match metadata::mtl4_render_pipeline_capture(capturer, descriptor, std::ptr::null_mut()) {
-            Ok(value) => captured = Some(value),
+        let Some(base) = capturer.lookup(pipeline as usize, ObjectKind::RenderPipeline) else {
+            capturer
+                .note_blocker("Metal 4 specialized render pipeline base pipeline was not captured");
+            return;
+        };
+        let Some(base_desc) = capturer.render_pipeline_descs.get(&base).cloned() else {
+            capturer.note_blocker(
+                "Metal 4 specialized render pipeline base pipeline has no captured descriptor",
+            );
+            return;
+        };
+        match metadata::mtl4_render_pipeline_specialization_capture(base, &base_desc, descriptor) {
+            Ok(capture) => captured = Some(capture),
             Err(message) => capturer.note_blocker(format!(
                 "Metal 4 specialized render pipeline is not captured: {message}"
             )),
@@ -1765,14 +2014,18 @@ unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline_async(
                 state::observe(|capturer| {
                     let id =
                         metadata::register_render_pipeline(capturer, pointer, capture.desc.clone());
-                    metadata::register_pipeline_linking(capturer, id, capture.linking.clone());
+                    metadata::register_pipeline_specialization(
+                        capturer,
+                        id,
+                        capture.specialization.clone(),
+                    );
                 });
                 install_pipeline_state(pointer);
             }
             original.call((result, error));
         },
     );
-    let task = unsafe {
+    unsafe {
         call(
             this,
             sel,
@@ -1780,8 +2033,7 @@ unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline_async(
             pipeline,
             RcBlock::as_ptr(&wrapper) as *mut c_void,
         )
-    };
-    task
+    }
 }
 
 fn flush_argument_tables(capturer: &mut Capturer, owner: usize, encoder: usize) {

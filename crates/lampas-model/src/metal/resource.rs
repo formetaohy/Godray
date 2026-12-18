@@ -268,20 +268,97 @@ impl ResourceDesc {
 pub struct Library {
     pub source: bool,
     pub data: Vec<u8>,
+    pub library_type: u32,
+    pub install_name: Option<String>,
+    pub dynamic_libraries: Vec<ObjectId>,
 }
+
+pub const LIBRARY_TYPE_EXECUTABLE: u32 = 0;
+pub const LIBRARY_TYPE_DYNAMIC: u32 = 1;
 
 impl Library {
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.bool(self.source);
         writer.count(self.data.len())?;
         writer.bytes(&self.data);
+        writer.u32(self.library_type);
+        match &self.install_name {
+            Some(name) => {
+                writer.bool(true);
+                writer.string(name)?;
+            }
+            None => writer.bool(false),
+        }
+        writer.count(self.dynamic_libraries.len())?;
+        for library in &self.dynamic_libraries {
+            writer.u32(library.raw());
+        }
         Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let source = reader.bool()?;
+        let data = reader.bytes()?;
+        let library_type = reader.u32()?;
+        let install_name = if reader.bool()? {
+            Some(reader.string()?)
+        } else {
+            None
+        };
+        let count = reader.count()?;
+        let mut dynamic_libraries = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            dynamic_libraries.push(ObjectId::from_raw(reader.u32()?));
+        }
         Ok(Self {
-            source: reader.bool()?,
-            data: reader.bytes()?,
+            source,
+            data,
+            library_type,
+            install_name,
+            dynamic_libraries,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DynamicLibrarySource {
+    Library(ObjectId),
+    Binary(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicLibrary {
+    pub install_name: String,
+    pub source: DynamicLibrarySource,
+}
+
+impl DynamicLibrary {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.install_name)?;
+        match &self.source {
+            DynamicLibrarySource::Library(library) => {
+                writer.u8(0);
+                writer.u32(library.raw());
+            }
+            DynamicLibrarySource::Binary(data) => {
+                writer.u8(1);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let install_name = reader.string()?;
+        let source = match reader.u8()? {
+            0 => DynamicLibrarySource::Library(ObjectId::from_raw(reader.u32()?)),
+            1 => DynamicLibrarySource::Binary(reader.bytes()?),
+            value => return Err(unknown_tag("metal dynamic library source", value)),
+        };
+        Ok(Self {
+            install_name,
+            source,
         })
     }
 }

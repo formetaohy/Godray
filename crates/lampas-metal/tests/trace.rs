@@ -81,7 +81,7 @@ fn write_capture(path: &Path, source: bool) {
         }),
         color_attachments: vec![Some(md::ColorAttachmentDesc {
             pixel_format: 70,
-            blending_enabled: false,
+            blending_state: 0,
             source_rgb_blend_factor: 1,
             destination_rgb_blend_factor: 0,
             rgb_blend_operation: 0,
@@ -137,7 +137,13 @@ fn write_capture(path: &Path, source: bool) {
         },
         md::Record::Library {
             id: id(1),
-            library: md::Library { source, data },
+            library: md::Library {
+                source,
+                data,
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+            },
         },
         md::Record::Function {
             id: id(2),
@@ -512,6 +518,9 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
             library: md::Library {
                 source: true,
                 data: source.as_bytes().to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -606,7 +615,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
 "#;
     let color = md::ColorAttachmentDesc {
         pixel_format: 70,
-        blending_enabled: false,
+        blending_state: 0,
         source_rgb_blend_factor: 1,
         destination_rgb_blend_factor: 0,
         rgb_blend_operation: 0,
@@ -724,6 +733,9 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
             library: md::Library {
                 source: true,
                 data: source.as_bytes().to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {

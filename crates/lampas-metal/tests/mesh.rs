@@ -77,7 +77,7 @@ fn write_capture(path: &Path, source: bool) {
         }),
         color_attachments: vec![Some(md::ColorAttachmentDesc {
             pixel_format: 70,
-            blending_enabled: false,
+            blending_state: 0,
             source_rgb_blend_factor: 1,
             destination_rgb_blend_factor: 0,
             rgb_blend_operation: 0,
@@ -133,7 +133,13 @@ fn write_capture(path: &Path, source: bool) {
         },
         md::Record::Library {
             id: id(1),
-            library: md::Library { source, data },
+            library: md::Library {
+                source,
+                data,
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+            },
         },
         md::Record::Function {
             id: id(2),

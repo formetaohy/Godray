@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+﻿use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::ObjectId;
@@ -192,6 +192,9 @@ fn write_capture(path: &Path, commands: Vec<md::Command>, slots: Vec<Vec<md::Ind
             library: md::Library {
                 source: true,
                 data: MSL.as_bytes().to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {

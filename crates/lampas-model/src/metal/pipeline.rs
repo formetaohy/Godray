@@ -22,10 +22,172 @@ fn get_option_object(reader: &mut Reader<'_>) -> Result<Option<ObjectId>> {
     })
 }
 
+pub const PIXEL_FORMAT_UNSPECIALIZED: u32 = 263;
+pub const BLEND_STATE_DISABLED: u32 = 0;
+pub const BLEND_STATE_ENABLED: u32 = 1;
+pub const BLEND_STATE_UNSPECIALIZED: u32 = 2;
+pub const BLEND_FACTOR_UNSPECIALIZED: u32 = 19;
+pub const BLEND_OPERATION_UNSPECIALIZED: u32 = 5;
+pub const WRITE_MASK_UNSPECIALIZED: u64 = 0x10;
+
+fn put_option_u64(writer: &mut Writer, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            writer.bool(true);
+            writer.u64(value);
+        }
+        None => writer.bool(false),
+    }
+}
+
+fn get_option_u64(reader: &mut Reader<'_>) -> Result<Option<u64>> {
+    Ok(if reader.bool()? {
+        Some(reader.u64()?)
+    } else {
+        None
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColorAttachmentSpecialization {
+    pub pixel_format: Option<u32>,
+    pub blending_state: Option<u32>,
+    pub source_rgb_blend_factor: Option<u32>,
+    pub destination_rgb_blend_factor: Option<u32>,
+    pub rgb_blend_operation: Option<u32>,
+    pub source_alpha_blend_factor: Option<u32>,
+    pub destination_alpha_blend_factor: Option<u32>,
+    pub alpha_blend_operation: Option<u32>,
+    pub write_mask: Option<u64>,
+}
+
+impl ColorAttachmentSpecialization {
+    pub fn is_empty(&self) -> bool {
+        self.pixel_format.is_none()
+            && self.blending_state.is_none()
+            && self.source_rgb_blend_factor.is_none()
+            && self.destination_rgb_blend_factor.is_none()
+            && self.rgb_blend_operation.is_none()
+            && self.source_alpha_blend_factor.is_none()
+            && self.destination_alpha_blend_factor.is_none()
+            && self.alpha_blend_operation.is_none()
+            && self.write_mask.is_none()
+    }
+
+    pub fn apply(&self, attachment: &mut ColorAttachmentDesc) {
+        if let Some(value) = self.pixel_format {
+            attachment.pixel_format = value;
+        }
+        if let Some(value) = self.blending_state {
+            attachment.blending_state = value;
+        }
+        if let Some(value) = self.source_rgb_blend_factor {
+            attachment.source_rgb_blend_factor = value;
+        }
+        if let Some(value) = self.destination_rgb_blend_factor {
+            attachment.destination_rgb_blend_factor = value;
+        }
+        if let Some(value) = self.rgb_blend_operation {
+            attachment.rgb_blend_operation = value;
+        }
+        if let Some(value) = self.source_alpha_blend_factor {
+            attachment.source_alpha_blend_factor = value;
+        }
+        if let Some(value) = self.destination_alpha_blend_factor {
+            attachment.destination_alpha_blend_factor = value;
+        }
+        if let Some(value) = self.alpha_blend_operation {
+            attachment.alpha_blend_operation = value;
+        }
+        if let Some(value) = self.write_mask {
+            attachment.write_mask = value;
+        }
+    }
+
+    fn encode(&self, writer: &mut Writer) {
+        put_option_u32(writer, self.pixel_format);
+        put_option_u32(writer, self.blending_state);
+        put_option_u32(writer, self.source_rgb_blend_factor);
+        put_option_u32(writer, self.destination_rgb_blend_factor);
+        put_option_u32(writer, self.rgb_blend_operation);
+        put_option_u32(writer, self.source_alpha_blend_factor);
+        put_option_u32(writer, self.destination_alpha_blend_factor);
+        put_option_u32(writer, self.alpha_blend_operation);
+        put_option_u64(writer, self.write_mask);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            pixel_format: get_option_u32(reader)?,
+            blending_state: get_option_u32(reader)?,
+            source_rgb_blend_factor: get_option_u32(reader)?,
+            destination_rgb_blend_factor: get_option_u32(reader)?,
+            rgb_blend_operation: get_option_u32(reader)?,
+            source_alpha_blend_factor: get_option_u32(reader)?,
+            destination_alpha_blend_factor: get_option_u32(reader)?,
+            alpha_blend_operation: get_option_u32(reader)?,
+            write_mask: get_option_u64(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderPipelineSpecialization {
+    pub base: ObjectId,
+    pub color_attachments: Vec<Option<ColorAttachmentSpecialization>>,
+}
+
+impl RenderPipelineSpecialization {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.base.raw());
+        writer.count(self.color_attachments.len())?;
+        for attachment in &self.color_attachments {
+            match attachment {
+                Some(attachment) => {
+                    writer.bool(true);
+                    attachment.encode(writer);
+                }
+                None => writer.bool(false),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let base = ObjectId::from_raw(reader.u32()?);
+        let count = reader.count()?;
+        let mut color_attachments = Vec::with_capacity(count.min(1 << 10));
+        for _ in 0..count {
+            color_attachments.push(if reader.bool()? {
+                Some(ColorAttachmentSpecialization::decode(reader)?)
+            } else {
+                None
+            });
+        }
+        Ok(Self {
+            base,
+            color_attachments,
+        })
+    }
+}
+
+fn apply_attachment_specializations(
+    attachments: &mut [Option<ColorAttachmentDesc>],
+    specializations: &[Option<ColorAttachmentSpecialization>],
+) {
+    for (index, override_attachment) in specializations.iter().enumerate() {
+        if let Some(override_attachment) = override_attachment
+            && let Some(Some(attachment)) = attachments.get_mut(index)
+        {
+            override_attachment.apply(attachment);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorAttachmentDesc {
     pub pixel_format: u32,
-    pub blending_enabled: bool,
+    pub blending_state: u32,
     pub source_rgb_blend_factor: u32,
     pub destination_rgb_blend_factor: u32,
     pub rgb_blend_operation: u32,
@@ -38,7 +200,7 @@ pub struct ColorAttachmentDesc {
 impl ColorAttachmentDesc {
     fn encode(&self, writer: &mut Writer) {
         writer.u32(self.pixel_format);
-        writer.bool(self.blending_enabled);
+        writer.u32(self.blending_state);
         writer.u32(self.source_rgb_blend_factor);
         writer.u32(self.destination_rgb_blend_factor);
         writer.u32(self.rgb_blend_operation);
@@ -51,7 +213,7 @@ impl ColorAttachmentDesc {
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             pixel_format: reader.u32()?,
-            blending_enabled: reader.bool()?,
+            blending_state: reader.u32()?,
             source_rgb_blend_factor: reader.u32()?,
             destination_rgb_blend_factor: reader.u32()?,
             rgb_blend_operation: reader.u32()?,
@@ -445,6 +607,32 @@ pub enum RenderPipelineDesc {
 }
 
 impl RenderPipelineDesc {
+    pub fn apply_specialization(&mut self, specialization: &RenderPipelineSpecialization) {
+        match self {
+            Self::Vertex(pipeline) => apply_attachment_specializations(
+                &mut pipeline.color_attachments,
+                &specialization.color_attachments,
+            ),
+            Self::Mesh(pipeline) => apply_attachment_specializations(
+                &mut pipeline.color_attachments,
+                &specialization.color_attachments,
+            ),
+            Self::Tile(pipeline) => {
+                for (index, override_attachment) in
+                    specialization.color_attachments.iter().enumerate()
+                {
+                    if let Some(format) = override_attachment
+                        .as_ref()
+                        .and_then(|attachment| attachment.pixel_format)
+                        && let Some(slot) = pipeline.color_attachments.get_mut(index)
+                    {
+                        *slot = Some(format);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
             Self::Vertex(desc) => {
@@ -613,33 +801,30 @@ impl SamplerDesc {
 pub struct StageLinkingDesc {
     pub max_call_stack_depth: u64,
     pub binary_functions: Vec<ObjectId>,
+    pub preloaded_libraries: Vec<ObjectId>,
 }
 
 impl StageLinkingDesc {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.max_call_stack_depth);
-        writer.count(self.binary_functions.len())?;
-        for function in &self.binary_functions {
-            writer.u32(function.raw());
-        }
+        encode_objects(writer, &self.binary_functions)?;
+        encode_objects(writer, &self.preloaded_libraries)?;
         Ok(())
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let max_call_stack_depth = reader.u64()?;
-        let count = reader.count()?;
-        let mut binary_functions = Vec::with_capacity(count.min(1 << 16));
-        for _ in 0..count {
-            binary_functions.push(ObjectId::from_raw(reader.u32()?));
-        }
+        let binary_functions = decode_objects(reader)?;
+        let preloaded_libraries = decode_objects(reader)?;
         Ok(Self {
             max_call_stack_depth,
             binary_functions,
+            preloaded_libraries,
         })
     }
 }
 
-fn encode_option_stage(writer: &mut Writer, stage: &Option<StageLinkingDesc>) -> Result<()> {
+fn encode_option_stage(writer: &mut Writer, stage: &Option<Box<StageLinkingDesc>>) -> Result<()> {
     match stage {
         Some(stage) => {
             writer.bool(true);
@@ -650,9 +835,9 @@ fn encode_option_stage(writer: &mut Writer, stage: &Option<StageLinkingDesc>) ->
     Ok(())
 }
 
-fn decode_option_stage(reader: &mut Reader<'_>) -> Result<Option<StageLinkingDesc>> {
+fn decode_option_stage(reader: &mut Reader<'_>) -> Result<Option<Box<StageLinkingDesc>>> {
     Ok(if reader.bool()? {
-        Some(StageLinkingDesc::decode(reader)?)
+        Some(Box::new(StageLinkingDesc::decode(reader)?))
     } else {
         None
     })
@@ -753,11 +938,11 @@ pub struct RenderBinaryAdditions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineLinkingDesc {
     DynamicRender {
-        vertex: Option<StageLinkingDesc>,
-        fragment: Option<StageLinkingDesc>,
-        tile: Option<StageLinkingDesc>,
-        object: Option<StageLinkingDesc>,
-        mesh: Option<StageLinkingDesc>,
+        vertex: Option<Box<StageLinkingDesc>>,
+        fragment: Option<Box<StageLinkingDesc>>,
+        tile: Option<Box<StageLinkingDesc>>,
+        object: Option<Box<StageLinkingDesc>>,
+        mesh: Option<Box<StageLinkingDesc>>,
         vertex_static: Option<Box<StageStaticLinking>>,
         fragment_static: Option<Box<StageStaticLinking>>,
         tile_static: Option<Box<StageStaticLinking>>,
@@ -770,7 +955,7 @@ pub enum PipelineLinkingDesc {
         support_binary_linking: bool,
     },
     DynamicCompute {
-        stage: Option<StageLinkingDesc>,
+        stage: Option<Box<StageLinkingDesc>>,
         static_linking: Option<Box<StageStaticLinking>>,
         support_binary_linking: bool,
         thread_group_size_is_multiple_of_thread_execution_width: bool,

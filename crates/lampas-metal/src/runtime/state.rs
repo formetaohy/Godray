@@ -30,6 +30,7 @@ pub enum ObjectKind {
     IndirectCommandBuffer,
     AccelerationStructure,
     Library,
+    DynamicLibrary,
     Function,
     BinaryFunction,
     RenderPipeline,
@@ -132,6 +133,7 @@ pub struct Capturer {
     pub functions: BTreeMap<ObjectId, md::Function>,
     pub function_constants: BTreeMap<usize, Vec<md::FunctionConstant>>,
     pub pipeline_linking_registered: BTreeSet<ObjectId>,
+    pub pipeline_specialization_registered: BTreeSet<ObjectId>,
     pub mtl4_bindings: BTreeMap<usize, Mtl4EncoderBindings>,
     pub snapshot_queue: usize,
 }
@@ -194,6 +196,7 @@ impl Capturer {
             functions: BTreeMap::new(),
             function_constants: BTreeMap::new(),
             pipeline_linking_registered: BTreeSet::new(),
+            pipeline_specialization_registered: BTreeSet::new(),
             mtl4_bindings: BTreeMap::new(),
             snapshot_queue: 0,
         }))

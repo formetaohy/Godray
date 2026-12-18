@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+﻿use lampas_core::ObjectId;
 use lampas_format::Verification;
 use lampas_metal::file;
 use lampas_model::ContentStage;
@@ -51,6 +51,9 @@ fn write_capture(path: &std::path::Path) {
             library: md::Library {
                 source: false,
                 data: metallib,
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -211,6 +214,9 @@ fn metallib_without_reflection_reports_an_issue() {
             library: md::Library {
                 source: false,
                 data: metallib,
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {

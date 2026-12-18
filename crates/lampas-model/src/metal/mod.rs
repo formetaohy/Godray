@@ -28,17 +28,21 @@ pub use indirect::{
     PatchDrawArguments,
 };
 pub use pipeline::{
-    ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, FunctionGroup, MeshPipelineDesc,
-    PipelineLinkingDesc, RenderBinaryAdditions, RenderPipelineDesc, SamplerDesc, StageLinkingDesc,
+    BLEND_FACTOR_UNSPECIALIZED, BLEND_OPERATION_UNSPECIALIZED, BLEND_STATE_DISABLED,
+    BLEND_STATE_ENABLED, BLEND_STATE_UNSPECIALIZED, ColorAttachmentDesc,
+    ColorAttachmentSpecialization, ComputePipelineDesc, DepthStencilDesc, FunctionGroup,
+    MeshPipelineDesc, PIXEL_FORMAT_UNSPECIALIZED, PipelineLinkingDesc, RenderBinaryAdditions,
+    RenderPipelineDesc, RenderPipelineSpecialization, SamplerDesc, StageLinkingDesc,
     StageStaticLinking, StencilDesc, TessellationDesc, TilePipelineDesc, VertexAttributeDesc,
-    VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc,
+    VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc, WRITE_MASK_UNSPECIALIZED,
 };
 pub use resource::{
-    ArgumentTableDesc, BinaryFunction, BufferDesc, Function, FunctionAttribute, FunctionConstant,
-    FunctionConstantLocation, FunctionDescriptor, FunctionGraph, FunctionNode,
-    FunctionNodeArgument, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
-    INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, Library, ResourceDesc,
-    ResourceKind, TextureDesc, function_constant_data_size,
+    ArgumentTableDesc, BinaryFunction, BufferDesc, DynamicLibrary, DynamicLibrarySource, Function,
+    FunctionAttribute, FunctionConstant, FunctionConstantLocation, FunctionDescriptor,
+    FunctionGraph, FunctionNode, FunctionNodeArgument, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
+    INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC,
+    LIBRARY_TYPE_EXECUTABLE, Library, ResourceDesc, ResourceKind, TextureDesc,
+    function_constant_data_size,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +137,10 @@ pub enum Record {
         id: ObjectId,
         library: Library,
     },
+    DynamicLibrary {
+        id: ObjectId,
+        library: DynamicLibrary,
+    },
     Function {
         id: ObjectId,
         function: Function,
@@ -148,6 +156,10 @@ pub enum Record {
     PipelineLinking {
         pipeline: ObjectId,
         linking: PipelineLinkingDesc,
+    },
+    PipelineSpecialization {
+        pipeline: ObjectId,
+        specialization: RenderPipelineSpecialization,
     },
     RenderPipeline {
         id: ObjectId,
@@ -220,10 +232,12 @@ impl Record {
             Self::Resource { .. } => ids::METAL_RESOURCE,
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::Library { .. } => ids::METAL_LIBRARY,
+            Self::DynamicLibrary { .. } => ids::METAL_DYNAMIC_LIBRARY,
             Self::Function { .. } => ids::METAL_FUNCTION,
             Self::FunctionDescriptor { .. } => ids::METAL_FUNCTION_DESCRIPTOR,
             Self::BinaryFunction { .. } => ids::METAL_BINARY_FUNCTION,
             Self::PipelineLinking { .. } => ids::METAL_PIPELINE_LINKING,
+            Self::PipelineSpecialization { .. } => ids::METAL_PIPELINE_SPECIALIZATION,
             Self::RenderPipeline { .. } => ids::METAL_RENDER_PIPELINE,
             Self::ComputePipeline { .. } => ids::METAL_COMPUTE_PIPELINE,
             Self::DepthStencilState { .. } => ids::METAL_DEPTH_STENCIL,
@@ -277,6 +291,10 @@ impl Record {
                 writer.u32(id.raw());
                 library.encode(&mut writer)?;
             }
+            Self::DynamicLibrary { id, library } => {
+                writer.u32(id.raw());
+                library.encode(&mut writer)?;
+            }
             Self::Function { id, function } => {
                 writer.u32(id.raw());
                 function.encode(&mut writer)?;
@@ -292,6 +310,13 @@ impl Record {
             Self::PipelineLinking { pipeline, linking } => {
                 writer.u32(pipeline.raw());
                 linking.encode(&mut writer)?;
+            }
+            Self::PipelineSpecialization {
+                pipeline,
+                specialization,
+            } => {
+                writer.u32(pipeline.raw());
+                specialization.encode(&mut writer)?;
             }
             Self::RenderPipeline { id, pipeline } => {
                 writer.u32(id.raw());
@@ -396,6 +421,11 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 library: Library::decode(&mut reader)?,
             }
+        } else if id == ids::METAL_DYNAMIC_LIBRARY {
+            Self::DynamicLibrary {
+                id: ObjectId::from_raw(reader.u32()?),
+                library: DynamicLibrary::decode(&mut reader)?,
+            }
         } else if id == ids::METAL_FUNCTION {
             Self::Function {
                 id: ObjectId::from_raw(reader.u32()?),
@@ -415,6 +445,11 @@ impl Record {
             Self::PipelineLinking {
                 pipeline: ObjectId::from_raw(reader.u32()?),
                 linking: PipelineLinkingDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_PIPELINE_SPECIALIZATION {
+            Self::PipelineSpecialization {
+                pipeline: ObjectId::from_raw(reader.u32()?),
+                specialization: RenderPipelineSpecialization::decode(&mut reader)?,
             }
         } else if id == ids::METAL_RENDER_PIPELINE {
             Self::RenderPipeline {

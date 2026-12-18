@@ -31,18 +31,19 @@ use objc2_metal::{
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLAccelerationStructureUsage,
     MTLAttributeFormat, MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer,
     MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCounterErrorValue, MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor,
-    MTLCounterSamplingPoint, MTLCounterSet, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType,
-    MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction,
+    MTLCommandQueue, MTLCompareFunction, MTLCompileOptions, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCounterErrorValue, MTLCounterSampleBuffer,
+    MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint, MTLCounterSet,
+    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLFunction,
     MTLFunctionConstantValues, MTLFunctionStitchingAttributeAlwaysInline,
     MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
     MTLIndexType, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectCommandType, MTLIndirectComputeCommand,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLIndirectRenderCommand,
-    MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLLoadAction, MTLMatrixLayout,
-    MTLMeshRenderPipelineDescriptor, MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin,
-    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
+    MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLLibraryType, MTLLoadAction,
+    MTLMatrixLayout, MTLMeshRenderPipelineDescriptor, MTLMotionBorderMode, MTLMotionKeyframeData,
+    MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
     MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
@@ -1043,6 +1044,7 @@ struct Replay {
     acceleration_structures:
         BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLAccelerationStructure>>>,
     libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLLibrary>>>,
+    dynamic_libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDynamicLibrary>>>,
     functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunction>>>,
     binary_functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTL4BinaryFunction>>>,
     mtl4_compiler: Option<Retained<ProtocolObject<dyn MTL4Compiler>>>,
@@ -1074,6 +1076,7 @@ impl Replay {
             indirect_buffers: BTreeMap::new(),
             acceleration_structures: BTreeMap::new(),
             libraries: BTreeMap::new(),
+            dynamic_libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
             binary_functions: BTreeMap::new(),
             mtl4_compiler: None,
@@ -1088,36 +1091,13 @@ impl Replay {
             traced_indirect: RefCell::new(None),
             patched_buffers: RefCell::new(Vec::new()),
         };
-        let device = replay.device.clone();
-        for (&id, library) in &capture.libraries {
-            let created = if library.source {
-                let source = std::str::from_utf8(&library.data)
-                    .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
-                let source = NSString::from_str(source);
-                device
-                    .newLibraryWithSource_options_error(&source, None)
-                    .map_err(|error| {
-                        metal(format!(
-                            "Metal shader compilation failed: {}",
-                            ns_error(&error)
-                        ))
-                    })?
-            } else {
-                let path = temp_path();
-                std::fs::write(&path, &library.data)?;
-                let path_text = path
-                    .to_str()
-                    .ok_or_else(|| metal("Metal library temporary path is not UTF-8"))?;
-                let path_ns = NSString::from_str(path_text);
-                let url = NSURL::fileURLWithPath(&path_ns);
-                let result = device.newLibraryWithURL_error(&url);
-                let _ = std::fs::remove_file(&path);
-                result.map_err(|error| {
-                    metal(format!("Metal library load failed: {}", ns_error(&error)))
-                })?
-            };
-            replay.libraries.insert(id, created);
+        for &id in capture.libraries.keys() {
+            replay.create_library(capture, id)?;
         }
+        for &id in capture.dynamic_libraries.keys() {
+            replay.create_dynamic_library(capture, id)?;
+        }
+        let device = replay.device.clone();
         for (&id, function) in &capture.functions {
             if capture.function_descriptors.contains_key(&id) {
                 continue;
@@ -1135,7 +1115,10 @@ impl Replay {
             })?;
             replay.functions.insert(id, created);
         }
-        if !capture.binary_functions.is_empty() || !capture.pipeline_linking.is_empty() {
+        if !capture.binary_functions.is_empty()
+            || !capture.pipeline_linking.is_empty()
+            || !capture.pipeline_specializations.is_empty()
+        {
             let compiler_selector = objc2::sel!(newCompilerWithDescriptor:error:);
             if !super::metadata::has_selector(
                 raw_pointer(&*device),
@@ -1234,6 +1217,9 @@ impl Replay {
             }
         }
         for (&id, pipeline) in &capture.render_pipelines {
+            if capture.pipeline_specializations.contains_key(&id) {
+                continue;
+            }
             if matches!(
                 capture.pipeline_linking.get(&id),
                 Some(md::PipelineLinkingDesc::DerivedRender { .. })
@@ -1352,6 +1338,10 @@ impl Replay {
             }
             compute_pending = next;
         }
+        for (&id, specialization) in &capture.pipeline_specializations {
+            let created = replay.create_specialized_render_pipeline(capture, id, specialization)?;
+            replay.render_pipelines.insert(id, created);
+        }
         for (&id, desc) in &capture.depth_stencil_states {
             let descriptor = MTLDepthStencilDescriptor::new();
             descriptor
@@ -1397,6 +1387,143 @@ impl Replay {
             replay.samplers.insert(id, created);
         }
         Ok(replay)
+    }
+
+    fn create_library(&mut self, capture: &file::Capture, id: ObjectId) -> Result<(), file::Error> {
+        if self.libraries.contains_key(&id) {
+            return Ok(());
+        }
+        let library = capture.libraries.get(&id).ok_or_else(|| {
+            metal(format!(
+                "Metal replay references missing library {}",
+                id.raw()
+            ))
+        })?;
+        let device = self.device.clone();
+        let created = if library.source {
+            let options = if library.library_type != md::LIBRARY_TYPE_EXECUTABLE
+                || library.install_name.is_some()
+                || !library.dynamic_libraries.is_empty()
+            {
+                let options = MTLCompileOptions::new();
+                options.setLibraryType(MTLLibraryType(library.library_type as isize));
+                if let Some(name) = &library.install_name {
+                    let name = NSString::from_str(name);
+                    options.setInstallName(Some(&name));
+                }
+                if !library.dynamic_libraries.is_empty() {
+                    let mut dependencies = Vec::with_capacity(library.dynamic_libraries.len());
+                    for &dependency in &library.dynamic_libraries {
+                        self.create_dynamic_library(capture, dependency)?;
+                        dependencies.push(
+                            self.dynamic_libraries
+                                .get(&dependency)
+                                .ok_or_else(|| {
+                                    metal(format!(
+                                        "Metal replay references missing dynamic library {}",
+                                        dependency.raw()
+                                    ))
+                                })?
+                                .clone(),
+                        );
+                    }
+                    let array = NSArray::from_retained_slice(&dependencies);
+                    options.setLibraries(Some(&array));
+                }
+                Some(options)
+            } else {
+                None
+            };
+            let source = std::str::from_utf8(&library.data)
+                .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
+            let source = NSString::from_str(source);
+            device
+                .newLibraryWithSource_options_error(&source, options.as_deref())
+                .map_err(|error| {
+                    metal(format!(
+                        "Metal shader compilation failed for library {}: {}",
+                        id.raw(),
+                        ns_error(&error)
+                    ))
+                })?
+        } else {
+            let path = temp_path();
+            std::fs::write(&path, &library.data)?;
+            let path_text = path
+                .to_str()
+                .ok_or_else(|| metal("Metal library temporary path is not UTF-8"))?;
+            let path_ns = NSString::from_str(path_text);
+            let url = NSURL::fileURLWithPath(&path_ns);
+            let result = device.newLibraryWithURL_error(&url);
+            let _ = std::fs::remove_file(&path);
+            result.map_err(|error| {
+                metal(format!(
+                    "Metal library load failed for library {}: {}",
+                    id.raw(),
+                    ns_error(&error)
+                ))
+            })?
+        };
+        self.libraries.insert(id, created);
+        Ok(())
+    }
+
+    fn create_dynamic_library(
+        &mut self,
+        capture: &file::Capture,
+        id: ObjectId,
+    ) -> Result<(), file::Error> {
+        if self.dynamic_libraries.contains_key(&id) {
+            return Ok(());
+        }
+        let dynamic = capture.dynamic_libraries.get(&id).ok_or_else(|| {
+            metal(format!(
+                "Metal replay references missing dynamic library {}",
+                id.raw()
+            ))
+        })?;
+        let device = self.device.clone();
+        let created = match &dynamic.source {
+            md::DynamicLibrarySource::Library(library) => {
+                self.create_library(capture, *library)?;
+                let library = self.libraries.get(library).ok_or_else(|| {
+                    metal(format!(
+                        "Metal dynamic library {} references missing library {}",
+                        id.raw(),
+                        library.raw()
+                    ))
+                })?;
+                device.newDynamicLibrary_error(library).map_err(|error| {
+                    metal(format!(
+                        "Metal dynamic library {} ({}) could not be recreated: {}",
+                        id.raw(),
+                        dynamic.install_name,
+                        ns_error(&error)
+                    ))
+                })?
+            }
+            md::DynamicLibrarySource::Binary(data) => {
+                let path = temp_path();
+                std::fs::write(&path, data)?;
+                let path_text = path
+                    .to_str()
+                    .ok_or_else(|| metal("Metal dynamic library temporary path is not UTF-8"))?;
+                let path_ns = NSString::from_str(path_text);
+                let url = NSURL::fileURLWithPath(&path_ns);
+                let result = device.newDynamicLibraryWithURL_error(&url);
+                let _ = std::fs::remove_file(&path);
+                result.map_err(|error| {
+                    metal(format!(
+                        "Metal dynamic library {} ({}) could not be loaded: {}",
+                        id.raw(),
+                        dynamic.install_name,
+                        ns_error(&error)
+                    ))
+                })?
+            }
+        };
+        self.dynamic_libraries.insert(id, created);
+        Ok(())
     }
 
     fn lookup_function(
@@ -1711,6 +1838,24 @@ impl Replay {
             let functions = self.binary_function_array(&stage.binary_functions)?;
             descriptor.setBinaryLinkedFunctions(Some(&functions));
         }
+        if !stage.preloaded_libraries.is_empty() {
+            let mut libraries = Vec::with_capacity(stage.preloaded_libraries.len());
+            for library in &stage.preloaded_libraries {
+                libraries.push(
+                    self.dynamic_libraries
+                        .get(library)
+                        .ok_or_else(|| {
+                            metal(format!(
+                                "Metal replay has no dynamic library {}",
+                                library.raw()
+                            ))
+                        })?
+                        .clone(),
+                );
+            }
+            let libraries = NSArray::from_retained_slice(&libraries);
+            descriptor.setPreloadedLibraries(&libraries);
+        }
         Ok(())
     }
 
@@ -1730,11 +1875,8 @@ impl Replay {
             };
             let descriptor_attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
             descriptor_attachment.setPixelFormat(MTLPixelFormat(attachment.pixel_format as usize));
-            descriptor_attachment.setBlendingState(if attachment.blending_enabled {
-                MTL4BlendState::Enabled
-            } else {
-                MTL4BlendState::Disabled
-            });
+            descriptor_attachment
+                .setBlendingState(MTL4BlendState(attachment.blending_state as isize));
             descriptor_attachment.setSourceRGBBlendFactor(MTLBlendFactor(
                 attachment.source_rgb_blend_factor as usize,
             ));
@@ -2139,6 +2281,119 @@ impl Replay {
             })
     }
 
+    fn apply_mtl4_color_specializations(
+        attachments: &objc2_metal::MTL4RenderPipelineColorAttachmentDescriptorArray,
+        specializations: &[Option<md::ColorAttachmentSpecialization>],
+    ) {
+        for (index, specialization) in specializations.iter().enumerate() {
+            let Some(specialization) = specialization else {
+                continue;
+            };
+            if specialization.is_empty() {
+                continue;
+            }
+            let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+            if let Some(value) = specialization.pixel_format {
+                attachment.setPixelFormat(MTLPixelFormat(value as usize));
+            }
+            if let Some(value) = specialization.blending_state {
+                attachment.setBlendingState(MTL4BlendState(value as isize));
+            }
+            if let Some(value) = specialization.source_rgb_blend_factor {
+                attachment.setSourceRGBBlendFactor(MTLBlendFactor(value as usize));
+            }
+            if let Some(value) = specialization.destination_rgb_blend_factor {
+                attachment.setDestinationRGBBlendFactor(MTLBlendFactor(value as usize));
+            }
+            if let Some(value) = specialization.rgb_blend_operation {
+                attachment.setRgbBlendOperation(MTLBlendOperation(value as usize));
+            }
+            if let Some(value) = specialization.source_alpha_blend_factor {
+                attachment.setSourceAlphaBlendFactor(MTLBlendFactor(value as usize));
+            }
+            if let Some(value) = specialization.destination_alpha_blend_factor {
+                attachment.setDestinationAlphaBlendFactor(MTLBlendFactor(value as usize));
+            }
+            if let Some(value) = specialization.alpha_blend_operation {
+                attachment.setAlphaBlendOperation(MTLBlendOperation(value as usize));
+            }
+            if let Some(value) = specialization.write_mask {
+                attachment.setWriteMask(MTLColorWriteMask(value as usize));
+            }
+        }
+    }
+
+    fn create_specialized_render_pipeline(
+        &self,
+        capture: &file::Capture,
+        id: ObjectId,
+        specialization: &md::RenderPipelineSpecialization,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, file::Error> {
+        let base_desc = capture
+            .render_pipelines
+            .get(&specialization.base)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal specialized render pipeline {} references missing base pipeline {}",
+                    id.raw(),
+                    specialization.base.raw()
+                ))
+            })?;
+        let base_pipeline = self.render_pipelines.get(&specialization.base).ok_or_else(|| {
+            metal(format!(
+                "Metal specialized render pipeline {} references missing replayed base pipeline {}",
+                id.raw(),
+                specialization.base.raw()
+            ))
+        })?;
+        let template = base_pipeline.newRenderPipelineDescriptorForSpecialization();
+        let descriptor = raw_pointer(&*template);
+        match base_desc {
+            md::RenderPipelineDesc::Vertex(_) => {
+                let template = unsafe { &*(descriptor as *const MTL4RenderPipelineDescriptor) };
+                Self::apply_mtl4_color_specializations(
+                    &template.colorAttachments(),
+                    &specialization.color_attachments,
+                );
+            }
+            md::RenderPipelineDesc::Mesh(_) => {
+                let template = unsafe { &*(descriptor as *const MTL4MeshRenderPipelineDescriptor) };
+                Self::apply_mtl4_color_specializations(
+                    &template.colorAttachments(),
+                    &specialization.color_attachments,
+                );
+            }
+            md::RenderPipelineDesc::Tile(_) => {
+                let template = unsafe { &*(descriptor as *const MTL4TileRenderPipelineDescriptor) };
+                let attachments = template.colorAttachments();
+                for (index, override_attachment) in
+                    specialization.color_attachments.iter().enumerate()
+                {
+                    if let Some(format) = override_attachment
+                        .as_ref()
+                        .and_then(|attachment| attachment.pixel_format)
+                    {
+                        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+                        attachment.setPixelFormat(MTLPixelFormat(format as usize));
+                    }
+                }
+            }
+        }
+        let compiler = self.mtl4_compiler()?;
+        compiler
+            .newRenderPipelineStateBySpecializationWithDescriptor_pipeline_error(
+                &template,
+                base_pipeline,
+            )
+            .map_err(|error| {
+                metal(format!(
+                    "Metal specialized render pipeline {} could not be recreated: {}",
+                    id.raw(),
+                    ns_error(&error)
+                ))
+            })
+    }
+
     fn create_derived_compute_pipeline(
         &self,
         id: ObjectId,
@@ -2249,7 +2504,8 @@ impl Replay {
                 let descriptor_attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
                 descriptor_attachment
                     .setPixelFormat(MTLPixelFormat(attachment.pixel_format as usize));
-                descriptor_attachment.setBlendingEnabled(attachment.blending_enabled);
+                descriptor_attachment
+                    .setBlendingEnabled(attachment.blending_state == md::BLEND_STATE_ENABLED);
                 descriptor_attachment.setSourceRGBBlendFactor(MTLBlendFactor(
                     attachment.source_rgb_blend_factor as usize,
                 ));

@@ -12,7 +12,7 @@ use objc2_metal::{
     MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTL4AccelerationStructureMotionTriangleGeometryDescriptor,
     MTL4AccelerationStructureTriangleGeometryDescriptor, MTL4ArgumentTableDescriptor,
-    MTL4BinaryFunction, MTL4BinaryFunctionDescriptor, MTL4BlendState, MTL4BufferRange,
+    MTL4BinaryFunction, MTL4BinaryFunctionDescriptor, MTL4BufferRange,
     MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState,
     MTL4IndirectInstanceAccelerationStructureDescriptor,
     MTL4InstanceAccelerationStructureDescriptor, MTL4LibraryDescriptor,
@@ -25,18 +25,18 @@ use objc2_metal::{
     MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor,
-    MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
-    MTLDevice, MTLFunction, MTLFunctionStitchingAttributeAlwaysInline,
-    MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
-    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
-    MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
-    MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
-    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
-    MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor,
-    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
-    MTLResourceID, MTLSamplerDescriptor, MTLSamplerState, MTLStencilDescriptor, MTLTexture,
-    MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
-    MTLVertexDescriptor,
+    MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLCompileOptions,
+    MTLDepthStencilDescriptor, MTLDevice, MTLDynamicLibrary, MTLFunction,
+    MTLFunctionStitchingAttributeAlwaysInline, MTLFunctionStitchingFunctionNode,
+    MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode, MTLIndirectCommandBuffer,
+    MTLIndirectCommandBufferDescriptor, MTLIndirectInstanceAccelerationStructureDescriptor,
+    MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLMeshRenderPipelineDescriptor,
+    MTLPrimitiveAccelerationStructureDescriptor, MTLRenderPassColorAttachmentDescriptor,
+    MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
+    MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
+    MTLRenderPipelineDescriptor, MTLResource, MTLResourceID, MTLSamplerDescriptor, MTLSamplerState,
+    MTLStencilDescriptor, MTLTexture, MTLTileRenderPipelineColorAttachmentDescriptorArray,
+    MTLTileRenderPipelineDescriptor, MTLVertexDescriptor,
 };
 
 use super::hook;
@@ -1297,23 +1297,106 @@ pub fn mtl4_acceleration_structure_descriptor(
     None
 }
 
+pub struct LibraryCapture {
+    pub data: Vec<u8>,
+    pub dynamic_libraries: Vec<ObjectId>,
+}
+
 pub fn register_library(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
     source: bool,
     data: Vec<u8>,
+    dynamic_libraries: Vec<ObjectId>,
 ) -> ObjectId {
     let raw = pointer as usize;
     if let Some(id) = capturer.lookup(raw, ObjectKind::Library) {
         return id;
     }
+    let library = unsafe { &*(pointer as *const ProtocolObject<dyn MTLLibrary>) };
+    let library_type = library.r#type().0 as u32;
+    let install_name = library.installName().map(|name| name.to_string());
     let id = capturer.register_object(raw, ObjectKind::Library);
     retain(capturer, pointer);
     capturer.record(md::Record::Library {
         id,
-        library: md::Library { source, data },
+        library: md::Library {
+            source,
+            data,
+            library_type,
+            install_name,
+            dynamic_libraries,
+        },
     });
     id
+}
+
+pub fn register_dynamic_library(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    source: md::DynamicLibrarySource,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::DynamicLibrary) {
+        return id;
+    }
+    let dynamic = unsafe { &*(pointer as *const ProtocolObject<dyn MTLDynamicLibrary>) };
+    let install_name = dynamic.installName().to_string();
+    let id = capturer.register_object(raw, ObjectKind::DynamicLibrary);
+    retain(capturer, pointer);
+    capturer.record(md::Record::DynamicLibrary {
+        id,
+        library: md::DynamicLibrary {
+            install_name,
+            source,
+        },
+    });
+    id
+}
+
+pub fn compile_options_libraries(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<Vec<ObjectId>, String> {
+    if pointer.is_null() {
+        return Ok(Vec::new());
+    }
+    let options = unsafe { &*(pointer as *const MTLCompileOptions) };
+    let Some(libraries) = options.libraries() else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::with_capacity(libraries.count());
+    for index in 0..libraries.count() {
+        let library = libraries.objectAtIndex(index);
+        let pointer = raw_pointer(&*library);
+        let id = capturer
+            .lookup(pointer as usize, ObjectKind::DynamicLibrary)
+            .ok_or_else(|| {
+                format!(
+                    "Metal library compile options depend on uncaptured dynamic library #{index}"
+                )
+            })?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub fn mtl4_library_capture(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<Option<LibraryCapture>, String> {
+    let descriptor = unsafe { &*(pointer as *const MTL4LibraryDescriptor) };
+    let Some(source) = descriptor.source() else {
+        return Ok(None);
+    };
+    let dynamic_libraries = match descriptor.options() {
+        Some(options) => compile_options_libraries(capturer, raw_pointer(&*options))?,
+        None => Vec::new(),
+    };
+    Ok(Some(LibraryCapture {
+        data: source.to_string().into_bytes(),
+        dynamic_libraries,
+    }))
 }
 
 pub fn register_function(
@@ -1369,6 +1452,20 @@ pub fn register_pipeline_linking(
         return;
     }
     capturer.record(md::Record::PipelineLinking { pipeline, linking });
+}
+
+pub fn register_pipeline_specialization(
+    capturer: &mut Capturer,
+    pipeline: ObjectId,
+    specialization: md::RenderPipelineSpecialization,
+) {
+    if !capturer.pipeline_specialization_registered.insert(pipeline) {
+        return;
+    }
+    capturer.record(md::Record::PipelineSpecialization {
+        pipeline,
+        specialization,
+    });
 }
 
 pub fn register_render_pipeline(
@@ -1568,7 +1665,7 @@ fn color_attachments_desc(
         }
         color_attachments.push(Some(md::ColorAttachmentDesc {
             pixel_format,
-            blending_enabled: attachment.isBlendingEnabled(),
+            blending_state: u32::from(attachment.isBlendingEnabled()),
             source_rgb_blend_factor: attachment.sourceRGBBlendFactor().0 as u32,
             destination_rgb_blend_factor: attachment.destinationRGBBlendFactor().0 as u32,
             rgb_blend_operation: attachment.rgbBlendOperation().0 as u32,
@@ -1597,7 +1694,7 @@ fn mtl4_color_attachments_desc(
         }
         color_attachments.push(Some(md::ColorAttachmentDesc {
             pixel_format,
-            blending_enabled: attachment.blendingState() == MTL4BlendState::Enabled,
+            blending_state: attachment.blendingState().0 as u32,
             source_rgb_blend_factor: attachment.sourceRGBBlendFactor().0 as u32,
             destination_rgb_blend_factor: attachment.destinationRGBBlendFactor().0 as u32,
             rgb_blend_operation: attachment.rgbBlendOperation().0 as u32,
@@ -2033,13 +2130,6 @@ pub fn resolve_buffer_address(capturer: &Capturer, address: u64) -> Option<(Obje
     None
 }
 
-pub fn mtl4_library_source(pointer: *mut AnyObject) -> Option<Vec<u8>> {
-    let descriptor = unsafe { &*(pointer as *const MTL4LibraryDescriptor) };
-    descriptor
-        .source()
-        .map(|source| source.to_string().into_bytes())
-}
-
 pub fn has_selector(pointer: *mut AnyObject, _name: &'static str, sel: Sel) -> bool {
     let object = unsafe { &*(pointer as *const AnyObject) };
     object.class().instance_method(sel).is_some()
@@ -2122,28 +2212,41 @@ fn mtl4_stage_linking_desc(
     capturer: &Capturer,
     pointer: *mut AnyObject,
     what: &str,
-) -> Result<Option<md::StageLinkingDesc>, String> {
+) -> Result<Option<Box<md::StageLinkingDesc>>, String> {
     if pointer.is_null() {
         return Ok(None);
     }
     let descriptor = unsafe { &*(pointer as *const MTL4PipelineStageDynamicLinkingDescriptor) };
-    if descriptor.preloadedLibraries().count() != 0 {
-        return Err(format!(
-            "Metal 4 {what} preloaded dynamic libraries are not captured yet"
-        ));
-    }
     let binary_functions = match descriptor.binaryLinkedFunctions() {
         Some(array) => mtl4_binary_function_ids(capturer, &array, what)?,
         None => Vec::new(),
     };
-    let max_call_stack_depth = descriptor.maxCallStackDepth() as u64;
-    if binary_functions.is_empty() && max_call_stack_depth == 0 {
-        return Ok(None);
+    let libraries = descriptor.preloadedLibraries();
+    let mut preloaded_libraries = Vec::with_capacity(libraries.count());
+    for index in 0..libraries.count() {
+        let library = libraries.objectAtIndex(index);
+        let pointer = raw_pointer(&*library);
+        let id = capturer
+            .lookup(pointer as usize, ObjectKind::DynamicLibrary)
+            .ok_or_else(|| {
+                format!("Metal 4 {what} preloaded dynamic library #{index} was not captured")
+            })?;
+        preloaded_libraries.push(id);
     }
-    Ok(Some(md::StageLinkingDesc {
-        max_call_stack_depth,
-        binary_functions,
-    }))
+    let max_call_stack_depth = descriptor.maxCallStackDepth() as u64;
+    let stage = if binary_functions.is_empty()
+        && preloaded_libraries.is_empty()
+        && max_call_stack_depth == 0
+    {
+        None
+    } else {
+        Some(Box::new(md::StageLinkingDesc {
+            max_call_stack_depth,
+            binary_functions,
+            preloaded_libraries,
+        }))
+    };
+    Ok(stage)
 }
 
 fn mtl4_static_linking_desc(
@@ -2464,6 +2567,152 @@ pub fn mtl4_compute_pipeline_capture(
     Ok(ComputePipelineCapture {
         desc: md::ComputePipelineDesc { function },
         linking,
+    })
+}
+
+#[derive(Clone)]
+pub struct PipelineSpecializationCapture {
+    pub desc: md::RenderPipelineDesc,
+    pub specialization: md::RenderPipelineSpecialization,
+}
+
+fn capture_color_attachment_specializations(
+    attachments: &objc2_metal::MTL4RenderPipelineColorAttachmentDescriptorArray,
+    base: &[Option<md::ColorAttachmentDesc>],
+) -> Vec<Option<md::ColorAttachmentSpecialization>> {
+    let mut specializations = Vec::with_capacity(8);
+    for index in 0..8usize {
+        let Some(Some(base_attachment)) = base.get(index) else {
+            specializations.push(None);
+            continue;
+        };
+        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+        let pixel_format = attachment.pixelFormat().0 as u32;
+        let blending_state = attachment.blendingState().0 as u32;
+        let source_rgb_blend_factor = attachment.sourceRGBBlendFactor().0 as u32;
+        let destination_rgb_blend_factor = attachment.destinationRGBBlendFactor().0 as u32;
+        let rgb_blend_operation = attachment.rgbBlendOperation().0 as u32;
+        let source_alpha_blend_factor = attachment.sourceAlphaBlendFactor().0 as u32;
+        let destination_alpha_blend_factor = attachment.destinationAlphaBlendFactor().0 as u32;
+        let alpha_blend_operation = attachment.alphaBlendOperation().0 as u32;
+        let write_mask = attachment.writeMask().0 as u64;
+        let specialization = md::ColorAttachmentSpecialization {
+            pixel_format: (base_attachment.pixel_format == md::PIXEL_FORMAT_UNSPECIALIZED
+                && pixel_format != md::PIXEL_FORMAT_UNSPECIALIZED)
+                .then_some(pixel_format),
+            blending_state: (base_attachment.blending_state == md::BLEND_STATE_UNSPECIALIZED
+                && blending_state != md::BLEND_STATE_UNSPECIALIZED)
+                .then_some(blending_state),
+            source_rgb_blend_factor: (base_attachment.source_rgb_blend_factor
+                == md::BLEND_FACTOR_UNSPECIALIZED
+                && source_rgb_blend_factor != md::BLEND_FACTOR_UNSPECIALIZED)
+                .then_some(source_rgb_blend_factor),
+            destination_rgb_blend_factor: (base_attachment.destination_rgb_blend_factor
+                == md::BLEND_FACTOR_UNSPECIALIZED
+                && destination_rgb_blend_factor != md::BLEND_FACTOR_UNSPECIALIZED)
+                .then_some(destination_rgb_blend_factor),
+            rgb_blend_operation: (base_attachment.rgb_blend_operation
+                == md::BLEND_OPERATION_UNSPECIALIZED
+                && rgb_blend_operation != md::BLEND_OPERATION_UNSPECIALIZED)
+                .then_some(rgb_blend_operation),
+            source_alpha_blend_factor: (base_attachment.source_alpha_blend_factor
+                == md::BLEND_FACTOR_UNSPECIALIZED
+                && source_alpha_blend_factor != md::BLEND_FACTOR_UNSPECIALIZED)
+                .then_some(source_alpha_blend_factor),
+            destination_alpha_blend_factor: (base_attachment.destination_alpha_blend_factor
+                == md::BLEND_FACTOR_UNSPECIALIZED
+                && destination_alpha_blend_factor != md::BLEND_FACTOR_UNSPECIALIZED)
+                .then_some(destination_alpha_blend_factor),
+            alpha_blend_operation: (base_attachment.alpha_blend_operation
+                == md::BLEND_OPERATION_UNSPECIALIZED
+                && alpha_blend_operation != md::BLEND_OPERATION_UNSPECIALIZED)
+                .then_some(alpha_blend_operation),
+            write_mask: (base_attachment.write_mask == md::WRITE_MASK_UNSPECIALIZED
+                && write_mask != md::WRITE_MASK_UNSPECIALIZED)
+                .then_some(write_mask),
+        };
+        specializations.push((!specialization.is_empty()).then_some(specialization));
+    }
+    while specializations.last().is_some_and(Option::is_none) {
+        specializations.pop();
+    }
+    specializations
+}
+
+fn capture_tile_attachment_specializations(
+    attachments: &MTLTileRenderPipelineColorAttachmentDescriptorArray,
+    base: &[Option<u32>],
+) -> Vec<Option<md::ColorAttachmentSpecialization>> {
+    let mut specializations = Vec::with_capacity(8);
+    for index in 0..8usize {
+        let attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+        let pixel_format = attachment.pixelFormat().0 as u32;
+        let specialization = match base.get(index).copied().flatten() {
+            Some(base_format)
+                if base_format == md::PIXEL_FORMAT_UNSPECIALIZED
+                    && pixel_format != md::PIXEL_FORMAT_UNSPECIALIZED =>
+            {
+                Some(md::ColorAttachmentSpecialization {
+                    pixel_format: Some(pixel_format),
+                    ..md::ColorAttachmentSpecialization::default()
+                })
+            }
+            _ => None,
+        };
+        specializations.push(specialization);
+    }
+    while specializations.last().is_some_and(Option::is_none) {
+        specializations.pop();
+    }
+    specializations
+}
+
+pub fn mtl4_render_pipeline_specialization_capture(
+    base: ObjectId,
+    base_desc: &md::RenderPipelineDesc,
+    descriptor: *mut AnyObject,
+) -> Result<PipelineSpecializationCapture, String> {
+    if descriptor.is_null() {
+        return Err("Metal 4 render pipeline specialization descriptor is null".to_owned());
+    }
+    let color_attachments = match base_desc {
+        md::RenderPipelineDesc::Vertex(_) => {
+            let descriptor = unsafe { &*(descriptor as *const MTL4RenderPipelineDescriptor) };
+            let md::RenderPipelineDesc::Vertex(base_desc) = base_desc else {
+                unreachable!("matched vertex render pipeline")
+            };
+            capture_color_attachment_specializations(
+                &descriptor.colorAttachments(),
+                &base_desc.color_attachments,
+            )
+        }
+        md::RenderPipelineDesc::Mesh(_) => {
+            let descriptor = unsafe { &*(descriptor as *const MTL4MeshRenderPipelineDescriptor) };
+            let md::RenderPipelineDesc::Mesh(base_desc) = base_desc else {
+                unreachable!("matched mesh render pipeline")
+            };
+            capture_color_attachment_specializations(
+                &descriptor.colorAttachments(),
+                &base_desc.color_attachments,
+            )
+        }
+        md::RenderPipelineDesc::Tile(base_desc) => {
+            let descriptor = unsafe { &*(descriptor as *const MTL4TileRenderPipelineDescriptor) };
+            capture_tile_attachment_specializations(
+                &descriptor.colorAttachments(),
+                &base_desc.color_attachments,
+            )
+        }
+    };
+    let specialization = md::RenderPipelineSpecialization {
+        base,
+        color_attachments,
+    };
+    let mut desc = base_desc.clone();
+    desc.apply_specialization(&specialization);
+    Ok(PipelineSpecializationCapture {
+        desc,
+        specialization,
     })
 }
 

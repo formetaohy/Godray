@@ -69,10 +69,12 @@ pub struct Capture {
     pub resources: BTreeMap<ObjectId, Resource>,
     pub names: BTreeMap<ObjectId, String>,
     pub libraries: BTreeMap<ObjectId, md::Library>,
+    pub dynamic_libraries: BTreeMap<ObjectId, md::DynamicLibrary>,
     pub functions: BTreeMap<ObjectId, md::Function>,
     pub function_descriptors: BTreeMap<ObjectId, md::FunctionDescriptor>,
     pub binary_functions: BTreeMap<ObjectId, md::BinaryFunction>,
     pub pipeline_linking: BTreeMap<ObjectId, md::PipelineLinkingDesc>,
+    pub pipeline_specializations: BTreeMap<ObjectId, md::RenderPipelineSpecialization>,
     pub render_pipelines: BTreeMap<ObjectId, md::RenderPipelineDesc>,
     pub compute_pipelines: BTreeMap<ObjectId, md::ComputePipelineDesc>,
     pub depth_stencil_states: BTreeMap<ObjectId, md::DepthStencilDesc>,
@@ -107,10 +109,12 @@ impl Capture {
             resources: BTreeMap::new(),
             names: BTreeMap::new(),
             libraries: BTreeMap::new(),
+            dynamic_libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
             function_descriptors: BTreeMap::new(),
             binary_functions: BTreeMap::new(),
             pipeline_linking: BTreeMap::new(),
+            pipeline_specializations: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             compute_pipelines: BTreeMap::new(),
             depth_stencil_states: BTreeMap::new(),
@@ -179,6 +183,14 @@ impl Capture {
                         });
                     }
                 }
+                md::Record::DynamicLibrary { id, library } => {
+                    if capture.dynamic_libraries.insert(id, library).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "dynamic library",
+                            id: id.raw(),
+                        });
+                    }
+                }
                 md::Record::Function { id, function } => {
                     if capture.functions.insert(id, function).is_some() {
                         return Err(Error::DuplicateObject {
@@ -211,6 +223,21 @@ impl Capture {
                     if capture.pipeline_linking.insert(pipeline, linking).is_some() {
                         return Err(Error::DuplicateObject {
                             kind: "pipeline linking",
+                            id: pipeline.raw(),
+                        });
+                    }
+                }
+                md::Record::PipelineSpecialization {
+                    pipeline,
+                    specialization,
+                } => {
+                    if capture
+                        .pipeline_specializations
+                        .insert(pipeline, specialization)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "pipeline specialization",
                             id: pipeline.raw(),
                         });
                     }
@@ -384,6 +411,59 @@ impl Capture {
                 });
             }
         }
+        for (&id, library) in &self.libraries {
+            if library.library_type > md::LIBRARY_TYPE_DYNAMIC {
+                return Err(Error::Metal(format!(
+                    "metal library {} has unsupported type {}",
+                    id.raw(),
+                    library.library_type
+                )));
+            }
+            for &dependency in &library.dynamic_libraries {
+                if !self.dynamic_libraries.contains_key(&dependency) {
+                    return Err(Error::MissingObject {
+                        kind: "dynamic library",
+                        id: dependency.raw(),
+                    });
+                }
+            }
+        }
+        for (&id, dynamic) in &self.dynamic_libraries {
+            if dynamic.install_name.is_empty() {
+                return Err(Error::Metal(format!(
+                    "metal dynamic library {} has an empty install name",
+                    id.raw()
+                )));
+            }
+            match &dynamic.source {
+                md::DynamicLibrarySource::Library(library) => {
+                    let entry = self.libraries.get(library).ok_or(Error::MissingObject {
+                        kind: "library",
+                        id: library.raw(),
+                    })?;
+                    if entry.library_type != md::LIBRARY_TYPE_DYNAMIC {
+                        return Err(Error::Metal(format!(
+                            "metal dynamic library {} is created from library {} whose type is not dynamic",
+                            id.raw(),
+                            library.raw()
+                        )));
+                    }
+                }
+                md::DynamicLibrarySource::Binary(data) => {
+                    if data.is_empty() {
+                        return Err(Error::Metal(format!(
+                            "metal dynamic library {} has no binary data",
+                            id.raw()
+                        )));
+                    }
+                }
+            }
+        }
+        let mut library_visiting = Vec::new();
+        let mut library_visited = BTreeSet::new();
+        for &id in self.libraries.keys() {
+            self.validate_library_chain(id, &mut library_visiting, &mut library_visited)?;
+        }
         for (&id, descriptor) in &self.function_descriptors {
             self.require_function(id, "function descriptor")?;
             match descriptor {
@@ -477,10 +557,18 @@ impl Capture {
                     })
                 }
             };
-            let require_stage = |stage: &Option<md::StageLinkingDesc>| -> Result<(), Error> {
+            let require_stage = |stage: &Option<Box<md::StageLinkingDesc>>| -> Result<(), Error> {
                 if let Some(stage) = stage {
                     for &function in &stage.binary_functions {
                         require_binary(function)?;
+                    }
+                    for &library in &stage.preloaded_libraries {
+                        if !self.dynamic_libraries.contains_key(&library) {
+                            return Err(Error::MissingObject {
+                                kind: "dynamic library",
+                                id: library.raw(),
+                            });
+                        }
                     }
                 }
                 Ok(())
@@ -585,6 +673,9 @@ impl Capture {
                     }
                 }
             }
+        }
+        for (&pipeline, specialization) in &self.pipeline_specializations {
+            self.validate_pipeline_specialization(pipeline, specialization)?;
         }
         for pipeline in self.render_pipelines.values() {
             match pipeline {
@@ -1796,6 +1887,248 @@ impl Capture {
         }
     }
 
+    fn validate_library_chain(
+        &self,
+        id: ObjectId,
+        visiting: &mut Vec<ObjectId>,
+        visited: &mut BTreeSet<ObjectId>,
+    ) -> Result<(), Error> {
+        if visited.contains(&id) {
+            return Ok(());
+        }
+        if let Some(position) = visiting.iter().position(|candidate| *candidate == id) {
+            return Err(Error::Metal(format!(
+                "metal library dependency cycle starts at {} via {}",
+                visiting[position].raw(),
+                id.raw()
+            )));
+        }
+        let Some(library) = self.libraries.get(&id) else {
+            return Ok(());
+        };
+        visiting.push(id);
+        for &dependency in &library.dynamic_libraries {
+            if let Some(dynamic) = self.dynamic_libraries.get(&dependency)
+                && let md::DynamicLibrarySource::Library(source) = &dynamic.source
+            {
+                self.validate_library_chain(*source, visiting, visited)?;
+            }
+        }
+        visiting.pop();
+        visited.insert(id);
+        Ok(())
+    }
+
+    fn validate_pipeline_specialization(
+        &self,
+        pipeline: ObjectId,
+        specialization: &md::RenderPipelineSpecialization,
+    ) -> Result<(), Error> {
+        if !self.render_pipelines.contains_key(&pipeline) {
+            return Err(Error::MissingObject {
+                kind: "render pipeline",
+                id: pipeline.raw(),
+            });
+        }
+        let base = self
+            .render_pipelines
+            .get(&specialization.base)
+            .ok_or(Error::MissingObject {
+                kind: "render pipeline",
+                id: specialization.base.raw(),
+            })?;
+        if self
+            .pipeline_specializations
+            .contains_key(&specialization.base)
+        {
+            return Err(Error::Metal(format!(
+                "metal specialized render pipeline {} derives from already specialized pipeline {}",
+                pipeline.raw(),
+                specialization.base.raw()
+            )));
+        }
+        if specialization.color_attachments.len() > 8 {
+            return Err(Error::Metal(format!(
+                "metal render pipeline specialization for {} lists {} color attachments",
+                pipeline.raw(),
+                specialization.color_attachments.len()
+            )));
+        }
+        for (index, override_attachment) in specialization.color_attachments.iter().enumerate() {
+            let Some(override_attachment) = override_attachment else {
+                continue;
+            };
+            if override_attachment.is_empty() {
+                continue;
+            }
+            match base {
+                md::RenderPipelineDesc::Vertex(pipeline) => {
+                    self.validate_attachment_specialization(
+                        specialization.base,
+                        index,
+                        pipeline.color_attachments.get(index).copied().flatten(),
+                        override_attachment,
+                    )?;
+                }
+                md::RenderPipelineDesc::Mesh(pipeline) => {
+                    self.validate_attachment_specialization(
+                        specialization.base,
+                        index,
+                        pipeline.color_attachments.get(index).copied().flatten(),
+                        override_attachment,
+                    )?;
+                }
+                md::RenderPipelineDesc::Tile(pipeline) => {
+                    if override_attachment.blending_state.is_some()
+                        || override_attachment.source_rgb_blend_factor.is_some()
+                        || override_attachment.destination_rgb_blend_factor.is_some()
+                        || override_attachment.rgb_blend_operation.is_some()
+                        || override_attachment.source_alpha_blend_factor.is_some()
+                        || override_attachment.destination_alpha_blend_factor.is_some()
+                        || override_attachment.alpha_blend_operation.is_some()
+                        || override_attachment.write_mask.is_some()
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal tile render pipeline {} specialization only supports color attachment pixel formats",
+                            specialization.base.raw()
+                        )));
+                    }
+                    let Some(format) = override_attachment.pixel_format else {
+                        continue;
+                    };
+                    let Some(base_format) =
+                        pipeline.color_attachments.get(index).copied().flatten()
+                    else {
+                        return Err(Error::Metal(format!(
+                            "metal tile render pipeline {} has no color attachment {index} to specialize",
+                            specialization.base.raw()
+                        )));
+                    };
+                    if base_format != md::PIXEL_FORMAT_UNSPECIALIZED {
+                        return Err(Error::Metal(format!(
+                            "metal tile render pipeline {} color attachment {index} pixel format is already specialized",
+                            specialization.base.raw()
+                        )));
+                    }
+                    if format == md::PIXEL_FORMAT_UNSPECIALIZED {
+                        return Err(Error::Metal(format!(
+                            "metal tile render pipeline {} color attachment {index} specialization keeps pixel format unspecialized",
+                            specialization.base.raw()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_attachment_specialization(
+        &self,
+        base: ObjectId,
+        index: usize,
+        attachment: Option<md::ColorAttachmentDesc>,
+        specialization: &md::ColorAttachmentSpecialization,
+    ) -> Result<(), Error> {
+        let attachment = attachment.ok_or_else(|| {
+            Error::Metal(format!(
+                "metal render pipeline {base} has no color attachment {index} to specialize",
+                base = base.raw()
+            ))
+        })?;
+        let field = |name: &str, base_value: u32, sentinel: u32, value: Option<u32>| {
+            let Some(value) = value else {
+                return Ok(());
+            };
+            if base_value != sentinel {
+                return Err(Error::Metal(format!(
+                    "metal render pipeline {} color attachment {index} {name} is already specialized",
+                    base.raw()
+                )));
+            }
+            if value == sentinel {
+                return Err(Error::Metal(format!(
+                    "metal render pipeline {} color attachment {index} {name} specialization keeps the value unspecialized",
+                    base.raw()
+                )));
+            }
+            Ok(())
+        };
+        field(
+            "pixel format",
+            attachment.pixel_format,
+            md::PIXEL_FORMAT_UNSPECIALIZED,
+            specialization.pixel_format,
+        )?;
+        field(
+            "blending state",
+            attachment.blending_state,
+            md::BLEND_STATE_UNSPECIALIZED,
+            specialization.blending_state,
+        )?;
+        if attachment.blending_state == md::BLEND_STATE_UNSPECIALIZED
+            && specialization
+                .blending_state
+                .is_some_and(|state| state > md::BLEND_STATE_ENABLED)
+        {
+            return Err(Error::Metal(format!(
+                "metal render pipeline {} color attachment {index} blending state {} is invalid",
+                base.raw(),
+                specialization.blending_state.unwrap_or_default()
+            )));
+        }
+        field(
+            "source RGB blend factor",
+            attachment.source_rgb_blend_factor,
+            md::BLEND_FACTOR_UNSPECIALIZED,
+            specialization.source_rgb_blend_factor,
+        )?;
+        field(
+            "destination RGB blend factor",
+            attachment.destination_rgb_blend_factor,
+            md::BLEND_FACTOR_UNSPECIALIZED,
+            specialization.destination_rgb_blend_factor,
+        )?;
+        field(
+            "RGB blend operation",
+            attachment.rgb_blend_operation,
+            md::BLEND_OPERATION_UNSPECIALIZED,
+            specialization.rgb_blend_operation,
+        )?;
+        field(
+            "source alpha blend factor",
+            attachment.source_alpha_blend_factor,
+            md::BLEND_FACTOR_UNSPECIALIZED,
+            specialization.source_alpha_blend_factor,
+        )?;
+        field(
+            "destination alpha blend factor",
+            attachment.destination_alpha_blend_factor,
+            md::BLEND_FACTOR_UNSPECIALIZED,
+            specialization.destination_alpha_blend_factor,
+        )?;
+        field(
+            "alpha blend operation",
+            attachment.alpha_blend_operation,
+            md::BLEND_OPERATION_UNSPECIALIZED,
+            specialization.alpha_blend_operation,
+        )?;
+        if let Some(write_mask) = specialization.write_mask {
+            if attachment.write_mask != md::WRITE_MASK_UNSPECIALIZED {
+                return Err(Error::Metal(format!(
+                    "metal render pipeline {} color attachment {index} write mask is already specialized",
+                    base.raw()
+                )));
+            }
+            if write_mask == md::WRITE_MASK_UNSPECIALIZED {
+                return Err(Error::Metal(format!(
+                    "metal render pipeline {} color attachment {index} write mask specialization keeps the value unspecialized",
+                    base.raw()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_function_descriptor_chain(
         &self,
         id: ObjectId,
@@ -2072,6 +2405,11 @@ pub fn summary(capture: &Capture) -> String {
     }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
+    let _ = writeln!(
+        out,
+        "dynamicLibraries {}\n",
+        capture.dynamic_libraries.len()
+    );
     let _ = writeln!(out, "functions {}\n", capture.functions.len());
     let _ = writeln!(
         out,
@@ -2079,6 +2417,11 @@ pub fn summary(capture: &Capture) -> String {
         capture.function_descriptors.len()
     );
     let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
+    let _ = writeln!(
+        out,
+        "pipelineSpecializations {}\n",
+        capture.pipeline_specializations.len()
+    );
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
         out,
@@ -2127,6 +2470,11 @@ pub fn validate_text(capture: &Capture) -> String {
     );
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
+    let _ = writeln!(
+        out,
+        "dynamicLibraries {}\n",
+        capture.dynamic_libraries.len()
+    );
     let _ = writeln!(out, "functions {}\n", capture.functions.len());
     let _ = writeln!(
         out,
@@ -2134,6 +2482,11 @@ pub fn validate_text(capture: &Capture) -> String {
         capture.function_descriptors.len()
     );
     let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
+    let _ = writeln!(
+        out,
+        "pipelineSpecializations {}\n",
+        capture.pipeline_specializations.len()
+    );
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
         out,

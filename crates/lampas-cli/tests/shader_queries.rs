@@ -447,6 +447,9 @@ vertex float4 vs(uint vid [[vertex_id]],
             library: md_metal::Library {
                 source: true,
                 data: source.as_bytes().to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md_metal::Record::Function {

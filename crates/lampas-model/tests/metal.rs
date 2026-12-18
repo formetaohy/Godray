@@ -1,4 +1,4 @@
-use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
+﻿use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
 use lampas_format::ids;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
@@ -304,6 +304,9 @@ fn records() -> Vec<md::Record> {
             library: md::Library {
                 source: true,
                 data: b"metal source".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -324,10 +327,11 @@ fn records() -> Vec<md::Record> {
         md::Record::PipelineLinking {
             pipeline: id(5),
             linking: md::PipelineLinkingDesc::DynamicRender {
-                vertex: Some(md::StageLinkingDesc {
+                vertex: Some(Box::new(md::StageLinkingDesc {
                     max_call_stack_depth: 3,
                     binary_functions: vec![id(20)],
-                }),
+                    preloaded_libraries: Vec::new(),
+                })),
                 fragment: None,
                 tile: None,
                 object: None,
@@ -379,7 +383,7 @@ fn records() -> Vec<md::Record> {
                 color_attachments: vec![
                     Some(md::ColorAttachmentDesc {
                         pixel_format: 80,
-                        blending_enabled: true,
+                        blending_state: 1,
                         source_rgb_blend_factor: 1,
                         destination_rgb_blend_factor: 2,
                         rgb_blend_operation: 0,
@@ -1035,10 +1039,11 @@ fn metal_pipeline_linking_variants_round_trip() {
         md::Record::PipelineLinking {
             pipeline: id(30),
             linking: md::PipelineLinkingDesc::DynamicCompute {
-                stage: Some(md::StageLinkingDesc {
+                stage: Some(Box::new(md::StageLinkingDesc {
                     max_call_stack_depth: 2,
                     binary_functions: vec![id(20), id(21)],
-                }),
+                    preloaded_libraries: Vec::new(),
+                })),
                 static_linking: None,
                 support_binary_linking: true,
                 thread_group_size_is_multiple_of_thread_execution_width: false,
@@ -1087,7 +1092,7 @@ fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
             color_attachments: vec![
                 Some(md::ColorAttachmentDesc {
                     pixel_format: 80,
-                    blending_enabled: true,
+                    blending_state: 1,
                     source_rgb_blend_factor: 1,
                     destination_rgb_blend_factor: 2,
                     rgb_blend_operation: 1,
@@ -1234,6 +1239,113 @@ fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
         assert_eq!(md::Command::decode(&mut reader).unwrap(), command);
         reader.finish().unwrap();
     }
+}
+
+#[test]
+fn metal_dynamic_libraries_and_pipeline_specialization_round_trip() {
+    let records = vec![
+        md::Record::Library {
+            id: id(10),
+            library: md::Library {
+                source: true,
+                data: b"helper source".to_vec(),
+                library_type: md::LIBRARY_TYPE_DYNAMIC,
+                install_name: Some("libhelper.dylib".to_owned()),
+                dynamic_libraries: vec![id(20)],
+            },
+        },
+        md::Record::DynamicLibrary {
+            id: id(11),
+            library: md::DynamicLibrary {
+                install_name: "libhelper.dylib".to_owned(),
+                source: md::DynamicLibrarySource::Library(id(10)),
+            },
+        },
+        md::Record::DynamicLibrary {
+            id: id(12),
+            library: md::DynamicLibrary {
+                install_name: "libbinary.dylib".to_owned(),
+                source: md::DynamicLibrarySource::Binary(vec![1, 2, 3]),
+            },
+        },
+        md::Record::PipelineSpecialization {
+            pipeline: id(30),
+            specialization: md::RenderPipelineSpecialization {
+                base: id(31),
+                color_attachments: vec![
+                    Some(md::ColorAttachmentSpecialization {
+                        pixel_format: Some(80),
+                        blending_state: Some(md::BLEND_STATE_ENABLED),
+                        source_rgb_blend_factor: Some(1),
+                        destination_rgb_blend_factor: Some(0),
+                        rgb_blend_operation: Some(0),
+                        source_alpha_blend_factor: Some(1),
+                        destination_alpha_blend_factor: Some(0),
+                        alpha_blend_operation: Some(0),
+                        write_mask: Some(0xf),
+                    }),
+                    None,
+                ],
+            },
+        },
+    ];
+    for record in records {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
+    let mut base = md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
+        vertex_function: id(1),
+        fragment_function: None,
+        vertex_descriptor: None,
+        color_attachments: vec![Some(md::ColorAttachmentDesc {
+            pixel_format: md::PIXEL_FORMAT_UNSPECIALIZED,
+            blending_state: md::BLEND_STATE_UNSPECIALIZED,
+            source_rgb_blend_factor: md::BLEND_FACTOR_UNSPECIALIZED,
+            destination_rgb_blend_factor: md::BLEND_FACTOR_UNSPECIALIZED,
+            rgb_blend_operation: md::BLEND_OPERATION_UNSPECIALIZED,
+            source_alpha_blend_factor: md::BLEND_FACTOR_UNSPECIALIZED,
+            destination_alpha_blend_factor: md::BLEND_FACTOR_UNSPECIALIZED,
+            alpha_blend_operation: md::BLEND_OPERATION_UNSPECIALIZED,
+            write_mask: md::WRITE_MASK_UNSPECIALIZED,
+        })],
+        depth_attachment_format: None,
+        stencil_attachment_format: None,
+        sample_count: 1,
+        alpha_to_coverage_enabled: false,
+        rasterization_enabled: true,
+        input_primitive_topology: 0,
+        support_indirect_command_buffers: false,
+        tessellation: None,
+    });
+    base.apply_specialization(&md::RenderPipelineSpecialization {
+        base: id(31),
+        color_attachments: vec![Some(md::ColorAttachmentSpecialization {
+            pixel_format: Some(80),
+            blending_state: Some(md::BLEND_STATE_ENABLED),
+            source_rgb_blend_factor: None,
+            destination_rgb_blend_factor: None,
+            rgb_blend_operation: None,
+            source_alpha_blend_factor: None,
+            destination_alpha_blend_factor: None,
+            alpha_blend_operation: None,
+            write_mask: Some(0xf),
+        })],
+    });
+    let md::RenderPipelineDesc::Vertex(base) = base else {
+        unreachable!("base is a vertex pipeline")
+    };
+    let attachment = base.color_attachments[0].unwrap();
+    assert_eq!(attachment.pixel_format, 80);
+    assert_eq!(attachment.blending_state, md::BLEND_STATE_ENABLED);
+    assert_eq!(attachment.write_mask, 0xf);
+    assert_eq!(
+        attachment.source_rgb_blend_factor,
+        md::BLEND_FACTOR_UNSPECIALIZED
+    );
 }
 
 #[test]

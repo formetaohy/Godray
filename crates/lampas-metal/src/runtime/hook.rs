@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
+use block2::{DynBlock, RcBlock};
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, ProtocolObject, Sel};
 use objc2::sel;
-use objc2_foundation::{NSRange, NSURL};
+use objc2_foundation::{NSError, NSRange, NSURL};
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLRegion, MTLScissorRect, MTLStorageMode,
-    MTLTextureDescriptor, MTLViewport,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLLibrary, MTLRegion, MTLScissorRect,
+    MTLStorageMode, MTLTextureDescriptor, MTLViewport,
 };
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -193,11 +194,29 @@ fn install_device(device: *mut AnyObject) {
         sel!(newLibraryWithSource:options:error:),
         replacement_new_library_source as *const () as usize,
     );
+    let _ = install_optional(
+        device,
+        "newLibraryWithSource:options:completionHandler:",
+        sel!(newLibraryWithSource:options:completionHandler:),
+        replacement_new_library_source_async as *const () as usize,
+    );
     let _ = install(
         device,
         "newLibraryWithURL:error:",
         sel!(newLibraryWithURL:error:),
         replacement_new_library_url as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newDynamicLibrary:error:",
+        sel!(newDynamicLibrary:error:),
+        replacement_new_dynamic_library as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newDynamicLibraryWithURL:error:",
+        sel!(newDynamicLibraryWithURL:error:),
+        replacement_new_dynamic_library_url as *const () as usize,
     );
     let _ = install(
         device,
@@ -1726,11 +1745,88 @@ unsafe extern "C-unwind" fn replacement_new_library_source(
     if !result.is_null() {
         let text = unsafe { metadata::nsstring(source) }.to_string();
         state::observe(|capturer| {
-            metadata::register_library(capturer, result, true, text.into_bytes());
+            let dynamic_libraries = match metadata::compile_options_libraries(capturer, options) {
+                Ok(libraries) => libraries,
+                Err(message) => {
+                    capturer.note_blocker(message);
+                    Vec::new()
+                }
+            };
+            metadata::register_library(
+                capturer,
+                result,
+                true,
+                text.into_bytes(),
+                dynamic_libraries,
+            );
         });
         install_library(result);
     }
     result
+}
+
+type DeviceLibraryCompletion = RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>;
+
+unsafe extern "C-unwind" fn replacement_new_library_source_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    options: *mut AnyObject,
+    completion: *mut c_void,
+) {
+    let call = original!(
+        "newLibraryWithSource:options:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        )
+    );
+    let text = unsafe { metadata::nsstring(source) }.to_string();
+    let mut dynamic_libraries = Vec::new();
+    state::observe(|capturer| {
+        dynamic_libraries = match metadata::compile_options_libraries(capturer, options) {
+            Ok(libraries) => libraries,
+            Err(message) => {
+                capturer.note_blocker(message);
+                Vec::new()
+            }
+        };
+    });
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>,
+        )
+    }) else {
+        unsafe { call(this, sel, source, options, completion) };
+        return;
+    };
+    let wrapper: DeviceLibraryCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLLibrary>, error: *mut NSError| {
+            if !result.is_null() {
+                let pointer = result as *mut AnyObject;
+                let data = text.clone().into_bytes();
+                let dynamic_libraries = dynamic_libraries.clone();
+                state::observe(|capturer| {
+                    metadata::register_library(capturer, pointer, true, data, dynamic_libraries);
+                });
+                install_library(pointer);
+            }
+            original.call((result, error));
+        },
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            options,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
 }
 
 unsafe extern "C-unwind" fn replacement_new_library_url(
@@ -1757,12 +1853,86 @@ unsafe extern "C-unwind" fn replacement_new_library_url(
         let data = path.and_then(|path| std::fs::read(path).ok());
         state::observe(|capturer| match data {
             Some(data) => {
-                metadata::register_library(capturer, result, false, data);
+                metadata::register_library(capturer, result, false, data, Vec::new());
             }
             None => capturer
                 .note_blocker("Metal library was loaded from a URL whose bytes could not be read"),
         });
         install_library(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_dynamic_library(
+    this: *mut AnyObject,
+    sel: Sel,
+    library: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newDynamicLibrary:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, library, error) };
+    if !result.is_null() {
+        state::observe(
+            |capturer| match capturer.lookup(library as usize, ObjectKind::Library) {
+                Some(library) => {
+                    metadata::register_dynamic_library(
+                        capturer,
+                        result,
+                        md::DynamicLibrarySource::Library(library),
+                    );
+                }
+                None => capturer.note_blocker(
+                    "Metal dynamic library was created from a library that was not captured",
+                ),
+            },
+        );
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_dynamic_library_url(
+    this: *mut AnyObject,
+    sel: Sel,
+    url: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newDynamicLibraryWithURL:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, url, error) };
+    if !result.is_null() {
+        let path = unsafe { &*(url as *const NSURL) }
+            .path()
+            .map(|path| path.to_string());
+        let data = path.and_then(|path| std::fs::read(path).ok());
+        state::observe(|capturer| match data {
+            Some(data) => {
+                metadata::register_dynamic_library(
+                    capturer,
+                    result,
+                    md::DynamicLibrarySource::Binary(data),
+                );
+            }
+            None => capturer.note_blocker(
+                "Metal dynamic library was loaded from a URL whose bytes could not be read",
+            ),
+        });
     }
     result
 }
@@ -1780,7 +1950,7 @@ unsafe extern "C-unwind" fn replacement_new_default_library(
     if !result.is_null() {
         state::observe(|capturer| match metadata::default_library_data(None) {
             Ok(data) => {
-                metadata::register_library(capturer, result, false, data);
+                metadata::register_library(capturer, result, false, data, Vec::new());
             }
             Err(message) => capturer.note_blocker(message),
         });
@@ -1810,7 +1980,7 @@ unsafe extern "C-unwind" fn replacement_new_default_library_bundle(
         state::observe(
             |capturer| match metadata::default_library_data(Some(bundle)) {
                 Ok(data) => {
-                    metadata::register_library(capturer, result, false, data);
+                    metadata::register_library(capturer, result, false, data, Vec::new());
                 }
                 Err(message) => capturer.note_blocker(message),
             },

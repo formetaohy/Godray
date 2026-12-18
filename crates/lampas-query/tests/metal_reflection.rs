@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+﻿use lampas_core::ObjectId;
 use lampas_format::Verification;
 use lampas_metal::file;
 use lampas_model::ContentStage;
@@ -63,6 +63,9 @@ vertex float4 vs(uint vid [[vertex_id]],
             library: md::Library {
                 source: true,
                 data: source.as_bytes().to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
             },
         },
         md::Record::Function {
@@ -83,10 +86,11 @@ vertex float4 vs(uint vid [[vertex_id]],
         md::Record::PipelineLinking {
             pipeline: id(4),
             linking: md::PipelineLinkingDesc::DynamicRender {
-                vertex: Some(md::StageLinkingDesc {
+                vertex: Some(Box::new(md::StageLinkingDesc {
                     max_call_stack_depth: 1,
                     binary_functions: vec![id(5)],
-                }),
+                    preloaded_libraries: Vec::new(),
+                })),
                 fragment: None,
                 tile: None,
                 object: None,

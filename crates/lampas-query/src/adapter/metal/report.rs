@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+﻿use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame,
@@ -902,7 +902,7 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
                     .color_attachments
                     .iter()
                     .flatten()
-                    .filter(|attachment| attachment.blending_enabled)
+                    .filter(|attachment| attachment.blending_state == md::BLEND_STATE_ENABLED)
                     .count();
                 report.pipeline_detail = Some(format!(
                     "vertex={vertex} fragment={fragment} samples={} topology={} colors={} blendTargets={blend_targets} attributes={attributes} layouts={layouts} alphaToCoverage={} raster={}",
@@ -2096,7 +2096,7 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                     .color_attachments
                     .iter()
                     .flatten()
-                    .filter(|attachment| attachment.blending_enabled)
+                    .filter(|attachment| attachment.blending_state == md::BLEND_STATE_ENABLED)
                     .count();
                 let color_targets = pipeline.color_attachments.iter().flatten().count();
                 let mut fields = vec![
@@ -2143,7 +2143,7 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                     .color_attachments
                     .iter()
                     .flatten()
-                    .filter(|attachment| attachment.blending_enabled)
+                    .filter(|attachment| attachment.blending_state == md::BLEND_STATE_ENABLED)
                     .count();
                 let mut fields = vec![
                     ("object".to_owned(), object),
