@@ -70,6 +70,7 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
         })
         .collect();
 
+    let frame_timelines = capture.timeline_values.get(&frame);
     let mut producers: BTreeMap<ObjectId, Vec<Producer>> = BTreeMap::new();
     for (index, operation) in operations.iter().enumerate() {
         for signal in operation.signals() {
@@ -89,11 +90,19 @@ pub fn plan(capture: &Capture, frame: u32, operations: &[Operation<'_>]) -> Resu
     let mut consumed: BTreeMap<ObjectId, BTreeSet<usize>> = BTreeMap::new();
     for (index, operation) in operations.iter().enumerate() {
         for wait in operation.waits() {
-            if timeline.contains(&wait.semaphore) && wait.value == 0 {
+            let is_timeline = timeline.contains(&wait.semaphore);
+            if is_timeline && wait.value == 0 {
                 continue;
             }
+            let starting_value = frame_timelines
+                .and_then(|values| values.get(&wait.semaphore))
+                .copied()
+                .unwrap_or(0);
             let producer = producers.get(&wait.semaphore).and_then(|candidates| {
-                if timeline.contains(&wait.semaphore) {
+                if is_timeline {
+                    if wait.value <= starting_value {
+                        return None;
+                    }
                     candidates
                         .iter()
                         .filter(|candidate| {
@@ -409,6 +418,35 @@ mod tests {
         assert!(plan.external[0].is_empty());
         assert_eq!(plan.waits[1].len(), 1);
         assert!(plan.external[1].is_empty());
+    }
+
+    #[test]
+    fn timeline_wait_satisfied_before_frame_does_not_depend_on_later_signal() {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        let semaphore = ObjectId::from_raw(48);
+        semaphore_object(&mut capture, semaphore, true);
+        capture
+            .timeline_values
+            .insert(0, BTreeMap::from([(semaphore, 3)]));
+        let first = submission(1, 0, vec![signal(semaphore, 2)], vec![signal(semaphore, 4)]);
+        let second = submission(2, 1, vec![signal(semaphore, 4)], vec![signal(semaphore, 5)]);
+        let operations = [Operation::Submit(&first), Operation::Submit(&second)];
+        let mut plan = crate::schedule::plan(&capture, 0, &operations).unwrap();
+        assert_eq!(plan.order, vec![0, 1]);
+        assert_eq!(plan.external[0].len(), 1);
+        assert_eq!(plan.external[0][0].1, ExternalSource::Timeline);
+        assert_eq!(plan.waits[1].len(), 1);
+        let timelines = BTreeMap::from([(semaphore, 3)]);
+        let leading = crate::schedule::lead_frame_waits(
+            &mut plan,
+            &BTreeSet::new(),
+            &timelines,
+            &BTreeMap::new(),
+            |_, _| true,
+        );
+        assert_eq!(leading.unsatisfied_waits, 0);
+        assert_eq!(leading.timeline.get(&semaphore), Some(&3));
+        assert_eq!(plan.waits[0].len(), 1);
     }
 
     #[test]

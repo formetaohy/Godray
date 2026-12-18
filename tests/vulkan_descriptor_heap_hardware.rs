@@ -314,13 +314,37 @@ fn descriptor_heap_capture_reflection_edges_and_replay_hardware() {
         "image and buffer descriptors share the resource heap memory"
     );
     assert_ne!(image_heap_memory, heap_memory);
-    let ResourceDescriptor::Image { image, layout, .. } = &image_write.resources[0] else {
+    let ResourceDescriptor::Image {
+        image,
+        layout,
+        usage,
+        min_lod,
+        ..
+    } = &image_write.resources[0]
+    else {
         unreachable!("image write starts with an image descriptor");
     };
     assert_eq!(
         *layout,
         ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32
     );
+    assert_eq!(
+        *usage,
+        ash::vk::ImageUsageFlags::SAMPLED.as_raw(),
+        "image descriptor heap write must preserve the image view usage pNext"
+    );
+    if capture.devices.iter().any(|device| {
+        device
+            .enabled_extensions
+            .iter()
+            .any(|name| name == "VK_EXT_image_view_min_lod")
+    }) {
+        assert_eq!(
+            *min_lod,
+            Some(0.0f32.to_bits()),
+            "image descriptor heap write must preserve the image view minLod pNext"
+        );
+    }
     let image_content = capture
         .resource_content(1, *image)
         .and_then(|content| content.at(ContentStage::End))

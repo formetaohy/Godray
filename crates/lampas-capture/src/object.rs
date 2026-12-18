@@ -1438,12 +1438,14 @@ unsafe fn capture_sampler_descriptors(
     count: u32,
     samplers: *const std::ffi::c_void,
     descriptors: *const std::ffi::c_void,
-) -> bool {
-    if count == 0 {
-        return true;
+) -> Result<(), String> {
+    if !tables().capturing() || count == 0 {
+        return Ok(());
     }
-    if !tables().capturing() || samplers.is_null() || descriptors.is_null() {
-        return false;
+    if samplers.is_null() || descriptors.is_null() {
+        return Err(
+            "vkWriteSamplerDescriptorsEXT passed a null array with a non zero count".to_owned(),
+        );
     }
     let samplers = unsafe {
         std::slice::from_raw_parts(
@@ -1461,16 +1463,20 @@ unsafe fn capture_sampler_descriptors(
     let mut ranges = Vec::with_capacity(count as usize);
     for (info, range) in samplers.iter().zip(descriptors.iter()) {
         if range.address.is_null() || range.size == 0 {
-            return false;
+            return Err("sampler descriptor host address range is null or empty".to_owned());
         }
         let Some((memory, offset)) =
             state::memory_at_pointer(range.address as usize, range.size as u64)
         else {
-            return false;
+            return Err(
+                "sampler descriptor host address range lies outside captured memory".to_owned(),
+            );
         };
         let owners = state::memory_buffer_owners(memory);
         if owners.is_empty() {
-            return false;
+            return Err(
+                "sampler descriptor host address range has no captured buffer owner".to_owned(),
+            );
         }
         for owner in owners {
             state::reference_resource(owner);
@@ -1489,7 +1495,7 @@ unsafe fn capture_sampler_descriptors(
         samplers: models,
         ranges,
     });
-    true
+    Ok(())
 }
 
 pub unsafe extern "system" fn write_resource_descriptors(
@@ -1544,11 +1550,19 @@ pub unsafe extern "system" fn write_sampler_descriptors(
     };
     let result = unsafe { write(device, count, samplers, descriptors) };
     if result == vk::Result::SUCCESS
-        && !unsafe { capture_sampler_descriptors(count, samplers, descriptors) }
+        && let Err(reason) = unsafe { capture_sampler_descriptors(count, samplers, descriptors) }
     {
+        let ranges = unsafe { crate::command::host_ranges_detail(count, descriptors) };
+        let detail = match ranges {
+            Some(ranges) => format!(
+                " ({reason}; {})",
+                ranges.trim_start_matches(' ').trim_end_matches(')')
+            ),
+            None => format!(" ({reason})"),
+        };
         crate::capability::audit_descriptor_heap_command_detail(
             "vkWriteSamplerDescriptorsEXT",
-            unsafe { crate::command::host_ranges_detail(count, descriptors) },
+            Some(detail),
         );
     }
     result

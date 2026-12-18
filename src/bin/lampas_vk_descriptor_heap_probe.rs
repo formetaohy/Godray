@@ -19,6 +19,7 @@ const DESCRIPTOR_HEAP_EXTENSION: &std::ffi::CStr = c"VK_EXT_descriptor_heap";
 const UNTYPED_POINTERS_EXTENSION: &std::ffi::CStr = c"VK_KHR_shader_untyped_pointers";
 const NV_RAY_TRACING_EXTENSION: &std::ffi::CStr = c"VK_NV_ray_tracing";
 const ROBUSTNESS2_EXTENSION: &std::ffi::CStr = c"VK_EXT_robustness2";
+const IMAGE_VIEW_MIN_LOD_EXTENSION: &std::ffi::CStr = c"VK_EXT_image_view_min_lod";
 const IMAGE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_001;
 const RESOURCE_DESCRIPTOR_INFO_EXT: i32 = 1_000_135_002;
 const BIND_HEAP_INFO_EXT: i32 = 1_000_135_003;
@@ -505,6 +506,7 @@ struct Found {
     properties: DescriptorHeapPropertiesRaw,
     nv_ray_tracing: bool,
     robustness2: bool,
+    image_view_min_lod: bool,
 }
 
 fn extension_names(
@@ -619,12 +621,16 @@ fn find_physical(
                 let robustness2 = extensions
                     .iter()
                     .any(|name| name.as_c_str() == ROBUSTNESS2_EXTENSION);
+                let image_view_min_lod = extensions
+                    .iter()
+                    .any(|name| name.as_c_str() == IMAGE_VIEW_MIN_LOD_EXTENSION);
                 return Ok(Found {
                     physical,
                     queue_family: index as u32,
                     properties,
                     nv_ray_tracing,
                     robustness2,
+                    image_view_min_lod,
                 });
             }
         }
@@ -817,9 +823,18 @@ fn run() -> Result<(), String> {
         .queue_family_index(found.queue_family)
         .queue_priorities(&priorities)];
     let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
+    let mut image_view_min_lod =
+        vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(found.image_view_min_lod);
+    if found.image_view_min_lod && found.robustness2 {
+        image_view_min_lod.p_next =
+            (&mut robustness2 as *mut vk::PhysicalDeviceRobustness2FeaturesEXT<'_>).cast();
+    }
     let mut bda = BufferDeviceAddressFeaturesRaw {
         s_type: vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES.as_raw(),
-        p_next: if found.robustness2 {
+        p_next: if found.image_view_min_lod {
+            (&mut image_view_min_lod as *mut vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'_>)
+                .cast()
+        } else if found.robustness2 {
             (&mut robustness2 as *mut vk::PhysicalDeviceRobustness2FeaturesEXT<'_>).cast()
         } else {
             std::ptr::null_mut()
@@ -849,6 +864,9 @@ fn run() -> Result<(), String> {
     }
     if found.robustness2 {
         device_extensions.push(ROBUSTNESS2_EXTENSION.as_ptr());
+    }
+    if found.image_view_min_lod {
+        device_extensions.push(IMAGE_VIEW_MIN_LOD_EXTENSION.as_ptr());
     }
     let mut device_create = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_create)
@@ -1288,11 +1306,20 @@ fn run() -> Result<(), String> {
         return Err(format!("vkWriteResourceDescriptorsEXT: {result:?}"));
     }
 
+    let mut image_view_usage =
+        vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+    let mut image_view_min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(0.0);
     let image_view_info = vk::ImageViewCreateInfo::default()
         .image(input_image)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(image_format)
         .subresource_range(subresource);
+    let image_view_info = match found.image_view_min_lod {
+        true => image_view_info
+            .push_next(&mut image_view_min_lod)
+            .push_next(&mut image_view_usage),
+        false => image_view_info.push_next(&mut image_view_usage),
+    };
     let image_descriptor_info = ImageDescriptorInfoRaw {
         s_type: IMAGE_DESCRIPTOR_INFO_EXT,
         p_next: std::ptr::null(),
