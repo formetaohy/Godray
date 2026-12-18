@@ -15,187 +15,8 @@ use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
+use super::state::{D3d12State, RootArgument};
 use super::stateobject::{ExportReflection, signature_desc, state_graph};
-
-#[derive(Clone)]
-enum RootArgument {
-    Table {
-        base: md::DescriptorRef,
-    },
-    Constants {
-        values: Vec<u32>,
-    },
-    Buffer {
-        kind: md::RootBufferViewKind,
-        resource: ObjectId,
-        offset: u64,
-    },
-}
-
-#[derive(Clone, Default)]
-struct ConstantState {
-    pipeline: Option<ObjectId>,
-    state_object: Option<ObjectId>,
-    program: Option<md::SetProgram>,
-    graphics_root: Option<ObjectId>,
-    compute_root: Option<ObjectId>,
-    graphics_arguments: BTreeMap<u32, RootArgument>,
-    compute_arguments: BTreeMap<u32, RootArgument>,
-}
-
-impl ConstantState {
-    fn apply(&mut self, command: &md::Command) {
-        match command {
-            md::Command::SetPipelineState { pipeline } => {
-                self.pipeline = *pipeline;
-                self.state_object = None;
-                self.program = None;
-            }
-            md::Command::ClearState { pipeline } => {
-                self.pipeline = *pipeline;
-                self.state_object = None;
-                self.program = None;
-                self.graphics_root = None;
-                self.compute_root = None;
-                self.graphics_arguments.clear();
-                self.compute_arguments.clear();
-            }
-            md::Command::SetStateObject { state_object } => {
-                self.state_object = *state_object;
-                self.pipeline = None;
-                self.program = None;
-            }
-            md::Command::SetProgram { program } => {
-                self.program = Some(program.clone());
-            }
-            md::Command::SetGraphicsRootSignature { root_signature } => {
-                self.graphics_root = *root_signature;
-                self.graphics_arguments.clear();
-            }
-            md::Command::SetComputeRootSignature { root_signature } => {
-                self.compute_root = *root_signature;
-                self.compute_arguments.clear();
-            }
-            md::Command::SetGraphicsRootDescriptorTable {
-                root_parameter,
-                base,
-            } => {
-                self.graphics_arguments
-                    .insert(*root_parameter, RootArgument::Table { base: *base });
-            }
-            md::Command::SetComputeRootDescriptorTable {
-                root_parameter,
-                base,
-            } => {
-                self.compute_arguments
-                    .insert(*root_parameter, RootArgument::Table { base: *base });
-            }
-            md::Command::SetGraphicsRoot32BitConstant {
-                root_parameter,
-                value,
-                offset,
-            } => set_constant(
-                &mut self.graphics_arguments,
-                *root_parameter,
-                &[*value],
-                *offset,
-            ),
-            md::Command::SetComputeRoot32BitConstant {
-                root_parameter,
-                value,
-                offset,
-            } => set_constant(
-                &mut self.compute_arguments,
-                *root_parameter,
-                &[*value],
-                *offset,
-            ),
-            md::Command::SetGraphicsRoot32BitConstants {
-                root_parameter,
-                values,
-                offset,
-            } => set_constant(
-                &mut self.graphics_arguments,
-                *root_parameter,
-                values,
-                *offset,
-            ),
-            md::Command::SetComputeRoot32BitConstants {
-                root_parameter,
-                values,
-                offset,
-            } => set_constant(
-                &mut self.compute_arguments,
-                *root_parameter,
-                values,
-                *offset,
-            ),
-            md::Command::SetGraphicsRootBufferView {
-                root_parameter,
-                kind,
-                resource,
-                offset,
-            } => {
-                if resource.is_none() {
-                    self.graphics_arguments.remove(root_parameter);
-                } else {
-                    self.graphics_arguments.insert(
-                        *root_parameter,
-                        RootArgument::Buffer {
-                            kind: *kind,
-                            resource: *resource,
-                            offset: *offset,
-                        },
-                    );
-                }
-            }
-            md::Command::SetComputeRootBufferView {
-                root_parameter,
-                kind,
-                resource,
-                offset,
-            } => {
-                if resource.is_none() {
-                    self.compute_arguments.remove(root_parameter);
-                } else {
-                    self.compute_arguments.insert(
-                        *root_parameter,
-                        RootArgument::Buffer {
-                            kind: *kind,
-                            resource: *resource,
-                            offset: *offset,
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn set_constant(
-    arguments: &mut BTreeMap<u32, RootArgument>,
-    root_parameter: u32,
-    values: &[u32],
-    offset: u32,
-) {
-    let argument = arguments
-        .entry(root_parameter)
-        .or_insert_with(|| RootArgument::Constants { values: Vec::new() });
-    let RootArgument::Constants { values: existing } = argument else {
-        *argument = RootArgument::Constants { values: Vec::new() };
-        let RootArgument::Constants { values: existing } = argument else {
-            unreachable!("root constants were just installed");
-        };
-        let end = (offset as usize).saturating_add(values.len());
-        existing.resize(end, 0);
-        existing[offset as usize..end].copy_from_slice(values);
-        return;
-    };
-    let end = (offset as usize).saturating_add(values.len());
-    existing.resize(end.max(existing.len()), 0);
-    existing[offset as usize..end].copy_from_slice(values);
-}
 
 fn is_draw_or_dispatch(command: &md::Command) -> bool {
     matches!(
@@ -210,7 +31,42 @@ fn is_draw_or_dispatch(command: &md::Command) -> bool {
     )
 }
 
-fn stage_for_pipeline(pipeline: &md::PipelineDesc) -> Vec<(ShaderStage, &'static str, u32, &[u8])> {
+pub(super) fn stage_for_subobject(
+    subobject: &md::PipelineSubobject,
+) -> Option<(ShaderStage, &'static str, u32, &[u8])> {
+    Some(match subobject {
+        md::PipelineSubobject::VertexShader(code) => {
+            (ShaderStage::Vertex, "vs", 1, code.as_slice())
+        }
+        md::PipelineSubobject::HullShader(code) => {
+            (ShaderStage::TessellationControl, "hs", 2, code.as_slice())
+        }
+        md::PipelineSubobject::DomainShader(code) => (
+            ShaderStage::TessellationEvaluation,
+            "ds",
+            3,
+            code.as_slice(),
+        ),
+        md::PipelineSubobject::GeometryShader(code) => {
+            (ShaderStage::Geometry, "gs", 4, code.as_slice())
+        }
+        md::PipelineSubobject::PixelShader(code) => {
+            (ShaderStage::Fragment, "ps", 5, code.as_slice())
+        }
+        md::PipelineSubobject::ComputeShader(code) => {
+            (ShaderStage::Compute, "cs", 0, code.as_slice())
+        }
+        md::PipelineSubobject::AmplificationShader(code) => {
+            (ShaderStage::Task, "as", 6, code.as_slice())
+        }
+        md::PipelineSubobject::MeshShader(code) => (ShaderStage::Mesh, "ms", 7, code.as_slice()),
+        _ => return None,
+    })
+}
+
+pub(super) fn stage_for_pipeline(
+    pipeline: &md::PipelineDesc,
+) -> Vec<(ShaderStage, &'static str, u32, &[u8])> {
     let mut stages = Vec::new();
     match pipeline {
         md::PipelineDesc::Graphics(graphics) => {
@@ -241,35 +97,8 @@ fn stage_for_pipeline(pipeline: &md::PipelineDesc) -> Vec<(ShaderStage, &'static
         }
         md::PipelineDesc::Stream(stream) => {
             for subobject in &stream.subobjects {
-                match subobject {
-                    md::PipelineSubobject::VertexShader(code) => {
-                        stages.push((ShaderStage::Vertex, "vs", 1, code.as_slice()));
-                    }
-                    md::PipelineSubobject::HullShader(code) => {
-                        stages.push((ShaderStage::TessellationControl, "hs", 2, code.as_slice()))
-                    }
-                    md::PipelineSubobject::DomainShader(code) => stages.push((
-                        ShaderStage::TessellationEvaluation,
-                        "ds",
-                        3,
-                        code.as_slice(),
-                    )),
-                    md::PipelineSubobject::GeometryShader(code) => {
-                        stages.push((ShaderStage::Geometry, "gs", 4, code.as_slice()));
-                    }
-                    md::PipelineSubobject::PixelShader(code) => {
-                        stages.push((ShaderStage::Fragment, "ps", 5, code.as_slice()));
-                    }
-                    md::PipelineSubobject::ComputeShader(code) => {
-                        stages.push((ShaderStage::Compute, "cs", 0, code.as_slice()));
-                    }
-                    md::PipelineSubobject::AmplificationShader(code) => {
-                        stages.push((ShaderStage::Task, "as", 6, code.as_slice()));
-                    }
-                    md::PipelineSubobject::MeshShader(code) => {
-                        stages.push((ShaderStage::Mesh, "ms", 7, code.as_slice()));
-                    }
-                    _ => {}
+                if let Some(stage) = stage_for_subobject(subobject) {
+                    stages.push(stage);
                 }
             }
         }
@@ -316,8 +145,7 @@ struct BoundBuffer {
 }
 
 fn lookup_descriptor(
-    capture: &Capture,
-    frame: u32,
+    descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     base: md::DescriptorRef,
     offset: u32,
 ) -> Option<(ObjectId, u64)> {
@@ -326,15 +154,14 @@ fn lookup_descriptor(
         heap: base.heap,
         index,
     };
-    match capture.descriptors.get(&(frame, reference))? {
+    match descriptors.get(&reference)? {
         md::Descriptor::ConstantBufferView { buffer, offset, .. } => Some(((*buffer)?, *offset)),
         _ => None,
     }
 }
 
 fn descriptor_table_binding(
-    capture: &Capture,
-    frame: u32,
+    descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     ranges: &[DescriptorRangeDesc],
     argument: Option<md::DescriptorRef>,
     cbuffer: &ConstantBuffer,
@@ -363,7 +190,7 @@ fn descriptor_table_binding(
                 ));
             }
         };
-        return Some(match lookup_descriptor(capture, frame, base, offset) {
+        return Some(match lookup_descriptor(descriptors, base, offset) {
             Some((resource, descriptor_offset)) => Ok((
                 resource,
                 descriptor_offset,
@@ -402,10 +229,7 @@ pub fn constants_text(
             "event {event} is not a draw or dispatch"
         )));
     }
-    let mut state = ConstantState::default();
-    for command in commands.iter().take(event as usize - 1) {
-        state.apply(command);
-    }
+    let state = D3d12State::state_at(capture, frame, event)?;
     let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     if matches!(command, md::Command::DispatchGraph { .. }) {
         match &state.program {
@@ -460,15 +284,9 @@ pub fn constants_text(
         ));
     };
     let graphics = !pipeline.compute_only();
-    let root_id = if graphics {
-        state.graphics_root.or_else(|| pipeline.root_signature())
-    } else {
-        state.compute_root.or_else(|| pipeline.root_signature())
-    };
-    let signature = root_id.and_then(|id| {
-        let root = capture.root_signatures.get(&id)?;
-        parse_root_signature(&root.blob).ok()
-    });
+    let signature = state
+        .root_signature_blob(capture, graphics)
+        .and_then(|blob| parse_root_signature(blob).ok());
     let arguments = if graphics {
         &state.graphics_arguments
     } else {
@@ -555,7 +373,7 @@ pub fn constants_text(
                                     RootArgument::Table { base } => Some(*base),
                                     _ => None,
                                 });
-                        match descriptor_table_binding(capture, frame, ranges, table, cbuffer) {
+                        match descriptor_table_binding(&state.descriptors, ranges, table, cbuffer) {
                             Some(Ok((resource, offset, requested))) => {
                                 handled = true;
                                 let limit = buffer_size(capture, resource).unwrap_or(0);
@@ -955,7 +773,7 @@ struct BindingScope<'a> {
 
 fn emit_state_bindings(
     capture: &Capture,
-    frame: u32,
+    descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     bindings: &mut Vec<ConstantBinding>,
     stage: ShaderStage,
     node: Option<&str>,
@@ -1087,7 +905,7 @@ fn emit_state_bindings(
                             RecordSlot::Table(base) => Some(*base),
                             _ => None,
                         });
-                        match descriptor_table_binding(capture, frame, ranges, argument, cbuffer) {
+                        match descriptor_table_binding(descriptors, ranges, argument, cbuffer) {
                             Some(Ok((resource, offset, requested))) => {
                                 handled = true;
                                 let limit = buffer_size(capture, resource).unwrap_or(0);
@@ -1281,7 +1099,7 @@ fn work_graph_constants_text(
     capture: &Capture,
     frame: u32,
     event: u32,
-    state: &ConstantState,
+    state: &D3d12State,
     program_identifier: md::ProgramIdentifier,
     node_local_root_arguments_table: Option<md::BufferRangeStride>,
     stage_filter: Option<ShaderStage>,
@@ -1548,7 +1366,7 @@ fn work_graph_constants_text(
         }
         emit_state_bindings(
             capture,
-            frame,
+            &state.descriptors,
             &mut bindings,
             instance.export.stage,
             Some(&instance.label),
@@ -1580,7 +1398,7 @@ fn state_object_constants_text(
     event: u32,
     command: &md::Command,
     state_object: ObjectId,
-    state: &ConstantState,
+    state: &D3d12State,
     stage_filter: Option<ShaderStage>,
     search: &DebugSearch,
 ) -> Result<String, Error> {
@@ -1652,7 +1470,7 @@ fn state_object_constants_text(
             };
             emit_state_bindings(
                 capture,
-                frame,
+                &state.descriptors,
                 &mut bindings,
                 export.stage,
                 None,
@@ -1756,7 +1574,7 @@ fn state_object_constants_text(
                 }];
                 emit_state_bindings(
                     capture,
-                    frame,
+                    &state.descriptors,
                     &mut bindings,
                     export_stage,
                     None,

@@ -13,7 +13,7 @@ pub fn descriptor_resource(
         .and_then(descriptor_resource_id)
 }
 
-fn descriptor_resource_id(descriptor: &md::Descriptor) -> Option<ObjectId> {
+pub fn descriptor_resource_id(descriptor: &md::Descriptor) -> Option<ObjectId> {
     match descriptor {
         md::Descriptor::ConstantBufferView { buffer, .. } => *buffer,
         md::Descriptor::ShaderResourceView { resource, .. }

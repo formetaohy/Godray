@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::{
-    Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
-    PipelineInfo, PixelInfo, QueryValues, ResourceAccess, ResourceInfo, SubmissionInfo,
-    TimestampSample, TimingInfo, VertexStream,
+    Access, AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
+    DepthStencilStateReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
+    PipelineInfo, PixelInfo, QueryValues, RasterizerStateReport, ResourceAccess, ResourceInfo,
+    RootParameterReport, ScissorStateReport, StencilFaceReport, SubmissionInfo, TimestampSample,
+    TimingInfo, VertexStream, ViewportStateReport,
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::file::{Capture, Error as FileError};
@@ -14,8 +16,16 @@ use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 use lampas_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSample, ProfileSpan};
 
+use super::state::{D3d12State, RootArgument};
 use crate::adapter::Error;
-use crate::adapter::direct3d::descriptor_resource;
+use crate::adapter::debug::DebugSearch;
+use crate::adapter::direct3d::descriptor_resource_id;
+use crate::adapter::names;
+use lampas_direct3d::windows::root_signature::{
+    RootDescriptorKind, RootParameterBody, RootSignatureDesc, parse_root_signature,
+};
+use lampas_shader::ShaderStage;
+use lampas_shader::dxbc::reflect::Reflection;
 
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut result = QueryFrame {
@@ -80,9 +90,9 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
-    let mut state = D3d12State::default();
+    let mut state = D3d12State::new(capture, frame);
     for (index, command) in entry.commands().enumerate() {
-        let accesses = command_accesses(capture, frame, command, &state)
+        let accesses = command_accesses(capture, command, &state)
             .into_iter()
             .map(|(resource, access)| ResourceAccess { resource, access })
             .collect();
@@ -195,13 +205,12 @@ fn event_kind(command: &md::Command) -> EventKind {
 }
 
 fn descriptor_resource_access(
-    capture: &Capture,
-    frame: u32,
+    state: &D3d12State,
     reference: md::DescriptorRef,
     access: Access,
     out: &mut Vec<(ObjectId, Access)>,
 ) {
-    if let Some(resource) = descriptor_resource(capture, frame, reference) {
+    if let Some(resource) = state.descriptor(reference).and_then(descriptor_resource_id) {
         out.push((resource, access));
     }
 }
@@ -215,7 +224,6 @@ fn copy_location_resource(location: &md::TextureCopyLocation) -> ObjectId {
 
 fn command_accesses(
     capture: &Capture,
-    frame: u32,
     command: &md::Command,
     state: &D3d12State,
 ) -> Vec<(ObjectId, Access)> {
@@ -224,7 +232,7 @@ fn command_accesses(
         md::Command::DrawInstanced { .. }
         | md::Command::DrawIndexedInstanced { .. }
         | md::Command::DispatchMesh { .. } => {
-            push_bound_target_writes(capture, frame, state, &mut out);
+            push_bound_target_writes(state, &mut out);
         }
         md::Command::Barrier(barrier) => match barrier {
             md::ResourceBarrier::Transition { resource, .. } => {
@@ -266,7 +274,7 @@ fn command_accesses(
         }
         md::Command::SetGraphicsRootDescriptorTable { base, .. }
         | md::Command::SetComputeRootDescriptorTable { base, .. } => {
-            descriptor_resource_access(capture, frame, *base, Access::Read, &mut out);
+            descriptor_resource_access(state, *base, Access::Read, &mut out);
         }
         md::Command::SetGraphicsRootBufferView { kind, resource, .. }
         | md::Command::SetComputeRootBufferView { kind, resource, .. } => {
@@ -288,15 +296,15 @@ fn command_accesses(
             depth_stencil,
         } => {
             for target in render_targets {
-                descriptor_resource_access(capture, frame, *target, Access::State, &mut out);
+                descriptor_resource_access(state, *target, Access::State, &mut out);
             }
             if let Some(target) = depth_stencil {
-                descriptor_resource_access(capture, frame, *target, Access::State, &mut out);
+                descriptor_resource_access(state, *target, Access::State, &mut out);
             }
         }
         md::Command::ClearDepthStencilView { view, .. }
         | md::Command::ClearRenderTargetView { view, .. } => {
-            descriptor_resource_access(capture, frame, *view, Access::Write, &mut out);
+            descriptor_resource_access(state, *view, Access::Write, &mut out);
         }
         md::Command::ClearUnorderedAccessViewUint {
             gpu_view,
@@ -310,8 +318,8 @@ fn command_accesses(
             resource,
             ..
         } => {
-            descriptor_resource_access(capture, frame, *gpu_view, Access::Write, &mut out);
-            descriptor_resource_access(capture, frame, *cpu_view, Access::Read, &mut out);
+            descriptor_resource_access(state, *gpu_view, Access::Write, &mut out);
+            descriptor_resource_access(state, *cpu_view, Access::Read, &mut out);
             out.push((*resource, Access::Write));
         }
         md::Command::ResolveSubresource {
@@ -338,7 +346,7 @@ fn command_accesses(
                 out.push((*buffer, Access::Read));
             }
             if signature_issues_graphics_draw(capture, *command_signature) {
-                push_bound_target_writes(capture, frame, state, &mut out);
+                push_bound_target_writes(state, &mut out);
             }
         }
         md::Command::SOSetTargets { targets, .. } => {
@@ -473,8 +481,7 @@ fn command_accesses(
                         }
                         md::MlirProgramBindingValue::GpuDescriptor(reference) => {
                             descriptor_resource_access(
-                                capture,
-                                frame,
+                                state,
                                 *reference,
                                 Access::ReadWrite,
                                 &mut out,
@@ -491,10 +498,10 @@ fn command_accesses(
             ..
         } => {
             for target in render_targets {
-                descriptor_resource_access(capture, frame, target.view, Access::State, &mut out);
+                descriptor_resource_access(state, target.view, Access::State, &mut out);
             }
             if let Some(depth) = depth_stencil {
-                descriptor_resource_access(capture, frame, depth.view, Access::State, &mut out);
+                descriptor_resource_access(state, depth.view, Access::State, &mut out);
             }
         }
         md::Command::EndRenderPass => {
@@ -834,13 +841,13 @@ fn command_accesses(
         }
         md::Command::ClearBoundDepthStencilView { .. } => {
             if let Some(target) = state.depth_stencil {
-                descriptor_resource_access(capture, frame, target, Access::Write, &mut out);
+                descriptor_resource_access(state, target, Access::Write, &mut out);
             }
         }
         md::Command::ClearBoundRenderTargetViews { targets } => {
             for target in targets {
                 if let Some(reference) = state.render_targets.get(target.slot as usize) {
-                    descriptor_resource_access(capture, frame, *reference, Access::Write, &mut out);
+                    descriptor_resource_access(state, *reference, Access::Write, &mut out);
                 }
             }
         }
@@ -863,17 +870,12 @@ fn signature_issues_graphics_draw(capture: &Capture, signature: ObjectId) -> boo
     })
 }
 
-fn push_bound_target_writes(
-    capture: &Capture,
-    frame: u32,
-    state: &D3d12State,
-    out: &mut Vec<(ObjectId, Access)>,
-) {
+fn push_bound_target_writes(state: &D3d12State, out: &mut Vec<(ObjectId, Access)>) {
     for target in &state.render_targets {
-        descriptor_resource_access(capture, frame, *target, Access::Write, out);
+        descriptor_resource_access(state, *target, Access::Write, out);
     }
     if let Some(target) = state.depth_stencil {
-        descriptor_resource_access(capture, frame, target, Access::Write, out);
+        descriptor_resource_access(state, target, Access::Write, out);
     }
 }
 
@@ -892,18 +894,6 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
         resource: resource.raw(),
     })?;
     Ok(crate::adapter::query_report::usage_text(&usage))
-}
-
-fn descriptor_text(capture: &Capture, frame: u32, reference: md::DescriptorRef) -> String {
-    match descriptor_resource(capture, frame, reference) {
-        Some(resource) => format!(
-            "{}:{}(resource {})",
-            reference.heap.raw(),
-            reference.index,
-            resource.raw()
-        ),
-        None => format!("{}:{}", reference.heap.raw(), reference.index),
-    }
 }
 
 #[cfg(windows)]
@@ -1497,6 +1487,7 @@ fn le_qword(bytes: &[u8], offset: usize) -> u64 {
 #[derive(Default)]
 struct GenericProgramGraphics {
     program_name: String,
+    stages: Vec<(ShaderStage, &'static str, Vec<u8>)>,
     input_layout: Vec<md::InputElement>,
     ib_strip_cut_value: u32,
     primitive_topology: Option<u32>,
@@ -1582,7 +1573,13 @@ fn collect_program_graphics(
                 md::PipelineSubobject::DepthStencil(state) => {
                     graphics.depth_stencil = Some(*state);
                 }
-                _ => {}
+                other => {
+                    if let Some((stage, name, _, bytecode)) =
+                        super::constants::stage_for_subobject(other)
+                    {
+                        graphics.stages.push((stage, name, bytecode.to_vec()));
+                    }
+                }
             },
             md::StateSubobject::PartialGraphicsProgram { subobjects, .. } => {
                 collect_program_graphics(capture, state_object, subobjects, graphics, depth + 1)?;
@@ -1647,6 +1644,528 @@ fn resolve_generic_program(
     };
     collect_program_graphics(capture, state_object, &indices, &mut graphics, 0)?;
     Ok(Some(graphics))
+}
+
+fn d3d12_rasterizer_state(desc: &md::RasterizerDesc) -> RasterizerStateReport {
+    RasterizerStateReport {
+        fill: names::d3d_fill_mode(desc.fill_mode),
+        cull: names::d3d_cull_mode(desc.cull_mode),
+        front_ccw: desc.front_counter_clockwise,
+        depth_bias: f64::from(desc.depth_bias),
+        depth_bias_clamp: Some(f64::from(desc.depth_bias_clamp)),
+        slope_scaled_depth_bias: Some(f64::from(desc.slope_scaled_depth_bias)),
+        depth_clip: Some(desc.depth_clip_enable),
+        scissor: None,
+        multisample: Some(desc.multisample_enable),
+        antialiased_line: Some(desc.antialiased_line_enable),
+        forced_samples: desc.forced_sample_count,
+        conservative: desc.conservative_raster,
+    }
+}
+
+fn d3d12_blend_state(desc: &md::BlendDesc, sample_mask: u32) -> BlendStateReport {
+    BlendStateReport {
+        alpha_to_coverage: desc.alpha_to_coverage_enable,
+        independent: Some(desc.independent_blend_enable),
+        sample_mask: Some(sample_mask),
+        targets: desc
+            .render_targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| BlendTargetReport {
+                index: index as u32,
+                enabled: target.blend_enable,
+                logic_op_enabled: target.logic_op_enable,
+                src_color: names::d3d_blend_factor(target.src_blend),
+                dst_color: names::d3d_blend_factor(target.dest_blend),
+                color_op: names::d3d_blend_op(target.blend_op),
+                src_alpha: names::d3d_blend_factor(target.src_blend_alpha),
+                dst_alpha: names::d3d_blend_factor(target.dest_blend_alpha),
+                alpha_op: names::d3d_blend_op(target.blend_op_alpha),
+                write_mask: u64::from(target.render_target_write_mask),
+                logic_op: names::d3d_logic_op(target.logic_op),
+            })
+            .collect(),
+    }
+}
+
+fn d3d12_depth_stencil_state(desc: &md::DepthStencilDesc) -> DepthStencilStateReport {
+    let face = |face: &md::DepthStencilOp| StencilFaceReport {
+        fail: names::d3d_stencil_op(face.stencil_fail_op),
+        pass: names::d3d_stencil_op(face.stencil_pass_op),
+        zfail: names::d3d_stencil_op(face.stencil_depth_fail_op),
+        compare: names::d3d_compare_op(face.stencil_func),
+    };
+    DepthStencilStateReport {
+        depth_test: desc.depth_enable,
+        depth_write: desc.depth_write_mask != 0,
+        depth_compare: names::d3d_compare_op(desc.depth_func),
+        depth_bounds_test: None,
+        stencil_test: desc.stencil_enable,
+        stencil_read_mask: desc.stencil_read_mask,
+        stencil_write_mask: desc.stencil_write_mask,
+        front: face(&desc.front_face),
+        back: face(&desc.back_face),
+    }
+}
+
+fn d3d12_root_parameters(
+    state: &D3d12State,
+    signature: &RootSignatureDesc,
+    graphics: bool,
+    report: &mut crate::DrawReport,
+) {
+    let arguments = state.arguments(graphics);
+    for (index, parameter) in signature.parameters.iter().enumerate() {
+        let visibility = names::d3d_root_visibility(parameter.visibility);
+        let argument = arguments.get(&(index as u32));
+        let (kind, detail) = match &parameter.body {
+            RootParameterBody::DescriptorTable { ranges } => {
+                let ranges_text = ranges
+                    .iter()
+                    .map(|range| {
+                        format!(
+                            "{}:b{}[{}]@{}",
+                            names::d3d_range_type(range.range_type),
+                            range.base_register,
+                            range.count,
+                            range.space
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let detail = match argument {
+                    Some(RootArgument::Table { base }) => format!(
+                        "base={}:{} ranges={ranges_text}",
+                        base.heap.raw(),
+                        base.index
+                    ),
+                    _ => format!("unbound ranges={ranges_text}"),
+                };
+                ("table", detail)
+            }
+            RootParameterBody::Constants {
+                register,
+                space,
+                count,
+            } => {
+                let values = match argument {
+                    Some(RootArgument::Constants { values }) => Some(values.as_slice()),
+                    _ => None,
+                };
+                let detail = match values {
+                    Some(values) => {
+                        let mut words = values.to_vec();
+                        words.resize(*count as usize, 0);
+                        let bytes: Vec<u8> =
+                            words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                        let hex = bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>();
+                        format!(
+                            "register=b{} space={} count={count} data={hex}",
+                            register, space
+                        )
+                    }
+                    None => format!(
+                        "register=b{} space={} count={count} unbound",
+                        register, space
+                    ),
+                };
+                ("constants", detail)
+            }
+            RootParameterBody::Descriptor {
+                kind,
+                register,
+                space,
+            } => {
+                let kind_name = match kind {
+                    RootDescriptorKind::Cbv => "cbv",
+                    RootDescriptorKind::Srv => "srv",
+                    RootDescriptorKind::Uav => "uav",
+                };
+                let detail = match argument {
+                    Some(RootArgument::Buffer {
+                        kind: argument_kind,
+                        resource,
+                        offset,
+                    }) => format!(
+                        "register=b{} space={} kind={} resource={} offset={offset}",
+                        register,
+                        space,
+                        match argument_kind {
+                            md::RootBufferViewKind::ConstantBuffer => "cbv",
+                            md::RootBufferViewKind::ShaderResource => "srv",
+                            md::RootBufferViewKind::UnorderedAccess => "uav",
+                        },
+                        resource.raw()
+                    ),
+                    _ => format!("register=b{} space={} unbound", register, space),
+                };
+                (kind_name, detail)
+            }
+        };
+        report.root_parameters.push(RootParameterReport {
+            index: index as u32,
+            visibility,
+            kind: kind.to_owned(),
+            detail,
+        });
+    }
+}
+
+fn d3d12_descriptor_binding(
+    stage: &'static str,
+    kind: &'static str,
+    space: u32,
+    register: u32,
+    name: &str,
+    reference: md::DescriptorRef,
+    descriptor: &md::Descriptor,
+    parameter: u32,
+) -> BindingReport {
+    let base = BindingReport {
+        stage,
+        kind,
+        set: space,
+        binding: register,
+        name: name.to_owned(),
+        resource: None,
+        offset: 0,
+        size: None,
+        detail: Some(format!(
+            "root={parameter} descriptor={}:{}",
+            reference.heap.raw(),
+            reference.index
+        )),
+    };
+    match descriptor {
+        md::Descriptor::ConstantBufferView {
+            buffer,
+            offset,
+            size,
+        } => BindingReport {
+            resource: *buffer,
+            offset: *offset,
+            size: Some(u64::from(*size)),
+            ..base
+        },
+        md::Descriptor::ShaderResourceView { resource, desc } => BindingReport {
+            resource: *resource,
+            detail: Some(format!(
+                "{} format={}",
+                base.detail.unwrap_or_default(),
+                desc.as_ref()
+                    .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format))
+            )),
+            ..base
+        },
+        md::Descriptor::UnorderedAccessView {
+            resource,
+            counter_resource,
+            desc,
+        } => BindingReport {
+            resource: *resource,
+            detail: Some(format!(
+                "{} format={} counter={}",
+                base.detail.unwrap_or_default(),
+                desc.as_ref()
+                    .map_or_else(|| "-".to_owned(), |desc| names::dxgi_format(desc.format)),
+                counter_resource.map_or_else(|| "-".to_owned(), |id| id.raw().to_string())
+            )),
+            ..base
+        },
+        md::Descriptor::Sampler(desc) => BindingReport {
+            detail: Some(format!(
+                "{} filter={:#x} address={}/{}/{}",
+                base.detail.unwrap_or_default(),
+                desc.filter,
+                desc.address_u,
+                desc.address_v,
+                desc.address_w
+            )),
+            ..base
+        },
+        md::Descriptor::RenderTargetView { resource, .. }
+        | md::Descriptor::DepthStencilView { resource, .. }
+        | md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, .. } => BindingReport {
+            resource: *resource,
+            ..base
+        },
+    }
+}
+
+fn d3d12_root_kind_matches(kind: RootDescriptorKind, binding: &str) -> bool {
+    matches!(
+        (kind, binding),
+        (RootDescriptorKind::Cbv, "cbuffer")
+            | (RootDescriptorKind::Srv, "srv")
+            | (RootDescriptorKind::Uav, "uav")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn d3d12_binding_slot(
+    state: &D3d12State,
+    signature: Option<&RootSignatureDesc>,
+    arguments: &BTreeMap<u32, RootArgument>,
+    visibility: u32,
+    stage: &'static str,
+    kind: &'static str,
+    range_type: u32,
+    space: u32,
+    register: u32,
+    name: &str,
+) -> Option<BindingReport> {
+    let signature = signature?;
+    for (index, parameter) in signature.parameters.iter().enumerate() {
+        if !parameter.visible_to(visibility) {
+            continue;
+        }
+        let parameter_index = index as u32;
+        match &parameter.body {
+            RootParameterBody::Descriptor {
+                kind: root_kind,
+                register: root_register,
+                space: root_space,
+            } if *root_register == register
+                && *root_space == space
+                && d3d12_root_kind_matches(*root_kind, kind) =>
+            {
+                return Some(match arguments.get(&parameter_index) {
+                    Some(RootArgument::Buffer {
+                        kind: argument_kind,
+                        resource,
+                        offset,
+                    }) if matches!(
+                        (*argument_kind, root_kind),
+                        (
+                            md::RootBufferViewKind::ConstantBuffer,
+                            RootDescriptorKind::Cbv
+                        ) | (
+                            md::RootBufferViewKind::ShaderResource,
+                            RootDescriptorKind::Srv
+                        ) | (
+                            md::RootBufferViewKind::UnorderedAccess,
+                            RootDescriptorKind::Uav
+                        )
+                    ) =>
+                    {
+                        BindingReport {
+                            stage,
+                            kind,
+                            set: space,
+                            binding: register,
+                            name: name.to_owned(),
+                            resource: Some(*resource),
+                            offset: *offset,
+                            size: None,
+                            detail: Some(format!("root={parameter_index}")),
+                        }
+                    }
+                    _ => BindingReport {
+                        stage,
+                        kind,
+                        set: space,
+                        binding: register,
+                        name: name.to_owned(),
+                        resource: None,
+                        offset: 0,
+                        size: None,
+                        detail: Some(format!("root={parameter_index} unbound")),
+                    },
+                });
+            }
+            RootParameterBody::Constants {
+                register: root_register,
+                space: root_space,
+                count,
+            } if kind == "cbuffer" && *root_register == register && *root_space == space => {
+                let detail = match arguments.get(&parameter_index) {
+                    Some(RootArgument::Constants { values }) => {
+                        let mut words = values.clone();
+                        words.resize(*count as usize, 0);
+                        let bytes: Vec<u8> =
+                            words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                        let hex = bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>();
+                        format!("root={parameter_index} constants={hex}")
+                    }
+                    _ => format!("root={parameter_index} unbound"),
+                };
+                return Some(BindingReport {
+                    stage,
+                    kind,
+                    set: space,
+                    binding: register,
+                    name: name.to_owned(),
+                    resource: None,
+                    offset: 0,
+                    size: Some(u64::from(*count) * 4),
+                    detail: Some(detail),
+                });
+            }
+            RootParameterBody::DescriptorTable { ranges } => {
+                let Some(range) = ranges.iter().find(|range| {
+                    range.range_type == range_type
+                        && range.space == space
+                        && register >= range.base_register
+                        && register < range.base_register.saturating_add(range.count)
+                }) else {
+                    continue;
+                };
+                let Some(offset) = range.offset.checked_add(register - range.base_register) else {
+                    continue;
+                };
+                let Some(RootArgument::Table { base }) = arguments.get(&parameter_index) else {
+                    return Some(BindingReport {
+                        stage,
+                        kind,
+                        set: space,
+                        binding: register,
+                        name: name.to_owned(),
+                        resource: None,
+                        offset: 0,
+                        size: None,
+                        detail: Some(format!("root={parameter_index} unbound")),
+                    });
+                };
+                let Some(index) = base.index.checked_add(offset) else {
+                    continue;
+                };
+                let reference = md::DescriptorRef {
+                    heap: base.heap,
+                    index,
+                };
+                return Some(match state.descriptor(reference) {
+                    Some(descriptor) => d3d12_descriptor_binding(
+                        stage,
+                        kind,
+                        space,
+                        register,
+                        name,
+                        reference,
+                        descriptor,
+                        parameter_index,
+                    ),
+                    None => BindingReport {
+                        stage,
+                        kind,
+                        set: space,
+                        binding: register,
+                        name: name.to_owned(),
+                        resource: None,
+                        offset: 0,
+                        size: None,
+                        detail: Some(format!(
+                            "root={parameter_index} descriptor={}:{} empty",
+                            base.heap.raw(),
+                            index
+                        )),
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn d3d12_stage_visibility(stage: ShaderStage) -> u32 {
+    match stage {
+        ShaderStage::Vertex => 1,
+        ShaderStage::TessellationControl => 2,
+        ShaderStage::TessellationEvaluation => 3,
+        ShaderStage::Geometry => 4,
+        ShaderStage::Fragment => 5,
+        ShaderStage::Task => 6,
+        ShaderStage::Mesh => 7,
+        ShaderStage::Compute => 0,
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn d3d12_add_reflection_bindings(
+    state: &D3d12State,
+    signature: Option<&RootSignatureDesc>,
+    arguments: &BTreeMap<u32, RootArgument>,
+    stage: &'static str,
+    shader_stage: ShaderStage,
+    reflection: &Reflection,
+    report: &mut crate::DrawReport,
+) {
+    let visibility = d3d12_stage_visibility(shader_stage);
+    for binding in &reflection.bindings {
+        let (kind, range_type) = names::binding_kind(binding.kind);
+        let cbuffer_size = if kind == "cbuffer" {
+            reflection
+                .constant_buffers
+                .iter()
+                .find(|buffer| buffer.space == binding.space && buffer.register == binding.register)
+                .map(|buffer| u64::from(buffer.layout.size()))
+        } else {
+            None
+        };
+        let slots = binding.count.max(1);
+        if slots > 64 {
+            let count = if binding.count == u32::MAX {
+                "unbounded".to_owned()
+            } else {
+                slots.to_string()
+            };
+            report.bindings.push(BindingReport {
+                stage,
+                kind,
+                set: binding.space,
+                binding: binding.register,
+                name: binding.name.clone(),
+                resource: None,
+                offset: 0,
+                size: cbuffer_size,
+                detail: Some(format!("array={count} unbound")),
+            });
+            continue;
+        }
+        for slot in 0..slots {
+            let register = binding.register.saturating_add(slot);
+            let name = if slots > 1 {
+                format!("{}[{slot}]", binding.name)
+            } else {
+                binding.name.clone()
+            };
+            let mut entry = d3d12_binding_slot(
+                state,
+                signature,
+                arguments,
+                visibility,
+                stage,
+                kind,
+                range_type,
+                binding.space,
+                register,
+                &name,
+            )
+            .unwrap_or_else(|| BindingReport {
+                stage,
+                kind,
+                set: binding.space,
+                binding: register,
+                name,
+                resource: None,
+                offset: 0,
+                size: None,
+                detail: Some("unbound".to_owned()),
+            });
+            if entry.size.is_none() {
+                entry.size = cbuffer_size;
+            }
+            report.bindings.push(entry);
+        }
+    }
 }
 
 fn geometry_input(
@@ -1936,120 +2455,8 @@ fn geometry_input(
     })
 }
 
-#[derive(Default)]
-struct D3d12State {
-    pipeline: Option<ObjectId>,
-    state_object: Option<ObjectId>,
-    program: Option<md::SetProgram>,
-    graphics_root: Option<ObjectId>,
-    compute_root: Option<ObjectId>,
-    heaps: Vec<ObjectId>,
-    render_targets: Vec<md::DescriptorRef>,
-    depth_stencil: Option<md::DescriptorRef>,
-    render_pass_resolves: Vec<ObjectId>,
-    vertex_buffers: BTreeMap<u32, md::VertexBufferView>,
-    index_buffer: Option<md::IndexBufferView>,
-    topology: Option<u32>,
-    viewport_count: usize,
-    scissor_count: usize,
-    stencil_ref: u32,
-    blend_factor: Option<[f32; 4]>,
-}
-
-impl D3d12State {
-    fn apply(&mut self, command: &md::Command) {
-        match command {
-            md::Command::SetPipelineState { pipeline } => {
-                self.pipeline = *pipeline;
-                self.state_object = None;
-                self.program = None;
-            }
-            md::Command::ClearState { pipeline } => {
-                self.pipeline = *pipeline;
-                self.state_object = None;
-                self.program = None;
-            }
-            md::Command::SetStateObject { state_object } => {
-                self.state_object = *state_object;
-                self.pipeline = None;
-            }
-            md::Command::SetProgram { program } => {
-                self.program = Some(program.clone());
-            }
-            md::Command::SetGraphicsRootSignature { root_signature } => {
-                self.graphics_root = *root_signature;
-            }
-            md::Command::SetComputeRootSignature { root_signature } => {
-                self.compute_root = *root_signature;
-            }
-            md::Command::SetDescriptorHeaps { heaps } => self.heaps = heaps.clone(),
-            md::Command::OMSetRenderTargets {
-                render_targets,
-                depth_stencil,
-            } => {
-                self.render_targets = render_targets.clone();
-                self.depth_stencil = *depth_stencil;
-            }
-            md::Command::BeginRenderPass {
-                render_targets,
-                depth_stencil,
-                ..
-            } => {
-                self.render_targets = render_targets.iter().map(|target| target.view).collect();
-                self.depth_stencil = depth_stencil.as_ref().map(|depth| depth.view);
-                self.render_pass_resolves.clear();
-                for target in render_targets {
-                    if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
-                        self.render_pass_resolves.push(resolve.destination);
-                    }
-                }
-                if let Some(depth) = depth_stencil {
-                    for ending in [&depth.depth_ending, &depth.stencil_ending] {
-                        if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
-                            self.render_pass_resolves.push(resolve.destination);
-                        }
-                    }
-                }
-            }
-            md::Command::EndRenderPass => {
-                self.render_targets.clear();
-                self.depth_stencil = None;
-                self.render_pass_resolves.clear();
-            }
-            md::Command::IASetVertexBuffers { start_slot, views } => {
-                if views.is_empty() {
-                    self.vertex_buffers.retain(|slot, _| *slot < *start_slot);
-                } else {
-                    for (offset, view) in views.iter().enumerate() {
-                        self.vertex_buffers
-                            .insert(*start_slot + offset as u32, *view);
-                    }
-                }
-            }
-            md::Command::IASetIndexBuffer { view } => self.index_buffer = Some(*view),
-            md::Command::IASetPrimitiveTopology { topology } => self.topology = Some(*topology),
-            md::Command::RSSetViewports { viewports } => self.viewport_count = viewports.len(),
-            md::Command::RSSetScissorRects { rects } => self.scissor_count = rects.len(),
-            md::Command::OMSetStencilRef { value } => self.stencil_ref = *value,
-            md::Command::OMSetBlendFactor { factor } => self.blend_factor = Some(*factor),
-            _ => {}
-        }
-    }
-}
-
 fn d3d12_state(capture: &Capture, frame: u32, event: u32) -> Result<D3d12State, Error> {
-    let commands = frame_commands(capture, frame);
-    if event == 0 || event as usize > commands.len() {
-        return Err(Error::MissingEvent {
-            path: capture.path.clone(),
-            event,
-        });
-    }
-    let mut state = D3d12State::default();
-    for command in commands.iter().take(event as usize) {
-        state.apply(command);
-    }
-    Ok(state)
+    D3d12State::state_at(capture, frame, event)
 }
 
 pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
@@ -2097,6 +2504,14 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
                     graphics.flags,
                     graphics.node_mask
                 ));
+                report.rasterizer = Some(d3d12_rasterizer_state(&graphics.rasterizer_state));
+                report.blend = Some(d3d12_blend_state(
+                    &graphics.blend_state,
+                    graphics.sample_mask,
+                ));
+                report.depth_stencil =
+                    Some(d3d12_depth_stencil_state(&graphics.depth_stencil_state));
+                super::vertex_input_lines(&graphics.input_layout, &mut report.extra);
             }
             md::PipelineDesc::Compute(compute) => {
                 let root = compute
@@ -2143,10 +2558,21 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
                 }
                 report.pipeline_kind = Some("pipeline-stream".to_owned());
                 report.pipeline_detail = Some(stages.join(" "));
+                if let Some(graphics) = desc.graphics() {
+                    report.rasterizer = Some(d3d12_rasterizer_state(&graphics.rasterizer_state));
+                    report.blend = Some(d3d12_blend_state(
+                        &graphics.blend_state,
+                        graphics.sample_mask,
+                    ));
+                    report.depth_stencil =
+                        Some(d3d12_depth_stencil_state(&graphics.depth_stencil_state));
+                    super::vertex_input_lines(graphics.input_layout, &mut report.extra);
+                }
             }
         }
     }
     report.state_object = state.state_object;
+    let mut program_stages = Vec::new();
     if state.pipeline.is_none()
         && let Some(graphics) = resolve_generic_program(capture, &state)?
     {
@@ -2180,6 +2606,20 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             graphics.input_layout.len(),
             graphics.sample_mask.unwrap_or(0)
         ));
+        if let Some(rasterizer) = &graphics.rasterizer {
+            report.rasterizer = Some(d3d12_rasterizer_state(rasterizer));
+        }
+        if let Some(blend) = &graphics.blend {
+            report.blend = Some(d3d12_blend_state(
+                blend,
+                graphics.sample_mask.unwrap_or(u32::MAX),
+            ));
+        }
+        if let Some(depth) = &graphics.depth_stencil {
+            report.depth_stencil = Some(d3d12_depth_stencil_state(depth));
+        }
+        super::vertex_input_lines(&graphics.input_layout, &mut report.extra);
+        program_stages = graphics.stages;
     }
     report.facts.push(format!(
         "graphics-root {} compute-root {}",
@@ -2198,23 +2638,114 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     report
         .facts
         .push(format!("descriptor-heaps {}", heap_list.join(",")));
+    let state_descriptor_text = |reference: md::DescriptorRef| match state
+        .descriptor(reference)
+        .and_then(descriptor_resource_id)
+    {
+        Some(resource) => format!(
+            "{}:{}(resource {})",
+            reference.heap.raw(),
+            reference.index,
+            resource.raw()
+        ),
+        None => format!("{}:{}", reference.heap.raw(), reference.index),
+    };
     report.render_targets = state
         .render_targets
         .iter()
         .map(|target| AttachmentReport {
-            label: descriptor_text(capture, frame, *target),
-            resource: descriptor_resource(capture, frame, *target),
+            label: state_descriptor_text(*target),
+            resource: state.descriptor(*target).and_then(descriptor_resource_id),
         })
         .collect();
     report.depth = state.depth_stencil.map(|target| AttachmentReport {
-        label: descriptor_text(capture, frame, target),
-        resource: descriptor_resource(capture, frame, target),
+        label: state_descriptor_text(target),
+        resource: state.descriptor(target).and_then(descriptor_resource_id),
     });
     report.topology = state.topology;
-    report.viewports = state.viewport_count;
-    report.scissors = state.scissor_count;
+    report.viewports = state.viewports.len();
+    report.scissors = state.scissors.len();
     report.stencil_ref = state.stencil_ref;
     report.blend_factor = state.blend_factor;
+    report.viewport_rects = state
+        .viewports
+        .iter()
+        .map(|viewport| ViewportStateReport {
+            x: f64::from(viewport.top_left_x),
+            y: f64::from(viewport.top_left_y),
+            width: f64::from(viewport.width),
+            height: f64::from(viewport.height),
+            min_depth: f64::from(viewport.min_depth),
+            max_depth: f64::from(viewport.max_depth),
+        })
+        .collect();
+    report.scissor_rects = state
+        .scissors
+        .iter()
+        .map(|rect| ScissorStateReport {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+        .collect();
+    let graphics = match command {
+        md::Command::DrawInstanced { .. }
+        | md::Command::DrawIndexedInstanced { .. }
+        | md::Command::DispatchMesh { .. } => true,
+        md::Command::Dispatch { .. }
+        | md::Command::DispatchRays { .. }
+        | md::Command::DispatchGraph { .. } => false,
+        _ => state
+            .pipeline
+            .and_then(|id| capture.pipelines.get(&id))
+            .map_or(state.state_object.is_some(), |pipeline| {
+                !pipeline.compute_only()
+            }),
+    };
+    let root_signature = state
+        .root_signature_blob(capture, graphics)
+        .and_then(|blob| parse_root_signature(blob).ok());
+    if let Some(signature) = &root_signature {
+        d3d12_root_parameters(&state, signature, graphics, &mut report);
+    }
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, &[]);
+    let arguments = state.arguments(graphics);
+    if let Some(pipeline_id) = state.pipeline
+        && let Some(pipeline) = capture.pipelines.get(&pipeline_id)
+    {
+        for (shader_stage, stage, _visibility, bytecode) in
+            super::constants::stage_for_pipeline(pipeline)
+        {
+            let Ok(Some(reflection)) = super::reflect_bytecode(bytecode, shader_stage, &search)
+            else {
+                continue;
+            };
+            d3d12_add_reflection_bindings(
+                &state,
+                root_signature.as_ref(),
+                arguments,
+                stage,
+                shader_stage,
+                &reflection,
+                &mut report,
+            );
+        }
+    }
+    for (shader_stage, stage, bytecode) in &program_stages {
+        let Ok(Some(reflection)) = super::reflect_bytecode(bytecode, *shader_stage, &search) else {
+            continue;
+        };
+        d3d12_add_reflection_bindings(
+            &state,
+            root_signature.as_ref(),
+            arguments,
+            stage,
+            *shader_stage,
+            &reflection,
+            &mut report,
+        );
+    }
     report.index_buffer = state.index_buffer.map(|buffer| IndexStream {
         resource: buffer.resource,
         offset: buffer.offset,

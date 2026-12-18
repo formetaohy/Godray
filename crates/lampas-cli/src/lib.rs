@@ -188,6 +188,8 @@ pub enum Error {
     MessageStage(&'static str),
     #[error("no call stack recorded for {target}")]
     MissingStack { target: String },
+    #[error("symbol file {path}: {message}")]
+    StackSymbol { path: PathBuf, message: String },
     #[error("{0}")]
     Session(String),
     #[error("{0}")]
@@ -561,6 +563,12 @@ enum Command {
             help = "Resource id from the resources listing"
         )]
         resource: Option<u32>,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Directory to search recursively for module PDB symbols; may be repeated"
+        )]
+        symbols: Vec<PathBuf>,
     },
     #[command(about = "List captured resources")]
     Resources {

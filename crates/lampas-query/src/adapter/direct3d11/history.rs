@@ -182,7 +182,7 @@ fn topology_to_display(raw: u32) -> u32 {
     }
 }
 
-fn default_depth_stencil_desc() -> md::DepthStencilDesc {
+pub(super) fn default_depth_stencil_desc() -> md::DepthStencilDesc {
     md::DepthStencilDesc {
         depth_enable: true,
         depth_write_mask: 1,
@@ -205,7 +205,7 @@ fn default_depth_stencil_desc() -> md::DepthStencilDesc {
     }
 }
 
-fn default_rasterizer_desc() -> md::RasterizerDesc {
+pub(super) fn default_rasterizer_desc() -> md::RasterizerDesc {
     md::RasterizerDesc {
         fill_mode: 3,
         cull_mode: 3,
@@ -237,7 +237,7 @@ fn default_target_blend() -> md::RenderTargetBlendDesc {
     }
 }
 
-fn default_blend_desc() -> md::BlendDesc {
+pub(super) fn default_blend_desc() -> md::BlendDesc {
     md::BlendDesc {
         alpha_to_coverage_enable: false,
         independent_blend_enable: false,

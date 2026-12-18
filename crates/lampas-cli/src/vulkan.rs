@@ -47,6 +47,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             resource,
+            symbols,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -69,7 +70,9 @@ pub(crate) fn dispatch(
                     .command
                     .and_then(|key| data.command_stacks.get(&key))
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text("event", *event_id, stack)?))
+                Ok(Some(crate::stack::text(
+                    "event", *event_id, stack, symbols,
+                )?))
             } else {
                 let resource =
                     ObjectId::from_raw(resource.expect("clap requires an event or resource"));
@@ -84,7 +87,12 @@ pub(crate) fn dispatch(
                     .resource_stacks
                     .get(&resource)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text("resource", resource.raw(), stack)?))
+                Ok(Some(crate::stack::text(
+                    "resource",
+                    resource.raw(),
+                    stack,
+                    symbols,
+                )?))
             }
         }
         Command::Draw { capture, event, .. } => {

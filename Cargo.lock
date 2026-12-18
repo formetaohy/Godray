@@ -1263,6 +1263,7 @@ dependencies = [
  "lampas-shader",
  "lampas-update",
  "libc",
+ "pdb",
  "thiserror 2.0.21",
  "time",
  "windows-sys 0.61.2",

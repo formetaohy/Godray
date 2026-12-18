@@ -10,9 +10,11 @@ pub mod timing;
 
 pub use adapter::{AspectChoice, Selection};
 pub use frame::{
-    Access, AttachmentReport, DrawParameters, DrawReport, Event, EventKind, Frame, IndexStream,
-    PipelineInfo, PixelInfo, ResourceAccess, ResourceInfo, SubmissionInfo, Usage, UsageRow,
-    VertexStream, usage,
+    Access, AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
+    DepthStencilStateReport, DrawParameters, DrawReport, Event, EventKind, Frame, IndexStream,
+    PipelineInfo, PixelInfo, RasterizerStateReport, ResourceAccess, ResourceInfo,
+    RootParameterReport, ScissorStateReport, StencilFaceReport, SubmissionInfo, Usage, UsageRow,
+    VertexStream, ViewportStateReport, usage,
 };
 pub use history::{
     History, HistoryEntry, HistoryOutcome, HistoryReading, HistoryRequest, HistoryResolution,

@@ -3713,3 +3713,258 @@ fn direct3d_fault_reports_dred_breadcrumbs_and_page_faults() {
         "fault-allocation fault=0 kind=existing index=0 type=resource name=buffer",
     );
 }
+
+#[test]
+fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline() {
+    let dir = TempDir::new("draw-state");
+    let capture = dir.path().join("draw-state.lcap");
+    let bytecode = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures/dxbc_debug_embedded.cso"),
+    )
+    .unwrap();
+    let buffer1 = ObjectId::from_raw(1);
+    let buffer2 = ObjectId::from_raw(2);
+    let root = ObjectId::from_raw(8);
+    let pipeline = ObjectId::from_raw(10);
+    let heap = ObjectId::from_raw(30);
+    let queue = ObjectId::from_raw(40);
+    let mut root_blob = Vec::new();
+    for word in [2u32, 1, 24, 0, 0, 0, 0, 5, 36, 1, 44, 2, 1, 0, 0, 0, 0] {
+        root_blob.extend_from_slice(&word.to_le_bytes());
+    }
+    let blend_target = md::RenderTargetBlend {
+        blend_enable: true,
+        logic_op_enable: false,
+        src_blend: 5,
+        dest_blend: 6,
+        blend_op: 1,
+        src_blend_alpha: 5,
+        dest_blend_alpha: 6,
+        blend_op_alpha: 1,
+        logic_op: 0,
+        render_target_write_mask: 0xf,
+    };
+    let stencil_op = md::DepthStencilOp {
+        stencil_fail_op: 2,
+        stencil_depth_fail_op: 3,
+        stencil_pass_op: 4,
+        stencil_func: 7,
+    };
+    let buffer_record = |id, size| md::Record::Resource {
+        id,
+        created: 1,
+        resource: md::ResourceDesc {
+            name: "cbuffer".to_owned(),
+            heap: md::HeapType::Upload,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Buffer { size },
+            placement: md::ResourcePlacement::Committed,
+        },
+    };
+    let descriptor = |buffer, offset, size| md::Descriptor::ConstantBufferView {
+        buffer: Some(buffer),
+        offset,
+        size,
+    };
+    let draw = md::Command::DrawInstanced {
+        vertex_count_per_instance: 3,
+        instance_count: 1,
+        start_vertex_location: 0,
+        start_instance_location: 0,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        buffer_record(buffer1, 256),
+        buffer_record(buffer2, 256),
+        md::Record::RootSignature {
+            id: root,
+            root_signature: md::RootSignature {
+                node_mask: 0,
+                blob: root_blob,
+                library: None,
+            },
+        },
+        md::Record::Pipeline {
+            id: pipeline,
+            pipeline: md::PipelineDesc::Graphics(Box::new(md::GraphicsPipeline {
+                root_signature: Some(root),
+                vs: Vec::new(),
+                ps: bytecode,
+                ds: Vec::new(),
+                hs: Vec::new(),
+                gs: Vec::new(),
+                stream_output: md::StreamOutput {
+                    entries: Vec::new(),
+                    buffer_strides: Vec::new(),
+                    rasterized_stream: 0,
+                },
+                blend_state: md::BlendDesc {
+                    alpha_to_coverage_enable: true,
+                    independent_blend_enable: false,
+                    render_targets: [blend_target; 8],
+                },
+                sample_mask: 0xf0f0f0f0,
+                rasterizer_state: md::RasterizerDesc {
+                    fill_mode: 2,
+                    cull_mode: 3,
+                    front_counter_clockwise: true,
+                    depth_bias: 7,
+                    depth_bias_clamp: 0.5,
+                    slope_scaled_depth_bias: 0.25,
+                    depth_clip_enable: false,
+                    multisample_enable: true,
+                    antialiased_line_enable: true,
+                    forced_sample_count: 2,
+                    conservative_raster: 1,
+                },
+                depth_stencil_state: md::DepthStencilDesc {
+                    depth_enable: true,
+                    depth_write_mask: 0,
+                    depth_func: 4,
+                    stencil_enable: true,
+                    stencil_read_mask: 0x3f,
+                    stencil_write_mask: 0x0f,
+                    front_face: stencil_op,
+                    back_face: stencil_op,
+                },
+                input_layout: vec![md::InputElement {
+                    semantic_name: "POSITION".to_owned(),
+                    semantic_index: 0,
+                    format: 6,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0,
+                    instance_data_step_rate: 0,
+                }],
+                ib_strip_cut_value: 0,
+                primitive_topology_type: 4,
+                num_render_targets: 0,
+                rtv_formats: [0; 8],
+                dsv_format: 0,
+                sample_count: 1,
+                sample_quality: 0,
+                node_mask: 0,
+                cached_pso: Vec::new(),
+                flags: 0,
+            })),
+        },
+        md::Record::DescriptorHeap {
+            id: heap,
+            heap: md::DescriptorHeapDesc {
+                heap_type: 1,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
+            },
+        },
+        md::Record::Descriptor {
+            frame: 1,
+            heap,
+            index: 0,
+            descriptor: descriptor(buffer1, 64, 128),
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::SetDescriptorHeaps { heaps: vec![heap] },
+                    md::Command::SetPipelineState {
+                        pipeline: Some(pipeline),
+                    },
+                    md::Command::SetGraphicsRootSignature {
+                        root_signature: Some(root),
+                    },
+                    md::Command::SetGraphicsRootDescriptorTable {
+                        root_parameter: 0,
+                        base: md::DescriptorRef { heap, index: 0 },
+                    },
+                    md::Command::RSSetViewports {
+                        viewports: vec![md::Viewport {
+                            top_left_x: 1.0,
+                            top_left_y: 2.0,
+                            width: 160.0,
+                            height: 120.0,
+                            min_depth: 0.25,
+                            max_depth: 0.75,
+                        }],
+                    },
+                    md::Command::RSSetScissorRects {
+                        rects: vec![md::Rect {
+                            left: 1,
+                            top: 2,
+                            right: 101,
+                            bottom: 52,
+                        }],
+                    },
+                    md::Command::OMSetBlendFactor {
+                        factor: [0.5, 0.25, 0.125, 1.0],
+                    },
+                    md::Command::OMSetStencilRef { value: 9 },
+                    draw.clone(),
+                    md::Command::DescriptorWrites {
+                        writes: vec![md::DescriptorWrite {
+                            reference: md::DescriptorRef { heap, index: 0 },
+                            descriptor: Some(descriptor(buffer2, 32, 64)),
+                        }],
+                    },
+                    draw,
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let first = run_command(format!("draw {quoted_capture} 9"));
+    assert_eq!(first.code, 0, "{}", first.text);
+    for expected in [
+        "raster polygon=WIREFRAME cull=BACK front=COUNTER_CLOCKWISE bias=7 biasClamp=0.5 slopeBias=0.25 depthClip=0 multisample=1 antialiasedLine=1 forcedSamples=2 conservative=1",
+        "blend alphaToCoverage=1 independent=0 sampleMask=0xf0f0f0f0 targets=8",
+        "blend-target 0 enabled=1 src=SRC_ALPHA dst=ONE_MINUS_SRC_ALPHA op=ADD srcAlpha=SRC_ALPHA dstAlpha=ONE_MINUS_SRC_ALPHA opAlpha=ADD writeMask=0xf logicOp=off",
+        "depth test=1 write=0 cmp=LESS_OR_EQUAL",
+        "stencil test=1 read=0x3f write=0xf front=fail:ZERO,pass:INCREMENT_AND_CLAMP,zfail:REPLACE,cmp:GREATER_OR_EQUAL back=fail:ZERO,pass:INCREMENT_AND_CLAMP,zfail:REPLACE,cmp:GREATER_OR_EQUAL",
+        "blend-factor 0.5 0.25 0.125 1",
+        "topology none vertex-buffers 0 index-buffer none viewports 1 scissors 1 stencil-ref 9",
+        "viewport 0 1,2,160,120 depth=0.25,0.75",
+        "scissor 0 1,2,100x50",
+        "root-parameter 0 visibility=pixel kind=table base=30:0 ranges=cbv:b0[1]@0",
+        "binding stage=ps kind=cbuffer set=0 binding=0 resource=1 offset=64 size=128 name=Frame root=0 descriptor=30:0",
+        "vertexInput 0 binding=0 format=R32G32B32_SFLOAT offset=0 step=0 rate=0 semantic=POSITION0",
+    ] {
+        assert!(
+            first.text.contains(expected),
+            "missing {expected:?} in {}",
+            first.text
+        );
+    }
+    let second = run_command(format!("draw {quoted_capture} 11"));
+    assert_eq!(second.code, 0, "{}", second.text);
+    assert!(
+        second
+            .text
+            .contains("binding stage=ps kind=cbuffer set=0 binding=0 resource=2 offset=32 size=64 name=Frame root=0 descriptor=30:0"),
+        "{}",
+        second.text
+    );
+}

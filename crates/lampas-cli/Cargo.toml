@@ -24,6 +24,7 @@ lampas-minimize = { workspace = true }
 lampas-provision = { workspace = true }
 lampas-query = { workspace = true }
 lampas-update = { workspace = true }
+pdb = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 xxhash-rust = { workspace = true }

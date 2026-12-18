@@ -7,6 +7,7 @@ pub mod format;
 mod history;
 pub mod io;
 pub mod metal;
+mod names;
 pub mod query_report;
 pub mod selection;
 pub mod shader_text;

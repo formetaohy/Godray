@@ -1433,6 +1433,11 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         "render-targets view:5(resource 4) depth none",
         "topology 4 vertex-buffers 1 index-buffer 2@0 format 57 viewports 1 scissors 0 stencil-ref 0",
         "vertex-buffer 0 resource 1 offset 0 stride 12",
+        "raster polygon=SOLID cull=BACK front=CLOCKWISE bias=0 biasClamp=0 slopeBias=0 depthClip=1 scissor=0 multisample=1 antialiasedLine=0 forcedSamples=0 conservative=0",
+        "blend alphaToCoverage=0 independent=0 sampleMask=0xffffffff targets=8",
+        "depth test=1 write=1 cmp=LESS",
+        "viewport 0 0,0,2,2 depth=0,1",
+        "vertexInput 0 binding=0 format=R32G32B32_SFLOAT offset=0 step=0 rate=0 semantic=POSITION0",
     ] {
         assert!(
             draw.text.contains(expected),
@@ -2292,4 +2297,231 @@ fn direct3d11_fault_reports_device_removed_reason() {
         "{}",
         reply.text
     );
+}
+
+#[test]
+fn direct3d11_draw_reports_states_and_reflected_bindings() {
+    let dir = TempDir::new("draw-state");
+    let capture = dir.path().join("capture.lcap");
+    let bytecode = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures/dxbc_debug_embedded.cso"),
+    )
+    .unwrap();
+    let blend_target = md::RenderTargetBlendDesc {
+        blend_enable: true,
+        src_blend: 3,
+        dest_blend: 4,
+        blend_op: 1,
+        src_blend_alpha: 5,
+        dest_blend_alpha: 6,
+        blend_op_alpha: 1,
+        render_target_write_mask: 0x7,
+        logic_op_enable: false,
+        logic_op: 0,
+    };
+    let stencil_op = md::StencilOpDesc {
+        stencil_fail_op: 1,
+        stencil_depth_fail_op: 1,
+        stencil_pass_op: 1,
+        stencil_func: 8,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 512,
+                    usage: 0,
+                    bind_flags: 4,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(md::Texture2DDesc {
+                    width: 2,
+                    height: 2,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: 0,
+                    bind_flags: 8,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    layout: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::View {
+            id: id(20),
+            view: md::View {
+                resource: id(2),
+                kind: md::ViewKind::ShaderResource,
+                desc: md::ViewDesc {
+                    format: 28,
+                    dimension: 4,
+                    ..Default::default()
+                },
+            },
+        },
+        md::Record::Shader {
+            id: id(10),
+            shader: md::Shader {
+                stage: md::ShaderStage::Pixel,
+                bytecode,
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::State {
+            id: id(21),
+            state: md::StateObject::Sampler(md::SamplerDesc {
+                filter: 0x15,
+                address_u: 3,
+                address_v: 3,
+                address_w: 3,
+                mip_lod_bias: 0.0,
+                max_anisotropy: 16,
+                comparison_func: 1,
+                border_color: [0.0; 4],
+                min_lod: 0.0,
+                max_lod: 16.0,
+            }),
+        },
+        md::Record::State {
+            id: id(22),
+            state: md::StateObject::Rasterizer(md::RasterizerDesc {
+                fill_mode: 2,
+                cull_mode: 2,
+                front_counter_clockwise: true,
+                depth_bias: 5,
+                depth_bias_clamp: 1.0,
+                slope_scaled_depth_bias: 2.0,
+                depth_clip_enable: false,
+                scissor_enable: true,
+                multisample_enable: false,
+                antialiased_line_enable: true,
+                forced_sample_count: 0,
+                conservative_raster: 0,
+            }),
+        },
+        md::Record::State {
+            id: id(23),
+            state: md::StateObject::Blend(Box::new(md::BlendDesc {
+                alpha_to_coverage_enable: false,
+                independent_blend_enable: false,
+                render_targets: [blend_target; 8],
+            })),
+        },
+        md::Record::State {
+            id: id(24),
+            state: md::StateObject::DepthStencil(md::DepthStencilDesc {
+                depth_enable: true,
+                depth_write_mask: 0,
+                depth_func: 4,
+                stencil_enable: true,
+                stencil_read_mask: 0x3f,
+                stencil_write_mask: 0x0f,
+                front_face: stencil_op,
+                back_face: stencil_op,
+            }),
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Pixel,
+                    shader: Some(id(10)),
+                    class_instances: Vec::new(),
+                },
+                md::Command::SetConstantBufferRanges {
+                    stage: md::ShaderStage::Pixel,
+                    start_slot: 0,
+                    buffers: vec![Some(id(1))],
+                    first_constants: vec![2],
+                    num_constants: vec![3],
+                },
+                md::Command::SetShaderResources {
+                    stage: md::ShaderStage::Pixel,
+                    start_slot: 1,
+                    views: vec![Some(id(20))],
+                },
+                md::Command::SetSamplers {
+                    stage: md::ShaderStage::Pixel,
+                    start_slot: 2,
+                    samplers: vec![Some(id(21))],
+                },
+                md::Command::SetRasterizerState(Some(id(22))),
+                md::Command::SetBlendState {
+                    state: Some(id(23)),
+                    factor: [0.5, 0.25, 0.125, 1.0],
+                    sample_mask: 0xf,
+                },
+                md::Command::SetDepthStencilState {
+                    state: Some(id(24)),
+                    stencil_ref: 9,
+                },
+                md::Command::SetViewports(vec![lampas_model::direct3d::Viewport {
+                    top_left_x: 1.0,
+                    top_left_y: 2.0,
+                    width: 640.0,
+                    height: 360.0,
+                    min_depth: 0.25,
+                    max_depth: 0.75,
+                }]),
+                md::Command::SetScissorRects(vec![lampas_model::direct3d::Rect {
+                    left: 1,
+                    top: 2,
+                    right: 101,
+                    bottom: 52,
+                }]),
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let draw = run_command(format!("draw {quoted_capture} 10"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    for expected in [
+        "raster polygon=WIREFRAME cull=FRONT front=COUNTER_CLOCKWISE bias=5 biasClamp=1 slopeBias=2 depthClip=0 scissor=1 multisample=0 antialiasedLine=1 forcedSamples=0 conservative=0",
+        "blend alphaToCoverage=0 independent=0 sampleMask=0xf targets=8",
+        "blend-target 0 enabled=1 src=SRC_COLOR dst=ONE_MINUS_SRC_COLOR op=ADD srcAlpha=SRC_ALPHA dstAlpha=ONE_MINUS_SRC_ALPHA opAlpha=ADD writeMask=0x7 logicOp=off",
+        "depth test=1 write=0 cmp=LESS_OR_EQUAL",
+        "stencil test=1 read=0x3f write=0xf front=fail:KEEP,pass:KEEP,zfail:KEEP,cmp:ALWAYS back=fail:KEEP,pass:KEEP,zfail:KEEP,cmp:ALWAYS",
+        "blend-factor 0.5 0.25 0.125 1",
+        "stencil-ref 9",
+        "viewport 0 1,2,640,360 depth=0.25,0.75",
+        "scissor 0 1,2,100x50",
+        "binding stage=ps kind=cbuffer set=0 binding=0 resource=1 offset=32 size=48 name=Frame range firstConstant=2 numConstants=3",
+        "binding stage=ps kind=srv set=0 binding=1 resource=2 offset=0 name=albedoTexture view=20 format=R8G8B8A8_UNORM dimension=4",
+        "binding stage=ps kind=sampler set=0 binding=2 resource=- offset=0 name=linearSampler",
+        "filter=0x15 address=CLAMP/CLAMP/CLAMP cmp=NEVER lod=0..16 aniso=16 bias=0",
+    ] {
+        assert!(
+            draw.text.contains(expected),
+            "missing {expected:?} in {}",
+            draw.text
+        );
+    }
 }

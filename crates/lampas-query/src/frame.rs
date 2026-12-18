@@ -356,6 +356,105 @@ pub struct IndexStream {
     pub format: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct RasterizerStateReport {
+    pub fill: String,
+    pub cull: String,
+    pub front_ccw: bool,
+    pub depth_bias: f64,
+    pub depth_bias_clamp: Option<f64>,
+    pub slope_scaled_depth_bias: Option<f64>,
+    pub depth_clip: Option<bool>,
+    pub scissor: Option<bool>,
+    pub multisample: Option<bool>,
+    pub antialiased_line: Option<bool>,
+    pub forced_samples: u32,
+    pub conservative: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlendTargetReport {
+    pub index: u32,
+    pub enabled: bool,
+    pub logic_op_enabled: bool,
+    pub src_color: String,
+    pub dst_color: String,
+    pub color_op: String,
+    pub src_alpha: String,
+    pub dst_alpha: String,
+    pub alpha_op: String,
+    pub write_mask: u64,
+    pub logic_op: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlendStateReport {
+    pub alpha_to_coverage: bool,
+    pub independent: Option<bool>,
+    pub sample_mask: Option<u32>,
+    pub targets: Vec<BlendTargetReport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StencilFaceReport {
+    pub fail: String,
+    pub pass: String,
+    pub zfail: String,
+    pub compare: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DepthStencilStateReport {
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_compare: String,
+    pub depth_bounds_test: Option<bool>,
+    pub stencil_test: bool,
+    pub stencil_read_mask: u8,
+    pub stencil_write_mask: u8,
+    pub front: StencilFaceReport,
+    pub back: StencilFaceReport,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportStateReport {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub min_depth: f64,
+    pub max_depth: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScissorStateReport {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RootParameterReport {
+    pub index: u32,
+    pub visibility: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BindingReport {
+    pub stage: &'static str,
+    pub kind: &'static str,
+    pub set: u32,
+    pub binding: u32,
+    pub name: String,
+    pub resource: Option<ObjectId>,
+    pub offset: u64,
+    pub size: Option<u64>,
+    pub detail: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DrawReport {
     pub frame: u32,
@@ -375,6 +474,13 @@ pub struct DrawReport {
     pub scissors: usize,
     pub stencil_ref: u32,
     pub blend_factor: Option<[f32; 4]>,
+    pub rasterizer: Option<RasterizerStateReport>,
+    pub blend: Option<BlendStateReport>,
+    pub depth_stencil: Option<DepthStencilStateReport>,
+    pub viewport_rects: Vec<ViewportStateReport>,
+    pub scissor_rects: Vec<ScissorStateReport>,
+    pub root_parameters: Vec<RootParameterReport>,
+    pub bindings: Vec<BindingReport>,
     pub extra: Vec<String>,
     pub resources: Vec<ObjectId>,
 }

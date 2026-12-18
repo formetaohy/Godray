@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
-    PipelineInfo, PixelInfo, QueryValues, ResourceAccess, ResourceInfo, SubmissionInfo,
-    TimestampSample, TimingInfo, VertexStream,
+    Access, AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
+    DepthStencilStateReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
+    PipelineInfo, PixelInfo, QueryValues, RasterizerStateReport, ResourceAccess, ResourceInfo,
+    ScissorStateReport, StencilFaceReport, SubmissionInfo, TimestampSample, TimingInfo,
+    VertexStream, ViewportStateReport,
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11::Capture;
@@ -12,9 +14,14 @@ use lampas_image::PixelFormat;
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 use lampas_model::profile::{GpuProfile, ProfileSample, ProfileSpan};
+use lampas_shader::BindingKind;
+use lampas_shader::dxbc::reflect::Reflection;
+use lampas_shader::reflect::ShaderStage as QueryShaderStage;
 
 use crate::adapter::Error;
+use crate::adapter::debug::DebugSearch;
 use crate::adapter::direct3d11::sampling::resource_format;
+use crate::adapter::names;
 
 pub fn shader_instrumentation_text(
     frame: u32,
@@ -617,7 +624,14 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
     Ok(crate::adapter::query_report::usage_text(&usage))
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy)]
+struct D3d11ConstantBuffer {
+    buffer: ObjectId,
+    first_constant: u32,
+    num_constants: Option<u32>,
+}
+
+#[derive(Clone)]
 struct D3d11DrawState {
     input_layout: Option<ObjectId>,
     vertex_buffers: BTreeMap<u32, md::VertexBufferSlot>,
@@ -626,14 +640,72 @@ struct D3d11DrawState {
     index_offset: u32,
     topology: Option<u32>,
     shaders: [Option<ObjectId>; 6],
+    constant_buffers: [BTreeMap<u32, D3d11ConstantBuffer>; 6],
+    shader_resources: [BTreeMap<u32, ObjectId>; 6],
+    samplers: [BTreeMap<u32, Option<ObjectId>>; 6],
     render_targets: Vec<Option<ObjectId>>,
     depth_stencil: Option<ObjectId>,
     cs_uavs: BTreeMap<u32, ObjectId>,
     om_uavs: BTreeMap<u32, ObjectId>,
-    viewport_count: usize,
-    scissor_count: usize,
-    stencil_ref: u32,
+    blend_state: Option<ObjectId>,
     blend_factor: Option<[f32; 4]>,
+    sample_mask: u32,
+    depth_stencil_state: Option<ObjectId>,
+    stencil_ref: u32,
+    rasterizer_state: Option<ObjectId>,
+    viewports: Vec<lampas_model::direct3d::Viewport>,
+    scissors: Vec<lampas_model::direct3d::Rect>,
+}
+
+impl Default for D3d11DrawState {
+    fn default() -> Self {
+        Self {
+            input_layout: None,
+            vertex_buffers: BTreeMap::new(),
+            index_buffer: None,
+            index_format: 0,
+            index_offset: 0,
+            topology: None,
+            shaders: [None; 6],
+            constant_buffers: std::array::from_fn(|_| BTreeMap::new()),
+            shader_resources: std::array::from_fn(|_| BTreeMap::new()),
+            samplers: std::array::from_fn(|_| BTreeMap::new()),
+            render_targets: Vec::new(),
+            depth_stencil: None,
+            cs_uavs: BTreeMap::new(),
+            om_uavs: BTreeMap::new(),
+            blend_state: None,
+            blend_factor: None,
+            sample_mask: u32::MAX,
+            depth_stencil_state: None,
+            stencil_ref: 0,
+            rasterizer_state: None,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+        }
+    }
+}
+
+fn apply_slot_values<T: Clone>(
+    slots: &mut BTreeMap<u32, T>,
+    start_slot: u32,
+    values: &[Option<T>],
+) {
+    if values.is_empty() {
+        slots.retain(|slot, _| *slot < start_slot);
+        return;
+    }
+    for (offset, value) in values.iter().enumerate() {
+        let slot = start_slot + offset as u32;
+        match value {
+            Some(value) => {
+                slots.insert(slot, value.clone());
+            }
+            None => {
+                slots.remove(&slot);
+            }
+        }
+    }
 }
 
 fn stage_index(stage: md::ShaderStage) -> usize {
@@ -706,8 +778,81 @@ fn apply_state_command(
             *slot = if class_instances.is_empty() {
                 *shader
             } else {
-                class_instances.iter().flatten().next().copied()
+                class_instances.iter().flatten().next().copied().or(*shader)
             };
+        }
+        md::Command::SetConstantBuffers {
+            stage,
+            start_slot,
+            buffers,
+        } => {
+            let values: Vec<Option<D3d11ConstantBuffer>> = buffers
+                .iter()
+                .map(|buffer| {
+                    buffer.map(|buffer| D3d11ConstantBuffer {
+                        buffer,
+                        first_constant: 0,
+                        num_constants: None,
+                    })
+                })
+                .collect();
+            apply_slot_values(
+                &mut state.constant_buffers[stage_index(*stage)],
+                *start_slot,
+                &values,
+            );
+        }
+        md::Command::SetConstantBufferRanges {
+            stage,
+            start_slot,
+            buffers,
+            first_constants,
+            num_constants,
+        } => {
+            let values: Vec<Option<D3d11ConstantBuffer>> = buffers
+                .iter()
+                .enumerate()
+                .map(|(offset, buffer)| {
+                    buffer.map(|buffer| D3d11ConstantBuffer {
+                        buffer,
+                        first_constant: first_constants.get(offset).copied().unwrap_or(0),
+                        num_constants: num_constants
+                            .get(offset)
+                            .copied()
+                            .filter(|count| *count != u32::MAX),
+                    })
+                })
+                .collect();
+            apply_slot_values(
+                &mut state.constant_buffers[stage_index(*stage)],
+                *start_slot,
+                &values,
+            );
+        }
+        md::Command::SetShaderResources {
+            stage,
+            start_slot,
+            views,
+        } => {
+            apply_slot_values(
+                &mut state.shader_resources[stage_index(*stage)],
+                *start_slot,
+                views,
+            );
+        }
+        md::Command::SetSamplers {
+            stage,
+            start_slot,
+            samplers,
+        } => {
+            let slots = &mut state.samplers[stage_index(*stage)];
+            if samplers.is_empty() {
+                slots.retain(|slot, _| *slot < *start_slot);
+            } else {
+                for (offset, sampler) in samplers.iter().enumerate() {
+                    slots.insert(*start_slot + offset as u32, *sampler);
+                }
+            }
         }
         md::Command::SetRenderTargets {
             render_targets,
@@ -752,10 +897,25 @@ fn apply_state_command(
         } => {
             apply_uav_state(&mut state.cs_uavs, *start_slot, views);
         }
-        md::Command::SetBlendState { factor, .. } => state.blend_factor = Some(*factor),
-        md::Command::SetDepthStencilState { stencil_ref, .. } => state.stencil_ref = *stencil_ref,
-        md::Command::SetViewports(viewports) => state.viewport_count = viewports.len(),
-        md::Command::SetScissorRects(rects) => state.scissor_count = rects.len(),
+        md::Command::SetBlendState {
+            state: blend,
+            factor,
+            sample_mask,
+        } => {
+            state.blend_state = *blend;
+            state.blend_factor = Some(*factor);
+            state.sample_mask = *sample_mask;
+        }
+        md::Command::SetDepthStencilState {
+            state: depth_stencil,
+            stencil_ref,
+        } => {
+            state.depth_stencil_state = *depth_stencil;
+            state.stencil_ref = *stencil_ref;
+        }
+        md::Command::SetRasterizerState(rasterizer) => state.rasterizer_state = *rasterizer,
+        md::Command::SetViewports(viewports) => state.viewports = viewports.clone(),
+        md::Command::SetScissorRects(rects) => state.scissors = rects.clone(),
         md::Command::ClearState => *state = D3d11DrawState::default(),
         md::Command::ExecuteCommandList {
             list,
@@ -807,6 +967,375 @@ fn view_label(capture: &Capture, view: ObjectId) -> (String, Option<ObjectId>) {
             Some(entry.resource),
         ),
         None => (format!("view:{view}"), None),
+    }
+}
+
+fn d3d11_rasterizer_report(desc: &md::RasterizerDesc) -> RasterizerStateReport {
+    RasterizerStateReport {
+        fill: names::d3d_fill_mode(desc.fill_mode),
+        cull: names::d3d_cull_mode(desc.cull_mode),
+        front_ccw: desc.front_counter_clockwise,
+        depth_bias: f64::from(desc.depth_bias),
+        depth_bias_clamp: Some(f64::from(desc.depth_bias_clamp)),
+        slope_scaled_depth_bias: Some(f64::from(desc.slope_scaled_depth_bias)),
+        depth_clip: Some(desc.depth_clip_enable),
+        scissor: Some(desc.scissor_enable),
+        multisample: Some(desc.multisample_enable),
+        antialiased_line: Some(desc.antialiased_line_enable),
+        forced_samples: desc.forced_sample_count,
+        conservative: desc.conservative_raster,
+    }
+}
+
+fn d3d11_blend_report(desc: &md::BlendDesc, sample_mask: u32) -> BlendStateReport {
+    BlendStateReport {
+        alpha_to_coverage: desc.alpha_to_coverage_enable,
+        independent: Some(desc.independent_blend_enable),
+        sample_mask: Some(sample_mask),
+        targets: desc
+            .render_targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| BlendTargetReport {
+                index: index as u32,
+                enabled: target.blend_enable,
+                logic_op_enabled: target.logic_op_enable,
+                src_color: names::d3d_blend_factor(target.src_blend),
+                dst_color: names::d3d_blend_factor(target.dest_blend),
+                color_op: names::d3d_blend_op(target.blend_op),
+                src_alpha: names::d3d_blend_factor(target.src_blend_alpha),
+                dst_alpha: names::d3d_blend_factor(target.dest_blend_alpha),
+                alpha_op: names::d3d_blend_op(target.blend_op_alpha),
+                write_mask: u64::from(target.render_target_write_mask),
+                logic_op: names::d3d_logic_op(target.logic_op),
+            })
+            .collect(),
+    }
+}
+
+fn d3d11_depth_stencil_report(desc: &md::DepthStencilDesc) -> DepthStencilStateReport {
+    let face = |face: &md::StencilOpDesc| StencilFaceReport {
+        fail: names::d3d_stencil_op(face.stencil_fail_op),
+        pass: names::d3d_stencil_op(face.stencil_pass_op),
+        zfail: names::d3d_stencil_op(face.stencil_depth_fail_op),
+        compare: names::d3d_compare_op(face.stencil_func),
+    };
+    DepthStencilStateReport {
+        depth_test: desc.depth_enable,
+        depth_write: desc.depth_write_mask != 0,
+        depth_compare: names::d3d_compare_op(desc.depth_func),
+        depth_bounds_test: None,
+        stencil_test: desc.stencil_enable,
+        stencil_read_mask: desc.stencil_read_mask,
+        stencil_write_mask: desc.stencil_write_mask,
+        front: face(&desc.front_face),
+        back: face(&desc.back_face),
+    }
+}
+
+fn d3d11_rasterizer_desc(capture: &Capture, state: &D3d11DrawState) -> md::RasterizerDesc {
+    match state
+        .rasterizer_state
+        .and_then(|id| capture.states.get(&id))
+    {
+        Some(md::StateObject::Rasterizer(desc)) => *desc,
+        _ => super::history::default_rasterizer_desc(),
+    }
+}
+
+fn d3d11_blend_desc(capture: &Capture, state: &D3d11DrawState) -> md::BlendDesc {
+    match state.blend_state.and_then(|id| capture.states.get(&id)) {
+        Some(md::StateObject::Blend(desc)) => **desc,
+        _ => super::history::default_blend_desc(),
+    }
+}
+
+fn d3d11_depth_stencil_desc(capture: &Capture, state: &D3d11DrawState) -> md::DepthStencilDesc {
+    match state
+        .depth_stencil_state
+        .and_then(|id| capture.states.get(&id))
+    {
+        Some(md::StateObject::DepthStencil(desc)) => *desc,
+        _ => super::history::default_depth_stencil_desc(),
+    }
+}
+
+fn d3d11_cbuffer_binding(
+    state: &D3d11DrawState,
+    index: usize,
+    stage: &'static str,
+    name: &str,
+    space: u32,
+    register: u32,
+    layout_size: Option<u64>,
+    report: &mut crate::DrawReport,
+) {
+    match state.constant_buffers[index].get(&register) {
+        Some(bound) => {
+            let offset = u64::from(bound.first_constant) * 16;
+            let size = bound
+                .num_constants
+                .map(|count| u64::from(count) * 16)
+                .or(layout_size);
+            let detail = if bound.first_constant != 0 || bound.num_constants.is_some() {
+                Some(format!(
+                    "range firstConstant={} numConstants={}",
+                    bound.first_constant,
+                    bound
+                        .num_constants
+                        .map_or_else(|| "all".to_owned(), |count| count.to_string())
+                ))
+            } else {
+                None
+            };
+            report.bindings.push(BindingReport {
+                stage,
+                kind: "cbuffer",
+                set: space,
+                binding: register,
+                name: name.to_owned(),
+                resource: Some(bound.buffer),
+                offset,
+                size,
+                detail,
+            });
+        }
+        None => report.bindings.push(BindingReport {
+            stage,
+            kind: "cbuffer",
+            set: space,
+            binding: register,
+            name: name.to_owned(),
+            resource: None,
+            offset: 0,
+            size: layout_size,
+            detail: Some("unbound".to_owned()),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn d3d11_view_binding(
+    capture: &Capture,
+    stage: &'static str,
+    kind: &'static str,
+    space: u32,
+    register: u32,
+    name: &str,
+    view: Option<ObjectId>,
+    report: &mut crate::DrawReport,
+) {
+    let (resource, detail) = match view {
+        Some(view) => match capture.views.get(&view) {
+            Some(entry) => (
+                Some(entry.resource),
+                Some(format!(
+                    "view={} format={} dimension={}",
+                    view.raw(),
+                    names::dxgi_format(entry.desc.format),
+                    entry.desc.dimension
+                )),
+            ),
+            None => (None, Some(format!("view={} missing", view.raw()))),
+        },
+        None => (None, Some("unbound".to_owned())),
+    };
+    report.bindings.push(BindingReport {
+        stage,
+        kind,
+        set: space,
+        binding: register,
+        name: name.to_owned(),
+        resource,
+        offset: 0,
+        size: None,
+        detail,
+    });
+}
+
+fn d3d11_sampler_binding(
+    capture: &Capture,
+    state: &D3d11DrawState,
+    index: usize,
+    stage: &'static str,
+    space: u32,
+    register: u32,
+    name: &str,
+    report: &mut crate::DrawReport,
+) {
+    let detail = match state.samplers[index].get(&register).copied() {
+        Some(Some(id)) => match capture.states.get(&id) {
+            Some(md::StateObject::Sampler(desc)) => {
+                let max_lod = if desc.max_lod == f32::MAX {
+                    "max".to_owned()
+                } else {
+                    crate::adapter::format::short(f64::from(desc.max_lod))
+                };
+                Some(format!(
+                    "filter={:#x} address={}/{}/{} cmp={} lod={}..{} aniso={} bias={}",
+                    desc.filter,
+                    names::d3d_texture_address(desc.address_u),
+                    names::d3d_texture_address(desc.address_v),
+                    names::d3d_texture_address(desc.address_w),
+                    names::d3d_compare_op(desc.comparison_func),
+                    crate::adapter::format::short(f64::from(desc.min_lod)),
+                    max_lod,
+                    desc.max_anisotropy,
+                    crate::adapter::format::short(f64::from(desc.mip_lod_bias))
+                ))
+            }
+            _ => Some(format!("state={}", id.raw())),
+        },
+        Some(None) => Some("default sampler".to_owned()),
+        None => Some("unbound".to_owned()),
+    };
+    report.bindings.push(BindingReport {
+        stage,
+        kind: "sampler",
+        set: space,
+        binding: register,
+        name: name.to_owned(),
+        resource: None,
+        offset: 0,
+        size: None,
+        detail,
+    });
+}
+
+fn query_shader_stage(stage: md::ShaderStage) -> QueryShaderStage {
+    match stage {
+        md::ShaderStage::Vertex => QueryShaderStage::Vertex,
+        md::ShaderStage::Pixel => QueryShaderStage::Fragment,
+        md::ShaderStage::Compute => QueryShaderStage::Compute,
+        md::ShaderStage::Geometry => QueryShaderStage::Geometry,
+        md::ShaderStage::Hull => QueryShaderStage::TessellationControl,
+        md::ShaderStage::Domain => QueryShaderStage::TessellationEvaluation,
+    }
+}
+
+fn d3d11_add_reflection_bindings(
+    capture: &Capture,
+    state: &D3d11DrawState,
+    stage: md::ShaderStage,
+    reflection: &Reflection,
+    report: &mut crate::DrawReport,
+) {
+    let index = stage_index(stage);
+    let label = stage.name();
+    let mut used_buffers = BTreeSet::new();
+    for binding in &reflection.bindings {
+        let (kind, _) = names::binding_kind(binding.kind);
+        let slots = binding.count.max(1);
+        if slots > 64 {
+            let count = if binding.count == u32::MAX {
+                "unbounded".to_owned()
+            } else {
+                slots.to_string()
+            };
+            report.bindings.push(BindingReport {
+                stage: label,
+                kind,
+                set: binding.space,
+                binding: binding.register,
+                name: binding.name.clone(),
+                resource: None,
+                offset: 0,
+                size: None,
+                detail: Some(format!("array={count} unbound")),
+            });
+            continue;
+        }
+        for slot in 0..slots {
+            let register = binding.register.saturating_add(slot);
+            let name = if slots > 1 {
+                format!("{}[{slot}]", binding.name)
+            } else {
+                binding.name.clone()
+            };
+            match binding.kind {
+                BindingKind::UniformBuffer => {
+                    used_buffers.insert((binding.space, binding.register));
+                    let layout_size = reflection
+                        .constant_buffers
+                        .iter()
+                        .find(|buffer| buffer.space == binding.space && buffer.name == binding.name)
+                        .or_else(|| {
+                            reflection.constant_buffers.iter().find(|buffer| {
+                                buffer.space == binding.space && buffer.register == binding.register
+                            })
+                        })
+                        .map(|buffer| u64::from(buffer.layout.size()));
+                    d3d11_cbuffer_binding(
+                        state,
+                        index,
+                        label,
+                        &name,
+                        binding.space,
+                        register,
+                        layout_size,
+                        report,
+                    );
+                }
+                BindingKind::Sampler { .. } => {
+                    d3d11_sampler_binding(
+                        capture,
+                        state,
+                        index,
+                        label,
+                        binding.space,
+                        register,
+                        &name,
+                        report,
+                    );
+                }
+                BindingKind::StorageBuffer { read_only: false }
+                | BindingKind::StorageImage { read_only: false } => {
+                    let view = match stage {
+                        md::ShaderStage::Pixel => state.om_uavs.get(&register).copied(),
+                        md::ShaderStage::Compute => state.cs_uavs.get(&register).copied(),
+                        _ => None,
+                    };
+                    d3d11_view_binding(
+                        capture,
+                        label,
+                        "uav",
+                        binding.space,
+                        register,
+                        &name,
+                        view,
+                        report,
+                    );
+                }
+                _ => {
+                    let view = state.shader_resources[index].get(&register).copied();
+                    d3d11_view_binding(
+                        capture,
+                        label,
+                        kind,
+                        binding.space,
+                        register,
+                        &name,
+                        view,
+                        report,
+                    );
+                }
+            }
+        }
+    }
+    for buffer in &reflection.constant_buffers {
+        if used_buffers.contains(&(buffer.space, buffer.register)) {
+            continue;
+        }
+        d3d11_cbuffer_binding(
+            state,
+            index,
+            label,
+            &buffer.name,
+            buffer.space,
+            buffer.register,
+            Some(u64::from(buffer.layout.size())),
+            report,
+        );
     }
 }
 
@@ -863,10 +1392,68 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         report.depth = Some(AttachmentReport { label, resource });
     }
     report.topology = state.topology;
-    report.viewports = state.viewport_count;
-    report.scissors = state.scissor_count;
+    report.viewports = state.viewports.len();
+    report.scissors = state.scissors.len();
     report.stencil_ref = state.stencil_ref;
     report.blend_factor = state.blend_factor;
+    let rasterizer = d3d11_rasterizer_desc(capture, &state);
+    report.rasterizer = Some(d3d11_rasterizer_report(&rasterizer));
+    let blend = d3d11_blend_desc(capture, &state);
+    report.blend = Some(d3d11_blend_report(&blend, state.sample_mask));
+    let depth_stencil = d3d11_depth_stencil_desc(capture, &state);
+    report.depth_stencil = Some(d3d11_depth_stencil_report(&depth_stencil));
+    report.viewport_rects = state
+        .viewports
+        .iter()
+        .map(|viewport| ViewportStateReport {
+            x: f64::from(viewport.top_left_x),
+            y: f64::from(viewport.top_left_y),
+            width: f64::from(viewport.width),
+            height: f64::from(viewport.height),
+            min_depth: f64::from(viewport.min_depth),
+            max_depth: f64::from(viewport.max_depth),
+        })
+        .collect();
+    report.scissor_rects = state
+        .scissors
+        .iter()
+        .map(|rect| ScissorStateReport {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+        .collect();
+    if let Some(layout_id) = state.input_layout
+        && let Some(layout) = capture.input_layouts.get(&layout_id)
+    {
+        crate::adapter::direct3d::vertex_input_lines(&layout.elements, &mut report.extra);
+    }
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, &[]);
+    let stages: &[md::ShaderStage] = if compute {
+        &[md::ShaderStage::Compute]
+    } else {
+        &[
+            md::ShaderStage::Vertex,
+            md::ShaderStage::Hull,
+            md::ShaderStage::Domain,
+            md::ShaderStage::Geometry,
+            md::ShaderStage::Pixel,
+        ]
+    };
+    for stage in stages {
+        let Some(shader_id) = state.shaders[stage_index(*stage)] else {
+            continue;
+        };
+        let Some(shader) = capture.shaders.get(&shader_id) else {
+            continue;
+        };
+        let Ok(Some(reflection)) = search.reflect(&shader.bytecode, query_shader_stage(*stage))
+        else {
+            continue;
+        };
+        d3d11_add_reflection_bindings(capture, &state, *stage, &reflection, &mut report);
+    }
     if let Some(Some(resource)) = state.index_buffer {
         report.index_buffer = Some(IndexStream {
             resource,

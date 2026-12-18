@@ -289,6 +289,158 @@ pub(crate) fn draw_text(report: &DrawReport) -> String {
             ),
         };
     }
+    if let Some(rasterizer) = &report.rasterizer {
+        let _ = write!(
+            out,
+            "raster polygon={} cull={} front={} bias={}",
+            rasterizer.fill,
+            rasterizer.cull,
+            if rasterizer.front_ccw {
+                "COUNTER_CLOCKWISE"
+            } else {
+                "CLOCKWISE"
+            },
+            short(rasterizer.depth_bias)
+        );
+        if let Some(clamp) = rasterizer.depth_bias_clamp {
+            let _ = write!(out, " biasClamp={}", short(clamp));
+        }
+        if let Some(slope) = rasterizer.slope_scaled_depth_bias {
+            let _ = write!(out, " slopeBias={}", short(slope));
+        }
+        if let Some(depth_clip) = rasterizer.depth_clip {
+            let _ = write!(out, " depthClip={}", flag(depth_clip));
+        }
+        if let Some(scissor) = rasterizer.scissor {
+            let _ = write!(out, " scissor={}", flag(scissor));
+        }
+        if let Some(multisample) = rasterizer.multisample {
+            let _ = write!(out, " multisample={}", flag(multisample));
+        }
+        if let Some(antialiased_line) = rasterizer.antialiased_line {
+            let _ = write!(out, " antialiasedLine={}", flag(antialiased_line));
+        }
+        let _ = writeln!(
+            out,
+            " forcedSamples={} conservative={}",
+            rasterizer.forced_samples, rasterizer.conservative
+        );
+    }
+    if let Some(blend) = &report.blend {
+        let _ = write!(
+            out,
+            "blend alphaToCoverage={}",
+            flag(blend.alpha_to_coverage)
+        );
+        if let Some(independent) = blend.independent {
+            let _ = write!(out, " independent={}", flag(independent));
+        }
+        if let Some(mask) = blend.sample_mask {
+            let _ = write!(out, " sampleMask={mask:#x}");
+        }
+        let _ = writeln!(out, " targets={}", blend.targets.len());
+        for target in &blend.targets {
+            let _ = writeln!(
+                out,
+                "blend-target {} enabled={} src={} dst={} op={} srcAlpha={} dstAlpha={} opAlpha={} writeMask={:#x} logicOp={}",
+                target.index,
+                flag(target.enabled),
+                target.src_color,
+                target.dst_color,
+                target.color_op,
+                target.src_alpha,
+                target.dst_alpha,
+                target.alpha_op,
+                target.write_mask,
+                if target.logic_op_enabled {
+                    target.logic_op.as_str()
+                } else {
+                    "off"
+                }
+            );
+        }
+    }
+    if let Some(depth) = &report.depth_stencil {
+        let _ = write!(
+            out,
+            "depth test={} write={} cmp={}",
+            flag(depth.depth_test),
+            flag(depth.depth_write),
+            depth.depth_compare
+        );
+        if let Some(bounds) = depth.depth_bounds_test {
+            let _ = write!(out, " boundsTest={}", flag(bounds));
+        }
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "stencil test={} read={:#x} write={:#x} front=fail:{},pass:{},zfail:{},cmp:{} back=fail:{},pass:{},zfail:{},cmp:{}",
+            flag(depth.stencil_test),
+            depth.stencil_read_mask,
+            depth.stencil_write_mask,
+            depth.front.fail,
+            depth.front.pass,
+            depth.front.zfail,
+            depth.front.compare,
+            depth.back.fail,
+            depth.back.pass,
+            depth.back.zfail,
+            depth.back.compare
+        );
+    }
+    for (index, viewport) in report.viewport_rects.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "viewport {index} {},{},{},{} depth={},{}",
+            short(viewport.x),
+            short(viewport.y),
+            short(viewport.width),
+            short(viewport.height),
+            short(viewport.min_depth),
+            short(viewport.max_depth)
+        );
+    }
+    for (index, scissor) in report.scissor_rects.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "scissor {index} {},{},{}x{}",
+            scissor.left,
+            scissor.top,
+            scissor.right.saturating_sub(scissor.left),
+            scissor.bottom.saturating_sub(scissor.top)
+        );
+    }
+    for parameter in &report.root_parameters {
+        let _ = writeln!(
+            out,
+            "root-parameter {} visibility={} kind={} {}",
+            parameter.index, parameter.visibility, parameter.kind, parameter.detail
+        );
+    }
+    for binding in &report.bindings {
+        let _ = write!(
+            out,
+            "binding stage={} kind={} set={} binding={} resource={} offset={}",
+            binding.stage,
+            binding.kind,
+            binding.set,
+            binding.binding,
+            binding
+                .resource
+                .map_or_else(|| "-".to_owned(), |resource| resource.raw().to_string()),
+            binding.offset
+        );
+        if let Some(size) = binding.size {
+            let _ = write!(out, " size={size}");
+        }
+        if !binding.name.is_empty() {
+            let _ = write!(out, " name={}", quote(&binding.name));
+        }
+        if let Some(detail) = &binding.detail {
+            let _ = write!(out, " {detail}");
+        }
+        out.push('\n');
+    }
     for line in &report.extra {
         out.push_str(line);
         out.push('\n');
