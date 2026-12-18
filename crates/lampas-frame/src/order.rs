@@ -24,8 +24,6 @@ impl UnorderedSpan {
     }
 }
 
-pub(crate) const IMAGE_TILE: u32 = 16;
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Space {
     Buffer {
@@ -36,7 +34,7 @@ pub(crate) enum Space {
         mips: u64,
         layers: u64,
         aspects: u32,
-        tile_prefix: [u64; 17],
+        pixel_prefix: [u64; 17],
     },
     Opaque,
 }
@@ -50,25 +48,17 @@ fn mip_extent(extent: [u32; 3], mip: u32) -> [u32; 3] {
     ]
 }
 
-fn tile_extent(extent: [u32; 3]) -> [u32; 3] {
-    [
-        extent[0].div_ceil(IMAGE_TILE),
-        extent[1].div_ceil(IMAGE_TILE),
-        extent[2].div_ceil(IMAGE_TILE),
-    ]
-}
-
 impl Space {
     pub(crate) fn image(extent: [u32; 3], mips: u64, layers: u64, aspects: u32) -> Space {
         let cells = mips.max(1).checked_mul(layers.max(1));
         let mips = u64::from(mips.clamp(1, 16) as u32);
-        let mut tile_prefix = [0u64; 17];
+        let mut pixel_prefix = [0u64; 17];
         for mip in 0..mips {
-            let tiles = tile_extent(mip_extent(extent, mip as u32));
-            let count = u64::from(tiles[0])
-                .saturating_mul(u64::from(tiles[1]))
-                .saturating_mul(u64::from(tiles[2]));
-            tile_prefix[mip as usize + 1] = tile_prefix[mip as usize].saturating_add(count);
+            let dims = mip_extent(extent, mip as u32);
+            let count = u64::from(dims[0])
+                .saturating_mul(u64::from(dims[1]))
+                .saturating_mul(u64::from(dims[2]));
+            pixel_prefix[mip as usize + 1] = pixel_prefix[mip as usize].saturating_add(count);
         }
         match cells {
             Some(cells) if cells <= lampas_model::vulkan::object::MAX_IMAGE_SUBRESOURCES => {
@@ -77,7 +67,7 @@ impl Space {
                     mips,
                     layers: layers.max(1),
                     aspects,
-                    tile_prefix,
+                    pixel_prefix,
                 }
             }
             _ => Space::Opaque,
@@ -91,14 +81,14 @@ impl Space {
                 mips,
                 layers,
                 aspects,
-                tile_prefix,
+                pixel_prefix,
                 ..
             } => {
                 let slots = u64::from(aspects.count_ones()).max(1);
-                let tiles = tile_prefix[mips.min(16) as usize];
+                let pixels = pixel_prefix[mips.min(16) as usize];
                 slots
                     .saturating_mul(layers.max(1))
-                    .saturating_mul(tiles)
+                    .saturating_mul(pixels)
                     .max(1)
             }
             Self::Opaque => 1,
@@ -136,7 +126,7 @@ impl Space {
                     mips,
                     layers,
                     aspects,
-                    tile_prefix,
+                    pixel_prefix,
                 },
                 ResourceSpan::ImageRegion {
                     range,
@@ -146,7 +136,7 @@ impl Space {
             ) => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
-                let tiles_per_layer = tile_prefix[mips as usize];
+                let pixels_per_layer = pixel_prefix[mips as usize];
                 let base_mip = u64::from(range.base_mip_level).min(mips - 1);
                 let last_mip =
                     (base_mip + u64::from(range.level_count.max(1))).clamp(base_mip + 1, mips);
@@ -164,42 +154,32 @@ impl Space {
                         continue;
                     }
                     for mip in base_mip..last_mip {
-                        let tile_dims = tile_extent(mip_extent(extent, mip as u32));
-                        let start_x = (offset[0] / IMAGE_TILE).min(tile_dims[0]);
-                        let end_x = (offset[0]
-                            .saturating_add(region_extent[0])
-                            .div_ceil(IMAGE_TILE))
-                        .min(tile_dims[0]);
-                        let start_y = (offset[1] / IMAGE_TILE).min(tile_dims[1]);
-                        let end_y = (offset[1]
-                            .saturating_add(region_extent[1])
-                            .div_ceil(IMAGE_TILE))
-                        .min(tile_dims[1]);
-                        let start_z = (offset[2] / IMAGE_TILE).min(tile_dims[2]);
-                        let end_z = (offset[2]
-                            .saturating_add(region_extent[2])
-                            .div_ceil(IMAGE_TILE))
-                        .min(tile_dims[2]);
+                        let dims = mip_extent(extent, mip as u32);
+                        let start_x = offset[0].min(dims[0]);
+                        let end_x = offset[0].saturating_add(region_extent[0]).min(dims[0]);
+                        let start_y = offset[1].min(dims[1]);
+                        let end_y = offset[1].saturating_add(region_extent[1]).min(dims[1]);
+                        let start_z = offset[2].min(dims[2]);
+                        let end_z = offset[2].saturating_add(region_extent[2]).min(dims[2]);
                         if start_x >= end_x || start_y >= end_y || start_z >= end_z {
                             continue;
                         }
-                        let base_tile = tile_prefix[mip as usize];
+                        let level_base = pixel_prefix[mip as usize];
+                        let width = u64::from(dims[0]);
+                        let height = u64::from(dims[1]);
                         for layer in base_layer..last_layer {
-                            let base = (slot * layers + layer) * tiles_per_layer + base_tile;
-                            if start_x == 0 && end_x == tile_dims[0] {
-                                let start_row = start_z * tile_dims[1] + start_y;
-                                let end_row = end_z * tile_dims[1] + end_y;
-                                intervals.push((
-                                    base + u64::from(start_row) * u64::from(tile_dims[0]),
-                                    base + u64::from(end_row) * u64::from(tile_dims[0]),
-                                ));
+                            let base = (slot * layers + layer) * pixels_per_layer + level_base;
+                            if start_x == 0 && end_x == dims[0] {
+                                let start_row = u64::from(start_z) * height + u64::from(start_y);
+                                let end_row = u64::from(end_z) * height + u64::from(end_y);
+                                intervals.push((base + start_row * width, base + end_row * width));
                             } else {
                                 for z in start_z..end_z {
                                     for y in start_y..end_y {
-                                        let row = (z * tile_dims[1] + y) * tile_dims[0];
+                                        let row = u64::from(z) * height + u64::from(y);
                                         intervals.push((
-                                            base + u64::from(row) + u64::from(start_x),
-                                            base + u64::from(row) + u64::from(end_x),
+                                            base + row * width + u64::from(start_x),
+                                            base + row * width + u64::from(end_x),
                                         ));
                                     }
                                 }
@@ -214,14 +194,14 @@ impl Space {
                     mips,
                     layers,
                     aspects,
-                    tile_prefix,
+                    pixel_prefix,
                     ..
                 },
                 ResourceSpan::Subresource(range),
             ) => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
-                let tiles_per_layer = tile_prefix[mips as usize];
+                let pixels_per_layer = pixel_prefix[mips as usize];
                 let base_mip = u64::from(range.base_mip_level).min(mips - 1);
                 let last_mip =
                     (base_mip + u64::from(range.level_count.max(1))).clamp(base_mip + 1, mips);
@@ -239,11 +219,11 @@ impl Space {
                         continue;
                     }
                     for mip in base_mip..last_mip {
-                        let start_tile = tile_prefix[mip as usize];
-                        let end_tile = tile_prefix[mip as usize + 1];
+                        let start_pixel = pixel_prefix[mip as usize];
+                        let end_pixel = pixel_prefix[mip as usize + 1];
                         for layer in base_layer..last_layer {
-                            let base = (slot * layers + layer) * tiles_per_layer;
-                            intervals.push((base + start_tile, base + end_tile));
+                            let base = (slot * layers + layer) * pixels_per_layer;
+                            intervals.push((base + start_pixel, base + end_pixel));
                         }
                     }
                 }
@@ -264,80 +244,80 @@ impl Space {
                 mips,
                 layers,
                 aspects,
-                tile_prefix,
+                pixel_prefix,
             } => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
-                let tiles_per_layer = tile_prefix[mips as usize];
+                let pixels_per_layer = pixel_prefix[mips as usize];
                 let slots = match Self::image_slots(aspects).is_empty() {
                     true => vec![(0u64, 1u32)],
                     false => Self::image_slots(aspects),
                 };
                 let mut cursor = start;
                 while cursor < end {
-                    let slot_index = cursor / (layers * tiles_per_layer);
+                    let slot_index = cursor / (layers * pixels_per_layer);
                     let slot = slots
                         .get(slot_index as usize)
                         .copied()
                         .unwrap_or((slot_index, 0));
-                    let within_slot = cursor % (layers * tiles_per_layer);
-                    let layer = within_slot / tiles_per_layer;
-                    let within_layer = within_slot % tiles_per_layer;
+                    let within_slot = cursor % (layers * pixels_per_layer);
+                    let layer = within_slot / pixels_per_layer;
+                    let within_layer = within_slot % pixels_per_layer;
                     let Some(mip) =
-                        (0..mips).find(|mip| within_layer < tile_prefix[*mip as usize + 1])
+                        (0..mips).find(|mip| within_layer < pixel_prefix[*mip as usize + 1])
                     else {
                         break;
                     };
-                    let tile_base = tile_prefix[mip as usize];
-                    let local = within_layer - tile_base;
-                    let tile_count = tile_prefix[mip as usize + 1] - tile_base;
+                    let level_base = pixel_prefix[mip as usize];
+                    let local = within_layer - level_base;
+                    let pixel_count = pixel_prefix[mip as usize + 1] - level_base;
                     let stop = end.min(
-                        (slot_index * layers + layer) * tiles_per_layer + tile_base + tile_count,
+                        (slot_index * layers + layer) * pixels_per_layer + level_base + pixel_count,
                     );
                     let local_end = local + (stop - cursor);
-                    if local == 0 && local_end == tile_count {
-                        out.push(ResourceSpan::subresource(SubresourceRange {
-                            aspect: slot.1,
-                            base_mip_level: mip as u32,
-                            level_count: 1,
-                            base_array_layer: layer as u32,
-                            layer_count: 1,
-                        }));
+                    let range = SubresourceRange {
+                        aspect: slot.1,
+                        base_mip_level: mip as u32,
+                        level_count: 1,
+                        base_array_layer: layer as u32,
+                        layer_count: 1,
+                    };
+                    if local == 0 && local_end == pixel_count {
+                        out.push(ResourceSpan::subresource(range));
                     } else {
                         let dims = mip_extent(extent, mip as u32);
-                        let tile_dims = tile_extent(dims);
-                        let mut tile = local;
-                        while tile < local_end {
-                            let row = tile / u64::from(tile_dims[0]);
-                            let x_start = tile % u64::from(tile_dims[0]);
-                            let row_limit = (row + 1) * u64::from(tile_dims[0]);
+                        let width = u64::from(dims[0]);
+                        let height = u64::from(dims[1]);
+                        let mut pixel = local;
+                        while pixel < local_end {
+                            let row = pixel / width;
+                            let x_start = pixel % width;
+                            if x_start == 0 {
+                                let full_rows = (local_end - pixel) / width;
+                                if full_rows > 0 {
+                                    let z = (row / height) as u32;
+                                    let y = row % height;
+                                    let rows_in_slice = full_rows.min(height - y);
+                                    out.push(ResourceSpan::image_region(
+                                        range,
+                                        [0, y as u32, z],
+                                        [dims[0], rows_in_slice as u32, 1],
+                                    ));
+                                    pixel += rows_in_slice * width;
+                                    continue;
+                                }
+                            }
+                            let row_limit = (row + 1) * width;
                             let row_end = local_end.min(row_limit);
-                            let x_end = x_start + (row_end - tile);
-                            let y = (row % u64::from(tile_dims[1])) as u32;
-                            let z = (row / u64::from(tile_dims[1])) as u32;
-                            let offset = [
-                                (x_start as u32) * IMAGE_TILE,
-                                y * IMAGE_TILE,
-                                z * IMAGE_TILE,
-                            ];
-                            let region_extent = [
-                                ((x_end - x_start) as u32 * IMAGE_TILE)
-                                    .min(dims[0].saturating_sub(offset[0])),
-                                IMAGE_TILE.min(dims[1].saturating_sub(offset[1])),
-                                IMAGE_TILE.min(dims[2].saturating_sub(offset[2])),
-                            ];
+                            let x_end = x_start + (row_end - pixel);
+                            let z = (row / height) as u32;
+                            let y = (row % height) as u32;
                             out.push(ResourceSpan::image_region(
-                                SubresourceRange {
-                                    aspect: slot.1,
-                                    base_mip_level: mip as u32,
-                                    level_count: 1,
-                                    base_array_layer: layer as u32,
-                                    layer_count: 1,
-                                },
-                                offset,
-                                region_extent,
+                                range,
+                                [x_start as u32, y, z],
+                                [(x_end - x_start) as u32, 1, 1],
                             ));
-                            tile = row_end;
+                            pixel = row_end;
                         }
                     }
                     cursor = stop;
@@ -2547,9 +2527,9 @@ impl SubmissionOrder {
             consumer_queue: Option<u32>,
             semaphore: ObjectId,
             value: u64,
-            cross_fallback: Vec<u64>,
+            cross_fallback: Vec<(u64, u64)>,
             satisfied: bool,
-            latest_sound: bool,
+            timeline: bool,
         }
         let mut demands: Vec<WaitDemand> = Vec::new();
         let mut consumed: BTreeMap<ObjectId, std::collections::BTreeSet<u64>> = BTreeMap::new();
@@ -2559,7 +2539,7 @@ impl SubmissionOrder {
             };
             let is_timeline = timeline.contains(&semaphore);
             let mut trivial: Vec<u64> = Vec::new();
-            let mut fallback: Vec<u64> = Vec::new();
+            let mut fallback: Vec<(u64, u64)> = Vec::new();
             for (producer, signal_value) in candidates {
                 if is_timeline && *signal_value < value {
                     continue;
@@ -2579,8 +2559,8 @@ impl SubmissionOrder {
                 let same_queue = consumer_queue.is_some() && producer_queue == consumer_queue;
                 if (same_queue || host_producer) && *producer < consumer {
                     trivial.push(*producer);
-                } else if !fallback.contains(producer) {
-                    fallback.push(*producer);
+                } else if !fallback.iter().any(|(existing, _)| existing == producer) {
+                    fallback.push((*producer, *signal_value));
                 }
             }
             trivial.sort_unstable();
@@ -2602,8 +2582,8 @@ impl SubmissionOrder {
                 semaphore,
                 value,
                 cross_fallback: fallback,
-                satisfied: had_trivial,
-                latest_sound: is_timeline,
+                satisfied: had_trivial && !is_timeline,
+                timeline: is_timeline,
             });
         }
         for demand in demands.iter_mut() {
@@ -2640,43 +2620,55 @@ impl SubmissionOrder {
             }
         }
         for demand in &demands {
+            if demand.timeline {
+                let candidates: Vec<(u64, u64)> = demand
+                    .cross_fallback
+                    .iter()
+                    .copied()
+                    .filter(|(producer, _)| {
+                        if *producer == demand.consumer {
+                            return false;
+                        }
+                        let producer_queue = queue_of(*producer);
+                        let same_queue_later = demand.consumer_queue.is_some()
+                            && producer_queue == demand.consumer_queue
+                            && *producer > demand.consumer;
+                        !same_queue_later
+                    })
+                    .collect();
+                let Some(min_value) = candidates.iter().map(|(_, value)| *value).min() else {
+                    continue;
+                };
+                let mut satisfiers = candidates.iter().filter(|(_, value)| *value == min_value);
+                if let Some((producer, _)) = satisfiers.next()
+                    && satisfiers.next().is_none()
+                {
+                    lattice.insert(*producer, demand.consumer);
+                    memory.insert(*producer, demand.consumer);
+                }
+                continue;
+            }
             if demand.satisfied || demand.cross_fallback.is_empty() {
                 continue;
             }
             if demand.cross_fallback.len() == 1 {
-                lattice.insert(demand.cross_fallback[0], demand.consumer);
-                memory.insert(demand.cross_fallback[0], demand.consumer);
+                lattice.insert(demand.cross_fallback[0].0, demand.consumer);
+                memory.insert(demand.cross_fallback[0].0, demand.consumer);
                 continue;
             }
-            if !demand.latest_sound {
-                let remaining: Vec<u64> = demand
-                    .cross_fallback
-                    .iter()
-                    .copied()
-                    .filter(|producer| {
-                        !consumed
-                            .get(&demand.semaphore)
-                            .is_some_and(|used| used.contains(producer))
-                    })
-                    .collect();
-                if remaining.len() == 1 {
-                    lattice.insert(remaining[0], demand.consumer);
-                    memory.insert(remaining[0], demand.consumer);
-                }
-                continue;
-            }
-            let Some(&latest) = demand.cross_fallback.iter().max() else {
-                continue;
-            };
-            if demand
+            let remaining: Vec<u64> = demand
                 .cross_fallback
                 .iter()
-                .filter(|producer| **producer == latest)
-                .count()
-                == 1
-            {
-                lattice.insert(latest, demand.consumer);
-                memory.insert(latest, demand.consumer);
+                .map(|(producer, _)| *producer)
+                .filter(|producer| {
+                    !consumed
+                        .get(&demand.semaphore)
+                        .is_some_and(|used| used.contains(producer))
+                })
+                .collect();
+            if remaining.len() == 1 {
+                lattice.insert(remaining[0], demand.consumer);
+                memory.insert(remaining[0], demand.consumer);
             }
         }
         let mut host_coverage: BTreeMap<u64, u64> = BTreeMap::new();

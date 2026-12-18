@@ -195,16 +195,53 @@ impl FrontierState {
                 continue;
             };
             let timeline = self.timeline.contains(&semaphore);
+            let consumer_queue = queues.get(&consumer).copied();
+            if timeline {
+                let mut eligible: Vec<(u64, u64, Option<u32>)> = candidates
+                    .into_iter()
+                    .filter(|(sequence, signal_value, _)| {
+                        *sequence < consumer && *signal_value >= value
+                    })
+                    .collect();
+                eligible.sort_unstable_by_key(|(sequence, _, _)| *sequence);
+                if eligible.is_empty() {
+                    continue;
+                }
+                let mut producers: Vec<u64> = Vec::new();
+                for &(sequence, _, queue) in &eligible {
+                    let same_queue = consumer_queue.is_some() && queue == consumer_queue;
+                    let host_prior = queue.is_none();
+                    if same_queue || host_prior {
+                        producers.push(sequence);
+                    }
+                }
+                let min_value = eligible
+                    .iter()
+                    .map(|(_, signal_value, _)| *signal_value)
+                    .min()
+                    .expect("eligible signals are not empty");
+                let mut satisfiers = eligible
+                    .iter()
+                    .filter(|(_, signal_value, _)| *signal_value == min_value);
+                if let Some(first) = satisfiers.next()
+                    && satisfiers.next().is_none()
+                {
+                    producers.push(first.0);
+                }
+                for producer in producers {
+                    self.history.execution_edges.push((producer, consumer));
+                    self.history.memory_edges.push((producer, consumer));
+                }
+                continue;
+            }
             let mut eligible: Vec<(u64, Option<u32>)> = candidates
                 .into_iter()
-                .filter(|(sequence, signal_value, _)| {
+                .filter(|(sequence, _, _)| {
                     *sequence < consumer
-                        && (!timeline || *signal_value >= value)
-                        && (timeline
-                            || !self
-                                .history_consumed
-                                .get(&semaphore)
-                                .is_some_and(|used| used.contains(sequence)))
+                        && !self
+                            .history_consumed
+                            .get(&semaphore)
+                            .is_some_and(|used| used.contains(sequence))
                 })
                 .map(|(sequence, _, queue)| (sequence, queue))
                 .collect();
@@ -212,28 +249,16 @@ impl FrontierState {
             if eligible.is_empty() {
                 continue;
             }
-            let consumer_queue = queues.get(&consumer).copied();
-            let producer = if timeline {
-                if eligible.len() == 1 {
-                    eligible[0].0
-                } else {
-                    continue;
-                }
-            } else {
-                let first = eligible[0];
-                let same_queue = consumer_queue.is_some() && first.1 == consumer_queue;
-                if eligible.len() == 1 || same_queue {
-                    self.history_consumed
-                        .entry(semaphore)
-                        .or_default()
-                        .insert(first.0);
-                    first.0
-                } else {
-                    continue;
-                }
-            };
-            self.history.execution_edges.push((producer, consumer));
-            self.history.memory_edges.push((producer, consumer));
+            let first = eligible[0];
+            let same_queue = consumer_queue.is_some() && first.1 == consumer_queue;
+            if eligible.len() == 1 || same_queue {
+                self.history_consumed
+                    .entry(semaphore)
+                    .or_default()
+                    .insert(first.0);
+                self.history.execution_edges.push((first.0, consumer));
+                self.history.memory_edges.push((first.0, consumer));
+            }
         }
         for &(sequence, queue) in &signaled {
             for &(candidate, candidate_queue) in &self.history.submissions {
@@ -482,20 +507,21 @@ impl FrontierState {
                 let distinct: BTreeSet<u64> = thresholds.iter().copied().collect();
                 let mut kept: Vec<usize> = Vec::new();
                 for threshold in distinct {
-                    let earliest = queue
+                    let min_value = queue
                         .iter()
-                        .enumerate()
-                        .filter(|(_, signal)| signal.value >= threshold)
-                        .min_by_key(|(_, signal)| signal.sequence)
-                        .map(|(position, _)| position);
-                    let latest = queue
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, signal)| signal.value >= threshold)
-                        .max_by_key(|(_, signal)| signal.sequence)
-                        .map(|(position, _)| position);
-                    kept.extend(earliest);
-                    kept.extend(latest);
+                        .filter(|signal| signal.value >= threshold)
+                        .map(|signal| signal.value)
+                        .min();
+                    let Some(min_value) = min_value else {
+                        continue;
+                    };
+                    kept.extend(
+                        queue
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, signal)| signal.value == min_value)
+                            .map(|(position, _)| position),
+                    );
                 }
                 kept.sort_unstable();
                 kept.dedup();

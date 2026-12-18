@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 lampas-control = { workspace = true }
 libc = "0.2"
+block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -66,6 +67,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTL4CommandBuffer",
     "MTL4CommandEncoder",
     "MTL4CommandQueue",
+    "MTL4CommitFeedback",
     "MTL4Compiler",
     "MTL4ComputeCommandEncoder",
     "MTL4ComputePipeline",
@@ -86,6 +88,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLTypes",
     "MTLEvent",
     "MTLGPUAddress",
+    "block2",
     "objc2-core-foundation",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [

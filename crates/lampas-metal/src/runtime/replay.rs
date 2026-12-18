@@ -866,11 +866,72 @@ struct ReplayMtl4 {
 
 struct MeshMirrorState {
     event: u32,
+    pipeline: ObjectId,
     buffer_index: usize,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     function: Retained<ProtocolObject<dyn MTLFunction>>,
     render_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    indirect: Option<crate::probe::IndirectTracePlan>,
+}
+
+#[derive(Clone, Copy)]
+enum IndirectReplacement<'a> {
+    Probe(&'a ProbeState),
+    Mirror(&'a MeshMirrorState),
+}
+
+impl<'a> IndirectReplacement<'a> {
+    fn event(self) -> u32 {
+        match self {
+            Self::Probe(probe) => probe.event,
+            Self::Mirror(mirror) => mirror.event,
+        }
+    }
+
+    fn pipeline(self) -> ObjectId {
+        match self {
+            Self::Probe(probe) => probe.pipeline,
+            Self::Mirror(mirror) => mirror.pipeline,
+        }
+    }
+
+    fn stage(self) -> TraceStage {
+        match self {
+            Self::Probe(probe) => probe.stage,
+            Self::Mirror(_) => TraceStage::Vertex,
+        }
+    }
+
+    fn buffer_index(self) -> u32 {
+        match self {
+            Self::Probe(probe) => probe.buffer_index as u32,
+            Self::Mirror(mirror) => mirror.buffer_index as u32,
+        }
+    }
+
+    fn buffer(self) -> &'a ProtocolObject<dyn MTLBuffer> {
+        match self {
+            Self::Probe(probe) => &probe.buffer,
+            Self::Mirror(mirror) => &mirror.buffer,
+        }
+    }
+
+    fn render_pipeline(self) -> Option<&'a ProtocolObject<dyn MTLRenderPipelineState>> {
+        match self {
+            Self::Probe(probe) => probe.render_pipeline.as_ref().map(|pipeline| &**pipeline),
+            Self::Mirror(mirror) => Some(&mirror.render_pipeline),
+        }
+    }
+
+    fn indirect(self) -> crate::probe::IndirectTracePlan {
+        match self {
+            Self::Probe(probe) => probe.indirect.expect("indirect replacement carries a plan"),
+            Self::Mirror(mirror) => mirror
+                .indirect
+                .expect("indirect mirror replacement carries a plan"),
+        }
+    }
 }
 
 struct MeshStageMirrorState {
@@ -1532,11 +1593,13 @@ impl Replay {
         }
         *self.mesh_mirror.borrow_mut() = Some(MeshMirrorState {
             event: plan.event,
+            pipeline: plan.pipeline,
             buffer_index: plan.instrumented.buffer_index as usize,
             buffer,
             library,
             function,
             render_pipeline,
+            indirect: None,
         });
         Ok(())
     }
@@ -1860,11 +1923,13 @@ impl Replay {
         }
         *self.mesh_mirror.borrow_mut() = Some(MeshMirrorState {
             event: plan.event,
+            pipeline: plan.pipeline,
             buffer_index: plan.instrumented.buffer_index as usize,
             buffer,
             library,
             function,
             render_pipeline,
+            indirect: plan.indirect,
         });
         Ok(())
     }
@@ -2838,7 +2903,7 @@ impl Replay {
         buffer_id: ObjectId,
         desc: &md::IndirectCommandBufferDesc,
         slots: &[Vec<md::IndirectCommand>],
-        trace: Option<&ProbeState>,
+        trace: Option<IndirectReplacement<'_>>,
         range: Option<(u32, u32)>,
     ) -> Result<(), file::Error> {
         for (slot, commands) in slots.iter().enumerate() {
@@ -2854,9 +2919,18 @@ impl Replay {
             if desc.compute() {
                 let command = unsafe { buffer.indirectComputeCommandAtIndex(slot) };
                 let mut current_pipeline = if desc.inherit_pipeline_state {
-                    targeted.map(|trace| trace.pipeline)
+                    targeted.map(|trace| trace.pipeline())
                 } else {
                     None
+                };
+                let compute_trace = match targeted {
+                    Some(IndirectReplacement::Probe(probe)) => Some(probe),
+                    Some(IndirectReplacement::Mirror(_)) => {
+                        return Err(metal(
+                            "Metal replay indirect mesh mirror cannot target a compute command buffer",
+                        ));
+                    }
+                    None => None,
                 };
                 for item in commands {
                     let md::IndirectCommand::Compute(data) = item else {
@@ -2868,7 +2942,7 @@ impl Replay {
                     self.apply_indirect_compute(
                         &command,
                         data,
-                        targeted,
+                        compute_trace,
                         desc.inherit_buffers,
                         &mut current_pipeline,
                     )?;
@@ -2876,7 +2950,7 @@ impl Replay {
             } else {
                 let command = unsafe { buffer.indirectRenderCommandAtIndex(slot) };
                 let mut current_pipeline = if desc.inherit_pipeline_state {
-                    targeted.map(|trace| trace.pipeline)
+                    targeted.map(|trace| trace.pipeline())
                 } else {
                     None
                 };
@@ -2908,8 +2982,8 @@ impl Replay {
         let Some(frame_data) = capture.frames.get(&frame) else {
             return Ok(());
         };
-        let trace = self.probe.borrow();
-        let trace = trace.as_ref();
+        let probe = self.probe.borrow();
+        let mirror = self.mesh_mirror.borrow();
         for (&buffer_id, slots) in &frame_data.indirect_commands {
             let resource = capture
                 .resource(buffer_id)
@@ -2920,24 +2994,32 @@ impl Replay {
                     buffer_id.raw()
                 )));
             };
-            let target = trace.and_then(|trace| {
-                trace.indirect.and_then(|indirect| {
-                    (indirect.buffer == buffer_id).then_some((trace.event, indirect))
+            let target = probe
+                .as_ref()
+                .and_then(|trace| {
+                    let indirect = trace.indirect?;
+                    (indirect.buffer == buffer_id).then_some(IndirectReplacement::Probe(trace))
                 })
-            });
-            if let Some((event, indirect)) = target {
+                .or_else(|| {
+                    mirror.as_ref().and_then(|trace| {
+                        let indirect = trace.indirect?;
+                        (indirect.buffer == buffer_id).then_some(IndirectReplacement::Mirror(trace))
+                    })
+                });
+            if let Some(replacement) = target {
+                let indirect = replacement.indirect();
                 let traced = create_indirect_command_buffer(&self.device, buffer_id, &desc)?;
                 self.encode_indirect_slots(
                     &traced,
                     buffer_id,
                     &desc,
                     slots,
-                    trace,
+                    Some(replacement),
                     Some((indirect.start, indirect.count)),
                 )?;
                 *self.traced_indirect.borrow_mut() = Some(TracedIndirect {
                     buffer_id,
-                    event,
+                    event: replacement.event(),
                     buffer: traced,
                 });
             } else {
@@ -2949,23 +3031,31 @@ impl Replay {
     }
 
     fn apply_indirect_probe_buffer(
-        trace: &ProbeState,
+        trace: IndirectReplacement<'_>,
         command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
     ) {
         unsafe {
-            match trace.stage {
-                TraceStage::Vertex => {
-                    command.setVertexBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
-                }
-                TraceStage::Fragment => {
-                    command.setFragmentBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
-                }
-                TraceStage::Object => {
-                    command.setObjectBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
-                }
-                TraceStage::Mesh => {
-                    command.setMeshBuffer_offset_atIndex(&trace.buffer, 0, trace.buffer_index)
-                }
+            match trace.stage() {
+                TraceStage::Vertex => command.setVertexBuffer_offset_atIndex(
+                    trace.buffer(),
+                    0,
+                    trace.buffer_index() as usize,
+                ),
+                TraceStage::Fragment => command.setFragmentBuffer_offset_atIndex(
+                    trace.buffer(),
+                    0,
+                    trace.buffer_index() as usize,
+                ),
+                TraceStage::Object => command.setObjectBuffer_offset_atIndex(
+                    trace.buffer(),
+                    0,
+                    trace.buffer_index() as usize,
+                ),
+                TraceStage::Mesh => command.setMeshBuffer_offset_atIndex(
+                    trace.buffer(),
+                    0,
+                    trace.buffer_index() as usize,
+                ),
                 _ => {}
             }
         }
@@ -2975,7 +3065,7 @@ impl Replay {
         &self,
         command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
         data: &md::IndirectRenderCommand,
-        trace: Option<&ProbeState>,
+        trace: Option<IndirectReplacement<'_>>,
         inherit_buffers: bool,
         current_pipeline: &mut Option<ObjectId>,
     ) -> Result<(), file::Error> {
@@ -2986,9 +3076,9 @@ impl Replay {
                     metal("Metal replay indirect render command binds an uncaptured pipeline")
                 })?;
                 if let Some(trace) = trace
-                    && pipeline == trace.pipeline
+                    && pipeline == trace.pipeline()
                 {
-                    let traced = trace.render_pipeline.as_ref().ok_or_else(|| {
+                    let traced = trace.render_pipeline().ok_or_else(|| {
                         metal("Metal replay indirect trace is missing its render pipeline")
                     })?;
                     command.setRenderPipelineState(traced);
@@ -3070,7 +3160,7 @@ impl Replay {
             md::IndirectRenderCommand::DrawPrimitives(draw) => {
                 if let Some(trace) = trace
                     && !inherit_buffers
-                    && *current_pipeline == Some(trace.pipeline)
+                    && *current_pipeline == Some(trace.pipeline())
                 {
                     Self::apply_indirect_probe_buffer(trace, command);
                 }
@@ -3087,7 +3177,7 @@ impl Replay {
             md::IndirectRenderCommand::DrawIndexedPrimitives(draw) => {
                 if let Some(trace) = trace
                     && !inherit_buffers
-                    && *current_pipeline == Some(trace.pipeline)
+                    && *current_pipeline == Some(trace.pipeline())
                 {
                     Self::apply_indirect_probe_buffer(trace, command);
                 }
@@ -3111,7 +3201,7 @@ impl Replay {
             md::IndirectRenderCommand::DrawPatches(draw) => {
                 if let Some(trace) = trace
                     && !inherit_buffers
-                    && *current_pipeline == Some(trace.pipeline)
+                    && *current_pipeline == Some(trace.pipeline())
                 {
                     Self::apply_indirect_probe_buffer(trace, command);
                 }
@@ -3141,7 +3231,7 @@ impl Replay {
             md::IndirectRenderCommand::DrawIndexedPatches(draw) => {
                 if let Some(trace) = trace
                     && !inherit_buffers
-                    && *current_pipeline == Some(trace.pipeline)
+                    && *current_pipeline == Some(trace.pipeline())
                 {
                     Self::apply_indirect_probe_buffer(trace, command);
                 }
@@ -3181,7 +3271,7 @@ impl Replay {
             } => {
                 if let Some(trace) = trace
                     && !inherit_buffers
-                    && *current_pipeline == Some(trace.pipeline)
+                    && *current_pipeline == Some(trace.pipeline())
                 {
                     Self::apply_indirect_probe_buffer(trace, command);
                 }
@@ -3210,7 +3300,7 @@ impl Replay {
             } => {
                 if let Some(trace) = trace
                     && !inherit_buffers
-                    && *current_pipeline == Some(trace.pipeline)
+                    && *current_pipeline == Some(trace.pipeline())
                 {
                     Self::apply_indirect_probe_buffer(trace, command);
                 }

@@ -120,7 +120,7 @@ fn collect_indirect_buffer_indices(command: &md::IndirectCommand, indices: &mut 
     }
 }
 
-fn indirect_slot_range(
+pub(crate) fn indirect_slot_range(
     capture: &Capture,
     frame: u32,
     range: &md::IndirectRange,
@@ -135,7 +135,7 @@ fn indirect_slot_range(
                 .content(frame, *range_buffer, ContentStage::Start)
                 .ok_or_else(|| {
                     Error::Metal(format!(
-                        "Metal shader trace indirect range buffer {} has no captured start content",
+                        "Metal indirect range buffer {} has no captured start content",
                         range_buffer.raw()
                     ))
                 })?;
@@ -146,7 +146,7 @@ fn indirect_slot_range(
                 .ok_or_else(|| Error::Metal("Metal indirect range offset overflows".to_owned()))?;
             let bytes = data.get(start..end).ok_or_else(|| {
                 Error::Metal(format!(
-                    "Metal shader trace indirect range buffer {} at offset {offset} is truncated",
+                    "Metal indirect range buffer {} at offset {offset} is truncated",
                     range_buffer.raw()
                 ))
             })?;
@@ -303,7 +303,7 @@ fn indirect_pipeline(
     ))
 }
 
-fn resource_inherit_pipeline(capture: &Capture, buffer: ObjectId) -> bool {
+pub(crate) fn resource_inherit_pipeline(capture: &Capture, buffer: ObjectId) -> bool {
     capture
         .resources
         .get(&buffer)
@@ -313,7 +313,7 @@ fn resource_inherit_pipeline(capture: &Capture, buffer: ObjectId) -> bool {
         })
 }
 
-fn resource_inherit_buffers(capture: &Capture, buffer: ObjectId) -> bool {
+pub(crate) fn resource_inherit_buffers(capture: &Capture, buffer: ObjectId) -> bool {
     capture
         .resources
         .get(&buffer)

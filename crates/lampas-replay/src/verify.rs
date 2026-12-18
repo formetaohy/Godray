@@ -595,6 +595,113 @@ fn unordered_layer(spans: &[ResourceSpan], layer: &ContentLayer) -> bool {
     })
 }
 
+struct LayerUnordered {
+    whole: bool,
+    skips: Vec<SkipSpan>,
+}
+
+fn image_layer_unordered(
+    format: PixelFormat,
+    extent: [u32; 3],
+    layer: &ContentLayer,
+    spans: &[ResourceSpan],
+) -> LayerUnordered {
+    let mut result = LayerUnordered {
+        whole: false,
+        skips: Vec::new(),
+    };
+    let Some(layout) = format.aspect_layout(layer.aspect) else {
+        result.whole = unordered_layer(spans, layer);
+        return result;
+    };
+    let flag = lampas_model::vulkan::layout::aspect_flag(layer.aspect);
+    let geometry = layout.geometry(extent, layer.mip_level);
+    let element_bytes = u64::from(layout.element_bytes.max(1));
+    let element_width =
+        (u64::from(geometry.row_bytes) / element_bytes).min(u64::from(u32::MAX)) as u32;
+    let element_extent = [element_width, geometry.rows, geometry.slices];
+    let subsample_x = layout.subsample_width.max(1);
+    let subsample_y = layout.subsample_height.max(1);
+    let element_depth = layout.element_depth.max(1);
+    let row_pitch = u64::from(layer.row_pitch);
+    let slice_stride = row_pitch.saturating_mul(u64::from(element_extent[1]));
+    for span in spans {
+        match span {
+            ResourceSpan::Whole => {
+                result.whole = true;
+            }
+            ResourceSpan::Subresource(range) => {
+                if range.covers(flag, layer.mip_level, layer.array_layer) {
+                    result.whole = true;
+                }
+            }
+            ResourceSpan::ImageRegion {
+                range,
+                offset,
+                extent: region_extent,
+            } => {
+                if !range.covers(flag, layer.mip_level, layer.array_layer) {
+                    continue;
+                }
+                if layout.plane.is_some() || layer.aspect == ImageAspect::Stencil {
+                    result.whole = true;
+                    continue;
+                }
+                let x0 = (offset[0] / subsample_x).min(element_extent[0]);
+                let x1 = offset[0]
+                    .saturating_add(region_extent[0])
+                    .div_ceil(subsample_x)
+                    .min(element_extent[0]);
+                let y0 = (offset[1] / subsample_y).min(element_extent[1]);
+                let y1 = offset[1]
+                    .saturating_add(region_extent[1])
+                    .div_ceil(subsample_y)
+                    .min(element_extent[1]);
+                let z0 = (offset[2] / element_depth).min(element_extent[2]);
+                let z1 = offset[2]
+                    .saturating_add(region_extent[2])
+                    .div_ceil(element_depth)
+                    .min(element_extent[2]);
+                if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+                    continue;
+                }
+                let row_width = u64::from(x1 - x0).saturating_mul(element_bytes);
+                if x0 == 0 && x1 == element_extent[0] {
+                    for z in z0..z1 {
+                        let start = u64::from(z)
+                            .saturating_mul(slice_stride)
+                            .saturating_add(u64::from(y0).saturating_mul(row_pitch));
+                        let width = u64::from(y1 - y0).saturating_mul(row_pitch);
+                        if width > 0 {
+                            result.skips.push(SkipSpan {
+                                offset: start,
+                                width,
+                                kind: Skip::Unordered,
+                            });
+                        }
+                    }
+                } else {
+                    for z in z0..z1 {
+                        for y in y0..y1 {
+                            let start = u64::from(z)
+                                .saturating_mul(slice_stride)
+                                .saturating_add(u64::from(y).saturating_mul(row_pitch))
+                                .saturating_add(u64::from(x0).saturating_mul(element_bytes));
+                            result.skips.push(SkipSpan {
+                                offset: start,
+                                width: row_width,
+                                kind: Skip::Unordered,
+                            });
+                        }
+                    }
+                }
+            }
+            ResourceSpan::Bytes { .. } => {}
+        }
+    }
+    result
+}
+
 const SAMPLE_ALIGNMENT: u64 = 16;
 const RING_CHUNK_BYTES: u64 = 64 << 20;
 
@@ -1697,7 +1804,8 @@ fn plan_resource<'a>(
                 );
             }
             for layer in after {
-                if unordered_layer(spans, layer) {
+                let unordered = image_layer_unordered(*format, *extent, layer, spans);
+                if unordered.whole {
                     totals.unordered_bytes = totals
                         .unordered_bytes
                         .saturating_add(layer.data.len() as u64);
@@ -1726,6 +1834,10 @@ fn plan_resource<'a>(
                     )
                 } else {
                     skips.to_vec()
+                };
+                let layer_skips = match unordered.skips.is_empty() {
+                    true => layer_skips,
+                    false => combine_skips(&layer_skips, unordered.skips),
                 };
                 let matching = before.is_none_or(|before| {
                     before.iter().any(|candidate| {
@@ -2573,5 +2685,42 @@ mod tests {
             &ResourceSpan::image_region(range, [32, 0, 0], [32, 32, 1]),
         );
         assert!(coverage.covers_subresource(1, 0, 0, [64, 32, 1]));
+    }
+
+    #[test]
+    fn unordered_image_regions_only_skip_their_own_bytes() {
+        let format = PixelFormat::from_vulkan_raw(37).expect("format");
+        let extent = [32, 32, 1];
+        let layer = ContentLayer {
+            mip_level: 0,
+            array_layer: 0,
+            sample: 0,
+            aspect: ImageAspect::Color,
+            row_pitch: 128,
+            data: vec![0; 32 * 32 * 4],
+        };
+        let range = SubresourceRange {
+            aspect: 1,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let spans = [ResourceSpan::image_region(range, [8, 8, 0], [8, 8, 1])];
+        let unordered = image_layer_unordered(format, extent, &layer, &spans);
+        assert!(!unordered.whole);
+        assert_eq!(unordered.skips.len(), 8);
+        assert_eq!(unordered.skips[0].offset, 8 * 128 + 8 * 4);
+        assert_eq!(unordered.skips[0].width, 8 * 4);
+        assert_eq!(unordered.skips[7].offset, 15 * 128 + 8 * 4);
+        assert!(
+            unordered
+                .skips
+                .iter()
+                .all(|span| span.kind == Skip::Unordered)
+        );
+        let whole =
+            image_layer_unordered(format, extent, &layer, &[ResourceSpan::subresource(range)]);
+        assert!(whole.whole);
     }
 }

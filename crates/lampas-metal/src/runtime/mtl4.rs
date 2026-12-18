@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
 use objc2_foundation::NSRange;
 use objc2_metal::{
-    MTL4BufferRange, MTL4CommandQueue, MTL4RenderEncoderOptions, MTLDevice, MTLEvent,
-    MTLResourceID, MTLScissorRect, MTLSharedEvent, MTLSize, MTLViewport,
+    MTL4BufferRange, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions,
+    MTL4RenderEncoderOptions, MTLDevice, MTLEvent, MTLResourceID, MTLScissorRect, MTLSharedEvent,
+    MTLSize, MTLViewport,
 };
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -1082,7 +1088,7 @@ fn resolve_indirect_buffer(
 
 unsafe extern "C-unwind" fn replacement_mtl4_commit(
     this: *mut AnyObject,
-    sel: Sel,
+    _sel: Sel,
     buffers: *const *mut AnyObject,
     count: usize,
 ) {
@@ -1091,19 +1097,34 @@ unsafe extern "C-unwind" fn replacement_mtl4_commit(
         this,
         unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
     );
+    let call_options = orig!(
+        "commit:count:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *const *mut AnyObject,
+            usize,
+            *mut AnyObject,
+        )
+    );
     mtl4_commit(
         this,
-        sel,
         buffers,
         count,
         None,
-        |this, sel, buffers, count, _| unsafe { call(this, sel, buffers, count) },
+        |this, buffers, count, options| match options {
+            Some(options) => unsafe {
+                call_options(this, sel!(commit:count:options:), buffers, count, options)
+            },
+            None => unsafe { call(this, sel!(commit:count:), buffers, count) },
+        },
     );
 }
 
 unsafe extern "C-unwind" fn replacement_mtl4_commit_options(
     this: *mut AnyObject,
-    sel: Sel,
+    _sel: Sel,
     buffers: *const *mut AnyObject,
     count: usize,
     options: *mut AnyObject,
@@ -1121,14 +1142,13 @@ unsafe extern "C-unwind" fn replacement_mtl4_commit_options(
     );
     mtl4_commit(
         this,
-        sel,
         buffers,
         count,
-        Some(options),
-        |this, sel, buffers, count, options| unsafe {
+        (!options.is_null()).then_some(options),
+        |this, buffers, count, options| unsafe {
             call(
                 this,
-                sel,
+                sel!(commit:count:options:),
                 buffers,
                 count,
                 options.unwrap_or(std::ptr::null_mut()),
@@ -1138,6 +1158,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_commit_options(
 }
 
 type FinishFrame = (u32, usize, Vec<(ObjectId, md::ResourceKind, usize)>);
+type FeedbackState = Arc<(Mutex<Option<Result<(f64, f64), String>>>, Condvar)>;
 
 struct CommitPlan {
     frame: u32,
@@ -1150,11 +1171,10 @@ struct CommitPlan {
 
 fn mtl4_commit(
     this: *mut AnyObject,
-    sel: Sel,
     buffers: *const *mut AnyObject,
     count: usize,
-    options: Option<*mut AnyObject>,
-    call: impl FnOnce(*mut AnyObject, Sel, *const *mut AnyObject, usize, Option<*mut AnyObject>),
+    mut options: Option<*mut AnyObject>,
+    call: impl FnOnce(*mut AnyObject, *const *mut AnyObject, usize, Option<*mut AnyObject>),
 ) {
     let pointers: Vec<usize> = if buffers.is_null() || count == 0 {
         Vec::new()
@@ -1273,13 +1293,75 @@ fn mtl4_commit(
             }
         }
     }
-    call(this, sel, buffers, count, options);
+    let mut feedback_block: Option<
+        RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTL4CommitFeedback>>)>,
+    > = None;
+    let mut feedback_state: Option<FeedbackState> = None;
+    let mut created_options: Option<Retained<MTL4CommitOptions>> = None;
+    if plan.is_some() {
+        let options_object = match options {
+            Some(pointer) if !pointer.is_null() => pointer,
+            _ => {
+                let created = MTL4CommitOptions::new();
+                let pointer = Retained::as_ptr(&created) as *mut AnyObject;
+                created_options = Some(created);
+                options = Some(pointer);
+                pointer
+            }
+        };
+        let slot: FeedbackState = Arc::new((Mutex::new(None), Condvar::new()));
+        let signal = Arc::clone(&slot);
+        let block = RcBlock::new(
+            move |feedback: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+                let feedback = unsafe { feedback.as_ref() };
+                let outcome = match feedback.error() {
+                    Some(error) => Err(error.localizedDescription().to_string()),
+                    None => Ok((feedback.GPUStartTime(), feedback.GPUEndTime())),
+                };
+                let (lock, condition) = &*signal;
+                let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *state = Some(outcome);
+                condition.notify_all();
+            },
+        );
+        let handler: objc2_metal::MTL4CommitFeedbackHandler = RcBlock::as_ptr(&block);
+        let options_ref = unsafe { &*(options_object as *const MTL4CommitOptions) };
+        unsafe { options_ref.addFeedbackHandler(handler) };
+        feedback_block = Some(block);
+        feedback_state = Some(slot);
+    }
+    call(this, buffers, count, options);
+    let mut feedback_result: Option<Result<(f64, f64), String>> = None;
     if let Some(plan_ref) = plan.as_ref()
         && !start_failed
     {
         if let Err(message) = wait_queue_completion(this, plan_ref.device) {
             state::fail_all(&format!("Metal 4 capture wait failed: {message}"));
         }
+        if let Some(slot) = feedback_state.as_ref() {
+            let (lock, condition) = &**slot;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut remaining = deadline.saturating_duration_since(Instant::now());
+            while state.is_none() && !remaining.is_zero() {
+                let (guard, _) = condition
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = guard;
+                remaining = deadline.saturating_duration_since(Instant::now());
+            }
+            feedback_result = state.take();
+        }
+        let gpu_timing = match feedback_result {
+            Some(Ok((start, end))) => super::hook::gpu_command_buffer_timing(start, end),
+            Some(Err(message)) => {
+                state::observe(|capturer| {
+                    capturer.note_blocker(format!("Metal 4 commit feedback reported: {message}"));
+                });
+                None
+            }
+            None => None,
+        };
         let snapshot = start_snapshot.take();
         let commands = plan_ref.commands.clone();
         let command_stacks = plan_ref.command_stacks.clone();
@@ -1308,6 +1390,20 @@ fn mtl4_commit(
                 frame,
                 ..FrameCapture::default()
             });
+            let command_count = u32::try_from(commands.len()).unwrap_or(u32::MAX);
+            if let Some((start_nanoseconds, end_nanoseconds)) = gpu_timing
+                && command_count > 0
+                && let Ok(first_event) =
+                    u32::try_from(active.commands.len()).map(|count| count.saturating_add(1))
+                && let Some(last_event) = first_event.checked_add(command_count.saturating_sub(1))
+            {
+                active.gpu_timings.push(md::GpuTiming {
+                    first_event,
+                    last_event,
+                    start_nanoseconds,
+                    end_nanoseconds,
+                });
+            }
             active.commands.extend(commands);
             active.command_stacks.extend(command_stacks);
             active.start_contents.extend(contents);
@@ -1338,6 +1434,8 @@ fn mtl4_commit(
             capturer.pending.remove(pointer);
         }
     });
+    drop(feedback_block);
+    drop(created_options);
 }
 
 fn snapshot_queue() -> *mut AnyObject {
@@ -1464,6 +1562,9 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                     frame,
                     commands: active.commands,
                 });
+                for timing in active.gpu_timings {
+                    capturer.record(md::Record::GpuTiming { frame, timing });
+                }
                 if active.command_stacks.iter().any(|stack| *stack != 0) {
                     capturer.record(md::Record::EventStacks {
                         frame,

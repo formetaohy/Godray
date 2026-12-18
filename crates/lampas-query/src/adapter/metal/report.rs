@@ -1320,16 +1320,7 @@ fn meshstage_event(capture: &Capture, frame: u32, event: u32) -> bool {
 }
 
 fn tessellation_event(capture: &Capture, frame: u32, event: u32) -> bool {
-    let Some(frame_entry) = capture.frames.get(&frame) else {
-        return false;
-    };
-    let commands: Vec<&lampas_model::metal::Command> = frame_entry.commands.iter().collect();
-    let index = usize::try_from(event.max(1) - 1).ok().unwrap_or(usize::MAX);
-    matches!(
-        commands.get(index),
-        Some(lampas_model::metal::Command::DrawPatches(_))
-            | Some(lampas_model::metal::Command::DrawIndexedPatches(_))
-    )
+    lampas_metal::tess::is_tess_event(capture, frame, event)
 }
 
 fn export_tess_obj_text(

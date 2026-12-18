@@ -5,6 +5,9 @@ use lampas_model::metal as md;
 use lampas_shader::msltess::{TessInstrumentSpec, TessInstrumented};
 
 use crate::file::{Capture, Error};
+use crate::probe::{
+    IndirectTracePlan, indirect_slot_range, resource_inherit_buffers, resource_inherit_pipeline,
+};
 
 fn metal(message: impl Into<String>) -> Error {
     Error::Metal(message.into())
@@ -29,6 +32,7 @@ pub struct TessPlan {
     pub patch_count: u32,
     pub instance_count: u32,
     pub base_instance: u32,
+    pub indirect: Option<IndirectTracePlan>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +42,110 @@ struct PatchDraw {
     patch_count: u32,
     instance_count: u32,
     base_instance: u32,
+    indirect: Option<IndirectTracePlan>,
+}
+
+fn patch_draw_arguments(draw: &md::PatchDrawArguments) -> PatchDraw {
+    PatchDraw {
+        control_points: draw.control_points,
+        patch_start: draw.patch_start,
+        patch_count: draw.patch_count,
+        instance_count: draw.instance_count.max(1),
+        base_instance: draw.base_instance,
+        indirect: None,
+    }
+}
+
+fn indexed_patch_draw_arguments(draw: &md::IndexedPatchDrawArguments) -> PatchDraw {
+    PatchDraw {
+        control_points: draw.control_points,
+        patch_start: draw.patch_start,
+        patch_count: draw.patch_count,
+        instance_count: draw.instance_count.max(1),
+        base_instance: draw.base_instance,
+        indirect: None,
+    }
+}
+
+fn indirect_patch_draw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    buffer: ObjectId,
+    range: &md::IndirectRange,
+) -> Result<PatchDraw, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let resource = capture
+        .resource(buffer)
+        .map_err(|error| metal(error.to_string()))?;
+    let md::ResourceKind::IndirectCommandBuffer(desc) = resource.resource.kind else {
+        return Err(metal(format!(
+            "Metal tessellation capture of event {event} resource {} is not an indirect command buffer",
+            buffer.raw()
+        )));
+    };
+    if desc.compute() {
+        return Err(metal(format!(
+            "Metal tessellation capture of event {event} executes a compute indirect command buffer"
+        )));
+    }
+    let (start, count) = indirect_slot_range(capture, frame, range)?;
+    let slots = frame_entry
+        .indirect_commands
+        .get(&buffer)
+        .map_or(&[][..], Vec::as_slice);
+    let start_slot = start.min(slots.len() as u32) as usize;
+    let end_slot = start.saturating_add(count).min(slots.len() as u32) as usize;
+    let mut draws = Vec::new();
+    for commands in &slots[start_slot..end_slot] {
+        for command in commands {
+            match command {
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPatches(draw)) => {
+                    draws.push(patch_draw_arguments(draw));
+                }
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawIndexedPatches(
+                    draw,
+                )) => {
+                    draws.push(indexed_patch_draw_arguments(draw));
+                }
+                md::IndirectCommand::Render(
+                    md::IndirectRenderCommand::DrawPrimitives(_)
+                    | md::IndirectRenderCommand::DrawIndexedPrimitives(_)
+                    | md::IndirectRenderCommand::DrawMeshThreadgroups { .. }
+                    | md::IndirectRenderCommand::DrawMeshThreads { .. },
+                ) => {
+                    return Err(metal(format!(
+                        "Metal tessellation capture of event {event} indirect range mixes non-patch draw commands"
+                    )));
+                }
+                md::IndirectCommand::Compute(_) => {
+                    return Err(metal(format!(
+                        "Metal tessellation capture of event {event} mixes compute commands into a render indirect command buffer"
+                    )));
+                }
+                md::IndirectCommand::Render(_) => {}
+            }
+        }
+    }
+    let [draw] = draws.as_slice() else {
+        return Err(match draws.len() {
+            0 => metal(format!(
+                "Metal tessellation capture of event {event} executes no patch draws"
+            )),
+            count => metal(format!(
+                "Metal tessellation capture of event {event} executes {count} patch draws in its indirect range; capture a range with one patch draw"
+            )),
+        });
+    };
+    let mut draw = *draw;
+    draw.indirect = Some(IndirectTracePlan {
+        buffer,
+        start,
+        count,
+        inherit_pipeline_state: resource_inherit_pipeline(capture, buffer),
+        inherit_buffers: resource_inherit_buffers(capture, buffer),
+    });
+    Ok(draw)
 }
 
 fn patch_draw(capture: &Capture, frame: u32, event: u32) -> Result<PatchDraw, Error> {
@@ -51,20 +159,11 @@ fn patch_draw(capture: &Capture, frame: u32, event: u32) -> Result<PatchDraw, Er
         .filter(|index| *index < commands.len())
         .ok_or_else(|| metal(format!("Metal frame {frame} has no event {event}")))?;
     let draw = match commands[index] {
-        md::Command::DrawPatches(draw) => PatchDraw {
-            control_points: draw.control_points,
-            patch_start: draw.patch_start,
-            patch_count: draw.patch_count,
-            instance_count: draw.instance_count.max(1),
-            base_instance: draw.base_instance,
-        },
-        md::Command::DrawIndexedPatches(draw) => PatchDraw {
-            control_points: draw.control_points,
-            patch_start: draw.patch_start,
-            patch_count: draw.patch_count,
-            instance_count: draw.instance_count.max(1),
-            base_instance: draw.base_instance,
-        },
+        md::Command::DrawPatches(draw) => patch_draw_arguments(draw),
+        md::Command::DrawIndexedPatches(draw) => indexed_patch_draw_arguments(draw),
+        md::Command::ExecuteIndirect { buffer, range } => {
+            indirect_patch_draw(capture, frame, event, *buffer, range)?
+        }
         _ => {
             return Err(metal(format!(
                 "Metal tessellation capture of event {event} requires a patch draw"
@@ -85,28 +184,121 @@ fn patch_draw(capture: &Capture, frame: u32, event: u32) -> Result<PatchDraw, Er
     Ok(draw)
 }
 
-pub fn scan_tess_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<ObjectId, Error> {
-    patch_draw(capture, frame, event)?;
+pub fn is_tess_event(capture: &Capture, frame: u32, event: u32) -> bool {
+    let Ok(frame_entry) = capture.check_replayable(frame) else {
+        return false;
+    };
+    let Some(index) = event
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+    else {
+        return false;
+    };
+    let Some(command) = frame_entry.commands.get(index) else {
+        return false;
+    };
+    match command {
+        md::Command::DrawPatches(_) | md::Command::DrawIndexedPatches(_) => true,
+        md::Command::ExecuteIndirect { buffer, range } => {
+            let Ok((start, count)) = indirect_slot_range(capture, frame, range) else {
+                return false;
+            };
+            let slots = frame_entry
+                .indirect_commands
+                .get(buffer)
+                .map_or(&[][..], Vec::as_slice);
+            let start_slot = start.min(slots.len() as u32) as usize;
+            let end_slot = start.saturating_add(count).min(slots.len() as u32) as usize;
+            slots[start_slot..end_slot].iter().flatten().any(|command| {
+                matches!(
+                    command,
+                    md::IndirectCommand::Render(
+                        md::IndirectRenderCommand::DrawPatches(_)
+                            | md::IndirectRenderCommand::DrawIndexedPatches(_)
+                    )
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn encoder_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<Option<ObjectId>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
-    let commands: Vec<&md::Command> = frame_entry.commands.iter().collect();
     let index = event as usize - 1;
     let mut pipeline = None;
-    for command in &commands[..index] {
+    for command in frame_entry.commands.iter().take(index) {
         match command {
-            md::Command::BeginRenderPass(_) => {
-                pipeline = None;
-            }
-            md::Command::SetRenderPipelineState(value) => {
-                pipeline = *value;
-            }
+            md::Command::BeginRenderPass(_) => pipeline = None,
+            md::Command::SetRenderPipelineState(value) => pipeline = *value,
             _ => {}
         }
     }
-    let pipeline = pipeline.ok_or_else(|| {
+    Ok(pipeline)
+}
+
+fn indirect_pipeline(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    indirect: &IndirectTracePlan,
+    inherited: Option<ObjectId>,
+) -> Result<ObjectId, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let slots = frame_entry
+        .indirect_commands
+        .get(&indirect.buffer)
+        .map_or(&[][..], Vec::as_slice);
+    let start_slot = indirect.start.min(slots.len() as u32) as usize;
+    let end_slot = indirect
+        .start
+        .saturating_add(indirect.count)
+        .min(slots.len() as u32) as usize;
+    let mut current = if indirect.inherit_pipeline_state {
+        inherited
+    } else {
+        None
+    };
+    let mut pipeline = None;
+    for commands in &slots[start_slot..end_slot] {
+        for command in commands {
+            match command {
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                    value,
+                )) => current = *value,
+                md::IndirectCommand::Render(
+                    md::IndirectRenderCommand::DrawPatches(_)
+                    | md::IndirectRenderCommand::DrawIndexedPatches(_),
+                ) => {
+                    let value = current.ok_or_else(|| {
+                        metal(format!(
+                            "Metal tessellation capture of event {event} indirect patch draw has no render pipeline"
+                        ))
+                    })?;
+                    pipeline = Some(value);
+                }
+                _ => {}
+            }
+        }
+    }
+    pipeline.ok_or_else(|| {
         metal(format!(
-            "Metal tessellation capture of event {event} has no bound render pipeline"
+            "Metal tessellation capture of event {event} has no indirect patch pipeline"
         ))
-    })?;
+    })
+}
+
+pub fn scan_tess_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<ObjectId, Error> {
+    let draw = patch_draw(capture, frame, event)?;
+    let inherited = encoder_pipeline(capture, frame, event)?;
+    let pipeline = match draw.indirect.as_ref() {
+        Some(indirect) => indirect_pipeline(capture, frame, event, indirect, inherited)?,
+        None => inherited.ok_or_else(|| {
+            metal(format!(
+                "Metal tessellation capture of event {event} has no bound render pipeline"
+            ))
+        })?,
+    };
     let description = capture
         .render_pipelines
         .get(&pipeline)
@@ -230,6 +422,7 @@ pub fn plan_tess_capture(capture: &Capture, frame: u32, event: u32) -> Result<Te
         patch_count: draw.patch_count,
         instance_count: draw.instance_count,
         base_instance: draw.base_instance,
+        indirect: draw.indirect,
     })
 }
 

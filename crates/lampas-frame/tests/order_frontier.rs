@@ -162,6 +162,26 @@ fn signal(target: ObjectId) -> SemaphoreSignal {
     }
 }
 
+fn signal_value(target: ObjectId, value: u64) -> SemaphoreSignal {
+    SemaphoreSignal {
+        semaphore: target,
+        value,
+        stage_mask: 0,
+    }
+}
+
+fn make_timeline(capture: &mut Capture, target: ObjectId) {
+    capture.objects.insert(
+        target,
+        Some(0),
+        format!("timeline-{}", target.raw()),
+        Object::Semaphore(Semaphore {
+            timeline: true,
+            initial_value: 0,
+        }),
+    );
+}
+
 fn unordered_resources(capture: &Capture, frame: u32) -> Vec<ObjectId> {
     let built = Frame::build(capture, frame).unwrap();
     built.unordered.iter().map(|span| span.resource).collect()
@@ -702,6 +722,106 @@ fn frame_frontier_orders_synchronized_waits_signals_and_ownership() {
 }
 
 #[test]
+fn cross_frame_timeline_multi_candidate_waits_use_minimum_signal_value() {
+    let mut capture = base_capture();
+    make_timeline(&mut capture, semaphore());
+    submit(
+        &mut capture,
+        1,
+        1,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        vec![signal_value(semaphore(), 1)],
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        0,
+        2,
+        vec![fill(second_buffer())],
+        Vec::new(),
+        vec![signal_value(semaphore(), 2)],
+    );
+    submit(
+        &mut capture,
+        3,
+        0,
+        1,
+        3,
+        vec![copy_buffer(buffer(), second_buffer())],
+        vec![signal_value(semaphore(), 1)],
+        Vec::new(),
+    );
+    let built = Frame::build(&capture, 1).unwrap();
+    assert!(
+        !built.unordered.iter().any(|span| span.resource == buffer()),
+        "{:?}",
+        built.unordered
+    );
+    assert!(
+        built
+            .unordered
+            .iter()
+            .any(|span| span.resource == second_buffer()),
+        "{:?}",
+        built.unordered
+    );
+}
+
+#[test]
+fn in_frame_timeline_multi_candidate_waits_use_minimum_signal_value() {
+    let mut capture = base_capture();
+    make_timeline(&mut capture, semaphore());
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![copy_buffer(buffer(), second_buffer())],
+        vec![signal_value(semaphore(), 1)],
+        Vec::new(),
+    );
+    submit(
+        &mut capture,
+        2,
+        1,
+        0,
+        2,
+        vec![fill(buffer())],
+        Vec::new(),
+        vec![signal_value(semaphore(), 1)],
+    );
+    submit(
+        &mut capture,
+        3,
+        1,
+        0,
+        3,
+        vec![fill(second_buffer())],
+        Vec::new(),
+        vec![signal_value(semaphore(), 2)],
+    );
+    let built = Frame::build(&capture, 0).unwrap();
+    assert!(
+        !built.unordered.iter().any(|span| span.resource == buffer()),
+        "{:?}",
+        built.unordered
+    );
+    assert!(
+        built
+            .unordered
+            .iter()
+            .any(|span| span.resource == second_buffer()),
+        "{:?}",
+        built.unordered
+    );
+}
+
+#[test]
 fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission_counts() {
     let sequential = multi_frame_capture();
     let mut sequential_results = Vec::new();
@@ -912,6 +1032,64 @@ fn image_regions_track_disjoint_and_overlapping_copies() {
     let disjoint = image_region_capture(false);
     assert!(!unordered_resources(&disjoint, 0).contains(&image()));
     let overlap = image_region_capture(true);
+    assert!(unordered_resources(&overlap, 0).contains(&image()));
+}
+
+fn sub_tile_capture(second_x: i32) -> Capture {
+    let mut capture = base_capture();
+    let mut object = capture.objects.get(image()).unwrap().object.clone();
+    if let Object::Image(image) = &mut object {
+        image.extent = [32, 32, 1];
+    }
+    capture
+        .objects
+        .insert(image(), Some(0), "image".to_owned(), object);
+    let region = |x: i32| BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: SubresourceLayers {
+            aspect: 1,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: [x, 0, 0],
+        image_extent: [8, 8, 1],
+    };
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![
+            Command::CopyBufferImage {
+                buffer: buffer(),
+                image: image(),
+                layout: 0,
+                to_image: true,
+                regions: vec![region(0)],
+            },
+            Command::CopyBufferImage {
+                buffer: buffer(),
+                image: image(),
+                layout: 0,
+                to_image: true,
+                regions: vec![region(second_x)],
+            },
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture
+}
+
+#[test]
+fn image_regions_track_adjacent_copy_subrectangles() {
+    let adjacent = sub_tile_capture(8);
+    assert!(!unordered_resources(&adjacent, 0).contains(&image()));
+    let overlap = sub_tile_capture(4);
     assert!(unordered_resources(&overlap, 0).contains(&image()));
 }
 

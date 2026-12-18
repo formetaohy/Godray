@@ -2667,7 +2667,7 @@ unsafe extern "C-unwind" fn replacement_present_drawable_duration(
     record_present(this, drawable);
 }
 
-fn gpu_command_buffer_timing(start: f64, end: f64) -> Option<(u64, u64)> {
+pub(super) fn gpu_command_buffer_timing(start: f64, end: f64) -> Option<(u64, u64)> {
     if !start.is_finite() || !end.is_finite() || start <= 0.0 || end < start {
         return None;
     }
