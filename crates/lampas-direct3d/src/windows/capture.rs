@@ -1028,10 +1028,12 @@ unsafe extern "system" fn create_device_hook(
         return result;
     }
     if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D12) {
+        unsafe { crate::windows::d3d11::register_foreign_device(raw) };
         return result;
     }
-    let wrapper = unsafe { wrap_device(raw, level) };
-    unsafe { *out = wrapper };
+    if let Some(wrapper) = unsafe { wrap_device(raw, level) } {
+        unsafe { *out = wrapper };
+    }
     result
 }
 
@@ -1170,11 +1172,22 @@ unsafe extern "system" fn get_debug_interface_hook(
     result
 }
 
-unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_void {
+unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*mut c_void> {
     let mut guard = state();
     if guard.device_inner != 0 {
         drop(guard);
-        abort_capture("the captured program created more than one Direct3D 12 device");
+        unsafe { crate::windows::d3d11::register_foreign_device(inner) };
+        let mut guard = state();
+        if !guard.finished
+            && guard
+                .fault_keys
+                .insert(("secondary Direct3D 12 device".to_owned(), 0))
+        {
+            guard.records.push(md::Record::Warning(
+                "Direct3D 12 device 2 was created after the captured device; its resources and commands are passed through unrecorded".to_owned(),
+            ));
+        }
+        return None;
     }
     guard.device_inner = inner as usize;
     let mut luid = windows::Win32::Foundation::LUID::default();
@@ -1382,7 +1395,7 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> *mut c_vo
     table[Id::MakeResident.slot()] = device_make_resident as *const () as usize;
     table[Id::Evict.slot()] = device_evict as *const () as usize;
     set_common(&mut table);
-    unsafe { wrap_object(inner, Kind::Device, 0, table) }
+    Some(unsafe { wrap_object(inner, Kind::Device, 0, table) })
 }
 
 macro_rules! device_slots {

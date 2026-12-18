@@ -268,8 +268,12 @@ fn stage_for_pipeline(pipeline: &md::PipelineDesc) -> Vec<(ShaderStage, &'static
     stages
 }
 
-fn shader_reflection(bytecode: &[u8], stage: ShaderStage) -> Result<Option<Reflection>, String> {
-    super::reflect_bytecode(bytecode, stage)
+fn shader_reflection(
+    bytecode: &[u8],
+    stage: ShaderStage,
+    search_root: Option<&std::path::Path>,
+) -> Result<Option<Reflection>, String> {
+    super::reflect_bytecode(bytecode, stage, search_root)
 }
 
 fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
@@ -440,7 +444,7 @@ pub fn constants_text(
         if stage_filter.is_some_and(|requested| requested != stage) {
             continue;
         }
-        let reflection = match shader_reflection(bytecode, stage) {
+        let reflection = match shader_reflection(bytecode, stage, capture.path.parent()) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
                 bindings.push(ConstantBinding {

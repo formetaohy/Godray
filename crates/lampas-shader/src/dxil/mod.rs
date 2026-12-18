@@ -4,6 +4,7 @@ pub mod meshout;
 pub mod metadata;
 pub mod module;
 pub mod msout;
+pub mod pdb;
 pub mod psv;
 pub mod rdat;
 pub mod reflect;

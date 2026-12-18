@@ -318,6 +318,21 @@ pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
     }
 }
 
+pub(crate) fn debug_reflection(container: &[u8], stage: ShaderStage) -> Result<Option<Reflection>> {
+    let Some(chunk) = container_chunk(container, b"ILDB") else {
+        return Ok(None);
+    };
+    let Some(bitcode) = chunk_bitcode(chunk) else {
+        return Ok(None);
+    };
+    let Some((module, metadata)) = metadata_from_bitcode(bitcode)? else {
+        return Ok(None);
+    };
+    let mut reflection = metadata_reflection(&module, &metadata);
+    reflection.stage = stage;
+    Ok(Some(reflection))
+}
+
 pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<LibraryReflection>> {
     let Some(chunk) = container_chunk(code, b"RDAT") else {
         return Ok(None);

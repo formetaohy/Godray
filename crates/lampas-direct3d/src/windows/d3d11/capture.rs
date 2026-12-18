@@ -79,10 +79,14 @@ pub(crate) fn device_owner(pointer: *mut c_void) -> DeviceOwner {
     }
 }
 
-unsafe fn register_foreign_device(pointer: *mut c_void) {
+pub(crate) unsafe fn register_foreign_device(pointer: *mut c_void) {
     if !pointer.is_null() {
         foreign_devices().insert(pointer as usize);
     }
+}
+
+pub(crate) fn is_foreign_device(pointer: *mut c_void) -> bool {
+    !pointer.is_null() && foreign_devices().contains(&(pointer as usize))
 }
 
 pub(crate) fn unwrap_pointer(pointer: *mut c_void) -> Option<*mut c_void> {
