@@ -5,7 +5,7 @@ use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
-use objc2_foundation::{NSArray, NSBundle, NSString, NSURL};
+use objc2_foundation::{NSArray, NSBundle, NSNumber, NSString, NSURL};
 use objc2_metal::{
     MTL4AccelerationStructureBoundingBoxGeometryDescriptor,
     MTL4AccelerationStructureGeometryDescriptor,
@@ -30,13 +30,14 @@ use objc2_metal::{
     MTLFunctionStitchingAttributeAlwaysInline, MTLFunctionStitchingFunctionNode,
     MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode, MTLIndirectCommandBuffer,
     MTLIndirectCommandBufferDescriptor, MTLIndirectInstanceAccelerationStructureDescriptor,
-    MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLMeshRenderPipelineDescriptor,
-    MTLPrimitiveAccelerationStructureDescriptor, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
-    MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
-    MTLRenderPipelineDescriptor, MTLResource, MTLResourceID, MTLSamplerDescriptor, MTLSamplerState,
-    MTLStencilDescriptor, MTLTexture, MTLTileRenderPipelineColorAttachmentDescriptorArray,
-    MTLTileRenderPipelineDescriptor, MTLVertexDescriptor,
+    MTLInstanceAccelerationStructureDescriptor, MTLIntersectionFunctionTableDescriptor, MTLLibrary,
+    MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
+    MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
+    MTLResourceID, MTLSamplerDescriptor, MTLSamplerState, MTLStencilDescriptor, MTLTexture,
+    MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
+    MTLVertexDescriptor, MTLVisibleFunctionTableDescriptor,
 };
 
 use super::hook;
@@ -313,6 +314,91 @@ pub fn register_acceleration_structure(
             stack,
         });
     }
+    id
+}
+
+pub fn register_function_table(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    kind: md::ResourceKind,
+) -> ObjectId {
+    let raw = pointer as usize;
+    let object_kind = match &kind {
+        md::ResourceKind::VisibleFunctionTable(_) => ObjectKind::VisibleFunctionTable,
+        md::ResourceKind::IntersectionFunctionTable(_) => ObjectKind::IntersectionFunctionTable,
+        _ => unreachable!("only function tables use function table registration"),
+    };
+    if let Some(id) = capturer.lookup(raw, object_kind) {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer.objects.insert(raw, (id, object_kind));
+    capturer.object_kinds.insert(id, object_kind);
+    retain(capturer, pointer);
+    hook::install_label(pointer);
+    capturer.resource_ptrs.insert(id, raw);
+    capturer.resource_kinds.insert(id, kind.clone());
+    let state = match &kind {
+        md::ResourceKind::VisibleFunctionTable(_) => md::FunctionTableState::Visible {
+            functions: BTreeMap::new(),
+        },
+        md::ResourceKind::IntersectionFunctionTable(_) => md::FunctionTableState::Intersection {
+            functions: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            visible_function_tables: BTreeMap::new(),
+            opaque_triangles: BTreeMap::new(),
+            opaque_curves: BTreeMap::new(),
+        },
+        _ => unreachable!("only function tables use function table registration"),
+    };
+    capturer.function_table_states.insert(id, state);
+    let created = capturer.frames_presented.saturating_add(1);
+    capturer.record(md::Record::Resource {
+        id,
+        created,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind,
+        },
+    });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn visible_function_table_count(descriptor: *mut AnyObject) -> u32 {
+    if descriptor.is_null() {
+        return 0;
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTLVisibleFunctionTableDescriptor) };
+    u32::try_from(descriptor.functionCount()).unwrap_or(u32::MAX)
+}
+
+pub fn intersection_function_table_count(descriptor: *mut AnyObject) -> u32 {
+    if descriptor.is_null() {
+        return 0;
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTLIntersectionFunctionTableDescriptor) };
+    u32::try_from(descriptor.functionCount()).unwrap_or(u32::MAX)
+}
+
+pub fn register_function_handle(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    handle: md::FunctionHandle,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::FunctionHandle) {
+        return id;
+    }
+    let id = capturer.register_object(raw, ObjectKind::FunctionHandle);
+    retain(capturer, pointer);
+    capturer.record(md::Record::FunctionHandle { id, handle });
     id
 }
 
@@ -1300,6 +1386,60 @@ pub fn mtl4_acceleration_structure_descriptor(
 pub struct LibraryCapture {
     pub data: Vec<u8>,
     pub dynamic_libraries: Vec<ObjectId>,
+    pub compile_options: md::CompileOptions,
+}
+
+pub(super) struct CompileOptionsCapture {
+    pub(super) dynamic_libraries: Vec<ObjectId>,
+    pub(super) compile_options: md::CompileOptions,
+}
+
+fn capture_compile_options(pointer: *mut AnyObject) -> Result<md::CompileOptions, String> {
+    if pointer.is_null() {
+        return Ok(md::CompileOptions::default());
+    }
+    let options = unsafe { &*(pointer as *const MTLCompileOptions) };
+    let language_version = u32::try_from(options.languageVersion().0)
+        .map_err(|_| "Metal compile options language version exceeds u32".to_owned())?;
+    let mut preprocessor_macros = Vec::new();
+    if let Some(dictionary) = options.preprocessorMacros() {
+        let keys = dictionary.allKeys();
+        for index in 0..keys.count() {
+            let key = keys.objectAtIndex(index);
+            let name = key.to_string();
+            let value = dictionary
+                .objectForKey(&key)
+                .ok_or_else(|| format!("Metal preprocessor macro {name} has no value"))?;
+            let object: &objc2::runtime::AnyObject = &value;
+            let value = if let Some(text) = object.downcast_ref::<NSString>() {
+                md::PreprocessorMacroValue::String(text.to_string())
+            } else if let Some(number) = object.downcast_ref::<NSNumber>() {
+                md::PreprocessorMacroValue::Number(number.stringValue().to_string())
+            } else {
+                return Err(format!(
+                    "Metal preprocessor macro {name} has an unsupported value type"
+                ));
+            };
+            preprocessor_macros.push(md::PreprocessorMacro { name, value });
+        }
+        preprocessor_macros.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    Ok(md::CompileOptions {
+        language_version: Some(language_version),
+        preprocessor_macros,
+    })
+}
+
+pub(super) fn compile_options_capture(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<CompileOptionsCapture, String> {
+    let compile_options = capture_compile_options(pointer)?;
+    let dynamic_libraries = compile_options_libraries(capturer, pointer)?;
+    Ok(CompileOptionsCapture {
+        dynamic_libraries,
+        compile_options,
+    })
 }
 
 pub fn register_library(
@@ -1308,6 +1448,7 @@ pub fn register_library(
     source: bool,
     data: Vec<u8>,
     dynamic_libraries: Vec<ObjectId>,
+    compile_options: md::CompileOptions,
 ) -> ObjectId {
     let raw = pointer as usize;
     if let Some(id) = capturer.lookup(raw, ObjectKind::Library) {
@@ -1326,6 +1467,7 @@ pub fn register_library(
             library_type,
             install_name,
             dynamic_libraries,
+            compile_options,
         },
     });
     id
@@ -1389,13 +1531,17 @@ pub fn mtl4_library_capture(
     let Some(source) = descriptor.source() else {
         return Ok(None);
     };
-    let dynamic_libraries = match descriptor.options() {
-        Some(options) => compile_options_libraries(capturer, raw_pointer(&*options))?,
-        None => Vec::new(),
+    let capture = match descriptor.options() {
+        Some(options) => compile_options_capture(capturer, raw_pointer(&*options))?,
+        None => CompileOptionsCapture {
+            dynamic_libraries: Vec::new(),
+            compile_options: md::CompileOptions::default(),
+        },
     };
     Ok(Some(LibraryCapture {
         data: source.to_string().into_bytes(),
-        dynamic_libraries,
+        dynamic_libraries: capture.dynamic_libraries,
+        compile_options: capture.compile_options,
     }))
 }
 
@@ -2108,6 +2254,13 @@ pub fn resolve_resource_id(capturer: &Capturer, raw: u64) -> Option<(ObjectId, O
             ObjectKind::Texture => texture_resource_id(pointer as *mut AnyObject),
             ObjectKind::Sampler => sampler_resource_id(pointer as *mut AnyObject),
             ObjectKind::IndirectCommandBuffer => indirect_resource_id(pointer as *mut AnyObject),
+            ObjectKind::AccelerationStructure => {
+                acceleration_structure_resource_id(pointer as *mut AnyObject)
+            }
+            ObjectKind::VisibleFunctionTable | ObjectKind::IntersectionFunctionTable => {
+                call_return_usize(pointer as *mut AnyObject, sel!(gpuResourceID)).unwrap_or(0)
+                    as u64
+            }
             _ => continue,
         };
         if value == raw {

@@ -73,6 +73,8 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             md::ResourceKind::Texture(texture) => pixel_info(texture),
             md::ResourceKind::IndirectCommandBuffer(_) => (None, None),
             md::ResourceKind::AccelerationStructure(_) => (None, None),
+            md::ResourceKind::VisibleFunctionTable(_) => (None, None),
+            md::ResourceKind::IntersectionFunctionTable(_) => (None, None),
         };
         result.resources.insert(
             resource.id,
@@ -88,6 +90,12 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
                     }
                     md::ResourceKind::AccelerationStructure(_) => {
                         "acceleration-structure".to_owned()
+                    }
+                    md::ResourceKind::VisibleFunctionTable(_) => {
+                        "visible-function-table".to_owned()
+                    }
+                    md::ResourceKind::IntersectionFunctionTable(_) => {
+                        "intersection-function-table".to_owned()
                     }
                 },
                 name: resource.resource.name.clone(),
@@ -500,9 +508,11 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             for (_, binding) in &state.buffers {
                 match binding {
                     md::ArgumentBufferBinding::Cleared => {}
-                    md::ArgumentBufferBinding::Resource { buffer }
-                    | md::ArgumentBufferBinding::Address { buffer, .. } => {
-                        push_access(&mut out, *buffer, Access::Read);
+                    md::ArgumentBufferBinding::Resource { resource }
+                    | md::ArgumentBufferBinding::Address {
+                        buffer: resource, ..
+                    } => {
+                        push_access(&mut out, *resource, Access::Read);
                     }
                 }
             }
@@ -587,6 +597,28 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             push_access(&mut out, *acceleration_structure, Access::Read);
             push_access(&mut out, *buffer, Access::Write);
         }
+        md::Command::SetRenderAccelerationStructure {
+            acceleration_structure: Some(id),
+            ..
+        }
+        | md::Command::SetComputeAccelerationStructure {
+            acceleration_structure: Some(id),
+            ..
+        }
+        | md::Command::SetRenderVisibleFunctionTable {
+            table: Some(id), ..
+        }
+        | md::Command::SetRenderIntersectionFunctionTable {
+            table: Some(id), ..
+        }
+        | md::Command::SetComputeVisibleFunctionTable {
+            table: Some(id), ..
+        }
+        | md::Command::SetComputeIntersectionFunctionTable {
+            table: Some(id), ..
+        } => {
+            push_access(&mut out, *id, Access::Read);
+        }
         _ => {}
     }
     out
@@ -645,7 +677,7 @@ struct MetalState {
 }
 
 impl MetalState {
-    fn refresh_argument_buffers(&mut self) {
+    fn refresh_argument_buffers(&mut self, capture: &Capture) {
         self.vertex_buffers.clear();
         self.fragment_buffers.clear();
         self.compute_buffers.clear();
@@ -664,7 +696,16 @@ impl MetalState {
             for (index, binding) in &state.buffers {
                 let entry = match binding {
                     md::ArgumentBufferBinding::Cleared => (None, 0),
-                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Resource { resource } => {
+                        match capture
+                            .resources
+                            .get(resource)
+                            .map(|entry| &entry.resource.kind)
+                        {
+                            Some(md::ResourceKind::Buffer(_)) => (Some(*resource), 0),
+                            _ => (None, 0),
+                        }
+                    }
                     md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
                         (Some(*buffer), *offset)
                     }
@@ -678,7 +719,16 @@ impl MetalState {
             for (index, binding) in &state.buffers {
                 let entry = match binding {
                     md::ArgumentBufferBinding::Cleared => (None, 0),
-                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Resource { resource } => {
+                        match capture
+                            .resources
+                            .get(resource)
+                            .map(|entry| &entry.resource.kind)
+                        {
+                            Some(md::ResourceKind::Buffer(_)) => (Some(*resource), 0),
+                            _ => (None, 0),
+                        }
+                    }
                     md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
                         (Some(*buffer), *offset)
                     }
@@ -758,7 +808,7 @@ fn metal_state(
                 state.winding = None;
                 state.fill_mode = None;
                 state.render_arguments = [None; 5];
-                state.refresh_argument_buffers();
+                state.refresh_argument_buffers(capture);
             }
             md::Command::BeginCompute => {
                 state.render_pass_active = false;
@@ -766,12 +816,12 @@ fn metal_state(
                 state.compute_buffers.clear();
                 state.compute_bytes.clear();
                 state.compute_argument = None;
-                state.refresh_argument_buffers();
+                state.refresh_argument_buffers(capture);
             }
             md::Command::BeginBlit => {
                 state.render_pass_active = false;
                 state.compute_argument = None;
-                state.refresh_argument_buffers();
+                state.refresh_argument_buffers(capture);
             }
             md::Command::BeginAccelerationStructure => {
                 state.render_pass_active = false;
@@ -788,18 +838,18 @@ fn metal_state(
                         *slot = Some(*table);
                     }
                 }
-                state.refresh_argument_buffers();
+                state.refresh_argument_buffers(capture);
             }
             md::Command::SetComputeArgumentTable(table) => {
                 state.compute_argument = *table;
-                state.refresh_argument_buffers();
+                state.refresh_argument_buffers(capture);
             }
             md::Command::SetArgumentTableState {
                 table,
                 state: contents,
             } => {
                 state.argument_states.insert(*table, contents.clone());
-                state.refresh_argument_buffers();
+                state.refresh_argument_buffers(capture);
             }
             md::Command::SetVertexBuffer {
                 index,

@@ -15,7 +15,8 @@ use lampas_shader::trace::{RECORD_BYTES, TraceStage};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{
-    NSArray, NSDictionary, NSError, NSMutableDictionary, NSRange, NSString, NSURL,
+    NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSObject, NSRange, NSString,
+    NSURL,
 };
 use objc2_metal::{
     MTL4AlphaToCoverageState, MTL4AlphaToOneState, MTL4BinaryFunction,
@@ -39,17 +40,19 @@ use objc2_metal::{
     MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint, MTLCounterSet,
     MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLFunction,
-    MTLFunctionConstantValues, MTLFunctionStitchingAttributeAlwaysInline,
+    MTLFunctionConstantValues, MTLFunctionHandle, MTLFunctionStitchingAttributeAlwaysInline,
     MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
     MTLIndexType, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectCommandType, MTLIndirectComputeCommand,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLIndirectRenderCommand,
-    MTLInstanceAccelerationStructureDescriptor, MTLLibrary, MTLLibraryType, MTLLoadAction,
-    MTLMatrixLayout, MTLMeshRenderPipelineDescriptor, MTLMotionBorderMode, MTLMotionKeyframeData,
-    MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
-    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLInstanceAccelerationStructureDescriptor, MTLIntersectionFunctionSignature,
+    MTLIntersectionFunctionTable, MTLIntersectionFunctionTableDescriptor, MTLLanguageVersion,
+    MTLLibrary, MTLLibraryType, MTLLoadAction, MTLMatrixLayout, MTLMeshRenderPipelineDescriptor,
+    MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin, MTLPipelineOption, MTLPixelFormat,
+    MTLPrimitiveAccelerationStructureDescriptor, MTLPrimitiveTopologyClass, MTLPrimitiveType,
+    MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLRenderStages, MTLResourceOptions, MTLSamplerAddressMode,
     MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
     MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor,
     MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTessellationControlPointIndexType,
@@ -58,21 +61,90 @@ use objc2_metal::{
     MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
     MTLTransformType, MTLTriangleFillMode, MTLVertexAttributeDescriptor,
     MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
-    MTLViewport, MTLVisibilityResultMode, MTLWinding,
+    MTLViewport, MTLVisibilityResultMode, MTLVisibleFunctionTable,
+    MTLVisibleFunctionTableDescriptor, MTLWinding,
 };
 
 use lampas_model::profile::{ProfileCommand, ProfileSample};
 
 use crate::file;
 use crate::layout;
-use crate::{
-    Comparison, Profile, ProfilePhase, ReplayImage, ReplayOptions, ReplayOutput, ValidationReport,
-};
+use crate::{Comparison, Profile, ProfilePhase, ReplayImage, ReplayOptions, ReplayOutput};
 
 const ALIGNMENT: u64 = 256;
 
 fn align_up(value: u64, alignment: u64) -> u64 {
     value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+fn apply_compile_options(
+    options: &MTLCompileOptions,
+    compile_options: &md::CompileOptions,
+) -> Result<(), file::Error> {
+    if let Some(version) = compile_options.language_version {
+        let version = usize::try_from(version)
+            .map_err(|_| metal("Metal library language version exceeds usize"))?;
+        options.setLanguageVersion(MTLLanguageVersion(version));
+    }
+    if !compile_options.preprocessor_macros.is_empty() {
+        let dictionary = NSMutableDictionary::<NSString, NSObject>::new();
+        for entry in &compile_options.preprocessor_macros {
+            let key = NSString::from_str(&entry.name);
+            let value: Retained<NSObject> = match &entry.value {
+                md::PreprocessorMacroValue::String(text) => NSString::from_str(text).into_super(),
+                md::PreprocessorMacroValue::Number(text) => {
+                    if let Ok(integer) = text.parse::<i64>() {
+                        NSNumber::numberWithLongLong(integer)
+                            .into_super()
+                            .into_super()
+                    } else if let Ok(number) = text.parse::<f64>() {
+                        NSNumber::numberWithDouble(number).into_super().into_super()
+                    } else {
+                        return Err(metal(format!(
+                            "Metal library preprocessor macro {} has invalid number {text}",
+                            entry.name
+                        )));
+                    }
+                }
+            };
+            unsafe {
+                dictionary.setObject_forKey(&value, ProtocolObject::from_ref(&*key));
+            }
+        }
+        let dictionary: Retained<NSDictionary<NSString, NSObject>> = dictionary.into_super();
+        unsafe {
+            options.setPreprocessorMacros(Some(&dictionary));
+        }
+    }
+    Ok(())
+}
+
+fn probe_compile_options(
+    capture: &file::Capture,
+    shader: ObjectId,
+    enable_logging: bool,
+    source: &str,
+) -> Result<Option<Retained<MTLCompileOptions>>, file::Error> {
+    let compile_options = capture
+        .functions
+        .get(&shader)
+        .and_then(|function| capture.libraries.get(&function.library))
+        .map(|library| &library.compile_options);
+    let logging = enable_logging || source.contains("os_log") || source.contains("metal_logging");
+    let needs_options = compile_options.is_some_and(|options| {
+        options.language_version.is_some() || !options.preprocessor_macros.is_empty()
+    });
+    if !logging && !needs_options {
+        return Ok(None);
+    }
+    let options = MTLCompileOptions::new();
+    if logging {
+        options.setEnableLogging(true);
+    }
+    if let Some(compile_options) = compile_options {
+        apply_compile_options(&options, compile_options)?;
+    }
+    Ok(Some(options))
 }
 
 fn index(value: u64, what: &str) -> Result<usize, file::Error> {
@@ -1048,6 +1120,10 @@ struct Replay {
     indirect_buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
     acceleration_structures:
         BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLAccelerationStructure>>>,
+    visible_tables: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLVisibleFunctionTable>>>,
+    intersection_tables:
+        BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIntersectionFunctionTable>>>,
+    function_handles: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunctionHandle>>>,
     libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLLibrary>>>,
     dynamic_libraries: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDynamicLibrary>>>,
     functions: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLFunction>>>,
@@ -1089,6 +1165,9 @@ impl Replay {
             textures: BTreeMap::new(),
             indirect_buffers: BTreeMap::new(),
             acceleration_structures: BTreeMap::new(),
+            visible_tables: BTreeMap::new(),
+            intersection_tables: BTreeMap::new(),
+            function_handles: BTreeMap::new(),
             libraries: BTreeMap::new(),
             dynamic_libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
@@ -1228,6 +1307,8 @@ impl Replay {
                     })?;
                     replay.acceleration_structures.insert(id, structure);
                 }
+                md::ResourceKind::VisibleFunctionTable(_)
+                | md::ResourceKind::IntersectionFunctionTable(_) => {}
             }
         }
         for (&id, pipeline) in &capture.render_pipelines {
@@ -1356,6 +1437,28 @@ impl Replay {
             let created = replay.create_specialized_render_pipeline(capture, id, specialization)?;
             replay.render_pipelines.insert(id, created);
         }
+        for (&id, handle) in &capture.function_handles {
+            let created = replay.create_function_handle(id, handle)?;
+            replay.function_handles.insert(id, created);
+        }
+        for (&id, resource) in &capture.resources {
+            match &resource.resource.kind {
+                md::ResourceKind::VisibleFunctionTable(desc) => {
+                    let created = replay.create_visible_function_table(id, desc)?;
+                    replay.visible_tables.insert(id, created);
+                }
+                md::ResourceKind::IntersectionFunctionTable(desc) => {
+                    let created = replay.create_intersection_function_table(id, desc)?;
+                    replay.intersection_tables.insert(id, created);
+                }
+                _ => {}
+            }
+        }
+        if let Some(frame_data) = capture.frames.get(&frame) {
+            for (&id, state) in &frame_data.function_tables {
+                replay.apply_function_table_state(capture, id, state)?;
+            }
+        }
         for (&id, desc) in &capture.depth_stencil_states {
             let descriptor = MTLDepthStencilDescriptor::new();
             descriptor
@@ -1403,6 +1506,249 @@ impl Replay {
         Ok(replay)
     }
 
+    fn create_function_handle(
+        &self,
+        id: ObjectId,
+        handle: &md::FunctionHandle,
+    ) -> Result<Retained<ProtocolObject<dyn MTLFunctionHandle>>, file::Error> {
+        let missing = || metal(format!("Metal replay has no function handle {}", id.raw()));
+        match handle {
+            md::FunctionHandle::Function { function } => {
+                let function = self.lookup_function(*function)?;
+                unsafe {
+                    self.device
+                        .functionHandleWithFunction(function)
+                        .ok_or_else(missing)
+                }
+            }
+            md::FunctionHandle::BinaryFunction { binary } => {
+                let binary = self.binary_functions.get(binary).ok_or_else(|| {
+                    metal(format!(
+                        "Metal replay has no binary function {}",
+                        binary.raw()
+                    ))
+                })?;
+                self.device
+                    .functionHandleWithBinaryFunction(binary)
+                    .ok_or_else(missing)
+            }
+            md::FunctionHandle::ComputePipelineName { pipeline, name } => {
+                let pipeline = self.compute_pipeline(*pipeline)?;
+                let name = NSString::from_str(name);
+                pipeline.functionHandleWithName(&name).ok_or_else(missing)
+            }
+            md::FunctionHandle::ComputePipelineFunction { pipeline, function } => {
+                let pipeline = self.compute_pipeline(*pipeline)?;
+                let function = self.lookup_function(*function)?;
+                pipeline
+                    .functionHandleWithFunction(function)
+                    .ok_or_else(missing)
+            }
+            md::FunctionHandle::ComputePipelineBinary { pipeline, binary } => {
+                let pipeline = self.compute_pipeline(*pipeline)?;
+                let binary = self.binary_functions.get(binary).ok_or_else(|| {
+                    metal(format!(
+                        "Metal replay has no binary function {}",
+                        binary.raw()
+                    ))
+                })?;
+                pipeline
+                    .functionHandleWithBinaryFunction(binary)
+                    .ok_or_else(missing)
+            }
+            md::FunctionHandle::RenderPipelineName {
+                pipeline,
+                name,
+                stage,
+            } => {
+                let pipeline = self.render_pipeline(*pipeline)?;
+                let name = NSString::from_str(name);
+                pipeline
+                    .functionHandleWithName_stage(&name, MTLRenderStages(*stage as usize))
+                    .ok_or_else(missing)
+            }
+            md::FunctionHandle::RenderPipelineFunction {
+                pipeline,
+                function,
+                stage,
+            } => {
+                let pipeline = self.render_pipeline(*pipeline)?;
+                let function = self.lookup_function(*function)?;
+                unsafe {
+                    pipeline
+                        .functionHandleWithFunction_stage(
+                            function,
+                            MTLRenderStages(*stage as usize),
+                        )
+                        .ok_or_else(missing)
+                }
+            }
+            md::FunctionHandle::RenderPipelineBinary {
+                pipeline,
+                binary,
+                stage,
+            } => {
+                let pipeline = self.render_pipeline(*pipeline)?;
+                let binary = self.binary_functions.get(binary).ok_or_else(|| {
+                    metal(format!(
+                        "Metal replay has no binary function {}",
+                        binary.raw()
+                    ))
+                })?;
+                pipeline
+                    .functionHandleWithBinaryFunction_stage(
+                        binary,
+                        MTLRenderStages(*stage as usize),
+                    )
+                    .ok_or_else(missing)
+            }
+        }
+    }
+
+    fn create_visible_function_table(
+        &self,
+        id: ObjectId,
+        desc: &md::FunctionTableDesc,
+    ) -> Result<Retained<ProtocolObject<dyn MTLVisibleFunctionTable>>, file::Error> {
+        let descriptor = MTLVisibleFunctionTableDescriptor::new();
+        unsafe {
+            descriptor.setFunctionCount(desc.function_count as usize);
+        }
+        let created = if desc.stage == 0 {
+            let pipeline = self.compute_pipeline(desc.pipeline)?;
+            pipeline.newVisibleFunctionTableWithDescriptor(&descriptor)
+        } else {
+            let pipeline = self.render_pipeline(desc.pipeline)?;
+            pipeline.newVisibleFunctionTableWithDescriptor_stage(
+                &descriptor,
+                MTLRenderStages(desc.stage as usize),
+            )
+        };
+        created.ok_or_else(|| {
+            metal(format!(
+                "Metal could not recreate visible function table {}",
+                id.raw()
+            ))
+        })
+    }
+
+    fn create_intersection_function_table(
+        &self,
+        id: ObjectId,
+        desc: &md::FunctionTableDesc,
+    ) -> Result<Retained<ProtocolObject<dyn MTLIntersectionFunctionTable>>, file::Error> {
+        let descriptor = MTLIntersectionFunctionTableDescriptor::new();
+        descriptor.setFunctionCount(desc.function_count as usize);
+        let created = if desc.stage == 0 {
+            let pipeline = self.compute_pipeline(desc.pipeline)?;
+            pipeline.newIntersectionFunctionTableWithDescriptor(&descriptor)
+        } else {
+            let pipeline = self.render_pipeline(desc.pipeline)?;
+            pipeline.newIntersectionFunctionTableWithDescriptor_stage(
+                &descriptor,
+                MTLRenderStages(desc.stage as usize),
+            )
+        };
+        created.ok_or_else(|| {
+            metal(format!(
+                "Metal could not recreate intersection function table {}",
+                id.raw()
+            ))
+        })
+    }
+
+    fn apply_function_table_state(
+        &self,
+        capture: &file::Capture,
+        id: ObjectId,
+        state: &md::FunctionTableState,
+    ) -> Result<(), file::Error> {
+        let resource = capture
+            .resource(id)
+            .map_err(|error| metal(error.to_string()))?;
+        match (&resource.resource.kind, state) {
+            (
+                md::ResourceKind::VisibleFunctionTable(_),
+                md::FunctionTableState::Visible { functions },
+            ) => {
+                let table = self.visible_table(id)?;
+                for (&index, function) in functions {
+                    let handle = match function {
+                        Some(handle) => Some(self.function_handle(*handle)?),
+                        None => None,
+                    };
+                    unsafe {
+                        table.setFunction_atIndex(handle, index as usize);
+                    }
+                }
+            }
+            (
+                md::ResourceKind::IntersectionFunctionTable(_),
+                md::FunctionTableState::Intersection {
+                    functions,
+                    buffers,
+                    visible_function_tables,
+                    opaque_triangles,
+                    opaque_curves,
+                },
+            ) => {
+                let table = self.intersection_table(id)?;
+                for (&index, function) in functions {
+                    let handle = match function {
+                        Some(handle) => Some(self.function_handle(*handle)?),
+                        None => None,
+                    };
+                    table.setFunction_atIndex(handle, index as usize);
+                }
+                for (&index, binding) in buffers {
+                    let buffer = match binding.buffer {
+                        Some(buffer) => Some(self.buffer(buffer)?),
+                        None => None,
+                    };
+                    unsafe {
+                        table.setBuffer_offset_atIndex(
+                            buffer,
+                            binding.offset as usize,
+                            index as usize,
+                        );
+                    }
+                }
+                for (&index, value) in visible_function_tables {
+                    let visible = match value {
+                        Some(table) => Some(self.visible_table(*table)?),
+                        None => None,
+                    };
+                    unsafe {
+                        table.setVisibleFunctionTable_atBufferIndex(visible, index as usize);
+                    }
+                }
+                for (&index, signature) in opaque_triangles {
+                    unsafe {
+                        table.setOpaqueTriangleIntersectionFunctionWithSignature_atIndex(
+                            MTLIntersectionFunctionSignature(*signature as usize),
+                            index as usize,
+                        );
+                    }
+                }
+                for (&index, signature) in opaque_curves {
+                    unsafe {
+                        table.setOpaqueCurveIntersectionFunctionWithSignature_atIndex(
+                            MTLIntersectionFunctionSignature(*signature as usize),
+                            index as usize,
+                        );
+                    }
+                }
+            }
+            _ => {
+                return Err(metal(format!(
+                    "Metal replay function table state for resource {} does not match its kind",
+                    id.raw()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn create_library(&mut self, capture: &file::Capture, id: ObjectId) -> Result<(), file::Error> {
         if self.libraries.contains_key(&id) {
             return Ok(());
@@ -1424,6 +1770,8 @@ impl Replay {
                 || library.install_name.is_some()
                 || !library.dynamic_libraries.is_empty()
                 || uses_logging
+                || library.compile_options.language_version.is_some()
+                || !library.compile_options.preprocessor_macros.is_empty()
             {
                 let options = MTLCompileOptions::new();
                 options.setEnableLogging(uses_logging);
@@ -1432,6 +1780,7 @@ impl Replay {
                     let name = NSString::from_str(name);
                     options.setInstallName(Some(&name));
                 }
+                apply_compile_options(&options, &library.compile_options)?;
                 if !library.dynamic_libraries.is_empty() {
                     let mut dependencies = Vec::with_capacity(library.dynamic_libraries.len());
                     for &dependency in &library.dynamic_libraries {
@@ -2764,16 +3113,6 @@ impl Replay {
         capture: &file::Capture,
         plan: &crate::mesh::MeshPlan,
     ) -> Result<(), file::Error> {
-        let source = NSString::from_str(&plan.instrumented.source);
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source, None)
-            .map_err(|error| {
-                metal(format!(
-                    "Metal mesh capture compilation failed: {}",
-                    ns_error(&error)
-                ))
-            })?;
         let pipeline_desc = capture
             .render_pipelines
             .get(&plan.pipeline)
@@ -2789,6 +3128,22 @@ impl Replay {
                 plan.pipeline.raw()
             )));
         };
+        let options = probe_compile_options(
+            capture,
+            vertex.vertex_function,
+            false,
+            &plan.instrumented.source,
+        )?;
+        let source = NSString::from_str(&plan.instrumented.source);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&source, options.as_deref())
+            .map_err(|error| {
+                metal(format!(
+                    "Metal mesh capture compilation failed: {}",
+                    ns_error(&error)
+                ))
+            })?;
         let captured = capture
             .functions
             .get(&vertex.vertex_function)
@@ -2870,16 +3225,6 @@ impl Replay {
         capture: &file::Capture,
         plan: &crate::meshstage::MeshStagePlan,
     ) -> Result<(), file::Error> {
-        let source = NSString::from_str(&plan.source);
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source, None)
-            .map_err(|error| {
-                metal(format!(
-                    "Metal mesh shader capture compilation failed: {}",
-                    ns_error(&error)
-                ))
-            })?;
         let pipeline_desc = capture
             .render_pipelines
             .get(&plan.pipeline)
@@ -2901,6 +3246,17 @@ impl Replay {
                 plan.pipeline.raw()
             ))
         })?;
+        let options = probe_compile_options(capture, mesh_function_id, false, &plan.source)?;
+        let source = NSString::from_str(&plan.source);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&source, options.as_deref())
+            .map_err(|error| {
+                metal(format!(
+                    "Metal mesh shader capture compilation failed: {}",
+                    ns_error(&error)
+                ))
+            })?;
         let captured_mesh = capture.functions.get(&mesh_function_id).ok_or_else(|| {
             metal(format!(
                 "Metal mesh shader capture pipeline {} has no captured mesh function",
@@ -3093,16 +3449,6 @@ impl Replay {
         capture: &file::Capture,
         plan: &crate::tess::TessPlan,
     ) -> Result<(), file::Error> {
-        let source = NSString::from_str(&plan.instrumented.source);
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source, None)
-            .map_err(|error| {
-                metal(format!(
-                    "Metal tessellation capture compilation failed: {}",
-                    ns_error(&error)
-                ))
-            })?;
         let pipeline_desc = capture
             .render_pipelines
             .get(&plan.pipeline)
@@ -3118,6 +3464,22 @@ impl Replay {
                 plan.pipeline.raw()
             )));
         };
+        let options = probe_compile_options(
+            capture,
+            vertex.vertex_function,
+            false,
+            &plan.instrumented.source,
+        )?;
+        let source = NSString::from_str(&plan.instrumented.source);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&source, options.as_deref())
+            .map_err(|error| {
+                metal(format!(
+                    "Metal tessellation capture compilation failed: {}",
+                    ns_error(&error)
+                ))
+            })?;
         let captured = capture
             .functions
             .get(&vertex.vertex_function)
@@ -3183,15 +3545,9 @@ impl Replay {
         spec: ProbeSpec<'_>,
     ) -> Result<(), file::Error> {
         let label = spec.label;
+        let options =
+            probe_compile_options(capture, spec.shader, spec.enable_logging, spec.source)?;
         let source = NSString::from_str(spec.source);
-        let enable_logging = spec.enable_logging
-            || spec.source.contains("os_log")
-            || spec.source.contains("metal_logging");
-        let options = enable_logging.then(|| {
-            let options = MTLCompileOptions::new();
-            options.setEnableLogging(true);
-            options
-        });
         let library = self
             .device
             .newLibraryWithSource_options_error(&source, options.as_deref())
@@ -3483,6 +3839,46 @@ impl Replay {
             .get(&id)
             .map(|value| &**value)
             .ok_or_else(|| metal(format!("Metal replay has no sampler {}", id.raw())))
+    }
+
+    fn visible_table(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLVisibleFunctionTable>, file::Error> {
+        self.visible_tables
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal replay has no visible function table {}",
+                    id.raw()
+                ))
+            })
+    }
+
+    fn intersection_table(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLIntersectionFunctionTable>, file::Error> {
+        self.intersection_tables
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal replay has no intersection function table {}",
+                    id.raw()
+                ))
+            })
+    }
+
+    fn function_handle(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLFunctionHandle>, file::Error> {
+        self.function_handles
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no function handle {}", id.raw())))
     }
 
     fn render_pipeline(
@@ -4144,6 +4540,8 @@ impl Replay {
                 }
                 md::ResourceKind::IndirectCommandBuffer(_) => {}
                 md::ResourceKind::AccelerationStructure(_) => {}
+                md::ResourceKind::VisibleFunctionTable(_) => {}
+                md::ResourceKind::IntersectionFunctionTable(_) => {}
             }
         }
         encoder.endEncoding();
@@ -4917,8 +5315,112 @@ impl Replay {
         self.mtl4.borrow().states.get(&table).cloned()
     }
 
+    fn bind_render_buffer(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        stage: usize,
+        buffer: Option<&ProtocolObject<dyn MTLBuffer>>,
+        offset: usize,
+        index: usize,
+    ) -> Result<(), file::Error> {
+        unsafe {
+            match stage {
+                0 => encoder.setVertexBuffer_offset_atIndex(buffer, offset, index),
+                1 => encoder.setFragmentBuffer_offset_atIndex(buffer, offset, index),
+                2 => encoder.setTileBuffer_offset_atIndex(buffer, offset, index),
+                3 => encoder.setObjectBuffer_offset_atIndex(buffer, offset, index),
+                4 => encoder.setMeshBuffer_offset_atIndex(buffer, offset, index),
+                _ => {
+                    return Err(metal(format!(
+                        "Metal replay cannot bind a buffer at render stage bit {stage}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_render_resource(
+        &self,
+        capture: &file::Capture,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        stage: usize,
+        resource: ObjectId,
+        index: usize,
+    ) -> Result<(), file::Error> {
+        let entry = capture.resource(resource)?;
+        match &entry.resource.kind {
+            md::ResourceKind::Buffer(_) => {
+                self.bind_render_buffer(encoder, stage, Some(self.buffer(resource)?), 0, index)
+            }
+            md::ResourceKind::AccelerationStructure(_) => {
+                let structure = self.acceleration_structure(resource)?;
+                unsafe {
+                    match stage {
+                        0 => encoder
+                            .setVertexAccelerationStructure_atBufferIndex(Some(structure), index),
+                        1 => encoder
+                            .setFragmentAccelerationStructure_atBufferIndex(Some(structure), index),
+                        2 => encoder
+                            .setTileAccelerationStructure_atBufferIndex(Some(structure), index),
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind an acceleration structure at render stage bit {stage}"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            md::ResourceKind::VisibleFunctionTable(_) => {
+                let table = self.visible_table(resource)?;
+                unsafe {
+                    match stage {
+                        0 => {
+                            encoder.setVertexVisibleFunctionTable_atBufferIndex(Some(table), index)
+                        }
+                        1 => encoder
+                            .setFragmentVisibleFunctionTable_atBufferIndex(Some(table), index),
+                        2 => encoder.setTileVisibleFunctionTable_atBufferIndex(Some(table), index),
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind a visible function table at render stage bit {stage}"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            md::ResourceKind::IntersectionFunctionTable(_) => {
+                let table = self.intersection_table(resource)?;
+                unsafe {
+                    match stage {
+                        0 => encoder
+                            .setVertexIntersectionFunctionTable_atBufferIndex(Some(table), index),
+                        1 => encoder
+                            .setFragmentIntersectionFunctionTable_atBufferIndex(Some(table), index),
+                        2 => encoder
+                            .setTileIntersectionFunctionTable_atBufferIndex(Some(table), index),
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind an intersection function table at render stage bit {stage}"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(metal(format!(
+                "Metal replay cannot bind resource {} of kind {} in a render argument table",
+                resource.raw(),
+                entry.resource.kind.kind_name()
+            ))),
+        }
+    }
+
     fn bind_render_argument_tables(
         &self,
+        capture: &file::Capture,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) -> Result<(), file::Error> {
         let render = self.mtl4.borrow().render;
@@ -4930,27 +5432,22 @@ impl Replay {
                 continue;
             };
             for (index, binding) in &state.buffers {
-                let (buffer, offset) = match binding {
-                    md::ArgumentBufferBinding::Cleared => (None, 0),
-                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
-                    md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
-                        (Some(*buffer), *offset)
-                    }
-                };
-                let buffer = match buffer {
-                    Some(id) => Some(self.buffer(id)?),
-                    None => None,
-                };
                 let index = *index as usize;
-                let offset = offset as usize;
-                unsafe {
-                    match bit {
-                        0 => encoder.setVertexBuffer_offset_atIndex(buffer, offset, index),
-                        1 => encoder.setFragmentBuffer_offset_atIndex(buffer, offset, index),
-                        2 => encoder.setTileBuffer_offset_atIndex(buffer, offset, index),
-                        3 => encoder.setObjectBuffer_offset_atIndex(buffer, offset, index),
-                        4 => encoder.setMeshBuffer_offset_atIndex(buffer, offset, index),
-                        _ => {}
+                match binding {
+                    md::ArgumentBufferBinding::Cleared => {
+                        self.bind_render_buffer(encoder, bit, None, 0, index)?;
+                    }
+                    md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
+                        self.bind_render_buffer(
+                            encoder,
+                            bit,
+                            Some(self.buffer(*buffer)?),
+                            *offset as usize,
+                            index,
+                        )?;
+                    }
+                    md::ArgumentBufferBinding::Resource { resource } => {
+                        self.bind_render_resource(capture, encoder, bit, *resource, index)?;
                     }
                 }
             }
@@ -4967,7 +5464,11 @@ impl Replay {
                         2 => encoder.setTileTexture_atIndex(texture, index),
                         3 => encoder.setObjectTexture_atIndex(texture, index),
                         4 => encoder.setMeshTexture_atIndex(texture, index),
-                        _ => {}
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind a texture at render stage bit {bit}"
+                            )));
+                        }
                     }
                 }
             }
@@ -4984,8 +5485,55 @@ impl Replay {
                         2 => encoder.setTileSamplerState_atIndex(sampler, index),
                         3 => encoder.setObjectSamplerState_atIndex(sampler, index),
                         4 => encoder.setMeshSamplerState_atIndex(sampler, index),
-                        _ => {}
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind a sampler at render stage bit {bit}"
+                            )));
+                        }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_compute_resource(
+        &self,
+        capture: &file::Capture,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        resource: ObjectId,
+        index: usize,
+    ) -> Result<(), file::Error> {
+        let entry = capture.resource(resource)?;
+        unsafe {
+            match &entry.resource.kind {
+                md::ResourceKind::Buffer(_) => {
+                    encoder.setBuffer_offset_atIndex(Some(self.buffer(resource)?), 0, index);
+                }
+                md::ResourceKind::AccelerationStructure(_) => {
+                    encoder.setAccelerationStructure_atBufferIndex(
+                        Some(self.acceleration_structure(resource)?),
+                        index,
+                    );
+                }
+                md::ResourceKind::VisibleFunctionTable(_) => {
+                    encoder.setVisibleFunctionTable_atBufferIndex(
+                        Some(self.visible_table(resource)?),
+                        index,
+                    );
+                }
+                md::ResourceKind::IntersectionFunctionTable(_) => {
+                    encoder.setIntersectionFunctionTable_atBufferIndex(
+                        Some(self.intersection_table(resource)?),
+                        index,
+                    );
+                }
+                _ => {
+                    return Err(metal(format!(
+                        "Metal replay cannot bind resource {} of kind {} in a compute argument table",
+                        resource.raw(),
+                        entry.resource.kind.kind_name()
+                    )));
                 }
             }
         }
@@ -4994,6 +5542,7 @@ impl Replay {
 
     fn bind_compute_argument_table(
         &self,
+        capture: &file::Capture,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     ) -> Result<(), file::Error> {
         let table = self.mtl4.borrow().compute;
@@ -5004,19 +5553,21 @@ impl Replay {
             return Ok(());
         };
         for (index, binding) in &state.buffers {
-            let (buffer, offset) = match binding {
-                md::ArgumentBufferBinding::Cleared => (None, 0),
-                md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
-                md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
-                    (Some(*buffer), *offset)
+            let index = *index as usize;
+            match binding {
+                md::ArgumentBufferBinding::Cleared => unsafe {
+                    encoder.setBuffer_offset_atIndex(None, 0, index);
+                },
+                md::ArgumentBufferBinding::Address { buffer, offset, .. } => unsafe {
+                    encoder.setBuffer_offset_atIndex(
+                        Some(self.buffer(*buffer)?),
+                        *offset as usize,
+                        index,
+                    );
+                },
+                md::ArgumentBufferBinding::Resource { resource } => {
+                    self.bind_compute_resource(capture, encoder, *resource, index)?;
                 }
-            };
-            let buffer = match buffer {
-                Some(id) => Some(self.buffer(id)?),
-                None => None,
-            };
-            unsafe {
-                encoder.setBuffer_offset_atIndex(buffer, offset as usize, *index as usize);
             }
         }
         for (index, texture) in &state.textures {
@@ -5087,8 +5638,12 @@ impl Replay {
         );
         if consumes_arguments {
             match encoder {
-                ReplayEncoder::Render(encoder) => self.bind_render_argument_tables(encoder)?,
-                ReplayEncoder::Compute(encoder) => self.bind_compute_argument_table(encoder)?,
+                ReplayEncoder::Render(encoder) => {
+                    self.bind_render_argument_tables(capture, encoder)?;
+                }
+                ReplayEncoder::Compute(encoder) => {
+                    self.bind_compute_argument_table(capture, encoder)?;
+                }
                 ReplayEncoder::Blit(_) | ReplayEncoder::Acceleration(_) => {}
             }
         }
@@ -5327,6 +5882,102 @@ impl Replay {
                 };
                 unsafe {
                     encoder.setTileSamplerState_atIndex(sampler, *index as usize);
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetRenderAccelerationStructure {
+                    stage,
+                    index,
+                    acceleration_structure,
+                },
+            ) => {
+                let structure = match acceleration_structure {
+                    Some(id) => Some(self.acceleration_structure(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    match *stage {
+                        md::RENDER_STAGE_VERTEX => encoder
+                            .setVertexAccelerationStructure_atBufferIndex(
+                                structure,
+                                *index as usize,
+                            ),
+                        md::RENDER_STAGE_FRAGMENT => encoder
+                            .setFragmentAccelerationStructure_atBufferIndex(
+                                structure,
+                                *index as usize,
+                            ),
+                        md::RENDER_STAGE_TILE => encoder
+                            .setTileAccelerationStructure_atBufferIndex(structure, *index as usize),
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind an acceleration structure at render stage {stage}"
+                            )));
+                        }
+                    }
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetRenderVisibleFunctionTable {
+                    stage,
+                    index,
+                    table,
+                },
+            ) => {
+                let table = match table {
+                    Some(id) => Some(self.visible_table(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    match *stage {
+                        md::RENDER_STAGE_VERTEX => encoder
+                            .setVertexVisibleFunctionTable_atBufferIndex(table, *index as usize),
+                        md::RENDER_STAGE_FRAGMENT => encoder
+                            .setFragmentVisibleFunctionTable_atBufferIndex(table, *index as usize),
+                        md::RENDER_STAGE_TILE => encoder
+                            .setTileVisibleFunctionTable_atBufferIndex(table, *index as usize),
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind a visible function table at render stage {stage}"
+                            )));
+                        }
+                    }
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetRenderIntersectionFunctionTable {
+                    stage,
+                    index,
+                    table,
+                },
+            ) => {
+                let table = match table {
+                    Some(id) => Some(self.intersection_table(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    match *stage {
+                        md::RENDER_STAGE_VERTEX => encoder
+                            .setVertexIntersectionFunctionTable_atBufferIndex(
+                                table,
+                                *index as usize,
+                            ),
+                        md::RENDER_STAGE_FRAGMENT => encoder
+                            .setFragmentIntersectionFunctionTable_atBufferIndex(
+                                table,
+                                *index as usize,
+                            ),
+                        md::RENDER_STAGE_TILE => encoder
+                            .setTileIntersectionFunctionTable_atBufferIndex(table, *index as usize),
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal replay cannot bind an intersection function table at render stage {stage}"
+                            )));
+                        }
+                    }
                 }
             }
             (
@@ -5763,6 +6414,45 @@ impl Replay {
             }
             (
                 ReplayEncoder::Compute(encoder),
+                md::Command::SetComputeAccelerationStructure {
+                    index,
+                    acceleration_structure,
+                },
+            ) => {
+                let structure = match acceleration_structure {
+                    Some(id) => Some(self.acceleration_structure(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setAccelerationStructure_atBufferIndex(structure, *index as usize);
+                }
+            }
+            (
+                ReplayEncoder::Compute(encoder),
+                md::Command::SetComputeVisibleFunctionTable { index, table },
+            ) => {
+                let table = match table {
+                    Some(id) => Some(self.visible_table(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setVisibleFunctionTable_atBufferIndex(table, *index as usize);
+                }
+            }
+            (
+                ReplayEncoder::Compute(encoder),
+                md::Command::SetComputeIntersectionFunctionTable { index, table },
+            ) => {
+                let table = match table {
+                    Some(id) => Some(self.intersection_table(*id)?),
+                    None => None,
+                };
+                unsafe {
+                    encoder.setIntersectionFunctionTable_atBufferIndex(table, *index as usize);
+                }
+            }
+            (
+                ReplayEncoder::Compute(encoder),
                 md::Command::SetThreadgroupMemoryLength { length, index },
             ) => unsafe {
                 encoder.setThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
@@ -6154,6 +6844,13 @@ impl Replay {
                         id.raw()
                     )));
                 }
+                md::ResourceKind::VisibleFunctionTable(_)
+                | md::ResourceKind::IntersectionFunctionTable(_) => {
+                    return Err(metal(format!(
+                        "Metal resource {} is a function table and has no editable content",
+                        id.raw()
+                    )));
+                }
             }
         }
         encoder.endEncoding();
@@ -6481,6 +7178,11 @@ impl Replay {
                 "Metal replay does not read acceleration structure {} content",
                 id.raw()
             )),
+            md::ResourceKind::VisibleFunctionTable(_)
+            | md::ResourceKind::IntersectionFunctionTable(_) => Err(format!(
+                "Metal replay does not read function table {} content",
+                id.raw()
+            )),
         }
     }
 
@@ -6534,7 +7236,7 @@ pub fn event_content(
     frame: u32,
     event: u32,
     resource: ObjectId,
-    _validate: bool,
+    validate: bool,
 ) -> Result<Vec<u8>, file::Error> {
     if capture
         .event_edits
@@ -6555,6 +7257,16 @@ pub fn event_content(
             "event {event} does not exist in frame {frame} with {} event(s)",
             frame_data.commands.len()
         )));
+    }
+    if validate {
+        let report = crate::validation::validate_frame(capture, frame, Some(event));
+        if report.errors > 0 {
+            return Err(metal(format!(
+                "Metal replay raised {} validation error(s):\n{}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
     }
     let replay = Replay::create(capture, frame)?;
     replay.upload(capture, frame)?;
@@ -6583,6 +7295,26 @@ pub fn replay(
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
+    let validation = options
+        .validate
+        .then(|| crate::validation::validate_frame(capture, frame, options.boundary));
+    if let Some(report) = &validation
+        && report.errors > 0
+    {
+        return Ok(ReplayOutput {
+            comparison: Comparison {
+                resources: 0,
+                bytes: 0,
+                differing: 0,
+                differing_resources: Vec::new(),
+                identical: false,
+                validation: Some(report.clone()),
+                warnings: capture.warnings.clone(),
+            },
+            image: None,
+            target: options.target.or_else(|| capture.presented_image(frame)),
+        });
+    }
     let replay = Replay::create(capture, frame)?;
     replay.upload(capture, frame)?;
     replay.apply_indirect_commands(capture, frame)?;
@@ -6619,12 +7351,7 @@ pub fn replay(
         }
         comparison.identical = comparison.differing == 0 && comparison.resources > 0;
     }
-    if options.validate {
-        comparison.validation = Some(ValidationReport {
-            messages: Vec::new(),
-            errors: 0,
-        });
-    }
+    comparison.validation = validation;
     let image_target = options.target.or_else(|| capture.presented_image(frame));
     let image = match image_target {
         Some(id) => replay.read_image(capture, id).map_err(metal)?,
@@ -6945,6 +7672,21 @@ pub fn profile(
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
+    let validation = validate.then(|| crate::validation::validate_frame(capture, frame, None));
+    if let Some(report) = &validation
+        && report.errors > 0
+    {
+        return Ok(Profile {
+            frame,
+            phases: Vec::new(),
+            commands: frame_data.commands.len(),
+            resources: capture.resources.len(),
+            submissions: 1,
+            total_nanos: 0,
+            validation: validation.clone(),
+            samples: None,
+        });
+    }
     let total = Instant::now();
     let phase = Instant::now();
     let replay = Replay::create(capture, frame)?;
@@ -6974,10 +7716,6 @@ pub fn profile(
     };
     let replay_nanos = phase.elapsed().as_nanos() as u64;
     let total_nanos = total.elapsed().as_nanos() as u64;
-    let validation = validate.then(|| ValidationReport {
-        messages: Vec::new(),
-        errors: 0,
-    });
     Ok(Profile {
         frame,
         phases: vec![

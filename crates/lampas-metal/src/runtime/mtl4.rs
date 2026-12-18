@@ -647,12 +647,16 @@ unsafe extern "C-unwind" fn replacement_argument_buffer(
             md::ArgumentBufferBinding::Cleared
         } else {
             match metadata::resolve_resource_id(capturer, raw) {
-                Some((buffer, ObjectKind::Buffer)) => {
-                    md::ArgumentBufferBinding::Resource { buffer }
-                }
-                Some(_) => {
+                Some((
+                    resource,
+                    ObjectKind::Buffer
+                    | ObjectKind::AccelerationStructure
+                    | ObjectKind::VisibleFunctionTable
+                    | ObjectKind::IntersectionFunctionTable,
+                )) => md::ArgumentBufferBinding::Resource { resource },
+                Some((resource, kind)) => {
                     capturer.note_blocker(format!(
-                        "Metal 4 argument table #{table} bound resource 0x{raw:x} which is not a buffer"
+                        "Metal 4 argument table #{table} bound resource {resource} of unsupported kind {kind:?}"
                     ));
                     md::ArgumentBufferBinding::Cleared
                 }
@@ -1237,6 +1241,7 @@ unsafe extern "C-unwind" fn replacement_compiler_library(
                         true,
                         capture.data,
                         capture.dynamic_libraries,
+                        capture.compile_options,
                     );
                 }
                 Ok(None) => capturer.note_blocker(
@@ -1562,8 +1567,16 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
                 let pointer = result as *mut AnyObject;
                 let data = capture.data.clone();
                 let dynamic_libraries = capture.dynamic_libraries.clone();
+                let compile_options = capture.compile_options.clone();
                 state::observe(|capturer| {
-                    metadata::register_library(capturer, pointer, true, data, dynamic_libraries);
+                    metadata::register_library(
+                        capturer,
+                        pointer,
+                        true,
+                        data,
+                        dynamic_libraries,
+                        compile_options,
+                    );
                 });
                 hook::install_library(pointer);
             }
@@ -2398,6 +2411,8 @@ fn mtl4_commit(
                 ));
                 return;
             }
+            let current_tables = capturer.function_table_states.clone();
+            let mut changed_tables = Vec::new();
             let mut changed = Vec::new();
             let active = capturer.frame_capture.get_or_insert_with(|| FrameCapture {
                 frame,
@@ -2434,10 +2449,26 @@ fn mtl4_commit(
                 }
                 active.indirect_commands.insert(buffer, slots);
             }
+            for (table, table_state) in &current_tables {
+                if active
+                    .function_tables
+                    .get(table)
+                    .is_some_and(|existing| existing != table_state)
+                {
+                    changed_tables.push(*table);
+                }
+            }
+            active.function_tables = current_tables;
             for buffer in changed {
                 capturer.note_blocker(format!(
                     "Metal indirect command buffer {} changed between command buffers of frame {frame}; replay uses the last encoded contents",
                     buffer.raw()
+                ));
+            }
+            for table in changed_tables {
+                capturer.note_blocker(format!(
+                    "Metal function table {} changed between command buffers of frame {frame}; replay uses the final table state",
+                    table.raw()
                 ));
             }
         });
@@ -2571,6 +2602,18 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                     return;
                 };
                 capturer.record(md::Record::FrameBegin(frame));
+                let table_states: Vec<(ObjectId, md::FunctionTableState)> = capturer
+                    .function_table_states
+                    .iter()
+                    .map(|(&table, state)| (table, state.clone()))
+                    .collect();
+                for (table, state) in table_states {
+                    capturer.record(md::Record::FunctionTableState {
+                        frame,
+                        table,
+                        state,
+                    });
+                }
                 capturer.record(md::Record::Commands {
                     frame,
                     commands: active.commands,

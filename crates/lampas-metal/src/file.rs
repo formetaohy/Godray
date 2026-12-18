@@ -56,6 +56,7 @@ pub struct Frame {
     pub indirect_commands: BTreeMap<ObjectId, Vec<Vec<md::IndirectCommand>>>,
     pub gpu_timings: Vec<md::GpuTiming>,
     pub event_stacks: BTreeMap<u32, u32>,
+    pub function_tables: BTreeMap<ObjectId, md::FunctionTableState>,
     pub present: Option<ObjectId>,
     pub begun: bool,
     pub ended: bool,
@@ -73,6 +74,7 @@ pub struct Capture {
     pub functions: BTreeMap<ObjectId, md::Function>,
     pub function_descriptors: BTreeMap<ObjectId, md::FunctionDescriptor>,
     pub binary_functions: BTreeMap<ObjectId, md::BinaryFunction>,
+    pub function_handles: BTreeMap<ObjectId, md::FunctionHandle>,
     pub pipeline_linking: BTreeMap<ObjectId, md::PipelineLinkingDesc>,
     pub pipeline_specializations: BTreeMap<ObjectId, md::RenderPipelineSpecialization>,
     pub render_pipelines: BTreeMap<ObjectId, md::RenderPipelineDesc>,
@@ -113,6 +115,7 @@ impl Capture {
             functions: BTreeMap::new(),
             function_descriptors: BTreeMap::new(),
             binary_functions: BTreeMap::new(),
+            function_handles: BTreeMap::new(),
             pipeline_linking: BTreeMap::new(),
             pipeline_specializations: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
@@ -216,6 +219,27 @@ impl Capture {
                         return Err(Error::DuplicateObject {
                             kind: "binary function",
                             id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::FunctionHandle { id, handle } => {
+                    if capture.function_handles.insert(id, handle).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "function handle",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::FunctionTableState {
+                    frame,
+                    table,
+                    state,
+                } => {
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.function_tables.insert(table, state).is_some() {
+                        return Err(Error::DuplicateFramePart {
+                            frame,
+                            part: "function table state",
                         });
                     }
                 }
@@ -419,6 +443,48 @@ impl Capture {
                     library.library_type
                 )));
             }
+            if let Some(raw) = library.compile_options.language_version {
+                let major = raw >> 16;
+                let minor = raw & 0xffff;
+                if major == 0 || minor > 9 {
+                    return Err(Error::Metal(format!(
+                        "metal library {} has invalid language version 0x{raw:x}",
+                        id.raw()
+                    )));
+                }
+            }
+            let mut names = BTreeSet::new();
+            for entry in &library.compile_options.preprocessor_macros {
+                if entry.name.is_empty()
+                    || !entry.name.bytes().enumerate().all(|(index, byte)| {
+                        if index == 0 {
+                            byte.is_ascii_alphabetic() || byte == b'_'
+                        } else {
+                            byte.is_ascii_alphanumeric() || byte == b'_'
+                        }
+                    })
+                {
+                    return Err(Error::Metal(format!(
+                        "metal library {} has invalid preprocessor macro name {:?}",
+                        id.raw(),
+                        entry.name
+                    )));
+                }
+                if !names.insert(entry.name.clone()) {
+                    return Err(Error::Metal(format!(
+                        "metal library {} defines preprocessor macro {} more than once",
+                        id.raw(),
+                        entry.name
+                    )));
+                }
+                if entry.value.text().contains(['\n', '\r']) {
+                    return Err(Error::Metal(format!(
+                        "metal library {} preprocessor macro {} value contains a newline",
+                        id.raw(),
+                        entry.name
+                    )));
+                }
+            }
             for &dependency in &library.dynamic_libraries {
                 if !self.dynamic_libraries.contains_key(&dependency) {
                     return Err(Error::MissingObject {
@@ -537,6 +603,9 @@ impl Capture {
         }
         for binary in self.binary_functions.values() {
             self.require_function(binary.function, "binary function")?;
+        }
+        for (&id, handle) in &self.function_handles {
+            self.validate_function_handle(id, handle)?;
         }
         for (&pipeline, linking) in &self.pipeline_linking {
             let render = self.render_pipelines.contains_key(&pipeline);
@@ -740,6 +809,13 @@ impl Capture {
             {
                 self.validate_acceleration_descriptor(descriptor)?;
             }
+            match &resource.resource.kind {
+                md::ResourceKind::VisibleFunctionTable(desc)
+                | md::ResourceKind::IntersectionFunctionTable(desc) => {
+                    self.validate_function_table_desc(resource.id, desc)?;
+                }
+                _ => {}
+            }
         }
         for ((frame, resource, _), data) in &self.contents {
             let entry = self.require_resource(*resource)?;
@@ -755,9 +831,11 @@ impl Capture {
             if matches!(
                 entry.resource.kind,
                 md::ResourceKind::AccelerationStructure(_)
+                    | md::ResourceKind::VisibleFunctionTable(_)
+                    | md::ResourceKind::IntersectionFunctionTable(_)
             ) {
                 return Err(Error::Metal(format!(
-                    "metal frame {frame} holds content for acceleration structure {}",
+                    "metal frame {frame} holds content for resource {} that carries no content",
                     resource.raw()
                 )));
             }
@@ -803,6 +881,9 @@ impl Capture {
             }
             for command in &entry.commands {
                 self.validate_command(frame, command)?;
+            }
+            for (&table, state) in &entry.function_tables {
+                self.validate_function_table_state(frame, table, state)?;
             }
             let command_count = u32::try_from(entry.commands.len()).unwrap_or(u32::MAX);
             for timing in &entry.gpu_timings {
@@ -1324,7 +1405,12 @@ impl Capture {
                     }
                 }
             }
-            md::Command::SetRenderArgumentTable { table, .. } => {
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                if *stages == 0 || *stages & !0x1f != 0 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} sets an invalid render argument table stage mask 0x{stages:x}"
+                    )));
+                }
                 if !self.argument_tables.contains_key(table) {
                     return Err(Error::MissingObject {
                         kind: "argument table",
@@ -1358,14 +1444,29 @@ impl Capture {
                     }
                     match binding {
                         md::ArgumentBufferBinding::Cleared => {}
-                        md::ArgumentBufferBinding::Resource { buffer } => {
-                            let length = self.buffer_length(*buffer)?;
-                            if length == 0 {
-                                return Err(Error::Metal(format!(
-                                    "metal argument table {} binds empty buffer {}",
-                                    table.raw(),
-                                    buffer.raw()
-                                )));
+                        md::ArgumentBufferBinding::Resource { resource } => {
+                            let entry = self.require_resource(*resource)?;
+                            match entry.resource.kind {
+                                md::ResourceKind::Buffer(desc) => {
+                                    if desc.length == 0 {
+                                        return Err(Error::Metal(format!(
+                                            "metal argument table {} binds empty buffer {}",
+                                            table.raw(),
+                                            resource.raw()
+                                        )));
+                                    }
+                                }
+                                md::ResourceKind::AccelerationStructure(_)
+                                | md::ResourceKind::VisibleFunctionTable(_)
+                                | md::ResourceKind::IntersectionFunctionTable(_) => {}
+                                _ => {
+                                    return Err(Error::Metal(format!(
+                                        "metal argument table {} binds resource {} of kind {} in a buffer slot",
+                                        table.raw(),
+                                        resource.raw(),
+                                        entry.resource.kind.kind_name()
+                                    )));
+                                }
                             }
                         }
                         md::ArgumentBufferBinding::Address {
@@ -1504,6 +1605,107 @@ impl Capture {
                         acceleration_structure.raw(),
                         buffer.raw()
                     )));
+                }
+            }
+            md::Command::SetRenderAccelerationStructure {
+                stage,
+                index,
+                acceleration_structure,
+            } => {
+                if !md::is_render_binding_stage(*stage) {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds an acceleration structure with invalid render stage {stage}"
+                    )));
+                }
+                if *index > 30 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds an acceleration structure at buffer slot {index} beyond 30"
+                    )));
+                }
+                if let Some(id) = acceleration_structure {
+                    self.require_acceleration_structure(*id)?;
+                }
+            }
+            md::Command::SetComputeAccelerationStructure {
+                index,
+                acceleration_structure,
+            } => {
+                if *index > 30 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds an acceleration structure at buffer slot {index} beyond 30"
+                    )));
+                }
+                if let Some(id) = acceleration_structure {
+                    self.require_acceleration_structure(*id)?;
+                }
+            }
+            md::Command::SetRenderVisibleFunctionTable {
+                stage,
+                index,
+                table,
+            }
+            | md::Command::SetRenderIntersectionFunctionTable {
+                stage,
+                index,
+                table,
+            } => {
+                if !md::is_render_binding_stage(*stage) {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds a function table with invalid render stage {stage}"
+                    )));
+                }
+                if *index > 30 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds a function table at buffer slot {index} beyond 30"
+                    )));
+                }
+                let visible = matches!(command, md::Command::SetRenderVisibleFunctionTable { .. });
+                if let Some(id) = table {
+                    let entry = self.require_resource(*id)?;
+                    let matches_kind = if visible {
+                        matches!(
+                            entry.resource.kind,
+                            md::ResourceKind::VisibleFunctionTable(_)
+                        )
+                    } else {
+                        matches!(
+                            entry.resource.kind,
+                            md::ResourceKind::IntersectionFunctionTable(_)
+                        )
+                    };
+                    if !matches_kind {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} binds resource {id} to a function table slot of the wrong kind"
+                        )));
+                    }
+                }
+            }
+            md::Command::SetComputeVisibleFunctionTable { index, table }
+            | md::Command::SetComputeIntersectionFunctionTable { index, table } => {
+                if *index > 30 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} binds a function table at buffer slot {index} beyond 30"
+                    )));
+                }
+                let visible = matches!(command, md::Command::SetComputeVisibleFunctionTable { .. });
+                if let Some(id) = table {
+                    let entry = self.require_resource(*id)?;
+                    let matches_kind = if visible {
+                        matches!(
+                            entry.resource.kind,
+                            md::ResourceKind::VisibleFunctionTable(_)
+                        )
+                    } else {
+                        matches!(
+                            entry.resource.kind,
+                            md::ResourceKind::IntersectionFunctionTable(_)
+                        )
+                    };
+                    if !matches_kind {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} binds resource {id} to a function table slot of the wrong kind"
+                        )));
+                    }
                 }
             }
             md::Command::SetRenderPipelineState(None)
@@ -1885,6 +2087,241 @@ impl Capture {
                 id: function.raw(),
             })
         }
+    }
+
+    fn require_compute_pipeline(&self, pipeline: ObjectId) -> Result<(), Error> {
+        if self.compute_pipelines.contains_key(&pipeline) {
+            Ok(())
+        } else {
+            Err(Error::MissingObject {
+                kind: "compute pipeline",
+                id: pipeline.raw(),
+            })
+        }
+    }
+
+    fn require_render_pipeline(&self, pipeline: ObjectId) -> Result<(), Error> {
+        if self.render_pipelines.contains_key(&pipeline) {
+            Ok(())
+        } else {
+            Err(Error::MissingObject {
+                kind: "render pipeline",
+                id: pipeline.raw(),
+            })
+        }
+    }
+
+    fn require_binary_function(&self, binary: ObjectId) -> Result<(), Error> {
+        if self.binary_functions.contains_key(&binary) {
+            Ok(())
+        } else {
+            Err(Error::MissingObject {
+                kind: "binary function",
+                id: binary.raw(),
+            })
+        }
+    }
+
+    fn validate_function_handle(
+        &self,
+        id: ObjectId,
+        handle: &md::FunctionHandle,
+    ) -> Result<(), Error> {
+        match handle {
+            md::FunctionHandle::Function { function } => {
+                self.require_function(*function, "function handle function")?;
+            }
+            md::FunctionHandle::BinaryFunction { binary } => {
+                self.require_binary_function(*binary)?;
+            }
+            md::FunctionHandle::ComputePipelineName { pipeline, name } => {
+                self.require_compute_pipeline(*pipeline)?;
+                if name.is_empty() {
+                    return Err(Error::Metal(format!(
+                        "metal function handle {id} has an empty function name"
+                    )));
+                }
+            }
+            md::FunctionHandle::ComputePipelineFunction { pipeline, function } => {
+                self.require_compute_pipeline(*pipeline)?;
+                self.require_function(*function, "function handle function")?;
+            }
+            md::FunctionHandle::ComputePipelineBinary { pipeline, binary } => {
+                self.require_compute_pipeline(*pipeline)?;
+                self.require_binary_function(*binary)?;
+            }
+            md::FunctionHandle::RenderPipelineName {
+                pipeline,
+                name,
+                stage,
+            } => {
+                self.require_render_pipeline(*pipeline)?;
+                if !md::is_render_stage(*stage) {
+                    return Err(Error::Metal(format!(
+                        "metal function handle {id} has invalid render stage {stage}"
+                    )));
+                }
+                if name.is_empty() {
+                    return Err(Error::Metal(format!(
+                        "metal function handle {id} has an empty function name"
+                    )));
+                }
+            }
+            md::FunctionHandle::RenderPipelineFunction {
+                pipeline,
+                function,
+                stage,
+            } => {
+                self.require_render_pipeline(*pipeline)?;
+                if !md::is_render_stage(*stage) {
+                    return Err(Error::Metal(format!(
+                        "metal function handle {id} has invalid render stage {stage}"
+                    )));
+                }
+                self.require_function(*function, "function handle function")?;
+            }
+            md::FunctionHandle::RenderPipelineBinary {
+                pipeline,
+                binary,
+                stage,
+            } => {
+                self.require_render_pipeline(*pipeline)?;
+                if !md::is_render_stage(*stage) {
+                    return Err(Error::Metal(format!(
+                        "metal function handle {id} has invalid render stage {stage}"
+                    )));
+                }
+                self.require_binary_function(*binary)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_function_table_desc(
+        &self,
+        id: ObjectId,
+        desc: &md::FunctionTableDesc,
+    ) -> Result<(), Error> {
+        if desc.stage == 0 {
+            self.require_compute_pipeline(desc.pipeline)?;
+        } else if md::is_render_stage(desc.stage) {
+            self.require_render_pipeline(desc.pipeline)?;
+        } else {
+            return Err(Error::Metal(format!(
+                "metal function table {id} has invalid render stage {}",
+                desc.stage
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_function_table_state(
+        &self,
+        frame: u32,
+        table: ObjectId,
+        state: &md::FunctionTableState,
+    ) -> Result<(), Error> {
+        let entry = self.require_resource(table)?;
+        let (count, visible) = match &entry.resource.kind {
+            md::ResourceKind::VisibleFunctionTable(desc) => (desc.function_count, true),
+            md::ResourceKind::IntersectionFunctionTable(desc) => (desc.function_count, false),
+            _ => {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} holds function table state for resource {table} which is not a function table"
+                )));
+            }
+        };
+        let check_functions = |functions: &BTreeMap<u32, Option<ObjectId>>| -> Result<(), Error> {
+            for (&index, handle) in functions {
+                if index >= count {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} function table {table} sets function slot {index} beyond its {count} slots"
+                    )));
+                }
+                if let Some(handle) = handle
+                    && !self.function_handles.contains_key(handle)
+                {
+                    return Err(Error::MissingObject {
+                        kind: "function handle",
+                        id: handle.raw(),
+                    });
+                }
+            }
+            Ok(())
+        };
+        match state {
+            md::FunctionTableState::Visible { functions } => {
+                if !visible {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} stores visible function table state for intersection function table {table}"
+                    )));
+                }
+                check_functions(functions)?;
+            }
+            md::FunctionTableState::Intersection {
+                functions,
+                buffers,
+                visible_function_tables,
+                opaque_triangles,
+                opaque_curves,
+            } => {
+                if visible {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} stores intersection function table state for visible function table {table}"
+                    )));
+                }
+                check_functions(functions)?;
+                for (&index, binding) in buffers {
+                    if index > 30 {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} intersection function table {table} sets buffer slot {index} beyond 30"
+                        )));
+                    }
+                    if let Some(buffer) = binding.buffer {
+                        let length = self.buffer_length(buffer)?;
+                        if binding.offset > length {
+                            return Err(Error::Metal(format!(
+                                "metal frame {frame} intersection function table {table} binds buffer {buffer} at offset {} beyond its {length}-byte length",
+                                binding.offset
+                            )));
+                        }
+                    }
+                }
+                for (&index, value) in visible_function_tables {
+                    if index > 30 {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} intersection function table {table} sets visible function table slot {index} beyond 30"
+                        )));
+                    }
+                    if let Some(id) = value {
+                        let target = self.require_resource(*id)?;
+                        if !matches!(
+                            target.resource.kind,
+                            md::ResourceKind::VisibleFunctionTable(_)
+                        ) {
+                            return Err(Error::Metal(format!(
+                                "metal frame {frame} intersection function table {table} references resource {id} which is not a visible function table"
+                            )));
+                        }
+                    }
+                }
+                for &index in opaque_triangles.keys() {
+                    if index >= count {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} intersection function table {table} sets opaque triangle slot {index} beyond its {count} slots"
+                        )));
+                    }
+                }
+                for &index in opaque_curves.keys() {
+                    if index >= count {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} intersection function table {table} sets opaque curve slot {index} beyond its {count} slots"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_library_chain(
@@ -2417,6 +2854,7 @@ pub fn summary(capture: &Capture) -> String {
         capture.function_descriptors.len()
     );
     let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
+    let _ = writeln!(out, "functionHandles {}\n", capture.function_handles.len());
     let _ = writeln!(
         out,
         "pipelineSpecializations {}\n",
@@ -2482,6 +2920,7 @@ pub fn validate_text(capture: &Capture) -> String {
         capture.function_descriptors.len()
     );
     let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
+    let _ = writeln!(out, "functionHandles {}\n", capture.function_handles.len());
     let _ = writeln!(
         out,
         "pipelineSpecializations {}\n",

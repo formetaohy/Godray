@@ -39,6 +39,7 @@ fn instruments_control_flow_into_counted_blocks() {
             stage: TraceStage::Fragment,
             reserved_buffers: vec![0],
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(result.buffer_index, 2);
@@ -109,6 +110,7 @@ fn counts_empty_bodies_and_handles_void_params() {
             stage: TraceStage::Fragment,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap_err();
     assert!(matches!(
@@ -122,6 +124,7 @@ fn counts_empty_bodies_and_handles_void_params() {
             stage: TraceStage::Fragment,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(result.plan.instructions[0].text, "return float4(1.0);");
@@ -154,6 +157,7 @@ fragment float4 shade(float4 p [[position]]) {
             stage: TraceStage::Fragment,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     let source = &result.source;
@@ -191,6 +195,7 @@ fn counts_rejects_stage_mismatch_and_unsupported_stages() {
             stage: TraceStage::Fragment,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap_err();
     assert!(matches!(
@@ -204,6 +209,7 @@ fn counts_rejects_stage_mismatch_and_unsupported_stages() {
             stage: TraceStage::Geometry,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap_err();
     assert!(matches!(
@@ -229,6 +235,7 @@ kernel void cs(uint3 gid [[thread_position_in_grid]], device float* out [[buffer
             stage: TraceStage::Compute,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     let plan: &Plan = &result.plan;

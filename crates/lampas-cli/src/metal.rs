@@ -21,6 +21,22 @@ fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(FileError::Metal(message.into()))
 }
 
+fn metal_validate(
+    capture: &Capture,
+    frame: u32,
+    boundary: Option<u32>,
+) -> Result<lampas_metal::ValidationReport, Error> {
+    let report = lampas_metal::validation::validate_frame(capture, frame, boundary);
+    if report.errors > 0 {
+        return Err(Error::MetalValidation {
+            count: report.errors,
+            messages: report.messages.join("\n"),
+        }
+        .with_output(lampas_metal::validation::validation_text(&report)));
+    }
+    Ok(report)
+}
+
 fn metal_trace_stage(
     stage: crate::ShaderTraceArg,
     operation: &str,
@@ -187,6 +203,9 @@ pub(crate) fn dispatch(
                     crate::replay_target::ensure_local(capture)?;
                     metal_check_resource_content(&data, resource)?;
                     metal_check_event(&data, capture, index, *event)?;
+                    if *validate {
+                        metal_validate(&data, index, Some(*event))?;
+                    }
                     replayed =
                         lampas_metal::event_content(&data, index, *event, resource, *validate)?;
                     replayed.as_slice()
@@ -252,6 +271,9 @@ pub(crate) fn dispatch(
                     crate::replay_target::ensure_local(capture)?;
                     metal_check_resource_content(&data, resource)?;
                     metal_check_event(&data, capture, index, *event)?;
+                    if *validate {
+                        metal_validate(&data, index, Some(*event))?;
+                    }
                     replayed =
                         lampas_metal::event_content(&data, index, *event, resource, *validate)?;
                     replayed.as_slice()
@@ -737,6 +759,11 @@ pub(crate) fn dispatch(
                             event: *event,
                         });
                     }
+                    let validation = if *validate {
+                        Some(metal_validate(&data, index, None)?)
+                    } else {
+                        None
+                    };
                     let report = lampas_metal::instrumentation::instrument(
                         &data,
                         index,
@@ -752,6 +779,9 @@ pub(crate) fn dispatch(
                             &data, index, *event, selection, *validate, *records,
                         )?;
                         text.push_str(&crate::report::shader_trace(&trace));
+                    }
+                    if let Some(validation) = validation {
+                        text.push_str(&lampas_metal::validation::validation_text(&validation));
                     }
                     Ok(Some(text))
                 }
@@ -867,9 +897,18 @@ pub(crate) fn dispatch(
                     event: *event,
                 });
             }
+            let validation = if *validate {
+                Some(metal_validate(&data, index, None)?)
+            } else {
+                None
+            };
             let trace =
                 lampas_metal::trace::trace(&data, index, *event, invocation, *validate, *records)?;
-            Ok(Some(crate::report::shader_trace(&trace)))
+            let mut text = crate::report::shader_trace(&trace);
+            if let Some(validation) = validation {
+                text.push_str(&lampas_metal::validation::validation_text(&validation));
+            }
+            Ok(Some(text))
         }
         Command::Acceleration {
             capture,
@@ -926,16 +965,25 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
+            let validation = if *validate {
+                Some(metal_validate(&data, index, None)?)
+            } else {
+                None
+            };
             let messages =
                 lampas_metal::message::collect(&data, index, *event, stage, *validate, *limit)?;
-            Ok(Some(crate::report::messages_text(
+            let mut text = crate::report::messages_text(
                 messages.event,
                 messages.pipeline,
                 &messages.sites,
                 &messages.records,
                 messages.capacity,
                 messages.truncated,
-            )))
+            );
+            if let Some(validation) = validation {
+                text.push_str(&lampas_metal::validation::validation_text(&validation));
+            }
+            Ok(Some(text))
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Launch { .. }
@@ -1002,12 +1050,14 @@ fn shader_disassembly(capture: &Capture) -> Result<Vec<lampas_query::adapter::Sh
                 .map_err(|error| metal_error(format!("library {}: {error}", id.raw())))?
         };
         let mut stages = Vec::new();
+        let options = lampas_metal::msl_compile_options(library);
         for function in capture
             .functions
             .values()
             .filter(|function| function.library == *id)
         {
-            if let Ok(Some(reflection)) = lampas_shader::msl::reflection(&text, &function.name)
+            if let Ok(Some(reflection)) =
+                lampas_shader::msl::reflection(&text, &function.name, &options)
                 && !stages.contains(&reflection.stage)
             {
                 stages.push(reflection.stage);
@@ -1099,6 +1149,10 @@ fn metal_check_resource_content(capture: &Capture, resource: ObjectId) -> Result
         ))),
         md::ResourceKind::AccelerationStructure(_) => Err(metal_error(format!(
             "Metal resource {resource} is an acceleration structure and has no content"
+        ))),
+        md::ResourceKind::VisibleFunctionTable(_)
+        | md::ResourceKind::IntersectionFunctionTable(_) => Err(metal_error(format!(
+            "Metal resource {resource} is a function table and has no content"
         ))),
         _ => Ok(()),
     }
@@ -1398,6 +1452,10 @@ fn export_content(
         md::ResourceKind::AccelerationStructure(_) => Err(metal_error(format!(
             "Metal resource {resource} is an acceleration structure and has no content"
         ))),
+        md::ResourceKind::VisibleFunctionTable(_)
+        | md::ResourceKind::IntersectionFunctionTable(_) => Err(metal_error(format!(
+            "Metal resource {resource} is a function table and has no content"
+        ))),
     }
 }
 
@@ -1420,6 +1478,12 @@ fn statistics_data(
         md::ResourceKind::AccelerationStructure(_) => {
             return Err(metal_error(format!(
                 "Metal resource {resource} is an acceleration structure and has no content"
+            )));
+        }
+        md::ResourceKind::VisibleFunctionTable(_)
+        | md::ResourceKind::IntersectionFunctionTable(_) => {
+            return Err(metal_error(format!(
+                "Metal resource {resource} is a function table and has no content"
             )));
         }
         _ => {}
@@ -1662,6 +1726,12 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
             md::ResourceKind::AccelerationStructure(_) => {
                 kind == "acceleration-structure" || kind == "acceleration"
             }
+            md::ResourceKind::VisibleFunctionTable(_) => {
+                kind == "visible-function-table" || kind == "function-table"
+            }
+            md::ResourceKind::IntersectionFunctionTable(_) => {
+                kind == "intersection-function-table" || kind == "function-table"
+            }
         },
     }
 }
@@ -1814,6 +1884,26 @@ fn resources_text(
                     "resource {} kind acceleration-structure size {} descriptor {descriptor}{detail}{name}",
                     resource.id.raw(),
                     crate::format::bytes(acceleration.size)
+                );
+            }
+            md::ResourceKind::VisibleFunctionTable(table) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind visible-function-table functions {} pipeline {} stage {} {name}",
+                    resource.id.raw(),
+                    table.function_count,
+                    table.pipeline.raw(),
+                    table.stage
+                );
+            }
+            md::ResourceKind::IntersectionFunctionTable(table) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind intersection-function-table functions {} pipeline {} stage {} {name}",
+                    resource.id.raw(),
+                    table.function_count,
+                    table.pipeline.raw(),
+                    table.stage
                 );
             }
         }

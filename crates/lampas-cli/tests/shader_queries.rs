@@ -558,6 +558,7 @@ vertex float4 vs(uint vid [[vertex_id]],
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md_metal::Record::Function {

@@ -71,7 +71,13 @@ void objectMain(
 
 #[test]
 fn mesh_output_instrumentation_injects_prelude_and_mirrors() {
-    let result = instrument_mesh_output(mesh_source(), "meshMain", &[]).unwrap();
+    let result = instrument_mesh_output(
+        mesh_source(),
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     assert!(
         result
             .source
@@ -121,7 +127,13 @@ fn mesh_output_instrumentation_injects_prelude_and_mirrors() {
 
 #[test]
 fn mesh_output_layout_matches_template() {
-    let result = instrument_mesh_output(mesh_source(), "meshMain", &[]).unwrap();
+    let result = instrument_mesh_output(
+        mesh_source(),
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     let output = &result.output;
     assert_eq!(output.max_vertices, 4);
     assert_eq!(output.max_primitives, 2);
@@ -183,7 +195,13 @@ fn mesh_output_layout_matches_template() {
 
 #[test]
 fn mesh_output_mirrors_index_corner_addressing() {
-    let result = instrument_mesh_output(mesh_source(), "meshMain", &[]).unwrap();
+    let result = instrument_mesh_output(
+        mesh_source(),
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     assert!(
         result
             .source
@@ -195,7 +213,13 @@ fn mesh_output_mirrors_index_corner_addressing() {
 
 #[test]
 fn mesh_output_respects_reserved_buffers() {
-    let result = instrument_mesh_output(mesh_source(), "meshMain", &[0, 1, 3]).unwrap();
+    let result = instrument_mesh_output(
+        mesh_source(),
+        "meshMain",
+        &[0, 1, 3],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     assert!(
         !result
             .source
@@ -218,7 +242,13 @@ fn mesh_output_rejects_missing_mesh_param() {
 void meshMain(uint tid [[thread_index_in_threadgroup]]) {
 }
 "#;
-    let error = instrument_mesh_output(source, "meshMain", &[]).unwrap_err();
+    let error = instrument_mesh_output(
+        source,
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("metal::mesh"), "{error}");
 }
 
@@ -242,14 +272,26 @@ void meshMain(triangle_mesh_t output, uint tid [[thread_index_in_threadgroup]]) 
     helper(output);
 }
 "#;
-    let error = instrument_mesh_output(source, "meshMain", &[]).unwrap_err();
+    let error = instrument_mesh_output(
+        source,
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("escape"), "{error}");
 }
 
 #[test]
 fn mesh_output_line_topology_uses_two_corners() {
     let source = mesh_source().replace("metal::topology::triangle", "metal::topology::line");
-    let result = instrument_mesh_output(&source, "meshMain", &[]).unwrap();
+    let result = instrument_mesh_output(
+        &source,
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     assert_eq!(result.output.indices_per_primitive, 2);
     assert_eq!(
         result
@@ -265,7 +307,13 @@ fn mesh_output_line_topology_uses_two_corners() {
 
 #[test]
 fn object_output_instrumentation_mirrors_payload_and_grid() {
-    let result = instrument_object_output(object_source(), "objectMain", &[]).unwrap();
+    let result = instrument_object_output(
+        object_source(),
+        "objectMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     assert!(
         result
             .source
@@ -299,7 +347,13 @@ fn object_output_instrumentation_mirrors_payload_and_grid() {
 #[test]
 fn object_output_rejects_missing_grid_size_call() {
     let source = object_source().replace("grid.set_threadgroups_per_grid(uint3(4u, 1u, 1u));", "");
-    let error = instrument_object_output(&source, "objectMain", &[]).unwrap_err();
+    let error = instrument_object_output(
+        &source,
+        "objectMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("set_threadgroups_per_grid"),
         "{error}"
@@ -309,6 +363,12 @@ fn object_output_rejects_missing_grid_size_call() {
 #[test]
 fn object_output_rejects_indexed_payload_write() {
     let source = object_source().replace("payload.meshlet = tid;", "payload[0].meshlet = tid;");
-    let error = instrument_object_output(&source, "objectMain", &[]).unwrap_err();
+    let error = instrument_object_output(
+        &source,
+        "objectMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("indexed"), "{error}");
 }

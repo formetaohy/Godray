@@ -9,6 +9,7 @@ use crate::stage::ContentStage;
 pub mod acceleration;
 pub mod argument;
 pub mod command;
+pub mod function;
 pub mod indirect;
 pub mod pipeline;
 pub mod resource;
@@ -22,6 +23,11 @@ pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
     Command, DrawArguments, DrawIndexedArguments, IndirectRange, RenderPassAttachment,
     RenderPassDesc, ScissorRect, Viewport,
+};
+pub use function::{
+    FunctionBufferBinding, FunctionHandle, FunctionTableDesc, FunctionTableState,
+    RENDER_STAGE_FRAGMENT, RENDER_STAGE_MESH, RENDER_STAGE_OBJECT, RENDER_STAGE_TILE,
+    RENDER_STAGE_VERTEX, is_render_binding_stage, is_render_stage, render_stage_name,
 };
 pub use indirect::{
     IndexedPatchDrawArguments, IndirectCommand, IndirectComputeCommand, IndirectRenderCommand,
@@ -37,11 +43,12 @@ pub use pipeline::{
     VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc, WRITE_MASK_UNSPECIALIZED,
 };
 pub use resource::{
-    ArgumentTableDesc, BinaryFunction, BufferDesc, DynamicLibrary, DynamicLibrarySource, Function,
-    FunctionAttribute, FunctionConstant, FunctionConstantLocation, FunctionDescriptor,
-    FunctionGraph, FunctionNode, FunctionNodeArgument, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
-    INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC,
-    LIBRARY_TYPE_EXECUTABLE, Library, ResourceDesc, ResourceKind, TextureDesc,
+    ArgumentTableDesc, BinaryFunction, BufferDesc, CompileOptions, DynamicLibrary,
+    DynamicLibrarySource, Function, FunctionAttribute, FunctionConstant, FunctionConstantLocation,
+    FunctionDescriptor, FunctionGraph, FunctionNode, FunctionNodeArgument,
+    INDIRECT_COMMAND_CONCURRENT_DISPATCH, INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS,
+    IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC, LIBRARY_TYPE_EXECUTABLE, Library,
+    PreprocessorMacro, PreprocessorMacroValue, ResourceDesc, ResourceKind, TextureDesc,
     function_constant_data_size,
 };
 
@@ -221,6 +228,15 @@ pub enum Record {
         first: u32,
         stacks: Vec<u32>,
     },
+    FunctionHandle {
+        id: ObjectId,
+        handle: FunctionHandle,
+    },
+    FunctionTableState {
+        frame: u32,
+        table: ObjectId,
+        state: FunctionTableState,
+    },
 }
 
 impl Record {
@@ -255,6 +271,8 @@ impl Record {
             Self::CallStack { .. } => ids::CALL_STACK,
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
+            Self::FunctionHandle { .. } => ids::METAL_FUNCTION_HANDLE,
+            Self::FunctionTableState { .. } => ids::METAL_FUNCTION_TABLE_STATE,
         }
     }
 
@@ -392,6 +410,19 @@ impl Record {
                 for stack in stacks {
                     writer.u32(*stack);
                 }
+            }
+            Self::FunctionHandle { id, handle } => {
+                writer.u32(id.raw());
+                handle.encode(&mut writer)?;
+            }
+            Self::FunctionTableState {
+                frame,
+                table,
+                state,
+            } => {
+                writer.u32(*frame);
+                writer.u32(table.raw());
+                state.encode(&mut writer)?;
             }
         }
         Ok(writer.finish())
@@ -540,6 +571,17 @@ impl Record {
                 frame,
                 first,
                 stacks,
+            }
+        } else if id == ids::METAL_FUNCTION_HANDLE {
+            Self::FunctionHandle {
+                id: ObjectId::from_raw(reader.u32()?),
+                handle: FunctionHandle::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_FUNCTION_TABLE_STATE {
+            Self::FunctionTableState {
+                frame: reader.u32()?,
+                table: ObjectId::from_raw(reader.u32()?),
+                state: FunctionTableState::decode(&mut reader)?,
             }
         } else {
             return Err(Error::UnknownChunk(id));

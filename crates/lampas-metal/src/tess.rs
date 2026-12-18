@@ -415,6 +415,7 @@ pub fn plan_tess_capture(capture: &Capture, frame: u32, event: u32) -> Result<Te
             reserved_buffers.insert(attribute.buffer_index);
         }
     }
+    let options = crate::msl_compile_options(library);
     let instrumented = lampas_shader::msltess::instrument_tess_output(
         source,
         &entry.name,
@@ -426,6 +427,7 @@ pub fn plan_tess_capture(capture: &Capture, frame: u32, event: u32) -> Result<Te
             control_points: draw.control_points,
             base_instance: draw.base_instance,
         },
+        &options,
     )
     .map_err(|error| {
         metal(format!(
@@ -506,6 +508,7 @@ vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[stage_in]]
                 control_points: 4,
                 base_instance: 0,
             },
+            &lampas_shader::msl::CompileOptions::default(),
         )
         .expect("instrumented");
         assert_eq!(instrumented.output.tesscoord_components, 2);

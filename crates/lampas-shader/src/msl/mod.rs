@@ -1,7 +1,7 @@
 pub mod counts;
 pub mod meshshading;
 pub mod message;
-mod preprocess;
+pub(crate) mod preprocess;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -12,6 +12,12 @@ use crate::trace::{
 };
 
 const MAX_BUFFER_INDEX: u32 = 30;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub language_version: Option<u32>,
+    pub macros: Vec<(String, String)>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceConfig {
@@ -1836,7 +1842,11 @@ fn grid_guard(
     format!("({})", conditions.join(" && "))
 }
 
-pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
+pub fn instrument(
+    source: &str,
+    config: &TraceConfig,
+    options: &CompileOptions,
+) -> Result<Instrumented> {
     if config.capacity == 0 || config.capacity > MAX_CAPACITY {
         return Err(Error::TraceCapacity {
             capacity: config.capacity,
@@ -1858,7 +1868,7 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
         )));
     }
     expect_stage_invocation(config.stage, config.invocation)?;
-    let processed = preprocess::preprocess(source)?;
+    let processed = preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;
@@ -2313,10 +2323,11 @@ pub(crate) fn msl_type_layout(
 pub fn reflection(
     source: &str,
     function: &str,
+    options: &CompileOptions,
 ) -> Result<Option<crate::dxbc::reflect::Reflection>> {
     use crate::binding::BindingKind;
     use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
-    let processed = preprocess::preprocess(source)?;
+    let processed = preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
     let mut found = None;

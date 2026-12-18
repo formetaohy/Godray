@@ -701,7 +701,11 @@ fn emit_site_code(
     Ok(())
 }
 
-pub fn instrument(source: &str, config: &Config) -> Result<Instrumented> {
+pub fn instrument(
+    source: &str,
+    config: &Config,
+    options: &super::CompileOptions,
+) -> Result<Instrumented> {
     if config.capacity == 0 || config.capacity > MAX_CAPACITY {
         return Err(Error::MessageCapacity {
             capacity: config.capacity,
@@ -722,7 +726,7 @@ pub fn instrument(source: &str, config: &Config) -> Result<Instrumented> {
             config.stage.name()
         )));
     }
-    let processed = super::preprocess::preprocess(source)?;
+    let processed = super::preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;

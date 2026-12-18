@@ -143,6 +143,7 @@ fn write_capture(path: &Path, source: bool) {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -521,6 +522,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -736,6 +738,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {

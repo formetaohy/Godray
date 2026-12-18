@@ -9,7 +9,8 @@ pub fn library_reflection(library: &md::Library, function: &str) -> Result<Optio
     if library.source {
         let source = std::str::from_utf8(&library.data)
             .map_err(|_| "Metal shader source is not UTF-8".to_owned())?;
-        msl::reflection(source, function).map_err(|error| error.to_string())
+        let options = lampas_metal::msl_compile_options(library);
+        msl::reflection(source, function, &options).map_err(|error| error.to_string())
     } else {
         metallib::reflection(&library.data, function).map_err(|error| error.to_string())
     }

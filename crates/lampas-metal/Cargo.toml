@@ -33,6 +33,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSError",
     "NSURL",
+    "NSValue",
 ] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -52,6 +53,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLDynamicLibrary",
     "MTLIndirectCommandBuffer",
     "MTLIndirectCommandEncoder",
+    "MTLIntersectionFunctionTable",
     "MTLLibrary",
     "MTLPixelFormat",
     "MTLRenderCommandEncoder",
@@ -62,6 +64,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLTexture",
     "MTLTypes",
     "MTLVertexDescriptor",
+    "MTLVisibleFunctionTable",
     "MTL4AccelerationStructure",
     "MTL4ArgumentTable",
     "MTL4BinaryFunction",
@@ -88,6 +91,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTL4StitchedFunctionDescriptor",
     "MTL4TileRenderPipeline",
     "MTLFunctionConstantValues",
+    "MTLFunctionHandle",
     "MTLFunctionStitching",
     "MTLAccelerationStructure",
     "MTLAccelerationStructureCommandEncoder",

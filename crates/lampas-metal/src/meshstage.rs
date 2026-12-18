@@ -380,7 +380,10 @@ pub fn scan_mesh_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<O
     Ok(scan_mesh_draw(capture, frame, event)?.pipeline)
 }
 
-fn library_source(capture: &Capture, function: ObjectId) -> Result<(String, String), Error> {
+fn library_source(
+    capture: &Capture,
+    function: ObjectId,
+) -> Result<(String, String, lampas_shader::msl::CompileOptions), Error> {
     let entry = capture
         .functions
         .get(&function)
@@ -403,7 +406,11 @@ fn library_source(capture: &Capture, function: ObjectId) -> Result<(String, Stri
     }
     let source = std::str::from_utf8(&library.data)
         .map_err(|_| metal("Metal mesh shader capture shader source is not valid UTF-8"))?;
-    Ok((entry.name.clone(), source.to_owned()))
+    Ok((
+        entry.name.clone(),
+        source.to_owned(),
+        crate::msl_compile_options(library),
+    ))
 }
 
 pub fn plan_meshstage_capture(
@@ -436,19 +443,20 @@ pub fn plan_meshstage_capture(
             pipeline.raw()
         ))
     })?;
-    let (mesh_name, source) = library_source(capture, mesh_function)?;
+    let (mesh_name, source, options) = library_source(capture, mesh_function)?;
     let mut reserved = Vec::new();
-    let instrumented_mesh =
-        lampas_shader::msl::meshshading::instrument_mesh_output(&source, &mesh_name, &reserved)
-            .map_err(|error| {
-                metal(format!(
-                    "Metal mesh shader capture instrumentation: {error}"
-                ))
-            })?;
+    let instrumented_mesh = lampas_shader::msl::meshshading::instrument_mesh_output(
+        &source, &mesh_name, &reserved, &options,
+    )
+    .map_err(|error| {
+        metal(format!(
+            "Metal mesh shader capture instrumentation: {error}"
+        ))
+    })?;
     reserved.push(instrumented_mesh.buffer_index);
     let (source, object_output, object_buffer_index) = match mesh.object_function {
         Some(object_function) => {
-            let (object_name, object_source) = library_source(capture, object_function)?;
+            let (object_name, object_source, options) = library_source(capture, object_function)?;
             if object_source != source && object_source != instrumented_mesh.source {
                 return Err(metal(format!(
                     "Metal mesh pipeline {} object and mesh functions live in different libraries; capture requires them in one library source",
@@ -459,6 +467,7 @@ pub fn plan_meshstage_capture(
                 &instrumented_mesh.source,
                 &object_name,
                 &reserved,
+                &options,
             )
             .map_err(|error| {
                 metal(format!(
@@ -568,13 +577,18 @@ void mesh_main(metal::mesh<MeshVertex, MeshPrimitive, 4, 2, metal::topology::tri
 
     #[test]
     fn plans_meshstage_instrumentation() {
-        let mesh =
-            lampas_shader::msl::meshshading::instrument_mesh_output(MESH_SOURCE, "mesh_main", &[])
-                .expect("mesh instrumented");
+        let mesh = lampas_shader::msl::meshshading::instrument_mesh_output(
+            MESH_SOURCE,
+            "mesh_main",
+            &[],
+            &lampas_shader::msl::CompileOptions::default(),
+        )
+        .expect("mesh instrumented");
         let object = lampas_shader::msl::meshshading::instrument_object_output(
             &mesh.source,
             "object_main",
             &[mesh.buffer_index],
+            &lampas_shader::msl::CompileOptions::default(),
         )
         .expect("object instrumented");
         assert!(object.buffer_index != mesh.buffer_index);

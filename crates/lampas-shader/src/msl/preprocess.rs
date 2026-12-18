@@ -3,7 +3,10 @@ use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 
+use super::CompileOptions;
+
 const MAX_EXPANSION_DEPTH: usize = 64;
+pub(crate) const DEFAULT_METAL_VERSION: u32 = 410;
 
 struct MacroDef {
     params: Option<Vec<String>>,
@@ -819,7 +822,7 @@ fn parse_macro_name(rest: &[u8]) -> Result<String> {
         .ok_or_else(|| malformed("preprocessor conditional is missing a name"))
 }
 
-pub(crate) fn preprocess(source: &str) -> Result<Cow<'_, str>> {
+pub(crate) fn preprocess<'a>(source: &'a str, options: &CompileOptions) -> Result<Cow<'a, str>> {
     let bytes = source.as_bytes();
     let mut output: Option<Vec<u8>> = None;
     let mut macros: HashMap<String, MacroDef> = HashMap::new();
@@ -834,9 +837,35 @@ pub(crate) fn preprocess(source: &str) -> Result<Cow<'_, str>> {
         "__METAL_VERSION__".to_owned(),
         MacroDef {
             params: None,
-            body: "410".to_owned(),
+            body: options
+                .language_version
+                .unwrap_or(DEFAULT_METAL_VERSION)
+                .to_string(),
         },
     );
+    let mut seen_macros = std::collections::HashSet::new();
+    for (name, value) in &options.macros {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty()
+            || !is_ident_start(name_bytes[0])
+            || !name_bytes[1..].iter().all(|byte| is_ident_continue(*byte))
+        {
+            return Err(malformed("preprocessor macro name is invalid"));
+        }
+        if !seen_macros.insert(name.as_str()) {
+            return Err(malformed("preprocessor macro is defined more than once"));
+        }
+        if value.contains(['\n', '\r']) {
+            return Err(malformed("preprocessor macro value contains a newline"));
+        }
+        macros.insert(
+            name.clone(),
+            MacroDef {
+                params: None,
+                body: value.clone(),
+            },
+        );
+    }
     let mut stack: Vec<Conditional> = Vec::new();
     let mut in_block_comment = false;
     let mut index = 0usize;
@@ -979,7 +1008,13 @@ mod tests {
     use super::*;
 
     fn run(source: &str) -> String {
-        preprocess(source).unwrap().into_owned()
+        preprocess(source, &CompileOptions::default())
+            .unwrap()
+            .into_owned()
+    }
+
+    fn run_with(source: &str, options: &CompileOptions) -> String {
+        preprocess(source, options).unwrap().into_owned()
     }
 
     #[test]
@@ -1049,9 +1084,91 @@ selected
 
     #[test]
     fn preprocess_rejects_malformed_conditionals() {
-        assert!(preprocess("#if 1\nvalue\n").is_err());
-        assert!(preprocess("#else\nvalue\n#endif\n").is_err());
-        assert!(preprocess("#if 1 / 0\nvalue\n#endif\n").is_err());
-        assert!(preprocess("#if 1\nvalue\n#else\n#else\n#endif\n").is_err());
+        assert!(preprocess("#if 1\nvalue\n", &CompileOptions::default()).is_err());
+        assert!(preprocess("#else\nvalue\n#endif\n", &CompileOptions::default()).is_err());
+        assert!(preprocess("#if 1 / 0\nvalue\n#endif\n", &CompileOptions::default()).is_err());
+        assert!(
+            preprocess(
+                "#if 1\nvalue\n#else\n#else\n#endif\n",
+                &CompileOptions::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn preprocess_applies_compile_options() {
+        let source = "\
+#if __METAL_VERSION__ >= 300 && FEATURE == 7 && !defined(DISABLED)
+selected
+#endif
+#ifdef COUNT
+counted
+#endif
+";
+        let options = CompileOptions {
+            language_version: Some(310),
+            macros: vec![
+                ("FEATURE".to_owned(), "7".to_owned()),
+                ("COUNT".to_owned(), "1".to_owned()),
+            ],
+        };
+        let output = run_with(source, &options);
+        assert!(output.contains("selected"));
+        assert!(output.contains("counted"));
+        assert!(!output.contains("#define FEATURE"));
+        let old = CompileOptions {
+            language_version: Some(200),
+            macros: vec![
+                ("FEATURE".to_owned(), "7".to_owned()),
+                ("DISABLED".to_owned(), String::new()),
+            ],
+        };
+        let output = run_with(source, &old);
+        assert!(!output.contains("selected"));
+        assert!(!output.contains("counted"));
+        assert!(
+            preprocess(
+                "#ifdef EMPTY\nempty\n#endif\n",
+                &CompileOptions {
+                    language_version: None,
+                    macros: vec![("EMPTY".to_owned(), String::new())],
+                }
+            )
+            .is_ok_and(|output| output.contains("empty"))
+        );
+        assert!(
+            preprocess(
+                "#if EMPTY\nempty\n#endif\n",
+                &CompileOptions {
+                    language_version: None,
+                    macros: vec![("EMPTY".to_owned(), String::new())],
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            preprocess(
+                "value",
+                &CompileOptions {
+                    language_version: None,
+                    macros: vec![("bad name".to_owned(), "1".to_owned())],
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            preprocess(
+                "value",
+                &CompileOptions {
+                    language_version: None,
+                    macros: vec![
+                        ("DUP".to_owned(), "1".to_owned()),
+                        ("DUP".to_owned(), "2".to_owned()),
+                    ],
+                }
+            )
+            .is_err()
+        );
     }
 }

@@ -520,6 +520,33 @@ pub enum Command {
         label: String,
     },
     PopDebugGroup,
+    SetRenderAccelerationStructure {
+        stage: u32,
+        index: u32,
+        acceleration_structure: Option<ObjectId>,
+    },
+    SetRenderVisibleFunctionTable {
+        stage: u32,
+        index: u32,
+        table: Option<ObjectId>,
+    },
+    SetRenderIntersectionFunctionTable {
+        stage: u32,
+        index: u32,
+        table: Option<ObjectId>,
+    },
+    SetComputeAccelerationStructure {
+        index: u32,
+        acceleration_structure: Option<ObjectId>,
+    },
+    SetComputeVisibleFunctionTable {
+        index: u32,
+        table: Option<ObjectId>,
+    },
+    SetComputeIntersectionFunctionTable {
+        index: u32,
+        table: Option<ObjectId>,
+    },
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -1047,6 +1074,54 @@ impl Command {
                 writer.string(label)?;
             }
             Self::PopDebugGroup => writer.u8(73),
+            Self::SetRenderAccelerationStructure {
+                stage,
+                index,
+                acceleration_structure,
+            } => {
+                writer.u8(74);
+                writer.u32(*stage);
+                writer.u32(*index);
+                encode_option_object(writer, *acceleration_structure);
+            }
+            Self::SetRenderVisibleFunctionTable {
+                stage,
+                index,
+                table,
+            } => {
+                writer.u8(75);
+                writer.u32(*stage);
+                writer.u32(*index);
+                encode_option_object(writer, *table);
+            }
+            Self::SetRenderIntersectionFunctionTable {
+                stage,
+                index,
+                table,
+            } => {
+                writer.u8(76);
+                writer.u32(*stage);
+                writer.u32(*index);
+                encode_option_object(writer, *table);
+            }
+            Self::SetComputeAccelerationStructure {
+                index,
+                acceleration_structure,
+            } => {
+                writer.u8(77);
+                writer.u32(*index);
+                encode_option_object(writer, *acceleration_structure);
+            }
+            Self::SetComputeVisibleFunctionTable { index, table } => {
+                writer.u8(78);
+                writer.u32(*index);
+                encode_option_object(writer, *table);
+            }
+            Self::SetComputeIntersectionFunctionTable { index, table } => {
+                writer.u8(79);
+                writer.u32(*index);
+                encode_option_object(writer, *table);
+            }
         }
         Ok(())
     }
@@ -1349,6 +1424,33 @@ impl Command {
                 label: reader.string()?,
             },
             73 => Self::PopDebugGroup,
+            74 => Self::SetRenderAccelerationStructure {
+                stage: reader.u32()?,
+                index: reader.u32()?,
+                acceleration_structure: decode_option_object(reader)?,
+            },
+            75 => Self::SetRenderVisibleFunctionTable {
+                stage: reader.u32()?,
+                index: reader.u32()?,
+                table: decode_option_object(reader)?,
+            },
+            76 => Self::SetRenderIntersectionFunctionTable {
+                stage: reader.u32()?,
+                index: reader.u32()?,
+                table: decode_option_object(reader)?,
+            },
+            77 => Self::SetComputeAccelerationStructure {
+                index: reader.u32()?,
+                acceleration_structure: decode_option_object(reader)?,
+            },
+            78 => Self::SetComputeVisibleFunctionTable {
+                index: reader.u32()?,
+                table: decode_option_object(reader)?,
+            },
+            79 => Self::SetComputeIntersectionFunctionTable {
+                index: reader.u32()?,
+                table: decode_option_object(reader)?,
+            },
             value => return Err(unknown_tag("metal command", value)),
         };
         Ok(command)

@@ -76,7 +76,7 @@ fn id(raw: u32) -> ObjectId {
     ObjectId::from_raw(raw)
 }
 
-fn write_capture(path: &Path) {
+fn capture_records() -> Vec<md::Record> {
     let texture = md::TextureDesc {
         texture_type: layout::TEXTURE_TYPE_2D,
         pixel_format: 70,
@@ -90,7 +90,7 @@ fn write_capture(path: &Path) {
         options: 0,
     };
     let texture_data: Vec<u8> = (0..16).map(|value| value * 8).collect();
-    let records = vec![
+    vec![
         md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -133,6 +133,7 @@ fn write_capture(path: &Path) {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -262,8 +263,35 @@ fn write_capture(path: &Path) {
             resource: id(2),
             data: texture_data,
         },
-    ];
-    metal_file::write(path, &records).unwrap();
+    ]
+}
+
+fn write_capture(path: &Path) {
+    metal_file::write(path, &capture_records()).unwrap();
+}
+
+#[test]
+fn metal_replay_validation_reports_errors_in_cli() {
+    let dir = TempDir::new("validation");
+    let capture = dir.path().join("metal.lcap");
+    let mut records = capture_records();
+    for record in &mut records {
+        if let md::Record::Commands { commands, .. } = record {
+            commands.retain(|command| !matches!(command, md::Command::SetRenderPipelineState(_)));
+        }
+    }
+    metal_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("messages {quoted_capture} 3 --validate"));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(reply.text.contains("validation errors 2"), "{}", reply.text);
+    assert!(
+        reply.text.contains(
+            "validation error frame 1 event 3: draw-primitives has no render pipeline bound"
+        ),
+        "{}",
+        reply.text
+    );
 }
 
 #[test]
@@ -569,6 +597,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -828,6 +857,7 @@ fragment float4 fs(float4 p [[position]]) {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -1411,6 +1441,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -2486,6 +2517,7 @@ fn write_mtl4_capture(path: &Path) {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -2630,7 +2662,7 @@ fn write_mtl4_capture(path: &Path) {
                 md::Command::SetArgumentTableState {
                     table: id(10),
                     state: md::ArgumentTableState {
-                        buffers: vec![(0, md::ArgumentBufferBinding::Resource { buffer: id(1) })],
+                        buffers: vec![(0, md::ArgumentBufferBinding::Resource { resource: id(1) })],
                         textures: Vec::new(),
                         samplers: Vec::new(),
                     },

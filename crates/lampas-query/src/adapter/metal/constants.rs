@@ -230,7 +230,16 @@ pub fn constants_text(
             for (index, binding) in &state.buffers {
                 let entry = match binding {
                     md::ArgumentBufferBinding::Cleared => (None, 0),
-                    md::ArgumentBufferBinding::Resource { buffer } => (Some(*buffer), 0),
+                    md::ArgumentBufferBinding::Resource { resource } => {
+                        match capture
+                            .resources
+                            .get(resource)
+                            .map(|entry| &entry.resource.kind)
+                        {
+                            Some(md::ResourceKind::Buffer(_)) => (Some(*resource), 0),
+                            _ => (None, 0),
+                        }
+                    }
                     md::ArgumentBufferBinding::Address { buffer, offset, .. } => {
                         (Some(*buffer), *offset)
                     }

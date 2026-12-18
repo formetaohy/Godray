@@ -10,7 +10,7 @@ use super::pipeline::unknown_tag;
 pub enum ArgumentBufferBinding {
     Cleared,
     Resource {
-        buffer: ObjectId,
+        resource: ObjectId,
     },
     Address {
         buffer: ObjectId,
@@ -23,9 +23,9 @@ impl ArgumentBufferBinding {
     fn encode(&self, writer: &mut Writer) {
         match self {
             Self::Cleared => writer.u8(0),
-            Self::Resource { buffer } => {
+            Self::Resource { resource } => {
                 writer.u8(1);
-                writer.u32(buffer.raw());
+                writer.u32(resource.raw());
             }
             Self::Address {
                 buffer,
@@ -50,7 +50,7 @@ impl ArgumentBufferBinding {
         match reader.u8()? {
             0 => Ok(Self::Cleared),
             1 => Ok(Self::Resource {
-                buffer: ObjectId::from_raw(reader.u32()?),
+                resource: ObjectId::from_raw(reader.u32()?),
             }),
             2 => Ok(Self::Address {
                 buffer: ObjectId::from_raw(reader.u32()?),

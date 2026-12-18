@@ -5,8 +5,8 @@ use crate::error::{Error, Result};
 use crate::interface::{MeshBuiltIn, ScalarKind, ScalarType};
 use crate::meshout::{LeafKind, OutputLeaf};
 use crate::msl::{
-    StructDef, choose_buffer_index, collect_structs, find_function, lex, param_expression,
-    param_has, try_attribute,
+    CompileOptions, StructDef, choose_buffer_index, collect_structs, find_function, lex,
+    param_expression, param_has, try_attribute,
 };
 use crate::trace::TraceStage;
 use crate::vsout::VertexSlot;
@@ -603,6 +603,7 @@ pub fn instrument_tess_output(
     function: &str,
     reserved_buffers: &[u32],
     spec: &TessInstrumentSpec,
+    options: &CompileOptions,
 ) -> Result<TessInstrumented> {
     if spec.control_points == 0 || spec.control_points > 32 {
         return Err(Error::MslUnsupported(format!(
@@ -627,6 +628,8 @@ pub fn instrument_tess_output(
             "shader source already uses the lampas tessellation mirror prefix".to_owned(),
         ));
     }
+    let processed = super::msl::preprocess::preprocess(source, options)?;
+    let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;
     let found = find_function(source, &tokens, function, TraceStage::Vertex)?;
@@ -1295,8 +1298,14 @@ vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[stage_in]]
 
     #[test]
     fn instruments_post_tessellation_output() {
-        let instrumented =
-            instrument_tess_output(TESS_SOURCE, "tess_main", &[], &spec()).expect("instrumented");
+        let instrumented = instrument_tess_output(
+            TESS_SOURCE,
+            "tess_main",
+            &[],
+            &spec(),
+            &crate::msl::CompileOptions::default(),
+        )
+        .expect("instrumented");
         let output = &instrumented.output;
         assert_eq!(output.tesscoord_components, 3);
         assert_eq!(output.patch_id_offset, 0);
@@ -1366,8 +1375,14 @@ vertex TessVertex tess_main(PatchData input [[stage_in]],
             control_points: 4,
             base_instance: 5,
         };
-        let instrumented =
-            instrument_tess_output(source, "tess_main", &[], &spec).expect("instrumented");
+        let instrumented = instrument_tess_output(
+            source,
+            "tess_main",
+            &[],
+            &spec,
+            &crate::msl::CompileOptions::default(),
+        )
+        .expect("instrumented");
         let output = &instrumented.output;
         assert_eq!(output.tesscoord_components, 2);
         let cage = output.cage.as_ref().expect("cage instrumented");
@@ -1415,8 +1430,14 @@ vertex TessVertex tess_main(uint pid [[patch_id]],
             control_points: 3,
             base_instance: 0,
         };
-        let instrumented =
-            instrument_tess_output(source, "tess_main", &[], &spec).expect("instrumented");
+        let instrumented = instrument_tess_output(
+            source,
+            "tess_main",
+            &[],
+            &spec,
+            &crate::msl::CompileOptions::default(),
+        )
+        .expect("instrumented");
         let cage = instrumented.output.cage.as_ref().expect("cage captured");
         assert_eq!(cage.control_points, 3);
         let generated = &instrumented.source;
@@ -1461,16 +1482,28 @@ vertex TessVertex tess_main(uint pid [[patch_id]],
             control_points: 3,
             base_instance: 0,
         };
-        let instrumented =
-            instrument_tess_output(source, "tess_main", &[], &spec).expect("instrumented");
+        let instrumented = instrument_tess_output(
+            source,
+            "tess_main",
+            &[],
+            &spec,
+            &crate::msl::CompileOptions::default(),
+        )
+        .expect("instrumented");
         assert!(instrumented.output.cage.is_none());
         assert!(!instrumented.source.contains("__lampas_tess_cage"));
     }
 
     #[test]
     fn decodes_tessellation_records() {
-        let instrumented =
-            instrument_tess_output(TESS_SOURCE, "tess_main", &[], &spec()).expect("instrumented");
+        let instrumented = instrument_tess_output(
+            TESS_SOURCE,
+            "tess_main",
+            &[],
+            &spec(),
+            &crate::msl::CompileOptions::default(),
+        )
+        .expect("instrumented");
         let output = &instrumented.output;
         let stride = output.stride as usize;
         let mut bytes = vec![0u8; POSTTES_COUNTER_BYTES as usize + stride * 2];
@@ -1508,8 +1541,14 @@ vertex TessVertex tess_main(uint pid [[patch_id]],
 
     #[test]
     fn decodes_tessellation_cage_records() {
-        let instrumented =
-            instrument_tess_output(TESS_SOURCE, "tess_main", &[], &spec()).expect("instrumented");
+        let instrumented = instrument_tess_output(
+            TESS_SOURCE,
+            "tess_main",
+            &[],
+            &spec(),
+            &crate::msl::CompileOptions::default(),
+        )
+        .expect("instrumented");
         let output = &instrumented.output;
         let cage = output.cage.as_ref().expect("cage instrumented");
         assert_eq!(cage.control_points, 3);

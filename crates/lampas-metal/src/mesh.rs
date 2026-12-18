@@ -495,6 +495,7 @@ pub fn plan_mesh_capture(
             "Metal mesh capture invocation count exceeds memory bounds",
         ));
     }
+    let options = crate::msl_compile_options(library);
     let instrumented = lampas_shader::msl_meshout::instrument_output(
         source,
         &function.name,
@@ -504,6 +505,7 @@ pub fn plan_mesh_capture(
             instance_base: scan.base_instance,
         },
         &[],
+        &options,
     )
     .map_err(|error| metal(format!("Metal mesh capture instrumentation: {error}")))?;
     let stride = u64::from(instrumented.output.stride.max(16));

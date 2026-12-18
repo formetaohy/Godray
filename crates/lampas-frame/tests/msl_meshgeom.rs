@@ -49,7 +49,13 @@ fn write_u32(buffer: &mut [u8], byte: usize, value: u32) {
 
 #[test]
 fn msl_mesh_mirror_layout_decodes_vertices_primitives_and_indices() {
-    let instrumented = instrument_mesh_output(mesh_source(), "meshMain", &[]).unwrap();
+    let instrumented = instrument_mesh_output(
+        mesh_source(),
+        "meshMain",
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     let output = &instrumented.output;
     let meshlets = 2u64;
     let mut bytes = vec![0u8; output.meshlet_stride as usize * meshlets as usize];

@@ -54,6 +54,7 @@ fn write_capture(path: &std::path::Path) {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -217,6 +218,7 @@ fn metallib_without_reflection_reports_an_issue() {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {

@@ -171,6 +171,7 @@ fn write_capture_with(
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {

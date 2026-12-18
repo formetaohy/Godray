@@ -194,7 +194,7 @@ fn sample_command(index: usize) -> md::Command {
             state: md::ArgumentTableState {
                 buffers: vec![
                     (0, md::ArgumentBufferBinding::Cleared),
-                    (1, md::ArgumentBufferBinding::Resource { buffer: id(30) }),
+                    (1, md::ArgumentBufferBinding::Resource { resource: id(30) }),
                     (
                         2,
                         md::ArgumentBufferBinding::Address {
@@ -243,15 +243,43 @@ fn sample_command(index: usize) -> md::Command {
             indirect_buffer: id(30),
             indirect_buffer_offset: 12,
         },
-        _ => md::Command::SetThreadgroupMemoryLength {
+        48 => md::Command::SetThreadgroupMemoryLength {
             length: 256,
             index: 1,
         },
+        49 => md::Command::SetRenderAccelerationStructure {
+            stage: md::RENDER_STAGE_VERTEX,
+            index: 2,
+            acceleration_structure: Some(id(21)),
+        },
+        50 => md::Command::SetRenderVisibleFunctionTable {
+            stage: md::RENDER_STAGE_FRAGMENT,
+            index: 3,
+            table: Some(id(24)),
+        },
+        51 => md::Command::SetRenderIntersectionFunctionTable {
+            stage: md::RENDER_STAGE_TILE,
+            index: 4,
+            table: Some(id(25)),
+        },
+        52 => md::Command::SetComputeAccelerationStructure {
+            index: 5,
+            acceleration_structure: None,
+        },
+        53 => md::Command::SetComputeVisibleFunctionTable {
+            index: 6,
+            table: Some(id(24)),
+        },
+        54 => md::Command::SetComputeIntersectionFunctionTable {
+            index: 7,
+            table: Some(id(25)),
+        },
+        _ => unreachable!("sample command index out of range"),
     }
 }
 
 fn records() -> Vec<md::Record> {
-    let commands = (0..49).map(sample_command).collect();
+    let commands = (0..55).map(sample_command).collect();
     vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -307,6 +335,19 @@ fn records() -> Vec<md::Record> {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: md::CompileOptions {
+                    language_version: Some((3 << 16) | 2),
+                    preprocessor_macros: vec![
+                        md::PreprocessorMacro {
+                            name: "FEATURE".to_owned(),
+                            value: md::PreprocessorMacroValue::Number("7".to_owned()),
+                        },
+                        md::PreprocessorMacro {
+                            name: "NAME".to_owned(),
+                            value: md::PreprocessorMacroValue::String("value".to_owned()),
+                        },
+                    ],
+                },
             },
         },
         md::Record::Function {
@@ -462,6 +503,33 @@ fn records() -> Vec<md::Record> {
                 support_attribute_strides: true,
             },
         },
+        md::Record::FunctionHandle {
+            id: id(70),
+            handle: md::FunctionHandle::RenderPipelineFunction {
+                pipeline: id(5),
+                function: id(4),
+                stage: md::RENDER_STAGE_VERTEX,
+            },
+        },
+        md::Record::FunctionTableState {
+            frame: 1,
+            table: id(71),
+            state: md::FunctionTableState::Intersection {
+                functions: [(0, Some(id(70))), (1, None)].into_iter().collect(),
+                buffers: [(
+                    0,
+                    md::FunctionBufferBinding {
+                        buffer: Some(id(1)),
+                        offset: 4,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                visible_function_tables: [(0, Some(id(72)))].into_iter().collect(),
+                opaque_triangles: [(0, 1)].into_iter().collect(),
+                opaque_curves: [(1, 2)].into_iter().collect(),
+            },
+        },
         md::Record::FrameBegin(1),
         md::Record::Commands { frame: 1, commands },
         md::Record::IndirectCommands {
@@ -534,6 +602,84 @@ fn metal_records_round_trip_with_all_commands() {
 fn metal_chunk_ids_are_registered() {
     for record in records() {
         assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
+}
+
+#[test]
+fn metal_function_handles_and_tables_round_trip() {
+    let handles = vec![
+        md::FunctionHandle::Function { function: id(1) },
+        md::FunctionHandle::BinaryFunction { binary: id(2) },
+        md::FunctionHandle::ComputePipelineName {
+            pipeline: id(3),
+            name: "kernel".to_owned(),
+        },
+        md::FunctionHandle::ComputePipelineFunction {
+            pipeline: id(3),
+            function: id(4),
+        },
+        md::FunctionHandle::ComputePipelineBinary {
+            pipeline: id(3),
+            binary: id(2),
+        },
+        md::FunctionHandle::RenderPipelineName {
+            pipeline: id(5),
+            name: "vertex".to_owned(),
+            stage: md::RENDER_STAGE_VERTEX,
+        },
+        md::FunctionHandle::RenderPipelineFunction {
+            pipeline: id(5),
+            function: id(4),
+            stage: md::RENDER_STAGE_MESH,
+        },
+        md::FunctionHandle::RenderPipelineBinary {
+            pipeline: id(5),
+            binary: id(2),
+            stage: md::RENDER_STAGE_OBJECT,
+        },
+    ];
+    for (index, handle) in handles.into_iter().enumerate() {
+        let record = md::Record::FunctionHandle {
+            id: id(index as u32 + 100),
+            handle,
+        };
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+    }
+    let states = [
+        md::FunctionTableState::Visible {
+            functions: [(2, Some(id(1))), (3, None)].into_iter().collect(),
+        },
+        md::FunctionTableState::Intersection {
+            functions: [(2, Some(id(1)))].into_iter().collect(),
+            buffers: [(
+                4,
+                md::FunctionBufferBinding {
+                    buffer: None,
+                    offset: 16,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            visible_function_tables: [(5, None)].into_iter().collect(),
+            opaque_triangles: [(2, 3)].into_iter().collect(),
+            opaque_curves: [(4, 5)].into_iter().collect(),
+        },
+    ];
+    for (index, state) in states.into_iter().enumerate() {
+        let record = md::Record::FunctionTableState {
+            frame: 1,
+            table: id(index as u32 + 200),
+            state,
+        };
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
     }
 }
 
@@ -1252,6 +1398,7 @@ fn metal_dynamic_libraries_and_pipeline_specialization_round_trip() {
                 library_type: md::LIBRARY_TYPE_DYNAMIC,
                 install_name: Some("libhelper.dylib".to_owned()),
                 dynamic_libraries: vec![id(20)],
+                compile_options: Default::default(),
             },
         },
         md::Record::DynamicLibrary {

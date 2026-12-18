@@ -77,6 +77,7 @@ pub fn plan(
     let source = std::str::from_utf8(&library.data)
         .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
+    let options = crate::msl_compile_options(library);
     let instrumented = msl::instrument(
         source,
         &msl::TraceConfig {
@@ -86,6 +87,7 @@ pub fn plan(
             capacity,
             reserved_buffers: reserved.into_iter().collect(),
         },
+        &options,
     )
     .map_err(|error| Error::Metal(format!("Metal shader trace instrumentation: {error}")))?;
     Ok(TracePlan {
@@ -111,6 +113,16 @@ pub fn trace(
     capacity: u32,
 ) -> Result<Trace, Error> {
     let plan = plan(capture, frame, event, invocation, capacity)?;
+    if validate {
+        let report = crate::validation::validate_frame(capture, frame, None);
+        if report.errors > 0 {
+            return Err(Error::Metal(format!(
+                "Metal replay raised {} validation error(s):\n{}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
     let bytes = execute(capture, frame, &plan, validate)?;
     let (records, truncated) = shader_trace::decode_records(&plan.points, &bytes, plan.capacity)
         .map_err(|error| Error::Metal(format!("Metal shader trace decoding: {error}")))?;

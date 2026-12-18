@@ -1,0 +1,590 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
+use lampas_format::Verification;
+use lampas_metal::ValidationReport;
+use lampas_metal::file::{self, Capture};
+use lampas_metal::validation::{validate_frame, validation_text};
+use lampas_model::metal as md;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-metal-validation-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn texture_desc() -> md::TextureDesc {
+    md::TextureDesc {
+        texture_type: 2,
+        pixel_format: 70,
+        width: 4,
+        height: 4,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    }
+}
+
+fn render_pass() -> md::RenderPassDesc {
+    md::RenderPassDesc {
+        color_attachments: vec![Some(md::RenderPassAttachment {
+            texture: id(2),
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action: 2,
+            store_action: 1,
+            clear_color: [0.0, 0.25, 0.5, 1.0],
+            clear_depth: 0.0,
+            clear_stencil: 0,
+            resolve_texture: None,
+            resolve_level: 0,
+            resolve_slice: 0,
+            resolve_depth_plane: 0,
+        })],
+        depth_attachment: None,
+        stencil_attachment: None,
+        render_target_width: 0,
+        render_target_height: 0,
+        render_target_array_length: 0,
+        default_raster_sample_count: 0,
+        visibility_result_buffer: None,
+    }
+}
+
+fn valid_commands() -> Vec<md::Command> {
+    vec![
+        md::Command::SetArgumentTableState {
+            table: id(24),
+            state: md::ArgumentTableState {
+                buffers: vec![
+                    (0, md::ArgumentBufferBinding::Resource { resource: id(22) }),
+                    (1, md::ArgumentBufferBinding::Resource { resource: id(20) }),
+                    (2, md::ArgumentBufferBinding::Resource { resource: id(21) }),
+                    (3, md::ArgumentBufferBinding::Resource { resource: id(1) }),
+                ],
+                textures: Vec::new(),
+                samplers: Vec::new(),
+            },
+        },
+        md::Command::BeginRenderPass(render_pass()),
+        md::Command::SetRenderPipelineState(Some(id(12))),
+        md::Command::SetRenderAccelerationStructure {
+            stage: md::RENDER_STAGE_VERTEX,
+            index: 0,
+            acceleration_structure: Some(id(22)),
+        },
+        md::Command::SetRenderVisibleFunctionTable {
+            stage: md::RENDER_STAGE_FRAGMENT,
+            index: 1,
+            table: Some(id(20)),
+        },
+        md::Command::SetRenderIntersectionFunctionTable {
+            stage: md::RENDER_STAGE_TILE,
+            index: 2,
+            table: Some(id(21)),
+        },
+        md::Command::SetVertexBuffer {
+            index: 0,
+            resource: Some(id(1)),
+            offset: 0,
+        },
+        md::Command::DrawPrimitives(md::DrawArguments {
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+            instance_count: 1,
+            base_instance: 0,
+        }),
+        md::Command::EndEncoding,
+        md::Command::BeginCompute,
+        md::Command::SetComputePipelineState(Some(id(13))),
+        md::Command::SetComputeAccelerationStructure {
+            index: 0,
+            acceleration_structure: Some(id(22)),
+        },
+        md::Command::SetComputeVisibleFunctionTable {
+            index: 1,
+            table: Some(id(20)),
+        },
+        md::Command::SetComputeIntersectionFunctionTable {
+            index: 2,
+            table: Some(id(21)),
+        },
+        md::Command::DispatchThreadgroups {
+            groups: [1, 2, 3],
+            threads_per_threadgroup: [4, 1, 1],
+        },
+        md::Command::EndEncoding,
+    ]
+}
+
+fn records() -> Vec<md::Record> {
+    vec![
+        md::Record::CaptureEnvironment(CaptureEnvironment {
+            os: OperatingSystem::MacOs,
+            architecture: Architecture::AArch64,
+            machine: Some("studio".to_owned()),
+            device: None,
+        }),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "buffer".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "image".to_owned(),
+                kind: md::ResourceKind::Texture(texture_desc()),
+            },
+        },
+        md::Record::Library {
+            id: id(10),
+            library: md::Library {
+                source: true,
+                data: b"vertex float4 v() { return float4(1); }".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+                compile_options: md::CompileOptions {
+                    language_version: Some((3 << 16) | 1),
+                    preprocessor_macros: vec![md::PreprocessorMacro {
+                        name: "FEATURE".to_owned(),
+                        value: md::PreprocessorMacroValue::Number("7".to_owned()),
+                    }],
+                },
+            },
+        },
+        md::Record::Function {
+            id: id(11),
+            function: md::Function {
+                library: id(10),
+                name: "v".to_owned(),
+            },
+        },
+        md::Record::RenderPipeline {
+            id: id(12),
+            pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
+                vertex_function: id(11),
+                fragment_function: None,
+                vertex_descriptor: None,
+                color_attachments: vec![Some(md::ColorAttachmentDesc {
+                    pixel_format: 70,
+                    blending_state: 0,
+                    source_rgb_blend_factor: 1,
+                    destination_rgb_blend_factor: 0,
+                    rgb_blend_operation: 0,
+                    source_alpha_blend_factor: 1,
+                    destination_alpha_blend_factor: 0,
+                    alpha_blend_operation: 0,
+                    write_mask: 0xf,
+                })],
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+                sample_count: 1,
+                alpha_to_coverage_enabled: false,
+                rasterization_enabled: true,
+                input_primitive_topology: 0,
+                support_indirect_command_buffers: false,
+                tessellation: None,
+            }),
+        },
+        md::Record::ComputePipeline {
+            id: id(13),
+            desc: md::ComputePipelineDesc { function: id(11) },
+        },
+        md::Record::FunctionHandle {
+            id: id(14),
+            handle: md::FunctionHandle::RenderPipelineName {
+                pipeline: id(12),
+                name: "v".to_owned(),
+                stage: md::RENDER_STAGE_VERTEX,
+            },
+        },
+        md::Record::Resource {
+            id: id(20),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "visible".to_owned(),
+                kind: md::ResourceKind::VisibleFunctionTable(md::FunctionTableDesc {
+                    pipeline: id(12),
+                    stage: md::RENDER_STAGE_VERTEX,
+                    function_count: 2,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(21),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "intersection".to_owned(),
+                kind: md::ResourceKind::IntersectionFunctionTable(md::FunctionTableDesc {
+                    pipeline: id(12),
+                    stage: md::RENDER_STAGE_FRAGMENT,
+                    function_count: 2,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(22),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "acceleration".to_owned(),
+                kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                    size: 256,
+                    descriptor: None,
+                }),
+            },
+        },
+        md::Record::FunctionTableState {
+            frame: 1,
+            table: id(20),
+            state: md::FunctionTableState::Visible {
+                functions: [(0, Some(id(14))), (1, None)].into_iter().collect(),
+            },
+        },
+        md::Record::FunctionTableState {
+            frame: 1,
+            table: id(21),
+            state: md::FunctionTableState::Intersection {
+                functions: [(0, Some(id(14)))].into_iter().collect(),
+                buffers: [(
+                    0,
+                    md::FunctionBufferBinding {
+                        buffer: Some(id(1)),
+                        offset: 16,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                visible_function_tables: [(0, Some(id(20)))].into_iter().collect(),
+                opaque_triangles: [(0, 1)].into_iter().collect(),
+                opaque_curves: [(1, 2)].into_iter().collect(),
+            },
+        },
+        md::Record::ArgumentTable {
+            id: id(24),
+            desc: md::ArgumentTableDesc {
+                max_buffer_bind_count: 4,
+                max_texture_bind_count: 4,
+                max_sampler_state_bind_count: 4,
+                initialize_bindings: true,
+                support_attribute_strides: true,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: valid_commands(),
+        },
+        md::Record::Present {
+            frame: 1,
+            texture: id(2),
+        },
+        md::Record::FrameEnd(1),
+    ]
+}
+
+fn load(dir: &TempDir) -> Capture {
+    let path = dir.path().join("capture.lcap");
+    file::write(&path, &records()).unwrap();
+    Capture::load(&path, Verification::Complete).unwrap()
+}
+
+fn errors_for(capture: &mut Capture, commands: Vec<md::Command>) -> ValidationReport {
+    capture.frames.get_mut(&1).unwrap().commands = commands;
+    validate_frame(capture, 1, None)
+}
+
+fn assert_error(report: &ValidationReport, needle: &str) {
+    assert!(report.errors > 0, "{report:?}");
+    assert!(
+        report
+            .messages
+            .iter()
+            .any(|message| message.contains(needle)),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn metal_replay_validation_accepts_valid_frame() {
+    let dir = TempDir::new("valid");
+    let capture = load(&dir);
+    let report = validate_frame(&capture, 1, None);
+    assert_eq!(report.errors, 0);
+    assert!(report.messages.is_empty(), "{report:?}");
+    assert_eq!(validation_text(&report), "validation errors 0\n");
+
+    let partial = validate_frame(&capture, 1, Some(6));
+    assert_eq!(partial.errors, 0, "{partial:?}");
+
+    let missing = validate_frame(&capture, 9, None);
+    assert_error(&missing, "frame is missing");
+    let outside = validate_frame(&capture, 1, Some(99));
+    assert_error(&outside, "replay boundary event 99 is outside 16 commands");
+    let text = validation_text(&outside);
+    assert!(text.contains("validation errors 1\n"), "{text}");
+    assert!(
+        text.contains("validation error frame 1: replay boundary"),
+        "{text}"
+    );
+}
+
+#[test]
+fn metal_replay_validation_reports_state_and_resource_errors() {
+    let dir = TempDir::new("errors");
+    let mut capture = load(&dir);
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::DrawPrimitives(md::DrawArguments {
+                primitive_type: 3,
+                vertex_start: 0,
+                vertex_count: 3,
+                instance_count: 1,
+                base_instance: 0,
+            }),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "draw-primitives has no render pipeline bound");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::SetRenderPipelineState(Some(id(13))),
+            md::Command::DrawPrimitives(md::DrawArguments {
+                primitive_type: 3,
+                vertex_start: 0,
+                vertex_count: 3,
+                instance_count: 1,
+                base_instance: 0,
+            }),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "render pipeline 13 does not exist");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::BeginBlit,
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "encoder begins while another encoder is active");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginCompute,
+            md::Command::DispatchThreadgroups {
+                groups: [1, 1, 1],
+                threads_per_threadgroup: [1, 1, 1],
+            },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "dispatch has no compute pipeline bound");
+
+    let report = errors_for(&mut capture, vec![md::Command::BeginBlit]);
+    assert_error(
+        &report,
+        "command encoder is not ended before the command buffer finishes",
+    );
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(md::RenderPassDesc {
+                color_attachments: Vec::new(),
+                depth_attachment: None,
+                stencil_attachment: None,
+                render_target_width: 0,
+                render_target_height: 0,
+                render_target_array_length: 0,
+                default_raster_sample_count: 0,
+                visibility_result_buffer: None,
+            }),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "render pass has no attachments");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(md::RenderPassDesc {
+                visibility_result_buffer: None,
+                ..render_pass()
+            }),
+            md::Command::SetVisibilityResultMode { mode: 1, offset: 4 },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "visibility result offset 4 is not a multiple of 8");
+    assert_error(
+        &report,
+        "visibility result mode is enabled without a visibility result buffer",
+    );
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::SetRenderPipelineState(Some(id(12))),
+            md::Command::SetVertexBuffer {
+                index: 0,
+                resource: Some(id(1)),
+                offset: 65,
+            },
+            md::Command::SetRenderVisibleFunctionTable {
+                stage: md::RENDER_STAGE_VERTEX,
+                index: 31,
+                table: Some(id(20)),
+            },
+            md::Command::SetRenderIntersectionFunctionTable {
+                stage: md::RENDER_STAGE_OBJECT,
+                index: 2,
+                table: Some(id(20)),
+            },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "binds buffer 1 at offset 65 beyond its 64-byte length",
+    );
+    assert_error(
+        &report,
+        "visible function table slot 31 exceeds the Metal limit 30",
+    );
+    assert_error(&report, "render binding stage 8 is invalid");
+    assert_error(&report, "resource 20 is not an intersection function table");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::SetArgumentTableState {
+                table: id(24),
+                state: md::ArgumentTableState {
+                    buffers: vec![(0, md::ArgumentBufferBinding::Resource { resource: id(2) })],
+                    textures: Vec::new(),
+                    samplers: Vec::new(),
+                },
+            },
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "argument table binds resource 2 that cannot occupy a buffer slot",
+    );
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::SetRenderPipelineState(Some(id(12))),
+            md::Command::DispatchThreadsPerTile {
+                threads_per_tile: [1, 1, 1],
+            },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "render pipeline 12 is a vertex pipeline but the command requires tile",
+    );
+}
+
+#[test]
+fn metal_replay_validation_checks_render_pass_resolve_extent() {
+    let dir = TempDir::new("resolve");
+    let mut capture = load(&dir);
+    let mut attachment_texture = texture_desc();
+    attachment_texture.sample_count = 4;
+    capture.resources.get_mut(&id(2)).unwrap().resource.kind =
+        md::ResourceKind::Texture(attachment_texture);
+    let resolve = md::TextureDesc {
+        width: 2,
+        ..texture_desc()
+    };
+    capture.resources.insert(
+        id(3),
+        file::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "resolve".to_owned(),
+                kind: md::ResourceKind::Texture(resolve),
+            },
+        },
+    );
+    let mut pass = render_pass();
+    let attachment = pass.color_attachments[0].as_mut().unwrap();
+    attachment.resolve_texture = Some(id(3));
+    let report = validate_frame(&capture, 1, None);
+    assert_eq!(report.errors, 0);
+    assert!(report.messages.is_empty(), "{report:?}");
+
+    let report = errors_for(
+        &mut capture,
+        vec![md::Command::BeginRenderPass(pass), md::Command::EndEncoding],
+    );
+    assert_error(
+        &report,
+        "resolve texture 3 extent does not match its attachment",
+    );
+}

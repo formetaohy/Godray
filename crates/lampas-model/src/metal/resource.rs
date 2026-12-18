@@ -4,6 +4,7 @@ use lampas_core::binary::{Reader, Writer};
 use crate::error::{Error, Result};
 
 use super::acceleration::AccelerationStructureDesc;
+use super::function::FunctionTableDesc;
 use super::pipeline::unknown_tag;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,11 +187,114 @@ impl ArgumentTableDesc {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreprocessorMacroValue {
+    String(String),
+    Number(String),
+}
+
+impl PreprocessorMacroValue {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::String(value) | Self::Number(value) => value,
+        }
+    }
+
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::String(value) => {
+                writer.u8(0);
+                writer.string(value)?;
+            }
+            Self::Number(value) => {
+                writer.u8(1);
+                writer.string(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(match reader.u8()? {
+            0 => Self::String(reader.string()?),
+            1 => Self::Number(reader.string()?),
+            value => return Err(unknown_tag("metal preprocessor macro value", value)),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreprocessorMacro {
+    pub name: String,
+    pub value: PreprocessorMacroValue,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub language_version: Option<u32>,
+    pub preprocessor_macros: Vec<PreprocessorMacro>,
+}
+
+impl CompileOptions {
+    pub fn metal_version(&self) -> Option<u32> {
+        self.language_version.map(|raw| {
+            let major = raw >> 16;
+            let minor = raw & 0xffff;
+            major * 100 + minor * 10
+        })
+    }
+
+    pub fn macro_definitions(&self) -> Vec<(String, String)> {
+        self.preprocessor_macros
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.value.text().to_owned()))
+            .collect()
+    }
+
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self.language_version {
+            Some(version) => {
+                writer.bool(true);
+                writer.u32(version);
+            }
+            None => writer.bool(false),
+        }
+        writer.count(self.preprocessor_macros.len())?;
+        for entry in &self.preprocessor_macros {
+            writer.string(&entry.name)?;
+            entry.value.encode(writer)?;
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let language_version = if reader.bool()? {
+            Some(reader.u32()?)
+        } else {
+            None
+        };
+        let count = reader.count()?;
+        let mut preprocessor_macros = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            preprocessor_macros.push(PreprocessorMacro {
+                name: reader.string()?,
+                value: PreprocessorMacroValue::decode(reader)?,
+            });
+        }
+        Ok(Self {
+            language_version,
+            preprocessor_macros,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Buffer(BufferDesc),
     Texture(TextureDesc),
     IndirectCommandBuffer(IndirectCommandBufferDesc),
     AccelerationStructure(AccelerationStructureDesc),
+    VisibleFunctionTable(FunctionTableDesc),
+    IntersectionFunctionTable(FunctionTableDesc),
 }
 
 impl ResourceKind {
@@ -200,6 +304,8 @@ impl ResourceKind {
             Self::Texture(_) => "texture",
             Self::IndirectCommandBuffer(_) => "indirect command buffer",
             Self::AccelerationStructure(_) => "acceleration structure",
+            Self::VisibleFunctionTable(_) => "visible function table",
+            Self::IntersectionFunctionTable(_) => "intersection function table",
         }
     }
 
@@ -221,6 +327,14 @@ impl ResourceKind {
                 writer.u8(3);
                 desc.encode(writer)?;
             }
+            Self::VisibleFunctionTable(desc) => {
+                writer.u8(4);
+                desc.encode(writer);
+            }
+            Self::IntersectionFunctionTable(desc) => {
+                writer.u8(5);
+                desc.encode(writer);
+            }
         }
         Ok(())
     }
@@ -235,6 +349,12 @@ impl ResourceKind {
             3 => Ok(Self::AccelerationStructure(
                 AccelerationStructureDesc::decode(reader)?,
             )),
+            4 => Ok(Self::VisibleFunctionTable(FunctionTableDesc::decode(
+                reader,
+            )?)),
+            5 => Ok(Self::IntersectionFunctionTable(FunctionTableDesc::decode(
+                reader,
+            )?)),
             value => Err(Error::UnknownTag {
                 kind: "metal resource kind",
                 value: u32::from(value),
@@ -271,6 +391,7 @@ pub struct Library {
     pub library_type: u32,
     pub install_name: Option<String>,
     pub dynamic_libraries: Vec<ObjectId>,
+    pub compile_options: CompileOptions,
 }
 
 pub const LIBRARY_TYPE_EXECUTABLE: u32 = 0;
@@ -293,6 +414,7 @@ impl Library {
         for library in &self.dynamic_libraries {
             writer.u32(library.raw());
         }
+        self.compile_options.encode(writer)?;
         Ok(())
     }
 
@@ -310,12 +432,14 @@ impl Library {
         for _ in 0..count {
             dynamic_libraries.push(ObjectId::from_raw(reader.u32()?));
         }
+        let compile_options = CompileOptions::decode(reader)?;
         Ok(Self {
             source,
             data,
             library_type,
             install_name,
             dynamic_libraries,
+            compile_options,
         })
     }
 }

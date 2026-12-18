@@ -70,6 +70,7 @@ pub fn plan(
     let source = std::str::from_utf8(&library.data)
         .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
+    let options = crate::msl_compile_options(library);
     let instrumented = msl_counts::instrument(
         source,
         &msl_counts::Config {
@@ -77,6 +78,7 @@ pub fn plan(
             stage,
             reserved_buffers: reserved.into_iter().collect(),
         },
+        &options,
     )
     .map_err(|error| Error::Metal(format!("Metal shader instrumentation: {error}")))?;
     Ok(InstrumentationPlan {
@@ -99,6 +101,16 @@ pub fn instrument(
     validate: bool,
 ) -> Result<InstrumentationReport, Error> {
     let plan = plan(capture, frame, event, stage)?;
+    if validate {
+        let report = crate::validation::validate_frame(capture, frame, None);
+        if report.errors > 0 {
+            return Err(Error::Metal(format!(
+                "Metal replay raised {} validation error(s):\n{}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
     let bytes = execute(capture, frame, &plan, validate)?;
     let counters = lampas_shader::counts::decode(&plan.layout, &bytes)
         .map_err(|error| Error::Metal(format!("Metal shader instrumentation decoding: {error}")))?;

@@ -244,7 +244,11 @@ fn reserved_buffers(params: &[Param]) -> BTreeSet<u32> {
     used
 }
 
-pub fn instrument(source: &str, config: &Config) -> Result<Instrumented> {
+pub fn instrument(
+    source: &str,
+    config: &Config,
+    options: &super::CompileOptions,
+) -> Result<Instrumented> {
     if !matches!(
         config.stage,
         TraceStage::Vertex
@@ -259,7 +263,7 @@ pub fn instrument(source: &str, config: &Config) -> Result<Instrumented> {
             config.stage.name()
         )));
     }
-    let processed = super::preprocess::preprocess(source)?;
+    let processed = super::preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
     let found = find_function(source, &tokens, &config.function, config.stage)?;

@@ -276,6 +276,7 @@ pub fn plan(
     let source = std::str::from_utf8(&library.data)
         .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
+    let options = crate::msl_compile_options(library);
     let instrumented = msl_message::instrument(
         source,
         &msl_message::Config {
@@ -285,6 +286,7 @@ pub fn plan(
             capacity,
             reserved_buffers: reserved.into_iter().collect(),
         },
+        &options,
     )
     .map_err(|error| metal(format!("Metal shader messages: {error}")))?;
     Ok(StagePlan {
@@ -314,6 +316,16 @@ pub fn collect(
         )));
     }
     let (pipeline, stages) = event_stages(capture, frame, event, stage)?;
+    if validate {
+        let report = crate::validation::validate_frame(capture, frame, None);
+        if report.errors > 0 {
+            return Err(metal(format!(
+                "Metal replay raised {} validation error(s):\n{}",
+                report.errors,
+                report.messages.join("\n")
+            )));
+        }
+    }
     let mut sites = Vec::new();
     let mut records = Vec::new();
     let mut truncated = false;

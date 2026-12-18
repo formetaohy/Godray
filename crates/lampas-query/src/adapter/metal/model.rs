@@ -420,6 +420,50 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!("threadgroup-memory {index} offset {offset} length {length}"),
         md::Command::PushDebugGroup { label } => format!("push-debug-group \"{label}\""),
         md::Command::PopDebugGroup => "pop-debug-group".to_owned(),
+        md::Command::SetRenderAccelerationStructure {
+            stage,
+            index,
+            acceleration_structure,
+        } => format!(
+            "{}-acceleration-structure {index} {}",
+            md::render_stage_name(*stage),
+            option_id(*acceleration_structure)
+        ),
+        md::Command::SetRenderVisibleFunctionTable {
+            stage,
+            index,
+            table,
+        } => format!(
+            "{}-visible-function-table {index} {}",
+            md::render_stage_name(*stage),
+            option_id(*table)
+        ),
+        md::Command::SetRenderIntersectionFunctionTable {
+            stage,
+            index,
+            table,
+        } => format!(
+            "{}-intersection-function-table {index} {}",
+            md::render_stage_name(*stage),
+            option_id(*table)
+        ),
+        md::Command::SetComputeAccelerationStructure {
+            index,
+            acceleration_structure,
+        } => format!(
+            "compute-acceleration-structure {index} {}",
+            option_id(*acceleration_structure)
+        ),
+        md::Command::SetComputeVisibleFunctionTable { index, table } => {
+            format!(
+                "compute-visible-function-table {index} {}",
+                option_id(*table)
+            )
+        }
+        md::Command::SetComputeIntersectionFunctionTable { index, table } => format!(
+            "compute-intersection-function-table {index} {}",
+            option_id(*table)
+        ),
     }
 }
 

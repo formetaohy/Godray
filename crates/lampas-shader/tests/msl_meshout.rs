@@ -37,7 +37,14 @@ fn mapping() -> VertexMapping {
 
 #[test]
 fn instruments_vertex_output_with_mirror_writes() {
-    let instrumented = instrument_output(SOURCE, "main0", mapping(), &[1]).expect("instrumented");
+    let instrumented = instrument_output(
+        SOURCE,
+        "main0",
+        mapping(),
+        &[1],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     let output = &instrumented.output;
     assert_eq!(output.slot.len(), 6);
     let position = &output.slot[0];
@@ -101,6 +108,7 @@ fn injects_vertex_and_instance_id_when_missing() {
         "main0",
         mapping(),
         &[1],
+        &lampas_shader::msl::CompileOptions::default(),
     );
     let _ = instrumented;
 }
@@ -108,7 +116,14 @@ fn injects_vertex_and_instance_id_when_missing() {
 #[test]
 fn injects_missing_indices_and_skips_used_buffers() {
     let source = SOURCE.replace(", uint vid [[vertex_id]], uint iid [[instance_id]]", "");
-    let instrumented = instrument_output(&source, "main0", mapping(), &[1]).expect("instrumented");
+    let instrumented = instrument_output(
+        &source,
+        "main0",
+        mapping(),
+        &[1],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     assert_eq!(instrumented.buffer_index, 0);
     assert!(
         instrumented
@@ -120,7 +135,13 @@ fn injects_missing_indices_and_skips_used_buffers() {
             .source
             .contains("metal::uint __lampas_meshout_instance_id [[instance_id]]")
     );
-    let reserved = instrument_output(&source, "main0", mapping(), &[0, 1]);
+    let reserved = instrument_output(
+        &source,
+        "main0",
+        mapping(),
+        &[0, 1],
+        &lampas_shader::msl::CompileOptions::default(),
+    );
     assert_eq!(reserved.expect("reserved").buffer_index, 2);
 }
 
@@ -136,7 +157,14 @@ vertex Out main0(patch_t patch [[patch_id]], float2 uv [[position_in_patch]]) {
     return out;
 }
 "#;
-    let error = instrument_output(source, "main0", mapping(), &[]).expect_err("rejected");
+    let error = instrument_output(
+        source,
+        "main0",
+        mapping(),
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect_err("rejected");
     assert!(error.to_string().contains("post-tessellation"));
 }
 
@@ -160,7 +188,14 @@ vertex Out main0(uint vid [[vertex_id]], uint iid [[instance_id]]) {
     return (vid == 1u) ? out : out;
 }
 "#;
-    let instrumented = instrument_output(source, "main0", mapping(), &[]).expect("instrumented");
+    let instrumented = instrument_output(
+        source,
+        "main0",
+        mapping(),
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     let output = &instrumented.output;
     let basis = &output.slot[1];
     assert_eq!(basis.offset, 16);

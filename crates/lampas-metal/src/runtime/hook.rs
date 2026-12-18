@@ -278,6 +278,18 @@ fn install_device(device: *mut AnyObject) {
         sel!(newAccelerationStructureWithDescriptor:),
         replacement_new_acceleration_structure_descriptor as *const () as usize,
     );
+    let _ = install_optional(
+        device,
+        "functionHandleWithFunction:",
+        sel!(functionHandleWithFunction:),
+        replacement_device_function_handle as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "functionHandleWithBinaryFunction:",
+        sel!(functionHandleWithBinaryFunction:),
+        replacement_device_binary_function_handle as *const () as usize,
+    );
     super::mtl4::install_device(device);
 }
 
@@ -317,6 +329,8 @@ unsafe extern "C-unwind" fn replacement_set_label(
                 | ObjectKind::Texture
                 | ObjectKind::IndirectCommandBuffer
                 | ObjectKind::AccelerationStructure
+                | ObjectKind::VisibleFunctionTable
+                | ObjectKind::IntersectionFunctionTable
         ) {
             capturer.record(md::Record::ObjectNamed { id, name: text });
         }
@@ -356,6 +370,72 @@ pub(super) fn install_library(library: *mut AnyObject) {
         "newFunctionWithName:constantValues:error:",
         sel!(newFunctionWithName:constantValues:error:),
         replacement_new_function_constants as *const () as usize,
+    );
+}
+
+fn install_compute_pipeline_state(pipeline: *mut AnyObject) {
+    let _ = install_optional(
+        pipeline,
+        "functionHandleWithName:",
+        sel!(functionHandleWithName:),
+        replacement_compute_pipeline_handle_name as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "functionHandleWithFunction:",
+        sel!(functionHandleWithFunction:),
+        replacement_compute_pipeline_handle_function as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "functionHandleWithBinaryFunction:",
+        sel!(functionHandleWithBinaryFunction:),
+        replacement_compute_pipeline_handle_binary as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "newVisibleFunctionTableWithDescriptor:",
+        sel!(newVisibleFunctionTableWithDescriptor:),
+        replacement_new_visible_function_table_compute as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "newIntersectionFunctionTableWithDescriptor:",
+        sel!(newIntersectionFunctionTableWithDescriptor:),
+        replacement_new_intersection_function_table_compute as *const () as usize,
+    );
+}
+
+fn install_render_pipeline_state(pipeline: *mut AnyObject) {
+    let _ = install_optional(
+        pipeline,
+        "functionHandleWithName:stage:",
+        sel!(functionHandleWithName:stage:),
+        replacement_render_pipeline_handle_name as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "functionHandleWithFunction:stage:",
+        sel!(functionHandleWithFunction:stage:),
+        replacement_render_pipeline_handle_function as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "functionHandleWithBinaryFunction:stage:",
+        sel!(functionHandleWithBinaryFunction:stage:),
+        replacement_render_pipeline_handle_binary as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "newVisibleFunctionTableWithDescriptor:stage:",
+        sel!(newVisibleFunctionTableWithDescriptor:stage:),
+        replacement_new_visible_function_table_render as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "newIntersectionFunctionTableWithDescriptor:stage:",
+        sel!(newIntersectionFunctionTableWithDescriptor:stage:),
+        replacement_new_intersection_function_table_render as *const () as usize,
     );
 }
 
@@ -630,6 +710,60 @@ fn install_render_encoder(encoder: *mut AnyObject) {
         sel!(dispatchThreadsPerTile:),
         replacement_dispatch_threads_per_tile as *const () as usize,
     );
+    let _ = install_optional(
+        encoder,
+        "setVertexAccelerationStructure:atBufferIndex:",
+        sel!(setVertexAccelerationStructure:atBufferIndex:),
+        replacement_set_vertex_acceleration as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setFragmentAccelerationStructure:atBufferIndex:",
+        sel!(setFragmentAccelerationStructure:atBufferIndex:),
+        replacement_set_fragment_acceleration as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileAccelerationStructure:atBufferIndex:",
+        sel!(setTileAccelerationStructure:atBufferIndex:),
+        replacement_set_tile_acceleration as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setVertexVisibleFunctionTable:atBufferIndex:",
+        sel!(setVertexVisibleFunctionTable:atBufferIndex:),
+        replacement_set_vertex_visible_function_table as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setFragmentVisibleFunctionTable:atBufferIndex:",
+        sel!(setFragmentVisibleFunctionTable:atBufferIndex:),
+        replacement_set_fragment_visible_function_table as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileVisibleFunctionTable:atBufferIndex:",
+        sel!(setTileVisibleFunctionTable:atBufferIndex:),
+        replacement_set_tile_visible_function_table as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setVertexIntersectionFunctionTable:atBufferIndex:",
+        sel!(setVertexIntersectionFunctionTable:atBufferIndex:),
+        replacement_set_vertex_intersection_function_table as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setFragmentIntersectionFunctionTable:atBufferIndex:",
+        sel!(setFragmentIntersectionFunctionTable:atBufferIndex:),
+        replacement_set_fragment_intersection_function_table as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTileIntersectionFunctionTable:atBufferIndex:",
+        sel!(setTileIntersectionFunctionTable:atBufferIndex:),
+        replacement_set_tile_intersection_function_table as *const () as usize,
+    );
     let _ = install(
         encoder,
         "setViewport:",
@@ -777,6 +911,24 @@ fn install_compute_encoder(encoder: *mut AnyObject) {
         "setComputePipelineState:",
         sel!(setComputePipelineState:),
         replacement_set_compute_pipeline as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setAccelerationStructure:atBufferIndex:",
+        sel!(setAccelerationStructure:atBufferIndex:),
+        replacement_set_compute_acceleration as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setVisibleFunctionTable:atBufferIndex:",
+        sel!(setVisibleFunctionTable:atBufferIndex:),
+        replacement_set_compute_visible_function_table as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setIntersectionFunctionTable:atBufferIndex:",
+        sel!(setIntersectionFunctionTable:atBufferIndex:),
+        replacement_set_compute_intersection_function_table as *const () as usize,
     );
     let _ = install(
         encoder,
@@ -1286,6 +1438,32 @@ pub(super) fn collect_resource_ids(
         } => {
             out.insert(*resource);
         }
+        md::Command::SetRenderAccelerationStructure {
+            acceleration_structure: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeAccelerationStructure {
+            acceleration_structure: Some(resource),
+            ..
+        }
+        | md::Command::SetRenderVisibleFunctionTable {
+            table: Some(resource),
+            ..
+        }
+        | md::Command::SetRenderIntersectionFunctionTable {
+            table: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeVisibleFunctionTable {
+            table: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeIntersectionFunctionTable {
+            table: Some(resource),
+            ..
+        } => {
+            out.insert(*resource);
+        }
         md::Command::SetVertexTexture {
             texture: Some(texture),
             ..
@@ -1381,9 +1559,11 @@ pub(super) fn collect_resource_ids(
             for (_, binding) in &state.buffers {
                 match binding {
                     md::ArgumentBufferBinding::Cleared => {}
-                    md::ArgumentBufferBinding::Resource { buffer }
-                    | md::ArgumentBufferBinding::Address { buffer, .. } => {
-                        out.insert(*buffer);
+                    md::ArgumentBufferBinding::Resource { resource }
+                    | md::ArgumentBufferBinding::Address {
+                        buffer: resource, ..
+                    } => {
+                        out.insert(*resource);
                     }
                 }
             }
@@ -1745,11 +1925,14 @@ unsafe extern "C-unwind" fn replacement_new_library_source(
     if !result.is_null() {
         let text = unsafe { metadata::nsstring(source) }.to_string();
         state::observe(|capturer| {
-            let dynamic_libraries = match metadata::compile_options_libraries(capturer, options) {
-                Ok(libraries) => libraries,
+            let captured = match metadata::compile_options_capture(capturer, options) {
+                Ok(captured) => captured,
                 Err(message) => {
                     capturer.note_blocker(message);
-                    Vec::new()
+                    metadata::CompileOptionsCapture {
+                        dynamic_libraries: Vec::new(),
+                        compile_options: md::CompileOptions::default(),
+                    }
                 }
             };
             metadata::register_library(
@@ -1757,7 +1940,8 @@ unsafe extern "C-unwind" fn replacement_new_library_source(
                 result,
                 true,
                 text.into_bytes(),
-                dynamic_libraries,
+                captured.dynamic_libraries,
+                captured.compile_options,
             );
         });
         install_library(result);
@@ -1786,15 +1970,18 @@ unsafe extern "C-unwind" fn replacement_new_library_source_async(
         )
     );
     let text = unsafe { metadata::nsstring(source) }.to_string();
-    let mut dynamic_libraries = Vec::new();
+    let mut captured = None;
     state::observe(|capturer| {
-        dynamic_libraries = match metadata::compile_options_libraries(capturer, options) {
-            Ok(libraries) => libraries,
+        captured = Some(match metadata::compile_options_capture(capturer, options) {
+            Ok(captured) => captured,
             Err(message) => {
                 capturer.note_blocker(message);
-                Vec::new()
+                metadata::CompileOptionsCapture {
+                    dynamic_libraries: Vec::new(),
+                    compile_options: md::CompileOptions::default(),
+                }
             }
-        };
+        });
     });
     let Some(original) = (unsafe {
         RcBlock::copy(
@@ -1809,9 +1996,23 @@ unsafe extern "C-unwind" fn replacement_new_library_source_async(
             if !result.is_null() {
                 let pointer = result as *mut AnyObject;
                 let data = text.clone().into_bytes();
-                let dynamic_libraries = dynamic_libraries.clone();
+                let dynamic_libraries = captured
+                    .as_ref()
+                    .map(|capture| capture.dynamic_libraries.clone())
+                    .unwrap_or_default();
+                let compile_options = captured
+                    .as_ref()
+                    .map(|capture| capture.compile_options.clone())
+                    .unwrap_or_default();
                 state::observe(|capturer| {
-                    metadata::register_library(capturer, pointer, true, data, dynamic_libraries);
+                    metadata::register_library(
+                        capturer,
+                        pointer,
+                        true,
+                        data,
+                        dynamic_libraries,
+                        compile_options,
+                    );
                 });
                 install_library(pointer);
             }
@@ -1853,7 +2054,14 @@ unsafe extern "C-unwind" fn replacement_new_library_url(
         let data = path.and_then(|path| std::fs::read(path).ok());
         state::observe(|capturer| match data {
             Some(data) => {
-                metadata::register_library(capturer, result, false, data, Vec::new());
+                metadata::register_library(
+                    capturer,
+                    result,
+                    false,
+                    data,
+                    Vec::new(),
+                    md::CompileOptions::default(),
+                );
             }
             None => capturer
                 .note_blocker("Metal library was loaded from a URL whose bytes could not be read"),
@@ -1950,7 +2158,14 @@ unsafe extern "C-unwind" fn replacement_new_default_library(
     if !result.is_null() {
         state::observe(|capturer| match metadata::default_library_data(None) {
             Ok(data) => {
-                metadata::register_library(capturer, result, false, data, Vec::new());
+                metadata::register_library(
+                    capturer,
+                    result,
+                    false,
+                    data,
+                    Vec::new(),
+                    md::CompileOptions::default(),
+                );
             }
             Err(message) => capturer.note_blocker(message),
         });
@@ -1980,7 +2195,14 @@ unsafe extern "C-unwind" fn replacement_new_default_library_bundle(
         state::observe(
             |capturer| match metadata::default_library_data(Some(bundle)) {
                 Ok(data) => {
-                    metadata::register_library(capturer, result, false, data, Vec::new());
+                    metadata::register_library(
+                        capturer,
+                        result,
+                        false,
+                        data,
+                        Vec::new(),
+                        md::CompileOptions::default(),
+                    );
                 }
                 Err(message) => capturer.note_blocker(message),
             },
@@ -2019,6 +2241,7 @@ unsafe extern "C-unwind" fn replacement_new_render_pipeline(
                 }
             },
         );
+        install_render_pipeline_state(result);
     }
     result
 }
@@ -2057,6 +2280,7 @@ unsafe extern "C-unwind" fn replacement_new_mesh_render_pipeline(
                 }
             }
         });
+        install_render_pipeline_state(result);
     }
     result
 }
@@ -2095,6 +2319,7 @@ unsafe extern "C-unwind" fn replacement_new_tile_render_pipeline(
                 }
             }
         });
+        install_render_pipeline_state(result);
     }
     result
 }
@@ -2126,6 +2351,7 @@ unsafe extern "C-unwind" fn replacement_new_compute_pipeline(
                 );
             }
         });
+        install_compute_pipeline_state(result);
     }
     result
 }
@@ -3090,6 +3316,8 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                 ));
                 return;
             }
+            let current_tables = capturer.function_table_states.clone();
+            let mut changed_tables = Vec::new();
             let mut changed = Vec::new();
             let active = capturer
                 .frame_capture
@@ -3130,10 +3358,26 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                 }
                 active.indirect_commands.insert(buffer, slots);
             }
+            for (table, table_state) in &current_tables {
+                if active
+                    .function_tables
+                    .get(table)
+                    .is_some_and(|existing| existing != table_state)
+                {
+                    changed_tables.push(*table);
+                }
+            }
+            active.function_tables = current_tables;
             for buffer in changed {
                 capturer.note_blocker(format!(
                     "Metal indirect command buffer {} changed between command buffers of frame {frame}; replay uses the last encoded contents",
                     buffer.raw()
+                ));
+            }
+            for table in changed_tables {
+                capturer.note_blocker(format!(
+                    "Metal function table {} changed between command buffers of frame {frame}; replay uses the final table state",
+                    table.raw()
                 ));
             }
         });
@@ -3168,6 +3412,19 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             return;
                         };
                         capturer.record(md::Record::FrameBegin(frame));
+                        let table_states: Vec<(lampas_core::ObjectId, md::FunctionTableState)> =
+                            capturer
+                                .function_table_states
+                                .iter()
+                                .map(|(&table, state)| (table, state.clone()))
+                                .collect();
+                        for (table, state) in table_states {
+                            capturer.record(md::Record::FunctionTableState {
+                                frame,
+                                table,
+                                state,
+                            });
+                        }
                         capturer.record(md::Record::Commands {
                             frame,
                             commands: active.commands,
@@ -6025,3 +6282,1203 @@ unsafe extern "C-unwind" fn replacement_draw_indexed_patches(
         );
     });
 }
+
+fn object_option(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    kind: ObjectKind,
+    label: &str,
+) -> Option<Option<lampas_core::ObjectId>> {
+    if pointer.is_null() {
+        return Some(None);
+    }
+    match capturer.lookup(pointer as usize, kind) {
+        Some(id) => Some(Some(id)),
+        None => {
+            capturer.note_blocker(format!(
+                "Metal {label} used by a captured call was not created through a captured call"
+            ));
+            None
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn replacement_device_function_handle(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithFunction:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if let Some(function) = capturer.lookup(function as usize, ObjectKind::Function) {
+                metadata::register_function_handle(
+                    capturer,
+                    result,
+                    md::FunctionHandle::Function { function },
+                );
+            } else {
+                capturer.note_blocker(
+                    "Metal function handle references a function that was not captured",
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_device_binary_function_handle(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithBinaryFunction:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if let Some(binary) = capturer.lookup(function as usize, ObjectKind::BinaryFunction) {
+                metadata::register_function_handle(
+                    capturer,
+                    result,
+                    md::FunctionHandle::BinaryFunction { binary },
+                );
+            } else {
+                capturer.note_blocker(
+                    "Metal function handle references a binary function that was not captured",
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compute_pipeline_handle_name(
+    this: *mut AnyObject,
+    sel: Sel,
+    name: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithName:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, name) };
+    if !result.is_null() {
+        let name = if name.is_null() {
+            String::new()
+        } else {
+            unsafe { metadata::nsstring(name) }.to_string()
+        };
+        state::observe(|capturer| {
+            if let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::ComputePipeline) {
+                metadata::register_function_handle(
+                    capturer,
+                    result,
+                    md::FunctionHandle::ComputePipelineName { pipeline, name },
+                );
+            } else {
+                capturer.note_blocker(
+                    "Metal function handle comes from a compute pipeline that was not captured",
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compute_pipeline_handle_function(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithFunction:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::ComputePipeline) else {
+                capturer.note_blocker(
+                    "Metal function handle comes from a compute pipeline that was not captured",
+                );
+                return;
+            };
+            let Some(function) = capturer.lookup(function as usize, ObjectKind::Function) else {
+                capturer.note_blocker(
+                    "Metal function handle references a function that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_handle(
+                capturer,
+                result,
+                md::FunctionHandle::ComputePipelineFunction { pipeline, function },
+            );
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compute_pipeline_handle_binary(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithBinaryFunction:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::ComputePipeline) else {
+                capturer.note_blocker(
+                    "Metal function handle comes from a compute pipeline that was not captured",
+                );
+                return;
+            };
+            let Some(binary) = capturer.lookup(function as usize, ObjectKind::BinaryFunction)
+            else {
+                capturer.note_blocker(
+                    "Metal function handle references a binary function that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_handle(
+                capturer,
+                result,
+                md::FunctionHandle::ComputePipelineBinary { pipeline, binary },
+            );
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_render_pipeline_handle_name(
+    this: *mut AnyObject,
+    sel: Sel,
+    name: *mut AnyObject,
+    stage: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithName:stage:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, name, stage) };
+    if !result.is_null() {
+        let name = if name.is_null() {
+            String::new()
+        } else {
+            unsafe { metadata::nsstring(name) }.to_string()
+        };
+        state::observe(|capturer| {
+            if let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::RenderPipeline) {
+                metadata::register_function_handle(
+                    capturer,
+                    result,
+                    md::FunctionHandle::RenderPipelineName {
+                        pipeline,
+                        name,
+                        stage: stage as u32,
+                    },
+                );
+            } else {
+                capturer.note_blocker(
+                    "Metal function handle comes from a render pipeline that was not captured",
+                );
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_render_pipeline_handle_function(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+    stage: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithFunction:stage:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function, stage) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::RenderPipeline) else {
+                capturer.note_blocker(
+                    "Metal function handle comes from a render pipeline that was not captured",
+                );
+                return;
+            };
+            let Some(function) = capturer.lookup(function as usize, ObjectKind::Function) else {
+                capturer.note_blocker(
+                    "Metal function handle references a function that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_handle(
+                capturer,
+                result,
+                md::FunctionHandle::RenderPipelineFunction {
+                    pipeline,
+                    function,
+                    stage: stage as u32,
+                },
+            );
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_render_pipeline_handle_binary(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+    stage: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "functionHandleWithBinaryFunction:stage:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function, stage) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::RenderPipeline) else {
+                capturer.note_blocker(
+                    "Metal function handle comes from a render pipeline that was not captured",
+                );
+                return;
+            };
+            let Some(binary) = capturer.lookup(function as usize, ObjectKind::BinaryFunction)
+            else {
+                capturer.note_blocker(
+                    "Metal function handle references a binary function that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_handle(
+                capturer,
+                result,
+                md::FunctionHandle::RenderPipelineBinary {
+                    pipeline,
+                    binary,
+                    stage: stage as u32,
+                },
+            );
+        });
+    }
+    result
+}
+
+fn install_visible_function_table(table: *mut AnyObject) {
+    let _ = install_optional(
+        table,
+        "setFunction:atIndex:",
+        sel!(setFunction:atIndex:),
+        replacement_visible_set_function as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setFunctions:withRange:",
+        sel!(setFunctions:withRange:),
+        replacement_visible_set_functions_range as *const () as usize,
+    );
+}
+
+fn install_intersection_function_table(table: *mut AnyObject) {
+    let _ = install_optional(
+        table,
+        "setBuffer:offset:atIndex:",
+        sel!(setBuffer:offset:atIndex:),
+        replacement_intersection_set_buffer as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setBuffers:offsets:withRange:",
+        sel!(setBuffers:offsets:withRange:),
+        replacement_intersection_set_buffers_range as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setFunction:atIndex:",
+        sel!(setFunction:atIndex:),
+        replacement_intersection_set_function as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setFunctions:withRange:",
+        sel!(setFunctions:withRange:),
+        replacement_intersection_set_functions_range as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:",
+        sel!(setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:),
+        replacement_intersection_set_opaque_triangle as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setOpaqueTriangleIntersectionFunctionWithSignature:withRange:",
+        sel!(setOpaqueTriangleIntersectionFunctionWithSignature:withRange:),
+        replacement_intersection_set_opaque_triangles_range as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setOpaqueCurveIntersectionFunctionWithSignature:atIndex:",
+        sel!(setOpaqueCurveIntersectionFunctionWithSignature:atIndex:),
+        replacement_intersection_set_opaque_curve as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setOpaqueCurveIntersectionFunctionWithSignature:withRange:",
+        sel!(setOpaqueCurveIntersectionFunctionWithSignature:withRange:),
+        replacement_intersection_set_opaque_curves_range as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setVisibleFunctionTable:atBufferIndex:",
+        sel!(setVisibleFunctionTable:atBufferIndex:),
+        replacement_intersection_set_visible_table as *const () as usize,
+    );
+    let _ = install_optional(
+        table,
+        "setVisibleFunctionTables:withBufferRange:",
+        sel!(setVisibleFunctionTables:withBufferRange:),
+        replacement_intersection_set_visible_tables_range as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_new_visible_function_table_compute(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newVisibleFunctionTableWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::ComputePipeline) else {
+                capturer.note_blocker(
+                    "Metal visible function table comes from a compute pipeline that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_table(
+                capturer,
+                result,
+                md::ResourceKind::VisibleFunctionTable(md::FunctionTableDesc {
+                    pipeline,
+                    stage: 0,
+                    function_count: metadata::visible_function_table_count(descriptor),
+                }),
+            );
+        });
+        install_visible_function_table(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_visible_function_table_render(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    stage: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newVisibleFunctionTableWithDescriptor:stage:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, stage) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::RenderPipeline) else {
+                capturer.note_blocker(
+                    "Metal visible function table comes from a render pipeline that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_table(
+                capturer,
+                result,
+                md::ResourceKind::VisibleFunctionTable(md::FunctionTableDesc {
+                    pipeline,
+                    stage: stage as u32,
+                    function_count: metadata::visible_function_table_count(descriptor),
+                }),
+            );
+        });
+        install_visible_function_table(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_intersection_function_table_compute(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newIntersectionFunctionTableWithDescriptor:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::ComputePipeline) else {
+                capturer.note_blocker(
+                    "Metal intersection function table comes from a compute pipeline that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_table(
+                capturer,
+                result,
+                md::ResourceKind::IntersectionFunctionTable(md::FunctionTableDesc {
+                    pipeline,
+                    stage: 0,
+                    function_count: metadata::intersection_function_table_count(descriptor),
+                }),
+            );
+        });
+        install_intersection_function_table(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_intersection_function_table_render(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    stage: usize,
+) -> *mut AnyObject {
+    let call = original!(
+        "newIntersectionFunctionTableWithDescriptor:stage:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, stage) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(pipeline) = capturer.lookup(this as usize, ObjectKind::RenderPipeline) else {
+                capturer.note_blocker(
+                    "Metal intersection function table comes from a render pipeline that was not captured",
+                );
+                return;
+            };
+            metadata::register_function_table(
+                capturer,
+                result,
+                md::ResourceKind::IntersectionFunctionTable(md::FunctionTableDesc {
+                    pipeline,
+                    stage: stage as u32,
+                    function_count: metadata::intersection_function_table_count(descriptor),
+                }),
+            );
+        });
+        install_intersection_function_table(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_visible_set_function(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+    index: usize,
+) {
+    let call = original!(
+        "setFunction:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, function, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::VisibleFunctionTable) else {
+            capturer.note_blocker(
+                "Metal visible function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        let Some(value) = object_option(
+            capturer,
+            function,
+            ObjectKind::FunctionHandle,
+            "function handle",
+        ) else {
+            return;
+        };
+        if let Some(md::FunctionTableState::Visible { functions }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            functions.insert(index as u32, value);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_visible_set_functions_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    functions: *const *mut AnyObject,
+    range: NSRange,
+) {
+    let call = original!(
+        "setFunctions:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, NSRange)
+    );
+    unsafe { call(this, sel, functions, range) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::VisibleFunctionTable) else {
+            capturer.note_blocker(
+                "Metal visible function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if functions.is_null() {
+            if range.length != 0 {
+                capturer.note_blocker(
+                    "Metal visible function table range setter received a null array",
+                );
+            }
+            return;
+        }
+        let pointers = unsafe { std::slice::from_raw_parts(functions, range.length) };
+        let mut updates = Vec::with_capacity(range.length);
+        for (offset, pointer) in pointers.iter().enumerate() {
+            let Some(value) = object_option(
+                capturer,
+                *pointer,
+                ObjectKind::FunctionHandle,
+                "function handle",
+            ) else {
+                return;
+            };
+            let index = range.location + offset;
+            let Ok(index) = u32::try_from(index) else {
+                capturer.note_blocker("Metal visible function table index exceeds u32");
+                return;
+            };
+            updates.push((index, value));
+        }
+        if let Some(md::FunctionTableState::Visible { functions }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            for (index, value) in updates {
+                functions.insert(index, value);
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setBuffer:offset:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        let Some(buffer) = object_option(
+            capturer,
+            buffer,
+            ObjectKind::Buffer,
+            "function table buffer",
+        ) else {
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection { buffers, .. }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            buffers.insert(
+                index as u32,
+                md::FunctionBufferBinding {
+                    buffer,
+                    offset: offset as u64,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_buffers_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffers: *const *mut AnyObject,
+    offsets: *const usize,
+    range: NSRange,
+) {
+    let call = original!(
+        "setBuffers:offsets:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *const *mut AnyObject,
+            *const usize,
+            NSRange,
+        )
+    );
+    unsafe { call(this, sel, buffers, offsets, range) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if buffers.is_null() || offsets.is_null() {
+            if range.length != 0 {
+                capturer.note_blocker(
+                    "Metal intersection function table range buffer setter received a null array",
+                );
+            }
+            return;
+        }
+        let buffer_pointers = unsafe { std::slice::from_raw_parts(buffers, range.length) };
+        let offset_values = unsafe { std::slice::from_raw_parts(offsets, range.length) };
+        let mut updates = Vec::with_capacity(range.length);
+        for offset in 0..range.length {
+            let Some(buffer) = object_option(
+                capturer,
+                buffer_pointers[offset],
+                ObjectKind::Buffer,
+                "function table buffer",
+            ) else {
+                return;
+            };
+            let index = range.location + offset;
+            let Ok(index) = u32::try_from(index) else {
+                capturer.note_blocker("Metal intersection function table index exceeds u32");
+                return;
+            };
+            updates.push((
+                index,
+                md::FunctionBufferBinding {
+                    buffer,
+                    offset: offset_values[offset] as u64,
+                },
+            ));
+        }
+        if let Some(md::FunctionTableState::Intersection { buffers, .. }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            for (index, binding) in updates {
+                buffers.insert(index, binding);
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_function(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+    index: usize,
+) {
+    let call = original!(
+        "setFunction:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, function, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        let Some(value) = object_option(
+            capturer,
+            function,
+            ObjectKind::FunctionHandle,
+            "function handle",
+        ) else {
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection { functions, .. }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            functions.insert(index as u32, value);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_functions_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    functions: *const *mut AnyObject,
+    range: NSRange,
+) {
+    let call = original!(
+        "setFunctions:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, NSRange)
+    );
+    unsafe { call(this, sel, functions, range) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if functions.is_null() {
+            if range.length != 0 {
+                capturer.note_blocker(
+                    "Metal intersection function table range function setter received a null array",
+                );
+            }
+            return;
+        }
+        let pointers = unsafe { std::slice::from_raw_parts(functions, range.length) };
+        let mut updates = Vec::with_capacity(range.length);
+        for (offset, pointer) in pointers.iter().enumerate() {
+            let Some(value) = object_option(
+                capturer,
+                *pointer,
+                ObjectKind::FunctionHandle,
+                "function handle",
+            ) else {
+                return;
+            };
+            let index = range.location + offset;
+            let Ok(index) = u32::try_from(index) else {
+                capturer.note_blocker("Metal intersection function table index exceeds u32");
+                return;
+            };
+            updates.push((index, value));
+        }
+        if let Some(md::FunctionTableState::Intersection { functions, .. }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            for (index, value) in updates {
+                functions.insert(index, value);
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_opaque_triangle(
+    this: *mut AnyObject,
+    sel: Sel,
+    signature: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, signature, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection {
+            opaque_triangles, ..
+        }) = capturer.function_table_states.get_mut(&table)
+        {
+            opaque_triangles.insert(index as u32, signature as u64);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_opaque_triangles_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    signature: usize,
+    range: NSRange,
+) {
+    let call = original!(
+        "setOpaqueTriangleIntersectionFunctionWithSignature:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, NSRange)
+    );
+    unsafe { call(this, sel, signature, range) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection {
+            opaque_triangles, ..
+        }) = capturer.function_table_states.get_mut(&table)
+        {
+            for offset in 0..range.length {
+                let Ok(index) = u32::try_from(range.location + offset) else {
+                    break;
+                };
+                opaque_triangles.insert(index, signature as u64);
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_opaque_curve(
+    this: *mut AnyObject,
+    sel: Sel,
+    signature: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setOpaqueCurveIntersectionFunctionWithSignature:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, signature, index) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection { opaque_curves, .. }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            opaque_curves.insert(index as u32, signature as u64);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_opaque_curves_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    signature: usize,
+    range: NSRange,
+) {
+    let call = original!(
+        "setOpaqueCurveIntersectionFunctionWithSignature:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, NSRange)
+    );
+    unsafe { call(this, sel, signature, range) };
+    state::observe(|capturer| {
+        let Some(table) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection { opaque_curves, .. }) =
+            capturer.function_table_states.get_mut(&table)
+        {
+            for offset in 0..range.length {
+                let Ok(index) = u32::try_from(range.location + offset) else {
+                    break;
+                };
+                opaque_curves.insert(index, signature as u64);
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_visible_table(
+    this: *mut AnyObject,
+    sel: Sel,
+    table: *mut AnyObject,
+    buffer_index: usize,
+) {
+    let call = original!(
+        "setVisibleFunctionTable:atBufferIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, table, buffer_index) };
+    state::observe(|capturer| {
+        let Some(owner) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        let Some(value) = object_option(
+            capturer,
+            table,
+            ObjectKind::VisibleFunctionTable,
+            "visible function table",
+        ) else {
+            return;
+        };
+        if let Some(md::FunctionTableState::Intersection {
+            visible_function_tables,
+            ..
+        }) = capturer.function_table_states.get_mut(&owner)
+        {
+            visible_function_tables.insert(buffer_index as u32, value);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_intersection_set_visible_tables_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    tables: *const *mut AnyObject,
+    range: NSRange,
+) {
+    let call = original!(
+        "setVisibleFunctionTables:withBufferRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, NSRange)
+    );
+    unsafe { call(this, sel, tables, range) };
+    state::observe(|capturer| {
+        let Some(owner) = capturer.lookup(this as usize, ObjectKind::IntersectionFunctionTable)
+        else {
+            capturer.note_blocker(
+                "Metal intersection function table was modified through an uncaptured object",
+            );
+            return;
+        };
+        if tables.is_null() {
+            if range.length != 0 {
+                capturer.note_blocker(
+                    "Metal intersection function table range visible table setter received a null array",
+                );
+            }
+            return;
+        }
+        let pointers = unsafe { std::slice::from_raw_parts(tables, range.length) };
+        let mut updates = Vec::with_capacity(range.length);
+        for (offset, pointer) in pointers.iter().enumerate() {
+            let Some(value) = object_option(
+                capturer,
+                *pointer,
+                ObjectKind::VisibleFunctionTable,
+                "visible function table",
+            ) else {
+                return;
+            };
+            let index = range.location + offset;
+            let Ok(index) = u32::try_from(index) else {
+                capturer.note_blocker("Metal intersection function table index exceeds u32");
+                return;
+            };
+            updates.push((index, value));
+        }
+        if let Some(md::FunctionTableState::Intersection {
+            visible_function_tables,
+            ..
+        }) = capturer.function_table_states.get_mut(&owner)
+        {
+            for (index, value) in updates {
+                visible_function_tables.insert(index, value);
+            }
+        }
+    });
+}
+
+macro_rules! render_ray_binding_replacement {
+    ($function:ident, $selector:literal, $stage:expr, $command:ident, $kind:ident, $field:ident, $label:literal) => {
+        unsafe extern "C-unwind" fn $function(
+            this: *mut AnyObject,
+            sel: Sel,
+            object: *mut AnyObject,
+            index: usize,
+        ) {
+            let call = original!(
+                $selector,
+                this,
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+            );
+            unsafe { call(this, sel, object, index) };
+            with_encoder(this, |capturer, owner| {
+                let value = resource_option(capturer, object, ObjectKind::$kind, $label);
+                push_encoder_command(
+                    capturer,
+                    owner,
+                    md::Command::$command {
+                        stage: $stage,
+                        index: index as u32,
+                        $field: value,
+                    },
+                );
+            });
+        }
+    };
+}
+
+render_ray_binding_replacement!(
+    replacement_set_vertex_acceleration,
+    "setVertexAccelerationStructure:atBufferIndex:",
+    md::RENDER_STAGE_VERTEX,
+    SetRenderAccelerationStructure,
+    AccelerationStructure,
+    acceleration_structure,
+    "vertex acceleration structure"
+);
+render_ray_binding_replacement!(
+    replacement_set_fragment_acceleration,
+    "setFragmentAccelerationStructure:atBufferIndex:",
+    md::RENDER_STAGE_FRAGMENT,
+    SetRenderAccelerationStructure,
+    AccelerationStructure,
+    acceleration_structure,
+    "fragment acceleration structure"
+);
+render_ray_binding_replacement!(
+    replacement_set_tile_acceleration,
+    "setTileAccelerationStructure:atBufferIndex:",
+    md::RENDER_STAGE_TILE,
+    SetRenderAccelerationStructure,
+    AccelerationStructure,
+    acceleration_structure,
+    "tile acceleration structure"
+);
+render_ray_binding_replacement!(
+    replacement_set_vertex_visible_function_table,
+    "setVertexVisibleFunctionTable:atBufferIndex:",
+    md::RENDER_STAGE_VERTEX,
+    SetRenderVisibleFunctionTable,
+    VisibleFunctionTable,
+    table,
+    "vertex visible function table"
+);
+render_ray_binding_replacement!(
+    replacement_set_fragment_visible_function_table,
+    "setFragmentVisibleFunctionTable:atBufferIndex:",
+    md::RENDER_STAGE_FRAGMENT,
+    SetRenderVisibleFunctionTable,
+    VisibleFunctionTable,
+    table,
+    "fragment visible function table"
+);
+render_ray_binding_replacement!(
+    replacement_set_tile_visible_function_table,
+    "setTileVisibleFunctionTable:atBufferIndex:",
+    md::RENDER_STAGE_TILE,
+    SetRenderVisibleFunctionTable,
+    VisibleFunctionTable,
+    table,
+    "tile visible function table"
+);
+render_ray_binding_replacement!(
+    replacement_set_vertex_intersection_function_table,
+    "setVertexIntersectionFunctionTable:atBufferIndex:",
+    md::RENDER_STAGE_VERTEX,
+    SetRenderIntersectionFunctionTable,
+    IntersectionFunctionTable,
+    table,
+    "vertex intersection function table"
+);
+render_ray_binding_replacement!(
+    replacement_set_fragment_intersection_function_table,
+    "setFragmentIntersectionFunctionTable:atBufferIndex:",
+    md::RENDER_STAGE_FRAGMENT,
+    SetRenderIntersectionFunctionTable,
+    IntersectionFunctionTable,
+    table,
+    "fragment intersection function table"
+);
+render_ray_binding_replacement!(
+    replacement_set_tile_intersection_function_table,
+    "setTileIntersectionFunctionTable:atBufferIndex:",
+    md::RENDER_STAGE_TILE,
+    SetRenderIntersectionFunctionTable,
+    IntersectionFunctionTable,
+    table,
+    "tile intersection function table"
+);
+
+macro_rules! compute_ray_binding_replacement {
+    ($function:ident, $selector:literal, $command:ident, $kind:ident, $field:ident, $label:literal) => {
+        unsafe extern "C-unwind" fn $function(
+            this: *mut AnyObject,
+            sel: Sel,
+            object: *mut AnyObject,
+            index: usize,
+        ) {
+            let call = original!(
+                $selector,
+                this,
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize)
+            );
+            unsafe { call(this, sel, object, index) };
+            with_encoder(this, |capturer, owner| {
+                let value = resource_option(capturer, object, ObjectKind::$kind, $label);
+                push_encoder_command(
+                    capturer,
+                    owner,
+                    md::Command::$command {
+                        index: index as u32,
+                        $field: value,
+                    },
+                );
+            });
+        }
+    };
+}
+
+compute_ray_binding_replacement!(
+    replacement_set_compute_acceleration,
+    "setAccelerationStructure:atBufferIndex:",
+    SetComputeAccelerationStructure,
+    AccelerationStructure,
+    acceleration_structure,
+    "compute acceleration structure"
+);
+compute_ray_binding_replacement!(
+    replacement_set_compute_visible_function_table,
+    "setVisibleFunctionTable:atBufferIndex:",
+    SetComputeVisibleFunctionTable,
+    VisibleFunctionTable,
+    table,
+    "compute visible function table"
+);
+compute_ray_binding_replacement!(
+    replacement_set_compute_intersection_function_table,
+    "setIntersectionFunctionTable:atBufferIndex:",
+    SetComputeIntersectionFunctionTable,
+    IntersectionFunctionTable,
+    table,
+    "compute intersection function table"
+);

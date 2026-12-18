@@ -176,6 +176,8 @@ fn build_tasks(resources: &[(ObjectId, md::ResourceKind, usize)]) -> (Vec<Task>,
             }
             md::ResourceKind::IndirectCommandBuffer(_) => {}
             md::ResourceKind::AccelerationStructure(_) => {}
+            md::ResourceKind::VisibleFunctionTable(_) => {}
+            md::ResourceKind::IntersectionFunctionTable(_) => {}
         }
     }
     (tasks, blockers)

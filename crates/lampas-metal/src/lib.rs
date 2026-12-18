@@ -13,12 +13,22 @@ pub mod message;
 mod probe;
 pub mod tess;
 pub mod trace;
+pub mod validation;
 
 #[cfg(target_os = "macos")]
 mod runtime;
 
 pub const LIBRARY_ENV: &str = "LAMPAS_METAL_LIBRARY";
 pub const INSERT_LIBRARIES_ENV: &str = "DYLD_INSERT_LIBRARIES";
+
+pub fn msl_compile_options(
+    library: &lampas_model::metal::Library,
+) -> lampas_shader::msl::CompileOptions {
+    lampas_shader::msl::CompileOptions {
+        language_version: library.compile_options.metal_version(),
+        macros: library.compile_options.macro_definitions(),
+    }
+}
 
 pub fn library_file_name() -> &'static str {
     if cfg!(target_os = "windows") {

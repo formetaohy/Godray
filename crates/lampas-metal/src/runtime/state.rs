@@ -29,6 +29,9 @@ pub enum ObjectKind {
     Texture,
     IndirectCommandBuffer,
     AccelerationStructure,
+    VisibleFunctionTable,
+    IntersectionFunctionTable,
+    FunctionHandle,
     Library,
     DynamicLibrary,
     Function,
@@ -100,6 +103,7 @@ pub struct FrameCapture {
     pub present_texture: Option<ObjectId>,
     pub resources: Vec<(ObjectId, md::ResourceKind, usize)>,
     pub resource_ids: BTreeSet<ObjectId>,
+    pub function_tables: BTreeMap<ObjectId, md::FunctionTableState>,
     pub start_contents: BTreeMap<ObjectId, Vec<u8>>,
 }
 
@@ -135,6 +139,7 @@ pub struct Capturer {
     pub pipeline_linking_registered: BTreeSet<ObjectId>,
     pub pipeline_specialization_registered: BTreeSet<ObjectId>,
     pub mtl4_bindings: BTreeMap<usize, Mtl4EncoderBindings>,
+    pub function_table_states: BTreeMap<ObjectId, md::FunctionTableState>,
     pub snapshot_queue: usize,
 }
 
@@ -198,6 +203,7 @@ impl Capturer {
             pipeline_linking_registered: BTreeSet::new(),
             pipeline_specialization_registered: BTreeSet::new(),
             mtl4_bindings: BTreeMap::new(),
+            function_table_states: BTreeMap::new(),
             snapshot_queue: 0,
         }))
     }

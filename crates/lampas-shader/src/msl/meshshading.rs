@@ -621,8 +621,9 @@ pub fn instrument_mesh_output(
     source: &str,
     function: &str,
     reserved_buffers: &[u32],
+    options: &super::CompileOptions,
 ) -> Result<InstrumentedMeshOutput> {
-    let processed = super::preprocess::preprocess(source)?;
+    let processed = super::preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
     let aliases = collect_mesh_aliases(source, &tokens)?;
@@ -1039,8 +1040,9 @@ pub fn instrument_object_output(
     source: &str,
     function: &str,
     reserved_buffers: &[u32],
+    options: &super::CompileOptions,
 ) -> Result<InstrumentedObjectOutput> {
-    let processed = super::preprocess::preprocess(source)?;
+    let processed = super::preprocess::preprocess(source, options)?;
     let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;

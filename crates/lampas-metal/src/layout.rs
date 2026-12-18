@@ -267,6 +267,8 @@ pub fn content_size(resource: &md::ResourceDesc) -> Result<u64, String> {
         }
         md::ResourceKind::IndirectCommandBuffer(_) => Ok(0),
         md::ResourceKind::AccelerationStructure(_) => Ok(0),
+        md::ResourceKind::VisibleFunctionTable(_) => Ok(0),
+        md::ResourceKind::IntersectionFunctionTable(_) => Ok(0),
     }
 }
 

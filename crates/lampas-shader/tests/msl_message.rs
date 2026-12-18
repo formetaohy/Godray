@@ -31,7 +31,12 @@ fn config() -> Config {
 
 #[test]
 fn instruments_os_log_calls_and_claims_free_buffer() {
-    let instrumented = instrument(SOURCE, &config()).expect("instrumented");
+    let instrumented = instrument(
+        SOURCE,
+        &config(),
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     assert_eq!(instrumented.buffer_index, 1);
     assert_eq!(instrumented.sites.len(), 3);
     let sites = &instrumented.sites;
@@ -102,7 +107,12 @@ fn instruments_os_log_calls_and_claims_free_buffer() {
 
 #[test]
 fn records_decode_with_shared_message_formatting() {
-    let instrumented = instrument(SOURCE, &config()).expect("instrumented");
+    let instrumented = instrument(
+        SOURCE,
+        &config(),
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     assert_eq!(instrumented.sites.len(), 3);
     let capacity = 4u32;
     let mut bytes = vec![0u8; HEADER_BYTES as usize + capacity as usize * RECORD_BYTES as usize];
@@ -159,17 +169,29 @@ fn rejects_mismatched_side_effect_and_pointer_arguments() {
         "\"value=%d %d\", 1",
     );
     assert!(matches!(
-        instrument(&mismatched, &config()),
+        instrument(
+            &mismatched,
+            &config(),
+            &lampas_shader::msl::CompileOptions::default()
+        ),
         Err(Error::MessageFormat(_))
     ));
     let side_effect = SOURCE.replace("int(gid.x), 1.5f", "gid.x++, 1.5f");
     assert!(matches!(
-        instrument(&side_effect, &config()),
+        instrument(
+            &side_effect,
+            &config(),
+            &lampas_shader::msl::CompileOptions::default()
+        ),
         Err(Error::MslUnsupported(_))
     ));
     let pointer = SOURCE.replace("\"value=%d f=%.2f\", int(gid.x), 1.5f", "\"%p\", out");
     assert!(matches!(
-        instrument(&pointer, &config()),
+        instrument(
+            &pointer,
+            &config(),
+            &lampas_shader::msl::CompileOptions::default()
+        ),
         Err(Error::MessageUnsupported(_))
     ));
 }
@@ -193,6 +215,7 @@ vertex float4 vs(uint vid [[vertex_id]], uint iid [[instance_id]]) {
             capacity: 2,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .expect("vertex instrumented");
     assert_eq!(vertex.sites[0].site, 4);
@@ -224,6 +247,7 @@ fragment float4 fs(float4 position [[position]]) {
             capacity: 2,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .expect("fragment instrumented");
     assert!(

@@ -99,6 +99,7 @@ fn records() -> Vec<md::Record> {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -658,6 +659,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -1368,6 +1370,7 @@ fn mesh_tile_records() -> Vec<md::Record> {
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::Function {
@@ -1724,6 +1727,7 @@ fn dynamic_and_specialization_records() -> Vec<md::Record> {
                 library_type: md::LIBRARY_TYPE_DYNAMIC,
                 install_name: Some("libhelper.dylib".to_owned()),
                 dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
             },
         },
         md::Record::DynamicLibrary {
@@ -1942,4 +1946,280 @@ fn metal_capture_validates_function_descriptors_and_static_linking() {
     }
     let error = write_and_load("cycle.lcap", cycle);
     assert!(error.to_string().contains("cycle"), "{error}");
+}
+
+fn function_table_render_pass() -> md::RenderPassDesc {
+    md::RenderPassDesc {
+        color_attachments: vec![Some(md::RenderPassAttachment {
+            texture: id(2),
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action: 2,
+            store_action: 1,
+            clear_color: [0.0; 4],
+            clear_depth: 0.0,
+            clear_stencil: 0,
+            resolve_texture: None,
+            resolve_level: 0,
+            resolve_slice: 0,
+            resolve_depth_plane: 0,
+        })],
+        depth_attachment: None,
+        stencil_attachment: None,
+        render_target_width: 0,
+        render_target_height: 0,
+        render_target_array_length: 0,
+        default_raster_sample_count: 0,
+        visibility_result_buffer: None,
+    }
+}
+
+fn function_table_records() -> Vec<md::Record> {
+    let mut records = records();
+    for record in &mut records {
+        if let md::Record::Library { library, .. } = record {
+            library.compile_options = md::CompileOptions {
+                language_version: Some((2 << 16) | 4),
+                preprocessor_macros: vec![
+                    md::PreprocessorMacro {
+                        name: "FEATURE".to_owned(),
+                        value: md::PreprocessorMacroValue::Number("7".to_owned()),
+                    },
+                    md::PreprocessorMacro {
+                        name: "NAME".to_owned(),
+                        value: md::PreprocessorMacroValue::String("value".to_owned()),
+                    },
+                ],
+            };
+        }
+        if let md::Record::Commands { frame: 1, commands } = record {
+            commands.extend([
+                md::Command::BeginRenderPass(function_table_render_pass()),
+                md::Command::SetRenderPipelineState(Some(id(5))),
+                md::Command::SetRenderAccelerationStructure {
+                    stage: md::RENDER_STAGE_VERTEX,
+                    index: 0,
+                    acceleration_structure: Some(id(30)),
+                },
+                md::Command::SetRenderVisibleFunctionTable {
+                    stage: md::RENDER_STAGE_FRAGMENT,
+                    index: 1,
+                    table: Some(id(31)),
+                },
+                md::Command::SetRenderIntersectionFunctionTable {
+                    stage: md::RENDER_STAGE_TILE,
+                    index: 2,
+                    table: Some(id(32)),
+                },
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+                md::Command::BeginCompute,
+                md::Command::SetComputePipelineState(Some(id(33))),
+                md::Command::SetComputeAccelerationStructure {
+                    index: 0,
+                    acceleration_structure: Some(id(30)),
+                },
+                md::Command::SetComputeVisibleFunctionTable {
+                    index: 1,
+                    table: Some(id(31)),
+                },
+                md::Command::SetComputeIntersectionFunctionTable {
+                    index: 2,
+                    table: Some(id(32)),
+                },
+                md::Command::DispatchThreadgroups {
+                    groups: [1, 1, 1],
+                    threads_per_threadgroup: [1, 1, 1],
+                },
+                md::Command::EndEncoding,
+            ]);
+        }
+    }
+    records.extend([
+        md::Record::Resource {
+            id: id(30),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "acceleration".to_owned(),
+                kind: md::ResourceKind::AccelerationStructure(md::AccelerationStructureDesc {
+                    size: 256,
+                    descriptor: None,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(31),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "visible".to_owned(),
+                kind: md::ResourceKind::VisibleFunctionTable(md::FunctionTableDesc {
+                    pipeline: id(5),
+                    stage: md::RENDER_STAGE_VERTEX,
+                    function_count: 2,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(32),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "intersection".to_owned(),
+                kind: md::ResourceKind::IntersectionFunctionTable(md::FunctionTableDesc {
+                    pipeline: id(5),
+                    stage: md::RENDER_STAGE_FRAGMENT,
+                    function_count: 2,
+                }),
+            },
+        },
+        md::Record::ComputePipeline {
+            id: id(33),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::FunctionHandle {
+            id: id(34),
+            handle: md::FunctionHandle::RenderPipelineName {
+                pipeline: id(5),
+                name: "v".to_owned(),
+                stage: md::RENDER_STAGE_VERTEX,
+            },
+        },
+        md::Record::FunctionHandle {
+            id: id(35),
+            handle: md::FunctionHandle::ComputePipelineName {
+                pipeline: id(33),
+                name: "v".to_owned(),
+            },
+        },
+        md::Record::FunctionTableState {
+            frame: 1,
+            table: id(31),
+            state: md::FunctionTableState::Visible {
+                functions: [(0, Some(id(34))), (1, None)].into_iter().collect(),
+            },
+        },
+        md::Record::FunctionTableState {
+            frame: 1,
+            table: id(32),
+            state: md::FunctionTableState::Intersection {
+                functions: [(0, Some(id(34))), (1, None)].into_iter().collect(),
+                buffers: [(
+                    0,
+                    md::FunctionBufferBinding {
+                        buffer: Some(id(1)),
+                        offset: 0,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                visible_function_tables: [(0, Some(id(31)))].into_iter().collect(),
+                opaque_triangles: [(0, 1)].into_iter().collect(),
+                opaque_curves: [(1, 2)].into_iter().collect(),
+            },
+        },
+    ]);
+    records
+}
+
+#[test]
+fn metal_capture_validates_compile_options_and_function_tables() {
+    let dir = TempDir::new("function-tables");
+    let path = dir.path().join("tables.lcap");
+    file::write(&path, &function_table_records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.function_handles.len(), 2);
+    assert_eq!(capture.frames[&1].function_tables.len(), 2);
+    assert_eq!(
+        capture.libraries[&id(3)]
+            .compile_options
+            .preprocessor_macros
+            .len(),
+        2
+    );
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+
+    let mut bad_name = function_table_records();
+    for record in &mut bad_name {
+        if let md::Record::Library { library, .. } = record {
+            library.compile_options.preprocessor_macros[0].name = "bad name".to_owned();
+        }
+    }
+    let error = write_and_load("bad-name.lcap", bad_name);
+    assert!(
+        error.to_string().contains("invalid preprocessor macro"),
+        "{error}"
+    );
+
+    let mut duplicate = function_table_records();
+    for record in &mut duplicate {
+        if let md::Record::Library { library, .. } = record {
+            library.compile_options.preprocessor_macros[1].name = "FEATURE".to_owned();
+        }
+    }
+    let error = write_and_load("duplicate.lcap", duplicate);
+    assert!(error.to_string().contains("more than once"), "{error}");
+
+    let mut old_version = function_table_records();
+    for record in &mut old_version {
+        if let md::Record::Library { library, .. } = record {
+            library.compile_options.language_version = Some((1 << 16) | 10);
+        }
+    }
+    let error = write_and_load("old-version.lcap", old_version);
+    assert!(
+        error.to_string().contains("invalid language version"),
+        "{error}"
+    );
+
+    let mut missing_handle = function_table_records();
+    for record in &mut missing_handle {
+        if let md::Record::FunctionTableState {
+            state: md::FunctionTableState::Visible { functions },
+            ..
+        } = record
+        {
+            functions.insert(1, Some(id(99)));
+        }
+    }
+    let error = write_and_load("missing-handle.lcap", missing_handle);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut slot_overflow = function_table_records();
+    for record in &mut slot_overflow {
+        if let md::Record::FunctionTableState {
+            state: md::FunctionTableState::Visible { functions },
+            ..
+        } = record
+        {
+            functions.insert(2, None);
+        }
+    }
+    let error = write_and_load("slot-overflow.lcap", slot_overflow);
+    assert!(error.to_string().contains("beyond its 2 slots"), "{error}");
+
+    let mut wrong_kind = function_table_records();
+    for record in &mut wrong_kind {
+        if let md::Record::Commands { commands, .. } = record {
+            for command in commands {
+                if let md::Command::SetRenderVisibleFunctionTable { table, .. } = command {
+                    *table = Some(id(32));
+                }
+            }
+        }
+    }
+    let error = write_and_load("wrong-kind.lcap", wrong_kind);
+    assert!(error.to_string().contains("wrong kind"), "{error}");
 }

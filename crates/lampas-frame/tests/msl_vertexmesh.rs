@@ -27,7 +27,14 @@ fn msl_mirror_layout_decodes_positions() {
         vertex_base: 0,
         instance_base: 0,
     };
-    let instrumented = instrument_output(SOURCE, "vs", mapping, &[]).expect("instrumented");
+    let instrumented = instrument_output(
+        SOURCE,
+        "vs",
+        mapping,
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     let output = &instrumented.output;
     assert_eq!(output.stride, 32);
     let mut bytes = vec![0u8; output.stride as usize * 3];
@@ -79,7 +86,14 @@ fn msl_mirror_layout_maps_instances_and_vertex_base() {
         vertex_base: 4,
         instance_base: 0,
     };
-    let instrumented = instrument_output(SOURCE, "vs", mapping, &[]).expect("instrumented");
+    let instrumented = instrument_output(
+        SOURCE,
+        "vs",
+        mapping,
+        &[],
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("instrumented");
     let output = &instrumented.output;
     let mut bytes = vec![0u8; output.stride as usize * 4];
     for slot in 0..4u32 {

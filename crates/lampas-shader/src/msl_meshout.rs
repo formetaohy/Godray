@@ -5,8 +5,8 @@ use crate::error::{Error, Result};
 use crate::interface::{MeshBuiltIn, ScalarKind, ScalarType};
 use crate::meshout::{LeafKind, OutputLeaf};
 use crate::msl::{
-    Attribute, StructDef, StructField, TokenKind, choose_buffer_index, collect_structs,
-    find_function, lex, param_expression, param_has,
+    Attribute, CompileOptions, StructDef, StructField, TokenKind, choose_buffer_index,
+    collect_structs, find_function, lex, param_expression, param_has,
 };
 use crate::trace::TraceStage;
 use crate::vsout::{VertexMapping, VertexOutput, VertexSlot};
@@ -68,6 +68,7 @@ pub struct MeshExportInstrumented {
 pub fn instrument_vertex_export(
     source: &str,
     config: &MeshExportConfig,
+    options: &CompileOptions,
 ) -> Result<MeshExportInstrumented> {
     let instrumented = instrument_output(
         source,
@@ -78,6 +79,7 @@ pub fn instrument_vertex_export(
             instance_base: config.instance_base,
         },
         &config.reserved_buffers,
+        options,
     )?;
     Ok(MeshExportInstrumented {
         source: instrumented.source,
@@ -334,12 +336,15 @@ pub fn instrument_output(
     function: &str,
     mapping: VertexMapping,
     reserved_buffers: &[u32],
+    options: &CompileOptions,
 ) -> Result<InstrumentedOutput> {
     if mapping.span == 0 {
         return Err(Error::MslUnsupported(
             "vertex output capture requires a non-empty vertex span".to_owned(),
         ));
     }
+    let processed = super::msl::preprocess::preprocess(source, options)?;
+    let source = processed.as_ref();
     if source.contains("__lampas_meshout") {
         return Err(Error::MslUnsupported(
             "shader source already uses the lampas mesh output prefix".to_owned(),

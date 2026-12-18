@@ -41,7 +41,12 @@ fragment float4 shade(VertexOut in [[stage_in]], constant float4 &params [[buffe
     return float4(uv2, d, 1.0);
 }
 "#;
-    let result = instrument(source, &fragment_config()).unwrap();
+    let result = instrument(
+        source,
+        &fragment_config(),
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
     assert_eq!(result.buffer_index, 0);
     assert_eq!(result.capacity, 16);
     assert!(
@@ -148,6 +153,7 @@ vertex float4 vs(VIn in [[stage_in]], constant Params &p [[buffer(1)]]) {
             capacity: 8,
             reserved_buffers: vec![0, 1, 2],
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(result.buffer_index, 3);
@@ -212,6 +218,7 @@ vertex VertexOut vs(uint vid [[vertex_id]]) {
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     let points: Vec<(String, ScalarKind, u32)> = result
@@ -262,6 +269,7 @@ fragment float4 fs(Out in [[stage_in]]) {
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert!(fragment.source.contains("(in.pos).x >= 0.0f"));
@@ -291,6 +299,7 @@ fragment float4 fs(float4 p [[position]]) {
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert!(direct_fragment.source.contains("(p).x >= 2.0f"));
@@ -313,6 +322,7 @@ using namespace metal;
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(compute.buffer_index, 1);
@@ -335,6 +345,7 @@ kernel void cs(device float* out [[buffer(0)]]) {
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert!(
@@ -386,6 +397,7 @@ fragment float4 fs() {
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert!(result.source.contains(
@@ -429,7 +441,7 @@ fn rejects_invalid_inputs() {
         reserved_buffers: Vec::new(),
     };
     assert!(matches!(
-        instrument("", &base),
+        instrument("", &base, &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("no fragment entry function main")
     ));
     assert!(matches!(
@@ -438,7 +450,8 @@ fn rejects_invalid_inputs() {
             &TraceConfig {
                 capacity: 0,
                 ..base.clone()
-            }
+            },
+            &lampas_shader::msl::CompileOptions::default()
         ),
         Err(Error::TraceCapacity { capacity: 0, .. })
     ));
@@ -448,7 +461,8 @@ fn rejects_invalid_inputs() {
             &TraceConfig {
                 capacity: MAX_CAPACITY + 1,
                 ..base.clone()
-            }
+            },
+            &lampas_shader::msl::CompileOptions::default()
         ),
         Err(Error::TraceCapacity { .. })
     ));
@@ -462,22 +476,26 @@ fn rejects_invalid_inputs() {
                 },
                 ..base.clone()
             }
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("does not match")
     ));
     assert!(matches!(
         instrument(
             "vertex float4 main() { float x = 1.0; return float4(x); }",
             &base
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("vertex shader, not fragment")
     ));
     assert!(matches!(
-        instrument("fragment float4 main() { }", &base),
+        instrument("fragment float4 main() { }", &base, &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("no traceable scalar values")
     ));
-    let constant_return = instrument("fragment float4 main() { return float4(1.0); }", &base)
-        .expect("constant return is traced");
+    let constant_return = instrument(
+        "fragment float4 main() { return float4(1.0); }",
+        &base,
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .expect("constant return is traced");
     assert_eq!(constant_return.points.len(), 1);
     assert_eq!(constant_return.points[0].components, 4);
     assert!(
@@ -493,7 +511,7 @@ fn rejects_invalid_inputs() {
                 invocation: Invocation::Fragment { x: 0, y: 0 },
                 ..base.clone()
             }
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("ray-generation")
     ));
     assert!(matches!(
@@ -503,17 +521,21 @@ fn rejects_invalid_inputs() {
                 reserved_buffers: (0..=30).collect(),
                 ..base.clone()
             }
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("no free buffer binding index")
     ));
     assert!(matches!(
-        instrument("/* unterminated", &base),
+        instrument(
+            "/* unterminated",
+            &base,
+            &lampas_shader::msl::CompileOptions::default()
+        ),
         Err(Error::MslMalformed("unterminated block comment"))
     ));
     let conditional = instrument(
         "#if 0\nfragment float4 unused() { return float4(0.0); }\n#endif\nfragment float4 main() { float x = 1.0; return float4(x); }",
         &base,
-    )
+    &lampas_shader::msl::CompileOptions::default())
     .expect("preprocessor conditionals select the active shader");
     assert!(!conditional.source.contains("unused"));
     assert!(conditional.source.contains("fragment"));
@@ -528,22 +550,27 @@ fn rejects_invalid_inputs() {
                 capacity: 4,
                 reserved_buffers: vec![0, 2, 4, 6],
             }
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Ok(result) if result.buffer_index == 1
     ));
     let helper = "static inline float helper(float v [[buffer(5)]]) { return v; }\nfragment float4 main() { float x = 1.0; return float4(x); }";
-    let result = instrument(helper, &base);
+    let result = instrument(
+        helper,
+        &base,
+        &lampas_shader::msl::CompileOptions::default(),
+    );
     assert!(matches!(result, Ok(result) if result.buffer_index == 0));
     assert!(matches!(
         instrument(
             "static inline float helper() { return 1.0; }\nfragment float4 main() { float x = helper(); return float4(x); }",
             &base
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Ok(result) if result.points.len() == 2
     ));
     let void_params = instrument(
         "fragment float4 main(void) { float x = 1.0; return float4(x); }",
         &base,
+        &lampas_shader::msl::CompileOptions::default(),
     );
     assert!(matches!(
         void_params,
@@ -556,7 +583,7 @@ fn rejects_invalid_inputs() {
                 function: "other".to_owned(),
                 ..base
             }
-        ),
+        , &lampas_shader::msl::CompileOptions::default()),
         Err(Error::MslUnsupported(message)) if message.contains("no fragment entry function other")
     ));
 }
@@ -586,6 +613,7 @@ fragment float4 main() {
             capacity: 12,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     let texts: Vec<&str> = result
@@ -633,6 +661,7 @@ void object_main(device float* values [[buffer(1)]], uint3 gid [[thread_position
             capacity: 8,
             reserved_buffers: vec![0],
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(object.buffer_index, 2);
@@ -664,6 +693,7 @@ void mesh_main(device float* values [[buffer(0)]], Mesh output, uint3 gid [[thre
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(mesh.buffer_index, 1);
@@ -691,6 +721,7 @@ kernel void tile_main(device float* values [[buffer(0)]], uint2 gid [[thread_pos
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert_eq!(tile.buffer_index, 1);
@@ -717,6 +748,7 @@ fragment float4 tile_frag(device float* values [[buffer(0)]], uint2 position [[p
             capacity: 8,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert!(
@@ -736,6 +768,7 @@ fragment float4 tile_frag(device float* values [[buffer(0)]], uint2 position [[p
             capacity: 4,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     );
     assert!(matches!(
         mismatch,
@@ -770,9 +803,13 @@ vertex float4 vs(uint vid [[vertex_id]],
     return image.sample(filter, float2(0.0));
 }
 "#;
-    let reflection = lampas_shader::msl::reflection(source, "vs")
-        .unwrap()
-        .unwrap();
+    let reflection = lampas_shader::msl::reflection(
+        source,
+        "vs",
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(reflection.stage, ShaderStage::Vertex);
     assert_eq!(reflection.constant_buffers.len(), 1);
     let buffer = &reflection.constant_buffers[0];
@@ -834,9 +871,13 @@ vertex float4 vs(uint vid [[vertex_id]],
     );
     assert_eq!(reflection.bindings[3].register, 4);
     assert!(
-        lampas_shader::msl::reflection(source, "missing")
-            .unwrap()
-            .is_none()
+        lampas_shader::msl::reflection(
+            source,
+            "missing",
+            &lampas_shader::msl::CompileOptions::default()
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -861,9 +902,13 @@ fragment float4 shade(float4 pos [[position]], constant float4 &inactive [[buffe
     return float4(value);
 }
 "#;
-    let reflection = lampas_shader::msl::reflection(source, "shade")
-        .unwrap()
-        .unwrap();
+    let reflection = lampas_shader::msl::reflection(
+        source,
+        "shade",
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(reflection.bindings.len(), 1);
     assert_eq!(reflection.bindings[0].name, "active");
     assert_eq!(reflection.bindings[0].kind, BindingKind::UniformBuffer);
@@ -877,6 +922,7 @@ fragment float4 shade(float4 pos [[position]], constant float4 &inactive [[buffe
             capacity: 16,
             reserved_buffers: Vec::new(),
         },
+        &lampas_shader::msl::CompileOptions::default(),
     )
     .unwrap();
     assert!(!instrumented.points.is_empty());
