@@ -311,6 +311,7 @@ struct LiveResource {
     id: ObjectId,
     desc: md::ResourceDesc,
     inner: usize,
+    device_inner: usize,
     gpu_base: u64,
     states: Vec<u32>,
     layouts: Vec<Option<u32>>,
@@ -340,6 +341,7 @@ struct LiveQueryHeap {
     id: ObjectId,
     desc: md::QueryHeapDesc,
     heap: ID3D12QueryHeap,
+    device_inner: usize,
 }
 
 struct LiveMetaCommand {
@@ -411,6 +413,10 @@ struct Settings {
 struct State {
     settings: Settings,
     device_inner: usize,
+    devices: BTreeMap<usize, u64>,
+    device_record_index: Option<usize>,
+    device_record_luid: u64,
+    presenting_device_inner: usize,
     next_id: u32,
     frames: u32,
     frame_submissions: u32,
@@ -437,7 +443,7 @@ struct State {
     dump_file: md::DumpFileConfig,
     shared_handles: BTreeMap<usize, SharedHandleTarget>,
     shared_names: BTreeMap<Vec<u16>, SharedHandleTarget>,
-    internal: Option<Internal>,
+    internal: BTreeMap<usize, Internal>,
     active: Option<ActiveFrame>,
     active_events: u32,
     stacks: BTreeMap<CallStack, u32>,
@@ -544,6 +550,26 @@ fn state() -> MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn note_presenting_device(guard: &mut State, device_inner: usize) {
+    if device_inner == 0 {
+        return;
+    }
+    guard.presenting_device_inner = device_inner;
+    let Some(&luid) = guard.devices.get(&device_inner) else {
+        return;
+    };
+    if luid == guard.device_record_luid {
+        return;
+    }
+    let Some(index) = guard.device_record_index else {
+        return;
+    };
+    if let Some(md::Record::Device(info)) = guard.records.get_mut(index) {
+        info.adapter_luid = luid;
+        guard.device_record_luid = luid;
+    }
+}
+
 fn failure_message(message: &str) {
     eprintln!("w {message}");
     let path = FAILURE_PATH
@@ -602,6 +628,10 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
     let initial = State {
         settings,
         device_inner: 0,
+        devices: BTreeMap::new(),
+        device_record_index: None,
+        device_record_luid: 0,
+        presenting_device_inner: 0,
         next_id: 1,
         frames: 0,
         frame_submissions: 0,
@@ -631,7 +661,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         },
         shared_handles: BTreeMap::new(),
         shared_names: BTreeMap::new(),
-        internal: None,
+        internal: BTreeMap::new(),
         active: None,
         active_events: 0,
         stacks: BTreeMap::new(),
@@ -1173,50 +1203,55 @@ unsafe extern "system" fn get_debug_interface_hook(
 }
 
 unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*mut c_void> {
-    let mut guard = state();
-    if guard.device_inner != 0 {
-        drop(guard);
-        unsafe { crate::windows::d3d11::register_foreign_device(inner) };
-        let mut guard = state();
-        if !guard.finished
-            && guard
-                .fault_keys
-                .insert(("secondary Direct3D 12 device".to_owned(), 0))
-        {
-            guard.records.push(md::Record::Warning(
-                "Direct3D 12 device 2 was created after the captured device; its resources and commands are passed through unrecorded".to_owned(),
-            ));
-        }
-        return None;
-    }
-    guard.device_inner = inner as usize;
     let mut luid = windows::Win32::Foundation::LUID::default();
     let vtable = unsafe { device_vtable(inner) };
     unsafe { (vtable.GetAdapterLuid)(inner, &mut luid) };
     let adapter_luid = (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart);
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    guard.records.push(md::Record::CaptureInfo(md::CaptureInfo {
-        tool_version: lampas_core::VERSION.to_owned(),
-        feature_level: level.0 as u32,
-        executable: std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default(),
-        started_unix_seconds: started,
-        process_id: std::process::id(),
-    }));
-    guard.records.push(md::Record::CaptureEnvironment(
-        lampas_core::CaptureEnvironment::current(),
-    ));
-    guard.records.push(md::Record::Device(md::DeviceInfo {
-        name: "Direct3D 12 adapter".to_owned(),
-        adapter_luid,
-    }));
-    if let Some(runtime) = crate::windows::runtime::current_runtime() {
-        guard.records.push(md::Record::Runtime(runtime));
+    let mut guard = state();
+    if guard.finished {
+        return None;
     }
+    if guard.device_inner == 0 {
+        guard.device_inner = inner as usize;
+        guard.device_record_luid = adapter_luid;
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        guard.records.push(md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: lampas_core::VERSION.to_owned(),
+            feature_level: level.0 as u32,
+            executable: std::env::current_exe()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            started_unix_seconds: started,
+            process_id: std::process::id(),
+        }));
+        guard.records.push(md::Record::CaptureEnvironment(
+            lampas_core::CaptureEnvironment::current(),
+        ));
+        guard.device_record_index = Some(guard.records.len());
+        guard.records.push(md::Record::Device(md::DeviceInfo {
+            name: "Direct3D 12 adapter".to_owned(),
+            adapter_luid,
+        }));
+        if let Some(runtime) = crate::windows::runtime::current_runtime() {
+            guard.records.push(md::Record::Runtime(runtime));
+        }
+    } else if !guard.devices.contains_key(&(inner as usize))
+        && guard
+            .devices
+            .values()
+            .any(|existing| *existing != adapter_luid)
+        && guard
+            .fault_keys
+            .insert(("multiple Direct3D 12 adapters".to_owned(), 0))
+    {
+        guard.records.push(md::Record::Warning(
+            "Direct3D 12 devices were created on different adapters; replay recreates all devices on the presenting device's adapter".to_owned(),
+        ));
+    }
+    guard.devices.insert(inner as usize, adapter_luid);
     drop(guard);
     let slots = agility::DEVICE_SLOTS;
     let mut table = (0..slots).map(blocker).collect::<Vec<_>>();
@@ -1816,7 +1851,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.query_types.clear();
     guard.heaps.clear();
     guard.dxgi.swapchains.clear();
-    guard.internal = None;
+    guard.internal.clear();
 }
 
 fn record_dred_fault(inner: *mut c_void, operation: &str, reason: i32) {
@@ -1890,7 +1925,11 @@ pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Opt
     let (inner, frame) = {
         let guard = state();
         (
-            guard.device_inner as *mut c_void,
+            if guard.presenting_device_inner != 0 {
+                guard.presenting_device_inner
+            } else {
+                guard.device_inner
+            } as *mut c_void,
             frame.or_else(|| {
                 guard
                     .active
@@ -6223,6 +6262,7 @@ unsafe extern "system" fn device15_create_query_heap1(
             id: object,
             desc: model_desc,
             heap: owned,
+            device_inner: wrapper.inner as usize,
         },
     );
     let slots = std::mem::size_of::<ID3D12QueryHeap_Vtbl>() / 8;
@@ -6859,6 +6899,19 @@ unsafe extern "system" fn device_create_committed_resource(
     result
 }
 
+unsafe fn resource_device_inner(guard: &State, raw: *mut c_void) -> usize {
+    if let Some(child_raw) = unsafe { raw_query_interface_object(raw, &ID3D12DeviceChild::IID) } {
+        let child = unsafe { ID3D12DeviceChild::from_raw(child_raw) };
+        let mut parent: Option<ID3D12Device> = None;
+        if unsafe { child.GetDevice(&mut parent) }.is_ok()
+            && let Some(parent) = parent
+        {
+            return Interface::as_raw(&parent) as usize;
+        }
+    }
+    guard.device_inner
+}
+
 unsafe fn register_resource(
     guard: &mut State,
     raw: *mut c_void,
@@ -6870,6 +6923,7 @@ unsafe fn register_resource(
     let id = guard.next_id;
     guard.next_id += 1;
     let object = ObjectId::from_raw(id);
+    let device_inner = unsafe { resource_device_inner(guard, raw) };
     let gpu_base = if model_desc.is_buffer() {
         let resource = unsafe { ManuallyDrop::new(ID3D12Resource::from_raw(raw)) };
         unsafe { resource.GetGPUVirtualAddress() }
@@ -6929,6 +6983,7 @@ unsafe fn register_resource(
             id: object,
             desc: model_desc.clone(),
             inner: raw as usize,
+            device_inner,
             gpu_base,
             states: states.clone(),
             layouts: layouts.clone(),
@@ -6947,6 +7002,7 @@ unsafe fn register_resource(
             id,
             inner: raw as usize,
             desc: model_desc,
+            device_inner,
             states,
             layouts,
             protected,
@@ -8581,6 +8637,7 @@ unsafe extern "system" fn device_create_query_heap(
             id: object,
             desc: model_desc,
             heap: owned,
+            device_inner: wrapper.inner as usize,
         },
     );
     let slots = std::mem::size_of::<ID3D12QueryHeap_Vtbl>() / 8;
@@ -13693,16 +13750,19 @@ struct LiveSnapshot {
     id: u32,
     inner: usize,
     desc: md::ResourceDesc,
+    device_inner: usize,
     states: Vec<u32>,
     layouts: Vec<Option<u32>>,
     protected: bool,
     _owned: ID3D12Resource,
 }
 
+#[derive(Clone)]
 struct ReadRequest {
     id: u32,
     inner: usize,
     desc: md::ResourceDesc,
+    device_inner: usize,
     states: Vec<u32>,
     layouts: Vec<Option<u32>>,
     protected: bool,
@@ -13714,6 +13774,7 @@ impl ReadRequest {
             id: snapshot.id,
             inner: snapshot.inner,
             desc: snapshot.desc.clone(),
+            device_inner: snapshot.device_inner,
             states: snapshot.states.clone(),
             layouts: snapshot.layouts.clone(),
             protected: snapshot.protected,
@@ -13878,12 +13939,10 @@ fn compact_records(guard: &mut State) {
 }
 
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
-    ensure_internal(guard)?;
+    ensure_internal(guard, guard.device_inner)?;
     wait_all_queues_idle(guard)?;
     flush_mapped_buffers(guard);
     compact_records(guard);
-    let device_raw = guard.device_inner as *mut c_void;
-    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
     let live: Vec<LiveSnapshot> = guard
         .resources
         .values()
@@ -13894,6 +13953,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
                 id: resource.id.raw(),
                 inner: resource.inner,
                 desc: resource.desc.clone(),
+                device_inner: resource.device_inner,
                 states: resource.states.clone(),
                 layouts: resource.layouts.clone(),
                 protected: resource.protected,
@@ -13902,7 +13962,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         })
         .collect();
     let start_requests: Vec<ReadRequest> = live.iter().map(ReadRequest::new).collect();
-    let start = read_live(&device, guard, &start_requests)?;
+    let start = read_live(guard, &start_requests)?;
     let states: BTreeMap<u32, Vec<u32>> = live
         .iter()
         .map(|resource| (resource.id, resource.states.clone()))
@@ -14006,8 +14066,6 @@ fn finish_frame(
         ..
     } = active;
     wait_all_queues_idle(guard)?;
-    let device_raw = guard.device_inner as *mut c_void;
-    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
     let end_requests: Vec<ReadRequest> = live
         .iter()
         .map(|resource| {
@@ -14021,7 +14079,7 @@ fn finish_frame(
             request
         })
         .collect();
-    let mut end = read_live(&device, guard, &end_requests)?;
+    let mut end = read_live(guard, &end_requests)?;
     let query_results = capture_query_results(guard)?;
     if let Some(present) = present {
         guard.records.push(md::Record::Present { frame, present });
@@ -14090,11 +14148,11 @@ fn query_counters(query_type: u32) -> u32 {
     }
 }
 
-fn ensure_internal(guard: &mut State) -> Result<(), String> {
-    if guard.internal.is_some() {
+fn ensure_internal(guard: &mut State, device_inner: usize) -> Result<(), String> {
+    if guard.internal.contains_key(&device_inner) {
         return Ok(());
     }
-    let device_raw = guard.device_inner as *mut c_void;
+    let device_raw = device_inner as *mut c_void;
     let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
     let queue: ID3D12CommandQueue = unsafe {
         device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -14125,15 +14183,18 @@ fn ensure_internal(guard: &mut State) -> Result<(), String> {
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|error| format!("CreateFence failed: {error}"))?;
     let multisampler = Multisampler::create(&device)?;
-    guard.internal = Some(Internal {
-        allocator,
-        list,
-        queue,
-        fence,
-        event: Event::new()?,
-        value: 0,
-        multisampler,
-    });
+    guard.internal.insert(
+        device_inner,
+        Internal {
+            allocator,
+            list,
+            queue,
+            fence,
+            event: Event::new()?,
+            value: 0,
+            multisampler,
+        },
+    );
     Ok(())
 }
 
@@ -14162,17 +14223,18 @@ fn wait_internal_idle(internal: &mut Internal) -> Result<(), String> {
     Ok(())
 }
 
+fn capture_query_event(guard: &mut State) -> Result<HANDLE, String> {
+    let device_inner = guard.device_inner;
+    ensure_internal(guard, device_inner)?;
+    let internal = guard
+        .internal
+        .get(&device_inner)
+        .ok_or_else(|| "internal capture state is missing".to_owned())?;
+    Ok(HANDLE(internal.event.0 as *mut c_void))
+}
+
 fn wait_all_queues_idle(guard: &mut State) -> Result<(), String> {
-    if guard.internal.is_none() {
-        ensure_internal(guard)?;
-    }
-    let event = {
-        let internal = guard
-            .internal
-            .as_ref()
-            .ok_or_else(|| "internal capture state is missing".to_owned())?;
-        HANDLE(internal.event.0 as *mut c_void)
-    };
+    let event = capture_query_event(guard)?;
     for queue in guard.queues.values_mut() {
         queue.wait_value += 1;
         let value = queue.wait_value;
@@ -14188,8 +14250,14 @@ fn wait_all_queues_idle(guard: &mut State) -> Result<(), String> {
 }
 
 fn capture_query_results(guard: &mut State) -> Result<Vec<md::QueryResult>, String> {
-    let device_raw = guard.device_inner as *mut c_void;
-    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_raw)) };
+    struct HeapJob {
+        heap_id: ObjectId,
+        query_type: u32,
+        counters: u32,
+        count: u32,
+        heap: ID3D12QueryHeap,
+        device_inner: usize,
+    }
     struct Job {
         heap_id: ObjectId,
         query_type: u32,
@@ -14198,7 +14266,7 @@ fn capture_query_results(guard: &mut State) -> Result<Vec<md::QueryResult>, Stri
         heap: ID3D12QueryHeap,
         readback: ID3D12Resource,
     }
-    let mut jobs = Vec::new();
+    let mut heap_jobs = Vec::new();
     for live in guard.query_heaps.values() {
         let Some(&query_type) = guard.query_types.get(&live.id.raw()) else {
             continue;
@@ -14207,75 +14275,91 @@ fn capture_query_results(guard: &mut State) -> Result<Vec<md::QueryResult>, Stri
         if live.desc.count == 0 || counters == 0 {
             continue;
         }
-        let total = u64::from(live.desc.count) * u64::from(counters) * 8;
+        unsafe { raw_add_ref(Interface::as_raw(&live.heap)) };
+        let heap = unsafe { ID3D12QueryHeap::from_raw(Interface::as_raw(&live.heap)) };
+        heap_jobs.push(HeapJob {
+            heap_id: live.id,
+            query_type,
+            counters,
+            count: live.desc.count,
+            heap,
+            device_inner: live.device_inner,
+        });
+    }
+    if heap_jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::with_capacity(heap_jobs.len());
+    let mut grouped: BTreeMap<usize, Vec<Job>> = BTreeMap::new();
+    for job in heap_jobs {
+        ensure_internal(guard, job.device_inner)?;
+        let device =
+            unsafe { ManuallyDrop::new(ID3D12Device::from_raw(job.device_inner as *mut c_void)) };
+        let total = u64::from(job.count) * u64::from(job.counters) * 8;
         let readback = create_buffer(
             &device,
             md::HeapType::Readback,
             total,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
-        unsafe { raw_add_ref(Interface::as_raw(&live.heap)) };
-        let heap = unsafe { ID3D12QueryHeap::from_raw(Interface::as_raw(&live.heap)) };
-        jobs.push(Job {
-            heap_id: live.id,
-            query_type,
-            counters,
-            count: live.desc.count,
-            heap,
+        grouped.entry(job.device_inner).or_default().push(Job {
+            heap_id: job.heap_id,
+            query_type: job.query_type,
+            counters: job.counters,
+            count: job.count,
+            heap: job.heap,
             readback,
         });
     }
-    if jobs.is_empty() {
-        return Ok(Vec::new());
-    }
-    {
-        let internal = guard
-            .internal
-            .as_mut()
-            .ok_or_else(|| "internal capture state is missing".to_owned())?;
-        unsafe { internal.allocator.Reset() }
-            .map_err(|error| format!("Reset allocator failed: {error}"))?;
-        unsafe {
-            internal
-                .list
-                .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
-        }
-        .map_err(|error| format!("Reset list failed: {error}"))?;
-        for job in &jobs {
+    for (device_inner, jobs) in grouped {
+        {
+            let internal = guard
+                .internal
+                .get_mut(&device_inner)
+                .ok_or_else(|| "internal capture state is missing".to_owned())?;
+            unsafe { internal.allocator.Reset() }
+                .map_err(|error| format!("Reset allocator failed: {error}"))?;
             unsafe {
-                internal.list.ResolveQueryData(
-                    &job.heap,
-                    D3D12_QUERY_TYPE(job.query_type as i32),
-                    0,
-                    job.count,
-                    &job.readback,
-                    0,
-                )
-            };
+                internal
+                    .list
+                    .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
+            }
+            .map_err(|error| format!("Reset list failed: {error}"))?;
+            for job in &jobs {
+                unsafe {
+                    internal.list.ResolveQueryData(
+                        &job.heap,
+                        D3D12_QUERY_TYPE(job.query_type as i32),
+                        0,
+                        job.count,
+                        &job.readback,
+                        0,
+                    )
+                };
+            }
+            unsafe { internal.list.Close() }
+                .map_err(|error| format!("Close internal query list failed: {error}"))?;
+            let list_raw = Interface::as_raw(&internal.list);
+            let queue_raw = Interface::as_raw(&internal.queue);
+            unsafe { execute_queue(queue_raw, &[list_raw]) };
+            wait_internal_idle(internal)?;
         }
-        unsafe { internal.list.Close() }
-            .map_err(|error| format!("Close internal query list failed: {error}"))?;
-        let list_raw = Interface::as_raw(&internal.list);
-        let queue_raw = Interface::as_raw(&internal.queue);
-        unsafe { execute_queue(queue_raw, &[list_raw]) };
-        wait_internal_idle(internal)?;
-    }
-    let mut results = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        let size = u64::from(job.count) * u64::from(job.counters) * 8;
-        let bytes = unsafe { map_read(Interface::as_raw(&job.readback), size)? };
-        let values = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|chunk| u64::from_le_bytes(*chunk))
-            .collect();
-        results.push(md::QueryResult {
-            heap: job.heap_id,
-            query_type: job.query_type,
-            counters: job.counters,
-            values,
-        });
+        for job in jobs {
+            let size = u64::from(job.count) * u64::from(job.counters) * 8;
+            let bytes = unsafe { map_read(Interface::as_raw(&job.readback), size)? };
+            let values = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| u64::from_le_bytes(*chunk))
+                .collect();
+            results.push(md::QueryResult {
+                heap: job.heap_id,
+                query_type: job.query_type,
+                counters: job.counters,
+                values,
+            });
+        }
     }
     Ok(results)
 }
@@ -14501,10 +14585,30 @@ fn record_request_restore(
 }
 
 fn read_live(
-    device: &ID3D12Device,
     guard: &mut State,
     requests: &[ReadRequest],
 ) -> Result<BTreeMap<u32, Vec<u8>>, String> {
+    let mut results = BTreeMap::new();
+    let mut grouped: BTreeMap<usize, Vec<ReadRequest>> = BTreeMap::new();
+    for request in requests {
+        grouped
+            .entry(request.device_inner)
+            .or_default()
+            .push(request.clone());
+    }
+    for (device_inner, requests) in grouped {
+        results.extend(read_live_device(guard, device_inner, &requests)?);
+    }
+    Ok(results)
+}
+
+fn read_live_device(
+    guard: &mut State,
+    device_inner: usize,
+    requests: &[ReadRequest],
+) -> Result<BTreeMap<u32, Vec<u8>>, String> {
+    ensure_internal(guard, device_inner)?;
+    let device = unsafe { ManuallyDrop::new(ID3D12Device::from_raw(device_inner as *mut c_void)) };
     let mut results = BTreeMap::new();
     enum Pending {
         Buffer {
@@ -14552,7 +14656,7 @@ fn read_live(
                 continue;
             }
             let readback = create_buffer(
-                device,
+                &device,
                 md::HeapType::Readback,
                 size,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -14566,15 +14670,15 @@ fn read_live(
         } else if request.desc.sample_count() > 1 {
             let plan = multisample::plan(&request.desc)?;
             let total = plan.layout.total_bytes;
-            let temp = multisample::create_shader_readable_temp(device, &request.desc)?;
+            let temp = multisample::create_shader_readable_temp(&device, &request.desc)?;
             let source_raw = match &temp {
                 Some(resource) => Interface::as_raw(resource),
                 None => request.inner as *mut c_void,
             };
-            let srvs = multisample::create_extract_srvs(device, source_raw, &plan)?;
-            let output = multisample::create_uav_buffer(device, total)?;
+            let srvs = multisample::create_extract_srvs(&device, source_raw, &plan)?;
+            let output = multisample::create_uav_buffer(&device, total)?;
             let readback = create_buffer(
-                device,
+                &device,
                 md::HeapType::Readback,
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -14589,9 +14693,9 @@ fn read_live(
             });
             needs_list = true;
         } else {
-            let (layouts, total) = texture_layouts(device, &request.desc)?;
+            let (layouts, total) = texture_layouts(&device, &request.desc)?;
             let readback = create_buffer(
-                device,
+                &device,
                 md::HeapType::Readback,
                 total,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -14609,7 +14713,7 @@ fn read_live(
     if needs_list {
         let internal = guard
             .internal
-            .as_mut()
+            .get_mut(&device_inner)
             .ok_or_else(|| "internal capture state is missing".to_owned())?;
         let list_raw;
         {
@@ -14754,7 +14858,7 @@ fn read_live(
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
                     );
                     unsafe { list_barrier(list_raw, &to_uav) };
-                    multisampler.record_extract(device, list, plan, srvs, output_va)?;
+                    multisampler.record_extract(&device, list, plan, srvs, output_va)?;
                     let barrier = multisample::uav_barrier(output_raw);
                     unsafe { list_barrier(list_raw, &barrier) };
                     let to_copy = transition_barrier(

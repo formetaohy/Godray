@@ -38,6 +38,7 @@ pub(super) struct LiveSwapchain {
     pub(super) buffer_count: u32,
     pub(super) next_index: u32,
     pub(super) buffers: BTreeMap<u32, u32>,
+    pub(super) device_inner: usize,
 }
 
 pub(super) fn factory_candidates() -> Vec<GUID> {
@@ -410,6 +411,7 @@ unsafe fn wrap_swapchain_locked(
     guard: &mut State,
     raw: *mut c_void,
     desc: md::SwapchainDesc,
+    device_inner: usize,
 ) -> *mut c_void {
     let id = guard.next_id;
     guard.next_id += 1;
@@ -425,6 +427,7 @@ unsafe fn wrap_swapchain_locked(
             buffer_count: desc.buffer_count.max(1),
             next_index: 0,
             buffers: BTreeMap::new(),
+            device_inner,
         },
     );
     guard.mode = super::FrameMode::Present;
@@ -437,6 +440,7 @@ unsafe fn finish_swapchain(
     output: *mut *mut c_void,
     desc: md::SwapchainDesc,
     owner: crate::windows::d3d11::DeviceOwner,
+    device_inner: usize,
 ) -> HRESULT {
     if result.0 < 0 || output.is_null() {
         return result;
@@ -459,7 +463,7 @@ unsafe fn finish_swapchain(
         if guard.finished {
             Some(unsafe { wrap_object(raw, Kind::Swapchain, 0, swapchain_table()) })
         } else {
-            Some(unsafe { wrap_swapchain_locked(&mut guard, raw, desc) })
+            Some(unsafe { wrap_swapchain_locked(&mut guard, raw, desc, device_inner) })
         }
     };
     if let Some(wrapped) = wrapped {
@@ -497,13 +501,14 @@ unsafe extern "system" fn factory_create_swap_chain(
     let wrapper = unsafe { wrapper_from(this) };
     let owner = unsafe { swapchain_owner(device) };
     let device = unwrap_object_pointer(device);
+    let device_inner = device as usize;
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory_Vtbl) };
     let result = unsafe { (vtable.CreateSwapChain)(wrapper.inner, device, desc, output) };
     if result.0 < 0 || output.is_null() || desc.is_null() {
         return result;
     }
     let model = desc_from_swap_chain(unsafe { &*desc });
-    unsafe { finish_swapchain(result, output, model, owner) }
+    unsafe { finish_swapchain(result, output, model, owner, device_inner) }
 }
 
 unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
@@ -518,6 +523,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
     let wrapper = unsafe { wrapper_from(this) };
     let owner = unsafe { swapchain_owner(device) };
     let device = unwrap_object_pointer(device);
+    let device_inner = device as usize;
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory2_Vtbl) };
     let result = unsafe {
         (vtable.CreateSwapChainForHwnd)(
@@ -534,7 +540,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_hwnd(
         return result;
     }
     let model = desc_from_swap_chain1(unsafe { &*desc });
-    unsafe { finish_swapchain(result, output, model, owner) }
+    unsafe { finish_swapchain(result, output, model, owner, device_inner) }
 }
 
 unsafe extern "system" fn factory_create_swap_chain_for_composition(
@@ -547,6 +553,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_composition(
     let wrapper = unsafe { wrapper_from(this) };
     let owner = unsafe { swapchain_owner(device) };
     let device = unwrap_object_pointer(device);
+    let device_inner = device as usize;
     let vtable = unsafe { &**(wrapper.inner as *const *const IDXGIFactory2_Vtbl) };
     let result = unsafe {
         (vtable.CreateSwapChainForComposition)(wrapper.inner, device, desc, restrict, output)
@@ -555,7 +562,7 @@ unsafe extern "system" fn factory_create_swap_chain_for_composition(
         return result;
     }
     let model = desc_from_swap_chain1(unsafe { &*desc });
-    unsafe { finish_swapchain(result, output, model, owner) }
+    unsafe { finish_swapchain(result, output, model, owner, device_inner) }
 }
 
 unsafe fn query_resource(raw: *mut c_void) -> Result<ID3D12Resource, String> {
@@ -738,6 +745,12 @@ unsafe fn perform_present(
             drop(guard);
             return original();
         }
+        let device_inner = guard
+            .dxgi
+            .swapchains
+            .get(&wrapper.object_id)
+            .map_or(guard.device_inner, |swapchain| swapchain.device_inner);
+        super::note_presenting_device(&mut guard, device_inner);
         super::poll_live_trigger(&mut guard);
         let frame = guard.frames + 1;
         if frame >= guard.settings.first && frame <= guard.settings.last {

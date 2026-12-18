@@ -543,6 +543,24 @@ fn real_stripped_shader_infers_matrix_orientation_and_unused_columns() {
     }
 }
 
+const FLOW_CODE: &[u8] = include_bytes!("fixtures/dxbc_flow_probe.cso");
+const FLOW_PDB: &[u8] = include_bytes!("fixtures/dxbc_flow_probe.pdb");
+
+#[test]
+fn real_stripped_loops_branches_and_partial_matrix_match_declared_layout() {
+    let inferred = reflection(FLOW_CODE).unwrap().expect("inferred reflection");
+    let declared = reflection_with_pdb(FLOW_CODE, ShaderStage::Fragment, FLOW_PDB)
+        .unwrap()
+        .expect("declared reflection");
+    let inferred = inferred.constant_buffers[0].layout.members();
+    let declared = declared.constant_buffers[0].layout.members();
+    assert_eq!(inferred.len(), declared.len());
+    for (member, expected) in inferred.iter().zip(declared) {
+        assert_eq!(member.offset, expected.offset, "{}", expected.name);
+        assert_eq!(member.ty, expected.ty, "{}", expected.name);
+    }
+}
+
 #[test]
 fn real_stripped_branch_merges_temp_types_across_paths() {
     let inferred = reflection(BRANCH_CODE)

@@ -1760,6 +1760,23 @@ fn standard_swizzle_requires_fallback(
     standard_swizzle && !device_supports_swizzle && !cross_adapter_placed
 }
 
+fn apply_standard_swizzle_fallback(desc: &mut md::ResourceDesc) -> bool {
+    let md::ResourceKind::Texture(texture) = &mut desc.kind else {
+        return false;
+    };
+    texture.layout = 0;
+    let reference_only = desc.flags
+        & (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+            | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0) as u32
+        != 0;
+    let deny_shader_resource = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32;
+    if reference_only && desc.flags & deny_shader_resource == 0 {
+        desc.flags |= deny_shader_resource;
+        return true;
+    }
+    false
+}
+
 fn create_resource(
     state: &ReplayState,
     desc: &md::ResourceDesc,
@@ -1790,12 +1807,16 @@ fn create_resource(
         standard_swizzle_supported(&state.device),
         cross_adapter_placed,
     ) {
-        push_warning(
-            warnings,
-            "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly",
-        );
-        if let md::ResourceKind::Texture(texture) = &mut effective.kind {
-            texture.layout = 0;
+        if apply_standard_swizzle_fallback(&mut effective) {
+            push_warning(
+                warnings,
+                "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and video reference-only resources gained DENY_SHADER_RESOURCE",
+            );
+        } else {
+            push_warning(
+                warnings,
+                "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly",
+            );
         }
     }
     let guid_layout = matches!(
@@ -9740,8 +9761,15 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
 
 #[cfg(test)]
 mod tests {
-    use super::{Relocation, lookup_address, standard_swizzle_requires_fallback};
+    use super::{
+        Relocation, apply_standard_swizzle_fallback, lookup_address,
+        standard_swizzle_requires_fallback,
+    };
     use lampas_model::direct3d as md;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
+        D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY,
+    };
 
     fn swizzle_desc(layout: u32) -> md::ResourceDesc {
         md::ResourceDesc {
@@ -9781,6 +9809,33 @@ mod tests {
         assert!(!standard_swizzle_requires_fallback(&swizzle, false, true));
         let unknown = swizzle_desc(0);
         assert!(!standard_swizzle_requires_fallback(&unknown, false, false));
+    }
+
+    #[test]
+    fn standard_swizzle_fallback_denies_shader_resource_for_video_references() {
+        let deny = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32;
+        for reference in [
+            D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0 as u32,
+            D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0 as u32,
+        ] {
+            let mut desc = swizzle_desc(md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
+            desc.flags = reference;
+            assert!(apply_standard_swizzle_fallback(&mut desc));
+            let md::ResourceKind::Texture(texture) = &desc.kind else {
+                panic!("texture desc");
+            };
+            assert_eq!(texture.layout, 0);
+            assert_eq!(desc.flags, reference | deny);
+            assert!(!apply_standard_swizzle_fallback(&mut desc));
+            assert_eq!(desc.flags, reference | deny);
+        }
+        let mut plain = swizzle_desc(md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
+        assert!(!apply_standard_swizzle_fallback(&mut plain));
+        let md::ResourceKind::Texture(texture) = &plain.kind else {
+            panic!("texture desc");
+        };
+        assert_eq!(texture.layout, 0);
+        assert_eq!(plain.flags, 0);
     }
 
     #[test]

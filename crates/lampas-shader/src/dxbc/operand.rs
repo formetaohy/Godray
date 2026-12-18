@@ -13,6 +13,8 @@ pub(super) struct Operand {
     pub relative: bool,
     pub index: Vec<Option<u32>>,
     pub immediate: Option<u32>,
+    pub immediate_count: u8,
+    pub immediates: [u32; 4],
     pub relative_operand: Option<Box<Operand>>,
 }
 
@@ -113,6 +115,8 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
         index.push(immediate);
     }
     let mut immediate = None;
+    let mut immediate_count = 0u8;
+    let mut immediates = [0u32; 4];
     if register_type == OPERAND_TYPE_IMMEDIATE32 || register_type == OPERAND_TYPE_IMMEDIATE64 {
         let components = match num_components {
             0 => 0usize,
@@ -131,6 +135,21 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
         };
         if words > 0 {
             immediate = tokens.get(cursor).filter(|_| cursor < end).copied();
+            for (index, slot) in immediates.iter_mut().take(components.min(4)).enumerate() {
+                let offset = cursor
+                    + index
+                        * if register_type == OPERAND_TYPE_IMMEDIATE64 {
+                            2
+                        } else {
+                            1
+                        };
+                if offset < end
+                    && let Some(&value) = tokens.get(offset)
+                {
+                    *slot = value;
+                }
+            }
+            immediate_count = components.min(4) as u8;
         }
         cursor = cursor
             .checked_add(words)
@@ -149,6 +168,8 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
         relative,
         index,
         immediate,
+        immediate_count,
+        immediates,
         relative_operand,
     })
 }
