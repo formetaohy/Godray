@@ -18,16 +18,6 @@ struct PendingResolve {
     events: Vec<u32>,
 }
 
-pub(super) fn query_counters(query_type: u32) -> u32 {
-    match query_type {
-        3 => 11,
-        10 => 14,
-        4..=7 => 2,
-        8 => 4,
-        _ => 1,
-    }
-}
-
 fn bytes_per_query(counters: u32) -> Option<usize> {
     usize::try_from(counters).ok()?.checked_mul(8)
 }
@@ -84,7 +74,7 @@ impl QueryCapture {
         query_count: u32,
         resolve_event: u32,
     ) {
-        let counters = query_counters(query_type);
+        let counters = md::query::counters(query_type);
         if query_count == 0 || counters == 0 {
             return;
         }
@@ -180,7 +170,7 @@ impl QueryCapture {
         bytes: &[u8],
         fallback_event: u32,
     ) {
-        let counters = query_counters(query_type);
+        let counters = md::query::counters(query_type);
         if query_count == 0 || counters == 0 {
             return;
         }
@@ -317,7 +307,7 @@ pub(super) fn capture_query_heaps(
         let Some(&query_type) = guard.query_types.get(&live.id.raw()) else {
             continue;
         };
-        let counters = query_counters(query_type);
+        let counters = md::query::counters(query_type);
         if live.desc.count == 0 || counters == 0 {
             continue;
         }

@@ -1,3 +1,4 @@
+pub mod counts;
 pub mod meshshading;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -540,7 +541,7 @@ pub(crate) fn parse_type(
     Some((value, index + 1))
 }
 
-fn normalize_statement(source: &str, start: usize, end: usize) -> String {
+pub(crate) fn normalize_statement(source: &str, start: usize, end: usize) -> String {
     let bytes = source.as_bytes();
     let mut out = String::new();
     let mut index = start;

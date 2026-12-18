@@ -8391,6 +8391,100 @@ fn replay_geometry(
     }
 }
 
+fn timestamp_query_ranges(frame_entry: &Frame) -> BTreeMap<ObjectId, Vec<(usize, usize)>> {
+    let mut ranges: BTreeMap<ObjectId, Vec<(usize, usize)>> = BTreeMap::new();
+    for command in frame_entry.commands() {
+        let (query_type, query_count, destination, destination_offset) = match command {
+            md::Command::ResolveQueryData {
+                query_type,
+                query_count,
+                destination,
+                destination_offset,
+                ..
+            }
+            | md::Command::ResolveQueryDataAsync {
+                query_type,
+                query_count,
+                destination,
+                destination_offset,
+                ..
+            } => (*query_type, *query_count, *destination, *destination_offset),
+            _ => continue,
+        };
+        if query_type != md::query::QUERY_TYPE_TIMESTAMP || query_count == 0 {
+            continue;
+        }
+        let Some(length) =
+            (md::query::counters(query_type) as u64 * 8).checked_mul(u64::from(query_count))
+        else {
+            continue;
+        };
+        let start = usize::try_from(destination_offset).unwrap_or(usize::MAX);
+        let Some(end) = usize::try_from(destination_offset.saturating_add(length)).ok() else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        ranges.entry(destination).or_default().push((start, end));
+    }
+    for spans in ranges.values_mut() {
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            merged.push((start, end));
+        }
+        *spans = merged;
+    }
+    ranges
+}
+
+fn compare_excluding(
+    actual: &[u8],
+    expected: &[u8],
+    excluded: &[(usize, usize)],
+) -> (u64, u64, usize) {
+    let common = actual.len().min(expected.len());
+    let mut differing = actual.len().abs_diff(expected.len()) as u64;
+    let mut excluded_bytes = 0u64;
+    let mut excluded_spans = 0usize;
+    let mut cursor = 0usize;
+    for &(start, end) in excluded {
+        let start = start.min(common);
+        let end = end.min(common);
+        if start > cursor {
+            differing += actual[cursor..start]
+                .iter()
+                .zip(&expected[cursor..start])
+                .filter(|(left, right)| left != right)
+                .count() as u64;
+        }
+        let segment = start.max(cursor);
+        if end > segment {
+            let intersection_end = end.min(common);
+            if intersection_end > segment {
+                excluded_bytes += (intersection_end - segment) as u64;
+                excluded_spans += 1;
+            }
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < common {
+        differing += actual[cursor..common]
+            .iter()
+            .zip(&expected[cursor..common])
+            .filter(|(left, right)| left != right)
+            .count() as u64;
+    }
+    (differing, excluded_bytes, excluded_spans)
+}
+
 fn run_commands(
     state: &mut ReplayState,
     capture: &Capture,
@@ -9259,6 +9353,9 @@ pub fn replay(
             ..Default::default()
         };
         if options.compare {
+            let timestamp_ranges = timestamp_query_ranges(frame_ref);
+            let mut excluded_bytes = 0u64;
+            let mut excluded_spans = 0usize;
             for id in ids {
                 let Some(captured) = capture.content(frame, id, ContentStage::End) else {
                     continue;
@@ -9276,17 +9373,21 @@ pub fn replay(
                 {
                     state.relocation.forward(&mut expected, 0);
                 }
-                if actual_data.as_slice() != expected.as_slice() {
+                let ranges = timestamp_ranges.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                let (differing, excluded, spans) =
+                    compare_excluding(actual_data, &expected, ranges);
+                excluded_bytes += excluded;
+                excluded_spans += spans;
+                if differing > 0 {
                     comparison.identical = false;
-                    let differing = actual_data
-                        .iter()
-                        .zip(expected.iter())
-                        .filter(|(left, right)| left != right)
-                        .count() as u64
-                        + actual_data.len().abs_diff(expected.len()) as u64;
                     comparison.differing += differing;
                     comparison.differing_resources.push(id.raw());
                 }
+            }
+            if excluded_spans > 0 {
+                state.warnings.push(format!(
+                    "ignored {excluded_spans} timestamp query result span(s) covering {excluded_bytes} byte(s) during content comparison"
+                ));
             }
         }
         let readback = requested
@@ -9836,6 +9937,83 @@ mod tests {
         };
         assert_eq!(texture.layout, 0);
         assert_eq!(plain.flags, 0);
+    }
+
+    #[test]
+    fn timestamp_query_ranges_merge_and_compare_ignores_only_volatile_bytes() {
+        use crate::file::Frame;
+        use lampas_core::ObjectId;
+
+        let frame = Frame {
+            submissions: vec![md::Submission::Execute {
+                queue: ObjectId::from_raw(1),
+                commands: vec![
+                    md::Command::ResolveQueryData {
+                        heap: ObjectId::from_raw(2),
+                        query_type: md::query::QUERY_TYPE_TIMESTAMP,
+                        start_index: 0,
+                        query_count: 2,
+                        destination: ObjectId::from_raw(10),
+                        destination_offset: 8,
+                    },
+                    md::Command::ResolveQueryDataAsync {
+                        heap: ObjectId::from_raw(2),
+                        query_type: md::query::QUERY_TYPE_TIMESTAMP,
+                        start_index: 2,
+                        query_count: 1,
+                        destination: ObjectId::from_raw(10),
+                        destination_offset: 16,
+                    },
+                    md::Command::ResolveQueryData {
+                        heap: ObjectId::from_raw(3),
+                        query_type: 3,
+                        start_index: 0,
+                        query_count: 1,
+                        destination: ObjectId::from_raw(11),
+                        destination_offset: 0,
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let ranges = super::timestamp_query_ranges(&frame);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[&ObjectId::from_raw(10)], vec![(8, 24)]);
+
+        let expected = [
+            1u8, 2, 3, 4, 5, 6, 7, 8, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+        ];
+        let actual = [
+            1u8, 2, 3, 4, 5, 6, 7, 8, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb,
+        ];
+        let (differing, excluded, spans) =
+            super::compare_excluding(&actual, &expected, &ranges[&ObjectId::from_raw(10)]);
+        assert_eq!(differing, 0);
+        assert_eq!(excluded, 8);
+        assert_eq!(spans, 1);
+
+        let mut changed = actual;
+        changed[0] = 9;
+        let (differing, excluded, spans) =
+            super::compare_excluding(&changed, &expected, &[(8, 24)]);
+        assert_eq!(differing, 1);
+        assert_eq!(excluded, 8);
+        assert_eq!(spans, 1);
+    }
+
+    #[test]
+    fn compare_excluding_handles_truncated_overlap_and_unrelated_resources() {
+        let expected = [1u8, 2, 3, 4];
+        let actual = [1u8, 2, 3, 4, 5];
+        let (differing, excluded, spans) = super::compare_excluding(&actual, &expected, &[]);
+        assert_eq!(differing, 1);
+        assert_eq!(excluded, 0);
+        assert_eq!(spans, 0);
+        let (differing, excluded, spans) =
+            super::compare_excluding(&actual, &expected, &[(2, 100)]);
+        assert_eq!(differing, 1);
+        assert_eq!(excluded, 2);
+        assert_eq!(spans, 1);
     }
 
     #[test]

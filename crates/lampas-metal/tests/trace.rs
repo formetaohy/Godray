@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lampas_core::ObjectId;
 use lampas_metal::file::{self as metal_file, Capture};
+use lampas_metal::instrumentation;
 use lampas_metal::layout;
 use lampas_metal::trace;
 use lampas_model::metal as md;
@@ -295,6 +296,83 @@ fn plans_vertex_fragment_and_compute_traces() {
             .instrumented_source
             .contains("metal::uint((gid).z) == 3u")
     );
+}
+
+#[test]
+fn plans_shader_instrumentation_for_vertex_fragment_and_compute_events() {
+    let dir = TempDir::new("instrumentation");
+    let capture = load(&dir, "metal.lcap");
+    let vertex = instrumentation::plan(&capture, 1, 5, TraceStage::Vertex).unwrap();
+    assert_eq!(vertex.pipeline, id(5));
+    assert_eq!(vertex.shader, id(2));
+    assert_eq!(vertex.stage, TraceStage::Vertex);
+    assert_eq!(vertex.buffer_index, 2);
+    assert!(vertex.instrumented_source.contains("[[buffer(2)]]"));
+    assert!(vertex.instrumented_source.contains(
+        "metal::atomic_fetch_add_explicit(&__lampas_count_atomic[0u], 1u, metal::memory_order_relaxed);"
+    ));
+    assert!(
+        vertex
+            .layout
+            .instructions
+            .iter()
+            .any(|instruction| instruction.text == "float x = verts[0];")
+    );
+    assert!(
+        vertex
+            .layout
+            .instructions
+            .iter()
+            .any(|instruction| instruction.text.contains("return float4(x"))
+    );
+
+    let fragment = instrumentation::plan(&capture, 1, 5, TraceStage::Fragment).unwrap();
+    assert_eq!(fragment.shader, id(3));
+    assert_eq!(fragment.buffer_index, 0);
+    assert!(
+        fragment
+            .layout
+            .instructions
+            .iter()
+            .any(|instruction| instruction.text == "float x = p.x;")
+    );
+
+    let compute = instrumentation::plan(&capture, 1, 10, TraceStage::Compute).unwrap();
+    assert_eq!(compute.pipeline, id(6));
+    assert_eq!(compute.shader, id(4));
+    assert_eq!(compute.buffer_index, 1);
+    assert!(
+        compute
+            .layout
+            .instructions
+            .iter()
+            .any(|instruction| instruction.text == "float v = out[gid.x];")
+    );
+    assert!(
+        compute
+            .layout
+            .instructions
+            .iter()
+            .any(|instruction| instruction.text == "out[gid.x] = v * 2.0;")
+    );
+    if !cfg!(target_os = "macos") {
+        assert!(matches!(
+            instrumentation::instrument(&capture, 1, 5, TraceStage::Fragment, false),
+            Err(metal_file::Error::Metal(message)) if message.contains("only available on macOS")
+        ));
+    }
+
+    let metallib_path = dir.path().join("metallib.lcap");
+    write_capture(&metallib_path, false);
+    let metallib = Capture::load(&metallib_path, lampas_format::Verification::Complete).unwrap();
+    assert!(matches!(
+        instrumentation::plan(&metallib, 1, 5, TraceStage::Fragment),
+        Err(metal_file::Error::Metal(message)) if message.contains("captured MSL source library")
+    ));
+    assert!(matches!(
+        instrumentation::plan(&capture, 1, 5, TraceStage::Tile),
+        Err(metal_file::Error::Metal(message)) if message.contains("not a tile dispatch")
+    ));
 }
 
 #[test]

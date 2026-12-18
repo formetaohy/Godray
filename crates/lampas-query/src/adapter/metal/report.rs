@@ -2235,6 +2235,26 @@ pub fn pipelines_text(capture: &Capture) -> String {
     crate::adapter::query_report::pipelines_text(&pipelines(capture))
 }
 
+pub fn shader_instrumentation_text(
+    frame: u32,
+    event: u32,
+    report: &lampas_metal::instrumentation::InstrumentationReport,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "instrumentation frame {frame} event {event} stage {} pipeline {} shader {} blocks {} instructions {}",
+        report.stage.name(),
+        report.pipeline.raw(),
+        report.shader.raw(),
+        report.layout.blocks.len(),
+        report.layout.instructions.len()
+    );
+    crate::adapter::query_report::shader_counters_text(&mut out, &report.layout, &report.counters);
+    out
+}
+
 pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     let Some(entry) = capture.frames.get(&frame) else {
         return Vec::new();

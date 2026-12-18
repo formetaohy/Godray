@@ -5,9 +5,11 @@ use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
 
 pub mod file;
+pub mod instrumentation;
 pub mod layout;
 pub mod mesh;
 pub mod meshstage;
+mod probe;
 pub mod tess;
 pub mod trace;
 

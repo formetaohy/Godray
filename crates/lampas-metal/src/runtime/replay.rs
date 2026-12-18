@@ -884,17 +884,32 @@ struct MeshStageMirrorState {
     render_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
-struct TraceState {
+struct ProbeState {
     event: u32,
     pipeline: ObjectId,
     stage: TraceStage,
     buffer_index: usize,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    buffer_length: usize,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     function: Retained<ProtocolObject<dyn MTLFunction>>,
     render_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     compute_pipeline: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
-    indirect: Option<crate::trace::IndirectTracePlan>,
+    indirect: Option<crate::probe::IndirectTracePlan>,
+    label: &'static str,
+}
+
+struct ProbeSpec<'a> {
+    source: &'a str,
+    shader: ObjectId,
+    pipeline: ObjectId,
+    stage: TraceStage,
+    buffer_index: u32,
+    buffer_length: usize,
+    buffer_fill: u8,
+    event: u32,
+    indirect: Option<crate::probe::IndirectTracePlan>,
+    label: &'static str,
 }
 
 struct TracedIndirect {
@@ -924,7 +939,7 @@ struct Replay {
     depth_stencil_states: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     samplers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLSamplerState>>>,
     mtl4: RefCell<ReplayMtl4>,
-    trace: RefCell<Option<TraceState>>,
+    probe: RefCell<Option<ProbeState>>,
     mesh_mirror: RefCell<Option<MeshMirrorState>>,
     meshstage_mirror: RefCell<Option<MeshStageMirrorState>>,
     traced_indirect: RefCell<Option<TracedIndirect>>,
@@ -953,7 +968,7 @@ impl Replay {
             depth_stencil_states: BTreeMap::new(),
             samplers: BTreeMap::new(),
             mtl4: RefCell::new(ReplayMtl4::default()),
-            trace: RefCell::new(None),
+            probe: RefCell::new(None),
             mesh_mirror: RefCell::new(None),
             meshstage_mirror: RefCell::new(None),
             traced_indirect: RefCell::new(None),
@@ -1854,35 +1869,36 @@ impl Replay {
         Ok(())
     }
 
-    fn prepare_trace(
+    fn prepare_probe(
         &self,
         capture: &file::Capture,
-        plan: &crate::trace::TracePlan,
+        spec: ProbeSpec<'_>,
     ) -> Result<(), file::Error> {
-        let source = NSString::from_str(&plan.instrumented_source);
+        let label = spec.label;
+        let source = NSString::from_str(spec.source);
         let library = self
             .device
             .newLibraryWithSource_options_error(&source, None)
             .map_err(|error| {
                 metal(format!(
-                    "Metal shader trace compilation failed: {}",
+                    "Metal {label} compilation failed: {}",
                     ns_error(&error)
                 ))
             })?;
-        let function = capture.functions.get(&plan.shader).ok_or_else(|| {
+        let function = capture.functions.get(&spec.shader).ok_or_else(|| {
             metal(format!(
-                "Metal shader trace references missing function {}",
-                plan.shader.raw()
+                "Metal {label} references missing function {}",
+                spec.shader.raw()
             ))
         })?;
         let name = NSString::from_str(&function.name);
         let function = library.newFunctionWithName(&name).ok_or_else(|| {
             metal(format!(
-                "Metal shader trace library has no function {:?}",
+                "Metal {label} library has no function {:?}",
                 function.name
             ))
         })?;
-        let (render_pipeline, compute_pipeline) = match plan.stage {
+        let (render_pipeline, compute_pipeline) = match spec.stage {
             TraceStage::Vertex
             | TraceStage::Fragment
             | TraceStage::Object
@@ -1891,23 +1907,23 @@ impl Replay {
                 let pipeline_desc =
                     capture
                         .render_pipelines
-                        .get(&plan.pipeline)
+                        .get(&spec.pipeline)
                         .ok_or_else(|| {
                             metal(format!(
-                                "Metal shader trace references missing render pipeline {}",
-                                plan.pipeline.raw()
+                                "Metal {label} references missing render pipeline {}",
+                                spec.pipeline.raw()
                             ))
                         })?;
                 let pipeline = self
                     .create_render_pipeline(
-                        plan.pipeline,
+                        spec.pipeline,
                         pipeline_desc,
-                        Some((plan.stage, &*function)),
+                        Some((spec.stage, &*function)),
                     )
                     .map_err(|error| {
                         metal(format!(
-                            "Metal shader trace pipeline {} could not be recreated: {error}",
-                            plan.pipeline.raw()
+                            "Metal {label} pipeline {} could not be recreated: {error}",
+                            spec.pipeline.raw()
                         ))
                     })?;
                 (Some(pipeline), None)
@@ -1918,8 +1934,8 @@ impl Replay {
                     .newComputePipelineStateWithFunction_error(&function)
                     .map_err(|error| {
                         metal(format!(
-                            "Metal shader trace pipeline {} could not be recreated: {}",
-                            plan.pipeline.raw(),
+                            "Metal {label} pipeline {} could not be recreated: {}",
+                            spec.pipeline.raw(),
                             ns_error(&error)
                         ))
                     })?;
@@ -1927,59 +1943,113 @@ impl Replay {
             }
             _ => {
                 return Err(metal(format!(
-                    "Metal shader trace does not support {} shaders",
-                    plan.stage.name()
+                    "Metal {label} does not support {} shaders",
+                    spec.stage.name()
                 )));
             }
         };
+        let length = spec.buffer_length.max(16);
+        let buffer = self
+            .device
+            .newBufferWithLength_options(length, MTLResourceOptions(0))
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal {label} could not allocate its output buffer"
+                ))
+            })?;
+        let pointer = buffer.contents().as_ptr() as *mut u8;
+        if pointer.is_null() {
+            return Err(metal(format!(
+                "Metal {label} output buffer has no CPU contents"
+            )));
+        }
+        unsafe {
+            std::ptr::write_bytes(pointer, spec.buffer_fill, length);
+        }
+        *self.probe.borrow_mut() = Some(ProbeState {
+            event: spec.event,
+            pipeline: spec.pipeline,
+            stage: spec.stage,
+            buffer_index: spec.buffer_index as usize,
+            buffer,
+            buffer_length: length,
+            library,
+            function,
+            render_pipeline,
+            compute_pipeline,
+            indirect: spec.indirect,
+            label,
+        });
+        Ok(())
+    }
+
+    fn prepare_trace(
+        &self,
+        capture: &file::Capture,
+        plan: &crate::trace::TracePlan,
+    ) -> Result<(), file::Error> {
         let capacity = usize::try_from(plan.capacity)
             .map_err(|_| metal("Metal shader trace capacity exceeds addressable memory"))?;
         let length = capacity
             .checked_add(1)
             .and_then(|slots| slots.checked_mul(RECORD_BYTES as usize))
             .ok_or_else(|| metal("Metal shader trace buffer size overflows address space"))?;
-        let buffer = self
-            .device
-            .newBufferWithLength_options(length, MTLResourceOptions(0))
-            .ok_or_else(|| metal("Metal shader trace could not allocate its output buffer"))?;
-        let pointer = buffer.contents().as_ptr() as *mut u8;
-        if pointer.is_null() {
-            return Err(metal(
-                "Metal shader trace output buffer has no CPU contents",
-            ));
-        }
-        unsafe {
-            std::ptr::write_bytes(pointer, 0xFF, length);
-        }
-        *self.trace.borrow_mut() = Some(TraceState {
-            event: plan.event,
-            pipeline: plan.pipeline,
-            stage: plan.stage,
-            buffer_index: plan.buffer_index as usize,
-            buffer,
-            library,
-            function,
-            render_pipeline,
-            compute_pipeline,
-            indirect: plan.indirect,
-        });
-        Ok(())
+        self.prepare_probe(
+            capture,
+            ProbeSpec {
+                source: &plan.instrumented_source,
+                shader: plan.shader,
+                pipeline: plan.pipeline,
+                stage: plan.stage,
+                buffer_index: plan.buffer_index,
+                buffer_length: length,
+                buffer_fill: 0xFF,
+                event: plan.event,
+                indirect: plan.indirect,
+                label: "shader trace",
+            },
+        )
     }
 
-    fn apply_trace(
+    fn prepare_instrumentation(
+        &self,
+        capture: &file::Capture,
+        plan: &crate::instrumentation::InstrumentationPlan,
+    ) -> Result<(), file::Error> {
+        let length = usize::try_from(plan.layout.buffer_bytes()).map_err(|_| {
+            metal("Metal shader instrumentation buffer size exceeds addressable memory")
+        })?;
+        self.prepare_probe(
+            capture,
+            ProbeSpec {
+                source: &plan.instrumented_source,
+                shader: plan.shader,
+                pipeline: plan.pipeline,
+                stage: plan.stage,
+                buffer_index: plan.buffer_index,
+                buffer_length: length,
+                buffer_fill: 0x00,
+                event: plan.event,
+                indirect: plan.indirect,
+                label: "shader instrumentation",
+            },
+        )
+    }
+
+    fn apply_probe(
         &self,
         encoder: &ReplayEncoder,
         event: u32,
         _command: &md::Command,
     ) -> Result<(), file::Error> {
-        let trace = self.trace.borrow();
-        let Some(trace) = trace.as_ref() else {
+        let probe = self.probe.borrow();
+        let Some(probe) = probe.as_ref() else {
             return Ok(());
         };
-        if trace.event != event {
+        if probe.event != event {
             return Ok(());
         }
-        match (encoder, trace.stage) {
+        match (encoder, probe.stage) {
             (
                 ReplayEncoder::Render(encoder),
                 TraceStage::Vertex
@@ -1988,58 +2058,59 @@ impl Replay {
                 | TraceStage::Mesh
                 | TraceStage::Tile,
             ) => {
-                let pipeline = trace.render_pipeline.as_ref().ok_or_else(|| {
+                let pipeline = probe.render_pipeline.as_ref().ok_or_else(|| {
                     metal(format!(
-                        "Metal shader trace {} pipeline is missing",
-                        trace.stage.name()
+                        "Metal {} {} pipeline is missing",
+                        probe.label,
+                        probe.stage.name()
                     ))
                 })?;
                 encoder.setRenderPipelineState(pipeline);
                 unsafe {
-                    match trace.stage {
+                    match probe.stage {
                         TraceStage::Vertex => encoder.setVertexBuffer_offset_atIndex(
-                            Some(&*trace.buffer),
+                            Some(&*probe.buffer),
                             0,
-                            trace.buffer_index,
+                            probe.buffer_index,
                         ),
                         TraceStage::Fragment => encoder.setFragmentBuffer_offset_atIndex(
-                            Some(&*trace.buffer),
+                            Some(&*probe.buffer),
                             0,
-                            trace.buffer_index,
+                            probe.buffer_index,
                         ),
                         TraceStage::Object => encoder.setObjectBuffer_offset_atIndex(
-                            Some(&*trace.buffer),
+                            Some(&*probe.buffer),
                             0,
-                            trace.buffer_index,
+                            probe.buffer_index,
                         ),
                         TraceStage::Mesh => encoder.setMeshBuffer_offset_atIndex(
-                            Some(&*trace.buffer),
+                            Some(&*probe.buffer),
                             0,
-                            trace.buffer_index,
+                            probe.buffer_index,
                         ),
                         TraceStage::Tile => encoder.setTileBuffer_offset_atIndex(
-                            Some(&*trace.buffer),
+                            Some(&*probe.buffer),
                             0,
-                            trace.buffer_index,
+                            probe.buffer_index,
                         ),
-                        _ => unreachable!("render trace stage matched above"),
+                        _ => unreachable!("render probe stage matched above"),
                     }
                 }
             }
             (ReplayEncoder::Compute(encoder), TraceStage::Compute) => {
-                let pipeline = trace
-                    .compute_pipeline
-                    .as_ref()
-                    .ok_or_else(|| metal("Metal shader trace compute pipeline is missing"))?;
+                let pipeline = probe.compute_pipeline.as_ref().ok_or_else(|| {
+                    metal(format!("Metal {} compute pipeline is missing", probe.label))
+                })?;
                 encoder.setComputePipelineState(pipeline);
                 unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(&*trace.buffer), 0, trace.buffer_index);
+                    encoder.setBuffer_offset_atIndex(Some(&*probe.buffer), 0, probe.buffer_index);
                 }
             }
             _ => {
                 return Err(metal(format!(
-                    "Metal shader trace {} pipeline does not match its command encoder",
-                    trace.stage.name()
+                    "Metal {} {} pipeline does not match its command encoder",
+                    probe.label,
+                    probe.stage.name()
                 )));
             }
         }
@@ -2767,7 +2838,7 @@ impl Replay {
         buffer_id: ObjectId,
         desc: &md::IndirectCommandBufferDesc,
         slots: &[Vec<md::IndirectCommand>],
-        trace: Option<&TraceState>,
+        trace: Option<&ProbeState>,
         range: Option<(u32, u32)>,
     ) -> Result<(), file::Error> {
         for (slot, commands) in slots.iter().enumerate() {
@@ -2837,7 +2908,7 @@ impl Replay {
         let Some(frame_data) = capture.frames.get(&frame) else {
             return Ok(());
         };
-        let trace = self.trace.borrow();
+        let trace = self.probe.borrow();
         let trace = trace.as_ref();
         for (&buffer_id, slots) in &frame_data.indirect_commands {
             let resource = capture
@@ -2877,8 +2948,8 @@ impl Replay {
         Ok(())
     }
 
-    fn apply_indirect_trace_buffer(
-        trace: &TraceState,
+    fn apply_indirect_probe_buffer(
+        trace: &ProbeState,
         command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
     ) {
         unsafe {
@@ -2904,7 +2975,7 @@ impl Replay {
         &self,
         command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
         data: &md::IndirectRenderCommand,
-        trace: Option<&TraceState>,
+        trace: Option<&ProbeState>,
         inherit_buffers: bool,
         current_pipeline: &mut Option<ObjectId>,
     ) -> Result<(), file::Error> {
@@ -3001,7 +3072,7 @@ impl Replay {
                     && !inherit_buffers
                     && *current_pipeline == Some(trace.pipeline)
                 {
-                    Self::apply_indirect_trace_buffer(trace, command);
+                    Self::apply_indirect_probe_buffer(trace, command);
                 }
                 unsafe {
                     command.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -3018,7 +3089,7 @@ impl Replay {
                     && !inherit_buffers
                     && *current_pipeline == Some(trace.pipeline)
                 {
-                    Self::apply_indirect_trace_buffer(trace, command);
+                    Self::apply_indirect_probe_buffer(trace, command);
                 }
                 let buffer = draw.index_buffer.ok_or_else(|| {
                     metal("Metal replay indirect indexed draw has no index buffer")
@@ -3042,7 +3113,7 @@ impl Replay {
                     && !inherit_buffers
                     && *current_pipeline == Some(trace.pipeline)
                 {
-                    Self::apply_indirect_trace_buffer(trace, command);
+                    Self::apply_indirect_probe_buffer(trace, command);
                 }
                 let patch_index_buffer = match draw.patch_index_buffer {
                     Some(id) => Some(self.buffer(id)?),
@@ -3072,7 +3143,7 @@ impl Replay {
                     && !inherit_buffers
                     && *current_pipeline == Some(trace.pipeline)
                 {
-                    Self::apply_indirect_trace_buffer(trace, command);
+                    Self::apply_indirect_probe_buffer(trace, command);
                 }
                 let patch_index_buffer = match draw.patch_index_buffer {
                     Some(id) => Some(self.buffer(id)?),
@@ -3112,7 +3183,7 @@ impl Replay {
                     && !inherit_buffers
                     && *current_pipeline == Some(trace.pipeline)
                 {
-                    Self::apply_indirect_trace_buffer(trace, command);
+                    Self::apply_indirect_probe_buffer(trace, command);
                 }
                 command.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                     MTLSize {
@@ -3141,7 +3212,7 @@ impl Replay {
                     && !inherit_buffers
                     && *current_pipeline == Some(trace.pipeline)
                 {
-                    Self::apply_indirect_trace_buffer(trace, command);
+                    Self::apply_indirect_probe_buffer(trace, command);
                 }
                 command.drawMeshThreads_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
                     MTLSize {
@@ -3198,7 +3269,7 @@ impl Replay {
         &self,
         command: &ProtocolObject<dyn MTLIndirectComputeCommand>,
         data: &md::IndirectComputeCommand,
-        trace: Option<&TraceState>,
+        trace: Option<&ProbeState>,
         inherit_buffers: bool,
         current_pipeline: &mut Option<ObjectId>,
     ) -> Result<(), file::Error> {
@@ -3623,7 +3694,7 @@ impl Replay {
             }
         }
         if let Some(event) = event {
-            self.apply_trace(encoder, event, command)?;
+            self.apply_probe(encoder, event, command)?;
             self.apply_mesh_mirror(encoder, event)?;
             self.apply_meshstage_mirror(encoder, event)?;
         }
@@ -5310,24 +5381,48 @@ pub fn shader_trace(
     replay.upload(capture, frame)?;
     replay.apply_indirect_commands(capture, frame)?;
     replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
-    let trace = replay.trace.borrow();
-    let state = trace
+    let probe = replay.probe.borrow();
+    let state = probe
         .as_ref()
         .ok_or_else(|| metal("Metal shader trace buffer was not prepared"))?;
     let _keepalive = (&state.library, &state.function);
-    let capacity = usize::try_from(plan.capacity)
-        .map_err(|_| metal("Metal shader trace capacity exceeds addressable memory"))?;
-    let length = capacity
-        .checked_add(1)
-        .and_then(|slots| slots.checked_mul(RECORD_BYTES as usize))
-        .ok_or_else(|| metal("Metal shader trace buffer size overflows address space"))?;
     let pointer = state.buffer.contents().as_ptr() as *const u8;
     if pointer.is_null() {
         return Err(metal(
             "Metal shader trace output buffer has no CPU contents",
         ));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
+    Ok(bytes)
+}
+
+pub fn shader_instrumentation(
+    capture: &file::Capture,
+    frame: u32,
+    plan: &crate::instrumentation::InstrumentationPlan,
+) -> Result<Vec<u8>, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let replay = Replay::create(capture, frame)?;
+    replay.prepare_instrumentation(capture, plan)?;
+    replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
+    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+    let probe = replay.probe.borrow();
+    let state = probe
+        .as_ref()
+        .ok_or_else(|| metal("Metal shader instrumentation buffer was not prepared"))?;
+    let _keepalive = (&state.library, &state.function);
+    let pointer = state.buffer.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err(metal(
+            "Metal shader instrumentation output buffer has no CPU contents",
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
     Ok(bytes)
 }
 

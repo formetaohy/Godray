@@ -1017,6 +1017,73 @@ fn metal_shader_trace_validates_selection_and_reports_instrumentation_errors() {
 }
 
 #[test]
+fn metal_shader_instrumentation_validates_selection_and_plans() {
+    let dir = TempDir::new("instrumentation");
+    let capture = dir.path().join("metal.lcap");
+    write_trace_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let missing_stage = run_command(format!("instrumentation --event 3 {quoted_capture}"));
+    assert_eq!(missing_stage.code, 1, "{}", missing_stage.text);
+    assert!(
+        missing_stage
+            .text
+            .contains("--event and --stage must be provided together"),
+        "{}",
+        missing_stage.text
+    );
+    let frame = run_command(format!("instrumentation {quoted_capture}"));
+    assert_eq!(frame.code, 1, "{}", frame.text);
+    assert!(
+        frame
+            .text
+            .contains("Metal shader instrumentation requires --event and --stage"),
+        "{}",
+        frame.text
+    );
+    let stage = run_command(format!(
+        "instrumentation --event 3 --stage geometry {quoted_capture}"
+    ));
+    assert_eq!(stage.code, 1, "{}", stage.text);
+    assert!(
+        stage
+            .text
+            .contains("supports only vertex, fragment, compute, object, mesh and tile stages"),
+        "{}",
+        stage.text
+    );
+    let missing = run_command(format!(
+        "instrumentation --event 9 --stage fragment {quoted_capture}"
+    ));
+    assert_eq!(missing.code, 1, "{}", missing.text);
+    assert!(missing.text.contains("has no event 9"), "{}", missing.text);
+    let records = run_command(format!(
+        "instrumentation --event 3 --stage fragment --pixel 0 0 --records 0 {quoted_capture}"
+    ));
+    assert_eq!(records.code, 1, "{}", records.text);
+    assert!(records.text.contains("between 1 and"), "{}", records.text);
+    if !cfg!(target_os = "macos") {
+        let valid = run_command(format!(
+            "instrumentation --event 3 --stage fragment {quoted_capture}"
+        ));
+        assert_eq!(valid.code, 1, "{}", valid.text);
+        assert!(
+            valid.text.contains("only available on macOS"),
+            "{}",
+            valid.text
+        );
+        let values = run_command(format!(
+            "instrumentation --event 3 --stage fragment --pixel 0 0 {quoted_capture}"
+        ));
+        assert_eq!(values.code, 1, "{}", values.text);
+        assert!(
+            values.text.contains("only available on macOS"),
+            "{}",
+            values.text
+        );
+    }
+}
+
+#[test]
 fn metal_replay_and_unsupported_commands_report_clearly() {
     let dir = TempDir::new("replay");
     let capture = dir.path().join("metal.lcap");

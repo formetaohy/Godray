@@ -3,6 +3,18 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::error::Result;
 
+pub const QUERY_TYPE_TIMESTAMP: u32 = 2;
+
+pub const fn counters(query_type: u32) -> u32 {
+    match query_type {
+        3 => 11,
+        10 => 14,
+        4..=7 => 2,
+        8 => 4,
+        _ => 1,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryHeapDesc {
     pub query_type: u32,

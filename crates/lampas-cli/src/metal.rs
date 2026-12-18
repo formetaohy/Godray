@@ -21,6 +21,26 @@ fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(FileError::Metal(message.into()))
 }
 
+fn metal_trace_stage(
+    stage: crate::ShaderTraceArg,
+    operation: &str,
+) -> Result<lampas_shader::trace::TraceStage, Error> {
+    use lampas_shader::trace::TraceStage;
+    Ok(match stage {
+        crate::ShaderTraceArg::Vertex => TraceStage::Vertex,
+        crate::ShaderTraceArg::Fragment => TraceStage::Fragment,
+        crate::ShaderTraceArg::Compute => TraceStage::Compute,
+        crate::ShaderTraceArg::Object => TraceStage::Object,
+        crate::ShaderTraceArg::Mesh => TraceStage::Mesh,
+        crate::ShaderTraceArg::Tile => TraceStage::Tile,
+        _ => {
+            return Err(metal_error(format!(
+                "Metal {operation} supports only vertex, fragment, compute, object, mesh and tile stages"
+            )));
+        }
+    })
+}
+
 fn texture_type_name(texture_type: u32) -> &'static str {
     match texture_type {
         layout::TEXTURE_TYPE_1D => "texture1d",
@@ -830,13 +850,112 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             let data = Capture::load(capture, Verification::Complete)?;
             Ok(Some(lampas_query::adapter::metal::pipelines_text(&data)))
         }
-        Command::Instrumentation { capture, .. } => {
+        Command::Instrumentation {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
+            export,
+            records,
+            validate,
+            ..
+        } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            Err(Error::Metal(lampas_metal::file::Error::Metal(
-                "Metal captures do not support instrumentation".to_owned(),
-            )))
+            let data = Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            match (event, stage) {
+                (None, None) => {
+                    if pixel.is_some()
+                        || vertex.is_some()
+                        || invocation.is_some()
+                        || primitive.is_some()
+                        || invocation_index.is_some()
+                        || tess_coord.is_some()
+                        || export.is_some()
+                    {
+                        return Err(Error::ShaderInstrumentationSelection(
+                            "shader value selection requires --event and --stage",
+                        ));
+                    }
+                    Err(Error::ShaderInstrumentationSelection(
+                        "Metal shader instrumentation requires --event and --stage",
+                    ))
+                }
+                (Some(event), Some(stage)) => {
+                    if export.is_some() {
+                        return Err(Error::ShaderInstrumentationSelection(
+                            "--export is only supported for Direct3D 12 ray tracing and state object shader instrumentation",
+                        ));
+                    }
+                    let trace_stage = metal_trace_stage(*stage, "shader instrumentation")?;
+                    let values_requested = pixel.is_some()
+                        || vertex.is_some()
+                        || invocation.is_some()
+                        || primitive.is_some()
+                        || invocation_index.is_some()
+                        || tess_coord.is_some();
+                    if values_requested
+                        && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
+                    {
+                        return Err(Error::ShaderTraceRecords {
+                            max: lampas_shader::trace::MAX_CAPACITY,
+                        });
+                    }
+                    let selection = if values_requested {
+                        Some(crate::trace_invocation(
+                            *stage,
+                            pixel.as_deref(),
+                            *vertex,
+                            *instance,
+                            invocation.as_deref(),
+                            *primitive,
+                            *invocation_index,
+                            tess_coord.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let count = data
+                        .frames
+                        .get(&index)
+                        .map(|entry| entry.commands.len() as u32)
+                        .unwrap_or(0);
+                    if *event == 0 || *event > count {
+                        return Err(Error::MissingEvent {
+                            path: capture.clone(),
+                            event: *event,
+                        });
+                    }
+                    let report = lampas_metal::instrumentation::instrument(
+                        &data,
+                        index,
+                        *event,
+                        trace_stage,
+                        *validate,
+                    )?;
+                    let mut text = lampas_query::adapter::metal::shader_instrumentation_text(
+                        index, *event, &report,
+                    );
+                    if let Some(selection) = selection {
+                        let trace = lampas_metal::trace::trace(
+                            &data, index, *event, selection, *validate, *records,
+                        )?;
+                        text.push_str(&crate::report::shader_trace(&trace));
+                    }
+                    Ok(Some(text))
+                }
+                _ => Err(Error::ShaderInstrumentationSelection(
+                    "--event and --stage must be provided together",
+                )),
+            }
         }
         Command::Submissions { capture, .. } => {
             if !is_metal(capture)? {
@@ -909,24 +1028,12 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                     "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
-            match stage {
-                crate::ShaderTraceArg::Vertex
-                | crate::ShaderTraceArg::Fragment
-                | crate::ShaderTraceArg::Compute
-                | crate::ShaderTraceArg::Object
-                | crate::ShaderTraceArg::Mesh
-                | crate::ShaderTraceArg::Tile => {}
-                _ => {
-                    return Err(metal_error(
-                        "Metal shader trace supports only vertex, fragment, compute, object, mesh and tile stages",
-                    ));
-                }
-            }
             if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
                 return Err(Error::ShaderTraceRecords {
                     max: lampas_shader::trace::MAX_CAPACITY,
                 });
             }
+            metal_trace_stage(*stage, "shader trace")?;
             let invocation = crate::trace_invocation(
                 *stage,
                 pixel.as_deref(),

@@ -6303,7 +6303,7 @@ unsafe extern "system" fn device15_resolve_query_data(
             && let Some(active) = guard.active.as_mut()
         {
             let query_type = query_type.0 as u32;
-            let counters = query::query_counters(query_type);
+            let counters = md::query::counters(query_type);
             let length = usize::try_from(query_count)
                 .ok()
                 .and_then(|count| count.checked_mul(counters as usize))
