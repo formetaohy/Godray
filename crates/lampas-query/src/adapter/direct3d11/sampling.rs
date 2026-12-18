@@ -372,6 +372,8 @@ mod tests {
                     bind_flags: 0,
                     cpu_access_flags: 0,
                     misc_flags: 0,
+
+                    layout: 0,
                 }),
                 initial: None,
             },

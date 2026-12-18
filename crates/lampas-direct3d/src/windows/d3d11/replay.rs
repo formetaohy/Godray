@@ -8,11 +8,14 @@ use lampas_model::direct3d11 as md;
 use lampas_model::profile::ProfileSample;
 use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT};
-use windows::Win32::Graphics::Dxgi::{DXGI_HDR_METADATA_TYPE, IDXGIAdapter};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_HDR_METADATA_TYPE, IDXGIAdapter,
+    IDXGIFactory4,
+};
 use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 
 use super::query::{begin_query_guard, create_query, end_query_guard, flush_context, wait_query};
@@ -55,6 +58,9 @@ fn replay_resource_desc(
     capture: &Capture,
     id: ObjectId,
     desc: &md::ResourceDesc,
+    standard_swizzle: bool,
+    has_device3: bool,
+    warnings: &mut Vec<String>,
 ) -> md::ResourceDesc {
     let mut desc = desc.clone();
     match &mut desc.kind {
@@ -72,10 +78,74 @@ fn replay_resource_desc(
             if needs_typeless && let Some(typeless) = family {
                 texture.format = typeless;
             }
+            downgrade_texture_layout(id, texture, standard_swizzle, has_device3, warnings);
         }
-        md::ResourceKind::Texture3D(texture) => texture.misc_flags &= !SHARED_RESOURCE_FLAGS,
+        md::ResourceKind::Texture3D(texture) => {
+            texture.misc_flags &= !SHARED_RESOURCE_FLAGS;
+            downgrade_texture_layout_3d(id, texture, standard_swizzle, has_device3, warnings);
+        }
     }
     desc
+}
+
+fn downgrade_texture_layout(
+    id: ObjectId,
+    texture: &mut md::Texture2DDesc,
+    standard_swizzle: bool,
+    has_device3: bool,
+    warnings: &mut Vec<String>,
+) {
+    if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        && (!standard_swizzle || !has_device3)
+    {
+        if !warnings
+            .iter()
+            .any(|warning| warning.contains("standard swizzle"))
+        {
+            warnings.push(
+                "replay device does not support the Direct3D 11 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNDEFINED and their captured content uploaded linearly".to_owned(),
+            );
+        }
+        texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
+        if texture.usage == D3D11_USAGE_DEFAULT.0 as u32 {
+            texture.cpu_access_flags = 0;
+        }
+    } else if texture.layout != md::TEXTURE_LAYOUT_UNDEFINED && !has_device3 {
+        warnings.push(format!(
+            "replay device does not expose ID3D11Device3, so texture {id} was recreated with layout UNDEFINED"
+        ));
+        texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
+    }
+}
+
+fn downgrade_texture_layout_3d(
+    id: ObjectId,
+    texture: &mut md::Texture3DDesc,
+    standard_swizzle: bool,
+    has_device3: bool,
+    warnings: &mut Vec<String>,
+) {
+    if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        && (!standard_swizzle || !has_device3)
+    {
+        if !warnings
+            .iter()
+            .any(|warning| warning.contains("standard swizzle"))
+        {
+            warnings.push(
+                "replay device does not support the Direct3D 11 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNDEFINED and their captured content uploaded linearly".to_owned(),
+            );
+        }
+        texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
+        if texture.usage == D3D11_USAGE_DEFAULT.0 as u32 {
+            texture.cpu_access_flags = 0;
+        }
+    } else if texture.layout != md::TEXTURE_LAYOUT_UNDEFINED && !has_device3 {
+        warnings.push(format!(
+            "replay device does not expose ID3D11Device3, so texture3d {id} was recreated with layout UNDEFINED"
+        ));
+        texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
+    }
 }
 
 unsafe fn release_interface(pointer: *mut c_void) {
@@ -464,9 +534,65 @@ fn finish_scene_profile(
     Ok(Some(samples))
 }
 
+fn create_device(
+    capture: &Capture,
+    feature_level: u32,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), Error> {
+    let levels = [D3D_FEATURE_LEVEL(feature_level as i32)];
+    let captured_adapter = capture.device.as_ref().and_then(|info| {
+        let factory =
+            unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+        let luid = windows::Win32::Foundation::LUID {
+            LowPart: info.adapter_luid as u32,
+            HighPart: (info.adapter_luid >> 32) as i32,
+        };
+        unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(luid) }.ok()
+    });
+    let candidates = [
+        captured_adapter
+            .as_ref()
+            .map(|adapter| (Some(adapter), D3D_DRIVER_TYPE_UNKNOWN)),
+        Some((None, D3D_DRIVER_TYPE_HARDWARE)),
+    ];
+    let mut last_error = None;
+    for (adapter, driver_type) in candidates.into_iter().flatten() {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut chosen = D3D_FEATURE_LEVEL(0);
+        match unsafe {
+            D3D11CreateDevice(
+                adapter,
+                driver_type,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut chosen),
+                Some(&mut context),
+            )
+        } {
+            Ok(()) => {
+                if let (Some(device), Some(context)) = (device, context) {
+                    return Ok((device, context));
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(windows_error(match last_error {
+        Some(error) => format!("Direct3D 11 device creation failed: {error}"),
+        None => "Direct3D 11 created no device".to_owned(),
+    }))
+}
+
 pub(super) struct Scene {
     pub(super) device: ID3D11Device,
     pub(super) context: ID3D11DeviceContext,
+    device3: Option<ID3D11Device3>,
+    standard_swizzle: bool,
+    warnings: Vec<String>,
     resources: BTreeMap<ObjectId, (md::ResourceDesc, ResourceHandle)>,
     class_linkages: BTreeMap<ObjectId, ID3D11ClassLinkage>,
     class_instances: BTreeMap<ObjectId, ID3D11ClassInstance>,
@@ -507,32 +633,12 @@ impl Scene {
             .map(|device| device.feature_level)
             .or_else(|| capture.info.as_ref().map(|info| info.feature_level))
             .unwrap_or(0xb000);
-        let levels = [D3D_FEATURE_LEVEL(feature_level as i32)];
         let flags = if validate {
             D3D11_CREATE_DEVICE_DEBUG
         } else {
             D3D11_CREATE_DEVICE_FLAG(0)
         };
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        let mut chosen = D3D_FEATURE_LEVEL(0);
-        unsafe {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                flags,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                Some(&mut chosen),
-                Some(&mut context),
-            )
-        }
-        .map_err(|error| windows_error(format!("Direct3D 11 device creation failed: {error}")))?;
-        let device = device.ok_or_else(|| windows_error("Direct3D 11 created no device"))?;
-        let context =
-            context.ok_or_else(|| windows_error("Direct3D 11 created no immediate context"))?;
+        let (device, context) = create_device(capture, feature_level, flags)?;
         let info_queue = if validate {
             let queue = device.cast::<ID3D11InfoQueue>().map_err(|error| {
                 windows_error(format!("Direct3D 11 info queue is unavailable: {error}"))
@@ -542,10 +648,27 @@ impl Scene {
         } else {
             None
         };
+        let device3 = device.cast::<ID3D11Device3>().ok();
+        let standard_swizzle = {
+            let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+            device3.is_some()
+                && unsafe {
+                    device.CheckFeatureSupport(
+                        D3D11_FEATURE_D3D11_OPTIONS2,
+                        (&raw mut options).cast(),
+                        std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+                    )
+                }
+                .is_ok()
+                && options.StandardSwizzle.as_bool()
+        };
         let video_device = device.cast::<ID3D11VideoDevice>().ok();
         let mut scene = Self {
             device,
             context,
+            device3,
+            standard_swizzle,
+            warnings: Vec::new(),
             resources: BTreeMap::new(),
             class_linkages: BTreeMap::new(),
             class_instances: BTreeMap::new(),
@@ -592,8 +715,16 @@ impl Scene {
     }
 
     fn create_resources(&mut self, capture: &Capture) -> Result<(), Error> {
+        let mut warnings = Vec::new();
         for (&id, entry) in &capture.resources {
-            let replay_desc = replay_resource_desc(capture, id, &entry.resource);
+            let replay_desc = replay_resource_desc(
+                capture,
+                id,
+                &entry.resource,
+                self.standard_swizzle,
+                self.device3.is_some(),
+                &mut warnings,
+            );
             let reserve = match &replay_desc.kind {
                 md::ResourceKind::Buffer(desc) => {
                     let windows_desc = translate::buffer_desc_to_windows(desc);
@@ -717,16 +848,59 @@ impl Scene {
                         _ => Vec::new(),
                     };
                     let mut texture: Option<ID3D11Texture2D> = None;
-                    let create_result = unsafe {
-                        self.device.CreateTexture2D(
-                            &windows_desc,
-                            if subresources.is_empty() {
-                                None
-                            } else {
-                                Some(subresources.as_ptr())
-                            },
-                            Some(&mut texture),
-                        )
+                    let initial_pointer = if subresources.is_empty() {
+                        None
+                    } else {
+                        Some(subresources.as_ptr())
+                    };
+                    let create_result = if desc.layout != md::TEXTURE_LAYOUT_UNDEFINED {
+                        let device3 = self.device3.as_ref().ok_or_else(|| {
+                            windows_error(format!(
+                                "Direct3D 11 texture {} requires ID3D11Device3 to recreate layout {}",
+                                id.raw(),
+                                desc.layout
+                            ))
+                        })?;
+                        let mut windows_desc1 = translate::texture2d_desc_to_windows1(desc);
+                        if desc.sample_count > 1 {
+                            msaa::adjust_creation_desc1(&mut windows_desc1);
+                        }
+                        let mut texture1: Option<ID3D11Texture2D1> = None;
+                        let result = unsafe {
+                            device3.CreateTexture2D1(
+                                &windows_desc1,
+                                initial_pointer,
+                                Some(&mut texture1),
+                            )
+                        };
+                        match result {
+                            Ok(()) => {
+                                let created = texture1.ok_or_else(|| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateTexture2D1 returned no resource {}",
+                                        id.raw()
+                                    ))
+                                })?;
+                                texture = Some(created.cast::<ID3D11Texture2D>().map_err(
+                                    |error| {
+                                        windows_error(format!(
+                                            "Direct3D 11 CreateTexture2D1 resource {} has no base interface: {error}",
+                                            id.raw()
+                                        ))
+                                    },
+                                )?);
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        unsafe {
+                            self.device.CreateTexture2D(
+                                &windows_desc,
+                                initial_pointer,
+                                Some(&mut texture),
+                            )
+                        }
                     };
                     drop(subresources);
                     drop(planar_buffers);
@@ -762,23 +936,62 @@ impl Scene {
                         None => Vec::new(),
                     };
                     let mut texture: Option<ID3D11Texture3D> = None;
-                    unsafe {
-                        self.device
-                            .CreateTexture3D(
-                                &windows_desc,
-                                if subresources.is_empty() {
-                                    None
-                                } else {
-                                    Some(subresources.as_ptr())
-                                },
-                                Some(&mut texture),
-                            )
-                            .map_err(|error| {
-                                windows_error(format!(
-                                    "Direct3D 11 CreateTexture3D for resource {} failed: {error}",
-                                    id.raw()
-                                ))
-                            })?;
+                    let initial_pointer = if subresources.is_empty() {
+                        None
+                    } else {
+                        Some(subresources.as_ptr())
+                    };
+                    if desc.layout != md::TEXTURE_LAYOUT_UNDEFINED {
+                        let device3 = self.device3.as_ref().ok_or_else(|| {
+                            windows_error(format!(
+                                "Direct3D 11 texture3d {} requires ID3D11Device3 to recreate layout {}",
+                                id.raw(),
+                                desc.layout
+                            ))
+                        })?;
+                        let windows_desc1 = translate::texture3d_desc_to_windows1(desc);
+                        let mut texture1: Option<ID3D11Texture3D1> = None;
+                        unsafe {
+                            device3
+                                .CreateTexture3D1(
+                                    &windows_desc1,
+                                    initial_pointer,
+                                    Some(&mut texture1),
+                                )
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateTexture3D1 for resource {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
+                        let created = texture1.ok_or_else(|| {
+                            windows_error(format!(
+                                "Direct3D 11 CreateTexture3D1 returned no resource {}",
+                                id.raw()
+                            ))
+                        })?;
+                        texture = Some(created.cast::<ID3D11Texture3D>().map_err(|error| {
+                            windows_error(format!(
+                                "Direct3D 11 CreateTexture3D1 resource {} has no base interface: {error}",
+                                id.raw()
+                            ))
+                        })?);
+                    } else {
+                        unsafe {
+                            self.device
+                                .CreateTexture3D(
+                                    &windows_desc,
+                                    initial_pointer,
+                                    Some(&mut texture),
+                                )
+                                .map_err(|error| {
+                                    windows_error(format!(
+                                        "Direct3D 11 CreateTexture3D for resource {} failed: {error}",
+                                        id.raw()
+                                    ))
+                                })?;
+                        }
                     }
                     ResourceHandle::Texture3D(texture.ok_or_else(|| {
                         windows_error(format!(
@@ -790,6 +1003,7 @@ impl Scene {
             };
             self.resources.insert(id, (entry.resource.clone(), reserve));
         }
+        self.warnings.extend(warnings);
         Ok(())
     }
 
@@ -4892,117 +5106,17 @@ impl Scene {
                 } => {
                     let desc = self.descriptor(*resource)?;
                     let resource = self.resource_raw(*resource)?;
-                    let device3 = self.device.cast::<ID3D11Device3>().map_err(|error| {
-                        windows_error(format!(
-                            "Direct3D 11 WriteToSubresource requires ID3D11Device3: {error}"
-                        ))
-                    })?;
-                    let raw3 = Interface::as_raw(&device3);
-                    let vtable3 = unsafe { &**(raw3 as *const *const ID3D11Device3_Vtbl) };
-                    match &desc.kind {
-                        md::ResourceKind::Buffer(buffer) => {
-                            if destination_box.is_some() {
-                                return Err(windows_error(
-                                    "Direct3D 11 buffer WriteToSubresource cannot carry a box",
-                                ));
-                            }
-                            if data.len() != buffer.byte_width as usize {
-                                return Err(windows_error(format!(
-                                    "Direct3D 11 WriteToSubresource carries {} bytes, expected {}",
-                                    data.len(),
-                                    buffer.byte_width
-                                )));
-                            }
-                            unsafe {
-                                (vtable3.WriteToSubresource)(
-                                    raw3,
-                                    resource,
-                                    *subresource,
-                                    std::ptr::null(),
-                                    data.as_ptr().cast::<c_void>(),
-                                    0,
-                                    0,
-                                );
-                            }
-                        }
-                        kind => {
-                            if let Some(layout) = planar_layout(kind).map_err(windows_error)? {
-                                if destination_box.is_some() {
-                                    return Err(windows_error(
-                                        "Direct3D 11 planar WriteToSubresource cannot carry a box",
-                                    ));
-                                }
-                                if *subresource >= layout.layers {
-                                    return Err(windows_error(format!(
-                                        "Direct3D 11 planar subresource {subresource} is out of range"
-                                    )));
-                                }
-                                let pitch = layout.native_pitch().map_err(windows_error)?;
-                                let size =
-                                    layout.native_layer_size(pitch).map_err(windows_error)?;
-                                let mut native = vec![0u8; size];
-                                layout
-                                    .unpack_layer_subresource(
-                                        *subresource,
-                                        data,
-                                        pitch,
-                                        &mut native,
-                                    )
-                                    .map_err(windows_error)?;
-                                let depth_pitch = u32::try_from(size).map_err(|_| {
-                                    windows_error(
-                                        "Direct3D 11 planar WriteToSubresource depth pitch exceeds u32",
-                                    )
-                                })?;
-                                unsafe {
-                                    (vtable3.WriteToSubresource)(
-                                        raw3,
-                                        resource,
-                                        *subresource,
-                                        std::ptr::null(),
-                                        native.as_ptr().cast::<c_void>(),
-                                        pitch,
-                                        depth_pitch,
-                                    );
-                                }
-                                continue;
-                            }
-                            let (rect, extent, row_bytes) = content::box_for_subresource(
-                                desc,
-                                *subresource,
-                                destination_box.as_ref(),
-                            )
-                            .map_err(windows_error)?;
-                            let format = content::format_of(kind).ok_or_else(|| {
-                                windows_error(
-                                    "Direct3D 11 WriteToSubresource texture has no format",
-                                )
-                            })?;
-                            let rows =
-                                content::format_rows(format, extent[1]).map_err(windows_error)?;
-                            let expected = row_bytes as usize * rows as usize * extent[2] as usize;
-                            if data.len() != expected {
-                                return Err(windows_error(format!(
-                                    "Direct3D 11 WriteToSubresource carries {} bytes, expected {expected}",
-                                    data.len()
-                                )));
-                            }
-                            let depth_pitch = row_bytes.checked_mul(rows).ok_or_else(|| {
-                                windows_error("Direct3D 11 WriteToSubresource depth pitch overflow")
-                            })?;
-                            unsafe {
-                                (vtable3.WriteToSubresource)(
-                                    raw3,
-                                    resource,
-                                    *subresource,
-                                    &rect,
-                                    data.as_ptr().cast::<c_void>(),
-                                    row_bytes,
-                                    depth_pitch,
-                                );
-                            }
-                        }
+                    unsafe {
+                        content::apply_update(
+                            context,
+                            resource,
+                            desc,
+                            *subresource,
+                            destination_box.as_ref(),
+                            data,
+                        )
                     }
+                    .map_err(windows_error)?;
                 }
                 md::Command::AcquireKeyedMutex { .. } | md::Command::ReleaseKeyedMutex { .. } => {}
                 command @ (md::Command::VideoDecoderBeginFrame { .. }
@@ -5641,6 +5755,7 @@ pub fn replay(
         (comparison, readback)
     };
     comparison.validation = scene.validation();
+    comparison.warnings = scene.warnings.clone();
     Ok(ReplayOutcome {
         comparison,
         readback,

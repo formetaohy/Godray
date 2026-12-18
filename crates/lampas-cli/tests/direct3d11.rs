@@ -89,6 +89,8 @@ fn write_capture(path: &Path) -> Vec<u8> {
         bind_flags: 32,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     };
     let layout = msaa_layout11(&msaa).unwrap();
     assert_eq!(layout.total_bytes, 256);
@@ -130,6 +132,8 @@ fn write_capture(path: &Path) -> Vec<u8> {
                     bind_flags: 8,
                     cpu_access_flags: 0,
                     misc_flags: 0,
+
+                    layout: 0,
                 }),
                 initial: None,
             },
@@ -584,6 +588,8 @@ fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
                     bind_flags: 0x20,
                     cpu_access_flags: 0,
                     misc_flags: 0,
+
+                    layout: 0,
                 }),
                 initial: None,
             },
@@ -709,6 +715,8 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
                     bind_flags: 8,
                     cpu_access_flags: 0,
                     misc_flags: 0x40000,
+
+                    layout: 0,
                 }),
                 initial: None,
             },
@@ -1154,6 +1162,8 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
                     bind_flags: 32,
                     cpu_access_flags: 0,
                     misc_flags: 0,
+
+                    layout: 0,
                 }),
                 initial: None,
             },
@@ -1663,6 +1673,8 @@ fn direct3d11_reports_video_processor_and_decoder_events() {
         bind_flags: 0,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     };
     let records = vec![
         md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),

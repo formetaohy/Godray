@@ -169,14 +169,8 @@ pub(crate) fn plan(texture: &md::Texture2DDesc) -> Result<MsaaPlan, String> {
     crate::windows::multisample::plan(&fake)
 }
 
-pub(super) fn adjust_creation_desc(desc: &mut D3D11_TEXTURE2D_DESC) -> bool {
-    if desc.SampleDesc.Count <= 1 {
-        return false;
-    }
-    let original_format = desc.Format;
-    let original_bind = desc.BindFlags;
-    desc.BindFlags |= BIND_SHADER_RESOURCE;
-    desc.Format = DXGI_FORMAT(match desc.Format.0 {
+fn adjust_msaa_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    DXGI_FORMAT(match format.0 {
         55 => 53,
         45 => 44,
         40 => 39,
@@ -184,8 +178,26 @@ pub(super) fn adjust_creation_desc(desc: &mut D3D11_TEXTURE2D_DESC) -> bool {
         29 => 27,
         91 => 90,
         other => other,
-    });
-    desc.Format != original_format || desc.BindFlags != original_bind
+    })
+}
+
+fn adjust_msaa_desc(sample_count: u32, format: &mut DXGI_FORMAT, bind_flags: &mut u32) -> bool {
+    if sample_count <= 1 {
+        return false;
+    }
+    let original_format = *format;
+    let original_bind = *bind_flags;
+    *bind_flags |= BIND_SHADER_RESOURCE;
+    *format = adjust_msaa_format(*format);
+    *format != original_format || *bind_flags != original_bind
+}
+
+pub(super) fn adjust_creation_desc(desc: &mut D3D11_TEXTURE2D_DESC) -> bool {
+    adjust_msaa_desc(desc.SampleDesc.Count, &mut desc.Format, &mut desc.BindFlags)
+}
+
+pub(super) fn adjust_creation_desc1(desc: &mut D3D11_TEXTURE2D_DESC1) -> bool {
+    adjust_msaa_desc(desc.SampleDesc.Count, &mut desc.Format, &mut desc.BindFlags)
 }
 
 pub(super) fn rtv_desc_for_null(desc: &md::Texture2DDesc) -> Option<D3D11_RENDER_TARGET_VIEW_DESC> {

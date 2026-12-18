@@ -74,6 +74,24 @@ pub(super) fn texture2d_desc_from_windows(desc: &D3D11_TEXTURE2D_DESC) -> md::Te
         bind_flags: desc.BindFlags,
         cpu_access_flags: desc.CPUAccessFlags,
         misc_flags: desc.MiscFlags,
+        layout: md::TEXTURE_LAYOUT_UNDEFINED,
+    }
+}
+
+pub(super) fn texture2d_desc1_from_windows(desc: &D3D11_TEXTURE2D_DESC1) -> md::Texture2DDesc {
+    md::Texture2DDesc {
+        width: desc.Width,
+        height: desc.Height,
+        mip_levels: desc.MipLevels,
+        array_size: desc.ArraySize,
+        format: desc.Format.0 as u32,
+        sample_count: desc.SampleDesc.Count,
+        sample_quality: desc.SampleDesc.Quality,
+        usage: desc.Usage.0 as u32,
+        bind_flags: desc.BindFlags,
+        cpu_access_flags: desc.CPUAccessFlags,
+        misc_flags: desc.MiscFlags,
+        layout: desc.TextureLayout.0 as u32,
     }
 }
 
@@ -95,6 +113,25 @@ pub(super) fn texture2d_desc_to_windows(desc: &md::Texture2DDesc) -> D3D11_TEXTU
     }
 }
 
+pub(super) fn texture2d_desc_to_windows1(desc: &md::Texture2DDesc) -> D3D11_TEXTURE2D_DESC1 {
+    D3D11_TEXTURE2D_DESC1 {
+        Width: desc.width,
+        Height: desc.height,
+        MipLevels: desc.mip_levels,
+        ArraySize: desc.array_size,
+        Format: DXGI_FORMAT(desc.format as i32),
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: desc.sample_count,
+            Quality: desc.sample_quality,
+        },
+        Usage: D3D11_USAGE(desc.usage as i32),
+        BindFlags: desc.bind_flags,
+        CPUAccessFlags: desc.cpu_access_flags,
+        MiscFlags: desc.misc_flags,
+        TextureLayout: D3D11_TEXTURE_LAYOUT(desc.layout as i32),
+    }
+}
+
 pub(super) fn texture3d_desc_from_windows(desc: &D3D11_TEXTURE3D_DESC) -> md::Texture3DDesc {
     md::Texture3DDesc {
         width: desc.Width,
@@ -106,6 +143,22 @@ pub(super) fn texture3d_desc_from_windows(desc: &D3D11_TEXTURE3D_DESC) -> md::Te
         bind_flags: desc.BindFlags,
         cpu_access_flags: desc.CPUAccessFlags,
         misc_flags: desc.MiscFlags,
+        layout: md::TEXTURE_LAYOUT_UNDEFINED,
+    }
+}
+
+pub(super) fn texture3d_desc1_from_windows(desc: &D3D11_TEXTURE3D_DESC1) -> md::Texture3DDesc {
+    md::Texture3DDesc {
+        width: desc.Width,
+        height: desc.Height,
+        depth: desc.Depth,
+        mip_levels: desc.MipLevels,
+        format: desc.Format.0 as u32,
+        usage: desc.Usage.0 as u32,
+        bind_flags: desc.BindFlags,
+        cpu_access_flags: desc.CPUAccessFlags,
+        misc_flags: desc.MiscFlags,
+        layout: desc.TextureLayout.0 as u32,
     }
 }
 
@@ -120,6 +173,21 @@ pub(super) fn texture3d_desc_to_windows(desc: &md::Texture3DDesc) -> D3D11_TEXTU
         BindFlags: desc.bind_flags,
         CPUAccessFlags: desc.cpu_access_flags,
         MiscFlags: desc.misc_flags,
+    }
+}
+
+pub(super) fn texture3d_desc_to_windows1(desc: &md::Texture3DDesc) -> D3D11_TEXTURE3D_DESC1 {
+    D3D11_TEXTURE3D_DESC1 {
+        Width: desc.width,
+        Height: desc.height,
+        Depth: desc.depth,
+        MipLevels: desc.mip_levels,
+        Format: DXGI_FORMAT(desc.format as i32),
+        Usage: D3D11_USAGE(desc.usage as i32),
+        BindFlags: desc.bind_flags,
+        CPUAccessFlags: desc.cpu_access_flags,
+        MiscFlags: desc.misc_flags,
+        TextureLayout: D3D11_TEXTURE_LAYOUT(desc.layout as i32),
     }
 }
 

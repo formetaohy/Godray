@@ -2,6 +2,10 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::error::{Error, Result};
 
+pub const TEXTURE_LAYOUT_UNDEFINED: u32 = 0;
+pub const TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
+pub const TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE: u32 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferDesc {
     pub byte_width: u32,
@@ -85,6 +89,7 @@ pub struct Texture2DDesc {
     pub bind_flags: u32,
     pub cpu_access_flags: u32,
     pub misc_flags: u32,
+    pub layout: u32,
 }
 
 impl Texture2DDesc {
@@ -100,6 +105,7 @@ impl Texture2DDesc {
         writer.u32(self.bind_flags);
         writer.u32(self.cpu_access_flags);
         writer.u32(self.misc_flags);
+        writer.u32(self.layout);
     }
 
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -115,6 +121,7 @@ impl Texture2DDesc {
             bind_flags: reader.u32()?,
             cpu_access_flags: reader.u32()?,
             misc_flags: reader.u32()?,
+            layout: reader.u32()?,
         })
     }
 }
@@ -130,6 +137,7 @@ pub struct Texture3DDesc {
     pub bind_flags: u32,
     pub cpu_access_flags: u32,
     pub misc_flags: u32,
+    pub layout: u32,
 }
 
 impl Texture3DDesc {
@@ -143,6 +151,7 @@ impl Texture3DDesc {
         writer.u32(self.bind_flags);
         writer.u32(self.cpu_access_flags);
         writer.u32(self.misc_flags);
+        writer.u32(self.layout);
     }
 
     pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -156,6 +165,7 @@ impl Texture3DDesc {
             bind_flags: reader.u32()?,
             cpu_access_flags: reader.u32()?,
             misc_flags: reader.u32()?,
+            layout: reader.u32()?,
         })
     }
 }

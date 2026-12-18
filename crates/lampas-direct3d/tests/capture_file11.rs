@@ -85,6 +85,8 @@ fn records() -> Vec<md::Record> {
                     bind_flags: 0x28,
                     cpu_access_flags: 0,
                     misc_flags: 0,
+
+                    layout: 0,
                 }),
                 initial: None,
             },
@@ -609,6 +611,8 @@ fn direct3d11_texture_layout_orders_layers_then_mips() {
         bind_flags: 0x28,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     };
     let kind = md::ResourceKind::Texture2D(desc);
     let slices = d3d11::resource_layout(&kind).unwrap();
@@ -655,6 +659,8 @@ fn direct3d11_texture_layout_rejects_multisampling_and_unknown() {
         bind_flags: 0x20,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     };
     assert!(d3d11::resource_layout(&md::ResourceKind::Texture2D(msaa)).is_err());
     let unknown = md::Texture2DDesc {
@@ -711,6 +717,8 @@ fn direct3d11_one_and_three_dimensional_layouts_shrink_extents_and_mips() {
         bind_flags: 8,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     });
     let slices = d3d11::resource_layout(&texture3d).unwrap();
     assert_eq!(slices.len(), 3);
@@ -747,6 +755,8 @@ fn direct3d11_one_and_three_dimensional_layouts_shrink_extents_and_mips() {
         bind_flags: 32,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     };
     let layout = msaa_layout11(&color_msaa).unwrap();
     assert_eq!(layout.planes.len(), 1);
@@ -789,6 +799,8 @@ fn direct3d11_planar_layout_packs_planes_and_layers() {
         bind_flags: 0x20,
         cpu_access_flags: 0,
         misc_flags: 0,
+
+        layout: 0,
     };
     let kind = md::ResourceKind::Texture2D(base);
     let layout = d3d11::planar_layout(&kind).unwrap().unwrap();

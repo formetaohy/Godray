@@ -817,6 +817,7 @@ fn direct3d11_records_round_trip_every_variant() {
             bind_flags: 0x28,
             cpu_access_flags: 0,
             misc_flags: 0,
+            layout: md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
         }),
         initial: None,
     };
@@ -955,6 +956,7 @@ fn direct3d11_records_round_trip_every_variant() {
                 bind_flags: 8,
                 cpu_access_flags: 0,
                 misc_flags: 0,
+                layout: md::TEXTURE_LAYOUT_ROW_MAJOR,
             }),
             initial: None,
         },
@@ -974,6 +976,7 @@ fn direct3d11_records_round_trip_every_variant() {
                 bind_flags: 32,
                 cpu_access_flags: 0,
                 misc_flags: 0,
+                layout: 0,
             }),
             initial: None,
         },

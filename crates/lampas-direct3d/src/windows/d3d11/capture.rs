@@ -1000,12 +1000,14 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
             ID3D11DeviceChild::IID,
             ID3D11Resource::IID,
             ID3D11Texture2D::IID,
+            ID3D11Texture2D1::IID,
         ],
         Kind::Texture3D => vec![
             unknown,
             ID3D11DeviceChild::IID,
             ID3D11Resource::IID,
             ID3D11Texture3D::IID,
+            ID3D11Texture3D1::IID,
         ],
         Kind::RenderTargetView => vec![
             unknown,
@@ -5267,7 +5269,7 @@ fn table_for(kind: Kind) -> Vec<usize> {
         Kind::Buffer => forward_all_table(std::mem::size_of::<ID3D11Buffer_Vtbl>() / 8),
         Kind::Texture1D => forward_all_table(std::mem::size_of::<ID3D11Texture1D_Vtbl>() / 8),
         Kind::Texture2D => texture2d_table(),
-        Kind::Texture3D => forward_all_table(std::mem::size_of::<ID3D11Texture3D_Vtbl>() / 8),
+        Kind::Texture3D => texture3d_table(),
         Kind::RenderTargetView => {
             forward_all_table(std::mem::size_of::<ID3D11RenderTargetView1_Vtbl>() / 8)
         }
@@ -5380,10 +5382,12 @@ fn dxgi_keyed_mutex_table() -> Vec<usize> {
 }
 
 fn texture2d_table() -> Vec<usize> {
-    let slots = std::mem::size_of::<ID3D11Texture2D_Vtbl>() / 8;
+    let slots = std::mem::size_of::<ID3D11Texture2D1_Vtbl>() / 8;
     let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
     table[std::mem::offset_of!(ID3D11Texture2D_Vtbl, GetDesc) / 8] =
         texture2d_get_desc as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Texture2D1_Vtbl, GetDesc1) / 8] =
+        texture2d_get_desc1 as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -5408,6 +5412,83 @@ unsafe extern "system" fn texture2d_get_desc(this: *mut c_void, desc: *mut D3D11
     }
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Texture2D_Vtbl) };
     unsafe { (vtable.GetDesc)(wrapper.inner, desc) };
+}
+
+unsafe extern "system" fn texture2d_get_desc1(this: *mut c_void, desc: *mut D3D11_TEXTURE2D_DESC1) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if !desc.is_null() {
+        let guard = state();
+        if let Some(desc_md) = guard
+            .resources
+            .get(&wrapper.object_id)
+            .and_then(|resource| match &resource.desc.kind {
+                md::ResourceKind::Texture2D(texture) => Some(*texture),
+                _ => None,
+            })
+        {
+            unsafe {
+                *desc = translate::texture2d_desc_to_windows1(&desc_md);
+            }
+            return;
+        }
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Texture2D1_Vtbl) };
+    unsafe { (vtable.GetDesc1)(wrapper.inner, desc) };
+}
+
+fn texture3d_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3D11Texture3D1_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(ID3D11Texture3D_Vtbl, GetDesc) / 8] =
+        texture3d_get_desc as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Texture3D1_Vtbl, GetDesc1) / 8] =
+        texture3d_get_desc1 as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+unsafe extern "system" fn texture3d_get_desc(this: *mut c_void, desc: *mut D3D11_TEXTURE3D_DESC) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if !desc.is_null() {
+        let guard = state();
+        if let Some(desc_md) = guard
+            .resources
+            .get(&wrapper.object_id)
+            .and_then(|resource| match &resource.desc.kind {
+                md::ResourceKind::Texture3D(texture) => Some(*texture),
+                _ => None,
+            })
+        {
+            unsafe {
+                *desc = translate::texture3d_desc_to_windows(&desc_md);
+            }
+            return;
+        }
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Texture3D_Vtbl) };
+    unsafe { (vtable.GetDesc)(wrapper.inner, desc) };
+}
+
+unsafe extern "system" fn texture3d_get_desc1(this: *mut c_void, desc: *mut D3D11_TEXTURE3D_DESC1) {
+    let wrapper = unsafe { wrapper_from(this) };
+    if !desc.is_null() {
+        let guard = state();
+        if let Some(desc_md) = guard
+            .resources
+            .get(&wrapper.object_id)
+            .and_then(|resource| match &resource.desc.kind {
+                md::ResourceKind::Texture3D(texture) => Some(*texture),
+                _ => None,
+            })
+        {
+            unsafe {
+                *desc = translate::texture3d_desc_to_windows1(&desc_md);
+            }
+            return;
+        }
+    }
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Texture3D1_Vtbl) };
+    unsafe { (vtable.GetDesc1)(wrapper.inner, desc) };
 }
 
 fn swapchain_table() -> Vec<usize> {
@@ -6268,6 +6349,23 @@ unsafe fn texture_initial_data(
         }
     }
     Ok(Some(data))
+}
+
+fn validate_texture_layout(kind: &md::ResourceKind) -> Result<(), String> {
+    let layout = match kind {
+        md::ResourceKind::Texture2D(texture) => texture.layout,
+        md::ResourceKind::Texture3D(texture) => texture.layout,
+        md::ResourceKind::Buffer(_) | md::ResourceKind::Texture1D(_) => return Ok(()),
+    };
+    if layout != md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE {
+        return Ok(());
+    }
+    let slices = resource_layout(kind)?;
+    for slice in &slices {
+        crate::standard_swizzle::resource_layout_11(kind, slice.subresource)?
+            .ok_or_else(|| "Direct3D 11 texture is not using standard swizzle".to_owned())?;
+    }
+    Ok(())
 }
 
 fn validate_texture_format(kind: &md::ResourceKind) -> Result<(), String> {
@@ -9397,6 +9495,13 @@ unsafe fn capture_mapped_data(
         }
         .to_vec()),
         kind => {
+            if let Some(layout) = crate::standard_swizzle::resource_layout_11(kind, subresource)? {
+                let swizzled = usize::try_from(layout.swizzled_bytes()).map_err(|_| {
+                    "Direct3D 11 standard swizzle mapping exceeds this host".to_owned()
+                })?;
+                let bytes = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), swizzled) };
+                return layout.unswizzle(bytes);
+            }
             if let Some(layout) = planar_layout(kind)? {
                 if subresource >= layout.layers {
                     return Err(format!(
@@ -11149,35 +11254,56 @@ unsafe extern "system" fn device_create_texture2d1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    if desc.is_null() {
-        let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    if desc.is_null() || state().finished {
         return unsafe { (vtable.CreateTexture2D1)(wrapper.inner, desc, initial, output) };
     }
-    if state().finished {
-        let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
-        return unsafe { (vtable.CreateTexture2D1)(wrapper.inner, desc, initial, output) };
+    let original_desc = unsafe { *desc };
+    let mut adjusted = original_desc;
+    let changed = msaa::adjust_creation_desc1(&mut adjusted);
+    let call_desc = if changed { &adjusted } else { desc };
+    let result = unsafe { (vtable.CreateTexture2D1)(wrapper.inner, call_desc, initial, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
     }
-    let value = unsafe { &*desc };
-    if value.TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED
-        && value.TextureLayout != D3D11_TEXTURE_LAYOUT_ROW_MAJOR
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let model = translate::texture2d_desc1_from_windows(&original_desc);
+    if model.misc_flags & UNSUPPORTED_MISC_FLAGS != 0 {
+        abort_capture(&format!(
+            "Direct3D 11 texture misc flags 0x{:x} are not supported yet",
+            model.misc_flags
+        ));
+    }
+    let kind = md::ResourceKind::Texture2D(model);
+    if let Err(message) =
+        validate_texture_format(&kind).and_then(|_| validate_texture_layout(&kind))
     {
-        abort_capture(
-            "Direct3D 11 CreateTexture2D1 with a 64KB standard swizzle texture layout is not supported yet",
-        );
+        abort_capture(&message);
     }
-    let legacy = D3D11_TEXTURE2D_DESC {
-        Width: value.Width,
-        Height: value.Height,
-        MipLevels: value.MipLevels,
-        ArraySize: value.ArraySize,
-        Format: value.Format,
-        SampleDesc: value.SampleDesc,
-        Usage: value.Usage,
-        BindFlags: value.BindFlags,
-        CPUAccessFlags: value.CPUAccessFlags,
-        MiscFlags: value.MiscFlags,
+    let initial = if model.sample_count > 1 {
+        None
+    } else {
+        match unsafe { texture_initial_data(&kind, initial) } {
+            Ok(initial) => initial,
+            Err(message) => abort_capture(&message),
+        }
     };
-    unsafe { device_create_texture2d(this, &legacy, initial, output) }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let (_, wrapped) = register_resource_locked(
+        &mut guard,
+        raw,
+        md::ResourceDesc { kind, initial },
+        Kind::Texture2D,
+    );
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
 }
 
 unsafe extern "system" fn device_create_texture3d1(
@@ -11187,34 +11313,48 @@ unsafe extern "system" fn device_create_texture3d1(
     output: *mut *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    if desc.is_null() {
-        let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
+    if desc.is_null() || state().finished {
         return unsafe { (vtable.CreateTexture3D1)(wrapper.inner, desc, initial, output) };
     }
-    if state().finished {
-        let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device3_Vtbl) };
-        return unsafe { (vtable.CreateTexture3D1)(wrapper.inner, desc, initial, output) };
+    let result = unsafe { (vtable.CreateTexture3D1)(wrapper.inner, desc, initial, output) };
+    if result.0 < 0 || output.is_null() {
+        return result;
     }
-    let value = unsafe { &*desc };
-    if value.TextureLayout != D3D11_TEXTURE_LAYOUT_UNDEFINED
-        && value.TextureLayout != D3D11_TEXTURE_LAYOUT_ROW_MAJOR
+    let raw = unsafe { *output };
+    if raw.is_null() || state().finished {
+        return result;
+    }
+    let model = translate::texture3d_desc1_from_windows(unsafe { &*desc });
+    if model.misc_flags & UNSUPPORTED_MISC_FLAGS != 0 {
+        abort_capture(&format!(
+            "Direct3D 11 texture misc flags 0x{:x} are not supported yet",
+            model.misc_flags
+        ));
+    }
+    let kind = md::ResourceKind::Texture3D(model);
+    if let Err(message) =
+        validate_texture_format(&kind).and_then(|_| validate_texture_layout(&kind))
     {
-        abort_capture(
-            "Direct3D 11 CreateTexture3D1 with a 64KB standard swizzle texture layout is not supported yet",
-        );
+        abort_capture(&message);
     }
-    let legacy = D3D11_TEXTURE3D_DESC {
-        Width: value.Width,
-        Height: value.Height,
-        Depth: value.Depth,
-        MipLevels: value.MipLevels,
-        Format: value.Format,
-        Usage: value.Usage,
-        BindFlags: value.BindFlags,
-        CPUAccessFlags: value.CPUAccessFlags,
-        MiscFlags: value.MiscFlags,
+    let initial = match unsafe { texture_initial_data(&kind, initial) } {
+        Ok(initial) => initial,
+        Err(message) => abort_capture(&message),
     };
-    unsafe { device_create_texture3d(this, &legacy, initial, output) }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let (_, wrapped) = register_resource_locked(
+        &mut guard,
+        raw,
+        md::ResourceDesc { kind, initial },
+        Kind::Texture3D,
+    );
+    drop(guard);
+    unsafe { *output = wrapped };
+    result
 }
 
 unsafe extern "system" fn device_write_to_subresource(

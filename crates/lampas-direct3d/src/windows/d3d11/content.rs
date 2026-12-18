@@ -69,6 +69,7 @@ pub(super) fn staging_desc(desc: &md::ResourceDesc) -> (&'static str, md::Resour
             staging.bind_flags = 0;
             staging.cpu_access_flags = D3D11_CPU_ACCESS_READ.0 as u32;
             staging.misc_flags = 0;
+            staging.layout = md::TEXTURE_LAYOUT_UNDEFINED;
             staging.format = concrete_format(texture.format, texture.bind_flags & 0x40 != 0);
             (
                 "texture2d",
@@ -84,6 +85,7 @@ pub(super) fn staging_desc(desc: &md::ResourceDesc) -> (&'static str, md::Resour
             staging.bind_flags = 0;
             staging.cpu_access_flags = D3D11_CPU_ACCESS_READ.0 as u32;
             staging.misc_flags = 0;
+            staging.layout = md::TEXTURE_LAYOUT_UNDEFINED;
             staging.format = concrete_format(texture.format, texture.bind_flags & 0x40 != 0);
             (
                 "texture3d",
@@ -334,6 +336,7 @@ unsafe fn write_planar_contents(
     staging_desc.bind_flags = 0;
     staging_desc.cpu_access_flags = D3D11_CPU_ACCESS_WRITE.0 as u32;
     staging_desc.misc_flags = 0;
+    staging_desc.layout = md::TEXTURE_LAYOUT_UNDEFINED;
     let windows_desc = texture2d_desc_to_windows(&staging_desc);
     let mut staging: Option<ID3D11Texture2D> = None;
     unsafe {
@@ -674,11 +677,13 @@ fn set_usage(kind: &mut md::ResourceKind, usage: u32) {
             texture.usage = usage;
             texture.cpu_access_flags = 0;
             texture.misc_flags = 0;
+            texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
         }
         md::ResourceKind::Texture3D(texture) => {
             texture.usage = usage;
             texture.cpu_access_flags = 0;
             texture.misc_flags = 0;
+            texture.layout = md::TEXTURE_LAYOUT_UNDEFINED;
         }
     }
 }
@@ -807,9 +812,16 @@ pub(super) unsafe fn apply_update(
         return Ok(());
     }
     match &desc.kind {
-        md::ResourceKind::Buffer(_) => {
+        md::ResourceKind::Buffer(buffer) => {
             if destination_box.is_some() {
                 return Err("Direct3D 11 buffer UpdateSubresource cannot carry a box".to_owned());
+            }
+            if data.len() != buffer.byte_width as usize {
+                return Err(format!(
+                    "Direct3D 11 buffer UpdateSubresource has {} bytes, expected {}",
+                    data.len(),
+                    buffer.byte_width
+                ));
             }
             unsafe {
                 context.UpdateSubresource(&*view, 0, None, data.as_ptr().cast::<c_void>(), 0, 0);
@@ -849,6 +861,22 @@ pub(super) unsafe fn apply_update(
     }
 }
 
+fn must_upload_with_update(kind: &md::ResourceKind) -> bool {
+    let (layout, usage, cpu_access_flags) = match kind {
+        md::ResourceKind::Buffer(_) => return false,
+        md::ResourceKind::Texture1D(_) => return false,
+        md::ResourceKind::Texture2D(texture) => {
+            (texture.layout, texture.usage, texture.cpu_access_flags)
+        }
+        md::ResourceKind::Texture3D(texture) => {
+            (texture.layout, texture.usage, texture.cpu_access_flags)
+        }
+    };
+    layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+        || (usage == D3D11_USAGE_DEFAULT.0 as u32
+            && cpu_access_flags & D3D11_CPU_ACCESS_WRITE.0 as u32 == 0)
+}
+
 pub(super) unsafe fn apply_map_write(
     context: &ID3D11DeviceContext,
     resource: *mut c_void,
@@ -857,6 +885,9 @@ pub(super) unsafe fn apply_map_write(
     map_type: u32,
     data: &[u8],
 ) -> Result<(), String> {
+    if must_upload_with_update(&desc.kind) {
+        return unsafe { apply_update(context, resource, desc, subresource, None, data) };
+    }
     let view = unsafe { resource_view(resource) };
     let map = D3D11_MAP(map_type as i32);
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

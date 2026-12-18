@@ -14,7 +14,7 @@ use lampas_core::{CallStack, ObjectId};
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
-use crate::standard_swizzle::StandardSwizzle2d;
+use crate::standard_swizzle::StandardSwizzle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -300,12 +300,11 @@ struct InterfaceProxy {
     _storage: Box<[usize]>,
 }
 
-struct MappedBuffer {
+struct MappedSubresource {
     pointer: usize,
     shadow: Option<Vec<u8>>,
     maps: u32,
-    subresource: u32,
-    standard_swizzle: Option<StandardSwizzle2d>,
+    standard_swizzle: Option<StandardSwizzle>,
 }
 
 struct LiveResource {
@@ -317,7 +316,7 @@ struct LiveResource {
     layouts: Vec<Option<u32>>,
     resident: bool,
     protected: bool,
-    mapped: Option<MappedBuffer>,
+    mapped: BTreeMap<u32, MappedSubresource>,
     _owned: ID3D12Resource,
 }
 
@@ -6922,7 +6921,7 @@ unsafe fn register_resource(
             layouts: layouts.clone(),
             resident,
             protected,
-            mapped: None,
+            mapped: BTreeMap::new(),
             _owned: owned,
         },
     );
@@ -6948,30 +6947,11 @@ unsafe fn register_resource(
 fn standard_swizzle_layout_of(
     desc: &md::ResourceDesc,
     subresource: u32,
-) -> Option<StandardSwizzle2d> {
-    let md::ResourceKind::Texture(texture) = &desc.kind else {
-        return None;
-    };
-    if texture.layout != md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
-        || texture.dimension != md::TextureDimension::Texture2D
-        || texture.mip_levels.max(1) != 1
-        || texture.sample_count > 1
-    {
-        return None;
-    }
-    let layers = u32::from(texture.depth_or_array_size.max(1));
-    if subresource >= layers {
-        return None;
-    }
-    let format = desc.pixel_format()?;
-    let width = u32::try_from(texture.width).ok()?;
-    StandardSwizzle2d::new(format, width, texture.height).ok()
+) -> Result<Option<StandardSwizzle>, String> {
+    crate::standard_swizzle::resource_layout_12(desc, subresource)
 }
 
-fn standard_swizzle_canonical(
-    layout: StandardSwizzle2d,
-    pointer: usize,
-) -> Result<Vec<u8>, String> {
+fn standard_swizzle_canonical(layout: StandardSwizzle, pointer: usize) -> Result<Vec<u8>, String> {
     if pointer == 0 {
         return Err("standard swizzle mapping has a null pointer".to_owned());
     }
@@ -7191,15 +7171,20 @@ unsafe fn capture_write_to_subresource_data(
     }
 }
 
-fn record_mapped_texture_changes(state: &mut State, resource_id: u32, frame: u32) {
-    let Some((pointer, layout, subresource)) = state
+fn record_mapped_texture_changes(
+    state: &mut State,
+    resource_id: u32,
+    subresource: u32,
+    frame: u32,
+) {
+    let Some((pointer, layout)) = state
         .resources
         .get(&resource_id)
-        .and_then(|resource| resource.mapped.as_ref())
+        .and_then(|resource| resource.mapped.get(&subresource))
         .and_then(|mapped| {
             mapped
                 .standard_swizzle
-                .map(|layout| (mapped.pointer, layout, mapped.subresource))
+                .map(|layout| (mapped.pointer, layout))
         })
     else {
         return;
@@ -7216,13 +7201,13 @@ fn record_mapped_texture_changes(state: &mut State, resource_id: u32, frame: u32
     let previous = state
         .resources
         .get(&resource_id)
-        .and_then(|resource| resource.mapped.as_ref())
+        .and_then(|resource| resource.mapped.get(&subresource))
         .and_then(|mapped| mapped.shadow.clone());
     if previous.as_deref() == Some(current.as_slice()) {
         return;
     }
     if let Some(resource) = state.resources.get_mut(&resource_id)
-        && let Some(mapped) = resource.mapped.as_mut()
+        && let Some(mapped) = resource.mapped.get_mut(&subresource)
     {
         mapped.shadow = Some(current.clone());
     }
@@ -7245,13 +7230,14 @@ fn record_mapped_texture_changes(state: &mut State, resource_id: u32, frame: u32
 fn sync_mapped_changes(
     state: &mut State,
     resource_id: u32,
+    subresource: u32,
     begin: usize,
     end: usize,
 ) -> Vec<(u64, Vec<u8>)> {
     let Some(resource) = state.resources.get_mut(&resource_id) else {
         return Vec::new();
     };
-    let Some(mapped) = resource.mapped.as_mut() else {
+    let Some(mapped) = resource.mapped.get_mut(&subresource) else {
         return Vec::new();
     };
     let Some(shadow) = mapped.shadow.as_mut() else {
@@ -7272,11 +7258,17 @@ fn sync_mapped_changes(
     changes
 }
 
-fn record_mapped_changes(state: &mut State, resource_id: u32, begin: usize, end: usize) {
+fn record_mapped_changes(
+    state: &mut State,
+    resource_id: u32,
+    subresource: u32,
+    begin: usize,
+    end: usize,
+) {
     let Some(frame) = state.active.as_ref().map(|active| active.frame) else {
         return;
     };
-    let changes = sync_mapped_changes(state, resource_id, begin, end);
+    let changes = sync_mapped_changes(state, resource_id, subresource, begin, end);
     let resource = ObjectId::from_raw(resource_id);
     for (offset, data) in changes {
         state.records.push(md::Record::Submission {
@@ -7297,61 +7289,69 @@ fn flush_mapped_buffers(state: &mut State) {
     let ids: Vec<u32> = state
         .resources
         .iter()
-        .filter(|(_, resource)| resource.mapped.is_some())
+        .filter(|(_, resource)| !resource.mapped.is_empty())
         .map(|(id, _)| *id)
         .collect();
     for id in ids {
-        let Some((pointer, is_buffer, swizzle, shadow_len)) =
-            state.resources.get(&id).and_then(|resource| {
-                resource.mapped.as_ref().map(|mapped| {
-                    (
-                        mapped.pointer,
-                        resource.desc.is_buffer(),
-                        mapped.standard_swizzle,
-                        mapped.shadow.as_ref().map(Vec::len),
-                    )
+        let subresources: Vec<u32> = state
+            .resources
+            .get(&id)
+            .map(|resource| resource.mapped.keys().copied().collect())
+            .unwrap_or_default();
+        for subresource in subresources {
+            let Some((pointer, is_buffer, swizzle, shadow_len)) =
+                state.resources.get(&id).and_then(|resource| {
+                    resource.mapped.get(&subresource).map(|mapped| {
+                        (
+                            mapped.pointer,
+                            resource.desc.is_buffer(),
+                            mapped.standard_swizzle,
+                            mapped.shadow.as_ref().map(Vec::len),
+                        )
+                    })
                 })
-            })
-        else {
-            continue;
-        };
-        if pointer == 0 {
-            continue;
-        }
-        if let Some(layout) = swizzle {
+            else {
+                continue;
+            };
+            if pointer == 0 {
+                continue;
+            }
+            if let Some(layout) = swizzle {
+                if shadow_len.is_none() {
+                    let canonical = match standard_swizzle_canonical(layout, pointer) {
+                        Ok(canonical) => canonical,
+                        Err(message) => abort_capture(&message),
+                    };
+                    if let Some(resource) = state.resources.get_mut(&id)
+                        && let Some(mapped) = resource.mapped.get_mut(&subresource)
+                    {
+                        mapped.shadow = Some(canonical);
+                    }
+                    continue;
+                }
+                record_mapped_texture_changes(state, id, subresource, frame);
+                continue;
+            }
+            if !is_buffer {
+                continue;
+            }
+            let size = state
+                .resources
+                .get(&id)
+                .and_then(|resource| resource.desc.buffer_size())
+                .unwrap_or(0) as usize;
             if shadow_len.is_none() {
-                let canonical = match standard_swizzle_canonical(layout, pointer) {
-                    Ok(canonical) => canonical,
-                    Err(message) => abort_capture(&message),
-                };
+                let shadow =
+                    unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
                 if let Some(resource) = state.resources.get_mut(&id)
-                    && let Some(mapped) = resource.mapped.as_mut()
+                    && let Some(mapped) = resource.mapped.get_mut(&subresource)
                 {
-                    mapped.shadow = Some(canonical);
+                    mapped.shadow = Some(shadow);
                 }
                 continue;
             }
-            record_mapped_texture_changes(state, id, frame);
-            continue;
+            record_mapped_changes(state, id, subresource, 0, shadow_len.unwrap_or(0));
         }
-        if !is_buffer {
-            continue;
-        }
-        let size = state
-            .resources
-            .get(&id)
-            .and_then(|resource| resource.desc.buffer_size())
-            .unwrap_or(0) as usize;
-        if shadow_len.is_none() {
-            let shadow = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
-            if let Some(resource) = state.resources.get_mut(&id)
-                && let Some(mapped) = resource.mapped.as_mut()
-            {
-                mapped.shadow = Some(shadow);
-            }
-            continue;
-        }
-        record_mapped_changes(state, id, 0, shadow_len.unwrap_or(0));
     }
 }
 
@@ -7404,8 +7404,8 @@ unsafe extern "system" fn resource_map(
         let Some(resource) = guard.resources.get_mut(&wrapper.object_id) else {
             return result;
         };
-        if let Some(mapped) = resource.mapped.as_mut() {
-            if mapped.subresource != 0 || mapped.standard_swizzle.is_some() {
+        if let Some(mapped) = resource.mapped.get_mut(&0) {
+            if mapped.standard_swizzle.is_some() {
                 drop(guard);
                 abort_capture("Direct3D 12 mapped a buffer after a texture subresource mapping");
             }
@@ -7420,31 +7420,31 @@ unsafe extern "system" fn resource_map(
         }
         let shadow = active
             .then(|| unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec());
-        resource.mapped = Some(MappedBuffer {
-            pointer: pointer as usize,
-            shadow,
-            maps: 1,
-            subresource: 0,
-            standard_swizzle: None,
-        });
+        resource.mapped.insert(
+            0,
+            MappedSubresource {
+                pointer: pointer as usize,
+                shadow,
+                maps: 1,
+                standard_swizzle: None,
+            },
+        );
         return result;
     }
-    let Some(layout) = standard_swizzle_layout_of(&desc, subresource) else {
-        let standard_swizzle = matches!(
-            &desc.kind,
-            md::ResourceKind::Texture(texture)
-                if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
-        );
-        if standard_swizzle
-            && guard
+    let layout = match standard_swizzle_layout_of(&desc, subresource) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return result,
+        Err(message) => {
+            if guard
                 .fault_keys
                 .insert(("standard swizzle texture mapping".to_owned(), 0))
-        {
-            guard.records.push(md::Record::Warning(
-                "a Direct3D 12 standard swizzle texture outside single-mip 2D arrays was mapped, but its CPU layout is not converted; writes made through the mapping between frame boundaries are not recorded".to_owned(),
-            ));
+            {
+                guard.records.push(md::Record::Warning(format!(
+                    "a Direct3D 12 standard swizzle texture subresource could not be mapped through its CPU layout: {message}; writes made through the mapping between frame boundaries are not recorded"
+                )));
+            }
+            return result;
         }
-        return result;
     };
     let canonical = if active {
         match standard_swizzle_canonical(layout, pointer as usize) {
@@ -7460,10 +7460,10 @@ unsafe extern "system" fn resource_map(
     let Some(resource) = guard.resources.get_mut(&wrapper.object_id) else {
         return result;
     };
-    if let Some(mapped) = resource.mapped.as_mut() {
-        if mapped.subresource != subresource || mapped.standard_swizzle != Some(layout) {
+    if let Some(mapped) = resource.mapped.get_mut(&subresource) {
+        if mapped.standard_swizzle != Some(layout) {
             drop(guard);
-            abort_capture("Direct3D 12 mapped multiple texture subresources at once");
+            abort_capture("Direct3D 12 mapped one texture subresource with two layouts");
         }
         mapped.pointer = pointer as usize;
         mapped.maps += 1;
@@ -7472,13 +7472,15 @@ unsafe extern "system" fn resource_map(
         }
         return result;
     }
-    resource.mapped = Some(MappedBuffer {
-        pointer: pointer as usize,
-        shadow: canonical,
-        maps: 1,
+    resource.mapped.insert(
         subresource,
-        standard_swizzle: Some(layout),
-    });
+        MappedSubresource {
+            pointer: pointer as usize,
+            shadow: canonical,
+            maps: 1,
+            standard_swizzle: Some(layout),
+        },
+    );
     result
 }
 
@@ -7495,14 +7497,9 @@ unsafe extern "system" fn resource_unmap(
             let mapped = guard
                 .resources
                 .get(&wrapper.object_id)
-                .filter(|resource| {
-                    resource
-                        .mapped
-                        .as_ref()
-                        .is_some_and(|mapped| mapped.subresource == subresource)
-                })
+                .filter(|resource| resource.mapped.contains_key(&subresource))
                 .and_then(|resource| {
-                    resource.mapped.as_ref().map(|mapped| {
+                    resource.mapped.get(&subresource).map(|mapped| {
                         (
                             mapped.standard_swizzle,
                             mapped.shadow.as_ref().map(Vec::len),
@@ -7513,7 +7510,12 @@ unsafe extern "system" fn resource_unmap(
             if let Some((swizzle, shadow_len, buffer_size)) = mapped {
                 if let Some(frame) = frame {
                     if swizzle.is_some() {
-                        record_mapped_texture_changes(&mut guard, wrapper.object_id, frame);
+                        record_mapped_texture_changes(
+                            &mut guard,
+                            wrapper.object_id,
+                            subresource,
+                            frame,
+                        );
                     } else if let Some(size) = shadow_len.or(Some(buffer_size)) {
                         let (begin, end) = if written_range.is_null() {
                             (0, size)
@@ -7526,16 +7528,25 @@ unsafe extern "system" fn resource_unmap(
                             }
                         };
                         if end > begin {
-                            record_mapped_changes(&mut guard, wrapper.object_id, begin, end);
+                            record_mapped_changes(
+                                &mut guard,
+                                wrapper.object_id,
+                                subresource,
+                                begin,
+                                end,
+                            );
                         }
                     }
                 }
-                if let Some(resource) = guard.resources.get_mut(&wrapper.object_id)
-                    && let Some(mapped) = resource.mapped.as_mut()
-                {
-                    mapped.maps = mapped.maps.saturating_sub(1);
-                    if mapped.maps == 0 {
-                        resource.mapped = None;
+                if let Some(resource) = guard.resources.get_mut(&wrapper.object_id) {
+                    let remove = if let Some(mapped) = resource.mapped.get_mut(&subresource) {
+                        mapped.maps = mapped.maps.saturating_sub(1);
+                        mapped.maps == 0
+                    } else {
+                        false
+                    };
+                    if remove {
+                        resource.mapped.remove(&subresource);
                     }
                 }
             }
@@ -13938,11 +13949,15 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         layouts,
     });
     for resource in guard.resources.values_mut() {
+        if resource.mapped.is_empty() {
+            continue;
+        }
+        let is_buffer = resource.desc.is_buffer();
         let size = resource.desc.buffer_size().unwrap_or(0) as usize;
-        if let Some(mapped) = resource.mapped.as_mut() {
+        for mapped in resource.mapped.values_mut() {
             mapped.shadow = if mapped.pointer == 0 {
                 None
-            } else if resource.desc.is_buffer() {
+            } else if is_buffer {
                 Some(
                     unsafe { std::slice::from_raw_parts(mapped.pointer as *const u8, size) }
                         .to_vec(),
@@ -15300,10 +15315,10 @@ mod tests {
         assert_eq!(grid.extent, [8, 4, 1]);
         assert_eq!(grid.row_bytes, 32);
         assert_eq!(grid.rows, 4);
-        let layout = standard_swizzle_layout_of(&desc, 0).unwrap();
+        let layout = standard_swizzle_layout_of(&desc, 0).unwrap().unwrap();
         assert_eq!(layout.canonical_bytes() as usize, canonical_bytes);
         assert_eq!(layout.row_bytes(), 32);
-        assert!(standard_swizzle_layout_of(&desc, 1).is_none());
+        assert!(standard_swizzle_layout_of(&desc, 1).is_err());
 
         let linear: Vec<u8> = (0..canonical_bytes as u8).collect();
         let (bounds, row_pitch, depth_pitch, captured) = unsafe {
