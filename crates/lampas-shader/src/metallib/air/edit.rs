@@ -423,7 +423,12 @@ impl Module {
         for (name, named) in &self.metadata.named {
             if !matches!(
                 name.as_str(),
-                "air.kernel" | "air.vertex" | "air.fragment" | "air.mesh" | "air.object"
+                "air.kernel"
+                    | "air.vertex"
+                    | "air.fragment"
+                    | "air.mesh"
+                    | "air.object"
+                    | "air.tile"
             ) {
                 continue;
             }

@@ -120,7 +120,7 @@ fn choose_buffer_index(entry: &EntryPoint, reserved: &[u32]) -> Result<u32> {
     for argument in &entry.arguments {
         if matches!(
             argument.kind.as_str(),
-            "air.buffer" | "air.indirect_buffer" | "air.indirect_constant"
+            "air.buffer" | "air.constant" | "air.indirect_buffer" | "air.indirect_constant"
         ) && let Some(index) = argument.location_index
         {
             used.insert(index);

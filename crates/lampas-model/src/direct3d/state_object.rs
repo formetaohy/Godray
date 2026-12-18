@@ -1,4 +1,4 @@
-﻿use lampas_core::ObjectId;
+use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
 use super::{get_option_object, put_option_object};
@@ -704,6 +704,169 @@ pub struct StateObjectDesc {
 }
 
 impl StateObjectDesc {
+    pub fn has_graphics_program(&self) -> bool {
+        self.subobjects.iter().any(|subobject| {
+            matches!(
+                subobject,
+                StateSubobject::GenericProgram { .. }
+                    | StateSubobject::PartialGraphicsProgram { .. }
+            )
+        })
+    }
+
+    pub fn with_graphics_variant(
+        &self,
+        variant: super::pipeline::GraphicsPipelineVariant,
+    ) -> Option<StateObjectDesc> {
+        use super::pipeline::{
+            GraphicsPipelineVariant, PipelineSubobject, default_blend_state,
+            default_depth_stencil_state, default_rasterizer_state,
+        };
+        if let GraphicsPipelineVariant::WriteMaskDisabled { slot }
+        | GraphicsPipelineVariant::BlendDisabled { slot } = variant
+            && slot >= 8
+        {
+            return None;
+        }
+        if !self.has_graphics_program() {
+            return None;
+        }
+        let mut edited = self.clone();
+        let mut found_depth = false;
+        let mut found_stencil = false;
+        let mut found_raster = false;
+        let mut found_blend = false;
+        for subobject in &mut edited.subobjects {
+            let StateSubobject::Graphics(graphics) = subobject else {
+                continue;
+            };
+            match (variant, graphics.as_mut()) {
+                (
+                    GraphicsPipelineVariant::DepthTestDisabled,
+                    PipelineSubobject::DepthStencil(state),
+                ) => {
+                    state.depth_enable = false;
+                    found_depth = true;
+                }
+                (
+                    GraphicsPipelineVariant::DepthTestDisabled,
+                    PipelineSubobject::DepthStencil1(state),
+                ) => {
+                    state.depth_enable = false;
+                    found_depth = true;
+                }
+                (
+                    GraphicsPipelineVariant::DepthTestDisabled,
+                    PipelineSubobject::DepthStencil2(state),
+                ) => {
+                    state.depth_enable = false;
+                    found_depth = true;
+                }
+                (
+                    GraphicsPipelineVariant::StencilTestDisabled,
+                    PipelineSubobject::DepthStencil(state),
+                ) => {
+                    state.stencil_enable = false;
+                    found_stencil = true;
+                }
+                (
+                    GraphicsPipelineVariant::StencilTestDisabled,
+                    PipelineSubobject::DepthStencil1(state),
+                ) => {
+                    state.stencil_enable = false;
+                    found_stencil = true;
+                }
+                (
+                    GraphicsPipelineVariant::StencilTestDisabled,
+                    PipelineSubobject::DepthStencil2(state),
+                ) => {
+                    state.stencil_enable = false;
+                    found_stencil = true;
+                }
+                (
+                    GraphicsPipelineVariant::CullingDisabled,
+                    PipelineSubobject::Rasterizer(state),
+                ) => {
+                    state.cull_mode = 1;
+                    found_raster = true;
+                }
+                (
+                    GraphicsPipelineVariant::CullingDisabled,
+                    PipelineSubobject::Rasterizer1(state),
+                ) => {
+                    state.cull_mode = 1;
+                    found_raster = true;
+                }
+                (
+                    GraphicsPipelineVariant::CullingDisabled,
+                    PipelineSubobject::Rasterizer2(state),
+                ) => {
+                    state.cull_mode = 1;
+                    found_raster = true;
+                }
+                (
+                    GraphicsPipelineVariant::WriteMaskDisabled { slot },
+                    PipelineSubobject::Blend(blend),
+                ) => {
+                    blend.render_targets[slot as usize].render_target_write_mask = 0xf;
+                    found_blend = true;
+                }
+                (
+                    GraphicsPipelineVariant::BlendDisabled { slot },
+                    PipelineSubobject::Blend(blend),
+                ) => {
+                    blend.render_targets[slot as usize].blend_enable = false;
+                    found_blend = true;
+                }
+                _ => {}
+            }
+        }
+        let inserted = match variant {
+            GraphicsPipelineVariant::DepthTestDisabled if !found_depth => {
+                let mut state = default_depth_stencil_state();
+                state.depth_enable = false;
+                Some(PipelineSubobject::DepthStencil(state))
+            }
+            GraphicsPipelineVariant::StencilTestDisabled if !found_stencil => {
+                let mut state = default_depth_stencil_state();
+                state.stencil_enable = false;
+                Some(PipelineSubobject::DepthStencil(state))
+            }
+            GraphicsPipelineVariant::CullingDisabled if !found_raster => {
+                let mut state = default_rasterizer_state();
+                state.cull_mode = 1;
+                Some(PipelineSubobject::Rasterizer(state))
+            }
+            GraphicsPipelineVariant::WriteMaskDisabled { slot } if !found_blend => {
+                let mut blend = default_blend_state();
+                blend.render_targets[slot as usize].render_target_write_mask = 0xf;
+                Some(PipelineSubobject::Blend(Box::new(blend)))
+            }
+            GraphicsPipelineVariant::BlendDisabled { slot } if !found_blend => {
+                let mut blend = default_blend_state();
+                blend.render_targets[slot as usize].blend_enable = false;
+                Some(PipelineSubobject::Blend(Box::new(blend)))
+            }
+            _ => None,
+        };
+        if let Some(graphics) = inserted {
+            let new_index = edited.subobjects.len() as u32;
+            edited
+                .subobjects
+                .push(StateSubobject::Graphics(Box::new(graphics)));
+            for subobject in &mut edited.subobjects {
+                match subobject {
+                    StateSubobject::GenericProgram { subobjects, .. }
+                    | StateSubobject::PartialGraphicsProgram { subobjects, .. } => {
+                        subobjects.push(new_index);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(edited)
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.object_type);
         writer.count(self.roots.len())?;

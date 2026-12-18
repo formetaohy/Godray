@@ -1319,6 +1319,139 @@ fn direct3d_stream_pipeline_graphics_variants_match_graphics_pipeline() {
 }
 
 #[test]
+fn direct3d_state_object_graphics_variant_edits_or_injects_state_subobjects() {
+    let desc = md::StateObjectDesc {
+        object_type: 4,
+        roots: Vec::new(),
+        subobjects: vec![
+            md::StateSubobject::Graphics(Box::new(md::PipelineSubobject::DepthStencil1(
+                md::DepthStencilDesc1 {
+                    depth_enable: true,
+                    depth_write_mask: 1,
+                    depth_func: 2,
+                    stencil_enable: true,
+                    stencil_read_mask: 0xff,
+                    stencil_write_mask: 0xff,
+                    front_face: md::DepthStencilOp {
+                        stencil_fail_op: 1,
+                        stencil_depth_fail_op: 1,
+                        stencil_pass_op: 1,
+                        stencil_func: 8,
+                    },
+                    back_face: md::DepthStencilOp {
+                        stencil_fail_op: 1,
+                        stencil_depth_fail_op: 1,
+                        stencil_pass_op: 1,
+                        stencil_func: 8,
+                    },
+                    depth_bounds_test_enable: false,
+                },
+            ))),
+            md::StateSubobject::Graphics(Box::new(md::PipelineSubobject::Rasterizer2(
+                md::RasterizerDesc2 {
+                    fill_mode: 3,
+                    cull_mode: 3,
+                    front_counter_clockwise: false,
+                    depth_bias: 0.0,
+                    depth_bias_clamp: 0.0,
+                    slope_scaled_depth_bias: 0.0,
+                    depth_clip_enable: true,
+                    line_rasterization_mode: 0,
+                    forced_sample_count: 0,
+                    conservative_raster: 0,
+                },
+            ))),
+            md::StateSubobject::GenericProgram {
+                program_name: "Main".to_owned(),
+                exports: Vec::new(),
+                subobjects: vec![0, 1],
+            },
+        ],
+    };
+    let depth = desc
+        .with_graphics_variant(md::GraphicsPipelineVariant::DepthTestDisabled)
+        .expect("depth variant");
+    let md::StateSubobject::Graphics(graphics) = &depth.subobjects[0] else {
+        panic!("expected edited depth subobject");
+    };
+    let md::PipelineSubobject::DepthStencil1(state) = graphics.as_ref() else {
+        panic!("expected depth stencil 1");
+    };
+    assert!(!state.depth_enable);
+    assert!(state.stencil_enable);
+    let stencil = desc
+        .with_graphics_variant(md::GraphicsPipelineVariant::StencilTestDisabled)
+        .expect("stencil variant");
+    let md::StateSubobject::Graphics(graphics) = &stencil.subobjects[0] else {
+        panic!("expected edited depth subobject");
+    };
+    let md::PipelineSubobject::DepthStencil1(state) = graphics.as_ref() else {
+        panic!("expected depth stencil 1");
+    };
+    assert!(state.depth_enable);
+    assert!(!state.stencil_enable);
+    let culled = desc
+        .with_graphics_variant(md::GraphicsPipelineVariant::CullingDisabled)
+        .expect("culling variant");
+    let md::StateSubobject::Graphics(graphics) = &culled.subobjects[1] else {
+        panic!("expected edited rasterizer subobject");
+    };
+    let md::PipelineSubobject::Rasterizer2(rasterizer) = graphics.as_ref() else {
+        panic!("expected rasterizer 2");
+    };
+    assert_eq!(rasterizer.cull_mode, 1);
+
+    let bare = md::StateObjectDesc {
+        object_type: 4,
+        roots: Vec::new(),
+        subobjects: vec![md::StateSubobject::GenericProgram {
+            program_name: "Main".to_owned(),
+            exports: Vec::new(),
+            subobjects: Vec::new(),
+        }],
+    };
+    let inserted = bare
+        .with_graphics_variant(md::GraphicsPipelineVariant::CullingDisabled)
+        .expect("inserted rasterizer");
+    assert_eq!(inserted.subobjects.len(), 2);
+    let md::StateSubobject::Graphics(graphics) = &inserted.subobjects[1] else {
+        panic!("expected inserted rasterizer subobject");
+    };
+    let md::PipelineSubobject::Rasterizer(rasterizer) = graphics.as_ref() else {
+        panic!("expected inserted rasterizer");
+    };
+    assert_eq!(rasterizer.cull_mode, 1);
+    let md::StateSubobject::GenericProgram { subobjects, .. } = &inserted.subobjects[0] else {
+        panic!("expected generic program");
+    };
+    assert_eq!(subobjects, &vec![1]);
+    let inserted_blend = bare
+        .with_graphics_variant(md::GraphicsPipelineVariant::WriteMaskDisabled { slot: 2 })
+        .expect("inserted blend");
+    let md::StateSubobject::Graphics(graphics) = &inserted_blend.subobjects[1] else {
+        panic!("expected inserted blend subobject");
+    };
+    let md::PipelineSubobject::Blend(blend) = graphics.as_ref() else {
+        panic!("expected inserted blend");
+    };
+    assert_eq!(blend.render_targets[2].render_target_write_mask, 0xf);
+    assert!(
+        bare.with_graphics_variant(md::GraphicsPipelineVariant::WriteMaskDisabled { slot: 8 })
+            .is_none()
+    );
+    let no_program = md::StateObjectDesc {
+        object_type: 4,
+        roots: Vec::new(),
+        subobjects: Vec::new(),
+    };
+    assert!(
+        no_program
+            .with_graphics_variant(md::GraphicsPipelineVariant::CullingDisabled)
+            .is_none()
+    );
+}
+
+#[test]
 fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
     let address = md::BufferAddress {
         resource: id(1),

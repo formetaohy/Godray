@@ -22,8 +22,8 @@ use super::scope::{
 };
 use super::state::{D3d12State, RootArgument};
 use super::stateobject::{
-    generic_program, program_name, resolve_generic_program, signature_desc, state_graph,
-    work_graph_program,
+    generic_program, program_identifier_state, program_name, resolve_generic_program,
+    signature_desc, state_graph, work_graph_program,
 };
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
@@ -100,7 +100,7 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     };
     let mut state = D3d12State::new(capture, frame);
     for (index, command) in entry.commands().enumerate() {
-        let accesses = command_accesses(capture, command, &state)
+        let accesses = command_accesses(capture, frame, command, &state)
             .into_iter()
             .map(|(resource, access)| ResourceAccess { resource, access })
             .collect();
@@ -231,8 +231,100 @@ fn copy_location_resource(location: &md::TextureCopyLocation) -> ObjectId {
     }
 }
 
+fn combine_access(left: Access, right: Access) -> Access {
+    let read = matches!(left, Access::Read | Access::ReadWrite)
+        || matches!(right, Access::Read | Access::ReadWrite);
+    let write = matches!(left, Access::Write | Access::ReadWrite)
+        || matches!(right, Access::Write | Access::ReadWrite);
+    match (read, write) {
+        (true, true) => Access::ReadWrite,
+        (true, false) => Access::Read,
+        (false, true) => Access::Write,
+        (false, false) => Access::State,
+    }
+}
+
+fn push_access(out: &mut Vec<(ObjectId, Access)>, resource: ObjectId, access: Access) {
+    if let Some(existing) = out.iter_mut().find(|(candidate, _)| *candidate == resource) {
+        existing.1 = combine_access(existing.1, access);
+    } else {
+        out.push((resource, access));
+    }
+}
+
+fn push_program_accesses(
+    capture: &Capture,
+    frame: u32,
+    command: &md::Command,
+    state: &D3d12State,
+    out: &mut Vec<(ObjectId, Access)>,
+) {
+    if matches!(state.program, Some(md::SetProgram::MlirProgram { .. })) {
+        return;
+    }
+    let state_object = state.state_object.or_else(|| match &state.program {
+        Some(
+            md::SetProgram::GenericPipeline { program_identifier }
+            | md::SetProgram::RaytracingPipeline { program_identifier }
+            | md::SetProgram::WorkGraph {
+                program_identifier, ..
+            },
+        ) => program_identifier_state(capture, program_identifier, None)
+            .ok()
+            .map(|(object, _)| object),
+        _ => None,
+    });
+    let Some(state_object) = state_object else {
+        return;
+    };
+    let graphics = match command {
+        md::Command::DrawInstanced { .. }
+        | md::Command::DrawIndexedInstanced { .. }
+        | md::Command::DispatchMesh { .. } => true,
+        md::Command::DispatchRays { .. } | md::Command::Dispatch { .. } => false,
+        md::Command::DispatchGraph { .. } => state_object_graphics_state(capture, state_object),
+        _ => state
+            .pipeline
+            .and_then(|id| capture.pipelines.get(&id))
+            .map_or(state.state_object.is_some(), |pipeline| {
+                !pipeline.compute_only()
+            }),
+    };
+    let global_signature = state
+        .root_signature_blob(capture, graphics)
+        .and_then(|blob| parse_root_signature(blob).ok());
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, &[]);
+    let mut report = crate::DrawReport::new(frame, 0, String::new());
+    if state_object_program_bindings(
+        capture,
+        frame,
+        command,
+        state,
+        state_object,
+        global_signature.as_ref(),
+        &search,
+        &mut report,
+    )
+    .is_err()
+    {
+        return;
+    }
+    for binding in report.bindings {
+        let Some(resource) = binding.resource else {
+            continue;
+        };
+        let access = match binding.kind {
+            "uav" => Access::ReadWrite,
+            "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
+            _ => continue,
+        };
+        push_access(out, resource, access);
+    }
+}
+
 fn command_accesses(
     capture: &Capture,
+    frame: u32,
     command: &md::Command,
     state: &D3d12State,
 ) -> Vec<(ObjectId, Access)> {
@@ -861,6 +953,18 @@ fn command_accesses(
             }
         }
         _ => {}
+    }
+    if matches!(
+        command,
+        md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DispatchMesh { .. }
+            | md::Command::Dispatch { .. }
+            | md::Command::DispatchRays { .. }
+            | md::Command::DispatchGraph { .. }
+    ) || (state.state_object.is_some() && state.pipeline.is_none())
+    {
+        push_program_accesses(capture, frame, command, state, &mut out);
     }
     out
 }
@@ -2975,19 +3079,31 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             &mut report,
         );
     }
-    if state.pipeline.is_none()
-        && let Some(state_object) = state.state_object
-    {
-        state_object_program_bindings(
-            capture,
-            frame,
-            command,
-            &state,
-            state_object,
-            root_signature.as_ref(),
-            &search,
-            &mut report,
-        )?;
+    if state.pipeline.is_none() {
+        let state_object = state.state_object.or_else(|| match &state.program {
+            Some(
+                md::SetProgram::GenericPipeline { program_identifier }
+                | md::SetProgram::RaytracingPipeline { program_identifier }
+                | md::SetProgram::WorkGraph {
+                    program_identifier, ..
+                },
+            ) => program_identifier_state(capture, program_identifier, None)
+                .ok()
+                .map(|(object, _)| object),
+            _ => None,
+        });
+        if let Some(state_object) = state_object {
+            state_object_program_bindings(
+                capture,
+                frame,
+                command,
+                &state,
+                state_object,
+                root_signature.as_ref(),
+                &search,
+                &mut report,
+            )?;
+        }
     }
     report.index_buffer = state.index_buffer.map(|buffer| IndexStream {
         resource: buffer.resource,

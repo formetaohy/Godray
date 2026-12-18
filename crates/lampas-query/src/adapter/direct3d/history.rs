@@ -421,16 +421,7 @@ fn plan_for_draw(
             u32::from(graphics.depth_stencil_state.stencil_write_mask),
             true,
         )
-    } else if state.state_object.is_some() {
-        let Some(graphics) = resolve_generic_program(capture, state)? else {
-            return Ok(ProbePlan {
-                probes,
-                blockers: Vec::new(),
-                tests: None,
-                color_slot,
-                variant_replay: false,
-            });
-        };
+    } else if let Some(graphics) = resolve_generic_program(capture, state)? {
         let (tests, stencil_write_mask) = tests_from_program(
             &graphics,
             depth_flags,
@@ -438,7 +429,7 @@ fn plan_for_draw(
             scissors_known,
             color_slot,
         );
-        (Some(tests), stencil_write_mask, false)
+        (Some(tests), stencil_write_mask, graphics.variant_replay)
     } else {
         return Ok(ProbePlan {
             probes,
@@ -489,6 +480,7 @@ fn analyze(
             command,
             md::Command::DrawInstanced { .. }
                 | md::Command::DrawIndexedInstanced { .. }
+                | md::Command::DispatchMesh { .. }
                 | md::Command::ExecuteIndirect { .. }
         ) {
             plans.insert(event, plan_for_draw(capture, request, &state)?);
@@ -612,7 +604,7 @@ pub fn history_text(
         .iter()
         .enumerate()
         .filter(|(index, entry)| {
-            entry.writer.kind == "draw"
+            matches!(entry.writer.kind, "draw" | "dispatch-mesh")
                 && entry.probed
                 && !entry.changed
                 && entry.blockers.is_empty()
@@ -1149,7 +1141,7 @@ mod tests {
         assert_eq!(plan.probes.len(), 3);
         assert_eq!(plan.probes[1].resource, id(2));
         assert_eq!(plan.color_slot, Some(0));
-        assert!(!plan.variant_replay);
+        assert!(plan.variant_replay);
         assert!(plan.blockers.is_empty());
         let tests = plan.tests.as_ref().expect("tests");
         assert!(tests.depth_test);

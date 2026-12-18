@@ -229,6 +229,32 @@ fn first_frame(capture: &lampas_direct3d::file::Capture) -> u32 {
         .expect("the capture holds at least one frame")
 }
 
+fn verify_history(registry: &Path, capture_path: &Path, _directory: &Path) {
+    let frame = {
+        let capture = lampas_direct3d::file::Capture::load(
+            capture_path,
+            lampas_format::Verification::Complete,
+        )
+        .unwrap_or_else(|error| panic!("capture load: {error}"));
+        let frame = first_frame(&capture);
+        let _ = dispatch_mesh_event(&capture, frame);
+        frame
+    };
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let frame_arg = frame.to_string();
+    let output = lampas(
+        registry,
+        &["history", &capture_arg, "32", "32", "--frame", &frame_arg],
+    );
+    let text = text(&output.stdout) + &text(&output.stderr);
+    assert!(output.status.success(), "history failed:\n{text}");
+    assert!(
+        text.contains("variants=(depthTestDisabled=wrote)")
+            && text.contains("blockedBy=depth test"),
+        "state object history did not classify depth test obstacles:\n{text}"
+    );
+}
+
 fn verify_direct(registry: &Path, capture_path: &Path, directory: &Path) {
     let capture =
         lampas_direct3d::file::Capture::load(capture_path, lampas_format::Verification::Complete)
@@ -508,11 +534,14 @@ fn export_obj_via_cli(registry: &Path, capture_path: &Path, frame: u32, event: u
 fn run_probe(mode: &str, verify: fn(&Path, &Path, &Path)) {
     let directory = TempDir::new(mode);
     let generic = mode.starts_with("generic");
+    let history = mode == "generic_history";
     let task_present =
         mode.starts_with("task") || mode.starts_with("indirect_task") || mode == "generic_task";
     let mesh_defines: Vec<&str> = if generic {
         if task_present {
             vec!["MESH_ENTRY=MeshMain", "WITH_PAYLOAD"]
+        } else if history {
+            vec!["MESH_ENTRY=MeshMain", "HISTORY_PROBE"]
         } else {
             vec!["MESH_ENTRY=MeshMain"]
         }
@@ -532,6 +561,20 @@ fn run_probe(mode: &str, verify: fn(&Path, &Path, &Path)) {
     .is_err()
     {
         eprintln!("skipping d3d mesh {mode} hardware test: mesh compilation failed");
+        return;
+    }
+    if history
+        && compile_shader_entry(
+            directory.path(),
+            "tests/fixtures/d3d_mesh_probe_history.ps.hlsl",
+            "ps_6_8",
+            "PSMain",
+            "ps.cso",
+            &[],
+        )
+        .is_err()
+    {
+        eprintln!("skipping d3d mesh history hardware test: pixel shader compilation failed");
         return;
     }
     if task_present
@@ -601,6 +644,11 @@ fn mesh_task_hardware() {
 fn mesh_generic_task_hardware() {
     run_probe("generic_task", verify_task);
 }
+#[test]
+fn mesh_generic_history_hardware() {
+    run_probe("generic_history", verify_history);
+}
+
 #[test]
 fn mesh_indirect_hardware() {
     run_probe("indirect", verify_indirect);

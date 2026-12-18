@@ -710,6 +710,7 @@ fn state_object_error(message: impl Into<String>) -> Error {
 #[derive(Default)]
 pub(crate) struct GenericProgramGraphics {
     pub(crate) program_name: String,
+    pub(crate) variant_replay: bool,
     pub(crate) stages: Vec<(ShaderStage, &'static str, Vec<u8>)>,
     pub(crate) input_layout: Vec<md::InputElement>,
     pub(crate) ib_strip_cut_value: u32,
@@ -809,24 +810,12 @@ pub(crate) fn resolve_generic_program(
     capture: &Capture,
     state: &D3d12State,
 ) -> Result<Option<GenericProgramGraphics>, Error> {
-    let Some(state_object) = state.state_object else {
-        return Ok(None);
-    };
     let Some(md::SetProgram::GenericPipeline { program_identifier }) = state.program.as_ref()
     else {
         return Ok(None);
     };
-    let identifier = program_identifier_bytes(program_identifier);
-    let Some(name) =
-        capture
-            .state_object_identifiers
-            .iter()
-            .find_map(|((object, kind, name), data)| {
-                (*object == state_object
-                    && *kind == md::IdentifierKind::Program
-                    && *data == identifier)
-                    .then(|| name.clone())
-            })
+    let Ok((state_object, name)) =
+        program_identifier_state(capture, program_identifier, state.state_object)
     else {
         return Ok(None);
     };
@@ -838,6 +827,19 @@ pub(crate) fn resolve_generic_program(
         program_name: name,
         ..GenericProgramGraphics::default()
     };
+    graphics.variant_replay = capture
+        .state_objects
+        .get(&state_object)
+        .is_some_and(|object| {
+            object.desc.subobjects.iter().any(|subobject| {
+                matches!(
+                    subobject,
+                    md::StateSubobject::GenericProgram { program_name, .. }
+                        | md::StateSubobject::PartialGraphicsProgram { program_name, .. }
+                        if *program_name == graphics.program_name
+                )
+            })
+        });
     collect_program_graphics(capture, state_object, &indices, &mut graphics, 0)?;
     Ok(Some(graphics))
 }

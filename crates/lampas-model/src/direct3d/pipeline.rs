@@ -1064,7 +1064,7 @@ fn default_render_target_blend() -> RenderTargetBlend {
     }
 }
 
-fn default_blend_state() -> BlendDesc {
+pub(crate) fn default_blend_state() -> BlendDesc {
     let mut targets = [default_render_target_blend(); 8];
     targets[0].render_target_write_mask = 0xf;
     BlendDesc {
@@ -1074,7 +1074,7 @@ fn default_blend_state() -> BlendDesc {
     }
 }
 
-fn default_rasterizer_state() -> RasterizerDesc {
+pub(crate) fn default_rasterizer_state() -> RasterizerDesc {
     RasterizerDesc {
         fill_mode: 3,
         cull_mode: 3,
@@ -1099,7 +1099,7 @@ fn default_depth_stencil_op() -> DepthStencilOp {
     }
 }
 
-fn default_depth_stencil_state() -> DepthStencilDesc {
+pub(crate) fn default_depth_stencil_state() -> DepthStencilDesc {
     DepthStencilDesc {
         depth_enable: true,
         depth_write_mask: 1,

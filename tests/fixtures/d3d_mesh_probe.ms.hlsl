@@ -35,6 +35,11 @@ void MESH_ENTRY(
     float payload_tint = 0.0;
 #endif
     uint vertex = gtid;
+#ifdef HISTORY_PROBE
+    float2 corner2 = vertex == 0 ? float2(-1.0, -1.0) : (vertex == 1 ? float2(3.0, -1.0) : float2(-1.0, 3.0));
+    vertices[vertex].position = float4(corner2, 0.75, 1.0);
+    vertices[vertex].color = float4(1.0, 0.25, 0.5, 1.0);
+#else
     float3 base = float3(float(meshlet) * 0.25, float(meshlet) * -0.5, float(meshlet) * 1.5 + 0.125);
     float3 corner = float3(float(vertex) * 0.5 + 0.0625, float(vertex) * -0.25 + 0.03125, float(vertex) + 1.0);
     vertices[vertex].position = float4(base + corner, 1.0);
@@ -43,6 +48,7 @@ void MESH_ENTRY(
         float(vertex) * 0.3 + 0.1,
         float(meshlet) * 0.7 + 0.05,
         1.0);
+#endif
     indices[0] = uint3(0, 1, 2);
     if (vertex == 0) {
         primitives[0].data = float4(float(meshlet) * 0.5 + 0.25, payload_tint, 0.0, 1.0);

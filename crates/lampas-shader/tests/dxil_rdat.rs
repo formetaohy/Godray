@@ -287,6 +287,52 @@ fn parses_subobject_table_payloads() {
 }
 
 #[test]
+fn function_bindings_keep_distinct_resource_classes_at_same_register() {
+    let resource = |class: u32, kind: u32, register: u32| rdat::Resource {
+        class,
+        kind,
+        id: register,
+        space: 0,
+        lower_bound: register,
+        upper_bound: register,
+        name: String::new(),
+        flags: 0,
+    };
+    let resources = vec![
+        resource(rdat::RESOURCE_SRV, rdat::KIND_STRUCTURED_BUFFER, 0),
+        resource(rdat::RESOURCE_UAV, rdat::KIND_STRUCTURED_BUFFER, 0),
+    ];
+    let function = rdat::Function {
+        name: "RayGen".to_owned(),
+        unmangled_name: "RayGen".to_owned(),
+        resources: vec![0, 1],
+        dependencies: Vec::new(),
+        shader_kind: 7,
+        payload_size: 0,
+        attribute_size: 0,
+        feature_info1: 0,
+        feature_info2: 0,
+        shader_stage_flag: 0,
+        min_shader_target: 0,
+        min_wave_lane_count: None,
+        max_wave_lane_count: None,
+        shader_flags: None,
+        extension: None,
+        extended_properties: Vec::new(),
+    };
+    let bindings = reflect::function_bindings(&resources, &[], &function);
+    assert_eq!(bindings.len(), 2);
+    assert!(matches!(
+        bindings[0].kind,
+        BindingKind::StorageBuffer { read_only: true }
+    ));
+    assert!(matches!(
+        bindings[1].kind,
+        BindingKind::StorageBuffer { read_only: false }
+    ));
+}
+
+#[test]
 fn reflects_container_resources_into_binding_model() {
     let (parts, _) = sample_parts();
     let dxil_part = {

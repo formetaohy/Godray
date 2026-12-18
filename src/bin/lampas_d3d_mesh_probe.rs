@@ -242,10 +242,12 @@ impl StreamWriter {
 fn create_generic_state_object(
     device: &ID3D12Device,
     mesh_bytes: &[u8],
+    pixel_bytes: Option<&[u8]>,
     task_bytes: Option<&[u8]>,
     root: &ID3D12RootSignature,
     mesh_entry: &str,
     task_entry: &str,
+    history: bool,
 ) -> Result<(ID3D12StateObject, D3D12_PROGRAM_IDENTIFIER), String> {
     let device5: ID3D12Device5 = device
         .cast()
@@ -272,11 +274,41 @@ fn create_generic_state_object(
         NumExports: 0,
         pExports: std::ptr::null(),
     });
+    let pixel_library = pixel_bytes.map(|bytes| D3D12_DXIL_LIBRARY_DESC {
+        DXILLibrary: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        },
+        NumExports: 0,
+        pExports: std::ptr::null(),
+    });
     let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
     formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     let render_targets = D3D12_RT_FORMAT_ARRAY {
         RTFormats: formats,
         NumRenderTargets: 1,
+    };
+    let depth_stencil_state = D3D12_DEPTH_STENCIL_DESC {
+        DepthEnable: windows::core::BOOL(1),
+        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+        DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+        StencilEnable: windows::core::BOOL(0),
+        ..Default::default()
+    };
+    let rasterizer_state = D3D12_RASTERIZER_DESC {
+        FillMode: D3D12_FILL_MODE_SOLID,
+        CullMode: D3D12_CULL_MODE_NONE,
+        DepthClipEnable: windows::core::BOOL(1),
+        ..Default::default()
+    };
+    let mut blend_state = D3D12_BLEND_DESC::default();
+    for target in &mut blend_state.RenderTarget {
+        target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    }
+    let depth_format = DXGI_FORMAT_D32_FLOAT;
+    let sample_desc = DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
     };
     let render_targets_subobject = D3D12_STATE_SUBOBJECT {
         Type: D3D12_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
@@ -294,19 +326,62 @@ fn create_generic_state_object(
         Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
         pDesc: (library as *const D3D12_DXIL_LIBRARY_DESC).cast(),
     });
-    let mut subobjects = Vec::with_capacity(5);
+    let mut subobjects = Vec::with_capacity(12);
     subobjects.push(root_subobject);
     subobjects.push(render_targets_subobject);
     subobjects.push(mesh_subobject);
     if let Some(subobject) = task_subobject {
         subobjects.push(subobject);
     }
-    let render_targets_pointer = &subobjects[1] as *const D3D12_STATE_SUBOBJECT;
+    let pixel_subobject = pixel_library.as_ref().map(|library| D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+        pDesc: (library as *const D3D12_DXIL_LIBRARY_DESC).cast(),
+    });
+    if let Some(subobject) = pixel_subobject {
+        subobjects.push(subobject);
+    }
+    let state_subobject_count = if history { 5 } else { 0 };
+    let state_subobject_start = subobjects.len();
+    if history {
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+            pDesc: (&depth_stencil_state as *const D3D12_DEPTH_STENCIL_DESC).cast(),
+        });
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            pDesc: (&rasterizer_state as *const D3D12_RASTERIZER_DESC).cast(),
+        });
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_BLEND,
+            pDesc: (&blend_state as *const D3D12_BLEND_DESC).cast(),
+        });
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            pDesc: (&depth_format as *const DXGI_FORMAT).cast(),
+        });
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+            pDesc: (&sample_desc as *const DXGI_SAMPLE_DESC).cast(),
+        });
+    }
+    let pixel_name = wide("PSMain");
     let mut export_names: Vec<PCWSTR> = vec![PCWSTR(mesh_name.as_ptr())];
     if task_bytes.is_some() {
         export_names.push(PCWSTR(task_name.as_ptr()));
     }
-    let program_subobjects: [*const D3D12_STATE_SUBOBJECT; 1] = [render_targets_pointer];
+    if pixel_bytes.is_some() {
+        export_names.push(PCWSTR(pixel_name.as_ptr()));
+    }
+    let mut program_subobjects: Vec<*const D3D12_STATE_SUBOBJECT> =
+        Vec::with_capacity(1 + state_subobject_count);
+    program_subobjects.push(std::ptr::from_ref(&subobjects[1]));
+    for subobject in subobjects
+        .iter()
+        .skip(state_subobject_start)
+        .take(state_subobject_count)
+    {
+        program_subobjects.push(std::ptr::from_ref(subobject));
+    }
     let program = D3D12_GENERIC_PROGRAM_DESC {
         ProgramName: PCWSTR(program_name.as_ptr()),
         NumExports: export_names.len() as u32,
@@ -314,11 +389,10 @@ fn create_generic_state_object(
         NumSubobjects: program_subobjects.len() as u32,
         ppSubobjects: program_subobjects.as_ptr(),
     };
-    let program_subobject = D3D12_STATE_SUBOBJECT {
+    subobjects.push(D3D12_STATE_SUBOBJECT {
         Type: D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
         pDesc: (&program as *const D3D12_GENERIC_PROGRAM_DESC).cast(),
-    };
-    subobjects.push(program_subobject);
+    });
     let desc = D3D12_STATE_OBJECT_DESC {
         Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
         NumSubobjects: subobjects.len() as u32,
@@ -530,7 +604,8 @@ fn barrier(
 
 fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     let window = Window::create()?;
-    let generic = mode == "generic" || mode == "generic_task";
+    let history = mode == "generic_history";
+    let generic = mode == "generic" || mode == "generic_task" || history;
     let mesh_bytes = read_bytes(&directory.join("mesh.cso"))?;
     let task_bytes = match mode {
         "task" | "indirect_task" | "generic_task" => Some(read_bytes(&directory.join("task.cso"))?),
@@ -650,14 +725,21 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     };
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, blob_bytes) }
         .map_err(|error| format!("root signature: {error}"))?;
+    let pixel_bytes = if history {
+        Some(read_bytes(&directory.join("ps.cso"))?)
+    } else {
+        None
+    };
     let generic_program = if generic {
         Some(create_generic_state_object(
             &device,
             &mesh_bytes,
+            pixel_bytes.as_deref(),
             task_bytes.as_deref(),
             &root,
             "MeshMain",
             "TaskMain",
+            history,
         )?)
     } else {
         None
@@ -801,6 +883,69 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
         )
     }
     .map_err(|error| format!("command list: {error}"))?;
+    let history_depth = if history {
+        let dsv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let dsv_heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&dsv_heap_desc) }
+            .map_err(|error| format!("dsv heap: {error}"))?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(WIDTH),
+            Height: HEIGHT,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
+        let clear = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            Anonymous: D3D12_CLEAR_VALUE_0 {
+                DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                    Depth: 0.5,
+                    Stencil: 0,
+                },
+            },
+        };
+        let mut depth_out: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                Some(&clear),
+                &mut depth_out,
+            )
+        }
+        .map_err(|error| format!("depth resource: {error}"))?;
+        let depth = depth_out.ok_or_else(|| "depth resource missing".to_owned())?;
+        let dsv = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { device.CreateDepthStencilView(&depth, None, dsv) };
+        Some((depth, dsv_heap, dsv))
+    } else {
+        None
+    };
+    let list4: Option<ID3D12GraphicsCommandList4> = if history {
+        Some(
+            list.cast()
+                .map_err(|error| format!("command list4 (state object) unsupported: {error}"))?,
+        )
+    } else {
+        None
+    };
     let list6: ID3D12GraphicsCommandList6 = list
         .cast()
         .map_err(|error| format!("command list6 (mesh dispatch) unsupported: {error}"))?;
@@ -834,7 +979,13 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
             list.ResourceBarrier(&[to_render]);
             let mut handle = rtv_heap.GetCPUDescriptorHandleForHeapStart();
             handle.ptr += index as usize * rtv_increment as usize;
-            list.OMSetRenderTargets(1, Some(&handle), false, None);
+            if let Some((_, _, dsv)) = &history_depth {
+                list.ClearRenderTargetView(handle, &[0.0, 0.0, 0.0, 1.0], None);
+                list.ClearDepthStencilView(*dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                list.OMSetRenderTargets(1, Some(&handle), false, Some(dsv));
+            } else {
+                list.OMSetRenderTargets(1, Some(&handle), false, None);
+            }
             let viewport = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -851,7 +1002,10 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
                 bottom: HEIGHT as i32,
             };
             list.RSSetScissorRects(&[scissor]);
-            if let Some((_, identifier)) = &generic_program {
+            if let Some((state_object, identifier)) = &generic_program {
+                if let Some(list4) = &list4 {
+                    list4.SetPipelineState1(state_object);
+                }
                 list.SetGraphicsRootSignature(&root);
                 let program = D3D12_SET_PROGRAM_DESC {
                     Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
@@ -883,7 +1037,7 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
                             0,
                         );
                     }
-                    None => list6.DispatchMesh(2, 1, 1),
+                    None => list6.DispatchMesh(if history { 1 } else { 2 }, 1, 1),
                 }
             } else {
                 let pipeline = pipeline.as_ref().expect("stream pipeline exists");

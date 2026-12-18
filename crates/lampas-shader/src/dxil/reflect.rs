@@ -138,7 +138,7 @@ pub fn function_bindings(
         let Some(resource) = resources.get(index as usize) else {
             continue;
         };
-        if !selected.insert((resource.space, resource.lower_bound)) {
+        if !selected.insert((resource.space, resource.class, resource.lower_bound)) {
             continue;
         }
         let mut binding = resource_binding(resource);

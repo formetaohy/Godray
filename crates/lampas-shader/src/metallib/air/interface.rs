@@ -24,6 +24,7 @@ pub struct StructField {
     pub array_length: u32,
     pub type_name: String,
     pub name: String,
+    pub nested: Option<Box<LayoutInfo>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +39,16 @@ pub struct OutputDescriptor {
     pub type_name: Option<String>,
     pub location_index: Option<u32>,
     pub location_count: Option<u32>,
+    pub render_target: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshInfo {
+    pub vertex_outputs: Vec<OutputDescriptor>,
+    pub primitive_outputs: Vec<OutputDescriptor>,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub topology: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +66,23 @@ pub struct ArgumentDescriptor {
     pub access: Access,
     pub unused: bool,
     pub layout: Option<LayoutInfo>,
+    pub mesh: Option<MeshInfo>,
     pub raw_kind_index: Option<MdRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AirVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AirLanguageVersion {
+    pub name: String,
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +98,8 @@ pub struct EntryPoint {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
     pub entries: Vec<EntryPoint>,
+    pub version: Option<AirVersion>,
+    pub language_version: Option<AirLanguageVersion>,
 }
 
 impl Interface {
@@ -92,12 +121,40 @@ fn named_stage(name: &str) -> Option<ShaderStage> {
         "air.fragment" => ShaderStage::Fragment,
         "air.mesh" => ShaderStage::Mesh,
         "air.object" => ShaderStage::Object,
+        "air.tile" => ShaderStage::Tile,
         _ => return None,
     })
 }
 
 pub fn parse(module: &Module) -> Interface {
-    let mut interface = Interface::default();
+    let mut interface = Interface {
+        entries: Vec::new(),
+        version: parse_version(module, "air.version").map(|fields| AirVersion {
+            major: fields.first().copied().unwrap_or(0),
+            minor: fields.get(1).copied().unwrap_or(0),
+            patch: fields.get(2).copied().unwrap_or(0),
+        }),
+        language_version: None,
+    };
+    if let Some(operands) = named_node(module, "air.language_version") {
+        let mut strings = operands
+            .iter()
+            .filter_map(|operand| md_string(module, *operand));
+        if let Some(name) = strings.next() {
+            let fields: Vec<u32> = operands
+                .iter()
+                .filter_map(|operand| md_integer(module, *operand))
+                .take(3)
+                .map(|value| u32::try_from(value).unwrap_or(0))
+                .collect();
+            interface.language_version = Some(AirLanguageVersion {
+                name: name.to_owned(),
+                major: fields.first().copied().unwrap_or(0),
+                minor: fields.get(1).copied().unwrap_or(0),
+                patch: fields.get(2).copied().unwrap_or(0),
+            });
+        }
+    }
     for (name, operands) in &module.metadata.named {
         let Some(stage) = named_stage(name) else {
             continue;
@@ -130,6 +187,30 @@ pub fn parse(module: &Module) -> Interface {
     interface
 }
 
+fn named_node<'a>(module: &'a Module, name: &str) -> Option<&'a [MdRef]> {
+    let (_, operands) = module
+        .metadata
+        .named
+        .iter()
+        .find(|(candidate, _)| candidate == name)?;
+    let reference = operands.first().copied()?;
+    let MetadataItem::Node { operands, .. } = module.metadata.resolve(reference)? else {
+        return None;
+    };
+    Some(operands.as_slice())
+}
+
+fn parse_version(module: &Module, name: &str) -> Option<Vec<u32>> {
+    let operands = named_node(module, name)?;
+    let values: Vec<u32> = operands
+        .iter()
+        .filter_map(|operand| md_integer(module, *operand))
+        .take(3)
+        .map(|value| u32::try_from(value).unwrap_or(0))
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
 fn entry_function(module: &Module, reference: MdRef) -> Option<(u32, String)> {
     let Some(MetadataItem::Value { value, .. }) = module.metadata.resolve(reference) else {
         return None;
@@ -145,75 +226,141 @@ fn parse_outputs(module: &Module, reference: MdRef) -> Vec<OutputDescriptor> {
     let Some(MetadataItem::Node { operands, .. }) = module.metadata.resolve(reference) else {
         return Vec::new();
     };
+    parse_output_list(module, operands)
+}
+
+fn parse_output_list(module: &Module, references: &[MdRef]) -> Vec<OutputDescriptor> {
     let mut outputs = Vec::new();
-    for operand in operands {
-        let Some(MetadataItem::Node {
-            operands: fields, ..
-        }) = module.metadata.resolve(*operand)
-        else {
+    for reference in references {
+        let Some(MetadataItem::Node { operands, .. }) = module.metadata.resolve(*reference) else {
             continue;
         };
-        let mut kind = None;
-        let mut name = None;
-        let mut type_name = None;
-        let mut location_index = None;
-        let mut location_count = None;
-        let mut index = 0usize;
-        while index < fields.len() {
-            let reference = fields[index];
-            if kind.is_none()
-                && let Some(text) = md_string(module, reference)
-            {
-                kind = Some(text.to_owned());
-                index += 1;
-                continue;
-            }
-            if let Some(key) = md_string(module, reference) {
-                match key {
-                    "air.arg_type_name" => {
-                        type_name = fields
-                            .get(index + 1)
-                            .and_then(|value| md_string(module, *value))
-                            .map(str::to_owned);
-                        index += 2;
-                    }
-                    "air.arg_name" => {
-                        name = fields
-                            .get(index + 1)
-                            .and_then(|value| md_string(module, *value))
-                            .map(str::to_owned);
-                        index += 2;
-                    }
-                    "air.location_index" => {
-                        location_index = fields
-                            .get(index + 1)
-                            .and_then(|value| md_integer(module, *value))
-                            .and_then(|value| u32::try_from(value).ok());
-                        location_count = fields
-                            .get(index + 2)
-                            .and_then(|value| md_integer(module, *value))
-                            .and_then(|value| u32::try_from(value).ok());
-                        index += 3;
-                    }
-                    "air.render_target" | "air.raster_order_group" => index += 3,
-                    _ => index += 1,
-                }
-                continue;
-            }
-            index += 1;
+        if let Some(output) = parse_output_fields(module, operands) {
+            outputs.push(output);
         }
-        let Some(kind) = kind else {
-            continue;
-        };
-        outputs.push(OutputDescriptor {
-            kind,
-            name,
-            type_name,
-            location_index,
-            location_count,
-        });
     }
     outputs
+}
+
+fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescriptor> {
+    let mut kind = None;
+    let mut name = None;
+    let mut type_name = None;
+    let mut location_index = None;
+    let mut location_count = None;
+    let mut render_target = None;
+    let mut index = 0usize;
+    while index < fields.len() {
+        let reference = fields[index];
+        if kind.is_none()
+            && let Some(text) = md_string(module, reference)
+        {
+            kind = Some(text.to_owned());
+            index += 1;
+            if text == "air.render_target"
+                && let Some(value) = fields
+                    .get(index)
+                    .and_then(|value| md_integer(module, *value))
+            {
+                render_target = u32::try_from(value).ok();
+            }
+            continue;
+        }
+        if let Some(key) = md_string(module, reference) {
+            match key {
+                "air.arg_type_name" => {
+                    type_name = fields
+                        .get(index + 1)
+                        .and_then(|value| md_string(module, *value))
+                        .map(str::to_owned);
+                    index += 2;
+                }
+                "air.arg_name" => {
+                    name = fields
+                        .get(index + 1)
+                        .and_then(|value| md_string(module, *value))
+                        .map(str::to_owned);
+                    index += 2;
+                }
+                "air.location_index" => {
+                    location_index = fields
+                        .get(index + 1)
+                        .and_then(|value| md_integer(module, *value))
+                        .and_then(|value| u32::try_from(value).ok());
+                    location_count = fields
+                        .get(index + 2)
+                        .and_then(|value| md_integer(module, *value))
+                        .and_then(|value| u32::try_from(value).ok());
+                    index += 3;
+                }
+                "air.render_target" => {
+                    if render_target.is_none() {
+                        render_target = fields
+                            .get(index + 1)
+                            .and_then(|value| md_integer(module, *value))
+                            .and_then(|value| u32::try_from(value).ok());
+                    }
+                    index += 2;
+                }
+                "air.raster_order_group" => index += 2,
+                _ => index += 1,
+            }
+            continue;
+        }
+        index += 1;
+    }
+    Some(OutputDescriptor {
+        kind: kind?,
+        name,
+        type_name,
+        location_index,
+        location_count,
+        render_target,
+    })
+}
+
+fn parse_mesh(module: &Module, reference: MdRef) -> Option<MeshInfo> {
+    let MetadataItem::Node { operands, .. } = module.metadata.resolve(reference)? else {
+        return None;
+    };
+    let mut index = 0usize;
+    if operands
+        .first()
+        .and_then(|operand| md_string(module, *operand))
+        .is_some()
+    {
+        index = 1;
+    }
+    let vertex_outputs = operands
+        .get(index)
+        .map(|operand| parse_outputs(module, *operand))
+        .unwrap_or_default();
+    let primitive_outputs = operands
+        .get(index + 1)
+        .map(|operand| parse_outputs(module, *operand))
+        .unwrap_or_default();
+    let mut integers = operands[index + 2..]
+        .iter()
+        .filter_map(|operand| md_integer(module, *operand));
+    let max_vertices = integers
+        .next()
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0);
+    let max_primitives = integers
+        .next()
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0);
+    let topology = operands[index + 2..]
+        .iter()
+        .find_map(|operand| md_string(module, *operand))
+        .map(str::to_owned);
+    Some(MeshInfo {
+        vertex_outputs,
+        primitive_outputs,
+        max_vertices,
+        max_primitives,
+        topology,
+    })
 }
 
 fn parse_arguments(module: &Module, reference: MdRef) -> Vec<ArgumentDescriptor> {
@@ -254,6 +401,7 @@ fn parse_argument(module: &Module, fields: &[MdRef]) -> Option<ArgumentDescripto
         access: Access::None,
         unused: false,
         layout: None,
+        mesh: None,
         raw_kind_index: None,
     };
     let mut index = 1usize;
@@ -269,6 +417,14 @@ fn parse_argument(module: &Module, fields: &[MdRef]) -> Option<ArgumentDescripto
             argument.kind = text.to_owned();
             argument.raw_kind_index = fields.get(index).copied();
             index += 1;
+            if text == "air.mesh"
+                && let Some(mesh) = fields
+                    .get(index)
+                    .and_then(|operand| parse_mesh(module, *operand))
+            {
+                argument.mesh = Some(mesh);
+                index += 1;
+            }
             continue;
         }
         let Some(key) = md_string(module, reference) else {
@@ -336,6 +492,16 @@ fn parse_argument(module: &Module, fields: &[MdRef]) -> Option<ArgumentDescripto
                 }
                 index += 2;
             }
+            "air.mesh" => {
+                if argument.mesh.is_none()
+                    && let Some(mesh) = fields
+                        .get(index + 1)
+                        .and_then(|operand| parse_mesh(module, *operand))
+                {
+                    argument.mesh = Some(mesh);
+                }
+                index += 2;
+            }
             "air.arg_unused" => {
                 argument.unused = true;
                 index += 1;
@@ -375,13 +541,26 @@ fn parse_layout(module: &Module, reference: MdRef, depth: u32) -> Option<LayoutI
     };
     let mut fields = Vec::new();
     let mut index = 0usize;
+    let mut pending_nested: Option<Box<LayoutInfo>> = None;
     while index < operands.len() {
-        if let Some(text) = md_string(module, operands[index])
-            && text == "air.struct_type_info"
-            && index + 1 < operands.len()
-        {
-            parse_layout(module, operands[index + 1], depth + 1)?;
-            index += 2;
+        if let Some(text) = md_string(module, operands[index]) {
+            match text {
+                "air.struct_type_info" => {
+                    if let Some(nested) = operands
+                        .get(index + 1)
+                        .and_then(|operand| parse_layout(module, *operand, depth + 1))
+                    {
+                        pending_nested = Some(Box::new(nested));
+                    }
+                    index += 2;
+                    continue;
+                }
+                "air.indirect_argument" | "air.render_target" | "air.raster_order_group" => {
+                    index += 2;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if index + 5 > operands.len() {
             break;
@@ -401,9 +580,24 @@ fn parse_layout(module: &Module, reference: MdRef, depth: u32) -> Option<LayoutI
                 array_length,
                 type_name: type_name.to_owned(),
                 name: name.to_owned(),
+                nested: pending_nested.take(),
             });
             index += 5;
+            while index + 1 < operands.len() {
+                let Some(tag) = md_string(module, operands[index]) else {
+                    break;
+                };
+                if matches!(
+                    tag,
+                    "air.indirect_argument" | "air.render_target" | "air.raster_order_group"
+                ) {
+                    index += 2;
+                } else {
+                    break;
+                }
+            }
         } else {
+            pending_nested = None;
             index += 1;
         }
     }
@@ -432,7 +626,8 @@ fn md_integer(module: &Module, reference: MdRef) -> Option<i64> {
 }
 
 fn scalar_layout(type_name: &str, size: u32) -> LayoutType {
-    if let Some(layout) = msl_basic_layout(type_name) {
+    let name = type_name.strip_prefix("metal::").unwrap_or(type_name);
+    if let Some(layout) = msl_basic_layout(name) {
         return layout;
     }
     LayoutType::Opaque {
@@ -441,22 +636,28 @@ fn scalar_layout(type_name: &str, size: u32) -> LayoutType {
     }
 }
 
-fn layout_info(info: &LayoutInfo, type_name: &str) -> LayoutType {
+fn layout_info(info: &LayoutInfo, type_name: &str, declared_size: Option<u32>) -> LayoutType {
     let mut members = Vec::new();
     for field in &info.fields {
-        let mut ty = scalar_layout(&field.type_name, field.size);
-        if field.array_length > 0 {
-            let stride = if field.array_length > 0 && field.size % field.array_length == 0 {
-                field.size / field.array_length
-            } else {
+        let base = if let Some(nested) = &field.nested {
+            layout_info(nested, &field.type_name, Some(field.size))
+        } else {
+            scalar_layout(&field.type_name, field.size)
+        };
+        let ty = if field.array_length > 0 {
+            let stride = if field.size >= base.size() && field.size > 0 {
                 field.size
+            } else {
+                base.size()
             };
-            ty = LayoutType::Array {
-                element: Box::new(ty),
+            LayoutType::Array {
+                element: Box::new(base),
                 length: Some(field.array_length),
                 stride,
-            };
-        }
+            }
+        } else {
+            base
+        };
         members.push(LayoutMember {
             name: field.name.clone(),
             offset: field.offset,
@@ -464,11 +665,14 @@ fn layout_info(info: &LayoutInfo, type_name: &str) -> LayoutType {
             origin: LayoutOrigin::Declared,
         });
     }
-    let size = members
+    let computed = members
         .iter()
         .map(|member| member.offset.saturating_add(member.ty.size()))
         .max()
         .unwrap_or(0);
+    let size = declared_size
+        .map(|size| size.max(computed))
+        .unwrap_or(computed);
     LayoutType::Struct {
         name: type_name.to_owned(),
         members,
@@ -477,29 +681,27 @@ fn layout_info(info: &LayoutInfo, type_name: &str) -> LayoutType {
 }
 
 fn argument_layout(argument: &ArgumentDescriptor) -> Option<LayoutType> {
+    let name = argument
+        .arg_type_name
+        .clone()
+        .unwrap_or_else(|| argument.arg_name.clone().unwrap_or_default());
     if let Some(info) = &argument.layout {
-        let name = argument
-            .arg_type_name
-            .clone()
-            .unwrap_or_else(|| argument.arg_name.clone().unwrap_or_default());
-        return Some(layout_info(info, &name));
+        return Some(layout_info(info, &name, argument.arg_type_size));
     }
-    let size = argument.buffer_size.or(argument.arg_type_size).unwrap_or(0);
+    let size = argument.arg_type_size.or(argument.buffer_size).unwrap_or(0);
     if size == 0 {
         return None;
     }
-    Some(LayoutType::Opaque {
-        name: argument
-            .arg_type_name
-            .clone()
-            .or_else(|| argument.arg_name.clone())
-            .unwrap_or_default(),
-        size,
-    })
+    let bare = name.strip_prefix("metal::").unwrap_or(&name);
+    if let Some(layout) = msl_basic_layout(bare) {
+        return Some(layout);
+    }
+    Some(LayoutType::Opaque { name, size })
 }
 
 fn binding_kind(argument: &ArgumentDescriptor) -> Option<BindingKind> {
     match argument.kind.as_str() {
+        "air.constant" => Some(BindingKind::UniformBuffer),
         "air.buffer" | "air.indirect_buffer" | "air.indirect_constant" => {
             let address_space = argument.address_space.unwrap_or(1);
             if argument.kind == "air.indirect_constant" || address_space == 2 {

@@ -208,6 +208,173 @@ fn sample_records() -> (Vec<md::Record>, [u8; 32]) {
     (records, identifier)
 }
 
+fn descriptor_root_signature_blob(kind: u32, register: u32, space: u32) -> Vec<u8> {
+    let words: &[u32] = &[2, 1, 24, 0, 0, 0, kind, 0, 36, register, space];
+    let mut blob = Vec::new();
+    for word in words {
+        blob.extend_from_slice(&word.to_le_bytes());
+    }
+    blob
+}
+
+fn uav_library_blob() -> Vec<u8> {
+    std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lampas-shader/tests/fixtures/lib_uav.dxil"
+    ))
+    .expect("dxil uav library sample")
+}
+
+#[test]
+fn tracks_raytracing_program_resource_reads_and_writes() {
+    let scratch = Scratch::new("ray-access");
+    let blob = descriptor_root_signature_blob(4, 0, 0);
+    let subobjects = vec![
+        md::StateSubobject::DxilLibrary {
+            library: uav_library_blob(),
+            exports: Vec::new(),
+        },
+        md::StateSubobject::GlobalRootSignature {
+            root_signature: Some(id(4)),
+        },
+    ];
+    let commands = vec![
+        md::Command::SetStateObject {
+            state_object: Some(id(6)),
+        },
+        md::Command::SetComputeRootSignature {
+            root_signature: Some(id(4)),
+        },
+        md::Command::SetComputeRootBufferView {
+            root_parameter: 0,
+            kind: md::RootBufferViewKind::UnorderedAccess,
+            resource: id(5),
+            offset: 0,
+        },
+        md::Command::DispatchRays {
+            desc: md::DispatchRaysDesc {
+                ray_generation: None,
+                miss: None,
+                hit_group: None,
+                callable: None,
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        },
+    ];
+    let mut records = work_graph_records(subobjects, commands, [0u8; 32], None);
+    for record in &mut records {
+        if let md::Record::StateObject { state_object, .. } = record {
+            state_object.desc.object_type = 1;
+        }
+    }
+    records.insert(4, resource_buffer(id(5), 64));
+    records.push(md::Record::RootSignature {
+        id: id(4),
+        root_signature: md::RootSignature {
+            node_mask: 0,
+            blob,
+            library: None,
+        },
+    });
+    let path = scratch.dir.join("ray-access.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let frame = lampas_query::adapter::direct3d::query_frame(&capture, 1);
+    let event = frame
+        .events
+        .iter()
+        .find(|event| event.id == 4)
+        .expect("dispatch rays event");
+    assert!(
+        event
+            .accesses
+            .iter()
+            .any(|access| access.resource == id(5)
+                && access.access == lampas_query::Access::ReadWrite),
+        "dispatch rays accesses: {:?}",
+        event.accesses
+    );
+    let draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 4).unwrap();
+    assert!(
+        draw.contains("binding stage=ray generation kind=uav set=0 binding=0 resource=5"),
+        "{draw}"
+    );
+}
+
+#[test]
+fn tracks_raytracing_cbuffer_read_accesses() {
+    let scratch = Scratch::new("ray-read-access");
+    let blob = descriptor_root_signature_blob(2, 0, 0);
+    let subobjects = vec![
+        md::StateSubobject::DxilLibrary {
+            library: library_blob(),
+            exports: Vec::new(),
+        },
+        md::StateSubobject::GlobalRootSignature {
+            root_signature: Some(id(4)),
+        },
+    ];
+    let commands = vec![
+        md::Command::SetStateObject {
+            state_object: Some(id(6)),
+        },
+        md::Command::SetComputeRootSignature {
+            root_signature: Some(id(4)),
+        },
+        md::Command::SetComputeRootBufferView {
+            root_parameter: 0,
+            kind: md::RootBufferViewKind::ConstantBuffer,
+            resource: id(5),
+            offset: 0,
+        },
+        md::Command::DispatchRays {
+            desc: md::DispatchRaysDesc {
+                ray_generation: None,
+                miss: None,
+                hit_group: None,
+                callable: None,
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        },
+    ];
+    let mut records = work_graph_records(subobjects, commands, [0u8; 32], None);
+    for record in &mut records {
+        if let md::Record::StateObject { state_object, .. } = record {
+            state_object.desc.object_type = 1;
+        }
+    }
+    records.insert(4, resource_buffer(id(5), 64));
+    records.push(md::Record::RootSignature {
+        id: id(4),
+        root_signature: md::RootSignature {
+            node_mask: 0,
+            blob,
+            library: None,
+        },
+    });
+    let path = scratch.dir.join("ray-read-access.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let frame = lampas_query::adapter::direct3d::query_frame(&capture, 1);
+    let event = frame
+        .events
+        .iter()
+        .find(|event| event.id == 4)
+        .expect("dispatch rays event");
+    assert!(
+        event
+            .accesses
+            .iter()
+            .any(|access| access.resource == id(5) && access.access == lampas_query::Access::Read),
+        "dispatch rays accesses: {:?}",
+        event.accesses
+    );
+}
+
 #[test]
 fn decodes_state_object_global_root_constants() {
     let scratch = Scratch::new("constants");

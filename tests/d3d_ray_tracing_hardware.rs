@@ -316,6 +316,22 @@ fn ray_tracing_pipeline_capture_trace_instrumentation_override_hardware() {
 
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
 
+    let frame_model = lampas_query::adapter::direct3d::query_frame(&data, frame);
+    let ray_event = frame_model
+        .events
+        .iter()
+        .find(|candidate| candidate.id == event)
+        .expect("frame model holds the ray tracing event");
+    assert!(
+        ray_event
+            .accesses
+            .iter()
+            .any(|access| access.resource == output
+                && access.access == lampas_query::Access::ReadWrite),
+        "ray tracing event lacks the uav output write access: {:?}",
+        ray_event.accesses
+    );
+
     let identifiers: Vec<&str> = data
         .state_object_identifiers
         .keys()

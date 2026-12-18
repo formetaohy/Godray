@@ -423,6 +423,7 @@ impl Default for StencilRef {
 struct GraphicsState {
     pipeline: Option<ObjectId>,
     state_object: Option<ObjectId>,
+    program: Option<md::SetProgram>,
     root_signature: Option<ObjectId>,
     root_arguments: Vec<RootArgument>,
     viewports: Vec<md::Viewport>,
@@ -6096,6 +6097,7 @@ fn record_command(
             state.bound_state_object = None;
             state.bound_program = None;
             state.graphics.state_object = None;
+            state.graphics.program = None;
             state.graphics.pipeline = *pipeline;
             match pipeline {
                 Some(id) => {
@@ -6909,6 +6911,7 @@ fn record_command(
         md::Command::SetStateObject { state_object } => {
             state.graphics.pipeline = None;
             state.graphics.state_object = *state_object;
+            state.graphics.program = None;
             let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
             })?;
@@ -7079,6 +7082,7 @@ fn record_command(
             unsafe { list4.DispatchRays(&native) };
         }
         md::Command::SetProgram { program } => {
+            state.graphics.program = Some(program.clone());
             let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
                 Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
             })?;
@@ -8591,6 +8595,75 @@ fn run_commands(
     run_commands_until(state, capture, frame, frame_entry, None, None)
 }
 
+fn create_variant_state_object(
+    state: &ReplayState,
+    capture: &Capture,
+    state_object: ObjectId,
+    desc: &md::StateObjectDesc,
+) -> Result<ID3D12StateObject, Error> {
+    let model = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    let built = {
+        let mut resolve_root = |root: ObjectId| -> *mut c_void {
+            state
+                .roots
+                .get(&root)
+                .map_or(std::ptr::null_mut(), Interface::as_raw)
+        };
+        let mut resolve_collection = |collection: ObjectId| -> *mut c_void {
+            state
+                .state_objects
+                .get(&collection)
+                .map_or(std::ptr::null_mut(), Interface::as_raw)
+        };
+        let mut resolve_session = |session: ObjectId| -> *mut c_void {
+            state
+                .shader_cache_sessions
+                .get(&session)
+                .map_or(std::ptr::null_mut(), Interface::as_raw)
+        };
+        state_object::BuiltStateObject::build(
+            desc,
+            &mut resolve_root,
+            &mut resolve_collection,
+            &mut resolve_session,
+        )
+        .map_err(Error::Windows)?
+    };
+    let raw_device = Interface::as_raw(&state.device);
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let result = if let Some(base) = model.base {
+        let base_raw = Interface::as_raw(state.state_object(base)?);
+        let vtable = unsafe { &**(raw_device as *const *const ID3D12Device7_Vtbl) };
+        unsafe {
+            (vtable.AddToStateObject)(
+                raw_device,
+                built.desc(),
+                base_raw,
+                &ID3D12StateObject::IID,
+                &mut raw,
+            )
+        }
+    } else {
+        let vtable = unsafe { &**(raw_device as *const *const ID3D12Device5_Vtbl) };
+        unsafe {
+            (vtable.CreateStateObject)(raw_device, built.desc(), &ID3D12StateObject::IID, &mut raw)
+        }
+    };
+    if result.0 < 0 || raw.is_null() {
+        return Err(Error::Windows(format!(
+            "CreateStateObject for variant of state object {} failed: 0x{:08x}",
+            state_object.raw(),
+            result.0
+        )));
+    }
+    Ok(unsafe { ID3D12StateObject::from_raw(raw) })
+}
+
 fn create_variant_graphics_pipeline(
     state: &mut ReplayState,
     capture: &Capture,
@@ -8630,6 +8703,56 @@ fn create_variant_graphics_pipeline(
     Ok(Some(ps))
 }
 
+fn captured_program_location(
+    capture: &Capture,
+    identifier: &md::ProgramIdentifier,
+) -> Option<(ObjectId, String)> {
+    let mut bytes = Vec::with_capacity(32);
+    for word in identifier.opaque_data {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    capture
+        .state_object_identifiers
+        .iter()
+        .find_map(|((object, kind, name), data)| {
+            (*kind == md::IdentifierKind::Program && data.as_slice() == bytes.as_slice())
+                .then(|| (*object, name.clone()))
+        })
+}
+
+fn native_program_identifier(bytes: &[u8; 32]) -> D3D12_PROGRAM_IDENTIFIER {
+    let mut opaque_data = [0u64; 4];
+    for (index, word) in opaque_data.iter_mut().enumerate() {
+        *word = u64::from_le_bytes(
+            bytes[index * 8..(index + 1) * 8]
+                .try_into()
+                .expect("program identifier word"),
+        );
+    }
+    D3D12_PROGRAM_IDENTIFIER {
+        OpaqueData: opaque_data,
+    }
+}
+
+fn apply_generic_program(
+    list: &ID3D12GraphicsCommandList,
+    identifier: D3D12_PROGRAM_IDENTIFIER,
+) -> Result<(), Error> {
+    let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
+        Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
+    })?;
+    let native = D3D12_SET_PROGRAM_DESC {
+        Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
+        Anonymous: D3D12_SET_PROGRAM_DESC_0 {
+            GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                ProgramIdentifier: identifier,
+            },
+        },
+    };
+    unsafe { list10.SetProgram(&native) };
+    Ok(())
+}
+
 fn apply_history_variant(
     state: &mut ReplayState,
     capture: &Capture,
@@ -8639,17 +8762,49 @@ fn apply_history_variant(
 ) -> Result<bool, Error> {
     if !matches!(
         command,
-        md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. }
+        md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DispatchMesh { .. }
     ) {
         return Ok(false);
     }
-    let Some(pipeline) = state.graphics.pipeline else {
+    if let Some(pipeline) = state.graphics.pipeline {
+        let Some(variant) = create_variant_graphics_pipeline(state, capture, pipeline, kind)?
+        else {
+            return Ok(false);
+        };
+        unsafe { list.SetPipelineState(&variant) };
+        state.keep_alive.push(Box::new(variant));
+        return Ok(true);
+    }
+    let Some(md::SetProgram::GenericPipeline { program_identifier }) =
+        state.graphics.program.clone()
+    else {
         return Ok(false);
     };
-    let Some(variant) = create_variant_graphics_pipeline(state, capture, pipeline, kind)? else {
+    let Some((state_object, program_name)) =
+        captured_program_location(capture, &program_identifier)
+    else {
         return Ok(false);
     };
-    unsafe { list.SetPipelineState(&variant) };
+    let Some(model) = capture.state_objects.get(&state_object) else {
+        return Ok(false);
+    };
+    let Some(desc) = model.desc.with_graphics_variant(kind) else {
+        return Ok(false);
+    };
+    let variant = create_variant_state_object(state, capture, state_object, &desc)?;
+    let bytes = state_object_program_identifier(&variant, &program_name)?;
+    let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        Error::Windows("Direct3D 12 variant program identifier is not 32 bytes".to_owned())
+    })?;
+    if state.graphics.state_object == Some(state_object) {
+        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+            Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+        })?;
+        unsafe { list4.SetPipelineState1(&variant) };
+    }
+    apply_generic_program(list, native_program_identifier(&bytes))?;
     state.keep_alive.push(Box::new(variant));
     Ok(true)
 }
@@ -8672,6 +8827,12 @@ fn restore_history_variant(
         unsafe { list.SetPipelineState(pipeline) };
     } else {
         unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) };
+    }
+    if let Some(md::SetProgram::GenericPipeline { program_identifier }) =
+        state.graphics.program.as_ref()
+    {
+        let identifier = state.relocation.program_identifier(program_identifier)?;
+        apply_generic_program(list, identifier)?;
     }
     Ok(())
 }
