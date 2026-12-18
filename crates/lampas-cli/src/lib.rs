@@ -1292,13 +1292,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     if let Some(output) = replay_target::dispatch(&command, frame)? {
         return Ok(output);
     }
-    if let Some(output) = direct3d::dispatch(&command, frame)? {
+    if let Some(output) = direct3d::dispatch(&command, frame, session)? {
         return Ok(output);
     }
-    if let Some(output) = direct3d11::dispatch(&command, frame)? {
+    if let Some(output) = direct3d11::dispatch(&command, frame, session)? {
         return Ok(output);
     }
-    if let Some(output) = metal::dispatch(&command, frame)? {
+    if let Some(output) = metal::dispatch(&command, frame, session)? {
         return Ok(output);
     }
     if let Some(output) = vulkan::dispatch(&command, frame, session)? {

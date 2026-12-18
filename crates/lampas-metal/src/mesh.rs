@@ -2,6 +2,9 @@ use lampas_core::ObjectId;
 use lampas_model::metal as md;
 
 use crate::file::{Capture, Error};
+use crate::probe::{
+    IndirectTracePlan, indirect_slot_range, resource_inherit_buffers, resource_inherit_pipeline,
+};
 
 fn metal(message: impl Into<String>) -> Error {
     Error::Metal(message.into())
@@ -35,6 +38,7 @@ pub struct MeshPlan {
     pub index: Vec<u32>,
     pub instrumented: lampas_shader::msl_meshout::InstrumentedOutput,
     pub buffer_bytes: u64,
+    pub indirect: Option<IndirectTracePlan>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,9 +51,185 @@ pub struct DrawScan {
     pub base_instance: u32,
     pub primitive_type: u32,
     pub index_buffer: Option<(ObjectId, u64, u32)>,
+    pub index_start: u32,
+    pub pipeline: Option<ObjectId>,
+    pub indirect: Option<IndirectTracePlan>,
 }
 
-pub fn scan_draw(capture: &Capture, frame: u32, event: u32) -> Result<DrawScan, Error> {
+fn read_indirect_words(
+    data: &[u8],
+    offset: u64,
+    count: usize,
+    event: u32,
+) -> Result<Vec<u32>, Error> {
+    let start = usize::try_from(offset).map_err(|_| {
+        metal(format!(
+            "Metal mesh capture indirect event {event} offset overflow"
+        ))
+    })?;
+    let end = start.checked_add(count * 4).ok_or_else(|| {
+        metal(format!(
+            "Metal mesh capture indirect event {event} offset overflow"
+        ))
+    })?;
+    let bytes = data.get(start..end).ok_or_else(|| {
+        metal(format!(
+            "Metal mesh capture indirect event {event} reads past its {}-byte buffer",
+            data.len()
+        ))
+    })?;
+    Ok((0..count)
+        .map(|index| {
+            let at = index * 4;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+        })
+        .collect())
+}
+
+fn indirect_command_draw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    buffer: ObjectId,
+    range: &md::IndirectRange,
+    encoder_pipeline: Option<ObjectId>,
+) -> Result<DrawScan, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let resource = capture
+        .resource(buffer)
+        .map_err(|error| metal(error.to_string()))?;
+    let md::ResourceKind::IndirectCommandBuffer(desc) = resource.resource.kind else {
+        return Err(metal(format!(
+            "Metal mesh capture of event {event} resource {} is not an indirect command buffer",
+            buffer.raw()
+        )));
+    };
+    if desc.compute() {
+        return Err(metal(format!(
+            "Metal mesh capture of event {event} executes a compute indirect command buffer"
+        )));
+    }
+    let (start, count) = indirect_slot_range(capture, frame, range)?;
+    let slots = frame_entry
+        .indirect_commands
+        .get(&buffer)
+        .map_or(&[][..], Vec::as_slice);
+    let start_slot = start.min(slots.len() as u32) as usize;
+    let end_slot = start.saturating_add(count).min(slots.len() as u32) as usize;
+    let inherit_pipeline_state = resource_inherit_pipeline(capture, buffer);
+    let inherit_buffers = resource_inherit_buffers(capture, buffer);
+    let mut scan = None;
+    for commands in &slots[start_slot..end_slot] {
+        let mut current = if inherit_pipeline_state {
+            encoder_pipeline
+        } else {
+            None
+        };
+        for command in commands {
+            match command {
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                    pipeline,
+                )) => {
+                    current = *pipeline;
+                }
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawPrimitives(draw)) => {
+                    let pipeline = current.ok_or_else(|| {
+                        metal(format!(
+                            "Metal mesh capture of event {event} indirect draw has no render pipeline"
+                        ))
+                    })?;
+                    if scan.is_some() {
+                        return Err(metal(format!(
+                            "Metal mesh capture of event {event} executes multiple draws in its indirect range; capture a range with one draw"
+                        )));
+                    }
+                    scan = Some(DrawScan {
+                        indexed: false,
+                        vertex_count: draw.vertex_count,
+                        instance_count: draw.instance_count.max(1),
+                        first_vertex: draw.vertex_start,
+                        base_vertex: 0,
+                        base_instance: draw.base_instance,
+                        primitive_type: draw.primitive_type,
+                        index_buffer: None,
+                        index_start: 0,
+                        pipeline: Some(pipeline),
+                        indirect: Some(IndirectTracePlan {
+                            buffer,
+                            start,
+                            count,
+                            inherit_pipeline_state,
+                            inherit_buffers,
+                        }),
+                    });
+                }
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawIndexedPrimitives(
+                    draw,
+                )) => {
+                    let pipeline = current.ok_or_else(|| {
+                        metal(format!(
+                            "Metal mesh capture of event {event} indirect draw has no render pipeline"
+                        ))
+                    })?;
+                    if scan.is_some() {
+                        return Err(metal(format!(
+                            "Metal mesh capture of event {event} executes multiple draws in its indirect range; capture a range with one draw"
+                        )));
+                    }
+                    scan = Some(DrawScan {
+                        indexed: true,
+                        vertex_count: draw.index_count,
+                        instance_count: draw.instance_count.max(1),
+                        first_vertex: 0,
+                        base_vertex: draw.base_vertex,
+                        base_instance: draw.base_instance,
+                        primitive_type: draw.primitive_type,
+                        index_buffer: draw
+                            .index_buffer
+                            .map(|buffer| (buffer, draw.index_buffer_offset, draw.index_type)),
+                        index_start: 0,
+                        pipeline: Some(pipeline),
+                        indirect: Some(IndirectTracePlan {
+                            buffer,
+                            start,
+                            count,
+                            inherit_pipeline_state,
+                            inherit_buffers,
+                        }),
+                    });
+                }
+                md::IndirectCommand::Render(
+                    md::IndirectRenderCommand::DrawPatches(_)
+                    | md::IndirectRenderCommand::DrawIndexedPatches(_)
+                    | md::IndirectRenderCommand::DrawMeshThreadgroups { .. }
+                    | md::IndirectRenderCommand::DrawMeshThreads { .. },
+                ) => {
+                    return Err(metal(format!(
+                        "Metal mesh capture of event {event} indirect range mixes non-vertex draw commands"
+                    )));
+                }
+                md::IndirectCommand::Render(_) => {}
+                md::IndirectCommand::Compute(_) => {
+                    return Err(metal(format!(
+                        "Metal mesh capture of event {event} mixes compute commands into a render indirect command buffer"
+                    )));
+                }
+            }
+        }
+    }
+    scan.ok_or_else(|| {
+        metal(format!(
+            "Metal mesh capture of event {event} executes no draws in its indirect range"
+        ))
+    })
+}
+
+pub fn scan_draw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    indirect_bytes: Option<&[u8]>,
+) -> Result<DrawScan, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     if event == 0 {
         return Err(metal("Metal mesh capture event ids start at 1"));
@@ -70,6 +250,9 @@ pub fn scan_draw(capture: &Capture, frame: u32, event: u32) -> Result<DrawScan, 
             base_instance: draw.base_instance,
             primitive_type: draw.primitive_type,
             index_buffer: None,
+            index_start: 0,
+            pipeline: None,
+            indirect: None,
         }),
         md::Command::DrawIndexedPrimitives(draw) => Ok(DrawScan {
             indexed: true,
@@ -82,21 +265,79 @@ pub fn scan_draw(capture: &Capture, frame: u32, event: u32) -> Result<DrawScan, 
             index_buffer: draw
                 .index_buffer
                 .map(|buffer| (buffer, draw.index_buffer_offset, draw.index_type)),
+            index_start: 0,
+            pipeline: None,
+            indirect: None,
         }),
-        md::Command::DrawPrimitivesIndirect { .. }
-        | md::Command::DrawIndexedPrimitivesIndirect { .. } => Err(metal(format!(
-            "Metal mesh capture of indirect event {event} is not supported; capture a direct draw"
-        ))),
-        md::Command::ExecuteIndirect { .. } => Err(metal(format!(
-            "Metal mesh capture of indirect command buffer event {event} is not supported; capture a direct draw"
-        ))),
+        md::Command::DrawPrimitivesIndirect {
+            primitive_type,
+            indirect_buffer_offset,
+            ..
+        } => {
+            let data = indirect_bytes.ok_or_else(|| {
+                metal(format!(
+                    "Metal mesh capture of event {event} has no indirect argument data"
+                ))
+            })?;
+            let words = read_indirect_words(data, *indirect_buffer_offset, 4, event)?;
+            Ok(DrawScan {
+                indexed: false,
+                vertex_count: words[0],
+                instance_count: words[1].max(1),
+                first_vertex: words[2],
+                base_vertex: 0,
+                base_instance: words[3],
+                primitive_type: *primitive_type,
+                index_buffer: None,
+                index_start: 0,
+                pipeline: None,
+                indirect: None,
+            })
+        }
+        md::Command::DrawIndexedPrimitivesIndirect {
+            primitive_type,
+            index_type,
+            index_buffer,
+            index_buffer_offset,
+            indirect_buffer_offset,
+            ..
+        } => {
+            let data = indirect_bytes.ok_or_else(|| {
+                metal(format!(
+                    "Metal mesh capture of event {event} has no indirect argument data"
+                ))
+            })?;
+            let words = read_indirect_words(data, *indirect_buffer_offset, 5, event)?;
+            Ok(DrawScan {
+                indexed: true,
+                vertex_count: words[0],
+                instance_count: words[1].max(1),
+                first_vertex: 0,
+                base_vertex: words[3] as i32,
+                base_instance: words[4],
+                primitive_type: *primitive_type,
+                index_buffer: index_buffer
+                    .map(|buffer| (buffer, *index_buffer_offset, *index_type)),
+                index_start: words[2],
+                pipeline: None,
+                indirect: None,
+            })
+        }
+        md::Command::ExecuteIndirect { buffer, range } => {
+            let encoder_pipeline = scan_encoder_pipeline(capture, frame, event)?;
+            indirect_command_draw(capture, frame, event, *buffer, range, encoder_pipeline)
+        }
         _ => Err(metal(format!(
             "Metal mesh capture requires a draw event, but event {event} is not a draw"
         ))),
     }
 }
 
-fn scan_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<(ObjectId, ObjectId), Error> {
+fn scan_encoder_pipeline(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Result<Option<ObjectId>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     let commands: Vec<&md::Command> = frame_entry.commands.iter().collect();
     let index = usize::try_from(event - 1)
@@ -115,11 +356,10 @@ fn scan_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<(ObjectId,
             _ => {}
         }
     }
-    let pipeline = pipeline.ok_or_else(|| {
-        metal(format!(
-            "Metal mesh capture of event {event} has no bound render pipeline"
-        ))
-    })?;
+    Ok(pipeline)
+}
+
+fn pipeline_function(capture: &Capture, pipeline: ObjectId) -> Result<(ObjectId, ObjectId), Error> {
     let description = capture
         .render_pipelines
         .get(&pipeline)
@@ -189,7 +429,17 @@ pub fn plan_mesh_capture(
             "Metal mesh capture of event {event} has no instances"
         )));
     }
-    let (pipeline, vertex_function) = scan_pipeline(capture, frame, event)?;
+    let (pipeline, vertex_function) = match scan.pipeline {
+        Some(pipeline) => pipeline_function(capture, pipeline)?,
+        None => {
+            let pipeline = scan_encoder_pipeline(capture, frame, event)?.ok_or_else(|| {
+                metal(format!(
+                    "Metal mesh capture of event {event} has no bound render pipeline"
+                ))
+            })?;
+            pipeline_function(capture, pipeline)?
+        }
+    };
     let function = capture
         .functions
         .get(&vertex_function)
@@ -276,5 +526,6 @@ pub fn plan_mesh_capture(
         index: stream,
         instrumented,
         buffer_bytes,
+        indirect: scan.indirect,
     })
 }

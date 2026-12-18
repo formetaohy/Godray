@@ -57,8 +57,16 @@ vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[stage_in]]
 "#;
 
 fn patch_draw(patch_start: u32, patch_count: u32) -> md::IndirectRenderCommand {
+    patch_draw_points(patch_start, patch_count, 4)
+}
+
+fn patch_draw_points(
+    patch_start: u32,
+    patch_count: u32,
+    control_points: u32,
+) -> md::IndirectRenderCommand {
     md::IndirectRenderCommand::DrawPatches(md::PatchDrawArguments {
-        control_points: 4,
+        control_points,
         patch_start,
         patch_count,
         patch_index_buffer: None,
@@ -71,7 +79,12 @@ fn patch_draw(patch_start: u32, patch_count: u32) -> md::IndirectRenderCommand {
     })
 }
 
-fn write_capture(path: &Path, slots: Vec<Vec<md::IndirectCommand>>) {
+fn write_capture_with(
+    path: &Path,
+    slots: Vec<Vec<md::IndirectCommand>>,
+    source: &str,
+    control_points: u32,
+) {
     let pipeline = md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
         vertex_function: id(2),
         fragment_function: None,
@@ -86,7 +99,7 @@ fn write_capture(path: &Path, slots: Vec<Vec<md::IndirectCommand>>) {
         support_indirect_command_buffers: true,
         tessellation: Some(md::TessellationDesc {
             patch_type: 0,
-            patch_control_point_count: Some(4),
+            patch_control_point_count: Some(control_points),
             partition_mode: 0,
             max_factor: 16,
             factor_scale_enabled: false,
@@ -154,7 +167,7 @@ fn write_capture(path: &Path, slots: Vec<Vec<md::IndirectCommand>>) {
             id: id(1),
             library: md::Library {
                 source: true,
-                data: MSL.as_bytes().to_vec(),
+                data: source.as_bytes().to_vec(),
             },
         },
         md::Record::Function {
@@ -190,10 +203,39 @@ fn write_capture(path: &Path, slots: Vec<Vec<md::IndirectCommand>>) {
 }
 
 fn load(dir: &TempDir, name: &str, slots: Vec<Vec<md::IndirectCommand>>) -> Capture {
+    load_with(dir, name, slots, MSL, 4)
+}
+
+fn load_with(
+    dir: &TempDir,
+    name: &str,
+    slots: Vec<Vec<md::IndirectCommand>>,
+    source: &str,
+    control_points: u32,
+) -> Capture {
     let path = dir.path().join(name);
-    write_capture(&path, slots);
+    write_capture_with(&path, slots, source, control_points);
     Capture::load(&path, lampas_format::Verification::Complete).unwrap()
 }
+
+const BUFFER_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct TessVertex {
+    float4 position [[position]];
+};
+[[patch(triangle, 3)]]
+vertex TessVertex tess_main(device float3 *control_points [[buffer(0)]],
+                            float3 bary [[position_in_patch]],
+                            uint patch_id [[patch_id]]) {
+    TessVertex out;
+    float3 p = control_points[patch_id * 3u] * bary.x
+             + control_points[patch_id * 3u + 1u] * bary.y
+             + control_points[patch_id * 3u + 2u] * bary.z;
+    out.position = float4(p, 1.0);
+    return out;
+}
+"#;
 
 fn indirect_slots(draws: Vec<md::IndirectRenderCommand>) -> Vec<Vec<md::IndirectCommand>> {
     vec![vec![
@@ -220,6 +262,28 @@ fn plans_indirect_patch_draw_capture() {
     assert!(!indirect.inherit_pipeline_state);
     assert!(!indirect.inherit_buffers);
     assert!(plan.instrumented.source.contains("__lampas_tess_buf"));
+}
+
+#[test]
+fn plans_buffer_read_patch_control_point_cage() {
+    let dir = TempDir::new("buffer-cage");
+    let capture = load_with(
+        &dir,
+        "buffer-cage.lpcap",
+        indirect_slots(vec![patch_draw_points(0, 1, 3)]),
+        BUFFER_MSL,
+        3,
+    );
+    let plan = tess::plan_tess_capture(&capture, 1, 1).expect("plan");
+    let cage = plan.instrumented.output.cage.as_ref().expect("cage");
+    assert_eq!(cage.control_points, 3);
+    assert!(
+        plan.instrumented
+            .source
+            .contains("control_points[metal::ulong(__lampas_tess_patch) * 3ul + 2u].z"),
+        "{}",
+        plan.instrumented.source
+    );
 }
 
 #[test]

@@ -295,6 +295,81 @@ fn is_type_ident(token: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+fn buffer_control_point(
+    source: &str,
+    tokens: &[crate::msl::Token],
+    params: &[crate::msl::Param],
+    structs: &BTreeMap<String, StructDef>,
+    body: &str,
+    body_tokens: &[crate::msl::Token],
+    patch_name: &str,
+) -> Result<Option<(String, Vec<String>)>> {
+    let mut binding = None;
+    for param in params {
+        if param_has(param, "buffer").is_none() {
+            continue;
+        }
+        let raw: Vec<String> = param
+            .type_indices
+            .iter()
+            .map(|index| tokens[*index].text(source).to_owned())
+            .collect();
+        if !raw
+            .iter()
+            .any(|token| token == "device" || token == "constant")
+            || !raw.iter().any(|token| token == "*")
+        {
+            continue;
+        }
+        if shape_of(&raw, None, structs, 0).is_err() {
+            continue;
+        }
+        let mut indexed_by_patch = false;
+        let mut index = 0usize;
+        while index + 1 < body_tokens.len() {
+            let token = body_tokens[index];
+            if token.kind == crate::msl::TokenKind::Ident
+                && token.text(body) == param.name
+                && body_tokens[index + 1].text(body) == "["
+            {
+                let mut depth = 0i32;
+                let mut cursor = index + 1;
+                while cursor < body_tokens.len() {
+                    match body_tokens[cursor].text(body) {
+                        "[" => depth += 1,
+                        "]" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                if cursor < body_tokens.len() {
+                    if body_tokens[index + 2..cursor].iter().any(|inner| {
+                        inner.kind == crate::msl::TokenKind::Ident && inner.text(body) == patch_name
+                    }) {
+                        indexed_by_patch = true;
+                        break;
+                    }
+                    index = cursor;
+                }
+            }
+            index += 1;
+        }
+        if !indexed_by_patch {
+            continue;
+        }
+        if binding.is_some() {
+            return Ok(None);
+        }
+        binding = Some((param_expression(param), raw));
+    }
+    Ok(binding)
+}
+
 fn patch_control_point_type(type_tokens: &[String]) -> Option<String> {
     let index = type_tokens
         .iter()
@@ -689,7 +764,11 @@ pub fn instrument_tess_output(
     let (slots, field_writes, cursor) = field_layout(&fields, start_cursor, return_is_struct)?;
     let stride = align_up(cursor, 16)?.max(16);
 
-    let control_point_binding = {
+    let body_open_byte = tokens[found.body_open].start;
+    let body_close_byte = tokens[found.body_close].start;
+    let body = &source[body_open_byte + 1..body_close_byte];
+    let body_tokens = lex(body)?;
+    let stage_in_control_point = {
         let mut binding = None;
         for param in &found.params {
             if param_has(param, "stage_in").is_none()
@@ -713,15 +792,29 @@ pub fn instrument_tess_output(
                 }
                 binding = Some((
                     format!("{}{}", param_expression(param), suffix),
-                    control_type,
+                    vec![control_type],
+                    false,
                 ));
             }
         }
         binding
     };
+    let control_point_binding = match stage_in_control_point {
+        Some(binding) => Some(binding),
+        None => buffer_control_point(
+            source,
+            &tokens,
+            &found.params,
+            &structs,
+            body,
+            &body_tokens,
+            &patch_param.name,
+        )?
+        .map(|(param, type_tokens)| (param, type_tokens, true)),
+    };
     let mut cage_spec = None;
-    if let Some((cage_param, control_type)) = control_point_binding {
-        let shape = shape_of(std::slice::from_ref(&control_type), None, &structs, 0)?;
+    if let Some((cage_param, control_type, cage_buffer)) = control_point_binding {
+        let shape = shape_of(&control_type, None, &structs, 0)?;
         let include_names = matches!(shape, TessShape::Struct(_));
         let control_fields = match shape {
             TessShape::Struct(members) => members,
@@ -763,9 +856,10 @@ pub fn instrument_tess_output(
             },
             cage_writes,
             cage_param,
+            cage_buffer,
         ));
     }
-    let cage_output = cage_spec.as_ref().map(|(cage, _, _)| cage.clone());
+    let cage_output = cage_spec.as_ref().map(|(cage, _, _, _)| cage.clone());
 
     let mut used = BTreeSet::new();
     for param in &found.params {
@@ -781,10 +875,6 @@ pub fn instrument_tess_output(
     let buffer_index = choose_buffer_index(&used)?;
     let added = format!(", device metal::uint* __lampas_tess_buf [[buffer({buffer_index})]]");
 
-    let body_open_byte = tokens[found.body_open].start;
-    let body_close_byte = tokens[found.body_close].start;
-    let body = &source[body_open_byte + 1..body_close_byte];
-    let body_tokens = lex(body)?;
     let mut returns = Vec::new();
     let mut index = 0usize;
     while index < body_tokens.len() {
@@ -890,7 +980,7 @@ pub fn instrument_tess_output(
             }
         }
         let _ = writeln!(text, "}}");
-        if let Some((cage, cage_writes, cage_param)) = &cage_spec {
+        if let Some((cage, cage_writes, cage_param, cage_buffer)) = &cage_spec {
             if instance_param.is_some() {
                 let _ = writeln!(
                     text,
@@ -925,7 +1015,14 @@ pub fn instrument_tess_output(
             let _ = writeln!(text, "__lampas_tess_cage[1u] = __lampas_tess_patch;");
             let _ = writeln!(text, "__lampas_tess_cage[2u] = __lampas_tess_instance;");
             for control_point in 0..cage.control_points {
-                let root = format!("{cage_param}[{control_point}]");
+                let root = if *cage_buffer {
+                    format!(
+                        "{cage_param}[metal::ulong(__lampas_tess_patch) * {}ul + {control_point}u]",
+                        cage.control_points
+                    )
+                } else {
+                    format!("{cage_param}[{control_point}]")
+                };
                 for (slot_index, leaves) in cage_writes.iter().enumerate() {
                     let slot = &cage.slot[slot_index];
                     for leaf in leaves {
@@ -1283,6 +1380,91 @@ vertex TessVertex tess_main(PatchData input [[stage_in]],
         assert!(generated.contains("metal::ulong((__lampas_tess_patch - 2u))"));
         assert!(generated.contains("input.control_points[0].position"));
         assert!(generated.contains("input.control_points[3].normal"));
+    }
+
+    #[test]
+    fn instruments_buffer_read_patch_control_points() {
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct TessVertex {
+    float4 position [[position]];
+    float2 uv;
+};
+
+[[patch(triangle, 3)]]
+vertex TessVertex tess_main(uint pid [[patch_id]],
+                            float3 bary [[position_in_patch]],
+                            const device float2 *control_points [[buffer(0)]],
+                            constant float4x4 &mvp [[buffer(1)]]) {
+    TessVertex out;
+    float2 a = control_points[pid * 3u];
+    float2 b = control_points[pid * 3u + 1u];
+    float2 c = control_points[pid * 3u + 2u];
+    float2 p = a * bary.x + b * bary.y + c * bary.z;
+    out.position = mvp * float4(p, 0.0, 1.0);
+    out.uv = p;
+    return out;
+}
+"#;
+        let spec = TessInstrumentSpec {
+            max_records: 8,
+            patch_start: 0,
+            patch_count: 4,
+            control_points: 3,
+            base_instance: 0,
+        };
+        let instrumented =
+            instrument_tess_output(source, "tess_main", &[], &spec).expect("instrumented");
+        let cage = instrumented.output.cage.as_ref().expect("cage captured");
+        assert_eq!(cage.control_points, 3);
+        let generated = &instrumented.source;
+        assert!(
+            generated.contains("control_points[metal::ulong(__lampas_tess_patch) * 3ul + 0u].x"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("control_points[metal::ulong(__lampas_tess_patch) * 3ul + 2u].y"),
+            "{generated}"
+        );
+    }
+
+    #[test]
+    fn skips_cage_when_multiple_buffers_index_patch_id() {
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct TessVertex {
+    float4 position [[position]];
+};
+
+[[patch(triangle, 3)]]
+vertex TessVertex tess_main(uint pid [[patch_id]],
+                            float3 bary [[position_in_patch]],
+                            const device float3 *positions [[buffer(0)]],
+                            const device float3 *normals [[buffer(2)]]) {
+    TessVertex out;
+    float3 p = positions[pid * 3u] * bary.x
+             + positions[pid * 3u + 1u] * bary.y
+             + positions[pid * 3u + 2u] * bary.z
+             + normals[pid] * 0.0;
+    out.position = float4(p, 1.0);
+    return out;
+}
+"#;
+        let spec = TessInstrumentSpec {
+            max_records: 8,
+            patch_start: 0,
+            patch_count: 4,
+            control_points: 3,
+            base_instance: 0,
+        };
+        let instrumented =
+            instrument_tess_output(source, "tess_main", &[], &spec).expect("instrumented");
+        assert!(instrumented.output.cage.is_none());
+        assert!(!instrumented.source.contains("__lampas_tess_cage"));
     }
 
     #[test]

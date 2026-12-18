@@ -44,13 +44,17 @@ fn direct3d_trace_stage(
     })
 }
 
-pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(
+    command: &Command,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             data.select_frame(frame)?;
             Ok(Some(file::summary(&data)))
         }
@@ -64,7 +68,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(if *calls {
                 calls_text(&data, index)
@@ -81,7 +85,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
         }
@@ -102,7 +106,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             let id = match resource {
                 Some(id) => *id,
@@ -219,7 +223,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             let id = match resource {
                 Some(id) => *id,
@@ -266,84 +270,108 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 return Ok(None);
             }
             let content_overrides = crate::parse_content_files(content)?;
-            let mut data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(frame)?;
-            let query = lampas_query::adapter::direct3d::query_frame(&data, index);
-            let boundary = match event {
-                Some(event) => {
-                    if query.event(*event).is_none() {
-                        return Err(Error::MissingEvent {
-                            path: capture.clone(),
-                            event: *event,
-                        });
-                    }
-                    if !edit.is_empty() {
-                        return Err(Error::Direct3D(FileError::InvalidOverride(
-                            "content edits by event cannot be combined with a replay boundary"
-                                .to_owned(),
-                        )));
-                    }
-                    Some(*event)
-                }
-                None => None,
+            let has_overrides =
+                !shader.is_empty() || !content_overrides.is_empty() || !edit.is_empty();
+            let mut loaded = if has_overrides {
+                Some(Capture::load(capture, Verification::Complete)?)
+            } else {
+                None
             };
-            let target = match image {
-                Some(id) => {
-                    let resource = ObjectId::from_raw(*id);
-                    if !data.resources.contains_key(&resource) {
-                        return Err(Error::MissingResource {
-                            path: capture.clone(),
-                            resource: *id,
-                        });
+            let cached = if has_overrides {
+                None
+            } else {
+                Some(session.direct3d(capture)?)
+            };
+            let (index, boundary, target) = {
+                let data = loaded
+                    .as_ref()
+                    .or(cached.as_deref())
+                    .expect("lampas session holds the Direct3D 12 capture or its fresh load");
+                let index = data.select_frame(frame)?;
+                let query = lampas_query::adapter::direct3d::query_frame(data, index);
+                let boundary = match event {
+                    Some(event) => {
+                        if query.event(*event).is_none() {
+                            return Err(Error::MissingEvent {
+                                path: capture.clone(),
+                                event: *event,
+                            });
+                        }
+                        if !edit.is_empty() {
+                            return Err(Error::Direct3D(FileError::InvalidOverride(
+                                "content edits by event cannot be combined with a replay boundary"
+                                    .to_owned(),
+                            )));
+                        }
+                        Some(*event)
                     }
-                    Some(resource)
-                }
-                None => match boundary {
-                    Some(event) => query
-                        .written_image(event)
-                        .or_else(|| data.presented_image(index)),
-                    None if out.is_some() => data.presented_image(index),
                     None => None,
-                },
+                };
+                let target = match image {
+                    Some(id) => {
+                        let resource = ObjectId::from_raw(*id);
+                        if !data.resources.contains_key(&resource) {
+                            return Err(Error::MissingResource {
+                                path: capture.clone(),
+                                resource: *id,
+                            });
+                        }
+                        Some(resource)
+                    }
+                    None => match boundary {
+                        Some(event) => query
+                            .written_image(event)
+                            .or_else(|| data.presented_image(index)),
+                        None if out.is_some() => data.presented_image(index),
+                        None => None,
+                    },
+                };
+                if out.is_some() && target.is_none() {
+                    return Err(match boundary {
+                        Some(event) => Error::MissingEventTarget { event },
+                        None => Error::NoPresentedImage(capture.clone()),
+                    });
+                }
+                (index, boundary, target)
             };
-            if out.is_some() && target.is_none() {
-                return Err(match boundary {
-                    Some(event) => Error::MissingEventTarget { event },
-                    None => Error::NoPresentedImage(capture.clone()),
-                });
-            }
             let mut override_lines = Vec::new();
-            for spec in shader {
-                let (target, path) = crate::parse_target_file("--shader", spec)
-                    .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
-                let target: lampas_direct3d::file::ShaderTarget =
-                    target.parse().map_err(|message: String| {
-                        Error::Direct3D(FileError::InvalidOverride(message))
-                    })?;
-                let bytes = std::fs::read(&path)?;
-                let length = bytes.len();
-                data.override_shader(target, bytes)?;
-                override_lines.push(format!("override shader {target} bytes={length}\n"));
+            if let Some(data) = loaded.as_mut() {
+                for spec in shader {
+                    let (target, path) = crate::parse_target_file("--shader", spec)
+                        .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
+                    let target: lampas_direct3d::file::ShaderTarget =
+                        target.parse().map_err(|message: String| {
+                            Error::Direct3D(FileError::InvalidOverride(message))
+                        })?;
+                    let bytes = std::fs::read(&path)?;
+                    let length = bytes.len();
+                    data.override_shader(target, bytes)?;
+                    override_lines.push(format!("override shader {target} bytes={length}\n"));
+                }
+                for (id, bytes) in content_overrides {
+                    let length = bytes.len();
+                    data.override_start_content(index, id, bytes)?;
+                    override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
+                }
+                for spec in edit {
+                    let (event, id, path) = crate::parse_edit_file(spec)
+                        .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
+                    let bytes = std::fs::read(&path)?;
+                    let length = bytes.len();
+                    data.override_event_content(index, event, id, bytes)?;
+                    override_lines.push(format!(
+                        "override edit event {event} resource {} bytes={length}\n",
+                        id.raw()
+                    ));
+                }
             }
-            for (id, bytes) in content_overrides {
-                let length = bytes.len();
-                data.override_start_content(index, id, bytes)?;
-                override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
-            }
-            for spec in edit {
-                let (event, id, path) = crate::parse_edit_file(spec)
-                    .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
-                let bytes = std::fs::read(&path)?;
-                let length = bytes.len();
-                data.override_event_content(index, event, id, bytes)?;
-                override_lines.push(format!(
-                    "override edit event {event} resource {} bytes={length}\n",
-                    id.raw()
-                ));
-            }
+            let data = loaded
+                .as_ref()
+                .or(cached.as_deref())
+                .expect("lampas session holds the Direct3D 12 capture or its fresh load");
             let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
             let outcome = lampas_direct3d::windows::replay(
-                &data,
+                data,
                 index,
                 &lampas_direct3d::windows::ReplayOptions {
                     compare,
@@ -365,7 +393,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if let Some(target) = target
                 && let Some(bytes) = outcome.readback.get(&target)
                 && let Some(summary) =
-                    crate::direct3d_content::describe_data(&data, target, bytes, selection)?
+                    crate::direct3d_content::describe_data(data, target, bytes, selection)?
             {
                 image_line = Some(format!(
                     "image {} {}x{} {} {}\n",
@@ -379,9 +407,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if let (Some(path), Some(target)) = (out.as_ref(), target)
                 && let Some(bytes) = outcome.readback.get(&target)
             {
-                crate::direct3d_content::export_data(
-                    &data, target, bytes, selection, path, *force,
-                )?;
+                crate::direct3d_content::export_data(data, target, bytes, selection, path, *force)?;
             }
             let mut text = format!(
                 "replay {}\napi Direct3D 12\nframe {}\n",
@@ -443,7 +469,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             Ok(Some(file::validate_text(&data)))
         }
         Command::Stack {
@@ -456,7 +482,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             if let Some(event_id) = event {
                 let entry = data.frames.get(&index).ok_or_else(|| Error::MissingFrame {
@@ -497,7 +523,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::submissions_text(
                 &data, index,
@@ -522,7 +548,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             match (event, stage) {
                 (None, None) => {
@@ -616,7 +642,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             Ok(Some(lampas_query::adapter::direct3d::fault_report_text(
                 &data.faults,
             )))
@@ -625,7 +651,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::timing_text(
                 &data, index,
@@ -635,14 +661,14 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             Ok(Some(lampas_query::adapter::direct3d::pipelines_text(&data)))
         }
         Command::Draw { capture, event, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::draw_text(
                 &data, index, *event,
@@ -654,7 +680,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::usage_text(
                 &data,
@@ -668,7 +694,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             let profile = lampas_direct3d::windows::profile(&data, index, *validate)?;
             let text = lampas_query::adapter::direct3d::profile_text(&data, index, &profile);
@@ -698,7 +724,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::geometry_text(
                 &data,
@@ -777,7 +803,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 *invocation_index,
                 tess_coord.as_deref(),
             )?;
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             let trace = lampas_direct3d::windows::shader_trace(
                 &data,
@@ -802,7 +828,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::acceleration_text(
                 &data,
@@ -828,7 +854,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::history_text(
                 &data,
@@ -863,7 +889,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             if let Some(pattern) = find {
                 let shaders = lampas_query::adapter::direct3d::shader_disassembly(&data)?;
                 return Ok(Some(crate::search::text(
@@ -888,7 +914,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             Ok(Some(lampas_query::adapter::direct3d::reflection_text(
                 &data,
                 shader.as_deref(),
@@ -905,7 +931,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::direct3d::constants_text(
                 &data,

@@ -56,13 +56,17 @@ fn texture_type_name(texture_type: u32) -> &'static str {
     }
 }
 
-pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
+pub(crate) fn dispatch(
+    command: &Command,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             data.select_frame(frame)?;
             Ok(Some(file::summary(&data)))
         }
@@ -76,7 +80,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(if *calls {
                 calls_text(&data, index)
@@ -93,7 +97,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(resources_text(&data, index, kind.as_deref(), *event)))
         }
@@ -107,7 +111,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             if let Some(event_id) = event {
                 let entry = data.frames.get(&index).ok_or_else(|| Error::MissingFrame {
@@ -161,7 +165,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             let resource = match resource {
                 Some(id) => ObjectId::from_raw(*id),
@@ -486,7 +490,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             let resource = match resource {
                 Some(id) => ObjectId::from_raw(*id),
@@ -524,87 +528,113 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 return Ok(None);
             }
             let content_overrides = crate::parse_content_files(content)?;
-            let mut data = Capture::load(capture, Verification::Complete)?;
-            let index = data.select_frame(frame)?;
-            data.check_replayable(index)?;
-            let boundary = match event {
-                Some(event) => {
-                    let count = data
-                        .frames
-                        .get(&index)
-                        .map(|entry| entry.commands.len() as u32)
-                        .unwrap_or(0);
-                    if *event == 0 || *event > count {
-                        return Err(Error::MissingEvent {
-                            path: capture.clone(),
-                            event: *event,
-                        });
-                    }
-                    if !edit.is_empty() {
-                        return Err(Error::Metal(FileError::InvalidOverride(
-                            "content edits by event cannot be combined with a replay boundary"
-                                .to_owned(),
-                        )));
-                    }
-                    Some(*event)
-                }
-                None => None,
+            let has_overrides =
+                !shader.is_empty() || !content_overrides.is_empty() || !edit.is_empty();
+            let mut loaded = if has_overrides {
+                Some(Capture::load(capture, Verification::Complete)?)
+            } else {
+                None
             };
-            let target = match image {
-                Some(id) => {
-                    let resource = ObjectId::from_raw(*id);
-                    if !data.resources.contains_key(&resource) {
-                        return Err(Error::MissingResource {
-                            path: capture.clone(),
-                            resource: *id,
-                        });
+            let cached = if has_overrides {
+                None
+            } else {
+                Some(session.metal(capture)?)
+            };
+            let (index, boundary, target) = {
+                let data = loaded
+                    .as_ref()
+                    .or(cached.as_deref())
+                    .expect("lampas session holds the Metal capture or its fresh load");
+                let index = data.select_frame(frame)?;
+                data.check_replayable(index)?;
+                let boundary = match event {
+                    Some(event) => {
+                        let count = data
+                            .frames
+                            .get(&index)
+                            .map(|entry| entry.commands.len() as u32)
+                            .unwrap_or(0);
+                        if *event == 0 || *event > count {
+                            return Err(Error::MissingEvent {
+                                path: capture.clone(),
+                                event: *event,
+                            });
+                        }
+                        if !edit.is_empty() {
+                            return Err(Error::Metal(FileError::InvalidOverride(
+                                "content edits by event cannot be combined with a replay boundary"
+                                    .to_owned(),
+                            )));
+                        }
+                        Some(*event)
                     }
-                    Some(resource)
-                }
-                None => match boundary {
-                    Some(event) => lampas_query::adapter::metal::event_image(&data, index, event)?
-                        .or_else(|| data.presented_image(index)),
-                    None if out.is_some() => data.presented_image(index),
                     None => None,
-                },
+                };
+                let target = match image {
+                    Some(id) => {
+                        let resource = ObjectId::from_raw(*id);
+                        if !data.resources.contains_key(&resource) {
+                            return Err(Error::MissingResource {
+                                path: capture.clone(),
+                                resource: *id,
+                            });
+                        }
+                        Some(resource)
+                    }
+                    None => match boundary {
+                        Some(event) => {
+                            lampas_query::adapter::metal::event_image(data, index, event)?
+                                .or_else(|| data.presented_image(index))
+                        }
+                        None if out.is_some() => data.presented_image(index),
+                        None => None,
+                    },
+                };
+                if out.is_some() && target.is_none() {
+                    return Err(match boundary {
+                        Some(event) => Error::MissingEventTarget { event },
+                        None => Error::NoPresentedImage(capture.clone()),
+                    });
+                }
+                (index, boundary, target)
             };
-            if out.is_some() && target.is_none() {
-                return Err(match boundary {
-                    Some(event) => Error::MissingEventTarget { event },
-                    None => Error::NoPresentedImage(capture.clone()),
-                });
-            }
             let mut override_lines = Vec::new();
-            for spec in shader {
-                let (id, path) =
-                    crate::parse_id_file("--shader", spec).map_err(FileError::InvalidOverride)?;
-                let bytes = std::fs::read(&path)?;
-                let length = bytes.len();
-                data.override_shader_library(id, bytes)?;
-                override_lines.push(format!(
-                    "override shader library {} bytes={length}\n",
-                    id.raw()
-                ));
+            if let Some(data) = loaded.as_mut() {
+                for spec in shader {
+                    let (id, path) = crate::parse_id_file("--shader", spec)
+                        .map_err(FileError::InvalidOverride)?;
+                    let bytes = std::fs::read(&path)?;
+                    let length = bytes.len();
+                    data.override_shader_library(id, bytes)?;
+                    override_lines.push(format!(
+                        "override shader library {} bytes={length}\n",
+                        id.raw()
+                    ));
+                }
+                for (id, bytes) in content_overrides {
+                    let length = bytes.len();
+                    data.override_start_content(index, id, bytes)?;
+                    override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
+                }
+                for spec in edit {
+                    let (event, id, path) =
+                        crate::parse_edit_file(spec).map_err(FileError::InvalidOverride)?;
+                    let bytes = std::fs::read(&path)?;
+                    let length = bytes.len();
+                    data.override_event_content(index, event, id, bytes)?;
+                    override_lines.push(format!(
+                        "override edit event {event} resource {} bytes={length}\n",
+                        id.raw()
+                    ));
+                }
             }
-            for (id, bytes) in content_overrides {
-                let length = bytes.len();
-                data.override_start_content(index, id, bytes)?;
-                override_lines.push(format!("override content {} bytes={length}\n", id.raw()));
-            }
-            for spec in edit {
-                let (event, id, path) =
-                    crate::parse_edit_file(spec).map_err(FileError::InvalidOverride)?;
-                let bytes = std::fs::read(&path)?;
-                let length = bytes.len();
-                data.override_event_content(index, event, id, bytes)?;
-                override_lines.push(format!(
-                    "override edit event {event} resource {} bytes={length}\n",
-                    id.raw()
-                ));
-            }
+            let data = loaded
+                .as_ref()
+                .or(cached.as_deref())
+                .expect("lampas session holds the Metal capture or its fresh load");
             let compare = boundary.is_none() && !*no_compare && override_lines.is_empty();
             let output = lampas_metal::replay(
-                &data,
+                data,
                 index,
                 &lampas_metal::ReplayOptions {
                     compare,
@@ -703,7 +733,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             Ok(Some(file::validate_text(&data)))
         }
         Command::Shaders {
@@ -718,7 +748,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             if let Some(directory) = disassemble {
                 let written = disassemble_libraries(&data, directory, *force)?;
                 eprintln!("ll {} files={written}", directory.display());
@@ -743,7 +773,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             Ok(Some(lampas_query::adapter::metal::reflection_text(
                 &data,
                 shader.as_deref(),
@@ -758,7 +788,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::constants_text(
                 &data,
@@ -771,7 +801,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::draw_text(
                 &data, index, *event,
@@ -783,7 +813,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::usage_text(
                 &data,
@@ -806,7 +836,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::geometry_text(
                 &data,
@@ -836,7 +866,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::history_text(
                 &data,
@@ -855,7 +885,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             Ok(Some(lampas_query::adapter::metal::pipelines_text(&data)))
         }
         Command::Instrumentation {
@@ -877,7 +907,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             match (event, stage) {
                 (None, None) => {
@@ -969,7 +999,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::submissions_text(
                 &data, index,
@@ -979,14 +1009,14 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let _ = Capture::load(capture, Verification::Complete)?;
+            let _ = session.metal(capture)?;
             Ok(Some("faults 0\n".to_owned()))
         }
         Command::Timing { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::timing_text(
                 &data, index,
@@ -998,7 +1028,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             let profile = lampas_metal::profile(&data, index, *validate)?;
             let text = lampas_query::adapter::metal::profile_text(&data, index, &profile);
@@ -1052,7 +1082,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 *invocation_index,
                 tess_coord.as_deref(),
             )?;
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             let count = data
                 .frames
@@ -1080,7 +1110,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            let data = Capture::load(capture, Verification::Complete)?;
+            let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(Some(lampas_query::adapter::metal::acceleration_text(
                 &data,

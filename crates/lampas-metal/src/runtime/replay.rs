@@ -1613,7 +1613,7 @@ impl Replay {
             library,
             function,
             render_pipeline,
-            indirect: None,
+            indirect: plan.indirect,
         });
         Ok(())
     }
@@ -5347,20 +5347,62 @@ pub fn mesh_capture(
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let scan = crate::mesh::scan_draw(capture, frame, event)?;
+    if event == 0 {
+        return Err(metal("Metal mesh capture event ids start at 1"));
+    }
+    let command = frame_data
+        .commands
+        .get(event as usize - 1)
+        .ok_or_else(|| metal(format!("Metal frame {frame} has no event {event}")))?;
+    let indirect_source = match command {
+        md::Command::DrawPrimitivesIndirect {
+            indirect_buffer, ..
+        }
+        | md::Command::DrawIndexedPrimitivesIndirect {
+            indirect_buffer, ..
+        } => Some(*indirect_buffer),
+        _ => None,
+    };
+    let mut first: Option<Replay> = None;
+    if indirect_source.is_some() || matches!(command, md::Command::DrawIndexedPrimitives(_)) {
+        let replay = Replay::create(capture, frame)?;
+        replay.upload(capture, frame)?;
+        replay.apply_indirect_commands(capture, frame)?;
+        if event > 1 {
+            replay.execute(capture, frame, &frame_data.commands, Some(event - 1))?;
+        }
+        first = Some(replay);
+    }
+    let indirect_content = match indirect_source {
+        Some(buffer) => Some(
+            first
+                .as_ref()
+                .expect("indirect argument buffer has a pre-event replay")
+                .read_resource(capture, buffer)
+                .map_err(metal)?,
+        ),
+        None => None,
+    };
+    let scan = crate::mesh::scan_draw(capture, frame, event, indirect_content.as_deref())?;
     let mut index_bytes = Vec::new();
     if scan.indexed {
+        if first.is_none() {
+            let replay = Replay::create(capture, frame)?;
+            replay.upload(capture, frame)?;
+            replay.apply_indirect_commands(capture, frame)?;
+            if event > 1 {
+                replay.execute(capture, frame, &frame_data.commands, Some(event - 1))?;
+            }
+            first = Some(replay);
+        }
+        let first = first
+            .as_ref()
+            .expect("indexed mesh capture has a pre-event replay");
         let (buffer, offset, _) = scan.index_buffer.ok_or_else(|| {
             metal(format!(
                 "Metal mesh capture of indexed event {event} has no bound index buffer"
             ))
         })?;
-        let first = Replay::create(capture, frame)?;
-        first.upload(capture, frame)?;
-        first.apply_indirect_commands(capture, frame)?;
-        if event > 1 {
-            first.execute(capture, frame, &frame_data.commands, Some(event - 1))?;
-        }
         let content = first.read_resource(capture, buffer).map_err(metal)?;
         let resource = capture.resource(buffer)?;
         let md::ResourceKind::Buffer(desc) = &resource.resource.kind else {
@@ -5379,6 +5421,9 @@ pub fn mesh_capture(
         } else {
             4u64
         };
+        let offset = offset
+            .checked_add(u64::from(scan.index_start).saturating_mul(width))
+            .ok_or_else(|| metal("Metal mesh capture index buffer offset overflows"))?;
         let needed = u64::from(scan.vertex_count).saturating_mul(width);
         let start = usize::try_from(offset)
             .map_err(|_| metal("Metal mesh capture index buffer offset does not fit this host"))?;

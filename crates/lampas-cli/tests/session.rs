@@ -210,6 +210,56 @@ fn session_caches_canonical_capture_and_frames_and_unload_removes_both() {
 }
 
 #[test]
+fn session_caches_direct3d_and_metal_captures_and_unload_removes_them() {
+    let dir = TempDir::new("direct3d-metal-cache");
+    let environment = lampas_core::CaptureEnvironment::current();
+    let direct3d_path = dir.path().join("direct3d.lcap");
+    lampas_direct3d::file::write(
+        &direct3d_path,
+        &[lampas_model::direct3d::Record::CaptureEnvironment(
+            environment.clone(),
+        )],
+    )
+    .unwrap();
+    let direct3d11_path = dir.path().join("direct3d11.lcap");
+    lampas_direct3d::d3d11::write(
+        &direct3d11_path,
+        &[lampas_model::direct3d11::Record::CaptureEnvironment(
+            environment.clone(),
+        )],
+    )
+    .unwrap();
+    let metal_path = dir.path().join("metal.lcap");
+    lampas_metal::file::write(
+        &metal_path,
+        &[lampas_model::metal::Record::CaptureEnvironment(environment)],
+    )
+    .unwrap();
+    let mut session = Session::default();
+    let direct3d = session.direct3d(&direct3d_path).unwrap();
+    let direct3d_again = session.direct3d(&direct3d_path).unwrap();
+    assert!(Rc::ptr_eq(&direct3d, &direct3d_again));
+    let direct3d11 = session.direct3d11(&direct3d11_path).unwrap();
+    let direct3d11_again = session.direct3d11(&direct3d11_path).unwrap();
+    assert!(Rc::ptr_eq(&direct3d11, &direct3d11_again));
+    let metal = session.metal(&metal_path).unwrap();
+    let metal_again = session.metal(&metal_path).unwrap();
+    assert!(Rc::ptr_eq(&metal, &metal_again));
+    let mut expected = vec![
+        std::fs::canonicalize(&direct3d_path).unwrap(),
+        std::fs::canonicalize(&direct3d11_path).unwrap(),
+        std::fs::canonicalize(&metal_path).unwrap(),
+    ];
+    expected.sort();
+    assert_eq!(session.loaded(), expected);
+    assert!(session.unload(&direct3d_path));
+    assert!(session.unload(&direct3d11_path));
+    assert!(session.unload(&metal_path));
+    assert!(session.loaded().is_empty());
+    assert!(!session.unload(&metal_path));
+}
+
+#[test]
 fn session_streams_commands_recovers_from_errors_and_stops_on_exit_or_quit() {
     let dir = TempDir::new("stream");
     let spaced = dir.path().join("space capture.lcap");

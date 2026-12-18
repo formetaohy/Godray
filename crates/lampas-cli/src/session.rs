@@ -1,10 +1,11 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use clap::Parser;
+use lampas_format::Verification;
 use lampas_frame::{Capture, Frame};
 
 mod client;
@@ -17,6 +18,9 @@ pub use endpoint::SESSION_DIRECTORY_ENV;
 pub struct Session {
     captures: HashMap<PathBuf, Rc<RefCell<Capture>>>,
     frames: HashMap<(PathBuf, u32), Rc<Frame>>,
+    direct3d: HashMap<PathBuf, Rc<lampas_direct3d::file::Capture>>,
+    direct3d11: HashMap<PathBuf, Rc<lampas_direct3d::d3d11::Capture>>,
+    metal: HashMap<PathBuf, Rc<lampas_metal::file::Capture>>,
 }
 
 impl Session {
@@ -52,16 +56,68 @@ impl Session {
         Ok(Rc::clone(frame))
     }
 
+    pub fn direct3d(
+        &mut self,
+        path: &Path,
+    ) -> Result<Rc<lampas_direct3d::file::Capture>, crate::Error> {
+        let key = Self::key(path);
+        if !self.direct3d.contains_key(&key) {
+            let capture = lampas_direct3d::file::Capture::load(path, Verification::Complete)?;
+            self.direct3d.insert(key.clone(), Rc::new(capture));
+        }
+        let entry = self
+            .direct3d
+            .get(&key)
+            .expect("lampas session cache holds the Direct3D 12 capture it just loaded");
+        Ok(Rc::clone(entry))
+    }
+
+    pub fn direct3d11(
+        &mut self,
+        path: &Path,
+    ) -> Result<Rc<lampas_direct3d::d3d11::Capture>, crate::Error> {
+        let key = Self::key(path);
+        if !self.direct3d11.contains_key(&key) {
+            let capture = lampas_direct3d::d3d11::Capture::load(path, Verification::Complete)?;
+            self.direct3d11.insert(key.clone(), Rc::new(capture));
+        }
+        let entry = self
+            .direct3d11
+            .get(&key)
+            .expect("lampas session cache holds the Direct3D 11 capture it just loaded");
+        Ok(Rc::clone(entry))
+    }
+
+    pub fn metal(&mut self, path: &Path) -> Result<Rc<lampas_metal::file::Capture>, crate::Error> {
+        let key = Self::key(path);
+        if !self.metal.contains_key(&key) {
+            let capture = lampas_metal::file::Capture::load(path, Verification::Complete)?;
+            self.metal.insert(key.clone(), Rc::new(capture));
+        }
+        let entry = self
+            .metal
+            .get(&key)
+            .expect("lampas session cache holds the Metal capture it just loaded");
+        Ok(Rc::clone(entry))
+    }
+
     pub fn unload(&mut self, path: &Path) -> bool {
         let key = Self::key(path);
         self.frames.retain(|(frame_key, _), _| frame_key != &key);
-        self.captures.remove(&key).is_some()
+        let mut removed = self.captures.remove(&key).is_some();
+        removed |= self.direct3d.remove(&key).is_some();
+        removed |= self.direct3d11.remove(&key).is_some();
+        removed |= self.metal.remove(&key).is_some();
+        removed
     }
 
     pub fn loaded(&self) -> Vec<PathBuf> {
-        let mut keys: Vec<PathBuf> = self.captures.keys().cloned().collect();
-        keys.sort();
-        keys
+        let mut keys = BTreeSet::new();
+        keys.extend(self.captures.keys().cloned());
+        keys.extend(self.direct3d.keys().cloned());
+        keys.extend(self.direct3d11.keys().cloned());
+        keys.extend(self.metal.keys().cloned());
+        keys.into_iter().collect()
     }
 }
 
