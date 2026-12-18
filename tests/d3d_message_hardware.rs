@@ -93,22 +93,23 @@ fn fxc() -> Option<PathBuf> {
     None
 }
 
-fn compile_shaders(directory: &Path) -> Result<(), String> {
+fn compile_shaders(
+    directory: &Path,
+    fixture: &str,
+    shaders: &[(&str, &str, &str)],
+) -> Result<(), String> {
     let Some(fxc) = fxc() else {
         return Err("fxc is not installed".to_owned());
     };
-    for (target, entry, name) in [
-        ("vs_5_0", "vs_main", "vs.cso"),
-        ("ps_5_0", "ps_main", "ps.cso"),
-    ] {
+    for (target, entry, name) in shaders {
         let output = Command::new(&fxc)
             .args(["/nologo", "/T", target, "/E", entry, "/Fo"])
             .arg(directory.join(name))
-            .arg("tests/fixtures/d3d_message_probe.hlsl")
+            .arg(fixture)
             .output()
             .unwrap();
         if !output.status.success() {
-            return Err(format!("fxc failed: {}", text(&output.stderr)));
+            return Err(format!("fxc failed for {target}: {}", text(&output.stderr)));
         }
     }
     Ok(())
@@ -135,7 +136,7 @@ fn skip_reason(error: &str) -> bool {
         || error.contains("not running")
 }
 
-fn draw_event(registry: &Path, capture: &Path) -> u32 {
+fn replay_event(registry: &Path, capture: &Path) -> u32 {
     let path = capture.to_string_lossy().into_owned();
     let output = lampas(registry, &["events", &path]);
     let listing = text(&output.stdout);
@@ -147,18 +148,27 @@ fn draw_event(registry: &Path, capture: &Path) -> u32 {
         let Some((id, command)) = rest.split_once(' ') else {
             continue;
         };
-        if command.starts_with("draw") || command.starts_with("execute-indirect") {
+        if command.starts_with("draw")
+            || command.starts_with("execute-indirect")
+            || command.starts_with("dispatch ")
+        {
             return id.parse().expect("event id");
         }
     }
-    panic!("capture has no draw event:\n{listing}");
+    panic!("capture has no replayable event:\n{listing}");
 }
 
-fn capture_messages(name: &str, d3d11: bool) -> Result<(TempDir, PathBuf, PathBuf, u32), String> {
+fn capture_messages_with(
+    name: &str,
+    d3d11: bool,
+    mode: &str,
+    fixture: &str,
+    shaders: &[(&str, &str, &str)],
+) -> Result<(TempDir, PathBuf, PathBuf, u32), String> {
     let directory = TempDir::new(name);
-    let shaders = directory.path().join("shaders");
-    std::fs::create_dir_all(&shaders).unwrap();
-    compile_shaders(&shaders)?;
+    let shader_directory = directory.path().join("shaders");
+    std::fs::create_dir_all(&shader_directory).unwrap();
+    compile_shaders(&shader_directory, fixture, shaders)?;
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
     let target_name = format!("probe-{name}");
@@ -171,8 +181,8 @@ fn capture_messages(name: &str, d3d11: bool) -> Result<(TempDir, PathBuf, PathBu
         .args(["launch", "--name", &target_name, "--apis", "direct3d", "--"])
         .arg(probe)
         .env("LAMPAS_TARGET_DIR", &registry)
-        .env("LAMPAS_PROBE_SHADER_DIR", &shaders)
-        .env("LAMPAS_PROBE_MODE", "vertex")
+        .env("LAMPAS_PROBE_SHADER_DIR", &shader_directory)
+        .env("LAMPAS_PROBE_MODE", mode)
         .env("LAMPAS_PROBE_INSTANCES", "1")
         .env("LAMPAS_PROBE_DEBUG_LAYER", "1")
         .output()
@@ -224,9 +234,22 @@ fn capture_messages(name: &str, d3d11: bool) -> Result<(TempDir, PathBuf, PathBu
             text(&output.stderr)
         ));
     }
-    let event = draw_event(&registry, &capture);
+    let event = replay_event(&registry, &capture);
     drop(target);
     Ok((directory, registry, capture, event))
+}
+
+fn capture_messages(name: &str, d3d11: bool) -> Result<(TempDir, PathBuf, PathBuf, u32), String> {
+    capture_messages_with(
+        name,
+        d3d11,
+        "vertex",
+        "tests/fixtures/d3d_message_probe.hlsl",
+        &[
+            ("vs_5_0", "vs_main", "vs.cso"),
+            ("ps_5_0", "ps_main", "ps.cso"),
+        ],
+    )
 }
 
 fn run_messages(name: &str, d3d11: bool) {
@@ -310,4 +333,197 @@ fn shader_messages_direct3d11_hardware() {
 #[test]
 fn shader_messages_direct3d12_dxbc_hardware() {
     run_messages("d3d12-messages", false);
+}
+
+fn run_stage_messages(name: &str, d3d11: bool) {
+    let (directory, registry, capture, event) = match capture_messages_with(
+        name,
+        d3d11,
+        "tess_geometry",
+        "tests/fixtures/d3d_message_stages.hlsl",
+        &[
+            ("vs_5_0", "vs_main", "vs.cso"),
+            ("ps_5_0", "ps_main", "ps.cso"),
+            ("hs_5_0", "hs_main", "hs.cso"),
+            ("ds_5_0", "ds_main", "ds.cso"),
+            ("gs_5_0", "gs_main", "gs.cso"),
+        ],
+    ) {
+        Ok(result) => result,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping {name} hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("{name} setup failed: {reason}"),
+    };
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let event_arg = event.to_string();
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--limit",
+            "256",
+            "--validate",
+        ],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{name} messages failed ({:?}):\nstdout:{listing}\nstderr:{}",
+        output.status.code(),
+        text(&output.stderr)
+    );
+    assert!(listing.contains("sites=5"), "{listing}");
+    assert!(listing.contains("capacity=256 truncated 1"), "{listing}");
+    for expected in [
+        "site=0 stage=vertex vertex 0 instance 0 text=\"vertex 0 instance 0 x=-1.00\"",
+        "site=1 stage=tessellation evaluation",
+        "text=\"domain patch=0 uv=",
+        "site=2 stage=geometry primitive",
+        "text=\"geometry primitive=",
+        "site=3 stage=geometry primitive",
+        "text=\"geometry literal % no args\"",
+        "site=4 stage=fragment",
+        "text=\"pixel x=",
+    ] {
+        assert!(
+            listing.contains(expected),
+            "missing {expected:?}:\n{listing}"
+        );
+    }
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--stage",
+            "geometry",
+            "--limit",
+            "64",
+            "--validate",
+        ],
+    );
+    let geometry = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{name} geometry messages failed:\nstdout:{geometry}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(geometry.contains("sites=2"), "{geometry}");
+    assert!(geometry.contains("site=0 stage=geometry"), "{geometry}");
+    assert!(geometry.contains("site=1 stage=geometry"), "{geometry}");
+    assert!(
+        geometry.contains("text=\"geometry primitive="),
+        "{geometry}"
+    );
+    assert!(
+        geometry.contains("text=\"geometry literal % no args\""),
+        "{geometry}"
+    );
+    assert!(!geometry.contains("stage=vertex"), "{geometry}");
+    let _ = directory;
+}
+
+#[test]
+fn shader_messages_stages_direct3d11_hardware() {
+    run_stage_messages("d3d11-message-stages", true);
+}
+
+#[test]
+fn shader_messages_stages_direct3d12_dxbc_hardware() {
+    run_stage_messages("d3d12-message-stages", false);
+}
+
+fn run_compute_messages(name: &str, d3d11: bool) {
+    let (directory, registry, capture, event) = match capture_messages_with(
+        name,
+        d3d11,
+        "compute",
+        "tests/fixtures/d3d_message_stages.hlsl",
+        &[
+            ("vs_5_0", "vs_main", "vs.cso"),
+            ("ps_5_0", "ps_main", "ps.cso"),
+            ("cs_5_0", "cs_main", "cs.cso"),
+        ],
+    ) {
+        Ok(result) => result,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping {name} hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("{name} setup failed: {reason}"),
+    };
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let event_arg = event.to_string();
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--limit",
+            "64",
+            "--validate",
+        ],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{name} messages failed ({:?}):\nstdout:{listing}\nstderr:{}",
+        output.status.code(),
+        text(&output.stderr)
+    );
+    assert!(
+        listing.contains("sites=2 count=8 capacity=64 truncated 0"),
+        "{listing}"
+    );
+    for expected in [
+        "site=0 stage=compute global 0,0,0 text=\"compute 0,0,0\"",
+        "site=1 stage=compute global 0,0,0 text=\"compute literal % count=9\"",
+        "global 1,0,0 text=\"compute 1,0,0\"",
+        "global 3,0,0 text=\"compute 3,0,0\"",
+    ] {
+        assert!(
+            listing.contains(expected),
+            "missing {expected:?}:\n{listing}"
+        );
+    }
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--stage",
+            "compute",
+            "--limit",
+            "2",
+            "--validate",
+        ],
+    );
+    let truncated = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{name} compute truncation failed:\nstdout:{truncated}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(
+        truncated.contains("sites=2 count=2 capacity=2 truncated 1"),
+        "{truncated}"
+    );
+    let _ = directory;
+}
+
+#[test]
+fn shader_messages_compute_direct3d11_hardware() {
+    run_compute_messages("d3d11-message-compute", true);
+}
+
+#[test]
+fn shader_messages_compute_direct3d12_dxbc_hardware() {
+    run_compute_messages("d3d12-message-compute", false);
 }

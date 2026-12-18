@@ -652,6 +652,8 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite destination files that already exist")]
         force: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Summarize captured buffer or image content values")]
     Stats {
@@ -695,6 +697,8 @@ enum Command {
             help = "Zero based depth slice of a 3D image to inspect instead of the whole volume"
         )]
         slice: Option<u32>,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "Replay the captured frame and optionally export or override it")]
     Replay {

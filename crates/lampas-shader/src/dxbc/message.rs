@@ -251,12 +251,21 @@ fn argument_source(operand: &Operand, words: &[u32]) -> Result<Vec<u32>> {
         1 => (header >> 4) & 3,
         0 => {
             let mask = (header >> 4) & 0xf;
-            if mask == 0 || !mask.is_power_of_two() {
+            if mask == 0 {
+                if operand.index_dimension == 0 && !operand.relative && operand.len == 1 {
+                    0
+                } else {
+                    return Err(Error::DxbcUnsupported(
+                        "shader message operand must select one component".to_owned(),
+                    ));
+                }
+            } else if !mask.is_power_of_two() {
                 return Err(Error::DxbcUnsupported(
                     "shader message operand must select one component".to_owned(),
                 ));
+            } else {
+                mask.trailing_zeros()
             }
-            mask.trailing_zeros()
         }
         _ => {
             return Err(Error::DxbcUnsupported(

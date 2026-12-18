@@ -185,6 +185,7 @@ struct Shaders {
     gs: Vec<u8>,
     hs: Vec<u8>,
     ds: Vec<u8>,
+    cs: Vec<u8>,
 }
 
 fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
@@ -197,12 +198,14 @@ fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
     };
     let geometry = mode == "geometry" || mode == "tess_geometry";
     let tessellation = mode == "tess" || mode == "tess_geometry";
+    let compute = mode == "compute";
     Ok(Shaders {
-        vs: optional("vs.cso", true)?,
-        ps: optional("ps.cso", true)?,
+        vs: optional("vs.cso", !compute)?,
+        ps: optional("ps.cso", !compute)?,
         gs: optional("gs.cso", geometry)?,
         hs: optional("hs.cso", tessellation)?,
         ds: optional("ds.cso", tessellation)?,
+        cs: optional("cs.cso", compute)?,
     })
 }
 
@@ -212,6 +215,17 @@ fn create_pipeline(
     shaders: &Shaders,
     mode: &str,
 ) -> Result<ID3D12PipelineState, String> {
+    if mode == "compute" {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            CS: bytecode(&shaders.cs),
+            NodeMask: 0,
+            CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+        };
+        return unsafe { device.CreateComputePipelineState(&desc) }
+            .map_err(|error| format!("compute pipeline: {error}"));
+    }
     let mut blend = D3D12_BLEND_DESC {
         AlphaToCoverageEnable: windows::core::BOOL(0),
         IndependentBlendEnable: windows::core::BOOL(0),
@@ -575,47 +589,52 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
             };
             list.RSSetScissorRects(&[scissor]);
             list.SetPipelineState(&pipeline);
-            list.SetGraphicsRootSignature(&root);
-            if trace {
-                eprintln!("drawing");
-            }
-            match mode {
-                "vertex" => {
-                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    list.DrawInstanced(6, instances, 2, 1);
+            if mode == "compute" {
+                list.SetComputeRootSignature(&root);
+                list.Dispatch(2, 1, 1);
+            } else {
+                list.SetGraphicsRootSignature(&root);
+                if trace {
+                    eprintln!("drawing");
                 }
-                "strip" => {
-                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                    let buffer = index_buffer.as_ref().expect("index buffer");
-                    let view = D3D12_INDEX_BUFFER_VIEW {
-                        BufferLocation: buffer.GetGPUVirtualAddress(),
-                        SizeInBytes: 32,
-                        Format: DXGI_FORMAT_R16_UINT,
-                    };
-                    list.IASetIndexBuffer(Some(&view));
-                    list.DrawIndexedInstanced(15, instances, 1, 1, 0);
+                match mode {
+                    "vertex" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.DrawInstanced(6, instances, 2, 1);
+                    }
+                    "strip" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        let buffer = index_buffer.as_ref().expect("index buffer");
+                        let view = D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: buffer.GetGPUVirtualAddress(),
+                            SizeInBytes: 32,
+                            Format: DXGI_FORMAT_R16_UINT,
+                        };
+                        list.IASetIndexBuffer(Some(&view));
+                        list.DrawIndexedInstanced(15, instances, 1, 1, 0);
+                    }
+                    "indirect" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        let buffer = index_buffer.as_ref().expect("index buffer");
+                        let view = D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: buffer.GetGPUVirtualAddress(),
+                            SizeInBytes: 36,
+                            Format: DXGI_FORMAT_R16_UINT,
+                        };
+                        list.IASetIndexBuffer(Some(&view));
+                        let (arguments, signature) = indirect.as_ref().expect("indirect arguments");
+                        list.ExecuteIndirect(signature, 1, arguments, 0, None, 0);
+                    }
+                    "geometry" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.DrawInstanced(6, instances, 1, 0);
+                    }
+                    "tess" | "tess_geometry" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
+                        list.DrawInstanced(16, instances, 0, 0);
+                    }
+                    other => return Err(format!("unknown probe mode {other}")),
                 }
-                "indirect" => {
-                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    let buffer = index_buffer.as_ref().expect("index buffer");
-                    let view = D3D12_INDEX_BUFFER_VIEW {
-                        BufferLocation: buffer.GetGPUVirtualAddress(),
-                        SizeInBytes: 36,
-                        Format: DXGI_FORMAT_R16_UINT,
-                    };
-                    list.IASetIndexBuffer(Some(&view));
-                    let (arguments, signature) = indirect.as_ref().expect("indirect arguments");
-                    list.ExecuteIndirect(signature, 1, arguments, 0, None, 0);
-                }
-                "geometry" => {
-                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    list.DrawInstanced(6, instances, 1, 0);
-                }
-                "tess" | "tess_geometry" => {
-                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
-                    list.DrawInstanced(16, instances, 0, 0);
-                }
-                other => return Err(format!("unknown probe mode {other}")),
             }
         }
         let to_present = barrier(

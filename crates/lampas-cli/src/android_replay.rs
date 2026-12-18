@@ -29,10 +29,17 @@ struct Pull {
     force: bool,
 }
 
+struct DirectoryPull {
+    host: PathBuf,
+    remote: String,
+    force: bool,
+}
+
 struct Plan {
     arguments: Vec<String>,
     uploads: Vec<Upload>,
     pulls: Vec<Pull>,
+    directories: Vec<DirectoryPull>,
     replacements: Vec<(String, String)>,
 }
 
@@ -42,6 +49,7 @@ struct Builder {
     arguments: Vec<String>,
     uploads: Vec<Upload>,
     pulls: Vec<Pull>,
+    directories: Vec<DirectoryPull>,
     replacements: Vec<(String, String)>,
 }
 
@@ -57,6 +65,7 @@ impl Builder {
                 remote: capture_remote.clone(),
             }],
             pulls: Vec::new(),
+            directories: Vec::new(),
             replacements: vec![(capture_remote, capture.display().to_string())],
         }
     }
@@ -119,6 +128,21 @@ impl Builder {
         remote
     }
 
+    fn directory(&mut self, path: &Path, force: bool) -> String {
+        let remote = remote_path(
+            &self.token,
+            &format!("-output-dir-{}", self.directories.len()),
+        );
+        self.replacements
+            .push((remote.clone(), path.display().to_string()));
+        self.directories.push(DirectoryPull {
+            host: path.to_path_buf(),
+            remote: remote.clone(),
+            force,
+        });
+        remote
+    }
+
     fn build(mut self) -> Plan {
         self.replacements
             .sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
@@ -126,6 +150,7 @@ impl Builder {
             arguments: self.arguments,
             uploads: self.uploads,
             pulls: self.pulls,
+            directories: self.directories,
             replacements: self.replacements,
         }
     }
@@ -176,6 +201,27 @@ fn property_arg_name(arg: crate::PropertyArg) -> &'static str {
         PropertyArg::Fails => "fails",
         PropertyArg::Identical => "identical",
         PropertyArg::Validation => "validation",
+    }
+}
+
+fn aspect_arg_name(arg: crate::AspectArg) -> &'static str {
+    use crate::AspectArg;
+    match arg {
+        AspectArg::Color => "color",
+        AspectArg::Depth => "depth",
+        AspectArg::Stencil => "stencil",
+        AspectArg::Plane0 => "plane0",
+        AspectArg::Plane1 => "plane1",
+        AspectArg::Plane2 => "plane2",
+        AspectArg::Planes => "planes",
+    }
+}
+
+fn content_stage_arg_name(arg: crate::ContentStageArg) -> &'static str {
+    use crate::ContentStageArg;
+    match arg {
+        ContentStageArg::Start => "start",
+        ContentStageArg::End => "end",
     }
 }
 
@@ -397,6 +443,80 @@ impl Plan {
                     builder.arg("--stage");
                     builder.arg(shader_trace_arg_name(*stage));
                 }
+            }
+            crate::Command::Content {
+                resource,
+                stage,
+                event,
+                validate,
+                mip,
+                layer,
+                sample,
+                aspect,
+                dir,
+                slice,
+                out,
+                force,
+                ..
+            } => {
+                builder.arg("content");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.value("--resource", *resource);
+                builder.value("--event", *event);
+                builder.arg("--stage");
+                builder.arg(content_stage_arg_name(*stage));
+                builder.flag(*validate, "--validate");
+                builder.arg("--mip");
+                builder.arg(mip.to_string());
+                builder.arg("--layer");
+                builder.arg(layer.to_string());
+                builder.arg("--sample");
+                builder.arg(sample.to_string());
+                builder.value("--aspect", aspect.map(aspect_arg_name));
+                builder.value("--slice", *slice);
+                if let Some(directory) = dir {
+                    let remote = builder.directory(directory, *force);
+                    builder.arg("--dir");
+                    builder.arg(remote);
+                    builder.flag(*force, "--force");
+                } else if let Some(out) = out {
+                    let remote = builder.output(out, *force);
+                    builder.arg("--out");
+                    builder.arg(remote);
+                    builder.flag(*force, "--force");
+                } else {
+                    builder.flag(*force, "--force");
+                }
+            }
+            crate::Command::Stats {
+                resource,
+                stage,
+                event,
+                validate,
+                mip,
+                layer,
+                sample,
+                aspect,
+                slice,
+                ..
+            } => {
+                builder.arg("stats");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.value("--resource", *resource);
+                builder.value("--event", *event);
+                builder.arg("--stage");
+                builder.arg(content_stage_arg_name(*stage));
+                builder.flag(*validate, "--validate");
+                builder.arg("--mip");
+                builder.arg(mip.to_string());
+                builder.arg("--layer");
+                builder.arg(layer.to_string());
+                builder.arg("--sample");
+                builder.arg(sample.to_string());
+                builder.value("--aspect", aspect.map(image_aspect_arg_name));
+                builder.value("--slice", *slice);
             }
             crate::Command::Minimize {
                 out,
@@ -700,6 +820,24 @@ fn remove_remote_paths<T: AdbTransport + ?Sized>(
     Ok(())
 }
 
+fn remove_remote_directories<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    paths: &[String],
+    context: &str,
+) -> Result<(), Error> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let quoted = paths
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    shell_checked(transport, serial, &format!("rm -rf {quoted}"), context)?;
+    Ok(())
+}
+
 fn token_files(token: &str) -> Vec<String> {
     vec![
         remote_path(token, ".started"),
@@ -726,12 +864,27 @@ fn cleanup_remote<T: AdbTransport + ?Sized>(
     for pull in &plan.pulls {
         paths.push(pull.remote.clone());
     }
-    remove_remote_paths(
+    let mut directories = Vec::with_capacity(plan.directories.len());
+    for directory in &plan.directories {
+        directories.push(directory.remote.clone());
+    }
+    let files = remove_remote_paths(
         transport,
         serial,
         &paths,
         "remove Android replay staging files",
-    )
+    );
+    let directories = remove_remote_directories(
+        transport,
+        serial,
+        &directories,
+        "remove Android replay output directories",
+    );
+    match (files, directories) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 fn finish<T: AdbTransport + ?Sized>(
@@ -772,6 +925,9 @@ fn finish<T: AdbTransport + ?Sized>(
             return Err(error.into());
         }
     }
+    for pull in &plan.directories {
+        pull_directory(transport, serial, pull)?;
+    }
     let stdout = substitute(&outcome.stdout, &plan.replacements);
     let stderr = substitute(&outcome.stderr, &plan.replacements);
     if outcome.status == 0 {
@@ -797,6 +953,72 @@ fn finish<T: AdbTransport + ?Sized>(
         message,
         code: outcome.status,
     })
+}
+
+fn pull_directory<T: AdbTransport + ?Sized>(
+    transport: &mut T,
+    serial: &str,
+    pull: &DirectoryPull,
+) -> Result<(), Error> {
+    let output = transport.run(&shell_args(
+        serial,
+        &format!("ls -1 {}", shell_quote(&pull.remote)),
+    ))?;
+    if output.status != 0 {
+        return Ok(());
+    }
+    let listing = text(&output.stdout);
+    let names = listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Ok(());
+    }
+    for name in &names {
+        if name.contains('/')
+            || name.contains('\\')
+            || *name == "."
+            || *name == ".."
+            || name.contains('\0')
+        {
+            return Err(Error::Android(format!(
+                "Android replay output directory returned an invalid file name {name:?}"
+            )));
+        }
+    }
+    std::fs::create_dir_all(&pull.host)?;
+    for name in names {
+        let remote = format!("{}/{name}", pull.remote);
+        let destination = pull.host.join(name);
+        let mut temporary_path = destination.as_os_str().to_owned();
+        temporary_path.push(format!(".{}.part", std::process::id()));
+        let temporary = PathBuf::from(temporary_path);
+        let _ = std::fs::remove_file(&temporary);
+        let args = vec![
+            OsString::from("-s"),
+            OsString::from(serial),
+            OsString::from("exec-out"),
+            OsString::from("cat"),
+            OsString::from(&remote),
+        ];
+        if let Err(error) = transport.copy_out(&args, &temporary) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if pull.force {
+            let _ = std::fs::remove_file(&destination);
+        } else if destination.exists() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(Error::DestinationExists { path: destination });
+        }
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn substitute(input: &str, replacements: &[(String, String)]) -> String {
@@ -1138,6 +1360,7 @@ mod tests {
         run_stderr: String,
         run_code: i32,
         output_payload: Option<Vec<u8>>,
+        directory_files: Option<Vec<(String, Vec<u8>)>>,
         commands: Vec<String>,
         installs: usize,
         uninstalls: usize,
@@ -1164,6 +1387,7 @@ mod tests {
                 run_stderr: String::new(),
                 run_code: 0,
                 output_payload: None,
+                directory_files: None,
                 commands: Vec::new(),
                 installs: 0,
                 uninstalls: 0,
@@ -1241,6 +1465,15 @@ mod tests {
             ) && let Some(output) = arguments.get(position + 1)
             {
                 self.files.insert(output.clone(), payload);
+            }
+            if let (Some(files), Some(position)) = (
+                self.directory_files.clone(),
+                arguments.iter().position(|argument| argument == "--dir"),
+            ) && let Some(directory) = arguments.get(position + 1)
+            {
+                for (name, payload) in files {
+                    self.files.insert(format!("{directory}/{name}"), payload);
+                }
             }
             self.files.insert(
                 remote_path(token, ".status"),
@@ -1401,6 +1634,38 @@ mod tests {
             }
             if command.starts_with("i=0; while [ ! -f ") {
                 return Ok(self.wait_status());
+            }
+            if let Some(rest) = command.strip_prefix("ls -1 ") {
+                let directory = rest.trim().trim_matches('\'');
+                let prefix = format!("{directory}/");
+                let mut names = self
+                    .files
+                    .keys()
+                    .filter_map(|path| path.strip_prefix(&prefix))
+                    .filter(|name| !name.contains('/'))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                names.sort();
+                if names.is_empty() {
+                    return Ok(AdbOutput {
+                        status: 1,
+                        stdout: Vec::new(),
+                        stderr: b"ls: no such directory\n".to_vec(),
+                    });
+                }
+                return Ok(AdbOutput {
+                    status: 0,
+                    stdout: format!("{}\n", names.join("\n")).into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            if let Some(rest) = command.strip_prefix("rm -rf ") {
+                for path in Self::quoted_paths(rest) {
+                    let prefix = format!("{path}/");
+                    self.files
+                        .retain(|entry, _| entry != &path && !entry.starts_with(&prefix));
+                }
+                return Ok(AdbOutput::ok());
             }
             Ok(AdbOutput::ok())
         }
@@ -1812,6 +2077,59 @@ mod tests {
             (
                 vec![
                     "lampas",
+                    "content",
+                    &capture_text,
+                    "--event",
+                    "9",
+                    "--resource",
+                    "5",
+                    "--stage",
+                    "start",
+                    "--validate",
+                    "--mip",
+                    "1",
+                    "--layer",
+                    "2",
+                    "--sample",
+                    "1",
+                    "--aspect",
+                    "depth",
+                    "--slice",
+                    "3",
+                    "--out",
+                    "image.png",
+                    "--force",
+                ],
+                "content",
+            ),
+            (
+                vec![
+                    "lampas",
+                    "stats",
+                    &capture_text,
+                    "--event",
+                    "9",
+                    "--resource",
+                    "5",
+                    "--stage",
+                    "end",
+                    "--validate",
+                    "--mip",
+                    "1",
+                    "--layer",
+                    "2",
+                    "--sample",
+                    "1",
+                    "--aspect",
+                    "plane1",
+                    "--slice",
+                    "3",
+                ],
+                "stats",
+            ),
+            (
+                vec![
+                    "lampas",
                     "acceleration",
                     &capture_text,
                     "--event",
@@ -1846,6 +2164,8 @@ mod tests {
                 | crate::Command::Trace { frame, .. }
                 | crate::Command::Messages { frame, .. }
                 | crate::Command::Constants { frame, .. }
+                | crate::Command::Content { frame, .. }
+                | crate::Command::Stats { frame, .. }
                 | crate::Command::Acceleration { frame, .. }
                 | crate::Command::Minimize { frame, .. } => frame.frame,
                 _ => None,
@@ -1873,6 +2193,153 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("custom minimize oracles"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn content_event_forwards_directory_export_and_pulls_files() {
+        let directory = scratch("content-dir");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let output = directory.join("exported-content");
+        let mut fake = FakeAdb::new();
+        fake.run_stdout = "wrote remote-dir files=2 size=8\n".to_owned();
+        fake.directory_files = Some(vec![
+            ("5-mip0-layer0-color.raw".to_owned(), vec![1, 2, 3, 4]),
+            ("5-mip0-layer0-depth.raw".to_owned(), vec![5, 6, 7, 8]),
+        ]);
+        let capture_text = capture.display().to_string();
+        let output_text = output.display().to_string();
+        let parsed = command(&[
+            "lampas",
+            "content",
+            &capture_text,
+            "--event",
+            "9",
+            "--resource",
+            "5",
+            "--validate",
+            "--aspect",
+            "planes",
+            "--dir",
+            &output_text,
+            "--force",
+            "--device",
+            "emulator-5554",
+        ]);
+        execute_with_apk(
+            &mut fake,
+            &environment(),
+            &parsed,
+            Some(2),
+            Some("emulator-5554"),
+            &apk,
+        )
+        .expect("remote directory export succeeds");
+        assert_eq!(
+            std::fs::read(output.join("5-mip0-layer0-color.raw")).unwrap(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            std::fs::read(output.join("5-mip0-layer0-depth.raw")).unwrap(),
+            [5, 6, 7, 8]
+        );
+        let executed = fake.executed.borrow().clone().expect("helper executed");
+        assert_eq!(executed[0], "content");
+        assert!(
+            executed.windows(2).any(|pair| pair == ["--event", "9"]),
+            "{executed:?}"
+        );
+        assert!(
+            executed.windows(2).any(|pair| pair == ["--resource", "5"]),
+            "{executed:?}"
+        );
+        assert!(
+            executed
+                .windows(2)
+                .any(|pair| pair == ["--aspect", "planes"]),
+            "{executed:?}"
+        );
+        assert!(executed.windows(2).any(|pair| pair == ["--frame", "2"]));
+        assert!(executed.iter().any(|argument| argument == "--validate"));
+        assert!(executed.iter().any(|argument| argument == "--force"));
+        let dir_position = executed
+            .iter()
+            .position(|argument| argument == "--dir")
+            .expect("--dir forwarded");
+        let remote_dir = &executed[dir_position + 1];
+        assert!(
+            remote_dir.starts_with(HELPER_FILES) && remote_dir.ends_with("-output-dir-0"),
+            "{executed:?}"
+        );
+        assert!(
+            fake.commands
+                .iter()
+                .any(|entry| entry.contains("rm -rf ") && entry.contains("-output-dir-0")),
+            "{:?}",
+            fake.commands
+        );
+        assert!(
+            fake.files
+                .keys()
+                .all(|path| !path.starts_with(HELPER_FILES) || path.contains(".lampas-replay-")),
+            "staging files are cleaned up: {:?}",
+            fake.files.keys().collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stats_event_forwards_selection_and_returns_remote_output() {
+        let directory = scratch("stats-event");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let mut fake = FakeAdb::new();
+        fake.run_stdout = "event 9 resource 5 buffer bytes=16\n".to_owned();
+        let capture_text = capture.display().to_string();
+        let parsed = command(&[
+            "lampas",
+            "stats",
+            &capture_text,
+            "--event",
+            "9",
+            "--resource",
+            "5",
+            "--stage",
+            "start",
+            "--validate",
+            "--mip",
+            "1",
+            "--layer",
+            "2",
+            "--sample",
+            "3",
+            "--aspect",
+            "stencil",
+            "--slice",
+            "4",
+        ]);
+        let output = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+            .expect("remote stats succeeds");
+        assert_eq!(output, "event 9 resource 5 buffer bytes=16\n");
+        let executed = fake.executed.borrow().clone().expect("helper executed");
+        assert_eq!(executed[0], "stats");
+        for pair in [
+            ["--event", "9"],
+            ["--resource", "5"],
+            ["--stage", "start"],
+            ["--mip", "1"],
+            ["--layer", "2"],
+            ["--sample", "3"],
+            ["--aspect", "stencil"],
+            ["--slice", "4"],
+        ] {
+            assert!(
+                executed.windows(2).any(|candidate| candidate == pair),
+                "{executed:?}"
+            );
+        }
+        assert!(executed.iter().any(|argument| argument == "--validate"));
         let _ = std::fs::remove_dir_all(directory);
     }
 }

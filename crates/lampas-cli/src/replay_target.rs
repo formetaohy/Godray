@@ -15,6 +15,16 @@ pub(crate) fn capture_path(command: &Command) -> Option<&Path> {
         | Command::Messages { capture, .. }
         | Command::Constants { capture, .. }
         | Command::Minimize { capture, .. } => Some(capture),
+        Command::Content {
+            capture,
+            event: Some(_),
+            ..
+        }
+        | Command::Stats {
+            capture,
+            event: Some(_),
+            ..
+        } => Some(capture),
         _ => None,
     }
 }
@@ -29,7 +39,9 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
         | Command::Trace { target, .. }
         | Command::Messages { target, .. }
         | Command::Constants { target, .. }
-        | Command::Minimize { target, .. } => Some(target),
+        | Command::Minimize { target, .. }
+        | Command::Content { target, .. }
+        | Command::Stats { target, .. } => Some(target),
         _ => None,
     }
 }
@@ -251,6 +263,60 @@ mod tests {
                 assert!(recorded.contains(foreign_os.name()));
             }
             other => panic!("expected environment mismatch, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn content_and_stats_dispatch_only_when_event_replay_is_requested() {
+        let directory = scratch("content-dispatch");
+        let current = CaptureEnvironment::current();
+        let foreign_os = match current.os {
+            OperatingSystem::Windows => OperatingSystem::Linux,
+            _ => OperatingSystem::Windows,
+        };
+        let recorded = CaptureEnvironment {
+            os: foreign_os,
+            architecture: current.architecture,
+            machine: None,
+            device: None,
+        };
+        let capture = fixture(&directory, Some(&recorded));
+        let capture_text = capture.display().to_string();
+        for arguments in [
+            vec!["lampas", "content", &capture_text, "--out", "out.raw"],
+            vec!["lampas", "stats", &capture_text],
+        ] {
+            let parsed = command(&arguments);
+            assert!(dispatch(&parsed, None).unwrap().is_none());
+        }
+        for arguments in [
+            vec![
+                "lampas",
+                "content",
+                &capture_text,
+                "--event",
+                "4",
+                "--out",
+                "out.raw",
+            ],
+            vec![
+                "lampas",
+                "stats",
+                &capture_text,
+                "--event",
+                "4",
+                "--device",
+                "serial",
+            ],
+        ] {
+            let parsed = command(&arguments);
+            match dispatch(&parsed, None) {
+                Err(Error::EnvironmentMismatch { recorded, .. }) => {
+                    assert!(recorded.contains(foreign_os.name()));
+                }
+                other => panic!("expected environment mismatch, got {other:?}"),
+            }
         }
         let _ = std::fs::remove_dir_all(directory);
     }

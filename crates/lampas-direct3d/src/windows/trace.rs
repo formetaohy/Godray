@@ -1827,30 +1827,25 @@ pub(super) fn plan_messages(
         }
         _ => {}
     }
-    match stage {
-        TraceStage::Compute
-            if !matches!(
-                command,
-                md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
-            ) =>
-        {
+    if stage == TraceStage::Compute {
+        if !matches!(
+            command,
+            md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
+        ) {
             return Err(windows_error(format!(
                 "Direct3D 12 compute shader messages require a dispatch event, but event {event} is not a dispatch"
             )));
         }
-        _ if !matches!(
-            command,
-            md::Command::DrawInstanced { .. }
-                | md::Command::DrawIndexedInstanced { .. }
-                | md::Command::ExecuteIndirect { .. }
-        ) =>
-        {
-            return Err(windows_error(format!(
-                "Direct3D 12 {} shader messages require a draw event, but event {event} is not a draw",
-                stage.name()
-            )));
-        }
-        _ => {}
+    } else if !matches!(
+        command,
+        md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::ExecuteIndirect { .. }
+    ) {
+        return Err(windows_error(format!(
+            "Direct3D 12 {} shader messages require a draw event, but event {event} is not a draw",
+            stage.name()
+        )));
     }
     let (pipeline, root_signature) =
         match scan_binding_mode(capture, &commands, index, stage, "shader messages")? {

@@ -150,6 +150,7 @@ struct Shaders {
     gs: Option<ID3D11GeometryShader>,
     hs: Option<ID3D11HullShader>,
     ds: Option<ID3D11DomainShader>,
+    cs: Option<ID3D11ComputeShader>,
 }
 
 fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result<Shaders, String> {
@@ -161,6 +162,15 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
     let mut ps: Option<ID3D11PixelShader> = None;
     unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)) }
         .map_err(|error| format!("pixel shader: {error}"))?;
+    let cs = if mode == "compute" {
+        let bytes = read_bytes(&directory.join("cs.cso"))?;
+        let mut shader: Option<ID3D11ComputeShader> = None;
+        unsafe { device.CreateComputeShader(&bytes, None, Some(&mut shader)) }
+            .map_err(|error| format!("compute shader: {error}"))?;
+        Some(shader.ok_or_else(|| "compute shader creation returned no shader".to_owned())?)
+    } else {
+        None
+    };
     let gs = if mode == "geometry" || mode == "tess_geometry" {
         let bytes = read_bytes(&directory.join("gs.cso"))?;
         let mut shader: Option<ID3D11GeometryShader> = None;
@@ -192,6 +202,7 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
         gs,
         hs,
         ds,
+        cs,
     })
 }
 
@@ -312,44 +323,50 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
                 bottom: HEIGHT as i32,
             }]));
             context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
-            context.VSSetShader(&shaders.vs, None);
-            context.PSSetShader(&shaders.ps, None);
-            match &shaders.gs {
-                Some(gs) => context.GSSetShader(gs, None),
-                None => context.GSSetShader(None, None),
-            }
-            match &shaders.hs {
-                Some(hs) => context.HSSetShader(hs, None),
-                None => context.HSSetShader(None, None),
-            }
-            match &shaders.ds {
-                Some(ds) => context.DSSetShader(ds, None),
-                None => context.DSSetShader(None, None),
-            }
-            match mode {
-                "vertex" => {
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    context.DrawInstanced(6, instances, 2, 1);
+            if let Some(cs) = &shaders.cs {
+                context.CSSetShader(cs, None);
+                context.Dispatch(2, 1, 1);
+            } else {
+                context.VSSetShader(&shaders.vs, None);
+                context.PSSetShader(&shaders.ps, None);
+                match &shaders.gs {
+                    Some(gs) => context.GSSetShader(gs, None),
+                    None => context.GSSetShader(None, None),
                 }
-                "strip" => {
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                    context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
-                    context.DrawIndexedInstanced(15, instances, 1, 1, 0);
+                match &shaders.hs {
+                    Some(hs) => context.HSSetShader(hs, None),
+                    None => context.HSSetShader(None, None),
                 }
-                "indirect" => {
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
-                    context.DrawIndexedInstancedIndirect(indirect_arguments.as_ref().unwrap(), 0);
+                match &shaders.ds {
+                    Some(ds) => context.DSSetShader(ds, None),
+                    None => context.DSSetShader(None, None),
                 }
-                "geometry" => {
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    context.DrawInstanced(6, instances, 1, 0);
+                match mode {
+                    "vertex" => {
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context.DrawInstanced(6, instances, 2, 1);
+                    }
+                    "strip" => {
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
+                        context.DrawIndexedInstanced(15, instances, 1, 1, 0);
+                    }
+                    "indirect" => {
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context.IASetIndexBuffer(index_buffer.as_ref(), DXGI_FORMAT_R16_UINT, 0);
+                        context
+                            .DrawIndexedInstancedIndirect(indirect_arguments.as_ref().unwrap(), 0);
+                    }
+                    "geometry" => {
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context.DrawInstanced(6, instances, 1, 0);
+                    }
+                    "tess" | "tess_geometry" => {
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
+                        context.DrawInstanced(16, instances, 0, 0);
+                    }
+                    other => return Err(format!("unknown probe mode {other}")),
                 }
-                "tess" | "tess_geometry" => {
-                    context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
-                    context.DrawInstanced(16, instances, 0, 0);
-                }
-                other => return Err(format!("unknown probe mode {other}")),
             }
             let _ = context_raw;
             let _ = rtv;
