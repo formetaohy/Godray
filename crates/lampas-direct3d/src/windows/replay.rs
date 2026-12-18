@@ -4648,11 +4648,12 @@ fn prepare_trace(
     let length = usize::try_from(size).map_err(|_| {
         Error::Windows("Direct3D 12 trace buffer size does not fit this host".to_owned())
     })?;
-    let mut initial = if plan.instrumented.counts.is_some() {
-        vec![0u8; length]
-    } else {
-        vec![0xffu8; length]
-    };
+    let mut initial =
+        if plan.instrumented.counts.is_some() || !plan.instrumented.message_sites.is_empty() {
+            vec![0u8; length]
+        } else {
+            vec![0xffu8; length]
+        };
     if let Some(offset) = plan.instrumented.counter_offset {
         let start = usize::try_from(offset).map_err(|_| {
             Error::Windows("Direct3D 12 trace counter offset does not fit this host".to_owned())
@@ -9580,6 +9581,120 @@ pub fn shader_instrumentation(
         stage,
         layout,
         counters,
+    })
+}
+
+pub fn messages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage: Option<TraceStage>,
+    validate: bool,
+    capacity: u32,
+) -> Result<crate::windows::ShaderMessages, Error> {
+    if capacity == 0 || capacity > lampas_shader::message::MAX_CAPACITY {
+        return Err(Error::Windows(format!(
+            "shader message capacity {capacity} is outside 1..={}",
+            lampas_shader::message::MAX_CAPACITY
+        )));
+    }
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(Error::Windows(
+            "Direct3D 12 shader messages event ids start at 1".to_owned(),
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| Error::Windows(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    let command = commands[index];
+    let stages: Vec<TraceStage> = match stage {
+        Some(stage) => {
+            if !matches!(
+                stage,
+                TraceStage::Vertex
+                    | TraceStage::TessellationControl
+                    | TraceStage::TessellationEvaluation
+                    | TraceStage::Geometry
+                    | TraceStage::Fragment
+                    | TraceStage::Compute
+            ) {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 shader messages support only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages, not {}",
+                    stage.name()
+                )));
+            }
+            vec![stage]
+        }
+        None => match command {
+            md::Command::Dispatch { .. } => vec![TraceStage::Compute],
+            md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. } => vec![
+                TraceStage::Vertex,
+                TraceStage::TessellationControl,
+                TraceStage::TessellationEvaluation,
+                TraceStage::Geometry,
+                TraceStage::Fragment,
+            ],
+            md::Command::ExecuteIndirect { .. } => vec![
+                TraceStage::Vertex,
+                TraceStage::TessellationControl,
+                TraceStage::TessellationEvaluation,
+                TraceStage::Geometry,
+                TraceStage::Fragment,
+                TraceStage::Compute,
+            ],
+            _ => {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 shader messages requires a draw or dispatch event, but event {event} is not"
+                )));
+            }
+        },
+    };
+    let mut sites = Vec::new();
+    let mut records = Vec::new();
+    let mut truncated = false;
+    let mut pipeline = ObjectId::NONE;
+    for stage in stages {
+        let message_plan =
+            d3d_trace::plan_messages(capture, frame, event, stage, sites.len() as u32, capacity)?;
+        if pipeline.is_none() {
+            pipeline = message_plan.pipeline;
+        }
+        let Some(plan) = message_plan.trace else {
+            continue;
+        };
+        let frame_ref = capture.check_replayable(frame)?;
+        let mut state = ReplayState::create(capture, frame, validate)?;
+        apply_initial_tile_mappings(&state, capture, frame)?;
+        sync_frame_states(&mut state, capture, frame)?;
+        prepare_trace(&mut state, capture, &plan)?;
+        upload_start(&mut state, capture, frame)?;
+        run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+        let bytes = read_trace(&mut state)?;
+        if let Some(info) = &state.info_queue {
+            let report = collect_validation(info)?;
+            if report.errors > 0 {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 shader messages raised {} validation error(s): {}",
+                    report.errors,
+                    report.messages.join("\n")
+                )));
+            }
+        }
+        let (stage_records, stage_truncated) = d3d_trace::conclude_messages(&plan, &bytes)?;
+        sites.extend(plan.instrumented.message_sites);
+        records.extend(stage_records);
+        truncated |= stage_truncated;
+    }
+    Ok(crate::windows::ShaderMessages {
+        event,
+        pipeline,
+        sites,
+        records,
+        capacity,
+        truncated,
     })
 }
 

@@ -44,7 +44,7 @@ pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use d3d11::{
     capture_mesh as capture_mesh_d3d11, instrumentation as instrumentation_d3d11,
-    mesh as mesh_d3d11, profile as profile_d3d11,
+    mesh as mesh_d3d11, messages as messages_d3d11, profile as profile_d3d11,
     read_stream_output_vertices as read_stream_output_vertices_d3d11, replay as replay_d3d11,
     shader_instrumentation as shader_instrumentation_d3d11, shader_trace as shader_trace_d3d11,
 };
@@ -61,8 +61,8 @@ pub use reflection::reflect_shader as reflect_d3d12_shader;
 #[cfg(windows)]
 pub use replay::{
     Comparison, Profile, ProfilePhase, ShaderInstrumentationReport, ValidationReport,
-    instrumentation, mesh_capture, mesh_shader_capture, profile, replay, shader_instrumentation,
-    shader_trace,
+    instrumentation, mesh_capture, mesh_shader_capture, messages, profile, replay,
+    shader_instrumentation, shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
@@ -137,6 +137,16 @@ pub struct InstrumentationReport {
     pub frame: u32,
     pub events: Vec<InstrumentationEvent>,
     pub validation: Option<ValidationReport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderMessages {
+    pub event: u32,
+    pub pipeline: ObjectId,
+    pub sites: Vec<lampas_shader::message::MessageSite>,
+    pub records: Vec<lampas_shader::message::Message>,
+    pub capacity: u32,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -308,6 +318,20 @@ pub fn shader_trace_d3d11(
 }
 
 #[cfg(not(windows))]
+pub fn messages_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: Option<lampas_model::direct3d11::ShaderStage>,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<ShaderMessages, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 shader messages are only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
 pub fn instrumentation_d3d11(
     _capture: &crate::d3d11::Capture,
     _frame: u32,
@@ -344,6 +368,20 @@ pub fn shader_trace(
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 12 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn messages(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: Option<lampas_shader::trace::TraceStage>,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<ShaderMessages, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 shader messages are only available on Windows".to_owned(),
     ))
 }
 

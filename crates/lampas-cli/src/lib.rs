@@ -51,8 +51,6 @@ pub enum Error {
     Direct3D(#[from] lampas_direct3d::file::Error),
     #[error("{0}")]
     Metal(#[from] lampas_metal::file::Error),
-    #[error("Direct3D 12 captures do not support {command} yet")]
-    Direct3DUnsupported { command: &'static str },
     #[error("Direct3D 11 captures do not support {command} yet")]
     Direct3D11Unsupported { command: &'static str },
     #[error("replay raised {count} Metal validation error(s):\n{messages}")]

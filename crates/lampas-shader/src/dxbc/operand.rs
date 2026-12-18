@@ -196,3 +196,7 @@ pub(super) fn parse_instruction(
     }
     Ok(operands)
 }
+
+pub(super) fn parse_operands(tokens: &[u32]) -> Result<Vec<Operand>> {
+    parse_instruction(tokens, 0, tokens.len(), 0)
+}

@@ -581,13 +581,38 @@ pub(crate) fn dispatch(
             }
             Ok(Some(text))
         }
-        Command::Messages { capture, .. } => {
+        Command::Messages {
+            capture,
+            event,
+            stage,
+            limit,
+            validate,
+            ..
+        } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
-            Err(Error::Direct3D11Unsupported {
-                command: "messages",
-            })
+            let stage = stage
+                .map(|stage| direct3d11_stage(stage, "Direct3D 11 shader messages"))
+                .transpose()?;
+            if *limit == 0 || *limit > lampas_shader::message::MAX_CAPACITY {
+                return Err(Error::MessageLimit {
+                    max: lampas_shader::message::MAX_CAPACITY,
+                });
+            }
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            let messages = lampas_direct3d::windows::messages_d3d11(
+                &data, index, *event, stage, *validate, *limit,
+            )?;
+            Ok(Some(crate::report::messages_text(
+                messages.event,
+                messages.pipeline,
+                &messages.sites,
+                &messages.records,
+                messages.capacity,
+                messages.truncated,
+            )))
         }
         Command::Shaders {
             capture,

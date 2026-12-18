@@ -111,6 +111,21 @@ pub(super) fn resolve_bound_shader(
     stage: md::ShaderStage,
     purpose: &str,
 ) -> Result<ObjectId, Error> {
+    bound_shader(capture, frame, event, stage, purpose)?.ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 11 event {event} has no bound {} shader",
+            stage.name()
+        ))
+    })
+}
+
+pub(super) fn bound_shader(
+    capture: &crate::d3d11::Capture,
+    frame: u32,
+    event: u32,
+    stage: md::ShaderStage,
+    purpose: &str,
+) -> Result<Option<ObjectId>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     if event == 0 {
         return Err(windows_error(format!("{purpose} event ids start at 1")));
@@ -147,12 +162,31 @@ pub(super) fn resolve_bound_shader(
         purpose,
         &mut bound,
     )?;
-    bound.ok_or_else(|| {
-        windows_error(format!(
-            "Direct3D 11 event {event} has no bound {} shader",
+    Ok(bound)
+}
+
+pub(super) fn resolve_on_demand_stage_shader<'a>(
+    capture: &'a crate::d3d11::Capture,
+    frame: u32,
+    event: u32,
+    stage: md::ShaderStage,
+    purpose: &str,
+) -> Result<Option<(ObjectId, &'a md::Shader)>, Error> {
+    let Some(shader_id) = bound_shader(capture, frame, event, stage, purpose)? else {
+        return Ok(None);
+    };
+    let shader = capture.shaders.get(&shader_id).ok_or_else(|| {
+        windows_error(format!("Direct3D 11 shader {} is missing", shader_id.raw()))
+    })?;
+    if shader.stage != stage {
+        return Err(windows_error(format!(
+            "Direct3D 11 shader {} is a {} shader, not {}",
+            shader_id.raw(),
+            shader.stage.name(),
             stage.name()
-        ))
-    })
+        )));
+    }
+    Ok(Some((shader_id, shader)))
 }
 
 pub(super) fn resolve_stage_shader<'a>(
@@ -183,6 +217,12 @@ pub(super) fn create_instrumented_shader(
     bytecode: &[u8],
     linkage: Option<&ID3D11ClassLinkage>,
 ) -> Result<InstrumentedShader, Error> {
+    let sanitized = lampas_shader::dxbc::message::sanitize(bytecode).map_err(|error| {
+        windows_error(format!(
+            "Direct3D 11 shader message stripping failed: {error}"
+        ))
+    })?;
+    let bytecode = sanitized.as_slice();
     let stage = shader.stage;
     match stage {
         md::ShaderStage::Vertex => {

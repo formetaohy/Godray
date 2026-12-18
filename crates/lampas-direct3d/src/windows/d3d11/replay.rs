@@ -1107,12 +1107,19 @@ impl Scene {
                 Some(linkage) => Some(self.class_linkage(linkage)?),
                 None => None,
             };
+            let bytecode =
+                lampas_shader::dxbc::message::sanitize(&shader.bytecode).map_err(|error| {
+                    windows_error(format!(
+                        "Direct3D 11 shader {} message stripping failed: {error}",
+                        id.raw()
+                    ))
+                })?;
             let handle = match shader.stage {
                 md::ShaderStage::Vertex => {
                     let mut out: Option<ID3D11VertexShader> = None;
                     unsafe {
                         self.device
-                            .CreateVertexShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
+                            .CreateVertexShader(&bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateVertexShader for shader {} failed: {error}",
@@ -1155,7 +1162,7 @@ impl Scene {
                         unsafe {
                             self.device
                                 .CreateGeometryShaderWithStreamOutput(
-                                    &shader.bytecode,
+                                    &bytecode,
                                     if elements.is_empty() {
                                         None
                                     } else {
@@ -1181,7 +1188,7 @@ impl Scene {
                         unsafe {
                             self.device
                                 .CreateGeometryShader(
-                                    &shader.bytecode,
+                                    &bytecode,
                                     linkage.as_ref(),
                                     Some(&mut out),
                                 )
@@ -1204,7 +1211,7 @@ impl Scene {
                     let mut out: Option<ID3D11HullShader> = None;
                     unsafe {
                         self.device
-                            .CreateHullShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
+                            .CreateHullShader(&bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateHullShader for shader {} failed: {error}",
@@ -1220,7 +1227,7 @@ impl Scene {
                     let mut out: Option<ID3D11DomainShader> = None;
                     unsafe {
                         self.device
-                            .CreateDomainShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
+                            .CreateDomainShader(&bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateDomainShader for shader {} failed: {error}",
@@ -1236,7 +1243,7 @@ impl Scene {
                     let mut out: Option<ID3D11PixelShader> = None;
                     unsafe {
                         self.device
-                            .CreatePixelShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
+                            .CreatePixelShader(&bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreatePixelShader for shader {} failed: {error}",
@@ -1252,7 +1259,7 @@ impl Scene {
                     let mut out: Option<ID3D11ComputeShader> = None;
                     unsafe {
                         self.device
-                            .CreateComputeShader(&shader.bytecode, linkage.as_ref(), Some(&mut out))
+                            .CreateComputeShader(&bytecode, linkage.as_ref(), Some(&mut out))
                             .map_err(|error| {
                                 windows_error(format!(
                                     "Direct3D 11 CreateComputeShader for shader {} failed: {error}",
@@ -1302,9 +1309,16 @@ impl Scene {
                 })
                 .collect();
             let mut out: Option<ID3D11InputLayout> = None;
+            let layout_bytecode = lampas_shader::dxbc::message::sanitize(&layout.shader_bytecode)
+                .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 input layout {} message stripping failed: {error}",
+                    id.raw()
+                ))
+            })?;
             unsafe {
                 self.device
-                    .CreateInputLayout(&elements, &layout.shader_bytecode, Some(&mut out))
+                    .CreateInputLayout(&elements, &layout_bytecode, Some(&mut out))
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 11 CreateInputLayout for layout {} failed: {error}",

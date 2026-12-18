@@ -304,6 +304,14 @@ fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     }
 }
 
+fn sanitize_shader(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Ok(bytes);
+    }
+    lampas_shader::dxbc::message::sanitize(&bytes)
+        .map_err(|error| format!("Direct3D 12 shader message stripping failed: {error}"))
+}
+
 pub struct BuiltGraphicsPipeline {
     pub desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     _shaders: [Vec<u8>; 5],
@@ -343,7 +351,13 @@ impl BuiltGraphicsPipeline {
             flags,
             ..
         } = graphics.as_ref();
-        let shaders = [vs.clone(), ps.clone(), ds.clone(), hs.clone(), gs.clone()];
+        let shaders = [
+            sanitize_shader(vs.clone())?,
+            sanitize_shader(ps.clone())?,
+            sanitize_shader(ds.clone())?,
+            sanitize_shader(hs.clone())?,
+            sanitize_shader(gs.clone())?,
+        ];
         let mut names = Vec::new();
         let mut input = Vec::with_capacity(input_layout.len());
         for element in input_layout {
@@ -546,7 +560,7 @@ impl BuiltComputePipeline {
         };
         let mut built = Self {
             desc: D3D12_COMPUTE_PIPELINE_STATE_DESC::default(),
-            _cs: cs.clone(),
+            _cs: sanitize_shader(cs.clone())?,
             _cached: cached_pso.clone(),
         };
         let cs_pointer = built._cs.as_ptr();
@@ -1418,27 +1432,33 @@ impl BuiltStreamPipeline {
                     writer.push(0, raw);
                 }
                 md::PipelineSubobject::VertexShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(1, bytecode);
                 }
                 md::PipelineSubobject::PixelShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(2, bytecode);
                 }
                 md::PipelineSubobject::DomainShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(3, bytecode);
                 }
                 md::PipelineSubobject::HullShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(4, bytecode);
                 }
                 md::PipelineSubobject::GeometryShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(5, bytecode);
                 }
                 md::PipelineSubobject::ComputeShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(6, bytecode);
                 }
                 md::PipelineSubobject::StreamOutput(output) => {
@@ -1538,11 +1558,13 @@ impl BuiltStreamPipeline {
                     );
                 }
                 md::PipelineSubobject::AmplificationShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(24, bytecode);
                 }
                 md::PipelineSubobject::MeshShader(bytes) => {
-                    let bytecode = writer.bytecode(bytes);
+                    let sanitized = sanitize_shader(bytes.clone())?;
+                    let bytecode = writer.bytecode(&sanitized);
                     writer.push(25, bytecode);
                 }
                 md::PipelineSubobject::DepthStencil2(state) => {

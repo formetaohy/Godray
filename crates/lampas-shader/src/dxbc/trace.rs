@@ -181,22 +181,29 @@ pub(super) fn append_signature_inputs(
     if descriptors_end > data.len() {
         return Err(Error::DxbcMalformed("truncated signature elements"));
     }
+    let mut updated = data.to_vec();
     let mut missing = Vec::new();
     for addition in additions {
-        let present = (0..count).any(|index| {
+        let present = (0..count).find(|index| {
             let base = offset + index * 24;
-            read_u32(data, base + 8).ok() == Some(addition.system_value_type)
-                && read_u32(data, base + 16).ok() == Some(addition.register)
+            read_u32(&updated, base + 8).ok() == Some(addition.system_value_type)
+                && read_u32(&updated, base + 16).ok() == Some(addition.register)
         });
-        if !present {
-            missing.push(addition);
+        match present {
+            Some(index) => {
+                let base = offset + index * 24 + 20;
+                let flags = read_u32(&updated, base)?;
+                let merged = flags | (u32::from(addition.used_mask) << 8);
+                updated[base..base + 4].copy_from_slice(&merged.to_le_bytes());
+            }
+            None => missing.push(addition),
         }
     }
     if missing.is_empty() {
-        return Ok(data.to_vec());
+        return Ok(updated);
     }
-    let old_elements = &data[offset..descriptors_end];
-    let old_strings = &data[descriptors_end..];
+    let old_elements = &updated[offset..descriptors_end];
+    let old_strings = &updated[descriptors_end..];
     let new_count = count + missing.len();
     let shift = missing.len() * 24;
     let mut words = Vec::new();

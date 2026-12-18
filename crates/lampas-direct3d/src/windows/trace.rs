@@ -4,6 +4,10 @@ use std::ffi::c_void;
 use lampas_core::ObjectId;
 use lampas_model::direct3d as md;
 use lampas_shader::dxbc::trace as dxbc_trace;
+use lampas_shader::message::{
+    HEADER_BYTES as MESSAGE_HEADER_BYTES, Message, MessageSite,
+    RECORD_BYTES as MESSAGE_RECORD_BYTES, decode_records as decode_message_records,
+};
 use lampas_shader::trace::{Invocation, Trace, TracePoint, TraceStage, decode_records};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -19,6 +23,7 @@ fn windows_error(message: impl Into<String>) -> Error {
 pub(super) struct TracedShader {
     pub bytecode: Vec<u8>,
     pub points: Vec<TracePoint>,
+    pub message_sites: Vec<MessageSite>,
     pub uav_slot: u32,
     pub buffer_bytes: u64,
     pub counter_offset: Option<u64>,
@@ -706,6 +711,11 @@ enum PlanMode {
         capacity: u32,
     },
     Counts,
+    Messages {
+        stage: TraceStage,
+        site_base: u32,
+        capacity: u32,
+    },
 }
 
 impl PlanMode {
@@ -713,6 +723,7 @@ impl PlanMode {
         match self {
             Self::Trace { .. } => "shader trace",
             Self::Counts => "shader instrumentation",
+            Self::Messages { .. } => "shader messages",
         }
     }
 
@@ -723,6 +734,7 @@ impl PlanMode {
                 capacity,
             } => (Some(invocation), capacity),
             Self::Counts => (None, 0),
+            Self::Messages { capacity, .. } => (None, capacity),
         }
     }
 
@@ -730,6 +742,7 @@ impl PlanMode {
         match self {
             Self::Trace { .. } => "Direct3D 12 shader trace instrumentation",
             Self::Counts => "Direct3D 12 shader instrumentation",
+            Self::Messages { .. } => "Direct3D 12 shader messages instrumentation",
         }
     }
 }
@@ -1337,6 +1350,7 @@ fn prepare_state_object_data(
                 TracedShader {
                     bytecode: Vec::new(),
                     points: instrumented.points,
+                    message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: Some(instrumented.counter_offset),
@@ -1358,12 +1372,18 @@ fn prepare_state_object_data(
                 TracedShader {
                     bytecode: Vec::new(),
                     points: Vec::new(),
+                    message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: None,
                     counts: Some(instrumented.plan),
                 },
             )
+        }
+        PlanMode::Messages { .. } => {
+            return Err(windows_error(
+                "Direct3D 12 shader messages are only supported for DXBC pipeline shaders",
+            ));
         }
     };
     let assembled = super::dxc::assemble_container(&instrumented_ir).map_err(windows_error)?;
@@ -1624,6 +1644,7 @@ fn instrument_pipeline_shader(
                 Ok(TracedShader {
                     bytecode: assembled,
                     points: instrumented.points,
+                    message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: Some(instrumented.counter_offset),
@@ -1638,12 +1659,16 @@ fn instrument_pipeline_shader(
                 Ok(TracedShader {
                     bytecode: assembled,
                     points: Vec::new(),
+                    message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: None,
                     counts: Some(instrumented.plan),
                 })
             }
+            PlanMode::Messages { .. } => Err(windows_error(
+                "Direct3D 12 shader messages are only supported for DXBC pipeline shaders",
+            )),
         }
     } else {
         match mode {
@@ -1659,6 +1684,7 @@ fn instrument_pipeline_shader(
                 Ok(TracedShader {
                     bytecode: instrumented.bytecode,
                     points: instrumented.points,
+                    message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
                     buffer_bytes: (u64::from(capacity) + 1)
                         * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES),
@@ -1675,10 +1701,46 @@ fn instrument_pipeline_shader(
                 Ok(TracedShader {
                     bytecode: instrumented.bytecode,
                     points: Vec::new(),
+                    message_sites: Vec::new(),
                     uav_slot: instrumented.uav_slot,
                     buffer_bytes,
                     counter_offset: None,
                     counts: Some(instrumented.plan),
+                })
+            }
+            PlanMode::Messages {
+                stage,
+                site_base,
+                capacity,
+            } => {
+                let instrumented = lampas_shader::dxbc::message::instrument_reserved(
+                    bytecode,
+                    stage.shader_stage(),
+                    site_base,
+                    capacity,
+                    occupied,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+                let Some(instrumented) = instrumented else {
+                    return Ok(TracedShader {
+                        bytecode: bytecode.to_vec(),
+                        points: Vec::new(),
+                        message_sites: Vec::new(),
+                        uav_slot: 0,
+                        buffer_bytes: 0,
+                        counter_offset: None,
+                        counts: None,
+                    });
+                };
+                Ok(TracedShader {
+                    bytecode: instrumented.bytecode,
+                    points: Vec::new(),
+                    message_sites: instrumented.sites,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: u64::from(MESSAGE_HEADER_BYTES)
+                        + u64::from(capacity) * u64::from(MESSAGE_RECORD_BYTES),
+                    counter_offset: None,
+                    counts: None,
                 })
             }
         }
@@ -1715,6 +1777,171 @@ pub(super) fn plan_counts(
     export: Option<&str>,
 ) -> Result<TracePlan, Error> {
     plan_instrumented(capture, frame, event, stage, export, PlanMode::Counts)
+}
+
+pub(super) struct MessagePlan {
+    pub pipeline: ObjectId,
+    pub trace: Option<TracePlan>,
+}
+
+pub(super) fn plan_messages(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    site_base: u32,
+    capacity: u32,
+) -> Result<MessagePlan, Error> {
+    if capacity == 0 || capacity > lampas_shader::message::MAX_CAPACITY {
+        return Err(windows_error(format!(
+            "shader message capacity {capacity} is outside 1..={}",
+            lampas_shader::message::MAX_CAPACITY
+        )));
+    }
+    if !supports_dxbc_stage(stage) {
+        return Err(windows_error(format!(
+            "Direct3D 12 shader messages support only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages, not {}",
+            stage.name()
+        )));
+    }
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(windows_error(
+            "Direct3D 12 shader messages event ids start at 1",
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    let command = commands[index];
+    match command {
+        md::Command::DispatchGraph { .. }
+        | md::Command::DispatchRays { .. }
+        | md::Command::DispatchMesh { .. } => {
+            return Ok(MessagePlan {
+                pipeline: ObjectId::NONE,
+                trace: None,
+            });
+        }
+        _ => {}
+    }
+    match stage {
+        TraceStage::Compute
+            if !matches!(
+                command,
+                md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
+            ) =>
+        {
+            return Err(windows_error(format!(
+                "Direct3D 12 compute shader messages require a dispatch event, but event {event} is not a dispatch"
+            )));
+        }
+        _ if !matches!(
+            command,
+            md::Command::DrawInstanced { .. }
+                | md::Command::DrawIndexedInstanced { .. }
+                | md::Command::ExecuteIndirect { .. }
+        ) =>
+        {
+            return Err(windows_error(format!(
+                "Direct3D 12 {} shader messages require a draw event, but event {event} is not a draw",
+                stage.name()
+            )));
+        }
+        _ => {}
+    }
+    let (pipeline, root_signature) =
+        match scan_binding_mode(capture, &commands, index, stage, "shader messages")? {
+            ShaderBinding::GenericProgram { .. } => {
+                return Ok(MessagePlan {
+                    pipeline: ObjectId::NONE,
+                    trace: None,
+                });
+            }
+            ShaderBinding::Pipeline {
+                pipeline,
+                root_signature,
+            } => (pipeline, root_signature),
+        };
+    let pipeline_desc = capture
+        .pipelines
+        .get(&pipeline)
+        .ok_or(Error::MissingPipeline {
+            pipeline: pipeline.raw(),
+        })?;
+    let unreachable = || {
+        Ok(MessagePlan {
+            pipeline,
+            trace: None,
+        })
+    };
+    let bytecode = match pipeline_desc {
+        md::PipelineDesc::Graphics(graphics) if is_graphics_stage(stage) => {
+            graphics_stage_shader(graphics, stage)
+        }
+        md::PipelineDesc::Compute(compute) if stage == TraceStage::Compute => &compute.cs,
+        md::PipelineDesc::Stream(stream) => {
+            let Some(bytecode) = stream_stage_shader(stream, stage) else {
+                return unreachable();
+            };
+            bytecode
+        }
+        _ => return unreachable(),
+    };
+    if bytecode.is_empty() || lampas_shader::dxil::is_dxil_container(bytecode) {
+        return unreachable();
+    }
+    let root = capture
+        .root_signatures
+        .get(&root_signature)
+        .ok_or(Error::MissingRootSignature {
+            root_signature: root_signature.raw(),
+        })?;
+    if root.library.is_some() {
+        return Err(windows_error(format!(
+            "Direct3D 12 root signature {} is created from a library and cannot be extended for shader messages",
+            root_signature.raw()
+        )));
+    }
+    let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
+    let instrumented = instrument_pipeline_shader(
+        bytecode,
+        occupied,
+        PlanMode::Messages {
+            stage,
+            site_base,
+            capacity,
+        },
+    )?;
+    if instrumented.message_sites.is_empty() {
+        return unreachable();
+    }
+    Ok(MessagePlan {
+        pipeline,
+        trace: Some(TracePlan {
+            event,
+            stage,
+            pipeline,
+            invocation: None,
+            capacity,
+            instrumented,
+            target: TraceTarget::Pipeline {
+                pipeline,
+                root_signature,
+                root_parameter,
+            },
+        }),
+    })
+}
+
+pub(super) fn conclude_messages(
+    plan: &TracePlan,
+    bytes: &[u8],
+) -> Result<(Vec<Message>, bool), Error> {
+    decode_message_records(&plan.instrumented.message_sites, bytes, plan.capacity)
+        .map_err(|error| windows_error(format!("Direct3D 12 shader message decoding: {error}")))
 }
 
 fn plan_raytracing_trace(

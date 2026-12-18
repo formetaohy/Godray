@@ -227,13 +227,18 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     let mut swapchain: Option<IDXGISwapChain> = None;
+    let flags = if std::env::var_os("LAMPAS_PROBE_DEBUG_LAYER").is_some() {
+        D3D11_CREATE_DEVICE_DEBUG
+    } else {
+        D3D11_CREATE_DEVICE_FLAG(0)
+    };
     let levels = [D3D_FEATURE_LEVEL_11_0];
     unsafe {
         D3D11CreateDeviceAndSwapChain(
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             windows::Win32::Foundation::HMODULE::default(),
-            D3D11_CREATE_DEVICE_FLAG(0),
+            flags,
             Some(&levels),
             D3D11_SDK_VERSION,
             Some(&swap_desc),

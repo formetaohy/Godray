@@ -45,7 +45,6 @@ fn exit_codes_classify_replay_divergence_as_three_and_other_errors_as_one() {
             resource: 8,
         },
         Error::ReplayValidation { count: 2 },
-        Error::Direct3DUnsupported { command: "calls" },
         Error::Spawn {
             program: "program".to_owned(),
             source: std::io::Error::other("boom"),

@@ -1872,16 +1872,34 @@ pub fn profile(profile: &lampas_replay::Profile) -> String {
 }
 
 pub fn messages(messages: &lampas_replay::message::Messages) -> String {
-    let mut out = format!(
-        "messages event={} pipeline={} sites={} count={} capacity={} truncated {}\n",
+    messages_text(
         messages.event,
         messages.pipeline,
-        messages.sites.len(),
-        messages.records.len(),
+        &messages.sites,
+        &messages.records,
         messages.capacity,
-        flag(messages.truncated),
+        messages.truncated,
+    )
+}
+
+pub fn messages_text(
+    event: u32,
+    pipeline: lampas_core::ObjectId,
+    sites: &[lampas_shader::message::MessageSite],
+    records: &[lampas_shader::message::Message],
+    capacity: u32,
+    truncated: bool,
+) -> String {
+    let mut out = format!(
+        "messages event={} pipeline={} sites={} count={} capacity={} truncated {}\n",
+        event,
+        pipeline,
+        sites.len(),
+        records.len(),
+        capacity,
+        flag(truncated),
     );
-    for (index, message) in messages.records.iter().enumerate() {
+    for (index, message) in records.iter().enumerate() {
         out.push_str(&format!(
             "message {} site={} stage={} {} text={}\n",
             index + 1,

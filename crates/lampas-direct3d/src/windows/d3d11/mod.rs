@@ -2,6 +2,7 @@ mod capture;
 mod content;
 mod instrumentation;
 pub mod mesh;
+mod message;
 mod msaa;
 mod query;
 mod query_capture;
@@ -18,6 +19,7 @@ pub(crate) use capture::{
 };
 pub use instrumentation::{instrumentation, shader_instrumentation};
 pub use mesh::capture_mesh;
+pub use message::messages;
 pub use replay::{profile, read_stream_output_vertices, replay};
 pub use trace::shader_trace;
 
