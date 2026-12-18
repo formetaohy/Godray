@@ -676,6 +676,72 @@ fn decode_objects(reader: &mut Reader<'_>) -> Result<Vec<ObjectId>> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionGroup {
+    pub name: String,
+    pub functions: Vec<ObjectId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageStaticLinking {
+    pub function_descriptors: Vec<ObjectId>,
+    pub private_function_descriptors: Vec<ObjectId>,
+    pub groups: Vec<FunctionGroup>,
+}
+
+impl StageStaticLinking {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        encode_objects(writer, &self.function_descriptors)?;
+        encode_objects(writer, &self.private_function_descriptors)?;
+        writer.count(self.groups.len())?;
+        for group in &self.groups {
+            writer.string(&group.name)?;
+            encode_objects(writer, &group.functions)?;
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let function_descriptors = decode_objects(reader)?;
+        let private_function_descriptors = decode_objects(reader)?;
+        let count = reader.count()?;
+        let mut groups = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            groups.push(FunctionGroup {
+                name: reader.string()?,
+                functions: decode_objects(reader)?,
+            });
+        }
+        Ok(Self {
+            function_descriptors,
+            private_function_descriptors,
+            groups,
+        })
+    }
+}
+
+fn encode_option_static(
+    writer: &mut Writer,
+    stage: &Option<Box<StageStaticLinking>>,
+) -> Result<()> {
+    match stage {
+        Some(stage) => {
+            writer.bool(true);
+            stage.encode(writer)?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn decode_option_static(reader: &mut Reader<'_>) -> Result<Option<Box<StageStaticLinking>>> {
+    Ok(if reader.bool()? {
+        Some(Box::new(StageStaticLinking::decode(reader)?))
+    } else {
+        None
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderBinaryAdditions {
     pub vertex: Vec<ObjectId>,
     pub fragment: Vec<ObjectId>,
@@ -692,6 +758,11 @@ pub enum PipelineLinkingDesc {
         tile: Option<StageLinkingDesc>,
         object: Option<StageLinkingDesc>,
         mesh: Option<StageLinkingDesc>,
+        vertex_static: Option<Box<StageStaticLinking>>,
+        fragment_static: Option<Box<StageStaticLinking>>,
+        tile_static: Option<Box<StageStaticLinking>>,
+        object_static: Option<Box<StageStaticLinking>>,
+        mesh_static: Option<Box<StageStaticLinking>>,
         support_vertex_binary_linking: bool,
         support_fragment_binary_linking: bool,
         support_object_binary_linking: bool,
@@ -700,7 +771,12 @@ pub enum PipelineLinkingDesc {
     },
     DynamicCompute {
         stage: Option<StageLinkingDesc>,
+        static_linking: Option<Box<StageStaticLinking>>,
         support_binary_linking: bool,
+        thread_group_size_is_multiple_of_thread_execution_width: bool,
+        max_total_threads_per_threadgroup: u32,
+        required_threads_per_threadgroup: [u32; 3],
+        support_indirect_command_buffers: bool,
     },
     DerivedRender {
         base: ObjectId,
@@ -725,6 +801,11 @@ impl PipelineLinkingDesc {
                 tile,
                 object,
                 mesh,
+                vertex_static,
+                fragment_static,
+                tile_static,
+                object_static,
+                mesh_static,
                 support_vertex_binary_linking,
                 support_fragment_binary_linking,
                 support_object_binary_linking,
@@ -737,6 +818,11 @@ impl PipelineLinkingDesc {
                 encode_option_stage(writer, tile)?;
                 encode_option_stage(writer, object)?;
                 encode_option_stage(writer, mesh)?;
+                encode_option_static(writer, vertex_static)?;
+                encode_option_static(writer, fragment_static)?;
+                encode_option_static(writer, tile_static)?;
+                encode_option_static(writer, object_static)?;
+                encode_option_static(writer, mesh_static)?;
                 writer.bool(*support_vertex_binary_linking);
                 writer.bool(*support_fragment_binary_linking);
                 writer.bool(*support_object_binary_linking);
@@ -745,11 +831,21 @@ impl PipelineLinkingDesc {
             }
             Self::DynamicCompute {
                 stage,
+                static_linking,
                 support_binary_linking,
+                thread_group_size_is_multiple_of_thread_execution_width,
+                max_total_threads_per_threadgroup,
+                required_threads_per_threadgroup,
+                support_indirect_command_buffers,
             } => {
                 writer.u8(1);
                 encode_option_stage(writer, stage)?;
+                encode_option_static(writer, static_linking)?;
                 writer.bool(*support_binary_linking);
+                writer.bool(*thread_group_size_is_multiple_of_thread_execution_width);
+                writer.u32(*max_total_threads_per_threadgroup);
+                encode_vec3(writer, *required_threads_per_threadgroup);
+                writer.bool(*support_indirect_command_buffers);
             }
             Self::DerivedRender {
                 base,
@@ -787,6 +883,11 @@ impl PipelineLinkingDesc {
                 tile: decode_option_stage(reader)?,
                 object: decode_option_stage(reader)?,
                 mesh: decode_option_stage(reader)?,
+                vertex_static: decode_option_static(reader)?,
+                fragment_static: decode_option_static(reader)?,
+                tile_static: decode_option_static(reader)?,
+                object_static: decode_option_static(reader)?,
+                mesh_static: decode_option_static(reader)?,
                 support_vertex_binary_linking: reader.bool()?,
                 support_fragment_binary_linking: reader.bool()?,
                 support_object_binary_linking: reader.bool()?,
@@ -795,7 +896,12 @@ impl PipelineLinkingDesc {
             }),
             1 => Ok(Self::DynamicCompute {
                 stage: decode_option_stage(reader)?,
+                static_linking: decode_option_static(reader)?,
                 support_binary_linking: reader.bool()?,
+                thread_group_size_is_multiple_of_thread_execution_width: reader.bool()?,
+                max_total_threads_per_threadgroup: reader.u32()?,
+                required_threads_per_threadgroup: decode_vec3(reader)?,
+                support_indirect_command_buffers: reader.bool()?,
             }),
             2 => Ok(Self::DerivedRender {
                 base: ObjectId::from_raw(reader.u32()?),

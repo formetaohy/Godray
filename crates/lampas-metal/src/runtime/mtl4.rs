@@ -4,18 +4,18 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
-use objc2_foundation::NSRange;
+use objc2_foundation::{NSError, NSRange};
 use objc2_metal::{
-    MTL4BufferRange, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions,
-    MTL4RenderEncoderOptions, MTLDevice, MTLEvent, MTLResourceID, MTLScissorRect, MTLSharedEvent,
-    MTLSize, MTLViewport,
+    MTL4BinaryFunction, MTL4BufferRange, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions,
+    MTL4RenderEncoderOptions, MTLComputePipelineState, MTLDevice, MTLEvent, MTLLibrary,
+    MTLRenderPipelineState, MTLResourceID, MTLScissorRect, MTLSharedEvent, MTLSize, MTLViewport,
 };
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -33,6 +33,7 @@ macro_rules! orig {
 }
 
 pub(super) fn install_device(device: *mut AnyObject) {
+    install_function_constant_hooks();
     let _ = hook::install_optional(
         device,
         "newMTL4CommandQueue",
@@ -232,6 +233,186 @@ fn install_command_buffer(command_buffer: *mut AnyObject) {
         sel!(computeCommandEncoder),
         replacement_mtl4_compute_encoder as *const () as usize,
     );
+}
+
+fn install_function_constant_hooks() {
+    let _ = hook::install_class_method(
+        c"MTLFunctionConstantValues",
+        "setConstantValue:type:atIndex:",
+        sel!(setConstantValue:type:atIndex:),
+        replacement_constant_value_at_index as *const () as usize,
+    );
+    let _ = hook::install_class_method(
+        c"MTLFunctionConstantValues",
+        "setConstantValues:type:withRange:",
+        sel!(setConstantValues:type:withRange:),
+        replacement_constant_values_range as *const () as usize,
+    );
+    let _ = hook::install_class_method(
+        c"MTLFunctionConstantValues",
+        "setConstantValue:type:withName:",
+        sel!(setConstantValue:type:withName:),
+        replacement_constant_value_named as *const () as usize,
+    );
+    let _ = hook::install_class_method(
+        c"MTLFunctionConstantValues",
+        "reset",
+        sel!(reset),
+        replacement_constant_reset as *const () as usize,
+    );
+}
+
+fn record_function_constant(
+    capturer: &mut Capturer,
+    values: usize,
+    constant: md::FunctionConstant,
+) {
+    let list = capturer.function_constants.entry(values).or_default();
+    list.retain(|existing| existing.location != constant.location);
+    list.push(constant);
+}
+
+fn copy_constant_bytes(pointer: *mut c_void, data_type: u32, count: usize) -> Option<Vec<u8>> {
+    let size = md::function_constant_data_size(data_type)?;
+    let total = size.checked_mul(count)?;
+    if pointer.is_null() || total == 0 {
+        return Some(Vec::new());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, total) };
+    Some(bytes.to_vec())
+}
+
+unsafe extern "C-unwind" fn replacement_constant_value_at_index(
+    this: *mut AnyObject,
+    sel: Sel,
+    value: *mut c_void,
+    data_type: usize,
+    index: usize,
+) {
+    let call = orig!(
+        "setConstantValue:type:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut c_void, usize, usize)
+    );
+    let data_type = data_type as u32;
+    let data = copy_constant_bytes(value, data_type, 1).unwrap_or_default();
+    unsafe { call(this, sel, value, data_type as usize, index) };
+    state::observe(|capturer| {
+        record_function_constant(
+            capturer,
+            this as usize,
+            md::FunctionConstant {
+                location: md::FunctionConstantLocation::Index(index as u64),
+                data_type,
+                data,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_constant_values_range(
+    this: *mut AnyObject,
+    sel: Sel,
+    values: *mut c_void,
+    data_type: usize,
+    range: NSRange,
+) {
+    let call = orig!(
+        "setConstantValues:type:withRange:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut c_void, usize, NSRange)
+    );
+    let data_type = data_type as u32;
+    let count = range.length;
+    let size = md::function_constant_data_size(data_type);
+    let bytes = if count <= 1 << 16 {
+        size.and_then(|size| {
+            let total = size.checked_mul(count)?;
+            if values.is_null() || total == 0 {
+                Some(Vec::new())
+            } else {
+                Some(unsafe { std::slice::from_raw_parts(values as *const u8, total) }.to_vec())
+            }
+        })
+    } else {
+        None
+    };
+    unsafe { call(this, sel, values, data_type as usize, range) };
+    state::observe(|capturer| {
+        if let Some(bytes) = bytes {
+            if let Some(size) = size {
+                for index in 0..count {
+                    let start = index * size;
+                    let data = bytes[start..start + size].to_vec();
+                    record_function_constant(
+                        capturer,
+                        this as usize,
+                        md::FunctionConstant {
+                            location: md::FunctionConstantLocation::Index(
+                                (range.location + index) as u64,
+                            ),
+                            data_type,
+                            data,
+                        },
+                    );
+                }
+            } else {
+                record_function_constant(
+                    capturer,
+                    this as usize,
+                    md::FunctionConstant {
+                        location: md::FunctionConstantLocation::Index(range.location as u64),
+                        data_type,
+                        data: Vec::new(),
+                    },
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_constant_value_named(
+    this: *mut AnyObject,
+    sel: Sel,
+    value: *mut c_void,
+    data_type: usize,
+    name: *mut AnyObject,
+) {
+    let call = orig!(
+        "setConstantValue:type:withName:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut c_void, usize, *mut AnyObject)
+    );
+    let data_type = data_type as u32;
+    let data = copy_constant_bytes(value, data_type, 1).unwrap_or_default();
+    unsafe { call(this, sel, value, data_type as usize, name) };
+    if name.is_null() {
+        return;
+    }
+    let name = unsafe { metadata::nsstring(name) }.to_string();
+    state::observe(|capturer| {
+        record_function_constant(
+            capturer,
+            this as usize,
+            md::FunctionConstant {
+                location: md::FunctionConstantLocation::Name(name),
+                data_type,
+                data,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_constant_reset(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "reset",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        capturer.function_constants.remove(&(this as usize));
+    });
 }
 
 unsafe extern "C-unwind" fn replacement_begin_command_buffer(
@@ -686,15 +867,9 @@ fn register_render_pipeline_capture(
     descriptor: *mut AnyObject,
     linking: *mut AnyObject,
 ) -> Result<(), String> {
-    let desc = metadata::mtl4_render_pipeline_desc(capturer, descriptor)?;
-    let id = metadata::register_render_pipeline(capturer, result, desc);
-    match metadata::mtl4_render_pipeline_linking_desc(capturer, descriptor, linking) {
-        Ok(Some(linking)) => metadata::register_pipeline_linking(capturer, id, linking),
-        Ok(None) => {}
-        Err(message) => capturer.note_blocker(format!(
-            "Metal 4 render pipeline linking is not captured: {message}"
-        )),
-    }
+    let capture = metadata::mtl4_render_pipeline_capture(capturer, descriptor, linking)?;
+    let id = metadata::register_render_pipeline(capturer, result, capture.desc);
+    metadata::register_pipeline_linking(capturer, id, capture.linking);
     install_pipeline_state(result);
     Ok(())
 }
@@ -705,15 +880,9 @@ fn register_compute_pipeline_capture(
     descriptor: *mut AnyObject,
     linking: *mut AnyObject,
 ) -> Result<(), String> {
-    let function = metadata::mtl4_compute_pipeline_function(capturer, descriptor)?;
-    let id = metadata::register_compute_pipeline(capturer, result, function);
-    match metadata::mtl4_compute_pipeline_linking_desc(capturer, descriptor, linking) {
-        Ok(Some(linking)) => metadata::register_pipeline_linking(capturer, id, linking),
-        Ok(None) => {}
-        Err(message) => capturer.note_blocker(format!(
-            "Metal 4 compute pipeline linking is not captured: {message}"
-        )),
-    }
+    let capture = metadata::mtl4_compute_pipeline_capture(capturer, descriptor, linking)?;
+    let id = metadata::register_compute_pipeline(capturer, result, capture.desc.function);
+    metadata::register_pipeline_linking(capturer, id, capture.linking);
     install_pipeline_state(result);
     Ok(())
 }
@@ -894,6 +1063,24 @@ fn install_compiler(compiler: *mut AnyObject) {
         sel!(newBinaryFunctionWithDescriptor:compilerTaskOptions:completionHandler:),
         replacement_compiler_binary_function_async as *const () as usize,
     );
+    let _ = hook::install_optional(
+        compiler,
+        "newRenderPipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:completionHandler:",
+        sel!(newRenderPipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:completionHandler:),
+        replacement_compiler_render_pipeline_linking_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:completionHandler:",
+        sel!(newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:completionHandler:),
+        replacement_compiler_compute_pipeline_linking_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newRenderPipelineStateBySpecializationWithDescriptor:pipeline:completionHandler:",
+        sel!(newRenderPipelineStateBySpecializationWithDescriptor:pipeline:completionHandler:),
+        replacement_compiler_specialized_pipeline_async as *const () as usize,
+    );
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_binary_function(
@@ -930,6 +1117,13 @@ unsafe extern "C-unwind" fn replacement_compiler_binary_function(
     result
 }
 
+type BinaryCompletion = RcBlock<dyn Fn(*mut ProtocolObject<dyn MTL4BinaryFunction>, *mut NSError)>;
+type LibraryCompletion = RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>;
+type RenderCompletion =
+    RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLRenderPipelineState>, *mut NSError)>;
+type ComputeCompletion =
+    RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLComputePipelineState>, *mut NSError)>;
+
 unsafe extern "C-unwind" fn replacement_compiler_binary_function_async(
     this: *mut AnyObject,
     sel: Sel,
@@ -948,11 +1142,46 @@ unsafe extern "C-unwind" fn replacement_compiler_binary_function_async(
             *mut c_void,
         ) -> *mut AnyObject
     );
-    state::observe(|capturer| {
-        capturer
-            .note_blocker("Metal 4 asynchronous binary function compilation is not captured yet");
-    });
-    unsafe { call(this, sel, descriptor, task_options, completion) }
+    let mut captured: Option<md::BinaryFunction> = None;
+    state::observe(
+        |capturer| match metadata::mtl4_binary_function_desc(capturer, descriptor) {
+            Ok(binary) => captured = Some(binary),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 binary function is not captured: {message}"
+            )),
+        },
+    );
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTL4BinaryFunction>, *mut NSError)>,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, task_options, completion) };
+    };
+    let wrapper: BinaryCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTL4BinaryFunction>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(binary) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    metadata::register_binary_function(capturer, pointer, binary.clone());
+                });
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            task_options,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_library(
@@ -1177,10 +1406,45 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
             *mut c_void,
         ) -> *mut AnyObject
     );
-    state::observe(|capturer| {
-        capturer.note_blocker("Metal 4 asynchronous library compilation is not captured yet");
-    });
-    unsafe { call(this, sel, descriptor, completion) }
+    let source = metadata::mtl4_library_source(descriptor);
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, completion) };
+    };
+    let wrapper: LibraryCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLLibrary>, error: *mut NSError| {
+            if !result.is_null() {
+                let pointer = result as *mut AnyObject;
+                match source.as_ref() {
+                    Some(data) => {
+                        let data = data.clone();
+                        state::observe(|capturer| {
+                            metadata::register_library(capturer, pointer, true, data);
+                        });
+                        hook::install_library(pointer);
+                    }
+                    None => state::observe(|capturer| {
+                        capturer.note_blocker(
+                        "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
+                    );
+                    }),
+                }
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_async(
@@ -1201,11 +1465,51 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_async(
             *mut c_void,
         ) -> *mut AnyObject
     );
+    let mut captured: Option<metadata::RenderPipelineCapture> = None;
     state::observe(|capturer| {
-        capturer
-            .note_blocker("Metal 4 asynchronous render pipeline compilation is not captured yet");
+        match metadata::mtl4_render_pipeline_capture(capturer, descriptor, std::ptr::null_mut()) {
+            Ok(value) => captured = Some(value),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 render pipeline is not captured: {message}"
+            )),
+        }
     });
-    unsafe { call(this, sel, descriptor, task_options, completion) }
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<
+                    dyn Fn(*mut ProtocolObject<dyn MTLRenderPipelineState>, *mut NSError),
+                >,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, task_options, completion) };
+    };
+    let wrapper: RenderCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLRenderPipelineState>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    let id =
+                        metadata::register_render_pipeline(capturer, pointer, capture.desc.clone());
+                    metadata::register_pipeline_linking(capturer, id, capture.linking.clone());
+                });
+                install_pipeline_state(pointer);
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            task_options,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_async(
@@ -1226,11 +1530,258 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_async(
             *mut c_void,
         ) -> *mut AnyObject
     );
+    let mut captured: Option<metadata::ComputePipelineCapture> = None;
     state::observe(|capturer| {
-        capturer
-            .note_blocker("Metal 4 asynchronous compute pipeline compilation is not captured yet");
+        match metadata::mtl4_compute_pipeline_capture(capturer, descriptor, std::ptr::null_mut()) {
+            Ok(value) => captured = Some(value),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 compute pipeline is not captured: {message}"
+            )),
+        }
     });
-    unsafe { call(this, sel, descriptor, task_options, completion) }
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<
+                    dyn Fn(*mut ProtocolObject<dyn MTLComputePipelineState>, *mut NSError),
+                >,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, task_options, completion) };
+    };
+    let wrapper: ComputeCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLComputePipelineState>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    let id = metadata::register_compute_pipeline(
+                        capturer,
+                        pointer,
+                        capture.desc.function,
+                    );
+                    metadata::register_pipeline_linking(capturer, id, capture.linking.clone());
+                });
+                install_pipeline_state(pointer);
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            task_options,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_linking_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+    task_options: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    let mut captured: Option<metadata::RenderPipelineCapture> = None;
+    state::observe(|capturer| {
+        match metadata::mtl4_render_pipeline_capture(capturer, descriptor, linking) {
+            Ok(value) => captured = Some(value),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 render pipeline is not captured: {message}"
+            )),
+        }
+    });
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<
+                    dyn Fn(*mut ProtocolObject<dyn MTLRenderPipelineState>, *mut NSError),
+                >,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, linking, task_options, completion) };
+    };
+    let wrapper: RenderCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLRenderPipelineState>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    let id =
+                        metadata::register_render_pipeline(capturer, pointer, capture.desc.clone());
+                    metadata::register_pipeline_linking(capturer, id, capture.linking.clone());
+                });
+                install_pipeline_state(pointer);
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            linking,
+            task_options,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_linking_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+    task_options: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    let mut captured: Option<metadata::ComputePipelineCapture> = None;
+    state::observe(|capturer| {
+        match metadata::mtl4_compute_pipeline_capture(capturer, descriptor, linking) {
+            Ok(value) => captured = Some(value),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 compute pipeline is not captured: {message}"
+            )),
+        }
+    });
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<
+                    dyn Fn(*mut ProtocolObject<dyn MTLComputePipelineState>, *mut NSError),
+                >,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, linking, task_options, completion) };
+    };
+    let wrapper: ComputeCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLComputePipelineState>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    let id = metadata::register_compute_pipeline(
+                        capturer,
+                        pointer,
+                        capture.desc.function,
+                    );
+                    metadata::register_pipeline_linking(capturer, id, capture.linking.clone());
+                });
+                install_pipeline_state(pointer);
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            linking,
+            task_options,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    pipeline: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateBySpecializationWithDescriptor:pipeline:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    let mut captured: Option<metadata::RenderPipelineCapture> = None;
+    state::observe(|capturer| {
+        match metadata::mtl4_render_pipeline_capture(capturer, descriptor, std::ptr::null_mut()) {
+            Ok(value) => captured = Some(value),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 specialized render pipeline is not captured: {message}"
+            )),
+        }
+    });
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<
+                    dyn Fn(*mut ProtocolObject<dyn MTLRenderPipelineState>, *mut NSError),
+                >,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, pipeline, completion) };
+    };
+    let wrapper: RenderCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTLRenderPipelineState>, error: *mut NSError| {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    let id =
+                        metadata::register_render_pipeline(capturer, pointer, capture.desc.clone());
+                    metadata::register_pipeline_linking(capturer, id, capture.linking.clone());
+                });
+                install_pipeline_state(pointer);
+            }
+            original.call((result, error));
+        },
+    );
+    let task = unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            pipeline,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    };
+    task
 }
 
 fn flush_argument_tables(capturer: &mut Capturer, owner: usize, encoder: usize) {

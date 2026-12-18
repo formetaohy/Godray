@@ -4,6 +4,7 @@ use lampas_core::binary::{Reader, Writer};
 use crate::error::{Error, Result};
 
 use super::acceleration::AccelerationStructureDesc;
+use super::pipeline::unknown_tag;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferDesc {
@@ -327,5 +328,311 @@ impl BinaryFunction {
             function: ObjectId::from_raw(reader.u32()?),
             options: reader.u64()?,
         })
+    }
+}
+
+pub fn function_constant_data_size(data_type: u32) -> Option<usize> {
+    let vector = |scalar: usize, components: u32| match components {
+        1 => scalar,
+        2 => scalar * 2,
+        3 | 4 => scalar * 4,
+        _ => unreachable!("vector components are 1..=4"),
+    };
+    match data_type {
+        3 => Some(vector(4, 1)),
+        4 => Some(vector(4, 2)),
+        5 => Some(vector(4, 3)),
+        6 => Some(vector(4, 4)),
+        7..=15 => {
+            let index = data_type - 7;
+            Some((index / 3 + 2) as usize * vector(4, index % 3 + 2))
+        }
+        16 => Some(vector(2, 1)),
+        17 => Some(vector(2, 2)),
+        18 => Some(vector(2, 3)),
+        19 => Some(vector(2, 4)),
+        20..=28 => {
+            let index = data_type - 20;
+            Some((index / 3 + 2) as usize * vector(2, index % 3 + 2))
+        }
+        29..=36 => Some(vector(4, (data_type - 29) % 4 + 1)),
+        37..=44 => Some(vector(2, (data_type - 37) % 4 + 1)),
+        45..=52 => Some(vector(1, (data_type - 45) % 4 + 1)),
+        53..=56 => Some(vector(1, data_type - 53 + 1)),
+        58 | 59 | 60 | 78 | 79 | 80 | 115 | 116 | 117 | 118 | 139 | 140 => Some(8),
+        81..=88 => Some(vector(8, (data_type - 81) % 4 + 1)),
+        121..=124 => Some(vector(2, data_type - 121 + 1)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FunctionConstantLocation {
+    Index(u64),
+    Name(String),
+}
+
+impl FunctionConstantLocation {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Index(index) => {
+                writer.u8(0);
+                writer.u64(*index);
+            }
+            Self::Name(name) => {
+                writer.u8(1);
+                writer.string(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Index(reader.u64()?)),
+            1 => Ok(Self::Name(reader.string()?)),
+            value => Err(unknown_tag("metal function constant location", value)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionConstant {
+    pub location: FunctionConstantLocation,
+    pub data_type: u32,
+    pub data: Vec<u8>,
+}
+
+impl FunctionConstant {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        self.location.encode(writer)?;
+        writer.u32(self.data_type);
+        writer.count(self.data.len())?;
+        writer.bytes(&self.data);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            location: FunctionConstantLocation::decode(reader)?,
+            data_type: reader.u32()?,
+            data: reader.bytes()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FunctionNodeArgument {
+    Input(u64),
+    Node(u32),
+}
+
+impl FunctionNodeArgument {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Input(index) => {
+                writer.u8(0);
+                writer.u64(*index);
+            }
+            Self::Node(index) => {
+                writer.u8(1);
+                writer.u32(*index);
+            }
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Input(reader.u64()?)),
+            1 => Ok(Self::Node(reader.u32()?)),
+            value => Err(unknown_tag("metal function node argument", value)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionNode {
+    pub name: String,
+    pub arguments: Vec<FunctionNodeArgument>,
+    pub control_dependencies: Vec<u32>,
+}
+
+impl FunctionNode {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.name)?;
+        writer.count(self.arguments.len())?;
+        for argument in &self.arguments {
+            argument.encode(writer);
+        }
+        writer.count(self.control_dependencies.len())?;
+        for dependency in &self.control_dependencies {
+            writer.u32(*dependency);
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let name = reader.string()?;
+        let count = reader.count()?;
+        let mut arguments = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            arguments.push(FunctionNodeArgument::decode(reader)?);
+        }
+        let count = reader.count()?;
+        let mut control_dependencies = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            control_dependencies.push(reader.u32()?);
+        }
+        Ok(Self {
+            name,
+            arguments,
+            control_dependencies,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FunctionAttribute {
+    AlwaysInline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionGraph {
+    pub function_name: String,
+    pub nodes: Vec<FunctionNode>,
+    pub output_node: Option<u32>,
+    pub attributes: Vec<FunctionAttribute>,
+}
+
+impl FunctionGraph {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.function_name)?;
+        writer.count(self.nodes.len())?;
+        for node in &self.nodes {
+            node.encode(writer)?;
+        }
+        match self.output_node {
+            Some(index) => {
+                writer.bool(true);
+                writer.u32(index);
+            }
+            None => writer.bool(false),
+        }
+        writer.count(self.attributes.len())?;
+        for attribute in &self.attributes {
+            match attribute {
+                FunctionAttribute::AlwaysInline => writer.u8(0),
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let function_name = reader.string()?;
+        let count = reader.count()?;
+        let mut nodes = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            nodes.push(FunctionNode::decode(reader)?);
+        }
+        let output_node = if reader.bool()? {
+            Some(reader.u32()?)
+        } else {
+            None
+        };
+        let count = reader.count()?;
+        let mut attributes = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            attributes.push(match reader.u8()? {
+                0 => FunctionAttribute::AlwaysInline,
+                value => return Err(unknown_tag("metal function attribute", value)),
+            });
+        }
+        Ok(Self {
+            function_name,
+            nodes,
+            output_node,
+            attributes,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FunctionDescriptor {
+    Specialized {
+        base: ObjectId,
+        name: Option<String>,
+        constants: Vec<FunctionConstant>,
+    },
+    Stitched {
+        functions: Vec<ObjectId>,
+        graph: FunctionGraph,
+    },
+}
+
+impl FunctionDescriptor {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Specialized {
+                base,
+                name,
+                constants,
+            } => {
+                writer.u8(0);
+                writer.u32(base.raw());
+                match name {
+                    Some(name) => {
+                        writer.bool(true);
+                        writer.string(name)?;
+                    }
+                    None => writer.bool(false),
+                }
+                writer.count(constants.len())?;
+                for constant in constants {
+                    constant.encode(writer)?;
+                }
+            }
+            Self::Stitched { functions, graph } => {
+                writer.u8(1);
+                writer.count(functions.len())?;
+                for function in functions {
+                    writer.u32(function.raw());
+                }
+                graph.encode(writer)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => {
+                let base = ObjectId::from_raw(reader.u32()?);
+                let name = if reader.bool()? {
+                    Some(reader.string()?)
+                } else {
+                    None
+                };
+                let count = reader.count()?;
+                let mut constants = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    constants.push(FunctionConstant::decode(reader)?);
+                }
+                Ok(Self::Specialized {
+                    base,
+                    name,
+                    constants,
+                })
+            }
+            1 => {
+                let count = reader.count()?;
+                let mut functions = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    functions.push(ObjectId::from_raw(reader.u32()?));
+                }
+                let graph = FunctionGraph::decode(reader)?;
+                Ok(Self::Stitched { functions, graph })
+            }
+            value => Err(unknown_tag("metal function descriptor", value)),
+        }
     }
 }

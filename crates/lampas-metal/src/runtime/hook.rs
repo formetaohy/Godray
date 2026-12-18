@@ -89,6 +89,33 @@ pub(super) fn install_optional(
     install(pointer, selector, sel, replacement)
 }
 
+pub(super) fn install_class_method(
+    class_name: &'static std::ffi::CStr,
+    selector: &'static str,
+    sel: Sel,
+    replacement: usize,
+) -> bool {
+    let Some(class) = AnyClass::get(class_name) else {
+        return false;
+    };
+    let Some(method) = class.instance_method(sel) else {
+        return false;
+    };
+    let current = method.implementation() as usize;
+    if current == replacement {
+        return true;
+    }
+    let mut originals = originals()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    originals.by_name.entry(selector).or_insert(current);
+    drop(originals);
+    unsafe {
+        method.set_implementation(std::mem::transmute::<usize, Imp>(replacement));
+    }
+    true
+}
+
 pub(super) fn install(
     pointer: *mut AnyObject,
     selector: &'static str,

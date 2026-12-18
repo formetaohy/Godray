@@ -13,19 +13,22 @@ use objc2_metal::{
     MTL4AccelerationStructureMotionTriangleGeometryDescriptor,
     MTL4AccelerationStructureTriangleGeometryDescriptor, MTL4ArgumentTableDescriptor,
     MTL4BinaryFunction, MTL4BinaryFunctionDescriptor, MTL4BlendState, MTL4BufferRange,
-    MTL4ComputePipelineDescriptor, MTL4IndirectCommandBufferSupportState,
+    MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState,
     MTL4IndirectInstanceAccelerationStructureDescriptor,
     MTL4InstanceAccelerationStructureDescriptor, MTL4LibraryDescriptor,
     MTL4LibraryFunctionDescriptor, MTL4MeshRenderPipelineDescriptor,
     MTL4PipelineStageDynamicLinkingDescriptor, MTL4PrimitiveAccelerationStructureDescriptor,
     MTL4RenderPassDescriptor, MTL4RenderPipelineBinaryFunctionsDescriptor,
     MTL4RenderPipelineDescriptor, MTL4RenderPipelineDynamicLinkingDescriptor,
+    MTL4SpecializedFunctionDescriptor, MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor,
     MTL4TileRenderPipelineDescriptor, MTLAccelerationStructureBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
-    MTLDevice, MTLFunction, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+    MTLDevice, MTLFunction, MTLFunctionStitchingAttributeAlwaysInline,
+    MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
+    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
     MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
@@ -1325,11 +1328,18 @@ pub fn register_function(
     }
     let id = capturer.register_object(raw, ObjectKind::Function);
     retain(capturer, pointer);
-    capturer.record(md::Record::Function {
-        id,
-        function: md::Function { library, name },
-    });
+    let function = md::Function { library, name };
+    capturer.functions.insert(id, function.clone());
+    capturer.record(md::Record::Function { id, function });
     id
+}
+
+pub fn register_function_descriptor(
+    capturer: &mut Capturer,
+    id: ObjectId,
+    descriptor: md::FunctionDescriptor,
+) {
+    capturer.record(md::Record::FunctionDescriptor { id, descriptor });
 }
 
 pub fn register_binary_function(
@@ -2074,6 +2084,23 @@ pub fn mtl4_binary_function_desc(
     })
 }
 
+fn mtl4_function_descriptor_ids(
+    capturer: &mut Capturer,
+    array: &NSArray<MTL4FunctionDescriptor>,
+    what: &str,
+) -> Result<Vec<ObjectId>, String> {
+    let mut ids = Vec::with_capacity(array.count());
+    for index in 0..array.count() {
+        let object = array.objectAtIndex(index);
+        let pointer = raw_pointer(&*object);
+        ids.push(
+            mtl4_function_id(capturer, pointer)
+                .map_err(|message| format!("Metal 4 {what} function descriptor: {message}"))?,
+        );
+    }
+    Ok(ids)
+}
+
 fn mtl4_binary_function_ids(
     capturer: &Capturer,
     array: &NSArray<ProtocolObject<dyn MTL4BinaryFunction>>,
@@ -2119,11 +2146,153 @@ fn mtl4_stage_linking_desc(
     }))
 }
 
+fn mtl4_static_linking_desc(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    what: &str,
+) -> Result<Option<Box<md::StageStaticLinking>>, String> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    let descriptor = unsafe { &*(pointer as *const MTL4StaticLinkingDescriptor) };
+    let function_descriptors = match descriptor.functionDescriptors() {
+        Some(array) => mtl4_function_descriptor_ids(capturer, &array, what)?,
+        None => Vec::new(),
+    };
+    let private_function_descriptors = match descriptor.privateFunctionDescriptors() {
+        Some(array) => mtl4_function_descriptor_ids(capturer, &array, what)?,
+        None => Vec::new(),
+    };
+    let mut groups = Vec::new();
+    if let Some(dictionary) = descriptor.groups() {
+        let keys = dictionary.allKeys();
+        for index in 0..keys.count() {
+            let key = keys.objectAtIndex(index);
+            let array = dictionary
+                .objectForKey(&key)
+                .ok_or_else(|| format!("Metal 4 {what} static linking group has no functions"))?;
+            groups.push(md::FunctionGroup {
+                name: key.to_string(),
+                functions: mtl4_function_descriptor_ids(capturer, &array, what)?,
+            });
+        }
+        groups.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    if function_descriptors.is_empty()
+        && private_function_descriptors.is_empty()
+        && groups.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(md::StageStaticLinking {
+        function_descriptors,
+        private_function_descriptors,
+        groups,
+    })))
+}
+
+fn capture_function_graph(pointer: *mut AnyObject) -> Result<md::FunctionGraph, String> {
+    if pointer.is_null() {
+        return Err("Metal function stitching graph is null".to_owned());
+    }
+    let graph = unsafe { &*(pointer as *const MTLFunctionStitchingGraph) };
+    let raw_nodes = graph.nodes();
+    let count = raw_nodes.count();
+    let mut node_objects = Vec::with_capacity(count);
+    let mut node_indices = BTreeMap::new();
+    for index in 0..count {
+        let node = raw_nodes.objectAtIndex(index);
+        let pointer = raw_pointer(&*node);
+        node_indices.insert(pointer as usize, index as u32);
+        node_objects.push(node);
+    }
+    let attributes_array = graph.attributes();
+    let mut attributes = Vec::with_capacity(attributes_array.count());
+    for index in 0..attributes_array.count() {
+        let attribute = attributes_array.objectAtIndex(index);
+        let pointer = raw_pointer(&*attribute);
+        let object = unsafe { &*(pointer as *const AnyObject) };
+        if object
+            .downcast_ref::<MTLFunctionStitchingAttributeAlwaysInline>()
+            .is_some()
+        {
+            attributes.push(md::FunctionAttribute::AlwaysInline);
+        } else {
+            return Err("Metal function stitching attribute is not supported".to_owned());
+        }
+    }
+    let mut nodes = Vec::with_capacity(count);
+    for node in &node_objects {
+        let arguments_array = node.arguments();
+        let mut arguments = Vec::with_capacity(arguments_array.count());
+        for index in 0..arguments_array.count() {
+            let argument = arguments_array.objectAtIndex(index);
+            let pointer = raw_pointer(&*argument);
+            let object = unsafe { &*(pointer as *const AnyObject) };
+            if let Some(input) = object.downcast_ref::<MTLFunctionStitchingInputNode>() {
+                arguments.push(md::FunctionNodeArgument::Input(input.argumentIndex() as u64));
+            } else if object
+                .downcast_ref::<MTLFunctionStitchingFunctionNode>()
+                .is_some()
+            {
+                let target = node_indices
+                    .get(&(pointer as usize))
+                    .copied()
+                    .ok_or_else(|| {
+                        "Metal function stitching node references a function node outside its graph"
+                            .to_owned()
+                    })?;
+                arguments.push(md::FunctionNodeArgument::Node(target));
+            } else {
+                return Err("Metal function stitching argument is not supported".to_owned());
+            }
+        }
+        let dependencies_array = node.controlDependencies();
+        let mut control_dependencies = Vec::with_capacity(dependencies_array.count());
+        for index in 0..dependencies_array.count() {
+            let dependency = dependencies_array.objectAtIndex(index);
+            let pointer = raw_pointer(&*dependency);
+            let target = node_indices
+                .get(&(pointer as usize))
+                .copied()
+                .ok_or_else(|| {
+                    "Metal function stitching control dependency lies outside its graph".to_owned()
+                })?;
+            control_dependencies.push(target);
+        }
+        nodes.push(md::FunctionNode {
+            name: node.name().to_string(),
+            arguments,
+            control_dependencies,
+        });
+    }
+    let output_node = match graph.outputNode() {
+        Some(node) => {
+            let pointer = raw_pointer(&*node);
+            Some(
+                node_indices
+                    .get(&(pointer as usize))
+                    .copied()
+                    .ok_or_else(|| {
+                        "Metal function stitching output node lies outside its graph".to_owned()
+                    })?,
+            )
+        }
+        None => None,
+    };
+    Ok(md::FunctionGraph {
+        function_name: graph.functionName().to_string(),
+        nodes,
+        output_node,
+        attributes,
+    })
+}
+
 pub fn mtl4_render_pipeline_linking_desc(
-    capturer: &Capturer,
+    capturer: &mut Capturer,
     descriptor: *mut AnyObject,
     linking: *mut AnyObject,
-) -> Result<Option<md::PipelineLinkingDesc>, String> {
+) -> Result<md::PipelineLinkingDesc, String> {
     let (mut vertex, mut fragment, mut tile, mut object, mut mesh) = (None, None, None, None, None);
     if !linking.is_null() {
         let linking = unsafe { &*(linking as *const MTL4RenderPipelineDynamicLinkingDescriptor) };
@@ -2153,58 +2322,149 @@ pub fn mtl4_render_pipeline_linking_desc(
             "render pipeline mesh",
         )?;
     }
+    let (
+        mut vertex_static,
+        mut fragment_static,
+        mut tile_static,
+        mut object_static,
+        mut mesh_static,
+    ) = (None, None, None, None, None);
+    if has_selector(
+        descriptor,
+        "objectFunctionDescriptor",
+        sel!(objectFunctionDescriptor),
+    ) {
+        let descriptor = unsafe { &*(descriptor as *const MTL4MeshRenderPipelineDescriptor) };
+        object_static = mtl4_static_linking_desc(
+            capturer,
+            raw_pointer(&*descriptor.objectStaticLinkingDescriptor()),
+            "mesh render pipeline object",
+        )?;
+        mesh_static = mtl4_static_linking_desc(
+            capturer,
+            raw_pointer(&*descriptor.meshStaticLinkingDescriptor()),
+            "mesh render pipeline mesh",
+        )?;
+        fragment_static = mtl4_static_linking_desc(
+            capturer,
+            raw_pointer(&*descriptor.fragmentStaticLinkingDescriptor()),
+            "mesh render pipeline fragment",
+        )?;
+    } else if has_selector(
+        descriptor,
+        "tileFunctionDescriptor",
+        sel!(tileFunctionDescriptor),
+    ) {
+        let descriptor = unsafe { &*(descriptor as *const MTL4TileRenderPipelineDescriptor) };
+        tile_static = mtl4_static_linking_desc(
+            capturer,
+            raw_pointer(&*descriptor.staticLinkingDescriptor()),
+            "tile render pipeline",
+        )?;
+    } else {
+        let descriptor = unsafe { &*(descriptor as *const MTL4RenderPipelineDescriptor) };
+        vertex_static = mtl4_static_linking_desc(
+            capturer,
+            raw_pointer(&*descriptor.vertexStaticLinkingDescriptor()),
+            "render pipeline vertex",
+        )?;
+        fragment_static = mtl4_static_linking_desc(
+            capturer,
+            raw_pointer(&*descriptor.fragmentStaticLinkingDescriptor()),
+            "render pipeline fragment",
+        )?;
+    }
     let support_vertex_binary_linking = selector_flag(descriptor, sel!(supportVertexBinaryLinking));
     let support_fragment_binary_linking =
         selector_flag(descriptor, sel!(supportFragmentBinaryLinking));
     let support_object_binary_linking = selector_flag(descriptor, sel!(supportObjectBinaryLinking));
     let support_mesh_binary_linking = selector_flag(descriptor, sel!(supportMeshBinaryLinking));
     let support_binary_linking = selector_flag(descriptor, sel!(supportBinaryLinking));
-    if linking.is_null()
-        && vertex.is_none()
-        && fragment.is_none()
-        && tile.is_none()
-        && object.is_none()
-        && mesh.is_none()
-        && !support_vertex_binary_linking
-        && !support_fragment_binary_linking
-        && !support_object_binary_linking
-        && !support_mesh_binary_linking
-        && !support_binary_linking
-    {
-        return Ok(None);
-    }
-    Ok(Some(md::PipelineLinkingDesc::DynamicRender {
+    Ok(md::PipelineLinkingDesc::DynamicRender {
         vertex,
         fragment,
         tile,
         object,
         mesh,
+        vertex_static,
+        fragment_static,
+        tile_static,
+        object_static,
+        mesh_static,
         support_vertex_binary_linking,
         support_fragment_binary_linking,
         support_object_binary_linking,
         support_mesh_binary_linking,
         support_binary_linking,
-    }))
+    })
 }
 
 pub fn mtl4_compute_pipeline_linking_desc(
-    capturer: &Capturer,
+    capturer: &mut Capturer,
     descriptor: *mut AnyObject,
     linking: *mut AnyObject,
-) -> Result<Option<md::PipelineLinkingDesc>, String> {
+) -> Result<md::PipelineLinkingDesc, String> {
     let stage = if linking.is_null() {
         None
     } else {
         mtl4_stage_linking_desc(capturer, linking, "compute pipeline")?
     };
-    let support_binary_linking = selector_flag(descriptor, sel!(supportBinaryLinking));
-    if stage.is_none() && !support_binary_linking {
-        return Ok(None);
-    }
-    Ok(Some(md::PipelineLinkingDesc::DynamicCompute {
+    let descriptor_ref = unsafe { &*(descriptor as *const MTL4ComputePipelineDescriptor) };
+    let static_linking = match descriptor_ref.staticLinkingDescriptor() {
+        Some(descriptor) => {
+            mtl4_static_linking_desc(capturer, raw_pointer(&*descriptor), "compute pipeline")?
+        }
+        None => None,
+    };
+    let required = descriptor_ref.requiredThreadsPerThreadgroup();
+    Ok(md::PipelineLinkingDesc::DynamicCompute {
         stage,
-        support_binary_linking,
-    }))
+        static_linking,
+        support_binary_linking: descriptor_ref.supportBinaryLinking(),
+        thread_group_size_is_multiple_of_thread_execution_width: descriptor_ref
+            .threadGroupSizeIsMultipleOfThreadExecutionWidth(),
+        max_total_threads_per_threadgroup: descriptor_ref.maxTotalThreadsPerThreadgroup() as u32,
+        required_threads_per_threadgroup: [
+            required.width as u32,
+            required.height as u32,
+            required.depth as u32,
+        ],
+        support_indirect_command_buffers: descriptor_ref.supportIndirectCommandBuffers()
+            == MTL4IndirectCommandBufferSupportState::Enabled,
+    })
+}
+
+pub struct RenderPipelineCapture {
+    pub desc: md::RenderPipelineDesc,
+    pub linking: md::PipelineLinkingDesc,
+}
+
+pub struct ComputePipelineCapture {
+    pub desc: md::ComputePipelineDesc,
+    pub linking: md::PipelineLinkingDesc,
+}
+
+pub fn mtl4_render_pipeline_capture(
+    capturer: &mut Capturer,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+) -> Result<RenderPipelineCapture, String> {
+    let desc = mtl4_render_pipeline_desc(capturer, descriptor)?;
+    let linking = mtl4_render_pipeline_linking_desc(capturer, descriptor, linking)?;
+    Ok(RenderPipelineCapture { desc, linking })
+}
+
+pub fn mtl4_compute_pipeline_capture(
+    capturer: &mut Capturer,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+) -> Result<ComputePipelineCapture, String> {
+    let function = mtl4_compute_pipeline_function(capturer, descriptor)?;
+    let linking = mtl4_compute_pipeline_linking_desc(capturer, descriptor, linking)?;
+    Ok(ComputePipelineCapture {
+        desc: md::ComputePipelineDesc { function },
+        linking,
+    })
 }
 
 pub fn mtl4_render_pipeline_binary_functions_desc(
@@ -2265,30 +2525,108 @@ pub fn mtl4_function_id(
     if pointer.is_null() {
         return Err("MTL4 function descriptor is null".to_owned());
     }
-    if !has_selector(pointer, "library", sel!(library))
-        || !has_selector(pointer, "name", sel!(name))
-    {
-        return Err(
-            "MTL4 function descriptor is not a library function descriptor, which lampas cannot capture yet"
-                .to_owned(),
-        );
-    }
-    let descriptor = unsafe { &*(pointer as *const MTL4LibraryFunctionDescriptor) };
-    let library = descriptor
-        .library()
-        .ok_or_else(|| "MTL4 library function descriptor has no library".to_owned())?;
-    let library_pointer = raw_pointer(&*library);
-    let library_id = capturer
-        .lookup(library_pointer as usize, ObjectKind::Library)
-        .ok_or_else(|| "MTL4 function library was not captured".to_owned())?;
-    let name = descriptor
-        .name()
-        .ok_or_else(|| "MTL4 library function descriptor has no name".to_owned())?
-        .to_string();
     if let Some(id) = capturer.lookup(pointer as usize, ObjectKind::Function) {
         return Ok(id);
     }
-    Ok(register_function(capturer, pointer, library_id, name))
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    if let Some(descriptor) = object.downcast_ref::<MTL4LibraryFunctionDescriptor>() {
+        let library = descriptor
+            .library()
+            .ok_or_else(|| "MTL4 library function descriptor has no library".to_owned())?;
+        let library_pointer = raw_pointer(&*library);
+        let library_id = capturer
+            .lookup(library_pointer as usize, ObjectKind::Library)
+            .ok_or_else(|| "MTL4 function library was not captured".to_owned())?;
+        let name = descriptor
+            .name()
+            .ok_or_else(|| "MTL4 library function descriptor has no name".to_owned())?
+            .to_string();
+        return Ok(register_function(capturer, pointer, library_id, name));
+    }
+    if let Some(descriptor) = object.downcast_ref::<MTL4SpecializedFunctionDescriptor>() {
+        let base = descriptor.functionDescriptor().ok_or_else(|| {
+            "MTL4 specialized function descriptor has no base function".to_owned()
+        })?;
+        let base_id = mtl4_function_id(capturer, raw_pointer(&*base))?;
+        let base_function = capturer
+            .functions
+            .get(&base_id)
+            .cloned()
+            .ok_or_else(|| "MTL4 specialized function base was not captured".to_owned())?;
+        let name = descriptor.specializedName().map(|name| name.to_string());
+        let constants = match descriptor.constantValues() {
+            Some(values) => {
+                let pointer = raw_pointer(&*values) as usize;
+                let constants = capturer
+                    .function_constants
+                    .get(&pointer)
+                    .cloned()
+                    .unwrap_or_default();
+                for constant in &constants {
+                    let expected =
+                        md::function_constant_data_size(constant.data_type).ok_or_else(|| {
+                            format!(
+                                "Metal 4 specialized function constant type {} is not supported",
+                                constant.data_type
+                            )
+                        })?;
+                    if constant.data.len() != expected {
+                        return Err(format!(
+                            "Metal 4 specialized function constant holds {} bytes, expected {expected}",
+                            constant.data.len()
+                        ));
+                    }
+                }
+                constants
+            }
+            None => Vec::new(),
+        };
+        let id = register_function(capturer, pointer, base_function.library, base_function.name);
+        register_function_descriptor(
+            capturer,
+            id,
+            md::FunctionDescriptor::Specialized {
+                base: base_id,
+                name,
+                constants,
+            },
+        );
+        return Ok(id);
+    }
+    if let Some(descriptor) = object.downcast_ref::<MTL4StitchedFunctionDescriptor>() {
+        let array = descriptor
+            .functionDescriptors()
+            .ok_or_else(|| "MTL4 stitched function descriptor has no functions".to_owned())?;
+        if array.count() == 0 {
+            return Err("MTL4 stitched function descriptor has no functions".to_owned());
+        }
+        let functions = mtl4_function_descriptor_ids(capturer, &array, "stitched")?;
+        let graph = descriptor
+            .functionGraph()
+            .ok_or_else(|| "MTL4 stitched function descriptor has no function graph".to_owned())?;
+        let graph = capture_function_graph(raw_pointer(&*graph))?;
+        let first = functions
+            .first()
+            .and_then(|id| capturer.functions.get(id))
+            .cloned()
+            .ok_or_else(|| "MTL4 stitched function input was not captured".to_owned())?;
+        let id = register_function(
+            capturer,
+            pointer,
+            first.library,
+            graph.function_name.clone(),
+        );
+        register_function_descriptor(
+            capturer,
+            id,
+            md::FunctionDescriptor::Stitched { functions, graph },
+        );
+        return Ok(id);
+    }
+    Err(
+        "MTL4 function descriptor is not a library, specialized or stitched descriptor, which lampas cannot capture yet"
+            .to_owned(),
+    )
 }
 
 pub fn mtl4_render_pipeline_desc(

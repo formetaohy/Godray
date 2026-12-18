@@ -332,6 +332,11 @@ fn records() -> Vec<md::Record> {
                 tile: None,
                 object: None,
                 mesh: None,
+                vertex_static: None,
+                fragment_static: None,
+                tile_static: None,
+                object_static: None,
+                mesh_static: None,
                 support_vertex_binary_linking: true,
                 support_fragment_binary_linking: false,
                 support_object_binary_linking: false,
@@ -1034,7 +1039,12 @@ fn metal_pipeline_linking_variants_round_trip() {
                     max_call_stack_depth: 2,
                     binary_functions: vec![id(20), id(21)],
                 }),
+                static_linking: None,
                 support_binary_linking: true,
+                thread_group_size_is_multiple_of_thread_execution_width: false,
+                max_total_threads_per_threadgroup: 0,
+                required_threads_per_threadgroup: [0, 0, 0],
+                support_indirect_command_buffers: false,
             },
         },
         md::Record::PipelineLinking {
@@ -1223,5 +1233,114 @@ fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
         let mut reader = lampas_core::binary::Reader::new(&payload);
         assert_eq!(md::Command::decode(&mut reader).unwrap(), command);
         reader.finish().unwrap();
+    }
+}
+
+#[test]
+fn metal_function_descriptors_and_static_linking_round_trip() {
+    assert_eq!(md::function_constant_data_size(3), Some(4));
+    assert_eq!(md::function_constant_data_size(5), Some(16));
+    assert_eq!(md::function_constant_data_size(8), Some(32));
+    assert_eq!(md::function_constant_data_size(11), Some(48));
+    assert_eq!(md::function_constant_data_size(15), Some(64));
+    assert_eq!(md::function_constant_data_size(18), Some(8));
+    assert_eq!(md::function_constant_data_size(22), Some(16));
+    assert_eq!(md::function_constant_data_size(40), Some(8));
+    assert_eq!(md::function_constant_data_size(88), Some(32));
+    assert_eq!(md::function_constant_data_size(1), None);
+    let records = vec![
+        md::Record::FunctionDescriptor {
+            id: id(50),
+            descriptor: md::FunctionDescriptor::Specialized {
+                base: id(4),
+                name: Some("specialized".to_owned()),
+                constants: vec![
+                    md::FunctionConstant {
+                        location: md::FunctionConstantLocation::Index(2),
+                        data_type: 6,
+                        data: vec![1; 16],
+                    },
+                    md::FunctionConstant {
+                        location: md::FunctionConstantLocation::Name("count".to_owned()),
+                        data_type: 29,
+                        data: vec![2; 4],
+                    },
+                ],
+            },
+        },
+        md::Record::FunctionDescriptor {
+            id: id(51),
+            descriptor: md::FunctionDescriptor::Stitched {
+                functions: vec![id(4), id(50)],
+                graph: md::FunctionGraph {
+                    function_name: "stitched".to_owned(),
+                    nodes: vec![
+                        md::FunctionNode {
+                            name: "helper".to_owned(),
+                            arguments: vec![md::FunctionNodeArgument::Input(0)],
+                            control_dependencies: Vec::new(),
+                        },
+                        md::FunctionNode {
+                            name: "output".to_owned(),
+                            arguments: vec![md::FunctionNodeArgument::Node(0)],
+                            control_dependencies: vec![0],
+                        },
+                    ],
+                    output_node: Some(1),
+                    attributes: vec![md::FunctionAttribute::AlwaysInline],
+                },
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(30),
+            linking: md::PipelineLinkingDesc::DynamicRender {
+                vertex: None,
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                vertex_static: Some(Box::new(md::StageStaticLinking {
+                    function_descriptors: vec![id(50)],
+                    private_function_descriptors: vec![id(4)],
+                    groups: vec![md::FunctionGroup {
+                        name: "group".to_owned(),
+                        functions: vec![id(50), id(51)],
+                    }],
+                })),
+                fragment_static: None,
+                tile_static: None,
+                object_static: None,
+                mesh_static: None,
+                support_vertex_binary_linking: true,
+                support_fragment_binary_linking: false,
+                support_object_binary_linking: false,
+                support_mesh_binary_linking: false,
+                support_binary_linking: false,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(31),
+            linking: md::PipelineLinkingDesc::DynamicCompute {
+                stage: None,
+                static_linking: Some(Box::new(md::StageStaticLinking {
+                    function_descriptors: vec![id(51)],
+                    private_function_descriptors: Vec::new(),
+                    groups: Vec::new(),
+                })),
+                support_binary_linking: true,
+                thread_group_size_is_multiple_of_thread_execution_width: true,
+                max_total_threads_per_threadgroup: 512,
+                required_threads_per_threadgroup: [32, 16, 1],
+                support_indirect_command_buffers: true,
+            },
+        },
+    ];
+    for record in records {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
     }
 }

@@ -11,18 +11,21 @@ use lampas_model::metal as md;
 use lampas_shader::trace::{RECORD_BYTES, TraceStage};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSError, NSRange, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSError, NSMutableDictionary, NSRange, NSString, NSURL,
+};
 use objc2_metal::{
     MTL4AlphaToCoverageState, MTL4AlphaToOneState, MTL4BinaryFunction,
     MTL4BinaryFunctionDescriptor, MTL4BinaryFunctionOptions, MTL4BlendState, MTL4Compiler,
-    MTL4CompilerDescriptor, MTL4ComputePipelineDescriptor, MTL4IndirectCommandBufferSupportState,
-    MTL4LibraryFunctionDescriptor, MTL4MeshRenderPipelineDescriptor,
-    MTL4PipelineStageDynamicLinkingDescriptor, MTL4RenderPipelineBinaryFunctionsDescriptor,
-    MTL4RenderPipelineDescriptor, MTL4RenderPipelineDynamicLinkingDescriptor,
-    MTL4TileRenderPipelineDescriptor, MTLAccelerationStructure,
-    MTLAccelerationStructureBoundingBoxGeometryDescriptor, MTLAccelerationStructureCommandEncoder,
-    MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
-    MTLAccelerationStructureInstanceDescriptorType,
+    MTL4CompilerDescriptor, MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor,
+    MTL4IndirectCommandBufferSupportState, MTL4LibraryFunctionDescriptor,
+    MTL4MeshRenderPipelineDescriptor, MTL4PipelineStageDynamicLinkingDescriptor,
+    MTL4RenderPipelineBinaryFunctionsDescriptor, MTL4RenderPipelineDescriptor,
+    MTL4RenderPipelineDynamicLinkingDescriptor, MTL4SpecializedFunctionDescriptor,
+    MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor, MTL4TileRenderPipelineDescriptor,
+    MTLAccelerationStructure, MTLAccelerationStructureBoundingBoxGeometryDescriptor,
+    MTLAccelerationStructureCommandEncoder, MTLAccelerationStructureDescriptor,
+    MTLAccelerationStructureGeometryDescriptor, MTLAccelerationStructureInstanceDescriptorType,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor, MTLAccelerationStructureRefitOptions,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLAccelerationStructureUsage,
@@ -32,6 +35,8 @@ use objc2_metal::{
     MTLCounterErrorValue, MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor,
     MTLCounterSamplingPoint, MTLCounterSet, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType,
     MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction,
+    MTLFunctionConstantValues, MTLFunctionStitchingAttributeAlwaysInline,
+    MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
     MTLIndexType, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectCommandType, MTLIndirectComputeCommand,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLIndirectRenderCommand,
@@ -1114,6 +1119,9 @@ impl Replay {
             replay.libraries.insert(id, created);
         }
         for (&id, function) in &capture.functions {
+            if capture.function_descriptors.contains_key(&id) {
+                continue;
+            }
             let library = replay.libraries.get(&function.library).ok_or_else(|| {
                 metal(format!(
                     "Metal function {} references missing library {}",
@@ -1147,28 +1155,12 @@ impl Replay {
                     ))
                 })?;
             for (&id, binary) in &capture.binary_functions {
-                let function = capture.functions.get(&binary.function).ok_or_else(|| {
-                    metal(format!(
-                        "Metal binary function {} references missing function {}",
-                        id.raw(),
-                        binary.function.raw()
-                    ))
-                })?;
-                let library = replay.libraries.get(&function.library).ok_or_else(|| {
-                    metal(format!(
-                        "Metal binary function {} references missing library {}",
-                        id.raw(),
-                        function.library.raw()
-                    ))
-                })?;
-                let library_function = MTL4LibraryFunctionDescriptor::new();
-                library_function.setLibrary(Some(library));
-                let function_name = NSString::from_str(&function.name);
-                library_function.setName(Some(&function_name));
+                let function_descriptor =
+                    replay.mtl4_function_descriptor(capture, binary.function)?;
                 let descriptor = MTL4BinaryFunctionDescriptor::new();
                 let binary_name = NSString::from_str(&binary.name);
                 descriptor.setName(&binary_name);
-                descriptor.setFunctionDescriptor(&library_function);
+                descriptor.setFunctionDescriptor(&function_descriptor);
                 descriptor.setOptions(MTL4BinaryFunctionOptions(binary.options as usize));
                 let created = compiler
                     .newBinaryFunctionWithDescriptor_compilerTaskOptions_error(&descriptor, None)
@@ -1492,7 +1484,80 @@ impl Replay {
         &self,
         capture: &file::Capture,
         id: ObjectId,
-    ) -> Result<Retained<MTL4LibraryFunctionDescriptor>, file::Error> {
+    ) -> Result<Retained<MTL4FunctionDescriptor>, file::Error> {
+        if let Some(descriptor) = capture.function_descriptors.get(&id) {
+            return match descriptor {
+                md::FunctionDescriptor::Specialized {
+                    base,
+                    name,
+                    constants,
+                } => {
+                    let base_descriptor = self.mtl4_function_descriptor(capture, *base)?;
+                    let descriptor = MTL4SpecializedFunctionDescriptor::new();
+                    descriptor.setFunctionDescriptor(Some(&base_descriptor));
+                    if let Some(name) = name {
+                        let name = NSString::from_str(name);
+                        descriptor.setSpecializedName(Some(&name));
+                    }
+                    if !constants.is_empty() {
+                        let values = MTLFunctionConstantValues::new();
+                        for constant in constants {
+                            let expected = md::function_constant_data_size(constant.data_type)
+                                .ok_or_else(|| {
+                                    metal(format!(
+                                        "Metal function constant type {} is not supported",
+                                        constant.data_type
+                                    ))
+                                })?;
+                            if constant.data.len() != expected {
+                                return Err(metal(format!(
+                                    "Metal function constant holds {} bytes, expected {expected}",
+                                    constant.data.len()
+                                )));
+                            }
+                            let value =
+                                unsafe { &mut *(constant.data.as_ptr() as *mut std::ffi::c_void) };
+                            let pointer = NonNull::from(value);
+                            let data_type = MTLDataType(constant.data_type as usize);
+                            match &constant.location {
+                                md::FunctionConstantLocation::Index(index) => {
+                                    let index = usize::try_from(*index).map_err(|_| {
+                                        metal("Metal function constant index exceeds host range")
+                                    })?;
+                                    unsafe {
+                                        values.setConstantValue_type_atIndex(
+                                            pointer, data_type, index,
+                                        );
+                                    }
+                                }
+                                md::FunctionConstantLocation::Name(name) => {
+                                    let name = NSString::from_str(name);
+                                    unsafe {
+                                        values.setConstantValue_type_withName(
+                                            pointer, data_type, &name,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        descriptor.setConstantValues(Some(&values));
+                    }
+                    Ok(descriptor.into_super())
+                }
+                md::FunctionDescriptor::Stitched { functions, graph } => {
+                    let mut descriptors = Vec::with_capacity(functions.len());
+                    for function in functions {
+                        descriptors.push(self.mtl4_function_descriptor(capture, *function)?);
+                    }
+                    let descriptor = MTL4StitchedFunctionDescriptor::new();
+                    let functions = NSArray::from_retained_slice(&descriptors);
+                    descriptor.setFunctionDescriptors(Some(&functions));
+                    let graph = self.mtl4_function_graph(graph)?;
+                    descriptor.setFunctionGraph(Some(&graph));
+                    Ok(descriptor.into_super())
+                }
+            };
+        }
         let function = capture.functions.get(&id).ok_or_else(|| {
             metal(format!(
                 "Metal pipeline references missing function {}",
@@ -1510,6 +1575,129 @@ impl Replay {
         descriptor.setLibrary(Some(library));
         let name = NSString::from_str(&function.name);
         descriptor.setName(Some(&name));
+        Ok(descriptor.into_super())
+    }
+
+    fn mtl4_function_graph(
+        &self,
+        graph: &md::FunctionGraph,
+    ) -> Result<Retained<MTLFunctionStitchingGraph>, file::Error> {
+        let mut nodes = Vec::with_capacity(graph.nodes.len());
+        for node in &graph.nodes {
+            let created = MTLFunctionStitchingFunctionNode::new();
+            let name = NSString::from_str(&node.name);
+            created.setName(&name);
+            nodes.push(created);
+        }
+        for (index, node) in graph.nodes.iter().enumerate() {
+            let mut arguments = Vec::with_capacity(node.arguments.len());
+            for argument in &node.arguments {
+                match argument {
+                    md::FunctionNodeArgument::Input(argument_index) => {
+                        let input = MTLFunctionStitchingInputNode::new();
+                        let argument_index = usize::try_from(*argument_index).map_err(|_| {
+                            metal("Metal function graph input index exceeds host range")
+                        })?;
+                        unsafe {
+                            input.setArgumentIndex(argument_index);
+                        }
+                        arguments.push(ProtocolObject::from_retained(input));
+                    }
+                    md::FunctionNodeArgument::Node(target) => {
+                        let target = nodes.get(*target as usize).ok_or_else(|| {
+                            metal(format!(
+                                "Metal function graph node {index} references missing node {target}"
+                            ))
+                        })?;
+                        arguments.push(ProtocolObject::from_retained(target.clone()));
+                    }
+                }
+            }
+            let argument_array = NSArray::from_retained_slice(&arguments);
+            nodes[index].setArguments(&argument_array);
+            let mut dependencies = Vec::with_capacity(node.control_dependencies.len());
+            for dependency in &node.control_dependencies {
+                let target = nodes.get(*dependency as usize).ok_or_else(|| {
+                    metal(format!(
+                        "Metal function graph node {index} depends on missing node {dependency}"
+                    ))
+                })?;
+                dependencies.push(target.clone());
+            }
+            let dependency_array = NSArray::from_retained_slice(&dependencies);
+            nodes[index].setControlDependencies(&dependency_array);
+        }
+        let attributes: Vec<
+            Retained<ProtocolObject<dyn objc2_metal::MTLFunctionStitchingAttribute>>,
+        > = graph
+            .attributes
+            .iter()
+            .map(|attribute| match attribute {
+                md::FunctionAttribute::AlwaysInline => {
+                    ProtocolObject::from_retained(MTLFunctionStitchingAttributeAlwaysInline::new())
+                }
+            })
+            .collect();
+        let descriptor = MTLFunctionStitchingGraph::new();
+        let function_name = NSString::from_str(&graph.function_name);
+        descriptor.setFunctionName(&function_name);
+        let node_array = NSArray::from_retained_slice(&nodes);
+        descriptor.setNodes(&node_array);
+        if let Some(output) = graph.output_node {
+            let output = nodes.get(output as usize).ok_or_else(|| {
+                metal(format!(
+                    "Metal function graph output node {output} is missing"
+                ))
+            })?;
+            descriptor.setOutputNode(Some(&**output));
+        }
+        let attribute_array = NSArray::from_retained_slice(&attributes);
+        descriptor.setAttributes(&attribute_array);
+        Ok(descriptor)
+    }
+
+    fn mtl4_function_descriptor_array(
+        &self,
+        capture: &file::Capture,
+        ids: &[ObjectId],
+    ) -> Result<Retained<NSArray<MTL4FunctionDescriptor>>, file::Error> {
+        let mut descriptors = Vec::with_capacity(ids.len());
+        for id in ids {
+            descriptors.push(self.mtl4_function_descriptor(capture, *id)?);
+        }
+        Ok(NSArray::from_retained_slice(&descriptors))
+    }
+
+    fn mtl4_static_linking_descriptor(
+        &self,
+        capture: &file::Capture,
+        stage: &md::StageStaticLinking,
+    ) -> Result<Retained<MTL4StaticLinkingDescriptor>, file::Error> {
+        let descriptor = MTL4StaticLinkingDescriptor::new();
+        let function_descriptors =
+            self.mtl4_function_descriptor_array(capture, &stage.function_descriptors)?;
+        if function_descriptors.count() != 0 {
+            descriptor.setFunctionDescriptors(Some(&function_descriptors));
+        }
+        let private_function_descriptors =
+            self.mtl4_function_descriptor_array(capture, &stage.private_function_descriptors)?;
+        if private_function_descriptors.count() != 0 {
+            descriptor.setPrivateFunctionDescriptors(Some(&private_function_descriptors));
+        }
+        if !stage.groups.is_empty() {
+            let dictionary =
+                NSMutableDictionary::<NSString, NSArray<MTL4FunctionDescriptor>>::new();
+            for group in &stage.groups {
+                let functions = self.mtl4_function_descriptor_array(capture, &group.functions)?;
+                let key = NSString::from_str(&group.name);
+                unsafe {
+                    dictionary.setObject_forKey(&functions, ProtocolObject::from_ref(&*key));
+                }
+            }
+            let dictionary: Retained<NSDictionary<NSString, NSArray<MTL4FunctionDescriptor>>> =
+                dictionary.into_super();
+            descriptor.setGroups(Some(&dictionary));
+        }
         Ok(descriptor)
     }
 
@@ -1624,6 +1812,11 @@ impl Replay {
         linking: &md::PipelineLinkingDesc,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, file::Error> {
         let md::PipelineLinkingDesc::DynamicRender {
+            vertex_static,
+            fragment_static,
+            tile_static,
+            object_static,
+            mesh_static,
             support_vertex_binary_linking,
             support_fragment_binary_linking,
             support_object_binary_linking,
@@ -1691,6 +1884,14 @@ impl Replay {
                 );
                 descriptor.setSupportVertexBinaryLinking(*support_vertex_binary_linking);
                 descriptor.setSupportFragmentBinaryLinking(*support_fragment_binary_linking);
+                if let Some(stage) = vertex_static {
+                    let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+                    descriptor.setVertexStaticLinkingDescriptor(Some(&static_linking));
+                }
+                if let Some(stage) = fragment_static {
+                    let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+                    descriptor.setFragmentStaticLinkingDescriptor(Some(&static_linking));
+                }
                 let created = if has_stage_linking {
                     compiler
                         .newRenderPipelineStateWithDescriptor_dynamicLinkingDescriptor_compilerTaskOptions_error(
@@ -1794,6 +1995,18 @@ impl Replay {
                 descriptor.setSupportObjectBinaryLinking(*support_object_binary_linking);
                 descriptor.setSupportMeshBinaryLinking(*support_mesh_binary_linking);
                 descriptor.setSupportFragmentBinaryLinking(*support_fragment_binary_linking);
+                if let Some(stage) = object_static {
+                    let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+                    descriptor.setObjectStaticLinkingDescriptor(Some(&static_linking));
+                }
+                if let Some(stage) = mesh_static {
+                    let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+                    descriptor.setMeshStaticLinkingDescriptor(Some(&static_linking));
+                }
+                if let Some(stage) = fragment_static {
+                    let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+                    descriptor.setFragmentStaticLinkingDescriptor(Some(&static_linking));
+                }
                 let created = if has_stage_linking {
                     compiler
                         .newRenderPipelineStateWithDescriptor_dynamicLinkingDescriptor_compilerTaskOptions_error(
@@ -1840,6 +2053,10 @@ impl Replay {
                     depth: pipeline.required_threads_per_threadgroup[2] as usize,
                 });
                 descriptor.setSupportBinaryLinking(*support_binary_linking);
+                if let Some(stage) = tile_static {
+                    let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+                    descriptor.setStaticLinkingDescriptor(Some(&static_linking));
+                }
                 let created = if has_stage_linking {
                     compiler
                         .newRenderPipelineStateWithDescriptor_dynamicLinkingDescriptor_compilerTaskOptions_error(
@@ -1965,7 +2182,12 @@ impl Replay {
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, file::Error> {
         let md::PipelineLinkingDesc::DynamicCompute {
             stage,
+            static_linking,
             support_binary_linking,
+            thread_group_size_is_multiple_of_thread_execution_width,
+            max_total_threads_per_threadgroup,
+            required_threads_per_threadgroup,
+            support_indirect_command_buffers,
         } = linking
         else {
             return Err(metal(format!(
@@ -1978,6 +2200,24 @@ impl Replay {
         let function = self.mtl4_function_descriptor(capture, pipeline.function)?;
         descriptor.setComputeFunctionDescriptor(Some(&function));
         descriptor.setSupportBinaryLinking(*support_binary_linking);
+        descriptor.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(
+            *thread_group_size_is_multiple_of_thread_execution_width,
+        );
+        descriptor.setMaxTotalThreadsPerThreadgroup(*max_total_threads_per_threadgroup as usize);
+        descriptor.setRequiredThreadsPerThreadgroup(MTLSize {
+            width: required_threads_per_threadgroup[0] as usize,
+            height: required_threads_per_threadgroup[1] as usize,
+            depth: required_threads_per_threadgroup[2] as usize,
+        });
+        descriptor.setSupportIndirectCommandBuffers(if *support_indirect_command_buffers {
+            MTL4IndirectCommandBufferSupportState::Enabled
+        } else {
+            MTL4IndirectCommandBufferSupportState::Disabled
+        });
+        if let Some(stage) = static_linking {
+            let static_linking = self.mtl4_static_linking_descriptor(capture, stage)?;
+            descriptor.setStaticLinkingDescriptor(Some(&static_linking));
+        }
         let created = if let Some(stage) = stage {
             let stage_descriptor = MTL4PipelineStageDynamicLinkingDescriptor::new();
             self.apply_mtl4_stage_linking(stage, &stage_descriptor)?;

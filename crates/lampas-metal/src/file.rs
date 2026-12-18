@@ -70,6 +70,7 @@ pub struct Capture {
     pub names: BTreeMap<ObjectId, String>,
     pub libraries: BTreeMap<ObjectId, md::Library>,
     pub functions: BTreeMap<ObjectId, md::Function>,
+    pub function_descriptors: BTreeMap<ObjectId, md::FunctionDescriptor>,
     pub binary_functions: BTreeMap<ObjectId, md::BinaryFunction>,
     pub pipeline_linking: BTreeMap<ObjectId, md::PipelineLinkingDesc>,
     pub render_pipelines: BTreeMap<ObjectId, md::RenderPipelineDesc>,
@@ -107,6 +108,7 @@ impl Capture {
             names: BTreeMap::new(),
             libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
+            function_descriptors: BTreeMap::new(),
             binary_functions: BTreeMap::new(),
             pipeline_linking: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
@@ -181,6 +183,18 @@ impl Capture {
                     if capture.functions.insert(id, function).is_some() {
                         return Err(Error::DuplicateObject {
                             kind: "function",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::FunctionDescriptor { id, descriptor } => {
+                    if capture
+                        .function_descriptors
+                        .insert(id, descriptor)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "function descriptor",
                             id: id.raw(),
                         });
                     }
@@ -370,6 +384,77 @@ impl Capture {
                 });
             }
         }
+        for (&id, descriptor) in &self.function_descriptors {
+            self.require_function(id, "function descriptor")?;
+            match descriptor {
+                md::FunctionDescriptor::Specialized {
+                    base, constants, ..
+                } => {
+                    self.require_function(*base, "specialized function base")?;
+                    for constant in constants {
+                        let expected = md::function_constant_data_size(constant.data_type)
+                            .ok_or_else(|| {
+                                Error::Metal(format!(
+                                    "metal function constant type {} is not supported",
+                                    constant.data_type
+                                ))
+                            })?;
+                        if constant.data.len() != expected {
+                            return Err(Error::Metal(format!(
+                                "metal function constant holds {} bytes, expected {expected}",
+                                constant.data.len()
+                            )));
+                        }
+                    }
+                }
+                md::FunctionDescriptor::Stitched { functions, graph } => {
+                    if functions.is_empty() {
+                        return Err(Error::Metal(format!(
+                            "metal stitched function descriptor {id} has no functions",
+                            id = id.raw()
+                        )));
+                    }
+                    for function in functions {
+                        self.require_function(*function, "stitched function input")?;
+                    }
+                    let nodes = graph.nodes.len();
+                    if graph
+                        .output_node
+                        .is_some_and(|index| index as usize >= nodes)
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal stitched function graph for {id} has an out-of-range output node",
+                            id = id.raw()
+                        )));
+                    }
+                    for node in &graph.nodes {
+                        for argument in &node.arguments {
+                            if let md::FunctionNodeArgument::Node(index) = argument
+                                && *index as usize >= nodes
+                            {
+                                return Err(Error::Metal(format!(
+                                    "metal stitched function graph for {id} references node {index} of {nodes}",
+                                    id = id.raw()
+                                )));
+                            }
+                        }
+                        for dependency in &node.control_dependencies {
+                            if *dependency as usize >= nodes {
+                                return Err(Error::Metal(format!(
+                                    "metal stitched function graph for {id} depends on node {dependency} of {nodes}",
+                                    id = id.raw()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut visiting = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        for &id in self.function_descriptors.keys() {
+            self.validate_function_descriptor_chain(id, &mut visiting, &mut visited)?;
+        }
         for binary in self.binary_functions.values() {
             self.require_function(binary.function, "binary function")?;
         }
@@ -400,6 +485,20 @@ impl Capture {
                 }
                 Ok(())
             };
+            let require_static =
+                |stage: &Option<Box<md::StageStaticLinking>>| -> Result<(), Error> {
+                    if let Some(stage) = stage {
+                        for function in stage
+                            .function_descriptors
+                            .iter()
+                            .chain(&stage.private_function_descriptors)
+                            .chain(stage.groups.iter().flat_map(|group| &group.functions))
+                        {
+                            self.require_function(*function, "static linked function")?;
+                        }
+                    }
+                    Ok(())
+                };
             match linking {
                 md::PipelineLinkingDesc::DynamicRender {
                     vertex,
@@ -407,6 +506,11 @@ impl Capture {
                     tile,
                     object,
                     mesh,
+                    vertex_static,
+                    fragment_static,
+                    tile_static,
+                    object_static,
+                    mesh_static,
                     ..
                 } => {
                     if !render {
@@ -418,8 +522,21 @@ impl Capture {
                     for stage in [vertex, fragment, tile, object, mesh] {
                         require_stage(stage)?;
                     }
+                    for stage in [
+                        vertex_static,
+                        fragment_static,
+                        tile_static,
+                        object_static,
+                        mesh_static,
+                    ] {
+                        require_static(stage)?;
+                    }
                 }
-                md::PipelineLinkingDesc::DynamicCompute { stage, .. } => {
+                md::PipelineLinkingDesc::DynamicCompute {
+                    stage,
+                    static_linking,
+                    ..
+                } => {
                     if !compute {
                         return Err(Error::Metal(format!(
                             "metal pipeline linking for pipeline {} describes a compute pipeline, but it is not a compute pipeline",
@@ -427,6 +544,7 @@ impl Capture {
                         )));
                     }
                     require_stage(stage)?;
+                    require_static(static_linking)?;
                 }
                 md::PipelineLinkingDesc::DerivedRender {
                     base,
@@ -1678,6 +1796,41 @@ impl Capture {
         }
     }
 
+    fn validate_function_descriptor_chain(
+        &self,
+        id: ObjectId,
+        visiting: &mut Vec<ObjectId>,
+        visited: &mut std::collections::BTreeSet<ObjectId>,
+    ) -> Result<(), Error> {
+        if visited.contains(&id) {
+            return Ok(());
+        }
+        if let Some(position) = visiting.iter().position(|candidate| *candidate == id) {
+            return Err(Error::Metal(format!(
+                "metal function descriptor cycle starts at {} via {}",
+                visiting[position].raw(),
+                id.raw()
+            )));
+        }
+        let Some(descriptor) = self.function_descriptors.get(&id) else {
+            return Ok(());
+        };
+        visiting.push(id);
+        match descriptor {
+            md::FunctionDescriptor::Specialized { base, .. } => {
+                self.validate_function_descriptor_chain(*base, visiting, visited)?;
+            }
+            md::FunctionDescriptor::Stitched { functions, .. } => {
+                for &function in functions {
+                    self.validate_function_descriptor_chain(function, visiting, visited)?;
+                }
+            }
+        }
+        visiting.pop();
+        visited.insert(id);
+        Ok(())
+    }
+
     pub fn frame_indices(&self) -> Vec<u32> {
         self.frames.keys().copied().collect()
     }
@@ -1920,6 +2073,11 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
     let _ = writeln!(out, "functions {}\n", capture.functions.len());
+    let _ = writeln!(
+        out,
+        "functionDescriptors {}\n",
+        capture.function_descriptors.len()
+    );
     let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
@@ -1970,6 +2128,11 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
     let _ = writeln!(out, "functions {}\n", capture.functions.len());
+    let _ = writeln!(
+        out,
+        "functionDescriptors {}\n",
+        capture.function_descriptors.len()
+    );
     let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(

@@ -331,6 +331,11 @@ fn binary_linking_records() -> Vec<md::Record> {
                 tile: None,
                 object: None,
                 mesh: None,
+                vertex_static: None,
+                fragment_static: None,
+                tile_static: None,
+                object_static: None,
+                mesh_static: None,
                 support_vertex_binary_linking: true,
                 support_fragment_binary_linking: false,
                 support_object_binary_linking: false,
@@ -1558,4 +1563,159 @@ fn metal_mesh_and_tile_capture_validates_and_rejects_invalid_bindings() {
         Capture::load(&bad_path, Verification::Complete),
         Err(file::Error::Metal(message)) if message.contains("binds buffer")
     ));
+}
+
+fn linked_function_records() -> Vec<md::Record> {
+    let mut records = records();
+    records.extend([
+        md::Record::Function {
+            id: id(30),
+            function: md::Function {
+                library: id(3),
+                name: "v".to_owned(),
+            },
+        },
+        md::Record::FunctionDescriptor {
+            id: id(30),
+            descriptor: md::FunctionDescriptor::Specialized {
+                base: id(4),
+                name: Some("fast".to_owned()),
+                constants: vec![md::FunctionConstant {
+                    location: md::FunctionConstantLocation::Index(1),
+                    data_type: 6,
+                    data: vec![7; 16],
+                }],
+            },
+        },
+        md::Record::Function {
+            id: id(31),
+            function: md::Function {
+                library: id(3),
+                name: "stitched".to_owned(),
+            },
+        },
+        md::Record::FunctionDescriptor {
+            id: id(31),
+            descriptor: md::FunctionDescriptor::Stitched {
+                functions: vec![id(4), id(30)],
+                graph: md::FunctionGraph {
+                    function_name: "stitched".to_owned(),
+                    nodes: vec![md::FunctionNode {
+                        name: "v".to_owned(),
+                        arguments: vec![md::FunctionNodeArgument::Input(0)],
+                        control_dependencies: Vec::new(),
+                    }],
+                    output_node: Some(0),
+                    attributes: vec![md::FunctionAttribute::AlwaysInline],
+                },
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(5),
+            linking: md::PipelineLinkingDesc::DynamicRender {
+                vertex: None,
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                vertex_static: Some(Box::new(md::StageStaticLinking {
+                    function_descriptors: vec![id(30)],
+                    private_function_descriptors: vec![id(31)],
+                    groups: vec![md::FunctionGroup {
+                        name: "helpers".to_owned(),
+                        functions: vec![id(30), id(31)],
+                    }],
+                })),
+                fragment_static: None,
+                tile_static: None,
+                object_static: None,
+                mesh_static: None,
+                support_vertex_binary_linking: true,
+                support_fragment_binary_linking: false,
+                support_object_binary_linking: false,
+                support_mesh_binary_linking: false,
+                support_binary_linking: false,
+            },
+        },
+    ]);
+    records
+}
+
+#[test]
+fn metal_capture_validates_function_descriptors_and_static_linking() {
+    let dir = TempDir::new("function-descriptors");
+    let path = dir.path().join("linked.lcap");
+    file::write(&path, &linked_function_records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.function_descriptors.len(), 2);
+    let summary = file::summary(&capture);
+    assert!(summary.contains("functionDescriptors 2"), "{summary}");
+    let validation = file::validate_text(&capture);
+    assert!(validation.contains("functionDescriptors 2"), "{validation}");
+
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+
+    let mut bad_constant = linked_function_records();
+    for record in &mut bad_constant {
+        if let md::Record::FunctionDescriptor {
+            descriptor: md::FunctionDescriptor::Specialized { constants, .. },
+            ..
+        } = record
+        {
+            constants[0].data.truncate(8);
+        }
+    }
+    let error = write_and_load("bad-constant.lcap", bad_constant);
+    assert!(error.to_string().contains("expected 16"), "{error}");
+
+    let mut bad_static = linked_function_records();
+    for record in &mut bad_static {
+        if let md::Record::PipelineLinking {
+            linking:
+                md::PipelineLinkingDesc::DynamicRender {
+                    vertex_static: Some(static_linking),
+                    ..
+                },
+            ..
+        } = record
+        {
+            static_linking.function_descriptors = vec![id(99)];
+        }
+    }
+    let error = write_and_load("bad-static.lcap", bad_static);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut bad_output = linked_function_records();
+    for record in &mut bad_output {
+        if let md::Record::FunctionDescriptor {
+            descriptor: md::FunctionDescriptor::Stitched { graph, .. },
+            ..
+        } = record
+        {
+            graph.output_node = Some(9);
+        }
+    }
+    let error = write_and_load("bad-output.lcap", bad_output);
+    assert!(error.to_string().contains("output node"), "{error}");
+
+    let mut cycle = linked_function_records();
+    for record in &mut cycle {
+        if let md::Record::FunctionDescriptor {
+            id: descriptor_id,
+            descriptor: md::FunctionDescriptor::Stitched { functions, .. },
+        } = record
+            && *descriptor_id == id(31)
+        {
+            *functions = vec![id(31)];
+        }
+    }
+    let error = write_and_load("cycle.lcap", cycle);
+    assert!(error.to_string().contains("cycle"), "{error}");
 }
