@@ -7,9 +7,8 @@ use lampas_shader::message::{
 use lampas_shader::reflect::ShaderStage;
 
 use crate::error::Error;
-use crate::instrument::InstrumentedModule;
+use crate::instrument::{InstrumentedModule, ShaderProbe};
 use crate::replay::{Boundary, Options};
-use crate::trace::TraceInstrumentation;
 
 const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
 
@@ -103,7 +102,7 @@ pub fn collect(
         if stage.is_some_and(|requested| requested != module_stage) {
             continue;
         }
-        let code = shader_code(capture, module_id)?;
+        let code = crate::shader_probe::shader_code(capture, module_id)?;
         let Some(instrumented) =
             message::instrument(&code, module_stage, sites.len() as u32, None, capacity).map_err(
                 |error| {
@@ -150,7 +149,7 @@ pub fn collect(
         fill: Some(0),
         prefill: Vec::new(),
     };
-    let trace_instrumentation = TraceInstrumentation {
+    let probe = ShaderProbe {
         pipeline: pipeline_id,
         alternate,
         bind_point,
@@ -174,7 +173,7 @@ pub fn collect(
         variant: None,
         overrides: Default::default(),
     };
-    let bytes = crate::replay::execute_traced(capture, &options, &trace_instrumentation)?;
+    let bytes = crate::replay::execute_probed(capture, &options, &probe)?;
     let (records, truncated) = message::decode_records(&sites, &bytes, capacity)
         .map_err(|error| Error::UnsupportedCapture(format!("shader message decoding: {error}")))?;
     Ok(Messages {
@@ -185,11 +184,4 @@ pub fn collect(
         capacity,
         truncated,
     })
-}
-
-fn shader_code(capture: &Capture, module: ObjectId) -> Result<Vec<u32>, Error> {
-    match capture.objects.get(module).map(|entry| &entry.object) {
-        Some(Object::Shader(shader)) => Ok(shader.code.clone()),
-        _ => Err(Error::MissingObject(module.raw())),
-    }
 }

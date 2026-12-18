@@ -17,6 +17,7 @@ pub use model::query_frame;
 pub use reflection::reflection_text as vulkan_reflection_text;
 pub use reflection::words_of_object as shader_object_words;
 pub use report::{
-    draw_text, instrumentation, instrumentation_text, pipelines_text, submissions_text, usage_text,
+    draw_text, instrumentation, instrumentation_text, pipelines_text, shader_instrumentation_text,
+    submissions_text, usage_text,
 };
 pub use timing::timing_text;

@@ -1550,6 +1550,76 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
 }
 
 #[test]
+fn direct3d11_timing_decodes_captured_query_results() {
+    let dir = TempDir::new("timing");
+    let capture = dir.path().join("capture.lcap");
+    let mut disjoint = 1_000_000_000u64.to_le_bytes().to_vec();
+    disjoint.extend_from_slice(&0u32.to_le_bytes());
+    disjoint.extend_from_slice(&0u32.to_le_bytes());
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Query {
+            id: id(10),
+            desc: md::QueryDesc {
+                query: 3,
+                misc_flags: 0,
+                context_type: 0,
+            },
+            predicate: false,
+        },
+        md::Record::Query {
+            id: id(11),
+            desc: md::QueryDesc {
+                query: 2,
+                misc_flags: 0,
+                context_type: 0,
+            },
+            predicate: false,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                query: id(10),
+                query_type: 3,
+                data: disjoint,
+            },
+        },
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                query: id(11),
+                query_type: 2,
+                data: 250_000_000u64.to_le_bytes().to_vec(),
+            },
+        },
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![md::Command::EndQuery(id(11))],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let timing = run_command(format!("timing {}", quoted(&capture)));
+    assert_eq!(timing.code, 0, "{}", timing.text);
+    for expected in [
+        "timestamp-frequency 1000000000",
+        "event heap query ticks ns",
+        "1 11 0 250000000 250000000",
+        "timestamps 1",
+        "queries 2",
+        "query 10 type 3 counters 2 values 1000000000,0",
+        "query 11 type 2 counters 1 values 250000000",
+    ] {
+        assert!(
+            timing.text.contains(expected),
+            "missing {expected:?} in {}",
+            timing.text
+        );
+    }
+}
+
+#[test]
 fn direct3d11_diff_compares_captures_and_content() {
     let dir = TempDir::new("diff");
     let left = dir.path().join("left.lcap");

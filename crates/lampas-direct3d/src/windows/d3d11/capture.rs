@@ -26,6 +26,7 @@ use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 use super::content;
 use super::msaa;
+use super::query_capture::{self, LiveQuery};
 use super::translate;
 use crate::d3d11::{planar_layout, resource_layout};
 
@@ -322,6 +323,7 @@ struct State {
     keyed_mutex_held: BTreeSet<u32>,
     decoder_buffers: BTreeMap<(u32, i32), (usize, u32)>,
     released_decoder_buffers: BTreeMap<(u32, i32), Vec<u8>>,
+    queries: BTreeMap<u32, LiveQuery>,
     stacks: BTreeMap<CallStack, u32>,
     fault_keys: BTreeSet<(String, i32)>,
 }
@@ -433,6 +435,7 @@ pub(crate) fn attach() -> Result<(), String> {
         keyed_mutex_held: BTreeSet::new(),
         decoder_buffers: BTreeMap::new(),
         released_decoder_buffers: BTreeMap::new(),
+        queries: BTreeMap::new(),
         stacks: BTreeMap::new(),
         fault_keys: BTreeSet::new(),
     };
@@ -654,6 +657,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.keyed_mutex_held.clear();
     guard.decoder_buffers.clear();
     guard.released_decoder_buffers.clear();
+    guard.queries.clear();
 }
 
 fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
@@ -5692,6 +5696,57 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_frame_queries(
+    records: &[md::Record],
+    frame: u32,
+    query_ids: &mut BTreeSet<u32>,
+    resolved_lists: &mut BTreeSet<u32>,
+) {
+    let Some(commands) = records.iter().find_map(|record| match record {
+        md::Record::Commands {
+            frame: candidate,
+            commands,
+        } if *candidate == frame => Some(commands.as_slice()),
+        _ => None,
+    }) else {
+        return;
+    };
+    collect_command_queries(records, commands, query_ids, resolved_lists);
+}
+
+fn collect_command_queries(
+    records: &[md::Record],
+    commands: &[md::Command],
+    query_ids: &mut BTreeSet<u32>,
+    resolved_lists: &mut BTreeSet<u32>,
+) {
+    for command in commands {
+        match command {
+            md::Command::BeginQuery(query) | md::Command::EndQuery(query) => {
+                query_ids.insert(query.raw());
+            }
+            md::Command::ExecuteCommandList { list, .. } => {
+                if !resolved_lists.insert(list.raw()) {
+                    continue;
+                }
+                if let Some(md::Record::CommandList {
+                    list: command_list, ..
+                }) = records.iter().find(
+                    |record| matches!(record, md::Record::CommandList { id, .. } if *id == *list),
+                ) {
+                    collect_command_queries(
+                        records,
+                        &command_list.commands,
+                        query_ids,
+                        resolved_lists,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<PendingWrite>, String> {
     let Some(active) = guard.active.take() else {
         return Ok(None);
@@ -5731,6 +5786,20 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
                 first: 1,
                 stacks: active.command_stacks,
             });
+        }
+    }
+    let mut query_ids = BTreeSet::new();
+    let mut resolved_lists = BTreeSet::new();
+    collect_frame_queries(&guard.records, frame, &mut query_ids, &mut resolved_lists);
+    if !query_ids.is_empty() {
+        let results = query_capture::capture(&device, &context, &guard.queries, &query_ids)
+            .map_err(|message| {
+                format!("Direct3D 11 capture could not read frame {frame} query results: {message}")
+            })?;
+        for result in results {
+            guard
+                .records
+                .push(md::Record::QueryResult { frame, result });
         }
     }
     guard.records.push(md::Record::Present { frame, present });
@@ -7707,13 +7776,31 @@ unsafe extern "system" fn device_create_query(
         misc_flags: raw_desc.MiscFlags,
         context_type: 0,
     };
+    let mut tracked = None;
     let wrapped = unsafe {
-        wrap_recorded_object(raw, Kind::Query, |id| md::Record::Query {
-            id,
-            desc: query,
-            predicate: false,
+        wrap_recorded_object(raw, Kind::Query, |id| {
+            tracked = Some(id.raw());
+            md::Record::Query {
+                id,
+                desc: query,
+                predicate: false,
+            }
         })
     };
+    if let Some(id) = tracked {
+        unsafe { raw_add_ref(raw) };
+        let owned = unsafe { ID3D11Query::from_raw(raw) };
+        let mut guard = state();
+        if !guard.finished {
+            guard.queries.insert(
+                id,
+                LiveQuery {
+                    desc: query,
+                    query: owned,
+                },
+            );
+        }
+    }
     unsafe { *output = wrapped };
     result
 }
@@ -7787,13 +7874,31 @@ unsafe extern "system" fn device_create_query1(
         misc_flags: raw_desc.MiscFlags,
         context_type: raw_desc.ContextType.0 as u32,
     };
+    let mut tracked = None;
     let wrapped = unsafe {
-        wrap_recorded_object(raw, Kind::Query, |id| md::Record::Query {
-            id,
-            desc: query,
-            predicate: false,
+        wrap_recorded_object(raw, Kind::Query, |id| {
+            tracked = Some(id.raw());
+            md::Record::Query {
+                id,
+                desc: query,
+                predicate: false,
+            }
         })
     };
+    if let Some(id) = tracked {
+        unsafe { raw_add_ref(raw) };
+        let owned = unsafe { ID3D11Query::from_raw(raw) };
+        let mut guard = state();
+        if !guard.finished {
+            guard.queries.insert(
+                id,
+                LiveQuery {
+                    desc: query,
+                    query: owned,
+                },
+            );
+        }
+    }
     unsafe { *output = wrapped };
     result
 }

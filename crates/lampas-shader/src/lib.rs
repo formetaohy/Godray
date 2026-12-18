@@ -22,6 +22,7 @@ pub mod tesout;
 
 pub mod reflect;
 pub mod rewrite;
+pub mod spirv_counts;
 pub mod trace;
 pub mod vsout;
 

@@ -621,6 +621,33 @@ pub(crate) fn submissions_text(submissions: &[SubmissionInfo]) -> String {
     out
 }
 
+pub(crate) fn shader_counters_text(
+    out: &mut String,
+    layout: &lampas_shader::counts::Plan,
+    counters: &lampas_shader::counts::Counters,
+) {
+    for block in &layout.blocks {
+        let _ = writeln!(
+            out,
+            "block index={} count={} firstInstruction={} instructions={}",
+            block.index,
+            counters.blocks[block.index as usize],
+            block.first_instruction,
+            block.instruction_count
+        );
+    }
+    for instruction in &layout.instructions {
+        let _ = writeln!(
+            out,
+            "instruction index={} block={} count={} text={}",
+            instruction.index,
+            instruction.block,
+            counters.instructions[instruction.index as usize],
+            crate::adapter::format::quote(&instruction.text)
+        );
+    }
+}
+
 pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
     let Some(timing) = timing else {
         return "timing 0\n".to_owned();

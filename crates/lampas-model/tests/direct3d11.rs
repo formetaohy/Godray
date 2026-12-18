@@ -1046,6 +1046,14 @@ fn direct3d11_records_round_trip_every_variant() {
         },
         predicate: true,
     });
+    round_trip(md::Record::QueryResult {
+        frame: 1,
+        result: md::QueryResult {
+            query: id(30),
+            query_type: 2,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        },
+    });
     round_trip(md::Record::Counter {
         id: id(33),
         desc: md::CounterDesc {

@@ -418,14 +418,14 @@ pub fn execute_instrumented(
     ))
 }
 
-pub(crate) fn execute_traced(
+pub(crate) fn execute_probed(
     capture: &Capture,
     options: &Options,
-    instrumentation: &crate::trace::TraceInstrumentation,
+    probe: &crate::instrument::ShaderProbe,
 ) -> Result<Vec<u8>, Error> {
-    let (_, _, bytes) = execute_core(capture, options, Some(Probe::Trace(instrumentation)))?;
+    let (_, _, bytes) = execute_core(capture, options, Some(Probe::Shader(probe)))?;
     bytes.ok_or(Error::UnsupportedCapture(
-        "shader trace replay produced no output".to_owned(),
+        "shader probe replay produced no output".to_owned(),
     ))
 }
 
@@ -435,14 +435,14 @@ enum Probe<'a> {
         &'a crate::instrument::Instrumentation,
         Option<&'a crate::mesh::MeshPatch>,
     ),
-    Trace(&'a crate::trace::TraceInstrumentation),
+    Shader(&'a crate::instrument::ShaderProbe),
 }
 
 impl<'a> Probe<'a> {
     const fn instrumentation(self) -> &'a crate::instrument::Instrumentation {
         match self {
             Self::Mesh(instrumentation, _) => instrumentation,
-            Self::Trace(trace) => &trace.instrumentation,
+            Self::Shader(probe) => &probe.instrumentation,
         }
     }
 }
@@ -752,7 +752,7 @@ fn execute_core_with(
         host_joined: BTreeSet::new(),
         cross_joined: BTreeSet::new(),
         cross_signals: BTreeMap::new(),
-        trace_window: None,
+        shader_window: None,
         trace_sbt: None,
         temporary_buffers: Vec::new(),
         edits: BTreeMap::new(),
@@ -777,16 +777,16 @@ fn execute_core_with(
                 capture,
                 instrumentation,
             )?;
-            if let Probe::Trace(trace) = probe {
-                replayer.trace_window = Some(TraceWindow {
-                    original: trace.pipeline,
-                    alternate: trace.alternate,
-                    bind_point: trace.bind_point,
-                    start: trace.start,
-                    end: trace.end,
+            if let Probe::Shader(probe) = probe {
+                replayer.shader_window = Some(ShaderWindow {
+                    original: probe.pipeline,
+                    alternate: probe.alternate,
+                    bind_point: probe.bind_point,
+                    start: probe.start,
+                    end: probe.end,
                     active: false,
                 });
-                replayer.prepare_trace_sbt(capture, trace)?;
+                replayer.prepare_shader_sbt(capture, probe)?;
             }
             (Some(instrumentation), Some(state))
         }
@@ -1020,7 +1020,7 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TraceWindow {
+struct ShaderWindow {
     original: ObjectId,
     alternate: ObjectId,
     bind_point: u32,
@@ -1109,7 +1109,7 @@ struct Replayer {
     descriptor_sequence: u64,
     remaining: Option<Remaining>,
     variant: Option<VariantWindow>,
-    trace_window: Option<TraceWindow>,
+    shader_window: Option<ShaderWindow>,
     truncated: bool,
     patcher: crate::patch::Patcher,
     active_attachments: BTreeSet<ObjectId>,
@@ -1433,33 +1433,33 @@ impl Replayer {
         Ok(())
     }
 
-    fn prepare_trace_sbt(
+    fn prepare_shader_sbt(
         &mut self,
         capture: &Capture,
-        trace: &crate::trace::TraceInstrumentation,
+        probe: &crate::instrument::ShaderProbe,
     ) -> Result<(), Error> {
-        if trace.bind_point != RAY_TRACING_BIND_POINT {
+        if probe.bind_point != RAY_TRACING_BIND_POINT {
             return Ok(());
         }
         let Some(Object::RayTracingPipeline(pipeline)) = capture
             .objects
-            .get(trace.pipeline)
+            .get(probe.pipeline)
             .map(|entry| &entry.object)
         else {
-            return Err(Error::MissingObject(trace.pipeline.raw()));
+            return Err(Error::MissingObject(probe.pipeline.raw()));
         };
         let original = self
             .scene
             .ray_tracing_handles
-            .get(&trace.pipeline)
+            .get(&probe.pipeline)
             .cloned()
-            .ok_or(Error::MissingShaderGroupHandles(trace.pipeline))?;
+            .ok_or(Error::MissingShaderGroupHandles(probe.pipeline))?;
         let alternate = self
             .scene
             .ray_tracing_handles
-            .get(&trace.alternate)
+            .get(&probe.alternate)
             .cloned()
-            .ok_or(Error::MissingShaderGroupHandles(trace.alternate))?;
+            .ok_or(Error::MissingShaderGroupHandles(probe.alternate))?;
         let expected = pipeline.groups.len() * original.handle_size;
         if pipeline.groups.is_empty()
             || original.handle_size == 0
@@ -1469,9 +1469,9 @@ impl Replayer {
             || alternate.captured.len() != expected
             || alternate.replay.len() != expected
         {
-            return Err(Error::MissingShaderGroupHandles(trace.pipeline));
+            return Err(Error::MissingShaderGroupHandles(probe.pipeline));
         }
-        let target = trace_command_target(capture, trace.command)?;
+        let target = trace_command_target(capture, probe.command)?;
         let mut regions = [empty_sbt_region(); 4];
         for (index, region) in target.regions.iter().enumerate() {
             if region.buffer.is_none() || region.size == 0 {
@@ -1516,7 +1516,7 @@ impl Replayer {
         let indirect2 = if let Some(dispatch) = target.indirect2 {
             let declaration = capture
                 .indirect2_layouts
-                .get(&trace.command)
+                .get(&probe.command)
                 .ok_or_else(|| {
                     Error::UnsupportedCapture(
                         "the traced indirect ray dispatch carries no captured shader binding table declaration"
@@ -1599,7 +1599,7 @@ impl Replayer {
         callable: &SbtRegion,
     ) -> Result<[vk::StridedDeviceAddressRegionKHR; 4], Error> {
         if self
-            .trace_window
+            .shader_window
             .as_ref()
             .is_some_and(|window| window.active)
             && let Some(sbt) = &self.trace_sbt
@@ -1619,7 +1619,7 @@ impl Replayer {
         dispatch: lampas_model::vulkan::BufferSlice,
     ) -> Result<vk::DeviceAddress, Error> {
         if self
-            .trace_window
+            .shader_window
             .as_ref()
             .is_some_and(|window| window.active)
             && let Some(sbt) = &self.trace_sbt
@@ -2809,8 +2809,12 @@ impl Replayer {
         Ok(Some(handle))
     }
 
-    fn apply_trace_window(&mut self, buffer: vk::CommandBuffer, ordinal: u32) -> Result<(), Error> {
-        let Some(window) = self.trace_window else {
+    fn apply_shader_window(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        ordinal: u32,
+    ) -> Result<(), Error> {
+        let Some(window) = self.shader_window else {
             return Ok(());
         };
         if ordinal != window.start || window.active {
@@ -2849,7 +2853,7 @@ impl Replayer {
                 handle,
             )
         };
-        if let Some(window) = self.trace_window.as_mut() {
+        if let Some(window) = self.shader_window.as_mut() {
             window.active = true;
         }
         Ok(())
@@ -2867,7 +2871,7 @@ impl Replayer {
         ordinal: u32,
     ) -> Result<(), Error> {
         self.apply_variant(capture, buffer, ordinal)?;
-        self.apply_trace_window(buffer, ordinal)?;
+        self.apply_shader_window(buffer, ordinal)?;
         if self.suspended.is_some()
             && !matches!(
                 command,
@@ -2986,7 +2990,7 @@ impl Replayer {
                 pipeline,
             } => {
                 let trace_handle = self
-                    .trace_window
+                    .shader_window
                     .filter(|window| {
                         window.original == *pipeline
                             && window.bind_point == *bind_point
@@ -2995,7 +2999,7 @@ impl Replayer {
                     })
                     .map(|window| window.alternate);
                 let handle = if let Some(alternate) = trace_handle {
-                    if let Some(window) = self.trace_window.as_mut() {
+                    if let Some(window) = self.shader_window.as_mut() {
                         window.active = true;
                     }
                     match *bind_point {

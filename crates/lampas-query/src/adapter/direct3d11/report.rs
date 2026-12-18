@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame, IndexStream,
-    PipelineInfo, PixelInfo, ResourceAccess, ResourceInfo, SubmissionInfo, VertexStream,
+    PipelineInfo, PixelInfo, QueryValues, ResourceAccess, ResourceInfo, SubmissionInfo,
+    TimestampSample, TimingInfo, VertexStream,
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11::Capture;
@@ -1524,8 +1525,85 @@ pub fn submissions_text(capture: &Capture, frame: u32) -> String {
     crate::adapter::query_report::submissions_text(&submissions(capture, frame))
 }
 
-pub fn timing_text() -> String {
-    crate::adapter::query_report::timing_text(None)
+pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
+    let entry = capture.frames.get(&frame)?;
+    if entry.query_results.is_empty() {
+        return None;
+    }
+    let frequency = entry.query_results.values().find_map(|result| {
+        if result.query_type != 3 || result.data.len() < 16 {
+            return None;
+        }
+        let frequency = u64::from_le_bytes(
+            result.data[0..8]
+                .try_into()
+                .expect("timestamp disjoint frequency bytes"),
+        );
+        let disjoint = u32::from_le_bytes(
+            result.data[8..12]
+                .try_into()
+                .expect("timestamp disjoint flag bytes"),
+        ) != 0;
+        (frequency != 0 && !disjoint).then_some(frequency)
+    });
+    let mut samples = Vec::new();
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event = index as u32 + 1;
+        let md::Command::EndQuery(query) = command else {
+            continue;
+        };
+        let Some(result) = entry.query_results.get(query) else {
+            continue;
+        };
+        if result.query_type != 2 || result.data.len() < 8 {
+            continue;
+        }
+        let ticks =
+            u64::from_le_bytes(result.data[0..8].try_into().expect("timestamp query bytes"));
+        let nanoseconds = frequency
+            .filter(|value| *value != 0)
+            .map_or(0.0, |frequency| {
+                ticks as f64 * 1_000_000_000.0 / frequency as f64
+            });
+        samples.push(TimestampSample {
+            event,
+            heap: *query,
+            query: 0,
+            ticks,
+            nanoseconds,
+        });
+    }
+    let queries = entry
+        .query_results
+        .values()
+        .map(|result| {
+            let values = result
+                .data
+                .chunks(8)
+                .map(|chunk| {
+                    let mut bytes = [0u8; 8];
+                    bytes[..chunk.len()].copy_from_slice(chunk);
+                    u64::from_le_bytes(bytes)
+                })
+                .collect::<Vec<_>>();
+            QueryValues {
+                heap: result.query,
+                query_type: result.query_type,
+                counters: values.len() as u32,
+                values,
+            }
+        })
+        .collect();
+    Some(TimingInfo {
+        timestamp_frequency: frequency.unwrap_or(0),
+        samples,
+        queries,
+        ..TimingInfo::default()
+    })
+}
+
+pub fn timing_text(capture: &Capture, frame: u32) -> String {
+    crate::adapter::query_report::timing_text(timing(capture, frame).as_ref())
 }
 
 fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuProfile {

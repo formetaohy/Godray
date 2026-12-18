@@ -22,6 +22,7 @@ pub struct Resource {
 pub struct Frame {
     pub commands: Vec<md::Command>,
     pub present: Option<Present>,
+    pub query_results: BTreeMap<ObjectId, md::QueryResult>,
     pub event_stacks: BTreeMap<u32, u32>,
     pub begun: bool,
     pub ended: bool,
@@ -199,6 +200,21 @@ impl Capture {
                         return Err(Error::DuplicateObject {
                             kind: "query",
                             id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::QueryResult { frame, result } => {
+                    if !capture.queries.contains_key(&result.query) {
+                        return Err(Error::MissingObject {
+                            kind: "query",
+                            id: result.query.raw(),
+                        });
+                    }
+                    let entry = capture.frames.entry(frame).or_default();
+                    if entry.query_results.insert(result.query, result).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "query result",
+                            id: frame,
                         });
                     }
                 }
@@ -643,7 +659,9 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
         let spool = match record {
             md::Record::Content { .. } => &mut contents,
             md::Record::Commands { .. } | md::Record::Present { .. } => &mut recordings,
-            md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
+            md::Record::FrameBegin(_)
+            | md::Record::FrameEnd(_)
+            | md::Record::QueryResult { .. } => &mut frames,
             _ => &mut objects,
         };
         spool.push(record.chunk_id(), record.category(), &payload)?;

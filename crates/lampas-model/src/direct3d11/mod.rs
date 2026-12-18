@@ -61,6 +61,31 @@ impl QueryDesc {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryResult {
+    pub query: ObjectId,
+    pub query_type: u32,
+    pub data: Vec<u8>,
+}
+
+impl QueryResult {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.query.raw());
+        writer.u32(self.query_type);
+        writer.count(self.data.len())?;
+        writer.bytes(&self.data);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            query: ObjectId::from_raw(reader.u32()?),
+            query_type: reader.u32()?,
+            data: reader.bytes()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandList {
     pub origin: u32,
@@ -279,6 +304,10 @@ pub enum Record {
         desc: QueryDesc,
         predicate: bool,
     },
+    QueryResult {
+        frame: u32,
+        result: QueryResult,
+    },
     Counter {
         id: ObjectId,
         desc: CounterDesc,
@@ -361,6 +390,7 @@ impl Record {
             Self::ClassLinkage { .. } => ids::D3D11_CLASS_LINKAGE,
             Self::ClassInstance { .. } => ids::D3D11_CLASS_INSTANCE,
             Self::Query { .. } => ids::D3D11_QUERY,
+            Self::QueryResult { .. } => ids::D3D11_QUERY_RESULT,
             Self::Counter { .. } => ids::D3D11_COUNTER,
             Self::ContextState { .. } => ids::D3D11_CONTEXT_STATE,
             Self::Fence { .. } => ids::D3D11_FENCE,
@@ -442,6 +472,10 @@ impl Record {
                 writer.u32(id.raw());
                 desc.encode(&mut writer);
                 writer.bool(*predicate);
+            }
+            Self::QueryResult { frame, result } => {
+                writer.u32(*frame);
+                result.encode(&mut writer)?;
             }
             Self::Counter { id, desc } => {
                 writer.u32(id.raw());
@@ -574,6 +608,11 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 desc: QueryDesc::decode(&mut reader)?,
                 predicate: reader.bool()?,
+            }
+        } else if id == ids::D3D11_QUERY_RESULT {
+            Self::QueryResult {
+                frame: reader.u32()?,
+                result: QueryResult::decode(&mut reader)?,
             }
         } else if id == ids::D3D11_COUNTER {
             Self::Counter {

@@ -4,6 +4,7 @@ mod instrumentation;
 pub mod mesh;
 mod msaa;
 mod query;
+mod query_capture;
 mod replay;
 mod shader;
 mod snapshot;

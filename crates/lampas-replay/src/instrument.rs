@@ -28,6 +28,16 @@ pub struct Instrumentation {
     pub prefill: Vec<(u64, Vec<u8>)>,
 }
 
+pub struct ShaderProbe {
+    pub pipeline: ObjectId,
+    pub alternate: ObjectId,
+    pub bind_point: u32,
+    pub start: u32,
+    pub end: u32,
+    pub command: (u32, u32),
+    pub instrumentation: Instrumentation,
+}
+
 pub(crate) struct Output {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,

@@ -161,6 +161,7 @@ pub mod ids {
     pub const D3D11_BLOCKER: ChunkId = chunk_id(b"D1DB");
     pub const D3D11_WARNING: ChunkId = chunk_id(b"D1DW");
     pub const D3D11_QUERY: ChunkId = chunk_id(b"D1QR");
+    pub const D3D11_QUERY_RESULT: ChunkId = chunk_id(b"D1QV");
     pub const D3D11_COMMAND_LIST: ChunkId = chunk_id(b"D1CL");
     pub const D3D11_COUNTER: ChunkId = chunk_id(b"D1CT");
     pub const D3D11_CONTEXT_STATE: ChunkId = chunk_id(b"D1CS");
@@ -195,7 +196,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 152] = [
+    pub const KNOWN: [ChunkId; 153] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -315,6 +316,7 @@ pub mod ids {
         D3D11_BLOCKER,
         D3D11_WARNING,
         D3D11_QUERY,
+        D3D11_QUERY_RESULT,
         D3D11_COMMAND_LIST,
         D3D11_COUNTER,
         D3D11_CONTEXT_STATE,

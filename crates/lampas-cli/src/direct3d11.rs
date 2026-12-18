@@ -750,8 +750,10 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 return Ok(None);
             }
             let data = d3d11::Capture::load(capture, Verification::Complete)?;
-            let _ = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d11::timing_text()))
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::direct3d11::timing_text(
+                &data, index,
+            )))
         }
         Command::Acceleration { capture, .. } => {
             if !is_direct3d11(capture)? {

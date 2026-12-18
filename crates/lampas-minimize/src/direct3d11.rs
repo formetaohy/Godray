@@ -274,6 +274,9 @@ impl Plan for Direct3D11Plan {
                     {
                         return Ok(None);
                     }
+                    md::Record::QueryResult { frame, .. } if *frame != self.frame => {
+                        return Ok(None);
+                    }
                     _ => {}
                 }
                 let payload = record.encode()?;
