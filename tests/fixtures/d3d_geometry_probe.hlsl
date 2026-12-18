@@ -71,3 +71,45 @@ void gs_main(triangle VOut input[3], inout TriangleStream<VOut> stream) {
 float4 ps_main(VOut input) : SV_Target {
     return input.color;
 }
+
+struct AutoIn {
+    float4 pos : SV_Position;
+    float4 color : COLOR0;
+};
+
+struct AutoOut {
+    float4 pos : POSITION;
+    float4 color : COLOR0;
+};
+
+AutoIn auto_vs_main(uint vertex : SV_VertexID) {
+    AutoIn o;
+    float v = float(vertex);
+    o.pos = float4(v * 0.25 + 0.0625, v * -0.5 + 0.03125, v * 0.125, 1.0);
+    o.color = float4(v * 0.1 + 0.5, 0.125, v * 0.05, 1.0);
+    return o;
+}
+
+[maxvertexcount(3)]
+void auto_gs_main(triangle AutoIn input[3], inout TriangleStream<AutoOut> stream) {
+    for (uint i = 0; i < 3; ++i) {
+        AutoOut o;
+        o.pos = input[i].pos + float4(0.0078125, 0.0, 0.25, 0.0);
+        o.color = input[i].color;
+        stream.Append(o);
+    }
+    stream.RestartStrip();
+}
+
+AutoOut auto_draw_vs_main(AutoOut input, uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    AutoOut o;
+    float v = float(vertex);
+    float i = float(instance);
+    o.pos = input.pos + float4(v * 0.125 + i * 0.0625, v * -0.25 + i * 0.125, v * 0.0625 + i * 0.25, 0.0);
+    o.color = input.color + float4(v * 0.01, i * 0.02, 0.125, 0.0);
+    return o;
+}
+
+float4 auto_ps_main(AutoOut input) : SV_Target {
+    return input.color;
+}

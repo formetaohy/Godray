@@ -296,7 +296,10 @@ fn sample_commands() -> Vec<md::Command> {
         md::Command::GenerateMips(id(7)),
         md::Command::ClearState,
         md::Command::Flush,
-        md::Command::SwapDeviceContextState { state: id(41) },
+        md::Command::SwapDeviceContextState {
+            state: id(41),
+            previous: Some(id(42)),
+        },
         md::Command::SignalFence {
             fence: id(42),
             value: 7,

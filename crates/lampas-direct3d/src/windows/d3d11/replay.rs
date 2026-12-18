@@ -4883,7 +4883,7 @@ impl Scene {
                 }
                 md::Command::ClearState => unsafe { (vtable.ClearState)(context_raw) },
                 md::Command::Flush => unsafe { (vtable.Flush)(context_raw) },
-                md::Command::SwapDeviceContextState { state } => {
+                md::Command::SwapDeviceContextState { state, .. } => {
                     let state_raw = self.context_state_raw(*state)?;
                     let context1 = context.cast::<ID3D11DeviceContext1>().map_err(|error| {
                         windows_error(format!(
@@ -5371,7 +5371,7 @@ fn apply_probe_state(
                 None => state.so_slot0 = None,
             }
         }
-        md::Command::ClearState => {
+        md::Command::ClearState | md::Command::SwapDeviceContextState { .. } => {
             state.gs = None;
             state.so_slot0 = None;
         }
@@ -5582,13 +5582,12 @@ fn probe_stream_output_vertices(
     Ok(state.filled_vertices)
 }
 
-pub fn read_stream_output_vertices(
+pub fn stream_output_vertices(
     capture: &Capture,
     frame: u32,
-    event: u32,
     validate: bool,
+    commands: &[md::Command],
 ) -> Result<BTreeMap<ObjectId, u64>, Error> {
-    let frame_entry = capture.check_replayable(frame)?;
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
@@ -5611,20 +5610,24 @@ pub fn read_stream_output_vertices(
         windows_error("Direct3D 11 stream output statistics query creation returned no query")
     })?;
     let context = scene.context.clone();
-    let limit = usize::try_from(event.saturating_sub(1))
-        .unwrap_or(usize::MAX)
-        .min(frame_entry.commands.len());
-    let vertices = probe_stream_output_vertices(
-        &mut scene,
-        capture,
-        &context,
-        &query,
-        &frame_entry.commands[..limit],
-    )?;
+    let vertices = probe_stream_output_vertices(&mut scene, capture, &context, &query, commands)?;
     let context_raw = Interface::as_raw(&context);
     let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
     unsafe { (vtable.Flush)(context_raw) };
     Ok(vertices)
+}
+
+pub fn read_stream_output_vertices(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+) -> Result<BTreeMap<ObjectId, u64>, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let limit = usize::try_from(event.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(frame_entry.commands.len());
+    stream_output_vertices(capture, frame, validate, &frame_entry.commands[..limit])
 }
 
 fn read_scene_contents(

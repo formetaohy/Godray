@@ -633,6 +633,8 @@ struct D3d11ConstantBuffer {
 
 #[derive(Clone)]
 struct D3d11DrawState {
+    context_state: Option<ObjectId>,
+    saved_states: BTreeMap<Option<ObjectId>, D3d11DrawState>,
     input_layout: Option<ObjectId>,
     vertex_buffers: BTreeMap<u32, md::VertexBufferSlot>,
     index_buffer: Option<Option<ObjectId>>,
@@ -660,6 +662,8 @@ struct D3d11DrawState {
 impl Default for D3d11DrawState {
     fn default() -> Self {
         Self {
+            context_state: None,
+            saved_states: BTreeMap::new(),
             input_layout: None,
             vertex_buffers: BTreeMap::new(),
             index_buffer: None,
@@ -683,6 +687,42 @@ impl Default for D3d11DrawState {
             viewports: Vec::new(),
             scissors: Vec::new(),
         }
+    }
+}
+
+impl D3d11DrawState {
+    fn snapshot(&self) -> Self {
+        let mut copy = self.clone();
+        copy.saved_states = BTreeMap::new();
+        copy.context_state = None;
+        copy
+    }
+
+    fn clear_pipeline(&mut self) {
+        let saved = std::mem::take(&mut self.saved_states);
+        let active = self.context_state;
+        *self = Self::default();
+        self.context_state = active;
+        self.saved_states = saved;
+    }
+
+    fn swap_context_state(&mut self, target: ObjectId, previous: Option<ObjectId>) {
+        let old = self.snapshot();
+        if let Some(previous) = previous {
+            self.saved_states.insert(Some(previous), old.clone());
+        }
+        if let Some(active) = self.context_state {
+            self.saved_states.insert(Some(active), old);
+        }
+        let restored = self
+            .saved_states
+            .get(&Some(target))
+            .cloned()
+            .unwrap_or_default();
+        let saved = std::mem::take(&mut self.saved_states);
+        *self = restored;
+        self.context_state = Some(target);
+        self.saved_states = saved;
     }
 }
 
@@ -916,7 +956,13 @@ fn apply_state_command(
         md::Command::SetRasterizerState(rasterizer) => state.rasterizer_state = *rasterizer,
         md::Command::SetViewports(viewports) => state.viewports = viewports.clone(),
         md::Command::SetScissorRects(rects) => state.scissors = rects.clone(),
-        md::Command::ClearState => *state = D3d11DrawState::default(),
+        md::Command::ClearState => state.clear_pipeline(),
+        md::Command::SwapDeviceContextState {
+            state: target,
+            previous,
+        } => {
+            state.swap_context_state(*target, *previous);
+        }
         md::Command::ExecuteCommandList {
             list,
             restore_state,
@@ -958,6 +1004,23 @@ fn d3d11_state(
         apply_state_command(capture, &mut state, command, 0);
     }
     Ok((state, commands[event as usize - 1]))
+}
+
+fn guid_text(bytes: [u8; 16]) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u16::from_le_bytes([bytes[4], bytes[5]]),
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
 }
 
 fn view_label(capture: &Capture, view: ObjectId) -> (String, Option<ObjectId>) {
@@ -1392,6 +1455,26 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         report.depth = Some(AttachmentReport { label, resource });
     }
     report.topology = state.topology;
+    if let Some(context_state) = state.context_state
+        && let Some(desc) = capture.context_states.get(&context_state)
+    {
+        let emulated = desc
+            .emulated_interface
+            .map_or_else(|| "none".to_owned(), guid_text);
+        let levels = desc
+            .feature_levels
+            .iter()
+            .map(|level| format!("{level:#x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        report.facts.push(format!(
+            "context-state {} chosen-feature-level {:#x} flags {:#x} sdk {} emulated {emulated} feature-levels {levels}",
+            context_state.raw(),
+            desc.chosen_feature_level,
+            desc.flags,
+            desc.sdk_version
+        ));
+    }
     report.viewports = state.viewports.len();
     report.scissors = state.scissors.len();
     report.stencil_ref = state.stencil_ref;
@@ -1773,8 +1856,7 @@ fn command_draw(
     command: &md::Command,
     state: &D3d11DrawState,
     buffers: &mut EventBuffers<'_>,
-    stream_vertices: &mut Option<BTreeMap<ObjectId, u64>>,
-    inside_list: bool,
+    prefix: &[md::Command],
 ) -> Result<GeometryDraw, Error> {
     let (indexed, indirect, parameters) = match command {
         md::Command::Draw { .. }
@@ -1817,17 +1899,6 @@ fn command_draw(
             )
         }
         md::Command::DrawAuto => {
-            if inside_list {
-                return Err(d3d_error(format!(
-                    "Direct3D 11 geometry cannot decode draw-auto inside a command list at event {event}"
-                )));
-            }
-            if stream_vertices.is_none() {
-                let loaded = lampas_direct3d::windows::read_stream_output_vertices_d3d11(
-                    capture, frame, event, false,
-                )?;
-                *stream_vertices = Some(loaded);
-            }
             let target = state
                 .vertex_buffers
                 .get(&0)
@@ -1837,10 +1908,10 @@ fn command_draw(
                         "Direct3D 11 event {event} draw-auto has no vertex buffer bound at slot 0"
                     ))
                 })?;
-            let count = stream_vertices
-                .as_ref()
-                .and_then(|vertices| vertices.get(&target).copied())
-                .unwrap_or(0);
+            let vertices = lampas_direct3d::windows::stream_output_vertices_d3d11(
+                capture, frame, false, prefix,
+            )?;
+            let count = vertices.get(&target).copied().unwrap_or(0);
             let count = u32::try_from(count)
                 .map_err(|_| d3d_error("Direct3D 11 draw-auto vertex count overflow"))?;
             (
@@ -1872,7 +1943,7 @@ fn collect_command_list_draws(
     list_id: ObjectId,
     state: &mut D3d11DrawState,
     buffers: &mut EventBuffers<'_>,
-    stream_vertices: &mut Option<BTreeMap<ObjectId, u64>>,
+    prefix: &mut Vec<md::Command>,
     depth: u32,
     out: &mut Vec<GeometryDraw>,
 ) -> Result<(), Error> {
@@ -1894,6 +1965,7 @@ fn collect_command_list_draws(
                 restore_state,
             } => {
                 let mut inner = state.clone();
+                let mut inner_prefix = prefix.clone();
                 collect_command_list_draws(
                     capture,
                     frame,
@@ -1901,27 +1973,25 @@ fn collect_command_list_draws(
                     *list,
                     &mut inner,
                     buffers,
-                    stream_vertices,
+                    &mut inner_prefix,
                     depth + 1,
                     out,
                 )?;
                 if !*restore_state {
                     *state = inner;
                 }
+                prefix.push(command.clone());
             }
             _ if geometry_draw_command(command) => {
                 out.push(command_draw(
-                    capture,
-                    frame,
-                    event,
-                    command,
-                    state,
-                    buffers,
-                    stream_vertices,
-                    true,
+                    capture, frame, event, command, state, buffers, prefix,
                 )?);
+                prefix.push(command.clone());
             }
-            _ => apply_state_command(capture, state, command, depth + 1),
+            _ => {
+                apply_state_command(capture, state, command, depth + 1);
+                prefix.push(command.clone());
+            }
         }
     }
     Ok(())
@@ -1934,11 +2004,16 @@ fn geometry_input(
     buffers: &mut EventBuffers<'_>,
 ) -> Result<crate::geometry::Input, Error> {
     let (state, command) = d3d11_state(capture, frame, event)?;
-    let mut stream_vertices = None;
+    let frame_commands: Vec<md::Command> = capture
+        .frames
+        .get(&frame)
+        .map(|entry| entry.commands[..event as usize - 1].to_vec())
+        .unwrap_or_default();
     let mut draws = Vec::new();
     match command {
         md::Command::ExecuteCommandList { list, .. } => {
             let mut state = state.clone();
+            let mut prefix = frame_commands;
             collect_command_list_draws(
                 capture,
                 frame,
@@ -1946,7 +2021,7 @@ fn geometry_input(
                 *list,
                 &mut state,
                 buffers,
-                &mut stream_vertices,
+                &mut prefix,
                 0,
                 &mut draws,
             )?;
@@ -1962,8 +2037,7 @@ fn geometry_input(
                 command,
                 &state,
                 buffers,
-                &mut stream_vertices,
-                false,
+                &frame_commands,
             )?);
         }
         _ => return Err(d3d_error(format!("event {event} is not a draw"))),

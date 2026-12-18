@@ -6,7 +6,7 @@ use lampas_shader::dxbc::signature::{StreamOutputLayout, stream_output_layout};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::core::{Interface, PCSTR};
 
-use super::replay::{Scene, SceneHullMirror, execute_frame, windows_error};
+use super::replay::{Scene, SceneHullMirror, execute_frame, stream_output_vertices, windows_error};
 use crate::d3d11::Capture;
 use crate::file::Error;
 
@@ -59,6 +59,7 @@ struct ScanState {
     index_buffer: Option<ObjectId>,
     index_format: u32,
     index_offset: u32,
+    vertex_buffer0: Option<ObjectId>,
     instanced: bool,
 }
 
@@ -82,6 +83,17 @@ fn scan_state(capture: &Capture, state: &mut ScanState, command: &md::Command, d
             }
         }
         md::Command::SetPrimitiveTopology(topology) => state.topology = Some(*topology),
+        md::Command::SetVertexBuffers { start_slot, slots } => {
+            if *start_slot == 0 {
+                state.vertex_buffer0 = if slots.is_empty() {
+                    None
+                } else {
+                    slots
+                        .first()
+                        .and_then(|slot| slot.map(|slot| slot.resource))
+                };
+            }
+        }
         md::Command::SetIndexBuffer {
             resource,
             format,
@@ -110,32 +122,6 @@ fn scan_state(capture: &Capture, state: &mut ScanState, command: &md::Command, d
         }
         _ => {}
     }
-}
-
-fn resolve_draw_state(
-    capture: &Capture,
-    state: &ScanState,
-    command: &md::Command,
-    depth: u32,
-) -> Result<ScanState, Error> {
-    let mut resolved = state.clone();
-    if let md::Command::ExecuteCommandList { list, .. } = command {
-        if depth >= 8 {
-            return Err(windows_error(
-                "Direct3D 11 command list nesting exceeds 8 levels",
-            ));
-        }
-        let definition = capture.command_lists.get(list).ok_or_else(|| {
-            windows_error(format!(
-                "Direct3D 11 command list {} is missing in capture",
-                list.raw()
-            ))
-        })?;
-        for inner in &definition.commands {
-            scan_state(capture, &mut resolved, inner, depth + 1);
-        }
-    }
-    Ok(resolved)
 }
 
 fn draw_vertices(command: &md::Command) -> Option<(u32, u32)> {
@@ -965,31 +951,62 @@ fn capture_hull_cage(
     })
 }
 
-pub fn capture_mesh(
+struct DrawPlan {
+    prefix: Vec<md::Command>,
+    target: md::Command,
+}
+
+fn expand_command_list(
+    capture: &Capture,
+    list_id: ObjectId,
+    mut prefix: Vec<md::Command>,
+    plans: &mut Vec<DrawPlan>,
+    depth: u32,
+) -> Result<(), Error> {
+    if depth >= 8 {
+        return Err(windows_error(
+            "Direct3D 11 command list nesting exceeds 8 levels",
+        ));
+    }
+    let definition = capture.command_lists.get(&list_id).ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 11 command list {} is missing in capture",
+            list_id.raw()
+        ))
+    })?;
+    for command in &definition.commands {
+        match command {
+            md::Command::ExecuteCommandList { list, .. } => {
+                expand_command_list(capture, *list, prefix.clone(), plans, depth + 1)?;
+                prefix.push(command.clone());
+            }
+            _ if is_mesh_draw(command) => {
+                plans.push(DrawPlan {
+                    prefix: prefix.clone(),
+                    target: command.clone(),
+                });
+                prefix.push(command.clone());
+            }
+            _ => prefix.push(command.clone()),
+        }
+    }
+    Ok(())
+}
+
+fn capture_draw_mesh(
     capture: &Capture,
     frame: u32,
     event: u32,
     validate: bool,
     cage: bool,
+    prefix: &[md::Command],
+    target: &md::Command,
 ) -> Result<MeshCapture, Error> {
-    let frame_entry = capture.check_replayable(frame)?;
-    if event == 0 || event as usize > frame_entry.commands.len() {
-        return Err(windows_error(format!(
-            "Direct3D 11 frame {frame} has no event {event}"
-        )));
-    }
-    let commands = &frame_entry.commands;
-    let target = &commands[event as usize - 1];
-    if !is_mesh_draw(target) {
-        return Err(windows_error(format!(
-            "Direct3D 11 event {event} is not a draw"
-        )));
-    }
     let mut scan = ScanState::default();
-    for command in commands.iter().take(event as usize - 1) {
+    for command in prefix {
         scan_state(capture, &mut scan, command, 0);
     }
-    let state = resolve_draw_state(capture, &scan, target, 0)?;
+    let state = scan;
     if state.instanced {
         return Err(windows_error(
             "Direct3D 11 draws bound through shader class instances cannot be exported",
@@ -1079,13 +1096,26 @@ pub fn capture_mesh(
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
-    execute_frame(&mut scene, capture, &commands[..event as usize - 1])?;
-    let indirect = if draw_vertices(target).is_none() {
-        if matches!(target, md::Command::DrawAuto) {
-            return Err(windows_error(
-                "Direct3D 11 DrawAuto post-transform export is not supported",
-            ));
+    execute_frame(&mut scene, capture, prefix)?;
+    let resolved_target = match target {
+        md::Command::DrawAuto => {
+            let buffer = state.vertex_buffer0.ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 event {event} draw-auto has no vertex buffer bound at slot 0"
+                ))
+            })?;
+            let vertices = stream_output_vertices(capture, frame, validate, prefix)?;
+            let count = vertices.get(&buffer).copied().unwrap_or(0);
+            let vertex_count = u32::try_from(count)
+                .map_err(|_| windows_error("Direct3D 11 DrawAuto vertex count overflow"))?;
+            md::Command::Draw {
+                vertex_count,
+                start_vertex: 0,
+            }
         }
+        _ => target.clone(),
+    };
+    let indirect = if draw_vertices(&resolved_target).is_none() {
         let Some(arguments) = indirect_arguments(&scene, target)? else {
             return Err(windows_error(format!(
                 "Direct3D 11 event {event} is not a draw"
@@ -1095,7 +1125,7 @@ pub fn capture_mesh(
     } else {
         None
     };
-    let draw = resolve_draw(target, indirect)?;
+    let draw = resolve_draw(&resolved_target, indirect)?;
     let input_vertices = draw.count;
     let instances = draw.instances;
     if instances == 0 {
@@ -1124,12 +1154,14 @@ pub fn capture_mesh(
                 "Direct3D 11 control cage export of instanced draws whose vertex shader reads SV_InstanceID is not supported",
             ));
         }
+        let mut full_commands = prefix.to_vec();
+        full_commands.push(resolved_target.clone());
         return capture_hull_cage(
             capture,
             frame,
             event,
             validate,
-            &commands[..event as usize],
+            &full_commands,
             hs,
             topology,
             draw,
@@ -1190,7 +1222,7 @@ pub fn capture_mesh(
     let pass = loop {
         let pass = run_pass(
             &mut scene,
-            target,
+            &resolved_target,
             topology,
             &entries,
             &strides,
@@ -1216,10 +1248,10 @@ pub fn capture_mesh(
     }
     let stream_vertices_per_instance = if gs.is_none() && !tessellated && !cage {
         let shape = input_shape(topology)?;
-        let expected = if shape.strip_vertices != 0 && is_indexed_draw(target) {
+        let expected = if shape.strip_vertices != 0 && is_indexed_draw(&resolved_target) {
             strip_cut_streamed_vertices(
                 &scene,
-                target,
+                &resolved_target,
                 &state,
                 shape,
                 input_vertices,
@@ -1256,6 +1288,76 @@ pub fn capture_mesh(
         tessellated,
         cage_control_points,
     })
+}
+
+pub fn capture_meshes(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    cage: bool,
+) -> Result<Vec<MeshCapture>, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 || event as usize > frame_entry.commands.len() {
+        return Err(windows_error(format!(
+            "Direct3D 11 frame {frame} has no event {event}"
+        )));
+    }
+    let commands = &frame_entry.commands;
+    let target = &commands[event as usize - 1];
+    let mut plans = Vec::new();
+    if let md::Command::ExecuteCommandList { list, .. } = target {
+        expand_command_list(
+            capture,
+            *list,
+            commands[..event as usize - 1].to_vec(),
+            &mut plans,
+            0,
+        )?;
+        if plans.is_empty() {
+            return Err(windows_error(format!("event {event} issues no draw")));
+        }
+    } else if is_mesh_draw(target) {
+        plans.push(DrawPlan {
+            prefix: commands[..event as usize - 1].to_vec(),
+            target: target.clone(),
+        });
+    } else {
+        return Err(windows_error(format!(
+            "Direct3D 11 event {event} is not a draw"
+        )));
+    }
+    let mut captures = Vec::with_capacity(plans.len());
+    for plan in plans {
+        captures.push(capture_draw_mesh(
+            capture,
+            frame,
+            event,
+            validate,
+            cage,
+            &plan.prefix,
+            &plan.target,
+        )?);
+    }
+    Ok(captures)
+}
+
+pub fn capture_mesh(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    cage: bool,
+) -> Result<MeshCapture, Error> {
+    let mut captures = capture_meshes(capture, frame, event, validate, cage)?;
+    if captures.len() == 1 {
+        Ok(captures.remove(0))
+    } else {
+        Err(windows_error(format!(
+            "Direct3D 11 event {event} issues {} draws; use multi-draw mesh export",
+            captures.len()
+        )))
+    }
 }
 
 fn is_indexed_draw(command: &md::Command) -> bool {

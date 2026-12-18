@@ -247,6 +247,8 @@ pub(super) fn default_blend_desc() -> md::BlendDesc {
 
 #[derive(Clone)]
 struct Bindings {
+    context_state: Option<ObjectId>,
+    saved_states: std::collections::BTreeMap<Option<ObjectId>, Bindings>,
     render_targets: Vec<Option<ObjectId>>,
     depth_stencil: Option<ObjectId>,
     depth_flags: u32,
@@ -264,6 +266,8 @@ struct Bindings {
 impl Default for Bindings {
     fn default() -> Self {
         Self {
+            context_state: None,
+            saved_states: std::collections::BTreeMap::new(),
             render_targets: Vec::new(),
             depth_stencil: None,
             depth_flags: 0,
@@ -277,6 +281,42 @@ impl Default for Bindings {
             viewports_known: false,
             scissors_known: false,
         }
+    }
+}
+
+impl Bindings {
+    fn snapshot(&self) -> Self {
+        let mut copy = self.clone();
+        copy.saved_states = std::collections::BTreeMap::new();
+        copy.context_state = None;
+        copy
+    }
+
+    fn clear_pipeline(&mut self) {
+        let saved = std::mem::take(&mut self.saved_states);
+        let active = self.context_state;
+        *self = Self::default();
+        self.context_state = active;
+        self.saved_states = saved;
+    }
+
+    fn swap_context_state(&mut self, target: ObjectId, previous: Option<ObjectId>) {
+        let old = self.snapshot();
+        if let Some(previous) = previous {
+            self.saved_states.insert(Some(previous), old.clone());
+        }
+        if let Some(active) = self.context_state {
+            self.saved_states.insert(Some(active), old);
+        }
+        let restored = self
+            .saved_states
+            .get(&Some(target))
+            .cloned()
+            .unwrap_or_default();
+        let saved = std::mem::take(&mut self.saved_states);
+        *self = restored;
+        self.context_state = Some(target);
+        self.saved_states = saved;
     }
 }
 
@@ -337,8 +377,12 @@ fn apply_state_command(capture: &Capture, state: &mut Bindings, command: &md::Co
         md::Command::SetRasterizerState(rasterizer) => state.rasterizer_state = *rasterizer,
         md::Command::SetViewports(viewports) => state.viewports_known = !viewports.is_empty(),
         md::Command::SetScissorRects(rects) => state.scissors_known = !rects.is_empty(),
-        md::Command::ClearState | md::Command::SwapDeviceContextState { .. } => {
-            *state = Bindings::default();
+        md::Command::ClearState => state.clear_pipeline(),
+        md::Command::SwapDeviceContextState {
+            state: target,
+            previous,
+        } => {
+            state.swap_context_state(*target, *previous);
         }
         md::Command::ExecuteCommandList {
             list,

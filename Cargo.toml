@@ -10,11 +10,14 @@ license = "MIT"
 repository = "https://github.com/formetaohy/Lampas"
 
 [workspace.dependencies]
+addr2line = { version = "0.27", default-features = false, features = ["std", "rustc-demangle", "cpp_demangle"] }
 ash = { version = "0.38.0", default-features = false, features = ["std", "loaded"] }
 bcdec_rs = "0.2.1"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 exr = { version = "1.74", default-features = false }
 flate2 = "1.1"
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
+object = { version = "0.40", default-features = false, features = ["read", "compression", "std"] }
 pdb = "0.8"
 png = "0.18"
 rspirv = "0.13"

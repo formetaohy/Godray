@@ -510,13 +510,14 @@ fn rejects_invalid_inputs() {
         instrument("/* unterminated", &base),
         Err(Error::MslMalformed("unterminated block comment"))
     ));
-    assert!(matches!(
-        instrument(
-            "#if 0\n#endif\nfragment float4 main() { float x = 1.0; return float4(x); }",
-            &base
-        ),
-        Err(Error::MslUnsupported(message)) if message.contains("preprocessor conditionals")
-    ));
+    let conditional = instrument(
+        "#if 0\nfragment float4 unused() { return float4(0.0); }\n#endif\nfragment float4 main() { float x = 1.0; return float4(x); }",
+        &base,
+    )
+    .expect("preprocessor conditionals select the active shader");
+    assert!(!conditional.source.contains("unused"));
+    assert!(conditional.source.contains("fragment"));
+    assert!(!conditional.points.is_empty());
     assert!(matches!(
         instrument(
             "fragment float4 main() { float x = 1.0; return float4(x); }",
@@ -837,4 +838,49 @@ vertex float4 vs(uint vid [[vertex_id]],
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn msl_preprocess_conditionals_drive_reflection_and_trace() {
+    use lampas_shader::binding::BindingKind;
+    let source = r#"
+#define MODE 1
+#if MODE == 1
+fragment float4 shade(float4 pos [[position]], constant float4 &active [[buffer(5)]])
+#else
+fragment float4 shade(float4 pos [[position]], constant float4 &inactive [[buffer(9)]])
+#endif
+{
+#if MODE == 1 && !defined(OTHER)
+    float value = active.x;
+#elif MODE == 2
+    float value = 2.0;
+#else
+    float value = 0.0;
+#endif
+    return float4(value);
+}
+"#;
+    let reflection = lampas_shader::msl::reflection(source, "shade")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reflection.bindings.len(), 1);
+    assert_eq!(reflection.bindings[0].name, "active");
+    assert_eq!(reflection.bindings[0].kind, BindingKind::UniformBuffer);
+    assert_eq!(reflection.bindings[0].register, 5);
+    let instrumented = instrument(
+        source,
+        &TraceConfig {
+            function: "shade".to_owned(),
+            stage: TraceStage::Fragment,
+            invocation: Invocation::Fragment { x: 1, y: 1 },
+            capacity: 16,
+            reserved_buffers: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(!instrumented.points.is_empty());
+    assert!(instrumented.source.contains("active.x"));
+    assert!(!instrumented.source.contains("inactive"));
+    assert!(!instrumented.source.contains("MODE == 2"));
 }

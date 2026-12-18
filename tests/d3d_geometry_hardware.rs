@@ -169,7 +169,12 @@ fn compile_with_fxc(
 
 const FIXTURE: &str = "tests/fixtures/d3d_geometry_probe.hlsl";
 
-fn compile_geometry_shaders(directory: &Path, d3d11: bool, dxbc: bool) -> Result<(), String> {
+fn compile_geometry_shaders(
+    directory: &Path,
+    d3d11: bool,
+    dxbc: bool,
+    mode: &str,
+) -> Result<(), String> {
     for (target, entry, name) in [
         ("vs", "vs_main", "vs.cso"),
         ("ps", "ps_main", "ps.cso"),
@@ -181,6 +186,16 @@ fn compile_geometry_shaders(directory: &Path, d3d11: bool, dxbc: bool) -> Result
             compile_with_fxc(directory, FIXTURE, &format!("{target}_5_0"), entry, name)?;
         } else {
             compile_with_dxc(directory, FIXTURE, &format!("{target}_6_0"), entry, name)?;
+        }
+    }
+    if mode == "draw_auto" {
+        for (target, entry, name) in [
+            ("vs", "auto_vs_main", "auto_vs.cso"),
+            ("vs", "auto_draw_vs_main", "auto_draw_vs.cso"),
+            ("ps", "auto_ps_main", "auto_ps.cso"),
+            ("gs", "auto_gs_main", "auto_gs.cso"),
+        ] {
+            compile_with_fxc(directory, FIXTURE, &format!("{target}_5_0"), entry, name)?;
         }
     }
     Ok(())
@@ -296,7 +311,10 @@ fn draw_event(registry: &Path, capture: &Path) -> u32 {
         let Some((id, command)) = rest.split_once(' ') else {
             continue;
         };
-        if command.starts_with("draw") || command.starts_with("execute-indirect") {
+        if command.starts_with("draw")
+            || command.starts_with("execute-command-list")
+            || command.starts_with("execute-indirect")
+        {
             return id.parse().expect("event id");
         }
     }
@@ -455,7 +473,7 @@ fn capture_api_format(
         .path()
         .join(if d3d11 { "shaders11" } else { "shaders12" });
     std::fs::create_dir_all(&shaders).unwrap();
-    compile_geometry_shaders(&shaders, d3d11, dxbc)?;
+    compile_geometry_shaders(&shaders, d3d11, dxbc, mode)?;
     let registry = directory.path().join("registry");
     std::fs::create_dir_all(&registry).unwrap();
     let target_name = format!("probe-{name}");
@@ -904,6 +922,81 @@ fn dxbc_stage_parity_hardware() {
     let right = exported(&d12, 0, true, "d12-dxbc-cage");
     assert_eq!(left.vertices.len(), 16);
     assert_eq!(left.lines, right.lines);
+}
+
+#[test]
+fn direct3d11_command_list_and_draw_auto_mesh_export_hardware() {
+    let command_list = match capture_api_format("command-list", "command_list", 1, true, true) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11 command list mesh hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 command list setup failed: {reason}"),
+    };
+    let d11_out = command_list.directory.path().join("command-list.obj");
+    let capture_arg = command_list.capture.to_string_lossy().into_owned();
+    let out_arg = d11_out.to_string_lossy().into_owned();
+    let event_arg = command_list.event.to_string();
+    let output = lampas(
+        &command_list.registry,
+        &[
+            "geometry",
+            &capture_arg,
+            &event_arg,
+            "--instance",
+            "0",
+            "--out",
+            &out_arg,
+            "--force",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "command list export failed:\nstdout:{}\nstderr:{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    assert!(
+        text(&output.stdout).contains("draws=2"),
+        "{}",
+        text(&output.stdout)
+    );
+    let obj = std::fs::read_to_string(&d11_out).expect("command list obj");
+    let mesh = MeshObj::parse(&obj);
+    assert_eq!(mesh.vertices.len(), 12);
+    assert_eq!(mesh.primitives.len(), 4);
+
+    let draw_auto = match capture_api_format("draw-auto", "draw_auto", 1, true, true) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11 draw-auto mesh hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 draw-auto setup failed: {reason}"),
+    };
+    let listing_output = lampas(
+        &draw_auto.registry,
+        &[
+            "geometry",
+            &draw_auto.capture.to_string_lossy(),
+            &draw_auto.event.to_string(),
+        ],
+    );
+    assert!(
+        listing_output.status.success(),
+        "draw-auto geometry failed:\nstdout:{}\nstderr:{}",
+        text(&listing_output.stdout),
+        text(&listing_output.stderr)
+    );
+    assert!(
+        text(&listing_output.stdout).contains("draw-auto"),
+        "{}",
+        text(&listing_output.stdout)
+    );
+    let auto_mesh = exported(&draw_auto, 0, false, "d11-draw-auto");
+    assert_eq!(auto_mesh.vertices.len(), 6);
+    assert_eq!(auto_mesh.primitives.len(), 2);
 }
 
 #[test]

@@ -11626,12 +11626,14 @@ unsafe extern "system" fn context_swap_device_context_state(
     unsafe {
         (vtable.SwapDeviceContextState)(wrapper.inner, inner as *mut c_void, previous);
     }
+    let mut previous_id = None;
     if !previous.is_null() {
         let raw_previous = unsafe { *previous };
         if !raw_previous.is_null() {
             let mut guard = state();
             if !guard.finished {
-                let previous_id = match guard.objects.get(&(raw_previous as usize)).copied() {
+                let existing = guard.objects.get(&(raw_previous as usize)).copied();
+                let resolved_previous = match existing {
                     Some(previous_id) => previous_id,
                     None => {
                         let feature_level =
@@ -11657,11 +11659,12 @@ unsafe extern "system" fn context_swap_device_context_state(
                     wrap_object(
                         raw_previous,
                         Kind::ContextState,
-                        previous_id,
+                        resolved_previous,
                         table_for(Kind::ContextState),
                     )
                 };
                 unsafe { *previous = wrapped };
+                previous_id = Some(ObjectId::from_raw(resolved_previous));
             }
         }
     }
@@ -11670,6 +11673,7 @@ unsafe extern "system" fn context_swap_device_context_state(
             wrapper,
             md::Command::SwapDeviceContextState {
                 state: ObjectId::from_raw(id),
+                previous: previous_id,
             },
         );
     }

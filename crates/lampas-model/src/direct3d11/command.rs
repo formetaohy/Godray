@@ -491,6 +491,7 @@ pub enum Command {
     Flush,
     SwapDeviceContextState {
         state: ObjectId,
+        previous: Option<ObjectId>,
     },
     SignalFence {
         fence: ObjectId,
@@ -1316,9 +1317,10 @@ impl Command {
             }
             Self::ClearState => writer.u8(48),
             Self::Flush => writer.u8(49),
-            Self::SwapDeviceContextState { state } => {
+            Self::SwapDeviceContextState { state, previous } => {
                 writer.u8(50);
                 writer.u32(state.raw());
+                put_option_object(writer, *previous);
             }
             Self::SignalFence { fence, value } => {
                 writer.u8(51);
@@ -2171,6 +2173,7 @@ impl Command {
             49 => Ok(Self::Flush),
             50 => Ok(Self::SwapDeviceContextState {
                 state: ObjectId::from_raw(reader.u32()?),
+                previous: get_option_object(reader)?,
             }),
             51 => Ok(Self::SignalFence {
                 fence: ObjectId::from_raw(reader.u32()?),

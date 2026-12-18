@@ -901,7 +901,10 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
         md::Record::Commands {
             frame: 1,
             commands: vec![
-                md::Command::SwapDeviceContextState { state: id(4) },
+                md::Command::SwapDeviceContextState {
+                    state: id(4),
+                    previous: None,
+                },
                 md::Command::SignalFence {
                     fence: id(5),
                     value: 2,
@@ -2324,6 +2327,101 @@ fn direct3d11_fault_reports_device_removed_reason() {
         ),
         "{}",
         reply.text
+    );
+}
+
+#[test]
+fn direct3d11_tracks_swapped_context_state_in_draw_reports() {
+    let dir = TempDir::new("context-swap");
+    let capture = dir.path().join("capture.lcap");
+    let desc = |level: u32| md::ContextStateDesc {
+        flags: 0,
+        feature_levels: vec![level, 0xb000],
+        sdk_version: 7,
+        emulated_interface: Some([1; 16]),
+        chosen_feature_level: level,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::ContextState {
+            id: id(4),
+            desc: desc(0xb000),
+        },
+        md::Record::ContextState {
+            id: id(5),
+            desc: desc(0xb100),
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SwapDeviceContextState {
+                    state: id(4),
+                    previous: None,
+                },
+                md::Command::SetViewports(vec![lampas_model::direct3d::Viewport {
+                    top_left_x: 1.0,
+                    top_left_y: 2.0,
+                    width: 3.0,
+                    height: 4.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]),
+                md::Command::SwapDeviceContextState {
+                    state: id(5),
+                    previous: Some(id(4)),
+                },
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+                md::Command::SwapDeviceContextState {
+                    state: id(4),
+                    previous: Some(id(5)),
+                },
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let first = run_command(format!("draw {quoted_capture} 4"));
+    assert_eq!(first.code, 0, "{}", first.text);
+    assert!(first.text.contains("context-state 5"), "{}", first.text);
+    assert!(
+        first
+            .text
+            .contains("chosen-feature-level 0xb100 flags 0x0 sdk 7 emulated 01010101-0101-0101-0101-010101010101 feature-levels 0xb100,0xb000"),
+        "{}",
+        first.text
+    );
+    assert!(
+        first.text.contains(
+            "topology none vertex-buffers 0 index-buffer none viewports 0 scissors 0 stencil-ref 0"
+        ),
+        "{}",
+        first.text
+    );
+    let second = run_command(format!("draw {quoted_capture} 6"));
+    assert_eq!(second.code, 0, "{}", second.text);
+    assert!(second.text.contains("context-state 4"), "{}", second.text);
+    assert!(
+        second
+            .text
+            .contains("chosen-feature-level 0xb000 flags 0x0 sdk 7"),
+        "{}",
+        second.text
+    );
+    assert!(
+        second.text.contains(
+            "topology none vertex-buffers 0 index-buffer none viewports 1 scissors 0 stencil-ref 0"
+        ),
+        "{}",
+        second.text
     );
 }
 

@@ -622,6 +622,8 @@ pub fn instrument_mesh_output(
     function: &str,
     reserved_buffers: &[u32],
 ) -> Result<InstrumentedMeshOutput> {
+    let processed = super::preprocess::preprocess(source)?;
+    let source = processed.as_ref();
     let tokens = lex(source)?;
     let aliases = collect_mesh_aliases(source, &tokens)?;
     let structs = collect_structs(source, &tokens)?;
@@ -1038,6 +1040,8 @@ pub fn instrument_object_output(
     function: &str,
     reserved_buffers: &[u32],
 ) -> Result<InstrumentedObjectOutput> {
+    let processed = super::preprocess::preprocess(source)?;
+    let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;
     let reflection_structs: BTreeMap<String, Vec<super::StructField>> = structs

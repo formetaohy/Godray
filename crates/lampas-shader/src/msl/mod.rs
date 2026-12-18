@@ -1,6 +1,7 @@
 pub mod counts;
 pub mod meshshading;
 pub mod message;
+mod preprocess;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1857,6 +1858,8 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
         )));
     }
     expect_stage_invocation(config.stage, config.invocation)?;
+    let processed = preprocess::preprocess(source)?;
+    let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;
     let found = find_function(source, &tokens, &config.function, config.stage)?;
@@ -2313,6 +2316,8 @@ pub fn reflection(
 ) -> Result<Option<crate::dxbc::reflect::Reflection>> {
     use crate::binding::BindingKind;
     use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
+    let processed = preprocess::preprocess(source)?;
+    let source = processed.as_ref();
     let tokens = lex(source)?;
     let mut found = None;
     for stage in [

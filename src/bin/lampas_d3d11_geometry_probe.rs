@@ -151,6 +151,11 @@ struct Shaders {
     hs: Option<ID3D11HullShader>,
     ds: Option<ID3D11DomainShader>,
     cs: Option<ID3D11ComputeShader>,
+    auto_vs: Option<ID3D11VertexShader>,
+    auto_draw_vs: Option<ID3D11VertexShader>,
+    auto_ps: Option<ID3D11PixelShader>,
+    auto_gs_so: Option<ID3D11GeometryShader>,
+    auto_layout: Option<ID3D11InputLayout>,
 }
 
 fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result<Shaders, String> {
@@ -196,6 +201,89 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
     } else {
         (None, None)
     };
+    let mut auto_vs = None;
+    let mut auto_draw_vs = None;
+    let mut auto_ps = None;
+    let mut auto_gs_so = None;
+    let mut auto_layout = None;
+    if mode == "draw_auto" {
+        let vs_bytes = read_bytes(&directory.join("auto_vs.cso"))?;
+        let draw_vs_bytes = read_bytes(&directory.join("auto_draw_vs.cso"))?;
+        let ps_bytes = read_bytes(&directory.join("auto_ps.cso"))?;
+        let gs_bytes = read_bytes(&directory.join("auto_gs.cso"))?;
+        let position = std::ffi::CString::new("POSITION").unwrap();
+        let color = std::ffi::CString::new("COLOR").unwrap();
+        let input_elements = [
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::PCSTR(position.as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::PCSTR(color.as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 16,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+        ];
+        let mut layout: Option<ID3D11InputLayout> = None;
+        unsafe { device.CreateInputLayout(&input_elements, &draw_vs_bytes, Some(&mut layout)) }
+            .map_err(|error| format!("auto input layout: {error}"))?;
+        auto_layout = layout;
+        let mut shader: Option<ID3D11VertexShader> = None;
+        unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut shader)) }
+            .map_err(|error| format!("auto vertex shader: {error}"))?;
+        auto_vs = shader;
+        let mut shader: Option<ID3D11VertexShader> = None;
+        unsafe { device.CreateVertexShader(&draw_vs_bytes, None, Some(&mut shader)) }
+            .map_err(|error| format!("auto draw vertex shader: {error}"))?;
+        auto_draw_vs = shader;
+        let mut shader: Option<ID3D11PixelShader> = None;
+        unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut shader)) }
+            .map_err(|error| format!("auto pixel shader: {error}"))?;
+        auto_ps = shader;
+        let position = std::ffi::CString::new("POSITION").unwrap();
+        let color = std::ffi::CString::new("COLOR").unwrap();
+        let entries = [
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: windows::core::PCSTR(position.as_ptr().cast()),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 4,
+                OutputSlot: 0,
+            },
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: windows::core::PCSTR(color.as_ptr().cast()),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 4,
+                OutputSlot: 0,
+            },
+        ];
+        let strides = [32u32];
+        let mut shader: Option<ID3D11GeometryShader> = None;
+        unsafe {
+            device.CreateGeometryShaderWithStreamOutput(
+                &gs_bytes,
+                Some(&entries),
+                Some(&strides),
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                None::<&ID3D11ClassLinkage>,
+                Some(&mut shader),
+            )
+        }
+        .map_err(|error| format!("auto stream-output shader: {error}"))?;
+        auto_gs_so = shader;
+    }
     Ok(Shaders {
         vs: vs.ok_or_else(|| "vertex shader creation returned no shader".to_owned())?,
         ps: ps.ok_or_else(|| "pixel shader creation returned no shader".to_owned())?,
@@ -203,6 +291,11 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
         hs,
         ds,
         cs,
+        auto_vs,
+        auto_draw_vs,
+        auto_ps,
+        auto_gs_so,
+        auto_layout,
     })
 }
 
@@ -311,6 +404,30 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
         MinDepth: 0.0,
         MaxDepth: 1.0,
     };
+    let deferred = if mode == "command_list" {
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe { device.CreateDeferredContext(0, Some(&mut context)) }
+            .map_err(|error| format!("deferred context: {error}"))?;
+        Some(context.ok_or_else(|| "deferred context creation returned no context".to_owned())?)
+    } else {
+        None
+    };
+    let auto_buffer = if mode == "draw_auto" {
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: 1024,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_VERTEX_BUFFER.0 | D3D11_BIND_STREAM_OUTPUT.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut buffer: Option<ID3D11Buffer> = None;
+        unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }
+            .map_err(|error| format!("auto buffer: {error}"))?;
+        Some(buffer.ok_or_else(|| "auto buffer creation returned no buffer".to_owned())?)
+    } else {
+        None
+    };
     while KEEP_RUNNING.load(Ordering::SeqCst) {
         pump_messages();
         unsafe {
@@ -323,9 +440,58 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
                 bottom: HEIGHT as i32,
             }]));
             context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
-            if let Some(cs) = &shaders.cs {
+            if let Some(deferred) = &deferred {
+                deferred.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                deferred.RSSetViewports(Some(&[viewport]));
+                deferred.VSSetShader(&shaders.vs, None);
+                deferred.PSSetShader(&shaders.ps, None);
+                deferred.GSSetShader(None, None);
+                deferred.HSSetShader(None, None);
+                deferred.DSSetShader(None, None);
+                deferred.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                deferred.DrawInstanced(6, instances, 2, 1);
+                deferred.DrawInstanced(6, instances, 0, 0);
+                let mut list: Option<ID3D11CommandList> = None;
+                deferred
+                    .FinishCommandList(false, Some(&mut list))
+                    .map_err(|error| format!("finish command list: {error}"))?;
+                let list =
+                    list.ok_or_else(|| "finish command list returned no command list".to_owned())?;
+                context.ExecuteCommandList(&list, false);
+            } else if let Some(cs) = &shaders.cs {
                 context.CSSetShader(cs, None);
                 context.Dispatch(2, 1, 1);
+            } else if mode == "draw_auto" {
+                let auto_vs = shaders.auto_vs.as_ref().unwrap();
+                let auto_draw_vs = shaders.auto_draw_vs.as_ref().unwrap();
+                let auto_ps = shaders.auto_ps.as_ref().unwrap();
+                let auto_gs_so = shaders.auto_gs_so.as_ref().unwrap();
+                let buffer = auto_buffer.as_ref().unwrap();
+                context.VSSetShader(auto_vs, None);
+                context.PSSetShader(auto_ps, None);
+                context.GSSetShader(auto_gs_so, None);
+                context.HSSetShader(None, None);
+                context.DSSetShader(None, None);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                let targets = [Some(buffer.clone())];
+                let offsets = [0u32];
+                context.SOSetTargets(1, Some(targets.as_ptr()), Some(offsets.as_ptr()));
+                context.DrawInstanced(6, 1, 0, 0);
+                context.SOSetTargets(0, None, None);
+                context.GSSetShader(None, None);
+                context.VSSetShader(auto_draw_vs, None);
+                context.IASetInputLayout(shaders.auto_layout.as_ref().unwrap());
+                let buffers = [Some(buffer.clone())];
+                let strides = [32u32];
+                let offsets = [0u32];
+                context.IASetVertexBuffers(
+                    0,
+                    1,
+                    Some(buffers.as_ptr()),
+                    Some(strides.as_ptr()),
+                    Some(offsets.as_ptr()),
+                );
+                context.DrawAuto();
             } else {
                 context.VSSetShader(&shaders.vs, None);
                 context.PSSetShader(&shaders.ps, None);

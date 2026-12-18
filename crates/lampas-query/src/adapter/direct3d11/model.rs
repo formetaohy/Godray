@@ -350,7 +350,7 @@ pub fn command_description(command: &md::Command) -> String {
         ),
         md::Command::ClearState => "clear-state".to_owned(),
         md::Command::Flush => "flush".to_owned(),
-        md::Command::SwapDeviceContextState { state } => {
+        md::Command::SwapDeviceContextState { state, .. } => {
             format!("swap-context-state {}", state.raw())
         }
         md::Command::SignalFence { fence, value } => {

@@ -620,7 +620,7 @@ enum Command {
         #[arg(
             long,
             value_name = "DIR",
-            help = "Directory to search recursively for module PDB symbols; may be repeated"
+            help = "Directory or file containing module PDB, ELF, Mach-O or DWARF symbols; may be repeated"
         )]
         symbols: Vec<PathBuf>,
     },

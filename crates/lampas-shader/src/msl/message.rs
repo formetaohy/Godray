@@ -722,6 +722,8 @@ pub fn instrument(source: &str, config: &Config) -> Result<Instrumented> {
             config.stage.name()
         )));
     }
+    let processed = super::preprocess::preprocess(source)?;
+    let source = processed.as_ref();
     let tokens = lex(source)?;
     let structs = collect_structs(source, &tokens)?;
     let found = find_function(source, &tokens, &config.function, config.stage)?;

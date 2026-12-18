@@ -575,6 +575,42 @@ pub fn decode_export_cage(
 }
 
 impl ExportMesh {
+    pub fn append(&mut self, other: ExportMesh) {
+        if self.position.is_empty() {
+            *self = other;
+            return;
+        }
+        let offset = self.position.len() as u32;
+        let self_len = self.position.len();
+        let other_len = other.position.len();
+        let mut other = other;
+        if self.uv.is_empty() && !other.uv.is_empty() {
+            self.uv.resize(self_len, [0.0; 2]);
+        }
+        if !self.uv.is_empty() && other.uv.is_empty() {
+            other.uv.resize(other_len, [0.0; 2]);
+        }
+        if self.normal.is_empty() && !other.normal.is_empty() {
+            self.normal.resize(self_len, [0.0; 3]);
+        }
+        if !self.normal.is_empty() && other.normal.is_empty() {
+            other.normal.resize(other_len, [0.0; 3]);
+        }
+        self.position.extend(other.position);
+        self.uv.extend(other.uv);
+        self.normal.extend(other.normal);
+        for primitive in other.primitive {
+            self.primitive.push(Primitive {
+                kind: primitive.kind,
+                vertex: primitive
+                    .vertex
+                    .into_iter()
+                    .map(|vertex| vertex + offset)
+                    .collect(),
+            });
+        }
+    }
+
     pub fn write_obj(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "o mesh");

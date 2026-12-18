@@ -43,10 +43,11 @@ mod write;
 pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use d3d11::{
-    capture_mesh as capture_mesh_d3d11, instrumentation as instrumentation_d3d11,
-    mesh as mesh_d3d11, messages as messages_d3d11, profile as profile_d3d11,
-    read_stream_output_vertices as read_stream_output_vertices_d3d11, replay as replay_d3d11,
-    shader_instrumentation as shader_instrumentation_d3d11, shader_trace as shader_trace_d3d11,
+    capture_mesh as capture_mesh_d3d11, capture_meshes as capture_meshes_d3d11,
+    instrumentation as instrumentation_d3d11, mesh as mesh_d3d11, messages as messages_d3d11,
+    profile as profile_d3d11, read_stream_output_vertices as read_stream_output_vertices_d3d11,
+    replay as replay_d3d11, shader_instrumentation as shader_instrumentation_d3d11,
+    shader_trace as shader_trace_d3d11, stream_output_vertices as stream_output_vertices_d3d11,
 };
 #[cfg(windows)]
 pub use inject::spawn_captured;
