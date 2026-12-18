@@ -424,6 +424,7 @@ impl Plan {
                 event,
                 stage,
                 group,
+                export,
                 limit,
                 validate,
                 ..
@@ -439,6 +440,10 @@ impl Plan {
                 if let Some(group) = group {
                     builder.arg("--group");
                     builder.arg(group.to_string());
+                }
+                if let Some(export) = export {
+                    builder.arg("--export");
+                    builder.arg(export.clone());
                 }
                 builder.arg("--limit");
                 builder.arg(limit.to_string());

@@ -1001,6 +1001,7 @@ pub(crate) fn dispatch(
             event,
             stage,
             group,
+            export,
             limit,
             validate,
             ..
@@ -1029,8 +1030,15 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            let messages =
-                lampas_direct3d::windows::messages(&data, index, *event, stage, *validate, *limit)?;
+            let messages = lampas_direct3d::windows::messages(
+                &data,
+                index,
+                *event,
+                stage,
+                export.as_deref(),
+                *validate,
+                *limit,
+            )?;
             Ok(Some(crate::report::messages_text(
                 messages.event,
                 messages.pipeline,

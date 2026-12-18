@@ -9590,6 +9590,7 @@ pub fn messages(
     frame: u32,
     event: u32,
     stage: Option<TraceStage>,
+    export: Option<&str>,
     validate: bool,
     capacity: u32,
 ) -> Result<crate::windows::ShaderMessages, Error> {
@@ -9611,55 +9612,86 @@ pub fn messages(
         .filter(|index| *index < commands.len())
         .ok_or_else(|| Error::Windows(format!("Direct3D 12 frame {frame} has no event {event}")))?;
     let command = commands[index];
-    let stages: Vec<TraceStage> = match stage {
-        Some(stage) => {
-            if !matches!(
-                stage,
-                TraceStage::Vertex
-                    | TraceStage::TessellationControl
-                    | TraceStage::TessellationEvaluation
-                    | TraceStage::Geometry
-                    | TraceStage::Fragment
-                    | TraceStage::Compute
-            ) {
-                return Err(Error::Windows(format!(
-                    "Direct3D 12 shader messages support only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages, not {}",
-                    stage.name()
-                )));
+    let mut pipeline = ObjectId::NONE;
+    let targets: Vec<(TraceStage, Option<String>)> = if matches!(
+        command,
+        md::Command::DispatchRays { .. }
+    ) {
+        let (state_object, targets) =
+            d3d_trace::raytracing_message_targets(capture, frame, event, stage, export)?;
+        pipeline = state_object;
+        targets
+            .into_iter()
+            .map(|target| (target.stage, Some(target.export)))
+            .collect()
+    } else {
+        let stages: Vec<TraceStage> = match stage {
+            Some(stage) => {
+                if !matches!(
+                    stage,
+                    TraceStage::Vertex
+                        | TraceStage::TessellationControl
+                        | TraceStage::TessellationEvaluation
+                        | TraceStage::Geometry
+                        | TraceStage::Fragment
+                        | TraceStage::Compute
+                        | TraceStage::Task
+                        | TraceStage::Mesh
+                ) {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 12 shader messages support only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute, task and mesh stages, not {}",
+                        stage.name()
+                    )));
+                }
+                vec![stage]
             }
-            vec![stage]
-        }
-        None => match command {
-            md::Command::Dispatch { .. } => vec![TraceStage::Compute],
-            md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. } => vec![
-                TraceStage::Vertex,
-                TraceStage::TessellationControl,
-                TraceStage::TessellationEvaluation,
-                TraceStage::Geometry,
-                TraceStage::Fragment,
-            ],
-            md::Command::ExecuteIndirect { .. } => vec![
-                TraceStage::Vertex,
-                TraceStage::TessellationControl,
-                TraceStage::TessellationEvaluation,
-                TraceStage::Geometry,
-                TraceStage::Fragment,
-                TraceStage::Compute,
-            ],
-            _ => {
-                return Err(Error::Windows(format!(
-                    "Direct3D 12 shader messages requires a draw or dispatch event, but event {event} is not"
-                )));
-            }
-        },
+            None => match command {
+                md::Command::Dispatch { .. } | md::Command::DispatchGraph { .. } => {
+                    vec![TraceStage::Compute]
+                }
+                md::Command::DispatchMesh { .. } => vec![TraceStage::Task, TraceStage::Mesh],
+                md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. } => {
+                    vec![
+                        TraceStage::Vertex,
+                        TraceStage::TessellationControl,
+                        TraceStage::TessellationEvaluation,
+                        TraceStage::Geometry,
+                        TraceStage::Fragment,
+                    ]
+                }
+                md::Command::ExecuteIndirect { .. } => vec![
+                    TraceStage::Vertex,
+                    TraceStage::TessellationControl,
+                    TraceStage::TessellationEvaluation,
+                    TraceStage::Geometry,
+                    TraceStage::Fragment,
+                    TraceStage::Compute,
+                ],
+                _ => {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 12 shader messages requires a draw or dispatch event, but event {event} is not"
+                    )));
+                }
+            },
+        };
+        stages
+            .into_iter()
+            .map(|stage| (stage, export.map(str::to_owned)))
+            .collect()
     };
     let mut sites = Vec::new();
     let mut records = Vec::new();
     let mut truncated = false;
-    let mut pipeline = ObjectId::NONE;
-    for stage in stages {
-        let message_plan =
-            d3d_trace::plan_messages(capture, frame, event, stage, sites.len() as u32, capacity)?;
+    for (stage, export) in targets {
+        let message_plan = d3d_trace::plan_messages(
+            capture,
+            frame,
+            event,
+            stage,
+            export.as_deref(),
+            sites.len() as u32,
+            capacity,
+        )?;
         if pipeline.is_none() {
             pipeline = message_plan.pipeline;
         }

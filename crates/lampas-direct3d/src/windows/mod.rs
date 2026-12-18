@@ -377,6 +377,7 @@ pub fn messages(
     _frame: u32,
     _event: u32,
     _stage: Option<lampas_shader::trace::TraceStage>,
+    _export: Option<&str>,
     _validate: bool,
     _capacity: u32,
 ) -> Result<ShaderMessages, crate::file::Error> {

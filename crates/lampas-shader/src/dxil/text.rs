@@ -818,6 +818,34 @@ impl ModuleText {
         Ok(())
     }
 
+    pub(crate) fn clear_entry_flags(&mut self, required: u64) -> Result<()> {
+        for node in self.entry_node_ids()? {
+            let fields = self.entry_fields(node)?;
+            let properties = fields.get(4).cloned().unwrap_or_else(|| "null".to_owned());
+            if properties == "null" {
+                continue;
+            }
+            let Some(properties_id) = reference_id(&properties) else {
+                return Err(Error::DxilMalformed("entry point properties node"));
+            };
+            let mut operands = tuple_operands(self.node(properties_id)?)?;
+            let mut index = 0;
+            while index + 1 < operands.len() {
+                let tag = parse_tagged_u32(&operands[index]).unwrap_or(u32::MAX);
+                if tag == 0 {
+                    let value = operands[index + 1]
+                        .strip_prefix("i64 ")
+                        .and_then(|text| text.parse::<u64>().ok())
+                        .ok_or(Error::DxilMalformed("shader flags value"))?;
+                    operands[index + 1] = format!("i64 {}", value & !required);
+                }
+                index += 2;
+            }
+            self.set_node(properties_id, tuple(&operands))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(mut self) -> String {
         let insert = self
             .body

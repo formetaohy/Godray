@@ -661,15 +661,171 @@ fn ray_tracing_pipeline_capture_trace_instrumentation_override_hardware() {
         text(&missing_intersection.stdout),
         text(&missing_intersection.stderr)
     );
-    let messages = lampas(
+    let ray_messages = |arguments: &[&str], label: &str| -> String {
+        let mut full = vec!["messages", &capture_arg, &event_arg, "--frame", &frame_arg];
+        full.extend_from_slice(arguments);
+        run_ok(&registry, &full, label)
+    };
+    let raygen = ray_messages(
+        &["--stage", "ray-generation", "--validate"],
+        "ray generation messages",
+    );
+    assert!(
+        raygen.contains("sites=1 count=1 capacity=1024 truncated 0")
+            && raygen.contains("text=\"raygen value=40 product=80\""),
+        "ray generation messages failed:\n{raygen}"
+    );
+    let miss_a = ray_messages(
+        &["--stage", "miss", "--export", "MissA", "--validate"],
+        "miss a messages",
+    );
+    assert!(
+        miss_a.contains("sites=1 count=1") && miss_a.contains("text=\"miss a 44\""),
+        "miss a messages failed:\n{miss_a}"
+    );
+    let miss_b = ray_messages(
+        &["--stage", "miss", "--export", "MissB", "--validate"],
+        "miss b messages",
+    );
+    assert!(
+        miss_b.contains("sites=1 count=1") && miss_b.contains("text=\"miss b 45\""),
+        "miss b messages failed:\n{miss_b}"
+    );
+    let callable = ray_messages(&["--stage", "callable", "--validate"], "callable messages");
+    assert!(
+        callable.contains("sites=1 count=1") && callable.contains("text=\"callable 46\""),
+        "callable messages failed:\n{callable}"
+    );
+    let any_hit = ray_messages(&["--stage", "any-hit", "--validate"], "any hit messages");
+    assert!(
+        any_hit.contains("sites=1 count=1") && any_hit.contains("text=\"any hit 43\""),
+        "any hit messages failed:\n{any_hit}"
+    );
+    let hit_group = ray_messages(
+        &["--export", "HitGroup", "--validate"],
+        "hit group messages",
+    );
+    assert!(
+        hit_group.contains("sites=2 count=2")
+            && hit_group.contains("text=\"closest hit 42\"")
+            && hit_group.contains("text=\"any hit 43\""),
+        "hit group messages failed:\n{hit_group}"
+    );
+    let hit_group_alt = ray_messages(
+        &["--export", "HitGroupAlt", "--validate"],
+        "hit group alt messages",
+    );
+    assert!(
+        hit_group_alt.contains("sites=1 count=1")
+            && hit_group_alt.contains("text=\"closest hit alt 47\"")
+            && !hit_group_alt.contains("closest hit 42"),
+        "hit group alt messages failed:\n{hit_group_alt}"
+    );
+    let hit_group_closest = ray_messages(
+        &[
+            "--export",
+            "HitGroup",
+            "--stage",
+            "closest-hit",
+            "--validate",
+        ],
+        "hit group closest-hit messages",
+    );
+    assert!(
+        hit_group_closest.contains("sites=1 count=1")
+            && hit_group_closest.contains("text=\"closest hit 42\""),
+        "hit group closest-hit messages failed:\n{hit_group_closest}"
+    );
+    let ambiguous_miss = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "miss",
+        ],
+    );
+    assert!(
+        !ambiguous_miss.status.success()
+            && text(&ambiguous_miss.stderr).contains("multiple miss shader exports (MissA, MissB)")
+            && text(&ambiguous_miss.stderr).contains("--export NAME"),
+        "ambiguous miss messages did not require export selection:\nstdout:{}\nstderr:{}",
+        text(&ambiguous_miss.stdout),
+        text(&ambiguous_miss.stderr)
+    );
+    let ambiguous_closest = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "closest-hit",
+        ],
+    );
+    assert!(
+        !ambiguous_closest.status.success()
+            && text(&ambiguous_closest.stderr)
+                .contains("multiple closest-hit shader exports (ClosestHit, ClosestHitAlt)")
+            && text(&ambiguous_closest.stderr).contains("--export NAME"),
+        "ambiguous closest-hit messages did not require export selection:\nstdout:{}\nstderr:{}",
+        text(&ambiguous_closest.stdout),
+        text(&ambiguous_closest.stderr)
+    );
+    let missing_export = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--export",
+            "Nope",
+        ],
+    );
+    assert!(
+        !missing_export.status.success()
+            && text(&missing_export.stderr).contains("has no export \"Nope\""),
+        "missing export messages were accepted:\nstdout:{}\nstderr:{}",
+        text(&missing_export.stdout),
+        text(&missing_export.stderr)
+    );
+    let wrong_stage = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "miss",
+            "--export",
+            "ClosestHit",
+        ],
+    );
+    assert!(
+        !wrong_stage.status.success()
+            && text(&wrong_stage.stderr).contains("is a closest-hit shader, not miss"),
+        "wrong stage export messages were accepted:\nstdout:{}\nstderr:{}",
+        text(&wrong_stage.stdout),
+        text(&wrong_stage.stderr)
+    );
+    let missing_stage = lampas(
         &registry,
         &["messages", &capture_arg, &event_arg, "--frame", &frame_arg],
     );
     assert!(
-        !messages.status.success()
-            && text(&messages.stderr).contains("requires a draw or dispatch event"),
-        "ray tracing messages were accepted:\nstdout:{}\nstderr:{}",
-        text(&messages.stdout),
-        text(&messages.stderr)
+        !missing_stage.status.success()
+            && text(&missing_stage.stderr).contains("require --stage or --export"),
+        "unqualified ray tracing messages were accepted:\nstdout:{}\nstderr:{}",
+        text(&missing_stage.stdout),
+        text(&missing_stage.stderr)
     );
 }

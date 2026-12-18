@@ -586,6 +586,7 @@ pub(crate) fn dispatch(
             event,
             stage,
             group,
+            export,
             limit,
             validate,
             ..
@@ -596,6 +597,11 @@ pub(crate) fn dispatch(
             if group.is_some() {
                 return Err(Error::MessageStage(
                     "--group is only supported for Vulkan ray tracing pipelines",
+                ));
+            }
+            if export.is_some() {
+                return Err(Error::MessageStage(
+                    "--export is only supported for Direct3D 12 shader messages",
                 ));
             }
             let stage = stage

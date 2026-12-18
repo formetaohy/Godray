@@ -922,6 +922,11 @@ enum Command {
         group: Option<u32>,
         #[arg(
             long,
+            help = "Shader export or hit group to select within a Direct3D 12 state object or work graph"
+        )]
+        export: Option<String>,
+        #[arg(
+            long,
             default_value_t = 1024,
             help = "Maximum number of messages to capture"
         )]

@@ -424,12 +424,18 @@ pub(crate) fn dispatch(
             event,
             stage,
             group,
+            export,
             limit,
             validate,
             ..
         } => {
             if !is_vulkan(capture)? {
                 return Ok(None);
+            }
+            if export.is_some() {
+                return Err(Error::MessageStage(
+                    "--export is only supported for Direct3D 12 shader messages",
+                ));
             }
             let stage = match stage {
                 None => None,

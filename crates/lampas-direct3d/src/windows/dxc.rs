@@ -659,6 +659,42 @@ attributes #2 = { nounwind }
     }
 
     #[test]
+    fn instrumented_message_ir_passes_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures/dxil_message_probe.ll");
+        let Ok(ir) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let instrumented = lampas_shader::dxil::message::instrument(
+            &ir,
+            lampas_shader::trace::TraceStage::Compute,
+            0,
+            8,
+            0,
+        )
+        .expect("message instrumentation")
+        .expect("probe carries messages");
+        assert_eq!(instrumented.sites.len(), 2);
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented message container must validate");
+        let instrumented = lampas_shader::dxil::message::instrument(
+            &ir,
+            lampas_shader::trace::TraceStage::Compute,
+            4,
+            8,
+            1 << 7,
+        )
+        .expect("reserved message instrumentation")
+        .expect("probe carries messages");
+        assert_eq!(instrumented.uav_slot, 6);
+        super::assemble_container(&instrumented.ir)
+            .expect("reserved message container must validate");
+    }
+
+    #[test]
     fn instrumented_library_counts_pass_validator() {
         if super::assemble_container(VERTEX_IR).is_err() {
             return;

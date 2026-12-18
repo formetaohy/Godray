@@ -115,6 +115,46 @@ fn compile_shaders(
     Ok(())
 }
 
+fn dxc() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("dxc.exe")];
+    if let Some(sdk) = std::env::var_os("VULKAN_SDK") {
+        candidates.push(PathBuf::from(sdk).join("Bin").join("dxc.exe"));
+    }
+    for candidate in candidates {
+        let output = Command::new(&candidate)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if output.is_ok_and(|status| status.success()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn compile_dxil_shaders(
+    directory: &Path,
+    fixture: &str,
+    shaders: &[(&str, &str, &str)],
+) -> Result<(), String> {
+    let Some(dxc) = dxc() else {
+        return Err("dxc is not installed".to_owned());
+    };
+    for (target, entry, name) in shaders {
+        let output = Command::new(&dxc)
+            .args(["-T", target, "-E", entry, "-Fo"])
+            .arg(directory.join(name))
+            .arg(fixture)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            return Err(format!("dxc failed for {target}: {}", text(&output.stderr)));
+        }
+    }
+    Ok(())
+}
+
 struct Target {
     registry: PathBuf,
     name: String,
@@ -131,6 +171,7 @@ impl Drop for Target {
 
 fn skip_reason(error: &str) -> bool {
     error.contains("fxc is not installed")
+        || error.contains("dxc is not installed")
         || error.contains("device:")
         || error.contains("DXGI")
         || error.contains("not running")
@@ -237,6 +278,260 @@ fn capture_messages_with(
     let event = replay_event(&registry, &capture);
     drop(target);
     Ok((directory, registry, capture, event))
+}
+
+fn capture_dxil_messages(
+    name: &str,
+    mode: &str,
+    shaders: &[(&str, &str, &str)],
+) -> Result<(TempDir, PathBuf, PathBuf, u32), String> {
+    let directory = TempDir::new(name);
+    let shader_directory = directory.path().join("shaders");
+    std::fs::create_dir_all(&shader_directory).unwrap();
+    compile_dxil_shaders(
+        &shader_directory,
+        "tests/fixtures/d3d_dxil_message_probe.hlsl",
+        shaders,
+    )?;
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target_name = format!("probe-{name}");
+    let probe = env!("CARGO_BIN_EXE_lampas_d3d12_geometry_probe");
+    let output = Command::new(env!("CARGO_BIN_EXE_lampas"))
+        .args(["launch", "--name", &target_name, "--apis", "direct3d", "--"])
+        .arg(probe)
+        .env("LAMPAS_TARGET_DIR", &registry)
+        .env("LAMPAS_PROBE_SHADER_DIR", &shader_directory)
+        .env("LAMPAS_PROBE_MODE", mode)
+        .env("LAMPAS_PROBE_INSTANCES", "1")
+        .env("LAMPAS_PROBE_DEBUG_LAYER", "1")
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        return Err(format!(
+            "launch failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        ));
+    }
+    let target = Target {
+        registry: registry.clone(),
+        name: target_name.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let listing = lampas(&registry, &["targets"]);
+        if text(&listing.stdout).contains(&target_name) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let log = registry.join(&target_name).join("output.log");
+            let detail = std::fs::read_to_string(log).unwrap_or_default();
+            return Err(format!("target never appeared\n{detail}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let capture = directory.path().join(format!("{name}.lcap"));
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            &target_name,
+            "--frames",
+            "2",
+            "--timeout",
+            "20",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        ));
+    }
+    let event = replay_event(&registry, &capture);
+    drop(target);
+    Ok((directory, registry, capture, event))
+}
+
+#[test]
+fn shader_messages_direct3d12_dxil_compute_hardware() {
+    let (directory, registry, capture, event) = match capture_dxil_messages(
+        "d3d12-dxil-compute-messages",
+        "compute",
+        &[("cs_6_0", "cs_main", "cs.cso")],
+    ) {
+        Ok(result) => result,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 12 DXIL compute message test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 12 DXIL compute message setup failed: {reason}"),
+    };
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let event_arg = event.to_string();
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--limit",
+            "64",
+            "--validate",
+        ],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "DXIL compute messages failed ({:?}):\nstdout:{listing}\nstderr:{}",
+        output.status.code(),
+        text(&output.stderr)
+    );
+    assert!(
+        listing.contains("sites=2 count=16 capacity=64 truncated 0"),
+        "{listing}"
+    );
+    assert!(listing.contains("site=0 stage=compute"), "{listing}");
+    assert!(listing.contains("site=1 stage=compute"), "{listing}");
+    assert!(listing.contains("text=\"dxil compute 0,0,0\""), "{listing}");
+    assert!(listing.contains("text=\"dxil compute 3,0,0\""), "{listing}");
+    assert!(listing.contains("text=\"dxil literal %\""), "{listing}");
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--stage",
+            "compute",
+            "--limit",
+            "4",
+            "--validate",
+        ],
+    );
+    let truncated = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{truncated}\n{}",
+        text(&output.stderr)
+    );
+    assert!(
+        truncated.contains("sites=2 count=4 capacity=4 truncated 1"),
+        "{truncated}"
+    );
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--stage",
+            "fragment",
+            "--limit",
+            "4",
+        ],
+    );
+    assert!(!output.status.success(), "wrong stage accepted");
+    let _ = directory;
+}
+
+#[test]
+fn shader_messages_direct3d12_dxil_pipeline_hardware() {
+    let (directory, registry, capture, event) = match capture_dxil_messages(
+        "d3d12-dxil-pipeline-messages",
+        "vertex",
+        &[
+            ("vs_6_0", "vs_main", "vs.cso"),
+            ("ps_6_0", "ps_main", "ps.cso"),
+        ],
+    ) {
+        Ok(result) => result,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 12 DXIL pipeline message test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 12 DXIL pipeline message setup failed: {reason}"),
+    };
+    let capture_arg = capture.to_string_lossy().into_owned();
+    let event_arg = event.to_string();
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--stage",
+            "vertex",
+            "--limit",
+            "64",
+            "--validate",
+        ],
+    );
+    let vertex = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "DXIL vertex messages failed:\nstdout:{vertex}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(
+        vertex.contains("sites=1 count=6 capacity=64 truncated 0"),
+        "{vertex}"
+    );
+    assert!(vertex.contains("vertex 0 instance 0"), "{vertex}");
+    assert!(vertex.contains("dxil vertex 0 0"), "{vertex}");
+    assert!(vertex.contains("vertex 5 instance 0"), "{vertex}");
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--stage",
+            "fragment",
+            "--limit",
+            "64",
+            "--validate",
+        ],
+    );
+    let fragment = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "DXIL fragment messages failed:\nstdout:{fragment}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(
+        fragment.contains("sites=1 count=64 capacity=64 truncated 1"),
+        "{fragment}"
+    );
+    assert!(fragment.contains("stage=fragment pixel "), "{fragment}");
+    assert!(fragment.contains("count=7"), "{fragment}");
+    let output = lampas(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--limit",
+            "64",
+            "--validate",
+        ],
+    );
+    let combined = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "DXIL multi-stage messages failed:\nstdout:{combined}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(combined.contains("sites=2"), "{combined}");
+    assert!(combined.contains("stage=vertex"), "{combined}");
+    assert!(combined.contains("stage=fragment"), "{combined}");
+    let _ = directory;
 }
 
 fn capture_messages(name: &str, d3d11: bool) -> Result<(TempDir, PathBuf, PathBuf, u32), String> {

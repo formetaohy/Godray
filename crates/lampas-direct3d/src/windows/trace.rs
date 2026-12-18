@@ -1390,10 +1390,50 @@ fn prepare_state_object_data(
                 },
             )
         }
-        PlanMode::Messages { .. } => {
-            return Err(windows_error(
-                "Direct3D 12 shader messages are only supported for DXBC pipeline shaders",
-            ));
+        PlanMode::Messages {
+            stage,
+            site_base,
+            capacity,
+        } => {
+            let Some(instrumented) = lampas_shader::dxil::message::instrument_library(
+                &ir,
+                &context.candidate.original_name,
+                stage,
+                site_base,
+                capacity,
+                context.occupied_uav_slots,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?
+            else {
+                return Ok(StateObjectTraceData {
+                    patches: BTreeMap::new(),
+                    root_blob: context.root_blob,
+                    root_node_mask: context.root_node_mask,
+                    root_parameter: 0,
+                    instrumented: TracedShader {
+                        bytecode: Vec::new(),
+                        points: Vec::new(),
+                        message_sites: Vec::new(),
+                        uav_slot: 0,
+                        buffer_bytes: 0,
+                        counter_offset: None,
+                        counts: None,
+                    },
+                });
+            };
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: Vec::new(),
+                    message_sites: instrumented.sites,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                },
+            )
         }
     };
     let assembled = super::dxc::assemble_container(&instrumented_ir).map_err(windows_error)?;
@@ -1676,9 +1716,38 @@ fn instrument_pipeline_shader(
                     counts: Some(instrumented.plan),
                 })
             }
-            PlanMode::Messages { .. } => Err(windows_error(
-                "Direct3D 12 shader messages are only supported for DXBC pipeline shaders",
-            )),
+            PlanMode::Messages {
+                stage,
+                site_base,
+                capacity,
+            } => {
+                let Some(instrumented) = lampas_shader::dxil::message::instrument(
+                    &ir, stage, site_base, capacity, occupied,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?
+                else {
+                    return Ok(TracedShader {
+                        bytecode: bytecode.to_vec(),
+                        points: Vec::new(),
+                        message_sites: Vec::new(),
+                        uav_slot: 0,
+                        buffer_bytes: 0,
+                        counter_offset: None,
+                        counts: None,
+                    });
+                };
+                let assembled =
+                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+                Ok(TracedShader {
+                    bytecode: assembled,
+                    points: Vec::new(),
+                    message_sites: instrumented.sites,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                })
+            }
         }
     } else {
         match mode {
@@ -1794,11 +1863,231 @@ pub(super) struct MessagePlan {
     pub trace: Option<TracePlan>,
 }
 
+pub(super) struct RaytracingMessageTarget {
+    pub stage: TraceStage,
+    pub export: String,
+}
+
+struct HitGroupShaders {
+    closest_hit: Option<String>,
+    any_hit: Option<String>,
+    intersection: Option<String>,
+}
+
+fn find_hit_group(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    name: &str,
+    depth: usize,
+) -> Result<Option<HitGroupShaders>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for shader messages",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::HitGroup {
+            export_name,
+            closest_hit,
+            any_hit,
+            intersection,
+            ..
+        } = subobject
+            && export_name == name
+        {
+            return Ok(Some(HitGroupShaders {
+                closest_hit: closest_hit.clone(),
+                any_hit: any_hit.clone(),
+                intersection: intersection.clone(),
+            }));
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(found) = find_hit_group(capture, base, name, depth + 1)?
+    {
+        return Ok(Some(found));
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(found) = find_hit_group(capture, *collection, name, depth + 1)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn raytracing_message_targets(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    stage: Option<TraceStage>,
+    export: Option<&str>,
+) -> Result<(ObjectId, Vec<RaytracingMessageTarget>), Error> {
+    if let Some(stage) = stage
+        && !supports_ray_stage(stage)
+    {
+        return Err(windows_error(format!(
+            "Direct3D 12 ray tracing shader messages support only ray tracing stages, not {}",
+            stage.name()
+        )));
+    }
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(windows_error(
+            "Direct3D 12 shader messages event ids start at 1",
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    let md::Command::DispatchRays { desc } = commands[index] else {
+        return Err(windows_error(
+            "Direct3D 12 ray tracing shader messages require a DispatchRays event",
+        ));
+    };
+    let state_object = scan_state_object(capture, &commands, index, "shader messages")?;
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    if object.desc.object_type != 3 {
+        return Err(windows_error(format!(
+            "Direct3D 12 DispatchRays requires a raytracing pipeline state object, got state object {}",
+            state_object.raw()
+        )));
+    }
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let mut targets: Vec<RaytracingMessageTarget> = Vec::new();
+    let add_candidate = |candidate: &ExportCandidate,
+                         requested: Option<TraceStage>,
+                         targets: &mut Vec<RaytracingMessageTarget>|
+     -> Result<(), Error> {
+        if let Some(requested) = requested
+            && candidate.stage != requested
+        {
+            return Err(windows_error(format!(
+                "Direct3D 12 state object {} export {:?} is a {} shader, not {}",
+                state_object.raw(),
+                candidate.export_name,
+                candidate.stage.name(),
+                requested.name()
+            )));
+        }
+        if !targets
+            .iter()
+            .any(|target| target.export == candidate.export_name)
+        {
+            targets.push(RaytracingMessageTarget {
+                stage: candidate.stage,
+                export: candidate.export_name.clone(),
+            });
+        }
+        Ok(())
+    };
+    if let Some(name) = export {
+        if let Some(shaders) = find_hit_group(capture, state_object, name, 0)? {
+            let mut members = Vec::new();
+            for member in [shaders.closest_hit, shaders.any_hit, shaders.intersection]
+                .into_iter()
+                .flatten()
+            {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+            let mut added = 0usize;
+            for member in members {
+                let matching: Vec<&ExportCandidate> = candidates
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.export_name == member || candidate.original_name == member
+                    })
+                    .collect();
+                let candidate = match matching.as_slice() {
+                    [candidate] => *candidate,
+                    [] => {
+                        return Err(windows_error(format!(
+                            "Direct3D 12 hit group {name:?} references shader export {member:?} that the state object does not contain"
+                        )));
+                    }
+                    _ => {
+                        return Err(windows_error(format!(
+                            "Direct3D 12 hit group {name:?} references shader export {member:?} more than once"
+                        )));
+                    }
+                };
+                if let Some(requested) = stage
+                    && candidate.stage != requested
+                {
+                    continue;
+                }
+                add_candidate(candidate, stage, &mut targets)?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err(windows_error(format!(
+                    "Direct3D 12 hit group {name:?} has no {} shader",
+                    stage.map(TraceStage::name).unwrap_or("message")
+                )));
+            }
+            return Ok((state_object, targets));
+        }
+        let matching: Vec<&ExportCandidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.export_name == name)
+            .collect();
+        match matching.as_slice() {
+            [candidate] => {
+                add_candidate(candidate, stage, &mut targets)?;
+                Ok((state_object, targets))
+            }
+            [] => Err(windows_error(format!(
+                "Direct3D 12 state object {} has no export {name:?}",
+                state_object.raw()
+            ))),
+            _ => Err(windows_error(format!(
+                "Direct3D 12 state object {} exports {name:?} more than once",
+                state_object.raw()
+            ))),
+        }
+    } else {
+        let Some(stage) = stage else {
+            return Err(windows_error(
+                "Direct3D 12 ray tracing shader messages require --stage or --export",
+            ));
+        };
+        let candidate =
+            select_export(capture, frame, state_object, desc, &candidates, stage, None)?;
+        targets.push(RaytracingMessageTarget {
+            stage: candidate.stage,
+            export: candidate.export_name,
+        });
+        Ok((state_object, targets))
+    }
+}
+
 pub(super) fn plan_messages(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
     stage: TraceStage,
+    export: Option<&str>,
     site_base: u32,
     capacity: u32,
 ) -> Result<MessagePlan, Error> {
@@ -1808,9 +2097,25 @@ pub(super) fn plan_messages(
             lampas_shader::message::MAX_CAPACITY
         )));
     }
-    if !supports_dxbc_stage(stage) {
+    if !matches!(
+        stage,
+        TraceStage::Vertex
+            | TraceStage::TessellationControl
+            | TraceStage::TessellationEvaluation
+            | TraceStage::Geometry
+            | TraceStage::Fragment
+            | TraceStage::Compute
+            | TraceStage::Task
+            | TraceStage::Mesh
+            | TraceStage::RayGeneration
+            | TraceStage::Intersection
+            | TraceStage::AnyHit
+            | TraceStage::ClosestHit
+            | TraceStage::Miss
+            | TraceStage::Callable
+    ) {
         return Err(windows_error(format!(
-            "Direct3D 12 shader messages support only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages, not {}",
+            "Direct3D 12 shader messages support only vertex, tessellation control, tessellation evaluation, geometry, fragment, compute, task, mesh and ray tracing stages, not {}",
             stage.name()
         )));
     }
@@ -1826,16 +2131,41 @@ pub(super) fn plan_messages(
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
     let command = commands[index];
-    match command {
+    if matches!(
+        command,
         md::Command::DispatchGraph { .. }
-        | md::Command::DispatchRays { .. }
-        | md::Command::DispatchMesh { .. } => {
+            | md::Command::DispatchRays { .. }
+            | md::Command::DispatchMesh { .. }
+    ) {
+        let plan = plan_instrumented(
+            capture,
+            frame,
+            event,
+            stage,
+            export,
+            PlanMode::Messages {
+                stage,
+                site_base,
+                capacity,
+            },
+        )?;
+        let pipeline = plan.pipeline;
+        if plan.instrumented.message_sites.is_empty() {
             return Ok(MessagePlan {
-                pipeline: ObjectId::NONE,
+                pipeline,
                 trace: None,
             });
         }
-        _ => {}
+        return Ok(MessagePlan {
+            pipeline,
+            trace: Some(plan),
+        });
+    }
+    if supports_ray_stage(stage) {
+        return Err(windows_error(format!(
+            "Direct3D 12 {} shader messages require a DispatchRays event",
+            stage.name()
+        )));
     }
     if stage == TraceStage::Compute {
         if !matches!(
@@ -1844,6 +2174,16 @@ pub(super) fn plan_messages(
         ) {
             return Err(windows_error(format!(
                 "Direct3D 12 compute shader messages require a dispatch event, but event {event} is not a dispatch"
+            )));
+        }
+    } else if supports_mesh_stage(stage) {
+        if !matches!(
+            command,
+            md::Command::DispatchMesh { .. } | md::Command::ExecuteIndirect { .. }
+        ) {
+            return Err(windows_error(format!(
+                "Direct3D 12 {} shader messages require a DispatchMesh event, but event {event} is not a mesh dispatch",
+                stage.name()
             )));
         }
     } else if !matches!(
@@ -1859,10 +2199,35 @@ pub(super) fn plan_messages(
     }
     let (pipeline, root_signature) =
         match scan_binding_mode(capture, &commands, index, stage, "shader messages")? {
-            ShaderBinding::GenericProgram { .. } => {
+            ShaderBinding::GenericProgram {
+                state_object,
+                program_name,
+                program_identifier,
+            } => {
+                let plan = plan_generic_program_trace(
+                    capture,
+                    event,
+                    state_object,
+                    &program_name,
+                    &program_identifier,
+                    stage,
+                    export,
+                    PlanMode::Messages {
+                        stage,
+                        site_base,
+                        capacity,
+                    },
+                )?;
+                let pipeline = plan.pipeline;
+                if plan.instrumented.message_sites.is_empty() {
+                    return Ok(MessagePlan {
+                        pipeline,
+                        trace: None,
+                    });
+                }
                 return Ok(MessagePlan {
-                    pipeline: ObjectId::NONE,
-                    trace: None,
+                    pipeline,
+                    trace: Some(plan),
                 });
             }
             ShaderBinding::Pipeline {
@@ -1870,6 +2235,11 @@ pub(super) fn plan_messages(
                 root_signature,
             } => (pipeline, root_signature),
         };
+    if export.is_some() {
+        return Err(windows_error(
+            "--export requires a Direct3D 12 state object or work graph event",
+        ));
+    }
     let pipeline_desc = capture
         .pipelines
         .get(&pipeline)
@@ -1895,7 +2265,7 @@ pub(super) fn plan_messages(
         }
         _ => return unreachable(),
     };
-    if bytecode.is_empty() || lampas_shader::dxil::is_dxil_container(bytecode) {
+    if bytecode.is_empty() {
         return unreachable();
     }
     let root = capture

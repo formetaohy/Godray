@@ -1,6 +1,7 @@
 pub mod bitcode;
 pub mod counts;
 pub mod meshout;
+pub mod message;
 pub mod metadata;
 pub mod module;
 pub mod msout;

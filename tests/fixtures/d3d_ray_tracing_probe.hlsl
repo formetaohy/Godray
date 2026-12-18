@@ -1,3 +1,5 @@
+#include "../../assets/lampas_message.hlsl"
+
 struct Payload {
     int value;
     int pad;
@@ -10,6 +12,7 @@ RWStructuredBuffer<uint> outbuf : register(u0);
 void RayGen() {
     int value = int(DispatchRaysIndex().x) + 40;
     int product = value * 2;
+    LampasMessage("raygen value=%d product=%d", value, product);
 #ifdef PROBE_OVERRIDE
     outbuf[0] = 1000;
 #else
@@ -45,6 +48,7 @@ void RayGen() {
 void MissA(inout Payload payload : SV_RayPayload) {
     int value = payload.pad + 44;
     int product = value * 2;
+    LampasMessage("miss a %d", value);
     payload.value = product / 2;
 }
 
@@ -52,6 +56,7 @@ void MissA(inout Payload payload : SV_RayPayload) {
 void MissB(inout Payload payload : SV_RayPayload) {
     int value = payload.pad + 45;
     int product = value * 2;
+    LampasMessage("miss b %d", value);
     payload.value = product / 2;
 }
 
@@ -59,6 +64,7 @@ void MissB(inout Payload payload : SV_RayPayload) {
 void Callable(inout Payload payload : SV_CallableData) {
     int value = payload.pad + 46;
     int product = value * 2;
+    LampasMessage("callable %d", value);
     payload.value = product / 2;
 }
 
@@ -69,6 +75,7 @@ void ClosestHit(
 ) {
     int value = 42;
     int product = value * 2;
+    LampasMessage("closest hit %d", product / 2);
     payload.value += product / 2;
 }
 
@@ -79,6 +86,7 @@ void ClosestHitAlt(
 ) {
     int value = 47;
     int product = value * 2;
+    LampasMessage("closest hit alt %d", product / 2);
     payload.value += product / 2;
 }
 
@@ -89,5 +97,6 @@ void AnyHit(
 ) {
     int value = 43;
     int product = value * 2;
+    LampasMessage("any hit %d", product / 2);
     payload.value += product / 2;
 }
