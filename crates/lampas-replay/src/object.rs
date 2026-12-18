@@ -2368,6 +2368,12 @@ impl Scene {
                 let counts = build.ranges.counts();
                 let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                     .ty(kind)
+                    .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+                        build.flags,
+                    ))
+                    .mode(vk::BuildAccelerationStructureModeKHR::from_raw(
+                        build.mode as i32,
+                    ))
                     .geometries(&geometries);
                 let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
                 unsafe {

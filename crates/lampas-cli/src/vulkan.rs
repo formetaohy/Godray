@@ -423,6 +423,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             limit,
             validate,
             ..
@@ -491,8 +492,9 @@ pub(crate) fn dispatch(
             crate::report::issues(&model);
             let mut data = entry.borrow_mut();
             data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-            let messages =
-                lampas_replay::message::collect(&data, index, *event, stage, *validate, *limit)?;
+            let messages = lampas_replay::message::collect(
+                &data, index, *event, stage, *group, *validate, *limit,
+            )?;
             Ok(Some(crate::finish_probe(
                 crate::report::messages(&messages),
                 messages.validation.as_ref(),
@@ -531,6 +533,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -555,6 +558,7 @@ pub(crate) fn dispatch(
                         || invocation_index.is_some()
                         || tess_coord.is_some()
                         || export.is_some()
+                        || group.is_some()
                     {
                         return Err(Error::ShaderInstrumentationSelection(
                             "shader value selection requires --event and --stage",
@@ -609,6 +613,7 @@ pub(crate) fn dispatch(
                         index,
                         *event,
                         trace_stage,
+                        *group,
                         *validate,
                     )?;
                     let mut text = lampas_query::adapter::vulkan::shader_instrumentation_text(
@@ -617,13 +622,14 @@ pub(crate) fn dispatch(
                         report.pipeline,
                         report.shader_object,
                         trace_stage.name(),
+                        report.group,
                         &report.plan,
                         &report.counters,
                     );
                     let mut validation = report.validation;
                     if let Some(selection) = selection {
                         let trace = lampas_replay::trace::trace(
-                            &data, index, *event, selection, *validate, *records,
+                            &data, index, *event, selection, *group, *validate, *records,
                         )?;
                         text.push_str(&crate::report::shader_trace(&trace.value));
                         lampas_replay::merge_validation(&mut validation, trace.validation);

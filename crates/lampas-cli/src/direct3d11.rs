@@ -585,12 +585,18 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             limit,
             validate,
             ..
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::MessageStage(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let stage = stage
                 .map(|stage| direct3d11_stage(stage, "Direct3D 11 shader messages"))
@@ -777,6 +783,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -791,6 +798,11 @@ pub(crate) fn dispatch(
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::ShaderInstrumentationSelection(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
@@ -928,6 +940,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -942,6 +955,11 @@ pub(crate) fn dispatch(
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(d3d_error(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             if export.is_some() {
                 return Err(d3d_error(

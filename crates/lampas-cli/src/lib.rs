@@ -855,6 +855,11 @@ enum Command {
         stage: ShaderTraceArg,
         #[arg(
             long,
+            help = "Ray tracing shader group or hit group index to target; defaults to the only matching group"
+        )]
+        group: Option<u32>,
+        #[arg(
+            long,
             num_args = 2,
             value_names = ["X", "Y"],
             help = "Fragment invocation pixel coordinates"
@@ -910,6 +915,11 @@ enum Command {
         event: u32,
         #[arg(long, value_enum, help = "Only show messages from this shader stage")]
         stage: Option<ShaderTraceArg>,
+        #[arg(
+            long,
+            help = "Only show messages from this ray tracing shader group or hit group index"
+        )]
+        group: Option<u32>,
         #[arg(
             long,
             default_value_t = 1024,
@@ -996,6 +1006,11 @@ enum Command {
             help = "Shader stage to instrument for --event"
         )]
         stage: Option<ShaderTraceArg>,
+        #[arg(
+            long,
+            help = "Ray tracing shader group or hit group index to instrument; defaults to the only matching group"
+        )]
+        group: Option<u32>,
         #[arg(
             long,
             num_args = 2,
@@ -1759,6 +1774,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -1795,8 +1811,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let mut data = entry.borrow_mut();
             data.attach_content(&capture, |frame_id, _, _| frame_id == index)?;
-            let trace =
-                lampas_replay::trace::trace(&data, index, event, invocation, validate, records)?;
+            let trace = lampas_replay::trace::trace(
+                &data, index, event, invocation, group, validate, records,
+            )?;
             crate::finish_probe(
                 report::shader_trace(&trace.value),
                 trace.validation.as_ref(),

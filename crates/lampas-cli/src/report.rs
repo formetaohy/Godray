@@ -1876,6 +1876,7 @@ pub fn messages(messages: &lampas_replay::message::Messages) -> String {
         messages.event,
         messages.pipeline,
         messages.shader_object,
+        messages.group,
         &messages.sites,
         &messages.records,
         messages.capacity,
@@ -1891,21 +1892,27 @@ pub fn messages_text(
     capacity: u32,
     truncated: bool,
 ) -> String {
-    messages_text_kind(event, pipeline, false, sites, records, capacity, truncated)
+    messages_text_kind(
+        event, pipeline, false, None, sites, records, capacity, truncated,
+    )
 }
 
 fn messages_text_kind(
     event: u32,
     pipeline: lampas_core::ObjectId,
     shader_object: bool,
+    group: Option<u32>,
     sites: &[lampas_shader::message::MessageSite],
     records: &[lampas_shader::message::Message],
     capacity: u32,
     truncated: bool,
 ) -> String {
+    let group = group
+        .map(|index| format!(" group={index}"))
+        .unwrap_or_default();
     let mut out = if shader_object {
         format!(
-            "messages event={} shaderObject={} sites={} count={} capacity={} truncated {}\n",
+            "messages event={} shaderObject={}{group} sites={} count={} capacity={} truncated {}\n",
             event,
             pipeline,
             sites.len(),
@@ -1915,7 +1922,7 @@ fn messages_text_kind(
         )
     } else {
         format!(
-            "messages event={} pipeline={} sites={} count={} capacity={} truncated {}\n",
+            "messages event={} pipeline={}{group} sites={} count={} capacity={} truncated {}\n",
             event,
             pipeline,
             sites.len(),
@@ -1938,9 +1945,13 @@ fn messages_text_kind(
 }
 
 pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
+    let group = trace
+        .group
+        .map(|index| format!(" group {index}"))
+        .unwrap_or_default();
     let mut out = if trace.shader_object {
         format!(
-            "trace shaderObject {} stage {} invocation {} records {} capacity {} truncated {}\n",
+            "trace shaderObject {} stage {}{group} invocation {} records {} capacity {} truncated {}\n",
             trace.pipeline,
             trace.stage.name(),
             trace.invocation.describe(),
@@ -1950,7 +1961,7 @@ pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
         )
     } else {
         format!(
-            "trace pipeline {} shader {} stage {} invocation {} records {} capacity {} truncated {}\n",
+            "trace pipeline {} shader {} stage {}{group} invocation {} records {} capacity {} truncated {}\n",
             trace.pipeline,
             trace.shader,
             trace.stage.name(),

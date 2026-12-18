@@ -60,26 +60,36 @@ fn glslang() -> Option<PathBuf> {
     None
 }
 
-fn compile_raygen(directory: &Path) -> Result<(), String> {
+fn compile_shaders(directory: &Path) -> Result<(), String> {
     let Some(glslang) = glslang() else {
         return Err("glslangValidator is not installed".to_owned());
     };
-    let output = directory.join("raygen.spv");
-    let status = Command::new(glslang)
-        .arg("-S")
-        .arg("rgen")
-        .arg("tests/fixtures/ray_tracing_probe.rgen.glsl")
-        .arg("-o")
-        .arg(&output)
-        .arg("--target-env")
-        .arg("vulkan1.2")
-        .output()
-        .unwrap();
-    if !status.status.success() {
-        return Err(format!(
-            "glslangValidator failed for the ray generation shader: {}",
-            text(&status.stderr)
-        ));
+    let shaders = [
+        ("rgen", "ray_tracing_probe.rgen.glsl", "raygen.spv"),
+        ("rmiss", "ray_tracing_probe.miss_a.glsl", "miss_a.spv"),
+        ("rmiss", "ray_tracing_probe.miss_b.glsl", "miss_b.spv"),
+        ("rahit", "ray_tracing_probe.ahit.glsl", "ahit.spv"),
+        ("rchit", "ray_tracing_probe.chit.glsl", "chit.spv"),
+        ("rcall", "ray_tracing_probe.call.glsl", "call.spv"),
+    ];
+    for (stage, fixture, output_name) in shaders {
+        let output = directory.join(output_name);
+        let status = Command::new(&glslang)
+            .arg("-S")
+            .arg(stage)
+            .arg(format!("tests/fixtures/{fixture}"))
+            .arg("-o")
+            .arg(&output)
+            .arg("--target-env")
+            .arg("vulkan1.2")
+            .output()
+            .unwrap();
+        if !status.status.success() {
+            return Err(format!(
+                "glslangValidator failed for {fixture}: {}",
+                text(&status.stderr)
+            ));
+        }
     }
     Ok(())
 }
@@ -168,7 +178,7 @@ fn ray_tracing_pipeline_trace_instrumentation_messages_hardware() {
     let directory = TempDir::new("debug");
     let shaders = directory.path().join("shaders");
     std::fs::create_dir_all(&shaders).unwrap();
-    if let Err(reason) = compile_raygen(&shaders) {
+    if let Err(reason) = compile_shaders(&shaders) {
         if skip(&reason) {
             eprintln!("skipping Vulkan ray tracing hardware test: {reason}");
             return;
@@ -236,35 +246,85 @@ fn ray_tracing_pipeline_trace_instrumentation_messages_hardware() {
         replay.contains("compare identical") && replay.contains("validate active messages=0"),
         "ray tracing replay is not clean:\n{replay}"
     );
-    let trace = run_ok(
+    let pipelines = run_ok(
         &registry,
-        &[
+        &["pipelines", &capture_arg],
+        "ray tracing pipelines",
+    );
+    assert!(
+        pipelines.contains("groups=6[")
+            && pipelines.contains("3:triangles:ch=4,ah=3,is=-")
+            && pipelines.contains("4:general:5")
+            && pipelines.contains("5:triangles:ch=4,ah=-,is=-"),
+        "ray tracing pipelines did not map shader groups:\n{pipelines}"
+    );
+    let draw = run_ok(
+        &registry,
+        &["draw", &capture_arg, &event_arg, "--frame", &frame_arg],
+        "ray tracing draw",
+    );
+    assert!(
+        draw.contains("rt stages=")
+            && draw.contains("groups=6[")
+            && draw.contains("3:triangles:ch=4,ah=3,is=-"),
+        "ray tracing draw did not map shader groups:\n{draw}"
+    );
+
+    let trace_cases: [(&str, Option<u32>, &str, &str, &str); 6] = [
+        (
+            "ray-generation",
+            None,
+            "40",
+            "80",
+            "ray-generation launch 0,0,0",
+        ),
+        ("miss", Some(1), "44", "88", "miss launch 0,0,0"),
+        ("miss", Some(2), "45", "90", "miss launch 0,0,0"),
+        (
+            "closest-hit",
+            Some(3),
+            "42",
+            "84",
+            "closest-hit launch 0,0,0",
+        ),
+        ("any-hit", Some(3), "43", "86", "any-hit launch 0,0,0"),
+        ("callable", Some(4), "46", "92", "callable launch 0,0,0"),
+    ];
+    for (stage, group, first, second, invocation) in trace_cases {
+        let mut arguments = vec![
             "trace",
             &capture_arg,
             &event_arg,
             "--frame",
             &frame_arg,
             "--stage",
-            "ray-generation",
+            stage,
             "--invocation",
             "0",
             "0",
             "0",
             "--validate",
-        ],
-        "ray generation trace",
-    );
-    assert!(
-        trace.contains("trace pipeline ")
-            && trace.contains("stage ray-generation")
-            && trace.contains("=> 40")
-            && trace.contains("=> 80")
-            && trace.contains("validate active messages=0"),
-        "ray generation trace failed:\n{trace}"
-    );
-    let instrumentation = run_ok(
-        &registry,
-        &[
+        ];
+        let group_arg = group.map(|group| group.to_string());
+        if let Some(group) = group_arg.as_deref() {
+            arguments.push("--group");
+            arguments.push(group);
+        }
+        let trace = run_ok(&registry, &arguments, &format!("{stage} trace"));
+        let group_text = group
+            .map(|group| format!(" group {group}"))
+            .unwrap_or_default();
+        assert!(
+            trace.contains("trace pipeline ")
+                && trace.contains(&format!(
+                    "stage {stage}{group_text} invocation {invocation}"
+                ))
+                && trace.contains(&format!("=> {first}"))
+                && trace.contains(&format!("=> {second}"))
+                && trace.contains("validate active messages=0"),
+            "{stage} trace failed:\n{trace}"
+        );
+        let mut arguments = vec![
             "instrumentation",
             &capture_arg,
             "--frame",
@@ -272,19 +332,24 @@ fn ray_tracing_pipeline_trace_instrumentation_messages_hardware() {
             "--event",
             &event_arg,
             "--stage",
-            "ray-generation",
+            stage,
             "--validate",
-        ],
-        "ray generation instrumentation",
-    );
-    assert!(
-        instrumentation.contains(&format!(
-            "instrumentation frame {frame} event {trace_event_id} stage ray-generation pipeline ",
-            trace_event_id = trace_event.id.raw()
-        )) && instrumentation.contains("blocks 1")
-            && instrumentation.contains("validate active messages=0"),
-        "ray generation instrumentation failed:\n{instrumentation}"
-    );
+        ];
+        if let Some(group) = group_arg.as_deref() {
+            arguments.push("--group");
+            arguments.push(group);
+        }
+        let instrumentation = run_ok(&registry, &arguments, &format!("{stage} instrumentation"));
+        assert!(
+            instrumentation.contains(&format!(
+                "instrumentation frame {frame} event {} stage {stage}{group_text} pipeline ",
+                trace_event.id.raw()
+            )) && instrumentation.contains("blocks ")
+                && instrumentation.contains("instructions ")
+                && instrumentation.contains("validate active messages=0"),
+            "{stage} instrumentation failed:\n{instrumentation}"
+        );
+    }
     let messages = run_ok(
         &registry,
         &[
@@ -295,13 +360,174 @@ fn ray_tracing_pipeline_trace_instrumentation_messages_hardware() {
             &frame_arg,
             "--validate",
         ],
-        "ray generation messages",
+        "ray tracing messages",
     );
     assert!(
         messages.contains(&format!("messages event={event_arg} pipeline="))
+            && messages.contains("sites=6 count=7")
             && messages.contains("stage=ray generation")
             && messages.contains("text=\"raygen value=40 product=80\"")
+            && messages.contains("text=\"miss-a value=44 product=88\"")
+            && messages.contains("text=\"miss-b value=45 product=90\"")
+            && messages.contains("text=\"closest-hit value=42 product=84\"")
+            && messages.contains("text=\"any-hit value=43 product=86\"")
+            && messages.contains("text=\"callable value=46 product=92\"")
             && messages.contains("validate active messages=0"),
-        "ray generation messages failed:\n{messages}"
+        "ray tracing messages failed:\n{messages}"
+    );
+    let hit_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "3",
+            "--validate",
+        ],
+        "hit group messages",
+    );
+    assert!(
+        hit_messages.contains("group=3 sites=2 count=2")
+            && hit_messages.contains("text=\"closest-hit value=42 product=84\"")
+            && hit_messages.contains("text=\"any-hit value=43 product=86\"")
+            && !hit_messages.contains("raygen value=40"),
+        "hit group messages failed:\n{hit_messages}"
+    );
+    let shared_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "5",
+            "--validate",
+        ],
+        "shared hit group messages",
+    );
+    assert!(
+        shared_messages.contains("group=5 sites=1 count=1")
+            && shared_messages.contains("text=\"closest-hit value=42 product=84\"")
+            && !shared_messages.contains("any-hit"),
+        "shared hit group isolation failed:\n{shared_messages}"
+    );
+    let closest_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--group",
+            "3",
+            "--stage",
+            "closest-hit",
+            "--validate",
+        ],
+        "closest hit group messages",
+    );
+    assert!(
+        closest_messages.contains("group=3 sites=1 count=1")
+            && closest_messages.contains("text=\"closest-hit value=42 product=84\"")
+            && !closest_messages.contains("any-hit"),
+        "closest hit group messages failed:\n{closest_messages}"
+    );
+    let miss_messages = run_ok(
+        &registry,
+        &[
+            "messages",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "miss",
+            "--group",
+            "2",
+            "--validate",
+        ],
+        "miss group messages",
+    );
+    assert!(
+        miss_messages.contains("group=2 sites=1 count=1")
+            && miss_messages.contains("text=\"miss-b value=45 product=90\"")
+            && !miss_messages.contains("miss-a"),
+        "miss group messages failed:\n{miss_messages}"
+    );
+    let ambiguous = lampas(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "miss",
+            "--invocation",
+            "0",
+            "0",
+            "0",
+        ],
+    );
+    assert!(
+        !ambiguous.status.success()
+            && text(&ambiguous.stderr).contains("--group")
+            && text(&ambiguous.stderr).contains("(1,2)"),
+        "ambiguous miss trace did not require --group:\nstdout:{}\nstderr:{}",
+        text(&ambiguous.stdout),
+        text(&ambiguous.stderr)
+    );
+    let wrong_group = lampas(
+        &registry,
+        &[
+            "trace",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "miss",
+            "--group",
+            "0",
+            "--invocation",
+            "0",
+            "0",
+            "0",
+        ],
+    );
+    assert!(
+        !wrong_group.status.success() && text(&wrong_group.stderr).contains("has no miss shader"),
+        "ray generation group accepted a miss stage:\nstdout:{}\nstderr:{}",
+        text(&wrong_group.stdout),
+        text(&wrong_group.stderr)
+    );
+    let out_of_range = lampas(
+        &registry,
+        &[
+            "instrumentation",
+            &capture_arg,
+            "--frame",
+            &frame_arg,
+            "--event",
+            &event_arg,
+            "--stage",
+            "miss",
+            "--group",
+            "9",
+        ],
+    );
+    assert!(
+        !out_of_range.status.success()
+            && text(&out_of_range.stderr).contains("has no shader group 9"),
+        "out of range shader group was accepted:\nstdout:{}\nstderr:{}",
+        text(&out_of_range.stdout),
+        text(&out_of_range.stderr)
     );
 }

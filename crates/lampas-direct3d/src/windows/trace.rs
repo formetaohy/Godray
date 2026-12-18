@@ -2036,6 +2036,7 @@ pub(super) fn conclude_trace(plan: &TracePlan, bytes: &[u8]) -> Result<Trace, Er
         shader: ObjectId::NONE,
         shader_object: false,
         stage: plan.stage,
+        group: None,
         invocation,
         points: plan.instrumented.points.clone(),
         records,

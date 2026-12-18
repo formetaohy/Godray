@@ -329,6 +329,7 @@ pub fn extract_tessellation(
             original: plan.vertex.module,
             spirv: forwarded.spirv.clone(),
             spec_id: 0,
+            patch: crate::instrument::ModulePatch::Stage,
         });
     }
     control_modules.push(InstrumentedModule {
@@ -339,6 +340,7 @@ pub fn extract_tessellation(
         original: plan.control.module,
         spirv: control.spirv.clone(),
         spec_id: control.spec_id,
+        patch: crate::instrument::ModulePatch::Stage,
     });
     let control_instrumentation = Instrumentation {
         modules: control_modules,
@@ -429,6 +431,7 @@ pub fn extract_tessellation(
             original: plan.vertex.module,
             spirv: forwarded.spirv.clone(),
             spec_id: 0,
+            patch: crate::instrument::ModulePatch::Stage,
         });
     }
     if let Some(forward) = &evaluation_forward {
@@ -440,6 +443,7 @@ pub fn extract_tessellation(
             original: plan.control.module,
             spirv: forward.spirv.clone(),
             spec_id: 0,
+            patch: crate::instrument::ModulePatch::Stage,
         });
     }
     evaluation_modules.push(InstrumentedModule {
@@ -450,6 +454,7 @@ pub fn extract_tessellation(
         original: plan.evaluation.module,
         spirv: output.spirv.clone(),
         spec_id: output.spec_id,
+        patch: crate::instrument::ModulePatch::Stage,
     });
     let evaluation_instrumentation = Instrumentation {
         modules: evaluation_modules,

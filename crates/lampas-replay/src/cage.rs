@@ -272,6 +272,7 @@ pub fn extract_cage(
             original: plan.vertex.module,
             spirv: forwarded.spirv,
             spec_id: 0,
+            patch: crate::instrument::ModulePatch::Stage,
         });
     }
     let control_code = crate::shader_probe::stage_code(capture, &plan.stage)?;
@@ -298,6 +299,7 @@ pub fn extract_cage(
         original: plan.stage.module,
         spirv: instrumented.spirv.clone(),
         spec_id: instrumented.spec_id,
+        patch: crate::instrument::ModulePatch::Stage,
     });
     let instrumentation = Instrumentation {
         modules,

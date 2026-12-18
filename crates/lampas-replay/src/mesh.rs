@@ -119,6 +119,7 @@ pub(crate) fn instrument_pipeline(
                     .as_ref()
                     .map(|output| output.spec_id)
                     .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
+                patch: crate::instrument::ModulePatch::Stage,
             })
         }
         _ => None,
@@ -154,6 +155,7 @@ pub(crate) fn instrument_pipeline(
             .map(|output| output.spec_id)
             .or_else(|| task_output.as_ref().map(|output| output.spec_id))
             .unwrap_or(lampas_shader::meshout::DEFAULT_SPEC_ID),
+        patch: crate::instrument::ModulePatch::Stage,
     }];
     if let Some(relay_module) = relay_module {
         modules.push(relay_module);

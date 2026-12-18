@@ -647,6 +647,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -661,6 +662,11 @@ pub(crate) fn dispatch(
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::ShaderInstrumentationSelection(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
@@ -801,6 +807,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -815,6 +822,11 @@ pub(crate) fn dispatch(
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             if export.is_some() {
                 return Err(Error::ShaderTraceSelection(
@@ -880,12 +892,18 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             limit,
             validate,
             ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::MessageStage(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let stage = stage
                 .map(|stage| metal_trace_stage(stage, "shader messages"))

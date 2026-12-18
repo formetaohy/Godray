@@ -13,11 +13,12 @@ pub fn trace(
     frame: u32,
     event_id: u32,
     invocation: Invocation,
+    group: Option<u32>,
     validate: bool,
     capacity: u32,
 ) -> Result<ProbeResult<Trace>, Error> {
     let stage = invocation.stage();
-    let target = crate::shader_probe::resolve(capture, frame, event_id, stage)?;
+    let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group)?;
     let instrumented = trace::instrument(
         &target.code,
         &TraceConfig {
@@ -61,6 +62,7 @@ pub fn trace(
                 original: target.module,
                 spirv: instrumented.spirv,
                 spec_id: instrumented.spec_id,
+                patch: target.patch,
             }],
             size: (u64::from(capacity) + 1) * u64::from(trace::RECORD_BYTES),
             mesh_output: None,
@@ -95,6 +97,7 @@ pub fn trace(
             shader: target.module,
             shader_object,
             stage,
+            group: target.group,
             invocation,
             points,
             records,

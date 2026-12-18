@@ -507,6 +507,7 @@ pub fn extract_vertex(
             original: plan.stage.module,
             spirv: instrumented.spirv.clone(),
             spec_id: instrumented.output.spec_id,
+            patch: crate::instrument::ModulePatch::Stage,
         }],
         size: size.max(1),
         mesh_output: None,

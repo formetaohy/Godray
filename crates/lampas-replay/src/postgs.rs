@@ -300,6 +300,7 @@ pub fn extract_geometry(
                 original: producer.module,
                 spirv: forwarded.spirv,
                 spec_id: 0,
+                patch: crate::instrument::ModulePatch::Stage,
             });
         }
     }
@@ -384,6 +385,7 @@ pub fn extract_geometry(
         original: plan.stage.module,
         spirv: output.spirv.clone(),
         spec_id: output.spec_id,
+        patch: crate::instrument::ModulePatch::Stage,
     });
     let instrumentation = Instrumentation {
         modules,

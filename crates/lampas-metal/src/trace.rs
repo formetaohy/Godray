@@ -119,6 +119,7 @@ pub fn trace(
         shader: plan.shader,
         shader_object: false,
         stage: plan.stage,
+        group: None,
         invocation: plan.invocation,
         points: plan.points,
         records,

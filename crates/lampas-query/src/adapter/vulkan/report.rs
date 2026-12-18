@@ -656,13 +656,13 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let groups = ray_tracing_groups_text(pipeline);
             out.push_str(&format!(
-                "pipeline {} rt stages={stages} groups={} layout={} recursion={} flags={:#x}\n",
+                "pipeline {} rt stages={stages} groups={groups} layout={} recursion={} flags={:#x}\n",
                 label(
                     capture,
                     event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
                 ),
-                pipeline.groups.len(),
                 label(capture, pipeline.layout),
                 pipeline.max_recursion_depth,
                 pipeline.flags
@@ -1092,6 +1092,47 @@ fn pipeline_static_lines(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> V
     lines
 }
 
+fn ray_tracing_groups_text(pipeline: &lampas_model::vulkan::RayTracingPipeline) -> String {
+    if pipeline.groups.is_empty() {
+        return "0".to_owned();
+    }
+    let reference = |index: u32| {
+        if index == u32::MAX {
+            "-".to_owned()
+        } else {
+            index.to_string()
+        }
+    };
+    let groups = pipeline
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| match group.kind {
+            0 => format!("{index}:general:{}", reference(group.general)),
+            1 | 2 => format!(
+                "{index}:{}:ch={},ah={},is={}",
+                if group.kind == 1 {
+                    "triangles"
+                } else {
+                    "procedural"
+                },
+                reference(group.closest_hit),
+                reference(group.any_hit),
+                reference(group.intersection)
+            ),
+            kind => format!(
+                "{index}:{kind}:{},{},{},{}",
+                reference(group.general),
+                reference(group.closest_hit),
+                reference(group.any_hit),
+                reference(group.intersection)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{}[{groups}]", pipeline.groups.len())
+}
+
 pub fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> String {
     let stages = pipeline
         .stages
@@ -1266,12 +1307,12 @@ pub fn pipelines(capture: &Capture) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
+                let groups = ray_tracing_groups_text(pipeline);
                 let mut details = format!(
-                    "layout={} recursion={} flags={:#x} groups={}",
+                    "layout={} recursion={} flags={:#x} groups={groups}",
                     label(capture, pipeline.layout),
                     pipeline.max_recursion_depth,
-                    pipeline.flags,
-                    pipeline.groups.len()
+                    pipeline.flags
                 );
                 if !pipeline.libraries.is_empty() {
                     details.push_str(&format!(
@@ -1703,19 +1744,23 @@ pub fn shader_instrumentation_text(
     pipeline: ObjectId,
     shader_object: bool,
     stage: &str,
+    group: Option<u32>,
     layout: &lampas_shader::counts::Plan,
     counters: &lampas_shader::counts::Counters,
 ) -> String {
+    let group = group
+        .map(|index| format!(" group {index}"))
+        .unwrap_or_default();
     let mut out = if shader_object {
         format!(
-            "instrumentation frame {frame} event {event} stage {stage} shaderObject {} blocks {} instructions {}\n",
+            "instrumentation frame {frame} event {event} stage {stage}{group} shaderObject {} blocks {} instructions {}\n",
             pipeline.raw(),
             layout.blocks.len(),
             layout.instructions.len()
         )
     } else {
         format!(
-            "instrumentation frame {frame} event {event} stage {stage} pipeline {} blocks {} instructions {}\n",
+            "instrumentation frame {frame} event {event} stage {stage}{group} pipeline {} blocks {} instructions {}\n",
             pipeline.raw(),
             layout.blocks.len(),
             layout.instructions.len()

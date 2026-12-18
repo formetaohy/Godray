@@ -88,6 +88,7 @@ pub fn shader_trace(
         shader: shader_id,
         shader_object: false,
         stage: expected,
+        group: None,
         invocation,
         points: instrumented.points,
         records,

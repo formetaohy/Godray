@@ -285,6 +285,7 @@ pub struct Trace {
     pub shader: ObjectId,
     pub shader_object: bool,
     pub stage: TraceStage,
+    pub group: Option<u32>,
     pub invocation: Invocation,
     pub points: Vec<TracePoint>,
     pub records: Vec<TraceRecord>,

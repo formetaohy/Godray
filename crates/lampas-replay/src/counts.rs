@@ -15,6 +15,7 @@ pub struct ShaderCounters {
     pub shader: ObjectId,
     pub shader_object: bool,
     pub stage: TraceStage,
+    pub group: Option<u32>,
     pub plan: Plan,
     pub counters: Counters,
     pub validation: Option<ValidationReport>,
@@ -25,9 +26,10 @@ pub fn instrument(
     frame: u32,
     event_id: u32,
     stage: TraceStage,
+    group: Option<u32>,
     validate: bool,
 ) -> Result<ShaderCounters, Error> {
-    let target = crate::shader_probe::resolve(capture, frame, event_id, stage)?;
+    let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group)?;
     let instrumented = lampas_shader::spirv_counts::instrument(&target.code, None)
         .map_err(|error| Error::UnsupportedCapture(format!("shader instrumentation: {error}")))?;
     let plan = instrumented.plan;
@@ -65,6 +67,7 @@ pub fn instrument(
                 original: target.module,
                 spirv: instrumented.spirv,
                 spec_id: instrumented.spec_id,
+                patch: target.patch,
             }],
             size: plan.buffer_bytes(),
             mesh_output: None,
@@ -99,6 +102,7 @@ pub fn instrument(
         shader: target.module,
         shader_object,
         stage,
+        group: target.group,
         plan,
         counters,
         validation: output.validation,

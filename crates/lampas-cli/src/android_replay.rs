@@ -375,6 +375,7 @@ impl Plan {
             crate::Command::Trace {
                 event,
                 stage,
+                group,
                 pixel,
                 vertex,
                 instance,
@@ -393,6 +394,10 @@ impl Plan {
                 builder.frame(frame);
                 builder.arg("--stage");
                 builder.arg(shader_trace_arg_name(*stage));
+                if let Some(group) = group {
+                    builder.arg("--group");
+                    builder.arg(group.to_string());
+                }
                 if let Some(pixel) = pixel {
                     push_numbers(&mut builder, "--pixel", pixel);
                 }
@@ -418,6 +423,7 @@ impl Plan {
             crate::Command::Messages {
                 event,
                 stage,
+                group,
                 limit,
                 validate,
                 ..
@@ -429,6 +435,10 @@ impl Plan {
                 if let Some(stage) = stage {
                     builder.arg("--stage");
                     builder.arg(shader_trace_arg_name(*stage));
+                }
+                if let Some(group) = group {
+                    builder.arg("--group");
+                    builder.arg(group.to_string());
                 }
                 builder.arg("--limit");
                 builder.arg(limit.to_string());

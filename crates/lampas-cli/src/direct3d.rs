@@ -648,6 +648,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -662,6 +663,11 @@ pub(crate) fn dispatch(
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::ShaderInstrumentationSelection(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
@@ -859,6 +865,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             pixel,
             vertex,
             instance,
@@ -873,6 +880,11 @@ pub(crate) fn dispatch(
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::ShaderTraceSelection(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let trace_stage = match stage {
                 crate::ShaderTraceArg::Vertex => lampas_shader::trace::TraceStage::Vertex,
@@ -988,12 +1000,18 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            group,
             limit,
             validate,
             ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
+            }
+            if group.is_some() {
+                return Err(Error::MessageStage(
+                    "--group is only supported for Vulkan ray tracing pipelines",
+                ));
             }
             let stage = match stage {
                 None => None,

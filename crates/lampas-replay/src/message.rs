@@ -7,7 +7,9 @@ use lampas_shader::message::{
 use lampas_shader::reflect::ShaderStage;
 
 use crate::error::Error;
-use crate::instrument::{InstrumentedModule, ShaderObjectBinding, ShaderProbe, ShaderProbeBinding};
+use crate::instrument::{
+    InstrumentedModule, ModulePatch, ShaderObjectBinding, ShaderProbe, ShaderProbeBinding,
+};
 use crate::replay::{Boundary, Options, ValidationReport};
 
 const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
@@ -16,6 +18,7 @@ pub struct Messages {
     pub event: u32,
     pub pipeline: ObjectId,
     pub shader_object: bool,
+    pub group: Option<u32>,
     pub sites: Vec<MessageSite>,
     pub records: Vec<Message>,
     pub capacity: u32,
@@ -28,6 +31,7 @@ pub fn collect(
     frame: u32,
     event_id: u32,
     stage: Option<ShaderStage>,
+    group: Option<u32>,
     validate: bool,
     capacity: u32,
 ) -> Result<Messages, Error> {
@@ -48,57 +52,79 @@ pub fn collect(
             "shader messages of a non draw or dispatch event",
         ));
     }
-    let (target_id, shader_object, stages) = if let Some(pipeline_id) = event.pipeline {
-        let object_entry = capture
-            .objects
-            .get(pipeline_id)
-            .ok_or(Error::MissingObject(pipeline_id.raw()))?;
-        let stages: Vec<(u32, ObjectId)> = match &object_entry.object {
-            Object::GraphicsPipeline(pipeline) => pipeline
-                .stages
-                .iter()
-                .map(|stage| (stage.stage, stage.module))
-                .collect(),
-            Object::ComputePipeline(pipeline) => {
-                vec![(pipeline.stage.stage, pipeline.stage.module)]
-            }
-            Object::RayTracingPipeline(pipeline) => pipeline
-                .stages
-                .iter()
-                .map(|stage| (stage.stage, stage.module))
-                .collect(),
-            _ => {
+    let (target_id, shader_object, stages): (ObjectId, bool, Vec<(u32, ObjectId, ModulePatch)>) =
+        if let Some(pipeline_id) = event.pipeline {
+            let object_entry = capture
+                .objects
+                .get(pipeline_id)
+                .ok_or(Error::MissingObject(pipeline_id.raw()))?;
+            let stages = match &object_entry.object {
+                Object::GraphicsPipeline(pipeline) => pipeline
+                    .stages
+                    .iter()
+                    .map(|stage| (stage.stage, stage.module, ModulePatch::Stage))
+                    .collect(),
+                Object::ComputePipeline(pipeline) => {
+                    vec![(
+                        pipeline.stage.stage,
+                        pipeline.stage.module,
+                        ModulePatch::Stage,
+                    )]
+                }
+                Object::RayTracingPipeline(pipeline) => {
+                    crate::shader_probe::ray_tracing_message_stages(
+                        pipeline_id,
+                        pipeline,
+                        stage,
+                        group,
+                    )?
+                    .into_iter()
+                    .map(|entry| (entry.stage_flag, entry.module, entry.patch))
+                    .collect()
+                }
+                _ => {
+                    if let Some(group) = group {
+                        return Err(Error::UnsupportedCapture(format!(
+                            "pipeline {} is not a ray tracing pipeline, so shader group {group} cannot be selected",
+                            pipeline_id.raw()
+                        )));
+                    }
+                    return Err(Error::UnsupportedCapture(format!(
+                        "pipeline {} cannot run shader messages",
+                        pipeline_id.raw()
+                    )));
+                }
+            };
+            (pipeline_id, false, stages)
+        } else {
+            if let Some(group) = group {
                 return Err(Error::UnsupportedCapture(format!(
-                    "pipeline {} cannot run shader messages",
-                    pipeline_id.raw()
+                    "event {event_id} has no ray tracing pipeline, so shader group {group} cannot be selected"
                 )));
             }
-        };
-        (pipeline_id, false, stages)
-    } else {
-        let state = event.state.as_ref().ok_or_else(|| {
-            Error::UnsupportedCapture(format!("event {event_id} has no captured state"))
-        })?;
-        let mut stages = Vec::new();
-        for (flags, id) in &state.shader_objects {
-            if *flags == 0 {
-                continue;
+            let state = event.state.as_ref().ok_or_else(|| {
+                Error::UnsupportedCapture(format!("event {event_id} has no captured state"))
+            })?;
+            let mut stages = Vec::new();
+            for (flags, id) in &state.shader_objects {
+                if *flags == 0 {
+                    continue;
+                }
+                if flags.count_ones() != 1 {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "shader object {} binding combines stage flags {flags:#x}, which shader messages cannot map",
+                        id.raw()
+                    )));
+                }
+                stages.push((*flags, *id, ModulePatch::Stage));
             }
-            if flags.count_ones() != 1 {
+            let Some(target_id) = stages.first().map(|(_, id, _)| *id) else {
                 return Err(Error::UnsupportedCapture(format!(
-                    "shader object {} binding combines stage flags {flags:#x}, which shader messages cannot map",
-                    id.raw()
+                    "event {event_id} has no pipeline or shader object bound"
                 )));
-            }
-            stages.push((*flags, *id));
-        }
-        let Some(target_id) = stages.first().map(|(_, id)| *id) else {
-            return Err(Error::UnsupportedCapture(format!(
-                "event {event_id} has no pipeline or shader object bound"
-            )));
+            };
+            (target_id, true, stages)
         };
-        (target_id, true, stages)
-    };
     let end = event.command_end;
     let start = model.events[..index]
         .iter()
@@ -123,7 +149,7 @@ pub fn collect(
     };
     let mut sites = Vec::new();
     let mut modules = Vec::new();
-    for (flag, module_id) in stages {
+    for (flag, module_id, patch) in stages {
         let Some(module_stage) = ShaderStage::from_vulkan_flag(flag) else {
             return Err(Error::UnsupportedCapture(format!(
                 "shader object or pipeline {} has shader stage flag {flag:#x}, which has no shader messages mapping",
@@ -175,6 +201,7 @@ pub fn collect(
             original: module_id,
             spirv: instrumented.spirv,
             spec_id: instrumented.spec_id,
+            patch,
         });
     }
     if modules.is_empty() {
@@ -182,6 +209,7 @@ pub fn collect(
             event: event_id,
             pipeline: target_id,
             shader_object,
+            group,
             sites,
             records: Vec::new(),
             capacity,
@@ -259,6 +287,7 @@ pub fn collect(
         event: event_id,
         pipeline: target_id,
         shader_object,
+        group,
         sites,
         records,
         capacity,

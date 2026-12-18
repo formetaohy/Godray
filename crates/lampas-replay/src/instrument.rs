@@ -8,6 +8,19 @@ use lampas_model::vulkan::{
 use crate::error::{Error, check};
 use crate::object::Scene;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ModulePatch {
+    #[default]
+    Stage,
+    RayTracingStage {
+        stage_index: u32,
+    },
+    RayTracingGroup {
+        group: u32,
+        stage_index: u32,
+    },
+}
+
 pub struct InstrumentedModule {
     pub pipeline: ObjectId,
     pub destination: ObjectId,
@@ -16,6 +29,7 @@ pub struct InstrumentedModule {
     pub original: ObjectId,
     pub spirv: Vec<u32>,
     pub spec_id: u32,
+    pub patch: ModulePatch,
 }
 
 pub struct Instrumentation {
@@ -215,10 +229,70 @@ pub(crate) fn apply_instrumentation(
             Object::RayTracingPipeline(pipeline) => {
                 let mut patched: lampas_model::vulkan::RayTracingPipeline = pipeline.clone();
                 for module in &modules {
-                    for stage in patched.stages.iter_mut() {
-                        if stage.stage == module.stage && stage.module == module.original {
+                    match module.patch {
+                        ModulePatch::Stage => {
+                            patch_matching_stage(&mut patched, module, address);
+                        }
+                        ModulePatch::RayTracingStage { stage_index } => {
+                            let stage = patched.stages.get_mut(stage_index as usize).ok_or_else(
+                                || {
+                                    Error::UnsupportedCapture(format!(
+                                        "ray tracing pipeline {} has no shader stage {stage_index}",
+                                        pipeline_id.raw()
+                                    ))
+                                },
+                            )?;
+                            verify_ray_stage(pipeline_id, stage_index, stage, module)?;
                             stage.module = module.module;
                             merge_spec_constant(stage, module.spec_id, address);
+                        }
+                        ModulePatch::RayTracingGroup { group, stage_index } => {
+                            let original = patched
+                                .stages
+                                .get(stage_index as usize)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    Error::UnsupportedCapture(format!(
+                                        "ray tracing pipeline {} has no shader stage {stage_index}",
+                                        pipeline_id.raw()
+                                    ))
+                                })?;
+                            verify_ray_stage(pipeline_id, stage_index, &original, module)?;
+                            let mut cloned = original;
+                            cloned.module = module.module;
+                            merge_spec_constant(&mut cloned, module.spec_id, address);
+                            let new_index = u32::try_from(patched.stages.len()).map_err(|_| {
+                                Error::UnsupportedCapture(
+                                    "ray tracing pipeline has too many stages to clone one"
+                                        .to_owned(),
+                                )
+                            })?;
+                            patched.stages.push(cloned);
+                            let entry =
+                                patched.groups.get_mut(group as usize).ok_or_else(|| {
+                                    Error::UnsupportedCapture(format!(
+                                        "ray tracing pipeline {} has no shader group {group}",
+                                        pipeline_id.raw()
+                                    ))
+                                })?;
+                            let mut rewired = false;
+                            for shader in [
+                                &mut entry.general,
+                                &mut entry.closest_hit,
+                                &mut entry.any_hit,
+                                &mut entry.intersection,
+                            ] {
+                                if *shader == stage_index {
+                                    *shader = new_index;
+                                    rewired = true;
+                                }
+                            }
+                            if !rewired {
+                                return Err(Error::UnsupportedCapture(format!(
+                                    "ray tracing pipeline {} shader group {group} does not reference stage {stage_index}",
+                                    pipeline_id.raw()
+                                )));
+                            }
                         }
                     }
                 }
@@ -337,6 +411,35 @@ pub(crate) fn apply_instrumentation(
 
 pub(crate) fn merge_spec_constant(stage: &mut PipelineStage, spec_id: u32, address: u64) {
     merge_specialization(&mut stage.specialization, spec_id, address);
+}
+
+fn patch_matching_stage(
+    pipeline: &mut lampas_model::vulkan::RayTracingPipeline,
+    module: &InstrumentedModule,
+    address: u64,
+) {
+    for stage in &mut pipeline.stages {
+        if stage.stage == module.stage && stage.module == module.original {
+            stage.module = module.module;
+            merge_spec_constant(stage, module.spec_id, address);
+        }
+    }
+}
+
+fn verify_ray_stage(
+    pipeline: ObjectId,
+    stage_index: u32,
+    stage: &PipelineStage,
+    module: &InstrumentedModule,
+) -> Result<(), Error> {
+    if stage.stage != module.stage || stage.module != module.original {
+        return Err(Error::UnsupportedCapture(format!(
+            "ray tracing pipeline {} shader stage {stage_index} no longer matches the instrumented {} shader",
+            pipeline.raw(),
+            module.stage
+        )));
+    }
+    Ok(())
 }
 
 fn merge_specialization(specialization: &mut Specialization, spec_id: u32, address: u64) {

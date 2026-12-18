@@ -1787,13 +1787,24 @@ fn alternate_sbt_region(
         }
         let absolute = offset + local;
         let handle = &captured[absolute..absolute + handle_size];
-        if let Some(group) = original
+        let matching: Vec<usize> = original
             .captured
             .chunks_exact(handle_size)
-            .position(|chunk| chunk == handle)
-        {
-            let start = group * handle_size;
+            .enumerate()
+            .filter_map(|(index, chunk)| (chunk == handle).then_some(index))
+            .collect();
+        if let Some(first) = matching.first().copied() {
+            let start = first * handle_size;
             let replacement = &alternate.replay[start..start + handle_size];
+            if matching.iter().any(|index| {
+                let start = index * handle_size;
+                &alternate.replay[start..start + handle_size] != replacement
+            }) {
+                return Err(Error::UnsupportedCapture(format!(
+                    "shader binding table handle matches shader groups {:?} whose instrumented handles differ, so replay cannot isolate the targeted shader group",
+                    matching
+                )));
+            }
             slice[local..local + handle_size].copy_from_slice(replacement);
         }
         if region.stride == 0 {
@@ -7957,6 +7968,9 @@ impl Replayer {
         );
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(kind)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+                build.flags,
+            ))
             .geometries(&geometries);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe {
@@ -11692,6 +11706,9 @@ pub(crate) fn build_scratch_size(
     let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::from_raw(
             structure.kind as i32,
+        ))
+        .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+            build.flags,
         ))
         .mode(vk::BuildAccelerationStructureModeKHR::from_raw(
             build.mode as i32,

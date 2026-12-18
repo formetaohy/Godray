@@ -1,14 +1,17 @@
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, DrawState, Event, EventKind, Frame};
 use lampas_model::vulkan::{
-    DynamicKind, DynamicState, GraphicsPipeline, Object, SHADER_CODE_TYPE_SPIRV, ShaderObject,
-    Specialization,
+    DynamicKind, DynamicState, GraphicsPipeline, Object, RayTracingPipeline,
+    SHADER_CODE_TYPE_SPIRV, ShaderGroup, ShaderObject, Specialization,
 };
+use lampas_shader::reflect::ShaderStage;
 use lampas_shader::trace::TraceStage;
 
 use crate::error::Error;
+use crate::instrument::ModulePatch;
 
 pub(crate) const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
+const SHADER_UNUSED: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StageRef {
@@ -30,10 +33,19 @@ pub(crate) struct StageTarget {
     pub code: Vec<u32>,
     pub stage_flag: u32,
     pub binding: ProbeBinding,
+    pub group: Option<u32>,
+    pub patch: ModulePatch,
     pub start: u32,
     pub end: u32,
     pub command: (u32, u32),
     pub depth: u32,
+}
+
+pub(crate) struct RayTracingStageRef {
+    pub stage_flag: u32,
+    pub module: ObjectId,
+    pub patch: ModulePatch,
+    pub group: Option<u32>,
 }
 
 pub(crate) fn shader_object(capture: &Capture, id: ObjectId) -> Result<&ShaderObject, Error> {
@@ -258,11 +270,250 @@ pub(crate) fn shader_object_alternates(
     Ok(result)
 }
 
+fn group_references(group: &ShaderGroup) -> [u32; 4] {
+    [
+        group.general,
+        group.closest_hit,
+        group.any_hit,
+        group.intersection,
+    ]
+}
+
+fn stage_reference_count(pipeline: &RayTracingPipeline, stage_index: u32) -> usize {
+    pipeline
+        .groups
+        .iter()
+        .map(|group| {
+            group_references(group)
+                .into_iter()
+                .filter(|reference| *reference == stage_index)
+                .count()
+        })
+        .sum()
+}
+
+fn group_name(group_index: u32, pipeline: &RayTracingPipeline) -> String {
+    let Some(group) = pipeline.groups.get(group_index as usize) else {
+        return format!("shader group {group_index}");
+    };
+    let kind =
+        lampas_model::vulkan::names::ray_tracing_shader_group_type(group.kind).unwrap_or("UNKNOWN");
+    format!("{kind} shader group {group_index}")
+}
+
+fn resolve_ray_tracing_stage(
+    pipeline_id: ObjectId,
+    pipeline: &RayTracingPipeline,
+    stage_flag: u32,
+    stage: TraceStage,
+    group: Option<u32>,
+) -> Result<RayTracingStageRef, Error> {
+    if let Some(group_index) = group {
+        let Some(entry) = pipeline.groups.get(group_index as usize) else {
+            return Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipeline {} has no shader group {group_index} (groups {})",
+                pipeline_id.raw(),
+                pipeline.groups.len()
+            )));
+        };
+        let mut candidates = Vec::new();
+        for index in group_references(entry) {
+            if index == SHADER_UNUSED {
+                continue;
+            }
+            let Some(stage_entry) = pipeline.stages.get(index as usize) else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "ray tracing pipeline {} shader group {group_index} references missing shader stage {index}",
+                    pipeline_id.raw()
+                )));
+            };
+            if stage_entry.stage == stage_flag && !candidates.contains(&index) {
+                candidates.push(index);
+            }
+        }
+        let stage_index = match candidates.as_slice() {
+            [] => {
+                return Err(Error::UnsupportedCapture(format!(
+                    "ray tracing pipeline {} {} has no {} shader",
+                    pipeline_id.raw(),
+                    group_name(group_index, pipeline),
+                    stage.name()
+                )));
+            }
+            [stage_index] => *stage_index,
+            _ => {
+                return Err(Error::UnsupportedCapture(format!(
+                    "ray tracing pipeline {} {} references several {} shaders",
+                    pipeline_id.raw(),
+                    group_name(group_index, pipeline),
+                    stage.name()
+                )));
+            }
+        };
+        let stage_entry = &pipeline.stages[stage_index as usize];
+        let patch = if stage_reference_count(pipeline, stage_index) == 1 {
+            ModulePatch::RayTracingStage { stage_index }
+        } else {
+            ModulePatch::RayTracingGroup {
+                group: group_index,
+                stage_index,
+            }
+        };
+        return Ok(RayTracingStageRef {
+            stage_flag: stage_entry.stage,
+            module: stage_entry.module,
+            patch,
+            group: Some(group_index),
+        });
+    }
+    let matching: Vec<u32> = pipeline
+        .stages
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.stage == stage_flag)
+        .map(|(index, _)| index as u32)
+        .collect();
+    match matching.as_slice() {
+        [] => Err(Error::UnsupportedCapture(format!(
+            "ray tracing pipeline {} has no {} shader stage",
+            pipeline_id.raw(),
+            stage.name()
+        ))),
+        [stage_index] => {
+            let stage_entry = &pipeline.stages[*stage_index as usize];
+            Ok(RayTracingStageRef {
+                stage_flag: stage_entry.stage,
+                module: stage_entry.module,
+                patch: ModulePatch::RayTracingStage {
+                    stage_index: *stage_index,
+                },
+                group: None,
+            })
+        }
+        _ => {
+            let groups: Vec<String> = pipeline
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    group_references(entry)
+                        .into_iter()
+                        .any(|reference| matching.contains(&reference))
+                })
+                .map(|(index, _)| index.to_string())
+                .collect();
+            let hint = if groups.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", groups.join(","))
+            };
+            Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipeline {} has {} {} shader stages; select one with --group{hint}",
+                pipeline_id.raw(),
+                matching.len(),
+                stage.name()
+            )))
+        }
+    }
+}
+
+pub(crate) fn ray_tracing_message_stages(
+    pipeline_id: ObjectId,
+    pipeline: &RayTracingPipeline,
+    filter: Option<ShaderStage>,
+    group: Option<u32>,
+) -> Result<Vec<RayTracingStageRef>, Error> {
+    if let Some(group_index) = group {
+        let Some(entry) = pipeline.groups.get(group_index as usize) else {
+            return Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipeline {} has no shader group {group_index} (groups {})",
+                pipeline_id.raw(),
+                pipeline.groups.len()
+            )));
+        };
+        let mut indices = Vec::new();
+        for index in group_references(entry) {
+            if index == SHADER_UNUSED || indices.contains(&index) {
+                continue;
+            }
+            if pipeline.stages.get(index as usize).is_none() {
+                return Err(Error::UnsupportedCapture(format!(
+                    "ray tracing pipeline {} shader group {group_index} references missing shader stage {index}",
+                    pipeline_id.raw()
+                )));
+            }
+            indices.push(index);
+        }
+        let mut result = Vec::new();
+        for index in indices {
+            let stage_entry = &pipeline.stages[index as usize];
+            let Some(shader_stage) = ShaderStage::from_vulkan_flag(stage_entry.stage) else {
+                return Err(Error::UnsupportedCapture(format!(
+                    "ray tracing pipeline {} shader stage {index} has shader stage flag {:#x}, which has no shader messages mapping",
+                    pipeline_id.raw(),
+                    stage_entry.stage
+                )));
+            };
+            if filter.is_some_and(|requested| requested != shader_stage) {
+                continue;
+            }
+            let patch = if stage_reference_count(pipeline, index) == 1 {
+                ModulePatch::RayTracingStage { stage_index: index }
+            } else {
+                ModulePatch::RayTracingGroup {
+                    group: group_index,
+                    stage_index: index,
+                }
+            };
+            result.push(RayTracingStageRef {
+                stage_flag: stage_entry.stage,
+                module: stage_entry.module,
+                patch,
+                group: Some(group_index),
+            });
+        }
+        if result.is_empty() {
+            let requested = filter
+                .map(|stage| format!("{} shader", stage.name()))
+                .unwrap_or_else(|| "shader".to_owned());
+            return Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipeline {} {} has no {requested}",
+                pipeline_id.raw(),
+                group_name(group_index, pipeline)
+            )));
+        }
+        return Ok(result);
+    }
+    let mut result = Vec::new();
+    for (index, stage_entry) in pipeline.stages.iter().enumerate() {
+        let Some(shader_stage) = ShaderStage::from_vulkan_flag(stage_entry.stage) else {
+            return Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipeline {} shader stage {index} has shader stage flag {:#x}, which has no shader messages mapping",
+                pipeline_id.raw(),
+                stage_entry.stage
+            )));
+        };
+        if filter.is_some_and(|requested| requested != shader_stage) {
+            continue;
+        }
+        result.push(RayTracingStageRef {
+            stage_flag: stage_entry.stage,
+            module: stage_entry.module,
+            patch: ModulePatch::RayTracingStage {
+                stage_index: index as u32,
+            },
+            group: None,
+        });
+    }
+    Ok(result)
+}
+
 pub(crate) fn resolve(
     capture: &Capture,
     frame: u32,
     event_id: u32,
     stage: TraceStage,
+    group: Option<u32>,
 ) -> Result<StageTarget, Error> {
     let model = Frame::build(capture, frame)?;
     let index = model
@@ -283,11 +534,21 @@ pub(crate) fn resolve(
         )));
     }
     let flag = stage.shader_stage().vulkan_flag();
+    let mut target_group = None;
+    let mut target_patch = ModulePatch::Stage;
     let (pipeline_id, module_id, stage_flag, binding) = if let Some(pipeline_id) = event.pipeline {
         let object_entry = capture
             .objects
             .get(pipeline_id)
             .ok_or(Error::MissingObject(pipeline_id.raw()))?;
+        if let Some(group) = group
+            && !matches!(object_entry.object, Object::RayTracingPipeline(_))
+        {
+            return Err(Error::UnsupportedCapture(format!(
+                "pipeline {} is not a ray tracing pipeline, so shader group {group} cannot be selected",
+                pipeline_id.raw()
+            )));
+        }
         let (module_id, stage_flag) = match (&object_entry.object, stage) {
             (Object::GraphicsPipeline(pipeline), stage)
                 if !stage.is_ray_tracing() && stage != TraceStage::Compute =>
@@ -315,18 +576,11 @@ pub(crate) fn resolve(
                 (pipeline.stage.module, pipeline.stage.stage)
             }
             (Object::RayTracingPipeline(pipeline), stage) if stage.is_ray_tracing() => {
-                let stage_entry = pipeline
-                    .stages
-                    .iter()
-                    .find(|entry| entry.stage == flag)
-                    .ok_or_else(|| {
-                        Error::UnsupportedCapture(format!(
-                            "ray tracing pipeline {} has no {} shader stage",
-                            pipeline_id.raw(),
-                            stage.name()
-                        ))
-                    })?;
-                (stage_entry.module, stage_entry.stage)
+                let resolved =
+                    resolve_ray_tracing_stage(pipeline_id, pipeline, flag, stage, group)?;
+                target_group = resolved.group;
+                target_patch = resolved.patch;
+                (resolved.module, resolved.stage_flag)
             }
             _ => {
                 return Err(Error::UnsupportedCapture(format!(
@@ -350,6 +604,11 @@ pub(crate) fn resolve(
             ProbeBinding::Pipeline { bind_point },
         )
     } else {
+        if let Some(group) = group {
+            return Err(Error::UnsupportedCapture(format!(
+                "event {event_id} has no ray tracing pipeline, so shader group {group} cannot be selected"
+            )));
+        }
         if stage.is_ray_tracing() {
             return Err(Error::UnsupportedCapture(format!(
                 "shader object {} traces do not support ray tracing stages",
@@ -407,6 +666,8 @@ pub(crate) fn resolve(
         code,
         stage_flag,
         binding,
+        group: target_group,
+        patch: target_patch,
         start,
         end,
         command,
