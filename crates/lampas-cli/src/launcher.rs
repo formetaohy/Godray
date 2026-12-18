@@ -6,13 +6,14 @@ use lampas_format::{CaptureReader, Verification};
 use crate::Error;
 
 pub(crate) fn confirm_capture(path: &Path) -> Result<(), Error> {
-    let mut reader = CaptureReader::open(path, Verification::Structural)?;
-    loop {
-        match reader.next_metadata_chunk()? {
-            Some(_) => continue,
-            None => return Ok(()),
-        }
-    }
+    verify_capture(path)?;
+    Ok(())
+}
+
+pub(crate) fn verify_capture(path: &Path) -> Result<(), lampas_format::Error> {
+    let mut reader = CaptureReader::open(path, Verification::Complete)?;
+    while reader.next_metadata_chunk()?.is_some() {}
+    Ok(())
 }
 
 pub(crate) fn executable_directory() -> Result<PathBuf, Error> {

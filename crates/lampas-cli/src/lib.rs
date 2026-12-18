@@ -172,6 +172,11 @@ pub enum Error {
     QueryMismatch { count: usize },
     #[error("the captures differ")]
     CapturesDiffer,
+    #[error("cannot diff captures from different APIs: left {left}, right {right}")]
+    DiffApi {
+        left: &'static str,
+        right: &'static str,
+    },
     #[error("{0}")]
     Minimize(lampas_minimize::oracle::Error),
     #[error("shader trace records must be between 1 and {max}")]
@@ -204,11 +209,35 @@ pub enum Error {
     Provision(#[from] lampas_provision::Error),
     #[error("{0}")]
     Update(#[from] lampas_update::Error),
+    #[error("{source}")]
+    Reported {
+        output: String,
+        #[source]
+        source: Box<Error>,
+    },
 }
 
 impl Error {
+    pub fn with_output(self, output: String) -> Self {
+        if output.is_empty() {
+            return self;
+        }
+        Self::Reported {
+            output,
+            source: Box::new(self),
+        }
+    }
+
+    pub fn split_output(self) -> (Self, String) {
+        match self {
+            Self::Reported { output, source } => (*source, output),
+            other => (other, String::new()),
+        }
+    }
+
     pub const fn exit_code(&self) -> i32 {
         match self {
+            Self::Reported { source, .. } => source.exit_code(),
             Self::ReplayMismatch { .. }
             | Self::ReplayUnproven { .. }
             | Self::ReplayUncovered { .. }
@@ -222,6 +251,33 @@ impl Error {
             _ => 1,
         }
     }
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn note(text: impl AsRef<str>) {
+    let text = text.as_ref();
+    NOTES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(buffer) = slot.as_mut() {
+            buffer.push_str(text);
+            buffer.push('\n');
+        } else {
+            eprintln!("{text}");
+        }
+    });
+}
+
+pub(crate) fn capture_notes<T>(action: impl FnOnce() -> T) -> (T, String) {
+    let previous = NOTES.with(|slot| slot.borrow_mut().replace(String::new()));
+    let result = action();
+    let notes = NOTES
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    NOTES.with(|slot| *slot.borrow_mut() = previous);
+    (result, notes)
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -1061,6 +1117,8 @@ enum Command {
         records: u32,
         #[arg(long, help = "Enable the validation layer during instrumentation")]
         validate: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
     },
     #[command(about = "List queue submissions and presents")]
     Submissions {
@@ -1257,7 +1315,20 @@ pub fn run() -> Result<(), Error> {
     }
     let notify = !matches!(&arguments.command, Command::Update);
     let mut session = session::Session::default();
-    let output = execute(arguments.command, &mut session)?;
+    let (result, notes) = capture_notes(|| execute(arguments.command, &mut session));
+    if !notes.is_empty() {
+        eprint!("{notes}");
+    }
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            let (error, output) = error.split_output();
+            if !output.is_empty() {
+                print!("{output}");
+            }
+            return Err(error);
+        }
+    };
     print!("{output}");
     if notify {
         print_update_notification();
@@ -1318,8 +1389,7 @@ pub(crate) fn finish_probe(
 ) -> Result<String, Error> {
     let errors = report::validation(&mut text, validation);
     if errors > 0 {
-        print!("{text}");
-        return Err(Error::ReplayValidation { count: errors });
+        return Err(Error::ReplayValidation { count: errors }.with_output(text));
     }
     Ok(text)
 }
@@ -1668,7 +1738,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     force,
                 )?;
             }
-            print!("{}", report::replay(&report, &data, out.as_deref()));
+            let text = report::replay(&report, &data, out.as_deref());
             if let Some(validation) = &report.validation {
                 let count = validation
                     .messages
@@ -1676,7 +1746,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     .filter(|message| message.starts_with("error"))
                     .count();
                 if count > 0 {
-                    return Err(Error::ReplayValidation { count });
+                    return Err(Error::ReplayValidation { count }.with_output(text));
                 }
             }
             if let Some(comparison) = &report.comparison
@@ -1686,12 +1756,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     return Err(Error::ReplayMismatch {
                         differing: comparison.differing_bytes,
                         total: comparison.total_bytes,
-                    });
+                    }
+                    .with_output(text));
                 }
                 if comparison.unreadable_bytes > 0 {
                     return Err(Error::ReplayUnreadable {
                         bytes: comparison.unreadable_bytes,
-                    });
+                    }
+                    .with_output(text));
                 }
                 if !comparison.unordered.is_empty() {
                     return Err(Error::ReplayUnproven {
@@ -1702,34 +1774,39 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                             .map(|span| span.resource)
                             .collect::<BTreeSet<_>>()
                             .len(),
-                    });
+                    }
+                    .with_output(text));
                 }
                 if comparison.uncovered_resources > 0 {
                     return Err(Error::ReplayUncovered {
                         resources: comparison.uncovered_resources,
                         bytes: comparison.uncovered_bytes,
-                    });
+                    }
+                    .with_output(text));
                 }
                 if comparison.uncaptured_resources > 0 {
                     return Err(Error::ReplayUncaptured {
                         resources: comparison.uncaptured_resources,
-                    });
+                    }
+                    .with_output(text));
                 }
                 if comparison.total_bytes == 0 {
-                    return Err(Error::ReplayNoBytes);
+                    return Err(Error::ReplayNoBytes.with_output(text));
                 }
                 return Err(Error::ReplayUnverified {
                     bytes: comparison
                         .unverified_bytes
                         .saturating_add(comparison.unproven_bytes),
-                });
+                }
+                .with_output(text));
             }
             if report.queries.mismatched > 0 {
                 return Err(Error::QueryMismatch {
                     count: report.queries.mismatched,
-                });
+                }
+                .with_output(text));
             }
-            String::new()
+            text
         }
         Command::Profile {
             capture, validate, ..
@@ -1756,8 +1833,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let mut out = report::profile(&profile);
             let errors = report::validation(&mut out, validation.as_ref());
             if errors > 0 {
-                print!("{out}");
-                return Err(Error::ReplayValidation { count: errors });
+                return Err(Error::ReplayValidation { count: errors }.with_output(out));
             }
             out
         }
@@ -1843,11 +1919,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let text = report::shaders(&data);
                 if let Some(directory) = dump {
                     let written = report::dump_shaders(&data, &directory, force)?;
-                    eprintln!("spirv {} files={written}", directory.display());
+                    note(format!("spirv {} files={written}", directory.display()));
                 }
                 if let Some(directory) = disassemble {
                     let written = shader::disassemble_all(&data, &directory, force)?;
-                    eprintln!("spvasm {} files={written}", directory.display());
+                    note(format!("spvasm {} files={written}", directory.display()));
                 }
                 text
             }

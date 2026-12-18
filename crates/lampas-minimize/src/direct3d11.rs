@@ -20,6 +20,7 @@ pub struct Direct3D11Plan {
     structural: BTreeSet<ObjectId>,
     all_resources: BTreeSet<ObjectId>,
     action_positions: Vec<usize>,
+    command_count: usize,
 }
 
 fn split_accesses(
@@ -67,6 +68,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3D11Plan, Error> {
     } else {
         vec![0]
     };
+    let command_count = entry.commands.len();
     let mut units = Vec::new();
     let mut structural = BTreeSet::new();
     let mut action_positions = Vec::new();
@@ -96,16 +98,40 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3D11Plan, Error> {
         structural,
         all_resources,
         action_positions,
+        command_count,
     })
+}
+
+fn event_map(plan: &Direct3D11Plan, selection: &Selection) -> BTreeMap<u32, u32> {
+    if !selection.roots.contains(&0) {
+        return BTreeMap::new();
+    }
+    let deletable: BTreeSet<usize> = plan.action_positions.iter().copied().collect();
+    let kept: BTreeSet<usize> = plan
+        .action_positions
+        .iter()
+        .enumerate()
+        .filter(|(ordinal, _)| selection.actions.contains(&(0, *ordinal as u32)))
+        .map(|(_, position)| *position)
+        .collect();
+    let mut map = BTreeMap::new();
+    let mut next = 0u32;
+    for index in 0..plan.command_count {
+        if !deletable.contains(&index) || kept.contains(&index) {
+            next = next.saturating_add(1);
+            map.insert(index as u32 + 1, next);
+        }
+    }
+    map
 }
 
 fn filter_commands(
     commands: Vec<md::Command>,
     selection: &Selection,
     positions: &[usize],
-) -> (Vec<md::Command>, BTreeMap<u32, u32>) {
+) -> Vec<md::Command> {
     if !selection.roots.contains(&0) {
-        return (Vec::new(), BTreeMap::new());
+        return Vec::new();
     }
     let deletable: BTreeSet<usize> = positions.iter().copied().collect();
     let kept: BTreeSet<usize> = positions
@@ -114,15 +140,13 @@ fn filter_commands(
         .filter(|(ordinal, _)| selection.actions.contains(&(0, *ordinal as u32)))
         .map(|(_, position)| *position)
         .collect();
-    let mut result = Vec::new();
-    let mut events = BTreeMap::new();
-    for (index, command) in commands.into_iter().enumerate() {
-        if !deletable.contains(&index) || kept.contains(&index) {
-            result.push(command);
-            events.insert(index as u32 + 1, result.len() as u32);
-        }
-    }
-    (result, events)
+    commands
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            (!deletable.contains(&index) || kept.contains(&index)).then_some(command)
+        })
+        .collect()
 }
 
 impl Plan for Direct3D11Plan {
@@ -196,16 +220,35 @@ impl Plan for Direct3D11Plan {
         }
         let original = source.file_len;
         let mut spools = Spools::new(output);
-        let mut event_map = BTreeMap::new();
+        let event_map = event_map(self, selection);
         transform_section(
             &mut source,
             SectionKind::Objects,
             &mut spools.objects,
             |id, payload| {
-                let record = md::Record::decode(id, &payload)?;
+                let mut record = md::Record::decode(id, &payload)?;
+                if let md::Record::EventStacks {
+                    frame,
+                    first,
+                    stacks,
+                } = &mut record
+                {
+                    if *frame != self.frame {
+                        return Ok(None);
+                    }
+                    let old = std::mem::take(stacks);
+                    let Some((new_first, new_stacks)) =
+                        crate::records::remap_event_stacks(*first, old, &event_map)
+                    else {
+                        return Ok(None);
+                    };
+                    *first = new_first;
+                    *stacks = new_stacks;
+                    let payload = record.encode()?;
+                    return Ok(Some((record.chunk_id(), record.category(), payload)));
+                }
                 let keep = match &record {
-                    md::Record::TileMapping { frame, .. }
-                    | md::Record::EventStacks { frame, .. } => *frame == self.frame,
+                    md::Record::TileMapping { frame, .. } => *frame == self.frame,
                     md::Record::Commands { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }
@@ -248,9 +291,7 @@ impl Plan for Direct3D11Plan {
                 let record = md::Record::decode(id, &payload)?;
                 match record {
                     md::Record::Commands { frame, commands } if frame == self.frame => {
-                        let (commands, map) =
-                            filter_commands(commands, selection, &self.action_positions);
-                        event_map = map;
+                        let commands = filter_commands(commands, selection, &self.action_positions);
                         let record = md::Record::Commands { frame, commands };
                         let payload = record.encode()?;
                         Ok(Some((record.chunk_id(), record.category(), payload)))

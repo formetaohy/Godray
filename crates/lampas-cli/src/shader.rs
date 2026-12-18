@@ -11,10 +11,17 @@ pub fn disassemble_all(capture: &Capture, directory: &Path, force: bool) -> Resu
     std::fs::create_dir_all(directory)?;
     let mut written = 0;
     for entry in capture.objects.iter() {
-        let Object::Shader(shader) = &entry.object else {
-            continue;
+        let words = match &entry.object {
+            Object::Shader(shader) => shader.code.clone(),
+            Object::ShaderObject(object) => {
+                let Some(words) = lampas_query::adapter::vulkan::shader_object_words(object) else {
+                    continue;
+                };
+                words
+            }
+            _ => continue,
         };
-        let disassembly = Disassembly::parse(&shader.code).map_err(|source| Error::Shader {
+        let disassembly = Disassembly::parse(&words).map_err(|source| Error::Shader {
             id: entry.id.raw(),
             source,
         })?;

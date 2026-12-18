@@ -1173,6 +1173,11 @@ fn direct3d11_lists_and_dumps_shaders() {
     let dump = dir.path().join("dump");
     let dumped = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
     assert_eq!(dumped.code, 0, "{}", dumped.text);
+    assert!(
+        dumped.text.contains("dxbc ") && dumped.text.contains("files=1"),
+        "{}",
+        dumped.text
+    );
     assert_eq!(
         std::fs::read(dump.join("shader-7-vs.dxbc")).unwrap(),
         shader
@@ -1655,6 +1660,14 @@ fn direct3d11_diff_compares_captures_and_content() {
     assert!(same.text.contains("contentDivergences 0"), "{}", same.text);
     std::fs::remove_file(&right).unwrap();
     write_minimal_capture(&right, 2);
+    let metadata = run_command(format!("diff {} {}", quoted(&left), quoted(&right)));
+    assert_eq!(metadata.code, 0, "{}", metadata.text);
+    assert!(metadata.text.contains("identical 1"), "{}", metadata.text);
+    assert!(
+        metadata.text.contains("contentDivergences 0"),
+        "{}",
+        metadata.text
+    );
     let different = run_command(format!(
         "diff {} {} --content",
         quoted(&left),
@@ -1675,6 +1688,11 @@ fn direct3d11_diff_compares_captures_and_content() {
         quoted(&right)
     ));
     assert_eq!(failing.code, 3, "{}", failing.text);
+    assert!(
+        failing.text.contains("contentDivergences 1"),
+        "{}",
+        failing.text
+    );
 }
 
 #[test]

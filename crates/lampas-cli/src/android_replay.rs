@@ -533,6 +533,54 @@ impl Plan {
                 builder.value("--aspect", aspect.map(image_aspect_arg_name));
                 builder.value("--slice", *slice);
             }
+            crate::Command::Instrumentation {
+                event: Some(event),
+                stage,
+                group,
+                pixel,
+                vertex,
+                instance,
+                invocation,
+                primitive,
+                invocation_index,
+                tess_coord,
+                export,
+                records,
+                validate,
+                ..
+            } => {
+                builder.arg("instrumentation");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.arg("--event");
+                builder.arg(event.to_string());
+                if let Some(stage) = stage {
+                    builder.arg("--stage");
+                    builder.arg(shader_trace_arg_name(*stage));
+                }
+                builder.value("--group", *group);
+                if let Some(pixel) = pixel {
+                    push_numbers(&mut builder, "--pixel", pixel);
+                }
+                builder.value("--vertex", *vertex);
+                builder.arg("--instance");
+                builder.arg(instance.to_string());
+                if let Some(invocation) = invocation {
+                    push_numbers(&mut builder, "--invocation", invocation);
+                }
+                builder.value("--primitive", *primitive);
+                builder.value("--invocation-index", *invocation_index);
+                if let Some(tess_coord) = tess_coord {
+                    push_numbers(&mut builder, "--tess-coord", tess_coord);
+                }
+                if let Some(export) = export {
+                    builder.arg("--export");
+                    builder.arg(export.clone());
+                }
+                builder.arg("--records");
+                builder.arg(records.to_string());
+                builder.flag(*validate, "--validate");
+            }
             crate::Command::Minimize {
                 out,
                 max_bytes,
@@ -947,12 +995,9 @@ fn finish<T: AdbTransport + ?Sized>(
     let stderr = substitute(&outcome.stderr, &plan.replacements);
     if outcome.status == 0 {
         if !stderr.is_empty() {
-            eprint!("{stderr}");
+            crate::note(stderr.trim_end_matches('\n'));
         }
         return Ok(stdout);
-    }
-    if !stdout.is_empty() {
-        print!("{stdout}");
     }
     let mut message = stderr.trim().to_owned();
     if let Some(rest) = message.strip_prefix("error ") {
@@ -964,10 +1009,11 @@ fn finish<T: AdbTransport + ?Sized>(
             outcome.status
         );
     }
-    Err(Error::Remote {
+    let error = Error::Remote {
         message,
         code: outcome.status,
-    })
+    };
+    Err(error.with_output(stdout))
 }
 
 fn pull_directory<T: AdbTransport + ?Sized>(
@@ -2145,6 +2191,24 @@ mod tests {
             (
                 vec![
                     "lampas",
+                    "instrumentation",
+                    &capture_text,
+                    "--event",
+                    "9",
+                    "--stage",
+                    "fragment",
+                    "--pixel",
+                    "3",
+                    "4",
+                    "--records",
+                    "16",
+                    "--validate",
+                ],
+                "instrumentation",
+            ),
+            (
+                vec![
+                    "lampas",
                     "acceleration",
                     &capture_text,
                     "--event",
@@ -2181,6 +2245,7 @@ mod tests {
                 | crate::Command::Constants { frame, .. }
                 | crate::Command::Content { frame, .. }
                 | crate::Command::Stats { frame, .. }
+                | crate::Command::Instrumentation { frame, .. }
                 | crate::Command::Acceleration { frame, .. }
                 | crate::Command::Minimize { frame, .. } => frame.frame,
                 _ => None,

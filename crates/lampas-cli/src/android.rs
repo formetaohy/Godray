@@ -278,7 +278,7 @@ fn pull_capture<T: AdbTransport + ?Sized>(
         OsString::from(ANDROID_CAPTURE_RELATIVE_PATH),
     ];
     transport.copy_out(&args, &temporary)?;
-    if let Err(error) = lampas_format::RawFile::open(&temporary) {
+    if let Err(error) = crate::launcher::verify_capture(&temporary) {
         let _ = std::fs::remove_file(&temporary);
         return Err(Error::Capture(error));
     }
@@ -1054,6 +1054,24 @@ mod tests {
                 command.contains("settings delete global enable_gpu_debug_layers")
             })
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn android_capture_rejects_corrupted_pulled_capture() {
+        let dir = scratch("corrupt");
+        let output = dir.join("capture.lcap");
+        let mut fake = FakeAdb::new();
+        let mut bytes = capture_fixture();
+        let index = bytes.len() / 2;
+        bytes[index] ^= 0xff;
+        fake.capture_on_launch = Some(bytes);
+        let error = match run_with_transport(&mut fake, args(&dir, &output)) {
+            Err(error) => error,
+            Ok(_) => panic!("corrupted capture must be rejected"),
+        };
+        assert!(matches!(error, Error::Capture(_)), "{error}");
+        assert!(!output.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

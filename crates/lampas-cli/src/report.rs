@@ -1236,6 +1236,9 @@ pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String>
                     }
                 }
             }
+            Object::IndirectExecutionSet(set) if set.shaders.contains(&id) => {
+                used.push(format!("shaderObject@{}", pipeline.id.raw()));
+            }
             _ => {}
         }
     }
@@ -1246,58 +1249,81 @@ pub fn shaders(capture: &Capture) -> String {
     let mut out = String::from("id words label entries bindings pushConstants usedBy\n");
     let mut rows = 0usize;
     for entry in capture.objects.iter() {
-        let Object::Shader(shader) = &entry.object else {
-            continue;
+        let (words, code, fallback_entry) = match &entry.object {
+            Object::Shader(shader) => (shader.code.clone(), None, None),
+            Object::ShaderObject(object) => {
+                match lampas_query::adapter::vulkan::shader_object_words(object) {
+                    Some(words) => (words, Some(object.code.len().div_ceil(4)), None),
+                    None => (
+                        Vec::new(),
+                        Some(object.code.len()),
+                        Some(format!(
+                            "{}:{}",
+                            names::shader_stage(object.stage),
+                            object.entry_point
+                        )),
+                    ),
+                }
+            }
+            _ => continue,
         };
         let used = shader_usage(capture, entry.id);
-        let (entries, bindings, push_constants) = match Reflection::parse(&shader.code) {
-            Ok(reflection) => (
-                reflection
-                    .entry_points
-                    .iter()
-                    .map(|point| match point.workgroup_size {
-                        [x, y, z] if x != 0 || y != 0 || z != 0 => format!(
-                            "{}:{}[{}x{}x{}]",
-                            point.stage.name().replace(' ', "_"),
-                            point.name,
-                            x,
-                            y,
-                            z
-                        ),
-                        _ => format!("{}:{}", point.stage.name().replace(' ', "_"), point.name),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-                {
+        let (entries, bindings, push_constants) = if words.is_empty() {
+            (
+                fallback_entry.unwrap_or_else(|| "-".to_owned()),
+                "-".to_owned(),
+                "-".to_owned(),
+            )
+        } else {
+            match Reflection::parse(&words) {
+                Ok(reflection) => (
                     reflection
-                        .bindings
+                        .entry_points
                         .iter()
-                        .map(|binding| {
-                            format!(
-                                "{}:{}={}",
-                                binding.group,
-                                binding.binding,
-                                binding.kind.name().replace(' ', "_")
-                            )
+                        .map(|point| match point.workgroup_size {
+                            [x, y, z] if x != 0 || y != 0 || z != 0 => format!(
+                                "{}:{}[{}x{}x{}]",
+                                point.stage.name().replace(' ', "_"),
+                                point.name,
+                                x,
+                                y,
+                                z
+                            ),
+                            _ => format!("{}:{}", point.stage.name().replace(' ', "_"), point.name),
                         })
-                        .chain(reflection.heap_bindings.iter().map(|binding| {
-                            format!(
-                                "heap.{}={}",
-                                binding.heap.name(),
-                                binding.kind.name().replace(' ', "_")
-                            )
-                        }))
                         .collect::<Vec<_>>()
-                        .join(",")
-                },
-                reflection.push_constant_bytes.to_string(),
-            ),
-            Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),
+                        .join(","),
+                    {
+                        reflection
+                            .bindings
+                            .iter()
+                            .map(|binding| {
+                                format!(
+                                    "{}:{}={}",
+                                    binding.group,
+                                    binding.binding,
+                                    binding.kind.name().replace(' ', "_")
+                                )
+                            })
+                            .chain(reflection.heap_bindings.iter().map(|binding| {
+                                format!(
+                                    "heap.{}={}",
+                                    binding.heap.name(),
+                                    binding.kind.name().replace(' ', "_")
+                                )
+                            }))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    },
+                    reflection.push_constant_bytes.to_string(),
+                ),
+                Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),
+            }
         };
         out.push_str(&format!(
             "{} {} {} {} {} {} {}\n",
             entry.id.raw(),
-            shader.code.len(),
+            code.unwrap_or(words.len()),
             if entry.name.is_empty() {
                 "-".to_owned()
             } else {
@@ -1394,23 +1420,36 @@ pub fn dump_shaders(
     std::fs::create_dir_all(directory)?;
     let mut written = 0;
     for entry in capture.objects.iter() {
-        let Object::Shader(shader) = &entry.object else {
-            continue;
-        };
-        let mut bytes = Vec::with_capacity(shader.code.len() * 4);
-        for word in &shader.code {
-            bytes.extend_from_slice(&word.to_le_bytes());
+        match &entry.object {
+            Object::Shader(shader) => {
+                let mut bytes = Vec::with_capacity(shader.code.len() * 4);
+                for word in &shader.code {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                let path = directory.join(format!("shader-{}.spv", entry.id.raw()));
+                crate::content::write_file(&path, &bytes, force)?;
+                written += 1;
+            }
+            Object::ShaderObject(object) => {
+                let extension = if object.code_type == lampas_model::vulkan::SHADER_CODE_TYPE_SPIRV
+                {
+                    "spv"
+                } else {
+                    "bin"
+                };
+                let path = directory.join(format!("shader-{}.{extension}", entry.id.raw()));
+                crate::content::write_file(&path, &object.code, force)?;
+                written += 1;
+            }
+            _ => {}
         }
-        let path = directory.join(format!("shader-{}.spv", entry.id.raw()));
-        crate::content::write_file(&path, &bytes, force)?;
-        written += 1;
     }
     Ok(written)
 }
 
 pub fn issues(frame: &Frame) {
     for warning in &frame.warnings {
-        eprintln!("w {warning}");
+        crate::note(format!("w {warning}"));
     }
 }
 

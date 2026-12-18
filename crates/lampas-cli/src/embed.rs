@@ -63,6 +63,10 @@ fn execute_argv(argv: &[String]) -> i32 {
             0
         }
         Err(error) => {
+            let (error, output) = error.split_output();
+            if !output.is_empty() {
+                print!("{output}");
+            }
             eprintln!("error {error}");
             error.exit_code()
         }

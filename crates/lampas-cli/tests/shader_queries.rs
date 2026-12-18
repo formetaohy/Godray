@@ -11,7 +11,9 @@ use lampas_metal::file as metal_file;
 use lampas_model::direct3d as md3;
 use lampas_model::direct3d11 as md11;
 use lampas_model::metal as md_metal;
-use lampas_model::vulkan::{Object as VulkanObject, Shader as VulkanShader};
+use lampas_model::vulkan::{
+    Object as VulkanObject, SHADER_CODE_TYPE_SPIRV, Shader as VulkanShader, ShaderObject,
+};
 use lampas_model::{ContentStage, Record as VulkanRecord};
 
 struct TempDir(PathBuf);
@@ -392,6 +394,112 @@ fn vulkan_reflection_and_shader_search_cli() {
         "shaders {quoted_capture} --find opentrypoint --stage vertex"
     ));
     assert_success(&filtered_search, "matches 0");
+}
+
+#[test]
+fn vulkan_shader_objects_list_dump_and_disassemble_cli() {
+    let dir = TempDir::new("shader-object");
+    let capture = dir.path().join("object.lcap");
+    let target = SpoolTarget::beside(&capture);
+    let mut objects = ChunkSpool::new(&target);
+    let environment =
+        lampas_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current());
+    objects
+        .push(
+            environment.chunk_id(),
+            environment.category(),
+            &environment.encode().unwrap(),
+        )
+        .unwrap();
+    let words = spirv_words();
+    let mut code = Vec::with_capacity(words.len() * 4);
+    for word in &words {
+        code.extend_from_slice(&word.to_le_bytes());
+    }
+    let record = VulkanRecord::ObjectCreated {
+        id: id(9),
+        device: None,
+        name: "object".to_owned(),
+        object: Box::new(VulkanObject::ShaderObject(ShaderObject {
+            flags: 0,
+            stage: 0x10,
+            next_stage: 0,
+            link_group: 0,
+            code_type: SHADER_CODE_TYPE_SPIRV,
+            code,
+            entry_point: "main".to_owned(),
+            set_layouts: Vec::new(),
+            push_constants: Vec::new(),
+            specialization: Default::default(),
+            required_subgroup_size: None,
+            mappings: Vec::new(),
+            custom_resolve: None,
+        })),
+    };
+    objects
+        .push(
+            record.chunk_id(),
+            record.category(),
+            &record.encode().unwrap(),
+        )
+        .unwrap();
+    for record in [VulkanRecord::FrameBegin(1), VulkanRecord::FrameEnd(1)] {
+        objects
+            .push(
+                record.chunk_id(),
+                record.category(),
+                &record.encode().unwrap(),
+            )
+            .unwrap();
+    }
+    lampas_format::write(
+        &capture,
+        lampas_core::GraphicsApi::Vulkan,
+        &[
+            Section {
+                kind: SectionKind::Objects,
+                spool: &objects,
+            },
+            Section {
+                kind: SectionKind::Contents,
+                spool: &ChunkSpool::new(&target),
+            },
+            Section {
+                kind: SectionKind::Recordings,
+                spool: &ChunkSpool::new(&target),
+            },
+            Section {
+                kind: SectionKind::Frames,
+                spool: &ChunkSpool::new(&target),
+            },
+        ],
+    )
+    .unwrap();
+    let quoted_capture = quoted(&capture);
+    let listed = run_command(format!("shaders {quoted_capture}"));
+    assert_success(&listed, "9 ");
+    assert_success(&listed, "fragment:main");
+    let dump = dir.path().join("dump");
+    let dumped = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
+    assert_success(&dumped, "spirv ");
+    assert_eq!(
+        std::fs::read(dump.join("shader-9.spv")).unwrap(),
+        words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    let asm = dir.path().join("asm");
+    let disassembled = run_command(format!(
+        "shaders {quoted_capture} --disassemble {}",
+        quoted(&asm)
+    ));
+    assert_success(&disassembled, "spvasm ");
+    let text = std::fs::read_to_string(asm.join("shader-9.spvasm")).unwrap();
+    assert!(text.contains("OpEntryPoint"), "{text}");
+    let search = run_command(format!("shaders {quoted_capture} --find opentrypoint"));
+    assert_success(&search, "match shader=shaderObject:9");
+    assert_success(&search, "matches 1");
 }
 
 #[test]

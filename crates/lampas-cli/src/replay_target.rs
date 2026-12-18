@@ -24,6 +24,11 @@ pub(crate) fn capture_path(command: &Command) -> Option<&Path> {
             capture,
             event: Some(_),
             ..
+        }
+        | Command::Instrumentation {
+            capture,
+            event: Some(_),
+            ..
         } => Some(capture),
         _ => None,
     }
@@ -41,7 +46,8 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
         | Command::Constants { target, .. }
         | Command::Minimize { target, .. }
         | Command::Content { target, .. }
-        | Command::Stats { target, .. } => Some(target),
+        | Command::Stats { target, .. }
+        | Command::Instrumentation { target, .. } => Some(target),
         _ => None,
     }
 }
@@ -309,6 +315,17 @@ mod tests {
                 "--device",
                 "serial",
             ],
+            vec![
+                "lampas",
+                "instrumentation",
+                &capture_text,
+                "--event",
+                "4",
+                "--stage",
+                "fragment",
+                "--device",
+                "serial",
+            ],
         ] {
             let parsed = command(&arguments);
             match dispatch(&parsed, None) {
@@ -318,6 +335,8 @@ mod tests {
                 other => panic!("expected environment mismatch, got {other:?}"),
             }
         }
+        let parsed = command(&["lampas", "instrumentation", &capture_text]);
+        assert!(dispatch(&parsed, None).unwrap().is_none());
         let _ = std::fs::remove_dir_all(directory);
     }
 

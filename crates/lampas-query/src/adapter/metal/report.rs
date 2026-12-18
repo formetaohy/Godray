@@ -1,4 +1,4 @@
-﻿use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame,
@@ -6,7 +6,7 @@ use crate::{
     SubmissionInfo, TimingCounter, TimingInfo, TimingSpan, VertexStream,
 };
 use lampas_core::ObjectId;
-use lampas_image::{ImageAspect, ImageView, PixelFormat};
+use lampas_image::{ImageAspect, PixelFormat};
 use lampas_metal::file::{Capture, Error as FileError};
 use lampas_metal::layout;
 use lampas_model::ContentStage;
@@ -1144,8 +1144,49 @@ pub fn history_text(
         x,
         y,
     )?;
-    history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
+    let initial_snapshot = capture
+        .content(frame, resource, ContentStage::Start)
+        .map(|data| {
+            pixel_readings(capture, resource, data, selection, x, y)
+                .map(crate::adapter::history::snapshot_from_readings)
+        })
+        .transpose()?;
     crate::adapter::history::populate_unprobed(&mut history, events_limit);
+    let plans = vec![crate::adapter::history::ProbePlan::default(); history.entries.len()];
+    let replay = |event: u32, resources: &[ObjectId]| {
+        let mut contents = BTreeMap::new();
+        for &probe in resources {
+            let data = lampas_metal::event_content(capture, frame, event, probe, false)?;
+            contents.insert(probe, data);
+        }
+        Ok(contents)
+    };
+    if let Err(error) = crate::adapter::history::probe(
+        &mut history,
+        initial_snapshot,
+        &plans,
+        replay,
+        |probe_resource, probe_aspect, data| {
+            pixel_readings(
+                capture,
+                probe_resource,
+                data,
+                Selection {
+                    aspect: Some(crate::adapter::selection::AspectChoice::Aspect(
+                        probe_aspect,
+                    )),
+                    ..selection
+                },
+                x,
+                y,
+            )
+            .map(Some)
+        },
+    ) {
+        history
+            .notes
+            .push(format!("replay probe unavailable: {error}"));
+    }
     let mut out = crate::adapter::query_report::history_text(&history);
     if validate {
         let output = lampas_metal::replay(
@@ -1223,15 +1264,35 @@ pub fn sample_pixel(
     x: u32,
     y: u32,
 ) -> Result<Option<[f32; 4]>, Error> {
+    let Some(data) = capture.content(frame, resource, stage) else {
+        return Ok(None);
+    };
+    let readings = pixel_readings(capture, resource, data, selection, x, y)?;
+    Ok(readings.first().map(|reading| {
+        let value = reading.value();
+        [
+            value[0] as f32,
+            value[1] as f32,
+            value[2] as f32,
+            value[3] as f32,
+        ]
+    }))
+}
+
+pub fn pixel_readings(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
+    selection: Selection,
+    x: u32,
+    y: u32,
+) -> Result<Vec<crate::HistoryReading>, Error> {
     let entry = capture.resource(resource)?;
     let md::ResourceKind::Texture(texture) = &entry.resource.kind else {
         return Err(metal_error(format!(
             "Metal resource {} is not a texture and has no pixels",
             resource.raw()
         )));
-    };
-    let Some(data) = capture.content(frame, resource, stage) else {
-        return Ok(None);
     };
     let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
         metal_error(format!(
@@ -1253,44 +1314,65 @@ pub fn sample_pixel(
         }
         None => primary,
     };
-    if format.aspect_layout(aspect).is_none() {
-        return Err(Error::MissingSubresourceAspect {
+    let aspect_layout = format
+        .aspect_layout(aspect)
+        .ok_or(Error::MissingSubresourceAspect {
             id: resource.raw(),
             mip: selection.mip_level,
             layer: selection.array_layer,
             aspect: aspect.name(),
-        });
-    }
-    let slices = layout::texture_layout(texture).map_err(metal_error)?;
-    let slice = slices
-        .iter()
-        .find(|slice| {
-            slice.mip == selection.mip_level
-                && slice.layer == selection.array_layer
-                && slice.sample == selection.sample
-        })
-        .ok_or(Error::MissingSubresource {
-            id: resource.raw(),
-            mip: selection.mip_level,
-            layer: selection.array_layer,
         })?;
-    let start = slice.offset as usize;
-    let end = start + slice.len as usize;
-    let bytes = data
-        .get(start..end)
-        .ok_or(Error::IncompleteContent(resource.raw()))?;
-    let view = ImageView::new(
-        format,
-        aspect,
-        [slice.width, slice.height, slice.depth],
-        slice.row_bytes,
-        bytes,
-    )
-    .map_err(|error| metal_error(format!("Metal texture view failed: {error}")))?;
-    let value = view
-        .texel_rgba32f([x, y])
-        .map_err(|error| metal_error(format!("Metal pixel read failed: {error}")))?;
-    Ok(Some(value))
+    let slices = layout::texture_layout(texture).map_err(metal_error)?;
+    let samples = texture.sample_count.max(1);
+    let mut readings = Vec::with_capacity(samples as usize);
+    for sample in 0..samples {
+        let slice = slices
+            .iter()
+            .find(|slice| {
+                slice.mip == selection.mip_level
+                    && slice.layer == selection.array_layer
+                    && slice.sample == sample
+            })
+            .ok_or(Error::MissingSubresource {
+                id: resource.raw(),
+                mip: selection.mip_level,
+                layer: selection.array_layer,
+            })?;
+        let start = usize::try_from(slice.offset)
+            .map_err(|_| metal_error("Metal texture slice offset overflow"))?;
+        let len = usize::try_from(slice.len)
+            .map_err(|_| metal_error("Metal texture slice size overflow"))?;
+        let bytes = data
+            .get(start..start.saturating_add(len))
+            .ok_or(Error::IncompleteContent(resource.raw()))?;
+        let window = aspect_layout
+            .texel_window(aspect, [slice.width, slice.height, slice.depth], x, y)
+            .ok_or_else(|| {
+                metal_error(format!(
+                    "Metal pixel {x},{y} lies outside {}x{}",
+                    slice.width, slice.height
+                ))
+            })?;
+        let offset = window
+            .layer_offset(slice.row_bytes)
+            .ok_or_else(|| metal_error("Metal pixel offset overflow"))?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| metal_error("Metal pixel offset does not fit this host"))?;
+        let end = offset
+            .checked_add(window.element_bytes as usize)
+            .ok_or_else(|| metal_error("Metal pixel offset overflow"))?;
+        let element = bytes
+            .get(offset..end)
+            .ok_or_else(|| metal_error("Metal texture content is truncated for the pixel"))?;
+        let reading = lampas_frame::history::Reading::of(resource, element, format, aspect, window)
+            .map_err(|error| metal_error(format!("Metal pixel history read failed: {error}")))?;
+        readings.push(crate::HistoryReading::new(
+            reading.bytes(),
+            reading.value(),
+            reading.channels(),
+        ));
+    }
+    Ok(readings)
 }
 
 fn export_topology(primitive_type: u32) -> Result<u32, Error> {
@@ -1462,6 +1544,7 @@ pub fn geometry_text(
     out: Option<&std::path::Path>,
     cage: bool,
     force: bool,
+    validate: bool,
 ) -> Result<String, Error> {
     if cage && out.is_none() {
         return Err(metal_error(
@@ -1512,7 +1595,7 @@ pub fn geometry_text(
         first,
         count,
     };
-    let text = match sub {
+    let mut text = match sub {
         Some(_) => {
             crate::adapter::query_report::geometry_text(&input.decode(&contents, selection)?)
         }
@@ -1538,6 +1621,31 @@ pub fn geometry_text(
             text
         }
     };
+    if validate {
+        let output = lampas_metal::replay(
+            capture,
+            frame,
+            &lampas_metal::ReplayOptions {
+                compare: false,
+                validate: true,
+                boundary: None,
+                target: None,
+            },
+        )?;
+        if let Some(validation) = output.comparison.validation {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "validation errors {}", validation.errors);
+            for message in &validation.messages {
+                let _ = writeln!(text, "validation {message}");
+            }
+            if validation.errors > 0 {
+                return Err(Error::MetalValidation {
+                    count: validation.errors,
+                    messages: validation.messages.join("\n"),
+                });
+            }
+        }
+    }
     Ok(text)
 }
 
@@ -1549,29 +1657,40 @@ fn geometry_contents(
 ) -> Result<BTreeMap<ObjectId, Vec<u8>>, Error> {
     let buffers = input.ranges();
     let query = query_frame(capture, frame);
-    for buffer in &buffers {
-        if query.events.iter().any(|candidate| {
-            candidate.id < event
-                && candidate
-                    .accesses
-                    .iter()
-                    .any(|access| access.resource == *buffer && access.access.is_write())
-        }) {
-            return Err(metal_error(format!(
-                "buffer {} is written before event {event}, so geometry cannot read its value without a replay boundary",
-                buffer.raw()
-            )));
-        }
-    }
+    let written: BTreeSet<ObjectId> = query
+        .events
+        .iter()
+        .filter(|candidate| candidate.id < event)
+        .flat_map(|candidate| candidate.accesses.iter())
+        .filter(|access| access.access.is_write())
+        .map(|access| access.resource)
+        .collect();
     let mut contents = BTreeMap::new();
     for buffer in buffers {
-        let data =
+        let data = if written.contains(&buffer) {
+            if event <= 1 {
+                return Err(metal_error(format!(
+                    "buffer {} is written before event {event}, so geometry cannot read its value",
+                    buffer.raw()
+                )));
+            }
+            lampas_metal::event_content(capture, frame, event - 1, buffer, false).map_err(
+                |error| {
+                    metal_error(format!(
+                        "buffer {} before event {event} replay failed: {error}",
+                        buffer.raw()
+                    ))
+                },
+            )?
+        } else {
             capture
                 .content(frame, buffer, ContentStage::Start)
                 .ok_or(Error::GeometryQuery(
                     crate::geometry::Error::MissingBufferContent { buffer },
-                ))?;
-        contents.insert(buffer, data.to_vec());
+                ))?
+                .to_vec()
+        };
+        contents.insert(buffer, data);
     }
     Ok(contents)
 }

@@ -602,8 +602,10 @@ fn direct3d_unsupported_commands_leave_other_apis_unaffected() {
     assert_success(&different, "contentDivergences 2");
     assert_success(&different, "firstByte=0 left=0x07 right=0x09");
     let cross = run_command(format!("diff {quoted_capture} {}", quoted(&vulkan)));
-    assert_success(&cross, "identical 0");
-    assert_success(&cross, "events left=2 right=0");
+    assert_failure(
+        &cross,
+        "cannot diff captures from different APIs: left Direct3D 12, right Vulkan",
+    );
     let draw = run_command(format!("draw {quoted_capture} 1"));
     assert_success(&draw, "frame 1 event 1");
     assert_success(&draw, "pipeline none");

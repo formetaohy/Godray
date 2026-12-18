@@ -473,14 +473,16 @@ pub(crate) fn dispatch(
                     return Err(Error::MetalValidation {
                         count: validation.errors,
                         messages: validation.messages.join("\n"),
-                    });
+                    }
+                    .with_output(text));
                 }
             }
             if compare && !comparison.identical {
                 return Err(Error::ReplayMismatch {
                     differing: comparison.differing,
                     total: comparison.bytes,
-                });
+                }
+                .with_output(text));
             }
             Ok(Some(text))
         }
@@ -506,7 +508,7 @@ pub(crate) fn dispatch(
             let data = session.metal(capture)?;
             if let Some(directory) = disassemble {
                 let written = disassemble_libraries(&data, directory, *force)?;
-                eprintln!("ll {} files={written}", directory.display());
+                crate::note(format!("ll {} files={written}", directory.display()));
                 return Ok(Some(shaders_text(&data, dump.as_deref(), *force)?));
             }
             if let Some(pattern) = find {
@@ -586,6 +588,7 @@ pub(crate) fn dispatch(
             out,
             cage,
             force,
+            validate,
             ..
         } => {
             if !is_metal(capture)? {
@@ -604,6 +607,7 @@ pub(crate) fn dispatch(
                 out.as_deref(),
                 *cage,
                 *force,
+                *validate,
             )?))
         }
         Command::History {
@@ -799,7 +803,8 @@ pub(crate) fn dispatch(
                 return Err(Error::MetalValidation {
                     count: validation.errors,
                     messages: validation.messages.join("\n"),
-                });
+                }
+                .with_output(text));
             }
             Ok(Some(text))
         }
@@ -980,7 +985,7 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
             crate::content::write_file(&path, &library.data, force)?;
             written += 1;
         }
-        eprintln!("metal {} files={written}", directory.display());
+        crate::note(format!("metal {} files={written}", directory.display()));
     }
     Ok(out)
 }

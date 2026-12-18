@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use lampas_core::GraphicsApi;
@@ -62,6 +63,32 @@ impl Spools {
             recordings_total,
         })
     }
+}
+
+pub(super) fn remap_event_stacks(
+    first: u32,
+    stacks: Vec<u32>,
+    event_map: &BTreeMap<u32, u32>,
+) -> Option<(u32, Vec<u32>)> {
+    let mut entries = Vec::new();
+    for (offset, stack) in stacks.into_iter().enumerate() {
+        if stack == 0 {
+            continue;
+        }
+        let old = first.checked_add(u32::try_from(offset).ok()?)?;
+        if let Some(new) = event_map.get(&old) {
+            entries.push((*new, stack));
+        }
+    }
+    entries.sort_by_key(|(event, _)| *event);
+    let first = entries.first()?.0;
+    let last = entries.last()?.0;
+    let length = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
+    let mut remapped = vec![0u32; length];
+    for (event, stack) in entries {
+        remapped[usize::try_from(event - first).ok()?] = stack;
+    }
+    Some((first, remapped))
 }
 
 pub(super) fn transform_section<F>(

@@ -294,13 +294,32 @@ impl Plan for Direct3DPlan {
                     let payload = record.encode()?;
                     return Ok(Some((record.chunk_id(), record.category(), payload)));
                 }
+                if let md::Record::EventStacks {
+                    frame,
+                    first,
+                    stacks,
+                } = &mut record
+                {
+                    if *frame != self.frame {
+                        return Ok(None);
+                    }
+                    let old = std::mem::take(stacks);
+                    let Some((new_first, new_stacks)) =
+                        crate::records::remap_event_stacks(*first, old, &event_map)
+                    else {
+                        return Ok(None);
+                    };
+                    *first = new_first;
+                    *stacks = new_stacks;
+                    let payload = record.encode()?;
+                    return Ok(Some((record.chunk_id(), record.category(), payload)));
+                }
                 let keep = match &record {
                     md::Record::Descriptor { frame, .. }
                     | md::Record::FenceValue { frame, .. }
                     | md::Record::TileMapping { frame, .. }
                     | md::Record::ResourceState { frame, .. }
-                    | md::Record::ResourceLayout { frame, .. }
-                    | md::Record::EventStacks { frame, .. } => *frame == self.frame,
+                    | md::Record::ResourceLayout { frame, .. } => *frame == self.frame,
                     md::Record::Submission { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }

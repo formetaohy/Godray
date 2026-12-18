@@ -178,6 +178,16 @@ fn write_d3d12_capture(path: &Path) {
             },
             ..Default::default()
         }),
+        d3d12::Record::EventStacks {
+            frame: 1,
+            first: 1,
+            stacks: vec![11, 22],
+        },
+        d3d12::Record::EventStacks {
+            frame: 2,
+            first: 1,
+            stacks: vec![33],
+        },
     ];
     direct3d_file::write(path, &records).unwrap();
 }
@@ -229,6 +239,10 @@ fn direct3d_plan_prunes_frames_actions_and_dead_content() {
     assert_eq!(capture.faults[0].operation, "GetDeviceRemovedReason");
     assert_eq!(capture.faults[0].call_stack.frames.len(), 1);
     assert_eq!(capture.faults[0].call_stack.frames[0].offset, 0xaa00);
+    assert_eq!(
+        capture.frames[&1].event_stacks,
+        std::collections::BTreeMap::from([(1, 22)])
+    );
     let output2 = dir.path().join("minimized.lcap");
     let mut oracle = PredicateOracle(|candidate: &Path| {
         let Ok(capture) = direct3d_file::Capture::load(candidate, Verification::Complete) else {
@@ -253,6 +267,10 @@ fn direct3d_plan_prunes_frames_actions_and_dead_content() {
         direct3d_file::Capture::load(&output2, Verification::Complete).expect("minimized capture");
     assert_eq!(minimized.faults.len(), 1);
     assert_eq!(minimized.faults[0].call_stack.frames[0].offset, 0xaa00);
+    assert_eq!(
+        minimized.frames[&1].event_stacks,
+        std::collections::BTreeMap::from([(1, 22)])
+    );
 }
 
 fn d3d11_buffer(size: u32) -> d3d11_model::ResourceDesc {
@@ -337,6 +355,16 @@ fn write_d3d11_capture(path: &Path) {
             resource: id(2),
             data: vec![4; 32],
         },
+        d3d11_model::Record::EventStacks {
+            frame: 1,
+            first: 1,
+            stacks: vec![11, 22],
+        },
+        d3d11_model::Record::EventStacks {
+            frame: 2,
+            first: 1,
+            stacks: vec![33],
+        },
     ];
     d3d11::write(path, &records).unwrap();
 }
@@ -375,6 +403,10 @@ fn direct3d11_plan_prunes_frames_actions_and_dead_content() {
             .contents
             .keys()
             .all(|(frame, resource, _)| *frame == 1 && *resource != id(2))
+    );
+    assert_eq!(
+        capture.frames[&1].event_stacks,
+        std::collections::BTreeMap::from([(1, 22)])
     );
     let output2 = dir.path().join("minimized.lcap");
     let mut oracle = PredicateOracle(|candidate: &Path| {
@@ -468,6 +500,16 @@ fn write_metal_capture(path: &Path) {
             resource: id(2),
             data: vec![4; 8],
         },
+        metal::Record::EventStacks {
+            frame: 1,
+            first: 1,
+            stacks: vec![11, 22],
+        },
+        metal::Record::EventStacks {
+            frame: 2,
+            first: 1,
+            stacks: vec![33],
+        },
     ];
     metal_file::write(path, &records).unwrap();
 }
@@ -506,6 +548,10 @@ fn metal_plan_prunes_frames_actions_and_dead_content() {
             .contents
             .keys()
             .all(|(frame, resource, _)| *frame == 1 && *resource != id(2))
+    );
+    assert_eq!(
+        capture.frames[&1].event_stacks,
+        std::collections::BTreeMap::from([(1, 22)])
     );
     let output2 = dir.path().join("minimized.lcap");
     let mut oracle = PredicateOracle(|candidate: &Path| {

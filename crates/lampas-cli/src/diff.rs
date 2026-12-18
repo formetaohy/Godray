@@ -19,6 +19,7 @@ enum Loaded {
 }
 
 struct Side {
+    api: GraphicsApi,
     capture: Loaded,
     digest: FrameDigest,
 }
@@ -65,8 +66,9 @@ impl Side {
             GraphicsApi::Direct3D12 => {
                 let capture = lampas_direct3d::file::Capture::load(path, Verification::Complete)?;
                 let index = capture.select_frame(frame)?;
-                let digest = d3d12_digest(&capture, index);
+                let digest = d3d12_digest(&capture, index, content);
                 Ok(Self {
+                    api,
                     capture: Loaded::D3D12(Box::new(capture)),
                     digest,
                 })
@@ -74,8 +76,9 @@ impl Side {
             GraphicsApi::Direct3D11 => {
                 let capture = lampas_direct3d::d3d11::Capture::load(path, Verification::Complete)?;
                 let index = capture.select_frame(frame)?;
-                let digest = d3d11_digest(&capture, index);
+                let digest = d3d11_digest(&capture, index, content);
                 Ok(Self {
+                    api,
                     capture: Loaded::D3D11(Box::new(capture)),
                     digest,
                 })
@@ -83,8 +86,9 @@ impl Side {
             GraphicsApi::Metal => {
                 let capture = lampas_metal::file::Capture::load(path, Verification::Complete)?;
                 let index = capture.select_frame(frame)?;
-                let digest = metal_digest(&capture, index);
+                let digest = metal_digest(&capture, index, content);
                 Ok(Self {
+                    api,
                     capture: Loaded::Metal(Box::new(capture)),
                     digest,
                 })
@@ -99,6 +103,7 @@ impl Side {
                 crate::report::issues(&model);
                 let digest = lampas_frame::digest::build(&capture, &model);
                 Ok(Self {
+                    api,
                     capture: Loaded::Vulkan(Box::new(capture)),
                     digest,
                 })
@@ -126,6 +131,12 @@ pub(crate) fn run(
 ) -> Result<String, Error> {
     let left_side = Side::load(left, frame, content)?;
     let right_side = Side::load(right, frame, content)?;
+    if left_side.api != right_side.api {
+        return Err(Error::DiffApi {
+            left: left_side.api.name(),
+            right: right_side.api.name(),
+        });
+    }
     let left_source = left_side.source();
     let right_source = right_side.source();
     let difference = lampas_frame::diff::compare(
@@ -139,8 +150,7 @@ pub(crate) fn run(
     );
     let text = crate::report::diff(left, right, &difference);
     if fail_on_difference && !difference.identical {
-        print!("{text}");
-        return Err(Error::CapturesDiffer);
+        return Err(Error::CapturesDiffer.with_output(text));
     }
     Ok(text)
 }
@@ -192,7 +202,11 @@ fn content_for<'a>(content: impl Fn(ContentStage) -> Option<&'a [u8]>) -> Vec<Co
     digests
 }
 
-fn d3d12_digest(capture: &lampas_direct3d::file::Capture, frame: u32) -> FrameDigest {
+fn d3d12_digest(
+    capture: &lampas_direct3d::file::Capture,
+    frame: u32,
+    content: bool,
+) -> FrameDigest {
     let entry = capture.frames.get(&frame);
     let presented = entry
         .and_then(|value| value.present)
@@ -298,7 +312,11 @@ fn d3d12_digest(capture: &lampas_direct3d::file::Capture, frame: u32) -> FrameDi
                 catalog.bounded(&format!("{:?}", resource_entry.resource)),
             ),
         ];
-        let content = content_for(|stage| capture.content(frame, id, stage));
+        let content = if content {
+            content_for(|stage| capture.content(frame, id, stage))
+        } else {
+            Vec::new()
+        };
         resources.push(resource(&catalog, id, fields, content));
     }
     for (id, value) in &capture.root_signatures {
@@ -525,7 +543,11 @@ fn d3d12_digest(capture: &lampas_direct3d::file::Capture, frame: u32) -> FrameDi
     }
 }
 
-fn d3d11_digest(capture: &lampas_direct3d::d3d11::Capture, frame: u32) -> FrameDigest {
+fn d3d11_digest(
+    capture: &lampas_direct3d::d3d11::Capture,
+    frame: u32,
+    content: bool,
+) -> FrameDigest {
     let entry = capture.frames.get(&frame);
     let presented = entry
         .and_then(|value| value.present)
@@ -591,8 +613,11 @@ fn d3d11_digest(capture: &lampas_direct3d::d3d11::Capture, frame: u32) -> FrameD
             ),
             ("initial".to_owned(), initial),
         ];
-        let content =
-            content_for(|stage| capture.contents.get(&(frame, id, stage)).map(Vec::as_slice));
+        let content = if content {
+            content_for(|stage| capture.contents.get(&(frame, id, stage)).map(Vec::as_slice))
+        } else {
+            Vec::new()
+        };
         resources.push(resource(&catalog, id, fields, content));
     }
     for (id, shader) in &capture.shaders {
@@ -715,7 +740,7 @@ fn d3d11_digest(capture: &lampas_direct3d::d3d11::Capture, frame: u32) -> FrameD
     }
 }
 
-fn metal_digest(capture: &lampas_metal::file::Capture, frame: u32) -> FrameDigest {
+fn metal_digest(capture: &lampas_metal::file::Capture, frame: u32, content: bool) -> FrameDigest {
     let entry = capture.frames.get(&frame);
     let presented = entry.and_then(|value| value.present);
     let mut entries = Vec::new();
@@ -759,8 +784,11 @@ fn metal_digest(capture: &lampas_metal::file::Capture, frame: u32) -> FrameDiges
                 catalog.bounded(&format!("{:?}", resource_entry.resource)),
             ),
         ];
-        let content =
-            content_for(|stage| capture.contents.get(&(frame, id, stage)).map(Vec::as_slice));
+        let content = if content {
+            content_for(|stage| capture.contents.get(&(frame, id, stage)).map(Vec::as_slice))
+        } else {
+            Vec::new()
+        };
         resources.push(resource(&catalog, id, fields, content));
     }
     for (id, library) in &capture.libraries {

@@ -472,12 +472,6 @@ pub(crate) fn dispatch(
                 },
             )?;
             let comparison = &outcome.comparison;
-            if compare && !comparison.identical {
-                return Err(Error::ReplayMismatch {
-                    differing: comparison.differing,
-                    total: comparison.bytes,
-                });
-            }
             let selection = Selection::flat();
             let mut image_line = None;
             if let Some(target) = target
@@ -537,13 +531,14 @@ pub(crate) fn dispatch(
             if let Some(path) = out {
                 text.push_str(&format!("output {}\n", path.display()));
             }
+            let mut failure = None;
             if let Some(validation) = &comparison.validation {
                 text.push_str(&format!("validation errors {}\n", validation.errors));
                 for message in &validation.messages {
                     text.push_str(&format!("validation {message}\n"));
                 }
                 if validation.errors > 0 {
-                    return Err(Error::Direct3D11Validation {
+                    failure = Some(Error::Direct3D11Validation {
                         count: validation.errors,
                         messages: validation.messages.join("\n"),
                     });
@@ -552,7 +547,16 @@ pub(crate) fn dispatch(
             for warning in &comparison.warnings {
                 text.push_str(&format!("warning {warning}\n"));
             }
-            Ok(Some(text))
+            if failure.is_none() && compare && !comparison.identical {
+                failure = Some(Error::ReplayMismatch {
+                    differing: comparison.differing,
+                    total: comparison.bytes,
+                });
+            }
+            match failure {
+                Some(error) => Err(error.with_output(text)),
+                None => Ok(Some(text)),
+            }
         }
         Command::Validate { capture } => {
             if !is_direct3d11(capture)? {
@@ -577,7 +581,8 @@ pub(crate) fn dispatch(
                 return Err(Error::Direct3D11Validation {
                     count: validation.errors,
                     messages: validation.messages.join("\n"),
-                });
+                }
+                .with_output(text));
             }
             Ok(Some(text))
         }
@@ -1083,7 +1088,7 @@ fn shaders_text(
             crate::content::write_file(&path, &shader.bytecode, force)?;
             written += 1;
         }
-        eprintln!("dxbc {} files={written}", directory.display());
+        crate::note(format!("dxbc {} files={written}", directory.display()));
     }
     if let Some(directory) = disassemble {
         std::fs::create_dir_all(directory)?;
@@ -1106,7 +1111,7 @@ fn shaders_text(
             crate::content::write_file(&path, text.as_bytes(), force)?;
             written += 1;
         }
-        eprintln!("dxbcasm {} files={written}", directory.display());
+        crate::note(format!("dxbcasm {} files={written}", directory.display()));
     }
     Ok(out)
 }

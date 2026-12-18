@@ -219,13 +219,50 @@ pub(crate) fn process_line<W: Write + ?Sized>(
     let parsed = crate::Arguments::try_parse_from(argv);
     match parsed {
         Ok(arguments) => {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::execute(arguments.command, session)
-            }));
+            if matches!(arguments.command, crate::Command::Session { .. }) {
+                report(
+                    writer,
+                    "error: session commands are not available inside a session\n",
+                    2,
+                )?;
+                return Ok(LineOutcome::Continue);
+            }
+            let (result, notes) = crate::capture_notes(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::execute(arguments.command, session)
+                }))
+            });
             match result {
-                Ok(Ok(output)) => report(writer, &output, 0)?,
-                Ok(Err(error)) => report(writer, &format!("error: {error}\n"), error.exit_code())?,
-                Err(_) => report(writer, "error: command panicked\n", 1)?,
+                Ok(Ok(output)) => {
+                    let mut text = output;
+                    if !notes.is_empty() {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&notes);
+                    }
+                    report(writer, &text, 0)?
+                }
+                Ok(Err(error)) => {
+                    let (error, output) = error.split_output();
+                    let mut text = output;
+                    if !notes.is_empty() {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&notes);
+                    }
+                    text.push_str(&format!("error: {error}\n"));
+                    report(writer, &text, error.exit_code())?
+                }
+                Err(_) => {
+                    let text = if notes.is_empty() {
+                        "error: command panicked\n".to_owned()
+                    } else {
+                        format!("{notes}error: command panicked\n")
+                    };
+                    report(writer, &text, 1)?
+                }
             }
         }
         Err(error) => {

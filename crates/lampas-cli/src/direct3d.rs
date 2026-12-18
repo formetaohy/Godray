@@ -497,12 +497,6 @@ pub(crate) fn dispatch(
                 },
             )?;
             let comparison = &outcome.comparison;
-            if compare && !comparison.identical {
-                return Err(Error::ReplayMismatch {
-                    differing: comparison.differing,
-                    total: comparison.bytes,
-                });
-            }
             let selection = crate::content::Selection::flat();
             let mut image_line = None;
             if let Some(target) = target
@@ -563,13 +557,14 @@ pub(crate) fn dispatch(
             if let Some(path) = out {
                 text.push_str(&format!("output {}\n", path.display()));
             }
+            let mut failure = None;
             if let Some(validation) = &comparison.validation {
                 text.push_str(&format!("validation errors {}\n", validation.errors));
                 for message in &validation.messages {
                     text.push_str(&format!("validation {message}\n"));
                 }
                 if validation.errors > 0 {
-                    return Err(Error::Direct3DValidation {
+                    failure = Some(Error::Direct3DValidation {
                         count: validation.errors,
                         messages: validation.messages.join("\n"),
                     });
@@ -578,7 +573,16 @@ pub(crate) fn dispatch(
             for warning in &comparison.warnings {
                 text.push_str(&format!("warning {warning}\n"));
             }
-            Ok(Some(text))
+            if failure.is_none() && compare && !comparison.identical {
+                failure = Some(Error::ReplayMismatch {
+                    differing: comparison.differing,
+                    total: comparison.bytes,
+                });
+            }
+            match failure {
+                Some(error) => Err(error.with_output(text)),
+                None => Ok(Some(text)),
+            }
         }
         Command::Validate { capture } => {
             if !is_direct3d(capture)? {
@@ -825,7 +829,8 @@ pub(crate) fn dispatch(
                 return Err(Error::Direct3DValidation {
                     count: validation.errors,
                     messages: validation.messages.join("\n"),
-                });
+                }
+                .with_output(text));
             }
             Ok(Some(text))
         }

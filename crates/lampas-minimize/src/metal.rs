@@ -226,10 +226,25 @@ impl Plan for MetalPlan {
             &mut spools.objects,
             |id, payload| {
                 let mut record = md::Record::decode(id, &payload)?;
-                if let md::Record::EventStacks { frame, .. } = &record
-                    && *frame != self.frame
+                if let md::Record::EventStacks {
+                    frame,
+                    first,
+                    stacks,
+                } = &mut record
                 {
-                    return Ok(None);
+                    if *frame != self.frame {
+                        return Ok(None);
+                    }
+                    let old = std::mem::take(stacks);
+                    let Some((new_first, new_stacks)) =
+                        crate::records::remap_event_stacks(*first, old, &event_map)
+                    else {
+                        return Ok(None);
+                    };
+                    *first = new_first;
+                    *stacks = new_stacks;
+                    let payload = record.encode()?;
+                    return Ok(Some((record.chunk_id(), record.category(), payload)));
                 }
                 if let md::Record::GpuTiming { frame, timing } = &mut record {
                     if *frame != self.frame {

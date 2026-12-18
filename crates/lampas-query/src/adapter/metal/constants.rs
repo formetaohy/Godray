@@ -374,7 +374,7 @@ pub fn constants_text(
                 } else {
                     offset.saturating_add(requested).min(limit) - offset
                 };
-                if !written.contains(&resource) && effective > 0 {
+                if effective > 0 {
                     resolved.push((bindings.len(), resource, offset, effective));
                 }
                 bindings.push(ConstantBinding {
@@ -390,20 +390,12 @@ pub fn constants_text(
                     size: requested,
                     layout: Some(layout),
                     bytes: None,
-                    issue: written
-                        .contains(&resource)
-                        .then(|| {
-                            "buffer was written earlier in the frame; event content is not captured"
-                                .to_owned()
-                        })
-                        .or_else(|| {
-                            (effective < requested).then(|| {
+                    issue: (effective < requested).then(|| {
                         format!(
                             "buffer {} holds {limit} bytes, shorter than the constant buffer",
                             resource.raw()
                         )
-                    })
-                        }),
+                    }),
                 });
             } else if let Some(data) = bytes.get(&index) {
                 let requested = layout.size() as usize;
@@ -450,7 +442,32 @@ pub fn constants_text(
         }
     }
     for (binding_index, resource, offset, effective) in resolved {
-        let Some(data) = capture.content(frame, resource, ContentStage::Start) else {
+        let data = if written.contains(&resource) {
+            if event <= 1 {
+                if bindings[binding_index].issue.is_none() {
+                    bindings[binding_index].issue = Some(
+                        "buffer was written before the event, so constants cannot read its value"
+                            .to_owned(),
+                    );
+                }
+                continue;
+            }
+            match lampas_metal::event_content(capture, frame, event - 1, resource, false) {
+                Ok(data) => Some(data),
+                Err(error) => {
+                    if bindings[binding_index].issue.is_none() {
+                        bindings[binding_index].issue =
+                            Some(format!("buffer content replay failed: {error}"));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            capture
+                .content(frame, resource, ContentStage::Start)
+                .map(Vec::from)
+        };
+        let Some(data) = data else {
             if bindings[binding_index].issue.is_none() {
                 bindings[binding_index].issue =
                     Some("buffer content is unavailable in the capture".to_owned());

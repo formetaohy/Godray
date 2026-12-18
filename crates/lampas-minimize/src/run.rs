@@ -232,7 +232,7 @@ struct Baseline {
     structural: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Compare {
     Identical,
     Differs,
@@ -276,7 +276,7 @@ impl ReplayOracle {
         let outcome = self.execute(input, limits);
         if outcome.validation_missing {
             self.notes.push(
-                "the Vulkan validation layer is not installed on this machine, so the replay oracle runs without it"
+                "the validation layer is not installed on this machine, so the replay oracle runs without it"
                     .to_owned(),
             );
         }
@@ -319,7 +319,7 @@ impl ReplayOracle {
         if validate && parsed.validation_missing {
             self.validate = false;
             self.notes.push(
-                "the Vulkan validation layer is missing, so the replay oracle disabled it for the remaining probes"
+                "the validation layer is missing, so the replay oracle disabled it for the remaining probes"
                     .to_owned(),
             );
             return self.execute_with(candidate, false, limits);
@@ -402,18 +402,36 @@ fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outco
     let failed = code != Some(0) || crashed;
     let compare = if text.contains("compare identical") {
         Compare::Identical
-    } else if text.contains("compare differ=") {
+    } else if text.contains("compare differ=")
+        || text.contains("compare differs ")
+        || text.contains("replay differs in ")
+    {
         Compare::Differs
-    } else if text.contains("compare unproven") {
+    } else if text.contains("compare unproven")
+        || text.contains("replay compared ")
+        || text.contains("replay could not read")
+        || text.contains("replay could not compare")
+        || text.contains("the frame uses ")
+        || text.contains("the capture holds no byte")
+        || text.contains("replay never compared")
+        || text.contains("replay reproduced ")
+    {
         Compare::Unproven
+    } else if code == Some(3) {
+        Compare::Differs
     } else {
         Compare::Unseen
     };
     let validation_missing = text.contains("offers no VK_LAYER_KHRONOS_validation layer")
-        || text.contains("no VK_EXT_debug_utils extension");
+        || text.contains("no VK_EXT_debug_utils extension")
+        || text.contains("validation layer is not installed")
+        || text.contains("debug layer is unavailable")
+        || text.contains("D3D12GetDebugInterface returned no debug layer");
     let mut validation_active = false;
     let mut validation_errors = Vec::new();
-    for line in stdout_text.lines() {
+    let mut validation_count = 0usize;
+    let mut validation_messages = Vec::new();
+    for line in stdout_text.lines().chain(stderr_text.lines()) {
         if line.starts_with("validate active") {
             validation_active = true;
         } else if line.starts_with("validate inactive") {
@@ -422,7 +440,21 @@ fn parse_replay_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Outco
             && let Some(message) = unquote(message)
             && message.starts_with("error")
         {
+            validation_active = true;
             validation_errors.push(message);
+        } else if let Some(count) = line.strip_prefix("validation errors ") {
+            validation_active = true;
+            validation_count = count.trim().parse().unwrap_or(0);
+        } else if let Some(message) = line.strip_prefix("validation ") {
+            validation_active = true;
+            validation_messages.push(message.to_owned());
+        }
+    }
+    if validation_count > 0 {
+        if validation_messages.is_empty() {
+            validation_errors.push(format!("validation errors {validation_count}"));
+        } else {
+            validation_errors.extend(validation_messages);
         }
     }
     let structural = failed && !crashed && code != Some(3) && validation_errors.is_empty();
@@ -480,4 +512,55 @@ fn shell_verdict(program: &str, arguments: &[String], candidate: &Path, limits: 
 
 pub fn lampas_executable() -> Result<PathBuf, Error> {
     std::env::current_exe().map_err(|error| Error::Spawn(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_output_parses_direct3d_and_metal_compare_and_validation_lines() {
+        let identical = parse_replay_output(
+            Some(0),
+            b"replay c.lcap\napi Direct3D 12\ncompare identical\nvalidation errors 0\n",
+            b"",
+        );
+        assert_eq!(identical.compare, Compare::Identical);
+        assert!(identical.validation_active);
+        assert!(identical.validation_errors.is_empty());
+
+        let differs = parse_replay_output(
+            Some(3),
+            b"replay c.lcap\ncompare differs bytes=4 resources=1\n",
+            b"error replay differs in 4/16 bytes\n",
+        );
+        assert_eq!(differs.compare, Compare::Differs);
+        assert!(differs.failed);
+        assert!(!differs.structural);
+
+        let validation = parse_replay_output(
+            Some(1),
+            b"replay c.lcap\nvalidation errors 2\nvalidation D3D12 ERROR: bad\nvalidation D3D12 ERROR: worse\n",
+            b"error replay raised 2 Direct3D 12 validation error(s):\n",
+        );
+        assert_eq!(validation.compare, Compare::Unseen);
+        assert!(validation.validation_active);
+        assert_eq!(validation.validation_errors.len(), 2);
+        assert!(!validation.structural);
+
+        let unproven = parse_replay_output(
+            Some(3),
+            b"replay c.lcap\ncompare unproven\n",
+            b"error replay compared 2 span(s) of 1 resource(s) whose ordering the capture cannot prove, so equality is unproven\n",
+        );
+        assert_eq!(unproven.compare, Compare::Unproven);
+
+        let missing = parse_replay_output(
+            Some(1),
+            b"",
+            b"error Direct3D 12 debug layer is unavailable: missing\n",
+        );
+        assert!(missing.validation_missing);
+        assert!(missing.structural);
+    }
 }
