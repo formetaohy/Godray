@@ -25,6 +25,14 @@ pub struct BindingReflection {
 impl Eq for BindingReflection {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeapBindingReflection {
+    pub heap: String,
+    pub kind: String,
+    pub name: String,
+    pub size: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushConstantReflection {
     pub variable: u32,
     pub name: String,
@@ -38,6 +46,7 @@ pub struct ShaderReflection {
     pub stage: Option<String>,
     pub entries: Vec<EntryReflection>,
     pub bindings: Vec<BindingReflection>,
+    pub heap_bindings: Vec<HeapBindingReflection>,
     pub push_constants: Vec<PushConstantReflection>,
     pub issue: Option<String>,
 }
@@ -117,6 +126,20 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                 let selector = format!("binding={}:{}", binding.set, binding.binding);
                 append_layout(&mut out, &shader.label, &selector, layout);
             }
+        }
+        for binding in &shader.heap_bindings {
+            let _ = write!(
+                out,
+                "heap {} heap={} kind={} name={}",
+                shader.label,
+                quote(&binding.heap),
+                quote(&binding.kind),
+                quote(&binding.name)
+            );
+            if let Some(size) = binding.size {
+                let _ = write!(out, " size={size}");
+            }
+            out.push('\n');
         }
         for block in &shader.push_constants {
             let _ = writeln!(

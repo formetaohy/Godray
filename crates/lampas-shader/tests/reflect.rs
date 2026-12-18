@@ -687,3 +687,242 @@ fn reflection_decodes_buffer_and_push_constant_layouts_and_values() {
     assert_eq!(push_layout.members()[1].name, "far");
     assert_eq!(push_layout.members()[1].offset, 16);
 }
+
+#[test]
+fn reflection_tracks_untyped_descriptor_heap_bindings_and_layouts() {
+    use lampas_shader::{HeapKind, WriteMode};
+    use rspirv::spirv::BuiltIn;
+
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(
+        Op::Capability,
+        &[Capability::DescriptorHeapEXT as u32],
+    ));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![5, 1];
+    entry.extend(pack_name("main"));
+    entry.extend([10, 13]);
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[
+            10,
+            Decoration::BuiltIn as u32,
+            BuiltIn::ResourceHeapEXT as u32,
+        ],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[
+            13,
+            Decoration::BuiltIn as u32,
+            BuiltIn::SamplerHeapEXT as u32,
+        ],
+    ));
+    words.extend(name_instruction(10, "resource_heap"));
+    words.extend(name_instruction(13, "sampler_heap"));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFloat, &[4, 32]));
+    words.extend(inst(Op::Constant, &[3, 5, 0]));
+    words.extend(inst(
+        Op::TypeUntypedPointerKHR,
+        &[6, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(
+        Op::TypeUntypedPointerKHR,
+        &[7, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(
+        Op::TypeBufferEXT,
+        &[8, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(Op::TypeRuntimeArray, &[9, 8]));
+    words.extend(inst(
+        Op::UntypedVariableKHR,
+        &[6, 10, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeSampler, &[11]));
+    words.extend(inst(Op::TypeRuntimeArray, &[12, 11]));
+    words.extend(inst(
+        Op::UntypedVariableKHR,
+        &[6, 13, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeStruct, &[14, 3]));
+    words.extend(inst(Op::TypeFunction, &[15, 2]));
+    words.extend(inst(Op::TypeImage, &[22, 4, 1, 0, 0, 0, 2, 0]));
+    words.extend(inst(Op::TypeRuntimeArray, &[21, 22]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 15]));
+    words.extend(inst(Op::Label, &[24]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 25, 9, 10, 5]));
+    words.extend(inst(Op::BufferPointerEXT, &[7, 26, 25]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[7, 27, 14, 26, 5]));
+    words.extend(inst(Op::Load, &[3, 28, 27]));
+    words.extend(inst(Op::Store, &[27, 5]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 29, 12, 13, 5]));
+    words.extend(inst(Op::Load, &[11, 30, 29]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 31, 21, 10, 5]));
+    words.extend(inst(Op::Load, &[22, 32, 31]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+
+    let reflection = Reflection::parse(&words).unwrap();
+    assert!(reflection.heap_complete, "{:?}", reflection.heap_bindings);
+    assert!(reflection.bindings.is_empty());
+    assert_eq!(reflection.heap_bindings.len(), 3);
+    let buffers: Vec<_> = reflection
+        .heap_bindings
+        .iter()
+        .filter(|binding| {
+            binding.heap == HeapKind::Resource
+                && matches!(binding.kind, BindingKind::StorageBuffer { .. })
+        })
+        .collect();
+    assert_eq!(buffers.len(), 1);
+    let buffer = buffers[0];
+    assert_eq!(buffer.name, "resource_heap");
+    assert_eq!(buffer.kind, BindingKind::StorageBuffer { read_only: false });
+    assert_eq!(buffer.write_mode, WriteMode::General);
+    assert_eq!(buffer.layout.as_ref().unwrap().size(), 4);
+    let image = reflection
+        .heap_bindings
+        .iter()
+        .find(|binding| {
+            binding.name == "resource_heap"
+                && matches!(binding.kind, BindingKind::StorageImage { .. })
+        })
+        .expect("resource heap storage image binding");
+    assert_eq!(image.kind, BindingKind::StorageImage { read_only: true });
+    let sampler = reflection
+        .heap_bindings
+        .iter()
+        .find(|binding| binding.heap == HeapKind::Sampler)
+        .expect("sampler heap binding");
+    assert_eq!(sampler.kind, BindingKind::Sampler { comparison: false });
+    assert_eq!(reflection.heap_bindings_of(0).unwrap().len(), 3);
+}
+
+#[test]
+fn reflection_handles_descriptor_heap_annotations_sized_layouts_and_comparison_samplers() {
+    use lampas_shader::HeapKind;
+    use rspirv::spirv::BuiltIn;
+
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(
+        Op::Capability,
+        &[Capability::DescriptorHeapEXT as u32],
+    ));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![5, 1];
+    entry.extend(pack_name("main"));
+    entry.extend([10, 13]);
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[
+            10,
+            Decoration::BuiltIn as u32,
+            BuiltIn::ResourceHeapEXT as u32,
+        ],
+    ));
+    words.extend(inst(
+        Op::Decorate,
+        &[
+            13,
+            Decoration::BuiltIn as u32,
+            BuiltIn::SamplerHeapEXT as u32,
+        ],
+    ));
+    words.extend(inst(Op::DecorateId, &[41, 5124, 43]));
+    words.extend(inst(Op::MemberDecorateIdEXT, &[40, 0, 5125, 45]));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFloat, &[4, 32]));
+    words.extend(inst(Op::Constant, &[3, 5, 0]));
+    words.extend(inst(Op::Constant, &[3, 42, 4]));
+    words.extend(inst(Op::Constant, &[3, 43, 16]));
+    words.extend(inst(Op::Constant, &[3, 44, 8]));
+    words.extend(inst(
+        Op::TypeUntypedPointerKHR,
+        &[6, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(
+        Op::TypeUntypedPointerKHR,
+        &[7, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(
+        Op::TypeBufferEXT,
+        &[8, StorageClass::StorageBuffer as u32],
+    ));
+    words.extend(inst(Op::ConstantSizeOfEXT, &[3, 45, 8]));
+    words.extend(inst(Op::TypeArray, &[41, 8, 42]));
+    words.extend(inst(Op::TypeStruct, &[40, 41]));
+    words.extend(inst(
+        Op::UntypedVariableKHR,
+        &[6, 10, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeSampler, &[11]));
+    words.extend(inst(Op::TypeRuntimeArray, &[12, 11]));
+    words.extend(inst(
+        Op::UntypedVariableKHR,
+        &[6, 13, StorageClass::UniformConstant as u32],
+    ));
+    words.extend(inst(Op::TypeStruct, &[14, 3]));
+    words.extend(inst(Op::TypeFunction, &[15, 2]));
+    words.extend(inst(Op::TypeImage, &[50, 4, 1, 1, 0, 0, 1, 0]));
+    words.extend(inst(Op::TypeSampledImage, &[51, 50]));
+    words.extend(inst(Op::TypeArray, &[52, 50, 42]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 15]));
+    words.extend(inst(Op::Label, &[24]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 25, 40, 10, 5]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 26, 41, 25, 5]));
+    words.extend(inst(Op::BufferPointerEXT, &[7, 27, 26]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[7, 28, 14, 27, 5]));
+    words.extend(inst(Op::Store, &[28, 5]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 30, 52, 10, 5]));
+    words.extend(inst(Op::Load, &[50, 31, 30]));
+    words.extend(inst(Op::UntypedAccessChainKHR, &[6, 32, 12, 13, 5]));
+    words.extend(inst(Op::Load, &[11, 33, 32]));
+    words.extend(inst(Op::SampledImage, &[51, 34, 31, 33]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+
+    let reflection = Reflection::parse(&words).unwrap();
+    assert!(reflection.heap_complete, "{:?}", reflection.heap_bindings);
+    let sampler = reflection
+        .heap_bindings
+        .iter()
+        .find(|binding| binding.heap == HeapKind::Sampler)
+        .expect("sampler heap binding");
+    assert_eq!(sampler.kind, BindingKind::Sampler { comparison: true });
+    let buffer = reflection
+        .heap_bindings
+        .iter()
+        .find(|binding| matches!(binding.kind, BindingKind::StorageBuffer { .. }))
+        .expect("buffer binding");
+    assert_eq!(buffer.name, "");
+    assert_eq!(buffer.layout.as_ref().unwrap().size(), 4);
+    let sampled = reflection
+        .heap_bindings
+        .iter()
+        .find(|binding| matches!(binding.kind, BindingKind::SampledImage { .. }))
+        .expect("sampled image binding");
+    assert!(matches!(
+        sampled.kind,
+        BindingKind::SampledImage {
+            depth: true,
+            combined: false,
+            ..
+        }
+    ));
+}

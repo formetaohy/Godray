@@ -7,6 +7,7 @@ pub mod dxbc;
 pub mod dxil;
 pub mod error;
 pub mod gsout;
+mod heap;
 pub mod interface;
 pub mod layout;
 pub mod meshout;
@@ -29,6 +30,7 @@ pub mod vsout;
 pub use bda::BdaUse;
 pub use binding::{ArrayShape, Binding, BindingKind, BufferSize, WriteMode};
 pub use error::{Error, Result};
+pub use heap::{HeapBinding, HeapKind};
 pub use interface::{
     MeshBuiltIn, MeshInterface, OutputVariable, PayloadShape, ScalarKind, ScalarType, SpecOverride,
     StructMember, Topology, TypeShape,

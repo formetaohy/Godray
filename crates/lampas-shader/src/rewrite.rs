@@ -66,6 +66,15 @@ impl TypeNode {
 pub struct TypeIndex {
     pub nodes: HashMap<u32, TypeNode>,
     pub variables: HashMap<u32, (u32, StorageClass)>,
+    pub untyped_variables: HashMap<u32, UntypedVariable>,
+    pub untyped_pointers: HashMap<u32, StorageClass>,
+    pub buffer_types: HashMap<u32, StorageClass>,
+}
+
+#[derive(Clone, Copy)]
+pub struct UntypedVariable {
+    pub storage: StorageClass,
+    pub data_type: Option<u32>,
 }
 
 impl TypeIndex {
@@ -75,11 +84,21 @@ impl TypeIndex {
             let Some(result_id) = instruction.result_id else {
                 continue;
             };
-            if instruction.class.opcode == Op::Variable {
-                if let (Some(result_type), Some(Operand::StorageClass(storage))) =
-                    (instruction.result_type, instruction.operands.first())
-                {
-                    index.variables.insert(result_id, (result_type, *storage));
+            if matches!(
+                instruction.class.opcode,
+                Op::Variable | Op::UntypedVariableKHR
+            ) {
+                continue;
+            }
+            if instruction.class.opcode == Op::TypeUntypedPointerKHR {
+                if let [Operand::StorageClass(storage)] = instruction.operands.as_slice() {
+                    index.untyped_pointers.insert(result_id, *storage);
+                }
+                continue;
+            }
+            if instruction.class.opcode == Op::TypeBufferEXT {
+                if let [Operand::StorageClass(storage)] = instruction.operands.as_slice() {
+                    index.buffer_types.insert(result_id, *storage);
                 }
                 continue;
             }
@@ -200,6 +219,52 @@ impl TypeIndex {
             };
             index.nodes.insert(result_id, node);
         }
+        for instruction in &module.types_global_values {
+            let Some(result_id) = instruction.result_id else {
+                continue;
+            };
+            match instruction.class.opcode {
+                Op::Variable => {
+                    let (Some(result_type), Some(Operand::StorageClass(storage))) =
+                        (instruction.result_type, instruction.operands.first())
+                    else {
+                        continue;
+                    };
+                    if index.untyped_pointers.contains_key(&result_type) {
+                        let data_type = match instruction.operands.get(1) {
+                            Some(Operand::IdRef(data_type)) => Some(*data_type),
+                            _ => None,
+                        };
+                        index.untyped_variables.insert(
+                            result_id,
+                            UntypedVariable {
+                                storage: *storage,
+                                data_type,
+                            },
+                        );
+                    } else {
+                        index.variables.insert(result_id, (result_type, *storage));
+                    }
+                }
+                Op::UntypedVariableKHR => {
+                    let Some(Operand::StorageClass(storage)) = instruction.operands.first() else {
+                        continue;
+                    };
+                    let data_type = match instruction.operands.get(1) {
+                        Some(Operand::IdRef(data_type)) => Some(*data_type),
+                        _ => None,
+                    };
+                    index.untyped_variables.insert(
+                        result_id,
+                        UntypedVariable {
+                            storage: *storage,
+                            data_type,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
         index
     }
 
@@ -212,6 +277,33 @@ impl TypeIndex {
             TypeNode::Pointer { pointee, .. } => Some(*pointee),
             _ => None,
         }
+    }
+
+    pub fn pointer_storage(&self, pointer_type: u32) -> Option<StorageClass> {
+        match self.nodes.get(&pointer_type) {
+            Some(TypeNode::Pointer { storage, .. }) => Some(*storage),
+            _ => self.untyped_pointers.get(&pointer_type).copied(),
+        }
+    }
+
+    pub fn buffer_storage(&self, type_id: u32) -> Option<StorageClass> {
+        self.buffer_types.get(&type_id).copied()
+    }
+
+    pub fn variable_pointee(&self, variable: u32) -> Option<u32> {
+        if let Some((pointer_type, _)) = self.variables.get(&variable) {
+            return self.pointee(*pointer_type);
+        }
+        self.untyped_variables.get(&variable)?.data_type
+    }
+
+    pub fn variable_storage(&self, variable: u32) -> Option<StorageClass> {
+        if let Some((_, storage)) = self.variables.get(&variable) {
+            return Some(*storage);
+        }
+        self.untyped_variables
+            .get(&variable)
+            .map(|entry| entry.storage)
     }
 }
 
@@ -228,7 +320,7 @@ impl DecorationIndex {
         let mut index = DecorationIndex::default();
         for instruction in &module.annotations {
             match instruction.class.opcode {
-                Op::Decorate => {
+                Op::Decorate | Op::DecorateId => {
                     let [
                         Operand::IdRef(target),
                         Operand::Decoration(decoration),
@@ -243,7 +335,7 @@ impl DecorationIndex {
                         .or_default()
                         .push((*decoration, parameters.to_vec()));
                 }
-                Op::MemberDecorate => {
+                Op::MemberDecorate | Op::MemberDecorateIdEXT => {
                     let [
                         Operand::IdRef(structure),
                         Operand::LiteralBit32(member),
@@ -280,6 +372,21 @@ impl DecorationIndex {
             })
     }
 
+    pub fn id_lit(&self, target: u32, decoration: Decoration) -> Option<u32> {
+        self.targets
+            .get(&target)?
+            .iter()
+            .find_map(|(deco, parameters)| {
+                if *deco != decoration {
+                    return None;
+                }
+                match parameters.as_slice() {
+                    [Operand::IdRef(value)] => Some(*value),
+                    _ => None,
+                }
+            })
+    }
+
     pub fn built_in(&self, target: u32) -> Option<rspirv::spirv::BuiltIn> {
         self.targets
             .get(&target)?
@@ -311,6 +418,26 @@ impl DecorationIndex {
                 }
                 match parameters.as_slice() {
                     [Operand::LiteralBit32(value)] => Some(*value),
+                    _ => None,
+                }
+            })
+    }
+
+    pub fn member_id_lit(
+        &self,
+        structure: u32,
+        member: u32,
+        decoration: Decoration,
+    ) -> Option<u32> {
+        self.members
+            .get(&(structure, member))?
+            .iter()
+            .find_map(|(deco, parameters)| {
+                if *deco != decoration {
+                    return None;
+                }
+                match parameters.as_slice() {
+                    [Operand::IdRef(value)] => Some(*value),
                     _ => None,
                 }
             })
@@ -823,20 +950,61 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
     })
 }
 
+fn normalize_for_loader(words: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    use rspirv::spirv::Op;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    let mut output: Option<Vec<u32>> = None;
+    let mut cursor = 5usize;
+    let mut in_function = false;
+    let function_opcode = Op::Function as u16;
+    let function_end_opcode = Op::FunctionEnd as u16;
+    let untyped_variable_opcode = Op::UntypedVariableKHR as u16;
+    let variable_opcode = Op::Variable as u32;
+    while cursor < words.len() {
+        let header = words[cursor];
+        let length = (header >> 16) as usize;
+        let opcode = (header & 0xffff) as u16;
+        if length == 0 || cursor + length > words.len() {
+            return std::borrow::Cow::Borrowed(words);
+        }
+        if untyped_variable_opcode == opcode && !in_function {
+            let out = output.get_or_insert_with(|| words[..cursor].to_vec());
+            let kept = length.min(5);
+            let new_header = ((kept as u32) << 16) | variable_opcode;
+            out.push(new_header);
+            out.extend_from_slice(&words[cursor + 1..cursor + kept]);
+        } else if let Some(out) = output.as_mut() {
+            out.extend_from_slice(&words[cursor..cursor + length]);
+        }
+        if opcode == function_opcode {
+            in_function = true;
+        } else if opcode == function_end_opcode {
+            in_function = false;
+        }
+        cursor += length;
+    }
+    match output {
+        Some(rewritten) => std::borrow::Cow::Owned(rewritten),
+        None => std::borrow::Cow::Borrowed(words),
+    }
+}
+
 pub fn load_compatible_module(words: &[u32]) -> Result<Module> {
-    match load_module(words) {
+    match load_module(&normalize_for_loader(words)) {
         Ok(module) => Ok(module),
         Err(original) => {
             let Some(sanitized) = sanitize_words(words) else {
                 return Err(original);
             };
-            load_module(&sanitized.words)
+            load_module(&normalize_for_loader(&sanitized.words))
         }
     }
 }
 
 pub fn load_analysis_module(words: &[u32]) -> Result<AnalysisModule> {
-    match load_module(words) {
+    match load_module(&normalize_for_loader(words)) {
         Ok(module) => Ok(AnalysisModule {
             module,
             edits: PreservedEdits::default(),
@@ -845,7 +1013,7 @@ pub fn load_analysis_module(words: &[u32]) -> Result<AnalysisModule> {
             let Some(sanitized) = sanitize_words(words) else {
                 return Err(original);
             };
-            let module = load_module(&sanitized.words)?;
+            let module = load_module(&normalize_for_loader(&sanitized.words))?;
             Ok(AnalysisModule {
                 module,
                 edits: sanitized.edits,

@@ -4,7 +4,8 @@ use lampas_model::vulkan::{Object, ShaderObject};
 use lampas_shader::{ArrayShape, Binding, Reflection};
 
 use crate::reflection::{
-    BindingReflection, EntryReflection, PushConstantReflection, ShaderReflection,
+    BindingReflection, EntryReflection, HeapBindingReflection, PushConstantReflection,
+    ShaderReflection,
 };
 
 const SPIRV_CODE_TYPE: u32 = 1;
@@ -99,6 +100,16 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
             layout: binding.layout.clone(),
         })
         .collect();
+    let heap_bindings = reflection
+        .heap_bindings
+        .iter()
+        .map(|binding| HeapBindingReflection {
+            heap: binding.heap.name().to_owned(),
+            kind: binding.kind.name().to_owned(),
+            name: binding.name.clone(),
+            size: binding.layout.as_ref().map(|layout| layout.size()),
+        })
+        .collect();
     let push_constants = reflection
         .push_constant_blocks
         .iter()
@@ -118,6 +129,7 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
         stage,
         entries,
         bindings,
+        heap_bindings,
         push_constants,
         issue: None,
     }
@@ -141,6 +153,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                             stage: None,
                             entries: Vec::new(),
                             bindings: Vec::new(),
+                            heap_bindings: Vec::new(),
                             push_constants: Vec::new(),
                             issue: Some("shader object code is not SPIR-V".to_owned()),
                         });
@@ -157,6 +170,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                 stage: None,
                 entries: Vec::new(),
                 bindings: Vec::new(),
+                heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 issue: Some(error.to_string()),
             }),

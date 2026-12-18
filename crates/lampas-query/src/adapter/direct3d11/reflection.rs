@@ -97,6 +97,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                         workgroup: None,
                     }],
                     bindings,
+                    heap_bindings: Vec::new(),
                     push_constants: Vec::new(),
                     issue: None,
                 });
@@ -106,6 +107,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                 stage: Some(stage),
                 entries: Vec::new(),
                 bindings: Vec::new(),
+                heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 issue: Some("Direct3D 11 shader has no RDEF reflection chunk".to_owned()),
             }),
@@ -114,6 +116,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                 stage: Some(stage),
                 entries: Vec::new(),
                 bindings: Vec::new(),
+                heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 issue: Some(error),
             }),

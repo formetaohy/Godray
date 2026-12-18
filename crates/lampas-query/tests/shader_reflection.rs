@@ -1,8 +1,8 @@
 use lampas_core::ObjectId;
 use lampas_query::constants::{ConstantBinding, ConstantKind, Constants, constants_text};
 use lampas_query::reflection::{
-    BindingReflection, EntryReflection, PushConstantReflection, ShaderReflection, matches_filter,
-    reflection_text,
+    BindingReflection, EntryReflection, HeapBindingReflection, PushConstantReflection,
+    ShaderReflection, matches_filter, reflection_text,
 };
 use lampas_shader::{LayoutMember, LayoutOrigin, LayoutType, ScalarKind, ScalarType};
 
@@ -90,6 +90,12 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
                 layout: None,
             },
         ],
+        heap_bindings: vec![HeapBindingReflection {
+            heap: "resource".to_owned(),
+            kind: "storage buffer".to_owned(),
+            name: "heap".to_owned(),
+            size: Some(16),
+        }],
         push_constants: vec![PushConstantReflection {
             variable: 9,
             name: "Push".to_owned(),
@@ -115,6 +121,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
         stage: None,
         entries: Vec::new(),
         bindings: Vec::new(),
+        heap_bindings: Vec::new(),
         push_constants: Vec::new(),
         issue: Some("missing reflection chunk".to_owned()),
     };
@@ -147,6 +154,10 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
     );
     assert!(
         text.contains("binding shader:7 kind=sampler set=1 binding=3 array=4 name=samples\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("heap shader:7 heap=resource kind=\"storage buffer\" name=heap size=16\n"),
         "{text}"
     );
     assert!(
@@ -260,4 +271,59 @@ fn reflection_filters_match_any_label_component() {
     assert!(matches_filter("pipeline:7:ps", "ps"));
     assert!(matches_filter("state:2:library:0", "2"));
     assert!(!matches_filter("pipeline:7:ps", "0"));
+}
+
+fn untyped_heap_shader_words() -> Vec<u32> {
+    fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+        words.extend_from_slice(operands);
+        words
+    }
+    let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+    words.extend(inst(17, &[1]));
+    words.extend(inst(17, &[5128]));
+    words.extend(inst(14, &[0, 1]));
+    words.extend(inst(15, &[5, 1, 0x6e69_616d, 0, 10]));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[10, 11, 5123]));
+    words.extend(inst(19, &[2]));
+    words.extend(inst(21, &[3, 32, 0]));
+    words.extend(inst(43, &[3, 5, 0]));
+    words.extend(inst(4417, &[6, 0]));
+    words.extend(inst(4417, &[7, 12]));
+    words.extend(inst(5115, &[8, 12]));
+    words.extend(inst(29, &[9, 8]));
+    words.extend(inst(4418, &[6, 10, 0]));
+    words.extend(inst(30, &[14, 3]));
+    words.extend(inst(33, &[15, 2]));
+    words.extend(inst(54, &[2, 1, 0, 15]));
+    words.extend(inst(248, &[24]));
+    words.extend(inst(4419, &[6, 25, 9, 10, 5]));
+    words.extend(inst(5119, &[7, 26, 25]));
+    words.extend(inst(4419, &[7, 27, 14, 26, 5]));
+    words.extend(inst(61, &[3, 28, 27]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+#[test]
+fn vulkan_reflection_reports_untyped_descriptor_heap_bindings() {
+    let mut capture = lampas_frame::Capture::blank(lampas_core::GraphicsApi::Vulkan);
+    capture.objects.insert(
+        ObjectId::from_raw(7),
+        Some(0),
+        "heap shader".to_owned(),
+        lampas_model::vulkan::Object::Shader(lampas_model::vulkan::Shader {
+            code: untyped_heap_shader_words(),
+        }),
+    );
+    let text = lampas_query::adapter::vulkan::vulkan_reflection_text(&capture, None);
+    assert!(text.contains("shader shader:7 stage=compute\n"), "{text}");
+    assert!(
+        text.contains(
+            "heap shader:7 heap=resource kind=\"readonly storage buffer\" name=- size=4\n"
+        ),
+        "{text}"
+    );
 }

@@ -7,7 +7,8 @@ use lampas_model::vulkan::{
     Content, ContentStage, DescriptorKind, MappingSource, Object, ResourceDescriptor, SbtRegion,
     ShaderMapping,
 };
-use lampas_shader::{ArrayShape, Binding, BindingKind, Reflection, WriteMode};
+use lampas_shader::HeapBinding as ReflectedHeapBinding;
+use lampas_shader::{ArrayShape, Binding, BindingKind, HeapKind, Reflection, WriteMode};
 
 use crate::access::{self, AccessDetail};
 use crate::capture::{Capture, FrameOp};
@@ -386,14 +387,24 @@ impl HeapModel {
     ) -> Result<(), crate::Error> {
         let stages = active_stages(capture, state, bind_point);
         for stage in stages {
+            let stages_bits = access::shader_stage_bits(stage.stage_flags);
+            let Some(reflection) = self.reflection(capture, stage.module, stage.object) else {
+                if !stage.mappings.is_empty() {
+                    self.fallback_mappings(capture, state, stage.mappings, stages_bits, edges)?;
+                }
+                continue;
+            };
+            if reflection.heap_complete {
+                let heap_bindings = entry_heap_bindings(&reflection, stage.entry_point);
+                if !heap_bindings.is_empty() {
+                    self.add_heap_bindings(capture, state, &heap_bindings, stages_bits, edges)?;
+                }
+            } else {
+                self.fallback_heaps(capture, state, stages_bits, edges)?;
+            }
             if stage.mappings.is_empty() {
                 continue;
             }
-            let stages_bits = access::shader_stage_bits(stage.stage_flags);
-            let Some(reflection) = self.reflection(capture, stage.module, stage.object) else {
-                self.fallback_mappings(capture, state, stage.mappings, stages_bits, edges)?;
-                continue;
-            };
             let bindings = entry_bindings(&reflection, stage.entry_point);
             let records = if stage.mappings.iter().any(|mapping| {
                 matches!(
@@ -708,7 +719,15 @@ impl HeapModel {
                 }
                 let offset = u64::from(*heap_offset)
                     .saturating_add(shader_index.saturating_mul(u64::from(*heap_array_stride)));
-                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    binding.write_mode,
+                    offset,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::PushIndex {
                 heap_offset,
@@ -728,7 +747,15 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    binding.write_mode,
+                    offset,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::IndirectIndex {
                 heap_offset,
@@ -772,7 +799,15 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    binding.write_mode,
+                    offset,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::IndirectIndexArray {
                 heap_offset,
@@ -816,7 +851,15 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    binding.write_mode,
+                    offset,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::ResourceHeapData {
                 heap_offset,
@@ -842,7 +885,15 @@ impl HeapModel {
                 let Some(address) = state.heap.read_u64(mapping.push_bank, *offset) else {
                     return Ok(());
                 };
-                push_resolved_address(capture, address, stage.device, binding.kind, stages, edges)
+                push_resolved_address(
+                    capture,
+                    address,
+                    stage.device,
+                    binding.kind,
+                    binding.write_mode,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::IndirectAddress {
                 push_offset,
@@ -877,7 +928,15 @@ impl HeapModel {
                 if target != 0 {
                     self.record_address_patch(buffer, target_offset);
                 }
-                push_resolved_address(capture, target, stage.device, binding.kind, stages, edges)
+                push_resolved_address(
+                    capture,
+                    target,
+                    stage.device,
+                    binding.kind,
+                    binding.write_mode,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::ShaderRecordIndex {
                 heap_offset,
@@ -924,7 +983,15 @@ impl HeapModel {
                 if matches!(binding.kind, BindingKind::Sampler { .. }) {
                     return Ok(());
                 }
-                self.push_descriptor_at(capture, state, binding.kind, offset, stages, edges)
+                self.push_descriptor_at(
+                    capture,
+                    state,
+                    binding.kind,
+                    binding.write_mode,
+                    offset,
+                    stages,
+                    edges,
+                )
             }
             MappingSource::ShaderRecordData { offset } => {
                 let Some(record) = record else {
@@ -983,7 +1050,15 @@ impl HeapModel {
                 else {
                     return Ok(());
                 };
-                push_resolved_address(capture, address, stage.device, binding.kind, stages, edges)
+                push_resolved_address(
+                    capture,
+                    address,
+                    stage.device,
+                    binding.kind,
+                    binding.write_mode,
+                    stages,
+                    edges,
+                )
             }
         }
     }
@@ -993,6 +1068,7 @@ impl HeapModel {
         capture: &Capture,
         state: &DrawState,
         kind: BindingKind,
+        write_mode: WriteMode,
         descriptor_offset: u64,
         stages: u64,
         edges: &mut Vec<ResourceEdge>,
@@ -1005,13 +1081,13 @@ impl HeapModel {
         }
         let Some((memory, memory_offset)) = heap_memory_offset(capture, heap, descriptor_offset)
         else {
-            return self.fallback_kind(capture, state, kind, stages, edges);
+            return self.fallback_kind(capture, state, kind, write_mode, stages, edges);
         };
         let Some(record) = self.current(memory, memory_offset) else {
-            return self.fallback_kind(capture, state, kind, stages, edges);
+            return self.fallback_kind(capture, state, kind, write_mode, stages, edges);
         };
         if !descriptor_matches(kind, &record.resource) {
-            return self.fallback_kind(capture, state, kind, stages, edges);
+            return self.fallback_kind(capture, state, kind, write_mode, stages, edges);
         }
         push_heap_range(
             capture,
@@ -1022,7 +1098,7 @@ impl HeapModel {
             true,
             edges,
         )?;
-        let (access, detail) = kind_detail(kind, stages);
+        let (access, detail) = kind_detail(kind, write_mode, stages);
         push_resource_descriptor(capture, &record.resource, access, detail, edges)
     }
 
@@ -1034,7 +1110,14 @@ impl HeapModel {
         stages: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
-        self.fallback_kind(capture, state, binding.kind, stages, edges)
+        self.fallback_kind(
+            capture,
+            state,
+            binding.kind,
+            binding.write_mode,
+            stages,
+            edges,
+        )
     }
 
     fn fallback_kind(
@@ -1042,6 +1125,7 @@ impl HeapModel {
         capture: &Capture,
         state: &DrawState,
         kind: BindingKind,
+        write_mode: WriteMode,
         stages: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
@@ -1055,7 +1139,7 @@ impl HeapModel {
             return Ok(());
         };
         push_whole_heap_read(capture, heap, stages, edges, true)?;
-        let (access, detail) = kind_detail(kind, stages);
+        let (access, detail) = kind_detail(kind, write_mode, stages);
         let descriptors = self.descriptors.borrow();
         for (&(candidate, _), record) in descriptors.range((memory, start)..(memory, end)) {
             if candidate != memory {
@@ -1065,6 +1149,88 @@ impl HeapModel {
                 continue;
             }
             push_resource_descriptor(capture, &record.resource, access, detail, edges)?;
+        }
+        Ok(())
+    }
+
+    fn add_heap_bindings(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        bindings: &[ReflectedHeapBinding],
+        stages: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        let mut resource_uses: Vec<(BindingKind, WriteMode)> = Vec::new();
+        let mut sampler_used = false;
+        for binding in bindings {
+            match binding.heap {
+                HeapKind::Sampler => sampler_used = true,
+                HeapKind::Resource => {
+                    merge_heap_use(&mut resource_uses, binding.kind, binding.write_mode);
+                }
+            }
+        }
+        if sampler_used && let Some(heap) = state.heap.sampler_heap {
+            push_whole_heap_read(capture, heap, stages, edges, false)?;
+        }
+        if resource_uses.is_empty() {
+            return Ok(());
+        }
+        let Some(heap) = state.heap.resource_heap else {
+            return Ok(());
+        };
+        push_whole_heap_read(capture, heap, stages, edges, true)?;
+        let Some((memory, start, end)) = heap_memory_range(capture, heap) else {
+            return Ok(());
+        };
+        let descriptors = self.descriptors.borrow();
+        for (&(candidate, _), record) in descriptors.range((memory, start)..(memory, end)) {
+            if candidate != memory {
+                continue;
+            }
+            let mut access: Option<ResourceAccess> = None;
+            let mut detail = AccessDetail::UNKNOWN;
+            for &(kind, write_mode) in &resource_uses {
+                if !descriptor_matches(kind, &record.resource) {
+                    continue;
+                }
+                let (candidate_access, candidate_detail) = kind_detail(kind, write_mode, stages);
+                access = Some(match access {
+                    Some(existing) => merge_resource_access(existing, candidate_access),
+                    None => candidate_access,
+                });
+                detail = detail.combine(candidate_detail);
+            }
+            if let Some(access) = access {
+                push_resource_descriptor(capture, &record.resource, access, detail, edges)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fallback_heaps(
+        &self,
+        capture: &Capture,
+        state: &DrawState,
+        stages: u64,
+        edges: &mut Vec<ResourceEdge>,
+    ) -> Result<(), crate::Error> {
+        if let Some(heap) = state.heap.resource_heap {
+            push_whole_heap_read(capture, heap, stages, edges, true)?;
+            if let Some((memory, start, end)) = heap_memory_range(capture, heap) {
+                let descriptors = self.descriptors.borrow();
+                for (&(candidate, _), record) in descriptors.range((memory, start)..(memory, end)) {
+                    if candidate != memory {
+                        continue;
+                    }
+                    let (access, detail) = descriptor_detail(&record.resource, stages);
+                    push_resource_descriptor(capture, &record.resource, access, detail, edges)?;
+                }
+            }
+        }
+        if let Some(heap) = state.heap.sampler_heap {
+            push_whole_heap_read(capture, heap, stages, edges, false)?;
         }
         Ok(())
     }
@@ -1307,6 +1473,22 @@ fn entry_bindings(reflection: &Reflection, entry_point: &str) -> Vec<Binding> {
     bindings
 }
 
+fn entry_heap_bindings(reflection: &Reflection, entry_point: &str) -> Vec<ReflectedHeapBinding> {
+    let index = reflection
+        .entry_points
+        .iter()
+        .position(|entry| entry.name == entry_point)
+        .or_else(|| (reflection.entry_points.len() == 1).then_some(0));
+    let bindings = index
+        .and_then(|index| reflection.heap_bindings_of(index))
+        .map(|bindings| bindings.into_iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if bindings.is_empty() && !reflection.heap_bindings.is_empty() {
+        return reflection.heap_bindings.clone();
+    }
+    bindings
+}
+
 fn mapping_covers(mapping: &ShaderMapping, binding: &Binding) -> bool {
     mapping.descriptor_set == binding.group
         && binding.binding >= mapping.first_binding
@@ -1350,16 +1532,26 @@ fn decode_index(raw: u32, combined: bool, kind: BindingKind) -> u32 {
     }
 }
 
-fn kind_detail(kind: BindingKind, stages: u64) -> (ResourceAccess, AccessDetail) {
+fn kind_detail(
+    kind: BindingKind,
+    write_mode: WriteMode,
+    stages: u64,
+) -> (ResourceAccess, AccessDetail) {
     match kind {
         BindingKind::UniformBuffer => (ResourceAccess::Read, access::uniform_read_detail(stages)),
         BindingKind::StorageBuffer { read_only: true } => {
             (ResourceAccess::Read, access::storage_read_detail(stages))
         }
-        BindingKind::StorageBuffer { read_only: false } => (
-            ResourceAccess::ReadWrite,
-            access::storage_readwrite_detail(stages),
-        ),
+        BindingKind::StorageBuffer { read_only: false } => match write_mode {
+            WriteMode::General => (
+                ResourceAccess::ReadWrite,
+                access::storage_readwrite_detail(stages),
+            ),
+            WriteMode::AtomicCommutative => (
+                ResourceAccess::Write,
+                access::storage_atomic_write_detail(stages),
+            ),
+        },
         BindingKind::SampledImage { .. } | BindingKind::Sampler { .. } => {
             (ResourceAccess::Read, access::sampled_read_detail(stages))
         }
@@ -1378,6 +1570,72 @@ fn kind_detail(kind: BindingKind, stages: u64) -> (ResourceAccess, AccessDetail)
                 access::bits::NONE,
             ),
         ),
+    }
+}
+
+fn merge_heap_use(uses: &mut Vec<(BindingKind, WriteMode)>, kind: BindingKind, mode: WriteMode) {
+    if let Some((existing_kind, existing_mode)) = uses
+        .iter_mut()
+        .find(|(candidate, _)| same_heap_kind(*candidate, kind))
+    {
+        *existing_kind = merge_heap_kind(*existing_kind, kind);
+        if mode == WriteMode::General {
+            *existing_mode = WriteMode::General;
+        }
+        return;
+    }
+    uses.push((kind, mode));
+}
+
+fn same_heap_kind(left: BindingKind, right: BindingKind) -> bool {
+    matches!(
+        (left, right),
+        (BindingKind::UniformBuffer, BindingKind::UniformBuffer)
+            | (
+                BindingKind::StorageBuffer { .. },
+                BindingKind::StorageBuffer { .. }
+            )
+            | (
+                BindingKind::StorageImage { .. },
+                BindingKind::StorageImage { .. }
+            )
+            | (BindingKind::Sampler { .. }, BindingKind::Sampler { .. })
+            | (
+                BindingKind::SampledImage { .. },
+                BindingKind::SampledImage { .. }
+            )
+            | (
+                BindingKind::AccelerationStructure,
+                BindingKind::AccelerationStructure
+            )
+    )
+}
+
+fn merge_heap_kind(left: BindingKind, right: BindingKind) -> BindingKind {
+    match (left, right) {
+        (
+            BindingKind::StorageBuffer { read_only: a },
+            BindingKind::StorageBuffer { read_only: b },
+        ) => BindingKind::StorageBuffer { read_only: a && b },
+        (
+            BindingKind::StorageImage { read_only: a },
+            BindingKind::StorageImage { read_only: b },
+        ) => BindingKind::StorageImage { read_only: a && b },
+        (BindingKind::Sampler { comparison: a }, BindingKind::Sampler { comparison: b }) => {
+            BindingKind::Sampler { comparison: a || b }
+        }
+        (BindingKind::SampledImage { .. }, BindingKind::SampledImage { .. }) => left,
+        _ => left,
+    }
+}
+
+fn merge_resource_access(left: ResourceAccess, right: ResourceAccess) -> ResourceAccess {
+    match (left, right) {
+        (ResourceAccess::ReadWrite, _) | (_, ResourceAccess::ReadWrite) => {
+            ResourceAccess::ReadWrite
+        }
+        (ResourceAccess::Write, _) | (_, ResourceAccess::Write) => ResourceAccess::Write,
+        (ResourceAccess::Read, ResourceAccess::Read) => ResourceAccess::Read,
     }
 }
 
@@ -1673,6 +1931,7 @@ fn push_resolved_address(
     address: u64,
     device: Option<u32>,
     kind: BindingKind,
+    write_mode: WriteMode,
     stages: u64,
     edges: &mut Vec<ResourceEdge>,
 ) -> Result<(), crate::Error> {
@@ -1696,7 +1955,7 @@ fn push_resolved_address(
     let Some((buffer, offset)) = buffer_at_address(capture, address, device) else {
         return Ok(());
     };
-    let (access, detail) = kind_detail(kind, stages);
+    let (access, detail) = kind_detail(kind, write_mode, stages);
     let span = crate::frame::buffer_span(capture, buffer, offset, None)?;
     edges.push(ResourceEdge::accessed_span(buffer, access, span).detailed(detail));
     Ok(())

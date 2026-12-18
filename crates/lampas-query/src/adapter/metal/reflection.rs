@@ -27,6 +27,7 @@ fn convert(
             stage: None,
             entries: Vec::new(),
             bindings: Vec::new(),
+            heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             issue: Some(format!(
                 "Metal library {} is missing",
@@ -91,6 +92,7 @@ fn convert(
                     workgroup: None,
                 }],
                 bindings,
+                heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 issue: None,
             }
@@ -100,6 +102,7 @@ fn convert(
             stage: None,
             entries: Vec::new(),
             bindings: Vec::new(),
+            heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             issue: Some(format!(
                 "Metal shader source has no entry function {}",
@@ -111,6 +114,7 @@ fn convert(
             stage: None,
             entries: Vec::new(),
             bindings: Vec::new(),
+            heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             issue: Some(error.to_string()),
         },

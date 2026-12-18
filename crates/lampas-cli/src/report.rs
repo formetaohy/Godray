@@ -1268,19 +1268,28 @@ pub fn shaders(capture: &Capture) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join(","),
-                reflection
-                    .bindings
-                    .iter()
-                    .map(|binding| {
-                        format!(
-                            "{}:{}={}",
-                            binding.group,
-                            binding.binding,
-                            binding.kind.name().replace(' ', "_")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
+                {
+                    reflection
+                        .bindings
+                        .iter()
+                        .map(|binding| {
+                            format!(
+                                "{}:{}={}",
+                                binding.group,
+                                binding.binding,
+                                binding.kind.name().replace(' ', "_")
+                            )
+                        })
+                        .chain(reflection.heap_bindings.iter().map(|binding| {
+                            format!(
+                                "heap.{}={}",
+                                binding.heap.name(),
+                                binding.kind.name().replace(' ', "_")
+                            )
+                        }))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
                 reflection.push_constant_bytes.to_string(),
             ),
             Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),

@@ -478,6 +478,7 @@ pub fn push_descriptor_set_with_template(
 fn emit_bind_heap(
     entry: &crate::state::RecordingEntry,
     tag: u8,
+    sampler: bool,
     buffer: ObjectId,
     offset: u64,
     size: u64,
@@ -494,6 +495,11 @@ fn emit_bind_heap(
         writer.u64(size);
         writer.u64(reserved_offset);
         writer.u64(reserved_size);
+        if sampler {
+            state.bind_sampler_heap(buffer, offset, size);
+        } else {
+            state.bind_resource_heap(buffer, offset, size);
+        }
         state.use_resource(buffer);
     });
 }
@@ -509,6 +515,7 @@ pub fn bind_resource_heap(
     emit_bind_heap(
         entry,
         tag::BIND_RESOURCE_HEAP,
+        false,
         buffer,
         offset,
         size,
@@ -528,6 +535,7 @@ pub fn bind_sampler_heap(
     emit_bind_heap(
         entry,
         tag::BIND_SAMPLER_HEAP,
+        true,
         buffer,
         offset,
         size,

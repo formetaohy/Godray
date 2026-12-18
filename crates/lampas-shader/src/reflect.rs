@@ -6,6 +6,7 @@ use rspirv::spirv::{Decoration, ExecutionMode, ExecutionModel, Op, StorageClass}
 
 use crate::binding::{ArrayShape, Binding, BindingKind, WriteMode};
 use crate::error::{Error, Result};
+use crate::heap::{HeapBinding, collect_heap_bindings};
 use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutType};
 use crate::rewrite::{
@@ -140,6 +141,8 @@ pub struct PushConstantBlock {
 pub struct Reflection {
     pub entry_points: Vec<EntryPoint>,
     pub bindings: Vec<Binding>,
+    pub heap_bindings: Vec<HeapBinding>,
+    pub heap_complete: bool,
     pub push_constant_bytes: u32,
     pub push_constant_blocks: Vec<PushConstantBlock>,
 }
@@ -174,9 +177,19 @@ impl Reflection {
             collect_push_constant_bytes(&module, &types, &decorations, &constants)?;
         let push_constant_blocks =
             collect_push_constant_blocks(&types, &names, &member_names, &decorations, &constants);
+        let (heap_bindings, heap_complete) = collect_heap_bindings(
+            &module,
+            &types,
+            &names,
+            &member_names,
+            &decorations,
+            &constants,
+        );
         Ok(Reflection {
             entry_points,
             bindings,
+            heap_bindings,
+            heap_complete,
             push_constant_bytes,
             push_constant_blocks,
         })
@@ -190,6 +203,19 @@ impl Reflection {
                 .filter(|binding| entry.interface.contains(&binding.variable))
                 .collect(),
         )
+    }
+
+    pub fn heap_bindings_of(&self, entry_point: usize) -> Option<Vec<&HeapBinding>> {
+        let entry = self.entry_points.get(entry_point)?;
+        let selected: Vec<&HeapBinding> = self
+            .heap_bindings
+            .iter()
+            .filter(|binding| entry.interface.contains(&binding.variable))
+            .collect();
+        if selected.is_empty() && !self.heap_bindings.is_empty() {
+            return Some(self.heap_bindings.iter().collect());
+        }
+        Some(selected)
     }
 }
 
@@ -315,13 +341,13 @@ fn collect_bindings(
     let mut layout = LayoutBuilder::new(types, names, member_names, decorations, constants);
     let mut bindings = Vec::new();
     let mut seen = HashSet::new();
-    for (variable, (pointer_type, storage)) in sorted_variables(types) {
+    for (variable, storage, pointee) in sorted_variables(types) {
         if !seen.insert(variable) {
             continue;
         }
         if let Some(mut binding) = variable_binding(
             variable,
-            pointer_type,
+            pointee,
             storage,
             types,
             names,
@@ -331,7 +357,7 @@ fn collect_bindings(
             &mut solver,
         )? {
             if binding.kind.buffered()
-                && let Some(pointee) = types.pointee(pointer_type)
+                && let Some(pointee) = pointee
             {
                 binding.layout = layout.binding_layout(pointee, &binding.name);
             }
@@ -345,13 +371,19 @@ fn collect_bindings(
     Ok(bindings)
 }
 
-fn sorted_variables(types: &TypeIndex) -> Vec<(u32, (u32, StorageClass))> {
-    let mut variables: Vec<(u32, (u32, StorageClass))> = types
+fn sorted_variables(types: &TypeIndex) -> Vec<(u32, StorageClass, Option<u32>)> {
+    let mut variables: Vec<(u32, StorageClass, Option<u32>)> = types
         .variables
         .iter()
-        .map(|(id, entry)| (*id, *entry))
+        .map(|(id, (pointer_type, storage))| (*id, *storage, types.pointee(*pointer_type)))
+        .chain(
+            types
+                .untyped_variables
+                .iter()
+                .map(|(id, entry)| (*id, entry.storage, entry.data_type)),
+        )
         .collect();
-    variables.sort_by_key(|(id, _)| *id);
+    variables.sort_by_key(|(id, _, _)| *id);
     variables
 }
 
@@ -367,6 +399,13 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
         .iter()
         .filter(|(_, (_, class))| matches!(class, StorageClass::StorageBuffer))
         .map(|(id, _)| *id)
+        .chain(
+            types
+                .untyped_variables
+                .iter()
+                .filter(|(_, entry)| matches!(entry.storage, StorageClass::StorageBuffer))
+                .map(|(id, _)| *id),
+        )
         .collect();
     if storage.is_empty() {
         return HashSet::new();
@@ -401,14 +440,26 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
         | Op::InBoundsAccessChain
         | Op::PtrAccessChain
         | Op::InBoundsPtrAccessChain
+        | Op::UntypedAccessChainKHR
+        | Op::UntypedInBoundsAccessChainKHR
+        | Op::UntypedPtrAccessChainKHR
+        | Op::UntypedInBoundsPtrAccessChainKHR
         | Op::CopyObject
         | Op::Bitcast => {
+            let untyped = matches!(
+                instruction.class.opcode,
+                Op::UntypedAccessChainKHR
+                    | Op::UntypedInBoundsAccessChainKHR
+                    | Op::UntypedPtrAccessChainKHR
+                    | Op::UntypedInBoundsPtrAccessChainKHR
+            );
+            let base_index = usize::from(untyped);
             if let Some(result_id) = instruction.result_id
-                && let Some(base) = instruction.operands.first().and_then(id_ref)
+                && let Some(base) = instruction.operands.get(base_index).and_then(id_ref)
                 && (instruction.class.opcode != Op::Bitcast
-                    || instruction.result_type.is_some_and(|result_type| {
-                        matches!(types.node(result_type), Some(TypeNode::Pointer { .. }))
-                    }))
+                    || instruction
+                        .result_type
+                        .is_some_and(|result_type| types.pointer_storage(result_type).is_some()))
             {
                 chains.insert(result_id, base);
             }
@@ -484,10 +535,21 @@ fn collect_commutative_atomics(module: &Module, types: &TypeIndex) -> HashSet<u3
                     | Op::InBoundsAccessChain
                     | Op::PtrAccessChain
                     | Op::InBoundsPtrAccessChain
+                    | Op::UntypedAccessChainKHR
+                    | Op::UntypedInBoundsAccessChainKHR
+                    | Op::UntypedPtrAccessChainKHR
+                    | Op::UntypedInBoundsPtrAccessChainKHR
                     | Op::CopyObject
                     | Op::Bitcast => {
+                        let base_index = usize::from(matches!(
+                            opcode,
+                            Op::UntypedAccessChainKHR
+                                | Op::UntypedInBoundsAccessChainKHR
+                                | Op::UntypedPtrAccessChainKHR
+                                | Op::UntypedInBoundsPtrAccessChainKHR
+                        ));
                         for (index, variable) in roots {
-                            if index != 0 {
+                            if index != base_index {
                                 general.insert(variable);
                             }
                         }
@@ -590,15 +652,22 @@ fn atomic_write(opcode: Op) -> bool {
 }
 
 fn collect_comparison_samplers(module: &Module, types: &TypeIndex) -> HashSet<u32> {
-    let conducts_sampler = types.variables.values().any(|(pointer_type, _)| {
-        let Some(pointee) = types.pointee(*pointer_type) else {
-            return false;
-        };
-        matches!(
-            peel_array(types, pointee).and_then(|peeled| types.node(peeled)),
-            Some(TypeNode::Sampler) | Some(TypeNode::SampledImage { .. })
+    let conducts_sampler = types
+        .variables
+        .values()
+        .filter_map(|(pointer_type, _)| types.pointee(*pointer_type))
+        .chain(
+            types
+                .untyped_variables
+                .values()
+                .filter_map(|entry| entry.data_type),
         )
-    });
+        .any(|pointee| {
+            matches!(
+                peel_array(types, pointee).and_then(|peeled| types.node(peeled)),
+                Some(TypeNode::Sampler) | Some(TypeNode::SampledImage { .. })
+            )
+        });
     if !conducts_sampler {
         return HashSet::new();
     }
@@ -650,7 +719,7 @@ fn collect_comparison_samplers(module: &Module, types: &TypeIndex) -> HashSet<u3
 
 fn variable_binding(
     variable: u32,
-    pointer_type: u32,
+    pointer: Option<u32>,
     storage: StorageClass,
     types: &TypeIndex,
     names: &HashMap<u32, String>,
@@ -665,7 +734,6 @@ fn variable_binding(
     ) else {
         return Ok(None);
     };
-    let pointer = types.pointee(pointer_type);
     let layout_type = layout_type_of(types, pointer);
     let array = array_shape(types, pointer, constants);
     let kind = match storage {
@@ -882,7 +950,7 @@ impl<'a> LayoutSolver<'a> {
                     return Some(0);
                 }
                 let element_size = self.size(element)?;
-                let declared_stride = self.decorations.lit(type_id, Decoration::ArrayStride);
+                let declared_stride = self.array_stride(type_id);
                 let stride = match declared_stride {
                     Some(stride) => stride,
                     None => round_up(element_size, self.alignment(element)?)?,
@@ -897,14 +965,10 @@ impl<'a> LayoutSolver<'a> {
                 let mut alignment = 1;
                 for (index, member) in members.iter().enumerate() {
                     let member_alignment = self.alignment(*member)?;
-                    let offset =
-                        match self
-                            .decorations
-                            .member_lit(type_id, index as u32, Decoration::Offset)
-                        {
-                            Some(offset) => offset,
-                            None => round_up(end, member_alignment)?,
-                        };
+                    let offset = match self.member_offset(type_id, index as u32) {
+                        Some(offset) => offset,
+                        None => round_up(end, member_alignment)?,
+                    };
                     let member_size = self.size(*member)?;
                     end = end.max(offset.checked_add(member_size)?);
                     alignment = alignment.max(member_alignment);
@@ -964,6 +1028,26 @@ impl<'a> LayoutSolver<'a> {
             _ => None,
         }
     }
+
+    fn array_stride(&self, type_id: u32) -> Option<u32> {
+        self.decorations
+            .lit(type_id, Decoration::ArrayStride)
+            .or_else(|| {
+                self.decorations
+                    .id_lit(type_id, Decoration::ArrayStrideIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
+    }
+
+    fn member_offset(&self, structure: u32, member: u32) -> Option<u32> {
+        self.decorations
+            .member_lit(structure, member, Decoration::Offset)
+            .or_else(|| {
+                self.decorations
+                    .member_id_lit(structure, member, Decoration::OffsetIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
+    }
 }
 
 fn collect_push_constant_blocks(
@@ -975,12 +1059,12 @@ fn collect_push_constant_blocks(
 ) -> Vec<PushConstantBlock> {
     let mut builder = LayoutBuilder::new(types, names, member_names, decorations, constants);
     let mut blocks = Vec::new();
-    for (variable, (pointer_type, storage)) in sorted_variables(types) {
+    for (variable, storage, pointer) in sorted_variables(types) {
         if storage != StorageClass::PushConstant {
             continue;
         }
         let name = names.get(&variable).cloned().unwrap_or_default();
-        let layout = types.pointee(pointer_type).and_then(|pointee| {
+        let layout = pointer.and_then(|pointee| {
             let mut layout = builder.build(pointee, MatrixDecor::default())?;
             if let LayoutType::Struct {
                 name: struct_name, ..
@@ -1006,7 +1090,7 @@ struct MatrixDecor {
     row_major: Option<bool>,
 }
 
-struct LayoutBuilder<'a> {
+pub(crate) struct LayoutBuilder<'a> {
     types: &'a TypeIndex,
     names: &'a HashMap<u32, String>,
     member_names: &'a HashMap<(u32, u32), String>,
@@ -1017,7 +1101,7 @@ struct LayoutBuilder<'a> {
 }
 
 impl<'a> LayoutBuilder<'a> {
-    fn new(
+    pub(crate) fn new(
         types: &'a TypeIndex,
         names: &'a HashMap<u32, String>,
         member_names: &'a HashMap<(u32, u32), String>,
@@ -1035,7 +1119,11 @@ impl<'a> LayoutBuilder<'a> {
         }
     }
 
-    fn binding_layout(&mut self, pointee: u32, fallback_name: &str) -> Option<LayoutType> {
+    pub(crate) fn binding_layout(
+        &mut self,
+        pointee: u32,
+        fallback_name: &str,
+    ) -> Option<LayoutType> {
         let block_type = peel_array(self.types, pointee)?;
         let mut layout = self.build(block_type, MatrixDecor::default())?;
         if let LayoutType::Struct {
@@ -1070,6 +1158,26 @@ impl<'a> LayoutBuilder<'a> {
             }),
             _ => None,
         }
+    }
+
+    fn array_stride(&self, type_id: u32) -> Option<u32> {
+        self.decorations
+            .lit(type_id, Decoration::ArrayStride)
+            .or_else(|| {
+                self.decorations
+                    .id_lit(type_id, Decoration::ArrayStrideIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
+    }
+
+    fn member_offset(&self, structure: u32, member: u32) -> Option<u32> {
+        self.decorations
+            .member_lit(structure, member, Decoration::Offset)
+            .or_else(|| {
+                self.decorations
+                    .member_id_lit(structure, member, Decoration::OffsetIdEXT)
+                    .and_then(|id| self.constants.u32(id))
+            })
     }
 
     fn build(&mut self, type_id: u32, matrix: MatrixDecor) -> Option<LayoutType> {
@@ -1122,8 +1230,7 @@ impl<'a> LayoutBuilder<'a> {
             TypeNode::Array { element, length } => {
                 let element_layout = self.build(element, matrix)?;
                 let stride = self
-                    .decorations
-                    .lit(type_id, Decoration::ArrayStride)
+                    .array_stride(type_id)
                     .or_else(|| round_up(element_layout.size(), element_layout.align()))?;
                 let length = self.constants.u32(length);
                 Some(LayoutType::Array {
@@ -1135,8 +1242,7 @@ impl<'a> LayoutBuilder<'a> {
             TypeNode::RuntimeArray { element } => {
                 let element_layout = self.build(element, matrix)?;
                 let stride = self
-                    .decorations
-                    .lit(type_id, Decoration::ArrayStride)
+                    .array_stride(type_id)
                     .or_else(|| round_up(element_layout.size(), element_layout.align()))?;
                 Some(LayoutType::Array {
                     element: Box::new(element_layout),
@@ -1173,14 +1279,10 @@ impl<'a> LayoutBuilder<'a> {
                         },
                     };
                     let ty = self.build(*member_type, member_matrix)?;
-                    let offset =
-                        match self
-                            .decorations
-                            .member_lit(type_id, member_index, Decoration::Offset)
-                        {
-                            Some(offset) => offset,
-                            None => round_up(cursor, ty.align())?,
-                        };
+                    let offset = match self.member_offset(type_id, member_index) {
+                        Some(offset) => offset,
+                        None => round_up(cursor, ty.align())?,
+                    };
                     cursor = cursor.max(offset.checked_add(ty.size())?);
                     alignment = alignment.max(ty.align());
                     let name = self
@@ -1220,11 +1322,11 @@ fn collect_push_constant_bytes(
 ) -> Result<u32> {
     let mut solver = LayoutSolver::new(types, decorations, constants);
     let mut end_offset = 0;
-    for (_, (pointer_type, storage)) in sorted_variables(types) {
+    for (_, storage, pointer) in sorted_variables(types) {
         if storage != StorageClass::PushConstant {
             continue;
         }
-        let Some(pointee) = types.pointee(pointer_type) else {
+        let Some(pointee) = pointer else {
             continue;
         };
         let size = solver

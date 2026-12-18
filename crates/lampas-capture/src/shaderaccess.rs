@@ -3,7 +3,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{
-    DescriptorBindingContent, DescriptorContent, DescriptorKind, Object, PipelineStage,
+    DescriptorBindingContent, DescriptorContent, DescriptorKind, MappingSource, Object,
+    PipelineStage, ShaderMapping,
 };
 use lampas_shader::BindingKind;
 use lampas_shader::reflect::Reflection;
@@ -15,11 +16,38 @@ pub struct WritableBinding {
     pub image: bool,
 }
 
-pub struct ModuleAccess {
-    writable: Arc<Vec<WritableBinding>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeapWriteKind {
+    Buffer,
+    Image,
 }
 
-type WritableSet = Arc<Vec<WritableBinding>>;
+impl HeapWriteKind {
+    pub fn matches(self, descriptor: DescriptorKind) -> bool {
+        match self {
+            HeapWriteKind::Buffer => matches!(
+                descriptor,
+                DescriptorKind::StorageTexelBuffer
+                    | DescriptorKind::StorageBuffer
+                    | DescriptorKind::StorageBufferDynamic
+                    | DescriptorKind::Tensor
+            ),
+            HeapWriteKind::Image => descriptor == DescriptorKind::StorageImage,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WritableTargets {
+    pub bindings: Vec<WritableBinding>,
+    pub heap: Vec<HeapWriteKind>,
+}
+
+pub struct ModuleAccess {
+    writable: Arc<WritableTargets>,
+}
+
+type WritableSet = Arc<WritableTargets>;
 type ModuleCache = RwLock<BTreeMap<ObjectId, Option<Arc<ModuleAccess>>>>;
 type PipelineCache = RwLock<BTreeMap<ObjectId, Option<WritableSet>>>;
 const SPIRV_CODE_TYPE: u32 = 1;
@@ -51,15 +79,67 @@ fn writable_of(bindings: &[&lampas_shader::Binding]) -> Arc<Vec<WritableBinding>
     Arc::new(out.into_iter().collect())
 }
 
+fn mapping_heap_kinds(
+    bindings: &[WritableBinding],
+    mappings: &[ShaderMapping],
+) -> Vec<HeapWriteKind> {
+    bindings
+        .iter()
+        .filter_map(move |binding| {
+            let mapped = mappings.iter().any(|mapping| {
+                mapping.descriptor_set == binding.group
+                    && binding.binding >= mapping.first_binding
+                    && binding.binding < mapping.first_binding.saturating_add(mapping.binding_count)
+                    && matches!(
+                        mapping.source,
+                        MappingSource::ConstantOffset { .. }
+                            | MappingSource::PushIndex { .. }
+                            | MappingSource::IndirectIndex { .. }
+                            | MappingSource::IndirectIndexArray { .. }
+                            | MappingSource::ResourceHeapData { .. }
+                            | MappingSource::ShaderRecordIndex { .. }
+                    )
+            });
+            mapped.then_some(if binding.image {
+                HeapWriteKind::Image
+            } else {
+                HeapWriteKind::Buffer
+            })
+        })
+        .collect()
+}
+
 fn parse_module(code: &[u32]) -> Option<Arc<ModuleAccess>> {
     let reflection = Reflection::parse(code).ok()?;
+    if !reflection.heap_complete {
+        return None;
+    }
     let all: Vec<&lampas_shader::Binding> = reflection.bindings.iter().collect();
+    let mut heap = BTreeSet::new();
+    for binding in &reflection.heap_bindings {
+        match binding.kind {
+            BindingKind::StorageBuffer { read_only: false } => {
+                heap.insert(HeapWriteKind::Buffer);
+            }
+            BindingKind::StorageImage { read_only: false } => {
+                heap.insert(HeapWriteKind::Image);
+            }
+            _ => {}
+        }
+    }
     Some(Arc::new(ModuleAccess {
-        writable: writable_of(&all),
+        writable: Arc::new(WritableTargets {
+            bindings: writable_of(&all).as_ref().clone(),
+            heap: heap.into_iter().collect(),
+        }),
     }))
 }
 
-fn parse_shader_object(code: &[u8], code_type: u32) -> Option<Arc<ModuleAccess>> {
+fn parse_shader_object(
+    code: &[u8],
+    code_type: u32,
+    mappings: &[ShaderMapping],
+) -> Option<Arc<ModuleAccess>> {
     if code_type != SPIRV_CODE_TYPE || code.is_empty() || !code.len().is_multiple_of(4) {
         return None;
     }
@@ -69,7 +149,15 @@ fn parse_shader_object(code: &[u8], code_type: u32) -> Option<Arc<ModuleAccess>>
         .iter()
         .map(|chunk| u32::from_le_bytes(*chunk))
         .collect();
-    parse_module(&words)
+    let parsed = parse_module(&words)?;
+    let mut heap: BTreeSet<HeapWriteKind> = parsed.writable.heap.iter().copied().collect();
+    heap.extend(mapping_heap_kinds(&parsed.writable.bindings, mappings));
+    Some(Arc::new(ModuleAccess {
+        writable: Arc::new(WritableTargets {
+            bindings: parsed.writable.bindings.clone(),
+            heap: heap.into_iter().collect(),
+        }),
+    }))
 }
 
 pub fn note_shader_module(id: ObjectId, code: &[u32]) {
@@ -91,7 +179,9 @@ fn module_access(module: ObjectId) -> Option<Arc<ModuleAccess>> {
     }
     let parsed = match crate::state::object_clone_of(module) {
         Some(Object::Shader(shader)) => parse_module(&shader.code),
-        Some(Object::ShaderObject(shader)) => parse_shader_object(&shader.code, shader.code_type),
+        Some(Object::ShaderObject(shader)) => {
+            parse_shader_object(&shader.code, shader.code_type, &shader.mappings)
+        }
         _ => None,
     };
     module_cache()
@@ -101,7 +191,7 @@ fn module_access(module: ObjectId) -> Option<Arc<ModuleAccess>> {
     parsed
 }
 
-pub fn module_writable(module: ObjectId) -> Option<Arc<Vec<WritableBinding>>> {
+pub fn module_writable(module: ObjectId) -> Option<Arc<WritableTargets>> {
     let access = module_access(module)?;
     Some(Arc::clone(&access.writable))
 }
@@ -147,18 +237,24 @@ fn pipeline_stages(pipeline: &Object) -> Option<Vec<PipelineStage>> {
     }
 }
 
-fn parse_pipeline(pipeline: ObjectId) -> Option<Vec<WritableBinding>> {
+fn parse_pipeline(pipeline: ObjectId) -> Option<WritableTargets> {
     let object = crate::state::object_clone_of(pipeline)?;
     let stages = pipeline_stages(&object)?;
-    let mut out = BTreeSet::new();
+    let mut bindings = BTreeSet::new();
+    let mut heap = BTreeSet::new();
     for stage in stages {
-        let bindings = module_writable(stage.module)?;
-        out.extend(bindings.iter().copied());
+        let targets = module_writable(stage.module)?;
+        bindings.extend(targets.bindings.iter().copied());
+        heap.extend(targets.heap.iter().copied());
+        heap.extend(mapping_heap_kinds(&targets.bindings, &stage.mappings));
     }
-    Some(out.into_iter().collect())
+    Some(WritableTargets {
+        bindings: bindings.into_iter().collect(),
+        heap: heap.into_iter().collect(),
+    })
 }
 
-pub fn pipeline_writable(pipeline: ObjectId) -> Option<Arc<Vec<WritableBinding>>> {
+pub fn pipeline_writable(pipeline: ObjectId) -> Option<Arc<WritableTargets>> {
     if let Some(found) = pipeline_cache()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

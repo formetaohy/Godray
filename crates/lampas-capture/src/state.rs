@@ -13,8 +13,8 @@ use lampas_model::vulkan::{
     DescriptorBindingContent, DescriptorContent, DescriptorCounts, DescriptorKind, DeviceInfo,
     HostDescriptorWrite, LinearImageMemory, MemoryBinding, MemoryHeap, MemoryType, Object,
     PartitionedBuild, PhysicalDeviceInfo, QueryCalibration, QueryClock, QueryOrigin, QueryResult,
-    QueueFamilyInfo, QueueInfo, RecordingBegin, SubresourceLayouts, SubresourceMemory,
-    SubresourceRange,
+    QueueFamilyInfo, QueueInfo, RecordingBegin, ResourceDescriptor, SubresourceLayouts,
+    SubresourceMemory, SubresourceRange,
 };
 
 struct ImageAspectSet {
@@ -843,6 +843,8 @@ pub struct RecordingState {
     pub pushed_descriptor_sets:
         BTreeMap<(u32, u32), BTreeMap<(u32, u32), DescriptorBindingContent>>,
     pub bound_shader_objects: BTreeMap<u32, ObjectId>,
+    pub resource_heap: Option<BoundHeap>,
+    pub sampler_heap: Option<BoundHeap>,
     pub commands: u32,
 }
 
@@ -872,8 +874,26 @@ impl RecordingState {
             bound_descriptor_sets: BTreeMap::new(),
             pushed_descriptor_sets: BTreeMap::new(),
             bound_shader_objects: BTreeMap::new(),
+            resource_heap: None,
+            sampler_heap: None,
             commands: 0,
         }
+    }
+
+    pub fn bind_resource_heap(&mut self, buffer: ObjectId, offset: u64, size: u64) {
+        self.resource_heap = Some(BoundHeap {
+            buffer,
+            offset,
+            size,
+        });
+    }
+
+    pub fn bind_sampler_heap(&mut self, buffer: ObjectId, offset: u64, size: u64) {
+        self.sampler_heap = Some(BoundHeap {
+            buffer,
+            offset,
+            size,
+        });
     }
 
     pub fn use_resource(&mut self, resource: ObjectId) {
@@ -987,15 +1007,17 @@ impl RecordingState {
     pub fn note_shader_writes(&mut self, bind_point: u32) {
         self.shader_writes = true;
         let mut writable = BTreeSet::new();
+        let mut heap_kinds = BTreeSet::new();
         let mut known = false;
+        let mut conservative = false;
         if let Some(pipeline) = self.bound_pipelines.get(&bind_point).copied() {
             known = true;
             match crate::shaderaccess::pipeline_writable(pipeline) {
-                Some(bindings) => writable.extend(bindings.iter().copied()),
-                None => {
-                    self.conservative_shader_writes = true;
-                    return;
+                Some(targets) => {
+                    writable.extend(targets.bindings.iter().copied());
+                    heap_kinds.extend(targets.heap.iter().copied());
                 }
+                None => conservative = true,
             }
         }
         for (stage, module) in self.bound_shader_objects.clone() {
@@ -1004,46 +1026,80 @@ impl RecordingState {
             }
             known = true;
             match crate::shaderaccess::module_writable(module) {
-                Some(bindings) => writable.extend(bindings.iter().copied()),
-                None => {
-                    self.conservative_shader_writes = true;
-                    return;
+                Some(targets) => {
+                    writable.extend(targets.bindings.iter().copied());
+                    heap_kinds.extend(targets.heap.iter().copied());
                 }
+                None => conservative = true,
             }
         }
         if !known {
-            self.conservative_shader_writes = true;
-            return;
+            conservative = true;
         }
-        if writable.is_empty() {
-            return;
-        }
-        let writable: Vec<_> = writable.into_iter().collect();
-        let slots: BTreeSet<(u32, u32)> = self
-            .bound_descriptor_sets
-            .keys()
-            .chain(self.pushed_descriptor_sets.keys())
-            .filter(|(point, _)| *point == bind_point)
-            .copied()
-            .collect();
         let mut targets = Vec::new();
-        for (_, set) in slots {
-            let Some(bound) = self.bound_descriptor_sets.get(&(bind_point, set)).copied() else {
-                let Some(pushed) = self.pushed_descriptor_sets.get(&(bind_point, set)) else {
+        if let Some(heap) = self.resource_heap {
+            if conservative {
+                let kinds = [
+                    crate::shaderaccess::HeapWriteKind::Buffer,
+                    crate::shaderaccess::HeapWriteKind::Image,
+                ];
+                collect_heap_targets(heap, &kinds, &mut targets);
+            } else if !heap_kinds.is_empty() {
+                let kinds: Vec<_> = heap_kinds.into_iter().collect();
+                collect_heap_targets(heap, &kinds, &mut targets);
+            }
+        }
+        if conservative {
+            self.conservative_shader_writes = true;
+            self.storage_targets.extend(targets);
+            return;
+        }
+        if !writable.is_empty() {
+            let writable: Vec<_> = writable.into_iter().collect();
+            let slots: BTreeSet<(u32, u32)> = self
+                .bound_descriptor_sets
+                .keys()
+                .chain(self.pushed_descriptor_sets.keys())
+                .filter(|(point, _)| *point == bind_point)
+                .copied()
+                .collect();
+            for (_, set) in slots {
+                let Some(bound) = self.bound_descriptor_sets.get(&(bind_point, set)).copied()
+                else {
+                    let Some(pushed) = self.pushed_descriptor_sets.get(&(bind_point, set)) else {
+                        continue;
+                    };
+                    let merged = crate::shaderaccess::overlay_pushed(&[], Some(pushed));
+                    crate::shaderaccess::collect_targets(&merged, &writable, set, &mut targets);
                     continue;
                 };
-                let merged = crate::shaderaccess::overlay_pushed(&[], Some(pushed));
-                crate::shaderaccess::collect_targets(&merged, &writable, set, &mut targets);
-                continue;
-            };
-            let Some(bindings) = self.resolve_bound_set(bind_point, set, &bound) else {
-                self.conservative_shader_writes = true;
-                return;
-            };
-            crate::shaderaccess::collect_targets(&bindings, &writable, set, &mut targets);
+                let Some(bindings) = self.resolve_bound_set(bind_point, set, &bound) else {
+                    self.conservative_shader_writes = true;
+                    self.storage_targets.extend(targets);
+                    return;
+                };
+                crate::shaderaccess::collect_targets(&bindings, &writable, set, &mut targets);
+            }
         }
         self.storage_targets.extend(targets);
     }
+}
+
+pub fn collect_heap_targets(
+    heap: BoundHeap,
+    kinds: &[crate::shaderaccess::HeapWriteKind],
+    targets: &mut Vec<ObjectId>,
+) {
+    let Some((memory, memory_offset, _)) = binding_of(heap.buffer) else {
+        return;
+    };
+    let start = memory_offset.saturating_add(heap.offset);
+    let end = start.saturating_add(heap.size);
+    tables()
+        .host_descriptors
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .collect_targets(memory, start, end, kinds, targets);
 }
 
 pub struct RecordingBuffer {
@@ -1525,6 +1581,112 @@ impl DescriptorWriteTable {
     }
 }
 
+#[derive(Clone)]
+pub struct HostDescriptorRecord {
+    pub size: u64,
+    pub resource: ResourceDescriptor,
+}
+
+#[derive(Default)]
+pub struct HostDescriptorTable {
+    records: BTreeMap<(ObjectId, u64), HostDescriptorRecord>,
+}
+
+impl HostDescriptorTable {
+    pub fn apply(&mut self, write: &HostDescriptorWrite) {
+        for range in &write.ranges {
+            let start = range.offset;
+            let end = range.offset.saturating_add(range.size);
+            let stale: Vec<(ObjectId, u64)> = self
+                .records
+                .range((range.memory, 0)..(range.memory, end))
+                .filter(|((memory, offset), record)| {
+                    *memory == range.memory
+                        && *offset < end
+                        && offset.saturating_add(record.size.max(1)) > start
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in stale {
+                self.records.remove(&key);
+            }
+        }
+        for (resource, range) in write.resources.iter().zip(write.ranges.iter()) {
+            self.records.insert(
+                (range.memory, range.offset),
+                HostDescriptorRecord {
+                    size: range.size,
+                    resource: resource.clone(),
+                },
+            );
+        }
+    }
+
+    pub fn remove_memory(&mut self, memory: ObjectId) {
+        self.records
+            .retain(|(candidate, _), _| *candidate != memory);
+    }
+
+    pub fn collect_targets(
+        &self,
+        memory: ObjectId,
+        start: u64,
+        end: u64,
+        kinds: &[crate::shaderaccess::HeapWriteKind],
+        targets: &mut Vec<ObjectId>,
+    ) {
+        for (&(candidate, offset), record) in self.records.range((memory, 0)..(memory, end)) {
+            if candidate != memory {
+                continue;
+            }
+            if offset.saturating_add(record.size.max(1)) <= start {
+                continue;
+            }
+            match &record.resource {
+                ResourceDescriptor::Buffer {
+                    buffer,
+                    descriptor_type,
+                    ..
+                } => {
+                    if buffer.is_none() {
+                        continue;
+                    }
+                    let Some(descriptor) = DescriptorKind::from_vulkan(*descriptor_type) else {
+                        continue;
+                    };
+                    if kinds.iter().any(|kind| kind.matches(descriptor)) {
+                        targets.push(*buffer);
+                    }
+                }
+                ResourceDescriptor::Image {
+                    image,
+                    descriptor_type,
+                    ..
+                } => {
+                    if image.is_none() {
+                        continue;
+                    }
+                    let Some(descriptor) = DescriptorKind::from_vulkan(*descriptor_type) else {
+                        continue;
+                    };
+                    if kinds.iter().any(|kind| kind.matches(descriptor)) {
+                        targets.push(*image);
+                    }
+                }
+                ResourceDescriptor::AccelerationStructure { .. }
+                | ResourceDescriptor::Tensor { .. } => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundHeap {
+    pub buffer: ObjectId,
+    pub offset: u64,
+    pub size: u64,
+}
+
 #[derive(Default)]
 pub struct FrameResources {
     recorded: BTreeSet<ObjectId>,
@@ -1709,6 +1871,7 @@ pub struct Tables {
     pub resources: RwLock<HashMap<ObjectId, ResourceEntry>>,
     pub descriptor_sets: RwLock<BTreeMap<ObjectId, DescriptorSetState>>,
     pub descriptor_writes: RwLock<DescriptorWriteTable>,
+    pub host_descriptors: RwLock<HostDescriptorTable>,
     pub framebuffer_images: RwLock<HashMap<ObjectId, Vec<ObjectId>>>,
     pub render_pass_final_layouts: RwLock<HashMap<ObjectId, Vec<AttachmentLayouts>>>,
     pub command_buffers: RwLock<HashMap<usize, CommandBufferData>>,
@@ -1831,6 +1994,7 @@ impl Tables {
                 descriptor_memories: BTreeSet::new(),
                 generation: 0,
             }),
+            host_descriptors: RwLock::new(HostDescriptorTable::default()),
             framebuffer_images: RwLock::new(HashMap::new()),
             render_pass_final_layouts: RwLock::new(HashMap::new()),
             command_buffers: RwLock::new(HashMap::new()),
@@ -2828,6 +2992,11 @@ pub fn register_descriptor_set_shared(set: ObjectId, pool: usize) {
 }
 
 pub fn forget_memory_writes_shared(memory: ObjectId) {
+    tables()
+        .host_descriptors
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove_memory(memory);
     let mut table = tables()
         .descriptor_writes
         .write()
@@ -3167,6 +3336,11 @@ pub fn record_host_descriptor(mut write: HostDescriptorWrite) {
     }
     write.sequence = layer.next_sequence();
     write.frame_index = layer.frame_index;
+    tables()
+        .host_descriptors
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .apply(&write);
     tables().push_meta_record(Record::HostDescriptor(write));
 }
 
@@ -4782,6 +4956,12 @@ pub fn clear_host_descriptor_resources() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    tables()
+        .host_descriptors
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .records
+        .clear();
 }
 
 static OPTICAL_FLOW_RESOURCES: std::sync::Mutex<BTreeSet<ObjectId>> =
@@ -6347,6 +6527,44 @@ mod tests {
         words
     }
 
+    fn spirv_untyped_heap_shader(write: bool) -> Vec<u32> {
+        fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+            let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+            words.extend_from_slice(operands);
+            words
+        }
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+        words.extend(inst(17, &[1]));
+        words.extend(inst(17, &[5128]));
+        words.extend(inst(14, &[0, 1]));
+        words.extend(inst(15, &[5, 1, 0x6e69_616d, 0, 10]));
+        words.extend(inst(16, &[1, 17, 1, 1, 1]));
+        words.extend(inst(71, &[10, 11, 5123]));
+        words.extend(inst(19, &[2]));
+        words.extend(inst(21, &[3, 32, 0]));
+        words.extend(inst(43, &[3, 5, 0]));
+        words.extend(inst(4417, &[6, 0]));
+        words.extend(inst(4417, &[7, 12]));
+        words.extend(inst(5115, &[8, 12]));
+        words.extend(inst(29, &[9, 8]));
+        words.extend(inst(4418, &[6, 10, 0]));
+        words.extend(inst(30, &[14, 3]));
+        words.extend(inst(33, &[15, 2]));
+        words.extend(inst(54, &[2, 1, 0, 15]));
+        words.extend(inst(248, &[24]));
+        words.extend(inst(4419, &[6, 25, 9, 10, 5]));
+        words.extend(inst(5119, &[7, 26, 25]));
+        words.extend(inst(4419, &[7, 27, 14, 26, 5]));
+        if write {
+            words.extend(inst(62, &[27, 5]));
+        } else {
+            words.extend(inst(61, &[3, 28, 27]));
+        }
+        words.extend(inst(253, &[]));
+        words.extend(inst(56, &[]));
+        words
+    }
+
     fn insert_pending(id: u32, object: Object) {
         tables().pending_write().insert(
             ObjectId::from_raw(id),
@@ -6560,5 +6778,99 @@ mod tests {
         assert!(!state.conservative_shader_writes);
         tables().pending_write().remove(&object_id);
         tables().descriptor_sets.write().unwrap().remove(&set_id);
+    }
+
+    #[test]
+    fn untyped_descriptor_heap_shader_write_targets_resolve_bound_heap_descriptors() {
+        for (write, expected) in [
+            (true, vec![ObjectId::from_raw(9_200_012)]),
+            (false, Vec::new()),
+        ] {
+            let shift = if write { 0 } else { 100 };
+            let memory = ObjectId::from_raw(9_200_010 + shift);
+            let heap = ObjectId::from_raw(9_200_011 + shift);
+            let target = ObjectId::from_raw(9_200_012 + shift);
+            let shader = ObjectId::from_raw(9_200_013 + shift);
+            let pipeline = ObjectId::from_raw(9_200_014 + shift);
+            insert_pending(
+                heap.raw(),
+                Object::Buffer(lampas_model::vulkan::Buffer {
+                    size: 1024,
+                    usage: 0,
+                    usage_flags2: false,
+                    flags: 0,
+                    sharing_mode: 0,
+                    queue_families: Vec::new(),
+                    external_handle_types: 0,
+                    device_address_alignment: None,
+                    memory: lampas_model::vulkan::MemoryBinding {
+                        memory: Some(memory),
+                        offset: 0,
+                        size: 1024,
+                    },
+                    video_profiles: Vec::new(),
+                }),
+            );
+            insert_pending(
+                shader.raw(),
+                Object::Shader(Shader {
+                    code: spirv_untyped_heap_shader(write),
+                }),
+            );
+            insert_pending(
+                pipeline.raw(),
+                Object::ComputePipeline(ComputePipeline {
+                    layout: ObjectId::NONE,
+                    stage: PipelineStage {
+                        stage: 0x20,
+                        module: shader,
+                        entry_point: "main".to_owned(),
+                        specialization: lampas_model::vulkan::Specialization::default(),
+                        mappings: Vec::new(),
+                        node: None,
+                    },
+                    flags: 0,
+                    flags2: 0,
+                    indirect: None,
+                    subpass_shading: None,
+                    binaries: Vec::new(),
+                }),
+            );
+            tables()
+                .host_descriptors
+                .write()
+                .unwrap()
+                .apply(&HostDescriptorWrite {
+                    sequence: 1,
+                    frame_index: 0,
+                    resources: vec![ResourceDescriptor::Buffer {
+                        buffer: target,
+                        offset: 0,
+                        size: 16,
+                        descriptor_type: 7,
+                        format: 0,
+                    }],
+                    samplers: Vec::new(),
+                    ranges: vec![lampas_model::vulkan::HostDescriptorRange {
+                        memory,
+                        offset: 32,
+                        size: 32,
+                    }],
+                });
+            let mut state = RecordingState::new(ColorState::Absent);
+            state.bind_pipeline(1, pipeline);
+            state.bind_resource_heap(heap, 0, 512);
+            state.note_shader_writes(1);
+            assert_eq!(target_snapshot(&mut state), expected);
+            assert!(!state.conservative_shader_writes);
+            tables().pending_write().remove(&heap);
+            tables().pending_write().remove(&shader);
+            tables().pending_write().remove(&pipeline);
+            tables()
+                .host_descriptors
+                .write()
+                .unwrap()
+                .remove_memory(memory);
+        }
     }
 }

@@ -629,6 +629,192 @@ fn device_descriptor_writes_copies_and_unsynchronized_operations_update_heap_own
     assert_eq!(heap.span, ResourceSpan::bytes(0, 128));
 }
 
+fn untyped_heap_shader(write: bool) -> Vec<u32> {
+    let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+    words.extend(inst(17, &[1]));
+    words.extend(inst(17, &[5128]));
+    words.extend(inst(14, &[0, 1]));
+    let mut entry = vec![5, 1];
+    entry.extend(pack_name("main"));
+    entry.extend([10, 13]);
+    words.extend(inst(15, &entry));
+    words.extend(inst(16, &[1, 17, 1, 1, 1]));
+    words.extend(inst(71, &[10, 11, 5123]));
+    words.extend(inst(71, &[13, 11, 5122]));
+    words.extend(inst(19, &[2]));
+    words.extend(inst(21, &[3, 32, 0]));
+    words.extend(inst(43, &[3, 5, 0]));
+    words.extend(inst(4417, &[6, 0]));
+    words.extend(inst(4417, &[7, 12]));
+    words.extend(inst(5115, &[8, 12]));
+    words.extend(inst(29, &[9, 8]));
+    words.extend(inst(4418, &[6, 10, 0]));
+    words.extend(inst(26, &[11]));
+    words.extend(inst(29, &[12, 11]));
+    words.extend(inst(4418, &[6, 13, 0]));
+    words.extend(inst(30, &[14, 3]));
+    words.extend(inst(33, &[15, 2]));
+    words.extend(inst(54, &[2, 1, 0, 15]));
+    words.extend(inst(248, &[24]));
+    words.extend(inst(4419, &[6, 25, 9, 10, 5]));
+    words.extend(inst(5119, &[7, 26, 25]));
+    words.extend(inst(4419, &[7, 27, 14, 26, 5]));
+    if write {
+        words.extend(inst(62, &[27, 5]));
+    } else {
+        words.extend(inst(61, &[3, 28, 27]));
+    }
+    words.extend(inst(4419, &[6, 29, 12, 13, 5]));
+    words.extend(inst(61, &[11, 30, 29]));
+    words.extend(inst(253, &[]));
+    words.extend(inst(56, &[]));
+    words
+}
+
+#[test]
+fn untyped_descriptor_heap_shader_adds_heap_read_and_resource_write_edges() {
+    for (write, expected_access) in [
+        (true, ResourceAccess::ReadWrite),
+        (false, ResourceAccess::Read),
+    ] {
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture.queues.insert(
+            0,
+            QueueInfo {
+                id: 0,
+                device: 0,
+                family: 0,
+                index: 0,
+            },
+        );
+        let memory = id(60);
+        capture.objects.insert(
+            id(20),
+            Some(0),
+            "heap".to_owned(),
+            buffer(
+                128,
+                MemoryBinding {
+                    memory: Some(memory),
+                    offset: 0,
+                    size: 128,
+                },
+            ),
+        );
+        capture.objects.insert(
+            id(19),
+            Some(0),
+            "sampler-heap".to_owned(),
+            buffer(
+                128,
+                MemoryBinding {
+                    memory: Some(id(61)),
+                    offset: 0,
+                    size: 128,
+                },
+            ),
+        );
+        capture.objects.insert(
+            id(21),
+            Some(0),
+            "target".to_owned(),
+            buffer(64, MemoryBinding::default()),
+        );
+        capture.objects.insert(
+            id(30),
+            Some(0),
+            "shader".to_owned(),
+            Object::Shader(Shader {
+                code: untyped_heap_shader(write),
+            }),
+        );
+        capture.objects.insert(
+            id(31),
+            Some(0),
+            "pipeline".to_owned(),
+            Object::ComputePipeline(ComputePipeline {
+                layout: ObjectId::NONE,
+                stage: PipelineStage {
+                    stage: 0x20,
+                    module: id(30),
+                    entry_point: "main".to_owned(),
+                    specialization: Specialization::default(),
+                    mappings: Vec::new(),
+                    node: None,
+                },
+                flags: 0,
+                flags2: 0,
+                indirect: None,
+                subpass_shading: None,
+                binaries: Vec::new(),
+            }),
+        );
+        capture
+            .host_descriptor_writes
+            .push(descriptor_write(1, memory, &[(32, 32, id(21))]));
+        submit(
+            &mut capture,
+            2,
+            vec![
+                Command::BindResourceHeap {
+                    buffer: id(20),
+                    offset: 0,
+                    size: 128,
+                    reserved_offset: 0,
+                    reserved_size: 0,
+                },
+                Command::BindSamplerHeap {
+                    buffer: id(19),
+                    offset: 0,
+                    size: 128,
+                    reserved_offset: 0,
+                    reserved_size: 0,
+                },
+                Command::BindPipeline {
+                    bind_point: 1,
+                    pipeline: id(31),
+                },
+                Command::Dispatch { x: 1, y: 1, z: 1 },
+            ],
+        );
+        let frame = Frame::build(&capture, 0).unwrap();
+        let event = dispatch_event(&frame);
+        let target = event
+            .edges
+            .iter()
+            .find(|edge| edge.resource == id(21))
+            .expect("untyped heap descriptor resource edge");
+        assert_eq!(target.access, expected_access);
+        assert_eq!(target.span, ResourceSpan::bytes(0, 32));
+        if write {
+            assert_ne!(target.detail.writes & access::bits::SHADER_STORAGE_WRITE, 0);
+        } else {
+            assert_eq!(target.detail.writes, access::bits::NONE);
+            assert_ne!(target.detail.reads & access::bits::SHADER_STORAGE_READ, 0);
+        }
+        let resource_heap = event
+            .edges
+            .iter()
+            .find(|edge| edge.resource == id(20))
+            .expect("resource heap read edge");
+        assert_ne!(
+            resource_heap.detail.reads & access::bits::RESOURCE_HEAP_READ,
+            0
+        );
+        assert_eq!(resource_heap.span, ResourceSpan::bytes(0, 128));
+        let sampler_heap = event
+            .edges
+            .iter()
+            .find(|edge| edge.resource == id(19))
+            .expect("sampler heap read edge");
+        assert_ne!(
+            sampler_heap.detail.reads & access::bits::SAMPLER_HEAP_READ,
+            0
+        );
+        assert_eq!(sampler_heap.span, ResourceSpan::bytes(0, 128));
+    }
+}
+
 #[test]
 fn descriptor_heap_tensor_descriptors_produce_tensor_edges() {
     use lampas_model::vulkan::Tensor;
