@@ -609,6 +609,211 @@ impl SamplerDesc {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageLinkingDesc {
+    pub max_call_stack_depth: u64,
+    pub binary_functions: Vec<ObjectId>,
+}
+
+impl StageLinkingDesc {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u64(self.max_call_stack_depth);
+        writer.count(self.binary_functions.len())?;
+        for function in &self.binary_functions {
+            writer.u32(function.raw());
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let max_call_stack_depth = reader.u64()?;
+        let count = reader.count()?;
+        let mut binary_functions = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            binary_functions.push(ObjectId::from_raw(reader.u32()?));
+        }
+        Ok(Self {
+            max_call_stack_depth,
+            binary_functions,
+        })
+    }
+}
+
+fn encode_option_stage(writer: &mut Writer, stage: &Option<StageLinkingDesc>) -> Result<()> {
+    match stage {
+        Some(stage) => {
+            writer.bool(true);
+            stage.encode(writer)?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn decode_option_stage(reader: &mut Reader<'_>) -> Result<Option<StageLinkingDesc>> {
+    Ok(if reader.bool()? {
+        Some(StageLinkingDesc::decode(reader)?)
+    } else {
+        None
+    })
+}
+
+fn encode_objects(writer: &mut Writer, objects: &[ObjectId]) -> Result<()> {
+    writer.count(objects.len())?;
+    for object in objects {
+        writer.u32(object.raw());
+    }
+    Ok(())
+}
+
+fn decode_objects(reader: &mut Reader<'_>) -> Result<Vec<ObjectId>> {
+    let count = reader.count()?;
+    let mut objects = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        objects.push(ObjectId::from_raw(reader.u32()?));
+    }
+    Ok(objects)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderBinaryAdditions {
+    pub vertex: Vec<ObjectId>,
+    pub fragment: Vec<ObjectId>,
+    pub tile: Vec<ObjectId>,
+    pub object: Vec<ObjectId>,
+    pub mesh: Vec<ObjectId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineLinkingDesc {
+    DynamicRender {
+        vertex: Option<StageLinkingDesc>,
+        fragment: Option<StageLinkingDesc>,
+        tile: Option<StageLinkingDesc>,
+        object: Option<StageLinkingDesc>,
+        mesh: Option<StageLinkingDesc>,
+        support_vertex_binary_linking: bool,
+        support_fragment_binary_linking: bool,
+        support_object_binary_linking: bool,
+        support_mesh_binary_linking: bool,
+        support_binary_linking: bool,
+    },
+    DynamicCompute {
+        stage: Option<StageLinkingDesc>,
+        support_binary_linking: bool,
+    },
+    DerivedRender {
+        base: ObjectId,
+        vertex: Vec<ObjectId>,
+        fragment: Vec<ObjectId>,
+        tile: Vec<ObjectId>,
+        object: Vec<ObjectId>,
+        mesh: Vec<ObjectId>,
+    },
+    DerivedCompute {
+        base: ObjectId,
+        binary_functions: Vec<ObjectId>,
+    },
+}
+
+impl PipelineLinkingDesc {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::DynamicRender {
+                vertex,
+                fragment,
+                tile,
+                object,
+                mesh,
+                support_vertex_binary_linking,
+                support_fragment_binary_linking,
+                support_object_binary_linking,
+                support_mesh_binary_linking,
+                support_binary_linking,
+            } => {
+                writer.u8(0);
+                encode_option_stage(writer, vertex)?;
+                encode_option_stage(writer, fragment)?;
+                encode_option_stage(writer, tile)?;
+                encode_option_stage(writer, object)?;
+                encode_option_stage(writer, mesh)?;
+                writer.bool(*support_vertex_binary_linking);
+                writer.bool(*support_fragment_binary_linking);
+                writer.bool(*support_object_binary_linking);
+                writer.bool(*support_mesh_binary_linking);
+                writer.bool(*support_binary_linking);
+            }
+            Self::DynamicCompute {
+                stage,
+                support_binary_linking,
+            } => {
+                writer.u8(1);
+                encode_option_stage(writer, stage)?;
+                writer.bool(*support_binary_linking);
+            }
+            Self::DerivedRender {
+                base,
+                vertex,
+                fragment,
+                tile,
+                object,
+                mesh,
+            } => {
+                writer.u8(2);
+                writer.u32(base.raw());
+                encode_objects(writer, vertex)?;
+                encode_objects(writer, fragment)?;
+                encode_objects(writer, tile)?;
+                encode_objects(writer, object)?;
+                encode_objects(writer, mesh)?;
+            }
+            Self::DerivedCompute {
+                base,
+                binary_functions,
+            } => {
+                writer.u8(3);
+                writer.u32(base.raw());
+                encode_objects(writer, binary_functions)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::DynamicRender {
+                vertex: decode_option_stage(reader)?,
+                fragment: decode_option_stage(reader)?,
+                tile: decode_option_stage(reader)?,
+                object: decode_option_stage(reader)?,
+                mesh: decode_option_stage(reader)?,
+                support_vertex_binary_linking: reader.bool()?,
+                support_fragment_binary_linking: reader.bool()?,
+                support_object_binary_linking: reader.bool()?,
+                support_mesh_binary_linking: reader.bool()?,
+                support_binary_linking: reader.bool()?,
+            }),
+            1 => Ok(Self::DynamicCompute {
+                stage: decode_option_stage(reader)?,
+                support_binary_linking: reader.bool()?,
+            }),
+            2 => Ok(Self::DerivedRender {
+                base: ObjectId::from_raw(reader.u32()?),
+                vertex: decode_objects(reader)?,
+                fragment: decode_objects(reader)?,
+                tile: decode_objects(reader)?,
+                object: decode_objects(reader)?,
+                mesh: decode_objects(reader)?,
+            }),
+            3 => Ok(Self::DerivedCompute {
+                base: ObjectId::from_raw(reader.u32()?),
+                binary_functions: decode_objects(reader)?,
+            }),
+            value => Err(unknown_tag("metal pipeline linking", value)),
+        }
+    }
+}
+
 pub fn encode_option_object(writer: &mut Writer, value: Option<ObjectId>) {
     put_option_object(writer, value);
 }

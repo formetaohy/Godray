@@ -62,7 +62,6 @@ pub(super) enum TraceTarget {
     GenericProgram {
         state_object: ObjectId,
         program_name: String,
-        captured_program_identifier: Vec<u8>,
         patches: BTreeMap<ObjectId, StateObjectPatch>,
         root_blob: Vec<u8>,
         root_node_mask: u32,
@@ -70,17 +69,19 @@ pub(super) enum TraceTarget {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct StateObjectPatch {
     pub library: Option<LibraryPatch>,
     pub root: Option<RootSignaturePatch>,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct LibraryPatch {
     pub subobject: usize,
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
 pub(super) enum RootSignaturePatch {
     Reference { root_signature: ObjectId },
     Serialized { subobject: usize, blob: Vec<u8> },
@@ -322,12 +323,12 @@ fn scan_binding_mode(
 }
 
 #[derive(Clone)]
-struct ExportCandidate {
-    export_name: String,
-    original_name: String,
-    stage: TraceStage,
-    owner: ObjectId,
-    subobject: usize,
+pub(super) struct ExportCandidate {
+    pub export_name: String,
+    pub original_name: String,
+    pub stage: TraceStage,
+    pub owner: ObjectId,
+    pub subobject: usize,
 }
 
 enum RootLocation {
@@ -741,19 +742,35 @@ struct StateObjectTraceData {
     instrumented: TracedShader,
 }
 
-fn prepare_state_object_data(
+pub(super) struct StateObjectPatches {
+    pub patches: BTreeMap<ObjectId, StateObjectPatch>,
+    pub root_blob: Vec<u8>,
+    pub root_node_mask: u32,
+    pub root_parameter: u32,
+}
+
+pub(super) struct StateObjectStageContext {
+    pub candidate: ExportCandidate,
+    pub library: Vec<u8>,
+    pub root_blob: Vec<u8>,
+    pub root_node_mask: u32,
+    pub root_parameter: u32,
+    pub occupied_uav_slots: u32,
+    root_patch: (ObjectId, RootSignaturePatch),
+}
+
+pub(super) fn prepare_state_object_context(
     capture: &crate::file::Capture,
     state_object: ObjectId,
-    candidate: &ExportCandidate,
-    stage: TraceStage,
-    mode: PlanMode,
-) -> Result<StateObjectTraceData, Error> {
+    candidate: ExportCandidate,
+    word: &'static str,
+) -> Result<StateObjectStageContext, Error> {
     let library = capture
         .state_objects
         .get(&candidate.owner)
         .and_then(|object| object.desc.subobjects.get(candidate.subobject))
         .and_then(|subobject| match subobject {
-            md::StateSubobject::DxilLibrary { library, .. } => Some(library.as_slice()),
+            md::StateSubobject::DxilLibrary { library, .. } => Some(library.clone()),
             _ => None,
         })
         .ok_or_else(|| {
@@ -764,7 +781,7 @@ fn prepare_state_object_data(
             ))
         })?;
     let location = find_global_root_signature(capture, state_object, 0)?;
-    let (blob, node_mask, root_patch) = match location {
+    let (root_blob, root_node_mask, root_patch) = match location {
         Some(RootLocation::Reference {
             owner,
             root_signature,
@@ -776,9 +793,8 @@ fn prepare_state_object_data(
             )?;
             if root.library.is_some() {
                 return Err(windows_error(format!(
-                    "Direct3D 12 root signature {} is created from a library and cannot be extended for {}",
-                    root_signature.raw(),
-                    mode.word()
+                    "Direct3D 12 root signature {} is created from a library and cannot be extended for {word}",
+                    root_signature.raw()
                 )));
             }
             (
@@ -804,11 +820,10 @@ fn prepare_state_object_data(
         ),
         None => {
             let embedded =
-                root_signature::embedded_root_signature_blob(library).ok_or_else(|| {
+                root_signature::embedded_root_signature_blob(&library).ok_or_else(|| {
                     windows_error(format!(
-                        "Direct3D 12 state object {} has no global root signature or shader-embedded root signature to extend for {}",
-                        state_object.raw(),
-                        mode.word()
+                        "Direct3D 12 state object {} has no global root signature or shader-embedded root signature to extend for {word}",
+                        state_object.raw()
                     ))
                 })?;
             (
@@ -821,92 +836,99 @@ fn prepare_state_object_data(
             )
         }
     };
-    let (root_parameter, occupied) = inspect_root_signature(&blob)?;
-    let ir = super::dxc::disassemble_ir(library).map_err(windows_error)?;
-    let (instrumented_ir, uav_slot, traced) = match mode {
-        PlanMode::Trace {
-            invocation,
-            capacity,
-        } => {
-            let instrumented = lampas_shader::dxil::trace::instrument_library(
-                &ir,
-                &candidate.original_name,
-                invocation,
-                capacity,
-                occupied,
-            )
-            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
-            (
-                instrumented.ir,
-                instrumented.uav_slot,
-                TracedShader {
-                    bytecode: Vec::new(),
-                    points: instrumented.points,
-                    uav_slot: instrumented.uav_slot,
-                    buffer_bytes: instrumented.buffer_bytes,
-                    counter_offset: Some(instrumented.counter_offset),
-                    counts: None,
-                },
-            )
-        }
-        PlanMode::Counts => {
-            let instrumented = lampas_shader::dxil::counts::instrument_library(
-                &ir,
-                &candidate.original_name,
-                stage,
-                occupied,
-            )
-            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
-            (
-                instrumented.ir,
-                instrumented.uav_slot,
-                TracedShader {
-                    bytecode: Vec::new(),
-                    points: Vec::new(),
-                    uav_slot: instrumented.uav_slot,
-                    buffer_bytes: instrumented.buffer_bytes,
-                    counter_offset: None,
-                    counts: Some(instrumented.plan),
-                },
-            )
-        }
-    };
-    let assembled = super::dxc::assemble_container(&instrumented_ir).map_err(windows_error)?;
-    let assembled = if root_signature::contains_root_signature(&assembled) {
-        root_signature::strip_root_signature(&assembled).map_err(windows_error)?
+    let (root_parameter, occupied_uav_slots) = inspect_root_signature(&root_blob)?;
+    Ok(StateObjectStageContext {
+        candidate,
+        library,
+        root_blob,
+        root_node_mask,
+        root_parameter,
+        occupied_uav_slots,
+        root_patch,
+    })
+}
+
+pub(super) fn finalize_state_object_patches(
+    context: &StateObjectStageContext,
+    assembled_library: Vec<u8>,
+    uav_slot: u32,
+) -> Result<StateObjectPatches, Error> {
+    let assembled = if root_signature::contains_root_signature(&assembled_library) {
+        root_signature::strip_root_signature(&assembled_library).map_err(windows_error)?
     } else {
-        assembled
+        assembled_library
     };
-    let extended_blob = materialize_root_signature(&blob, uav_slot)?;
-    let root_patch = match root_patch {
+    let extended_blob = materialize_root_signature(&context.root_blob, uav_slot)?;
+    let root_patch = match &context.root_patch {
         (owner, RootSignaturePatch::Serialized { subobject, .. }) => (
-            owner,
+            *owner,
             RootSignaturePatch::Serialized {
-                subobject,
+                subobject: *subobject,
                 blob: extended_blob.clone(),
             },
         ),
         (owner, RootSignaturePatch::AppendSerialized { .. }) => (
-            owner,
+            *owner,
             RootSignaturePatch::AppendSerialized {
                 blob: extended_blob.clone(),
             },
         ),
-        (owner, patch) => (owner, patch),
+        (owner, patch) => (*owner, patch.clone()),
     };
     let mut patches: BTreeMap<ObjectId, StateObjectPatch> = BTreeMap::new();
-    patches.entry(candidate.owner).or_default().library = Some(LibraryPatch {
-        subobject: candidate.subobject,
+    patches.entry(context.candidate.owner).or_default().library = Some(LibraryPatch {
+        subobject: context.candidate.subobject,
         bytes: assembled,
     });
     patches.entry(root_patch.0).or_default().root = Some(root_patch.1);
-    Ok(StateObjectTraceData {
+    Ok(StateObjectPatches {
         patches,
         root_blob: extended_blob,
-        root_node_mask: node_mask,
-        root_parameter,
-        instrumented: traced,
+        root_node_mask: context.root_node_mask,
+        root_parameter: context.root_parameter,
     })
+}
+
+pub(super) fn generic_program_candidates(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+) -> Result<Vec<ExportCandidate>, Error> {
+    let exports = resolve_generic_program_exports(capture, state_object, program_name)?;
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    Ok(candidates
+        .into_iter()
+        .filter(|candidate| exports.contains(&candidate.export_name))
+        .collect())
+}
+
+pub(super) fn find_generic_program_export(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+    stage: TraceStage,
+) -> Result<Option<ExportCandidate>, Error> {
+    let candidates = generic_program_candidates(capture, state_object, program_name)?;
+    let matching: Vec<&ExportCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.stage == stage)
+        .collect();
+    match matching.as_slice() {
+        [] => Ok(None),
+        [candidate] => Ok(Some((*candidate).clone())),
+        _ => {
+            let names = matching
+                .iter()
+                .map(|candidate| candidate.export_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(windows_error(format!(
+                "Direct3D 12 generic program {program_name:?} has multiple {} shader exports ({names})",
+                stage.name()
+            )))
+        }
+    }
 }
 
 fn find_work_graph(
@@ -1286,6 +1308,75 @@ fn plan_work_graph_trace(
     })
 }
 
+fn prepare_state_object_data(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    candidate: &ExportCandidate,
+    stage: TraceStage,
+    mode: PlanMode,
+) -> Result<StateObjectTraceData, Error> {
+    let context =
+        prepare_state_object_context(capture, state_object, candidate.clone(), mode.word())?;
+    let ir = super::dxc::disassemble_ir(&context.library).map_err(windows_error)?;
+    let (instrumented_ir, uav_slot, traced) = match mode {
+        PlanMode::Trace {
+            invocation,
+            capacity,
+        } => {
+            let instrumented = lampas_shader::dxil::trace::instrument_library(
+                &ir,
+                &context.candidate.original_name,
+                invocation,
+                capacity,
+                context.occupied_uav_slots,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: instrumented.points,
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: Some(instrumented.counter_offset),
+                    counts: None,
+                },
+            )
+        }
+        PlanMode::Counts => {
+            let instrumented = lampas_shader::dxil::counts::instrument_library(
+                &ir,
+                &candidate.original_name,
+                stage,
+                context.occupied_uav_slots,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: Some(instrumented.plan),
+                },
+            )
+        }
+    };
+    let assembled = super::dxc::assemble_container(&instrumented_ir).map_err(windows_error)?;
+    let finalized = finalize_state_object_patches(&context, assembled, uav_slot)?;
+    Ok(StateObjectTraceData {
+        patches: finalized.patches,
+        root_blob: finalized.root_blob,
+        root_node_mask: finalized.root_node_mask,
+        root_parameter: finalized.root_parameter,
+        instrumented: traced,
+    })
+}
+
 fn plan_generic_program_trace(
     capture: &crate::file::Capture,
     event: u32,
@@ -1308,15 +1399,13 @@ fn plan_generic_program_trace(
             state_object.raw()
         )));
     }
-    let exports = resolve_generic_program_exports(capture, state_object, program_name)?;
     let (_, _, captured_program_identifier) = find_captured_program(capture, program_identifier)?;
-    let mut cache = BTreeMap::new();
-    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let candidates = generic_program_candidates(capture, state_object, program_name)?;
     let candidate = select_named_export(
         &format!("generic program {program_name:?}"),
         state_object,
         &candidates,
-        |candidate| exports.contains(&candidate.export_name),
+        |_| true,
         stage,
         export,
     )?;
@@ -1338,7 +1427,6 @@ fn plan_generic_program_trace(
         target: TraceTarget::GenericProgram {
             state_object,
             program_name: program_name.to_owned(),
-            captured_program_identifier,
             patches: data.patches,
             root_blob: data.root_blob,
             root_node_mask: data.root_node_mask,

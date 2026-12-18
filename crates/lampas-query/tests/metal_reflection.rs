@@ -72,6 +72,32 @@ vertex float4 vs(uint vid [[vertex_id]],
                 name: "vs".to_owned(),
             },
         },
+        md::Record::BinaryFunction {
+            id: id(5),
+            binary: md::BinaryFunction {
+                name: "vs_binary".to_owned(),
+                function: id(3),
+                options: 0,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(4),
+            linking: md::PipelineLinkingDesc::DynamicRender {
+                vertex: Some(md::StageLinkingDesc {
+                    max_call_stack_depth: 1,
+                    binary_functions: vec![id(5)],
+                }),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_vertex_binary_linking: true,
+                support_fragment_binary_linking: false,
+                support_object_binary_linking: false,
+                support_mesh_binary_linking: false,
+                support_binary_linking: false,
+            },
+        },
         md::Record::RenderPipeline {
             id: id(4),
             pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
@@ -141,6 +167,7 @@ fn metal_reflection_and_constants_decode_source_layouts() {
     let path = directory.join("capture.lcap");
     write_capture(&path);
     let capture = file::Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.binary_functions.len(), 1);
 
     let reflection = lampas_query::adapter::metal::reflection_text(&capture, None);
     assert!(reflection.starts_with("shaders 1\n"), "{reflection}");

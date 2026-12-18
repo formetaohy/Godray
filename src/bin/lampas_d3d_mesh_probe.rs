@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 
 static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -239,6 +239,129 @@ impl StreamWriter {
     }
 }
 
+fn create_generic_state_object(
+    device: &ID3D12Device,
+    mesh_bytes: &[u8],
+    task_bytes: Option<&[u8]>,
+    root: &ID3D12RootSignature,
+    mesh_entry: &str,
+    task_entry: &str,
+) -> Result<(ID3D12StateObject, D3D12_PROGRAM_IDENTIFIER), String> {
+    let device5: ID3D12Device5 = device
+        .cast()
+        .map_err(|error| format!("device5 (generic program) unsupported: {error}"))?;
+    let program_name = wide("MeshProgram");
+    let mesh_name = wide(mesh_entry);
+    let task_name = wide(task_entry);
+    let global_root = D3D12_GLOBAL_ROOT_SIGNATURE {
+        pGlobalRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+    };
+    let mesh_library = D3D12_DXIL_LIBRARY_DESC {
+        DXILLibrary: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: mesh_bytes.as_ptr().cast(),
+            BytecodeLength: mesh_bytes.len(),
+        },
+        NumExports: 0,
+        pExports: std::ptr::null(),
+    };
+    let task_library = task_bytes.map(|bytes| D3D12_DXIL_LIBRARY_DESC {
+        DXILLibrary: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        },
+        NumExports: 0,
+        pExports: std::ptr::null(),
+    });
+    let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+    formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let render_targets = D3D12_RT_FORMAT_ARRAY {
+        RTFormats: formats,
+        NumRenderTargets: 1,
+    };
+    let render_targets_subobject = D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+        pDesc: (&render_targets as *const D3D12_RT_FORMAT_ARRAY).cast(),
+    };
+    let root_subobject = D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+        pDesc: (&global_root as *const D3D12_GLOBAL_ROOT_SIGNATURE).cast(),
+    };
+    let mesh_subobject = D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+        pDesc: (&mesh_library as *const D3D12_DXIL_LIBRARY_DESC).cast(),
+    };
+    let task_subobject = task_library.as_ref().map(|library| D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+        pDesc: (library as *const D3D12_DXIL_LIBRARY_DESC).cast(),
+    });
+    let mut subobjects = Vec::with_capacity(5);
+    subobjects.push(root_subobject);
+    subobjects.push(render_targets_subobject);
+    subobjects.push(mesh_subobject);
+    if let Some(subobject) = task_subobject {
+        subobjects.push(subobject);
+    }
+    let render_targets_pointer = &subobjects[1] as *const D3D12_STATE_SUBOBJECT;
+    let mut export_names: Vec<PCWSTR> = vec![PCWSTR(mesh_name.as_ptr())];
+    if task_bytes.is_some() {
+        export_names.push(PCWSTR(task_name.as_ptr()));
+    }
+    let program_subobjects: [*const D3D12_STATE_SUBOBJECT; 1] = [render_targets_pointer];
+    let program = D3D12_GENERIC_PROGRAM_DESC {
+        ProgramName: PCWSTR(program_name.as_ptr()),
+        NumExports: export_names.len() as u32,
+        pExports: export_names.as_ptr(),
+        NumSubobjects: program_subobjects.len() as u32,
+        ppSubobjects: program_subobjects.as_ptr(),
+    };
+    let program_subobject = D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
+        pDesc: (&program as *const D3D12_GENERIC_PROGRAM_DESC).cast(),
+    };
+    subobjects.push(program_subobject);
+    let desc = D3D12_STATE_OBJECT_DESC {
+        Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
+        NumSubobjects: subobjects.len() as u32,
+        pSubobjects: subobjects.as_ptr(),
+    };
+    let state_object: ID3D12StateObject = match unsafe { device5.CreateStateObject(&desc) } {
+        Ok(object) => object,
+        Err(error) => {
+            let mut detail = format!("generic program state object failed: {error}");
+            if let Ok(queue) = device.cast::<ID3D12InfoQueue>() {
+                let count = unsafe { queue.GetNumStoredMessages() };
+                for index in 0..count.min(8) {
+                    let mut size = 0usize;
+                    if unsafe { queue.GetMessage(index, None, &mut size) }.is_ok() && size > 0 {
+                        let mut storage = vec![0u8; size];
+                        let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if unsafe { queue.GetMessage(index, Some(message), &mut size) }.is_ok() {
+                            let message = unsafe { &*message };
+                            let text = unsafe {
+                                std::slice::from_raw_parts(
+                                    message.pDescription,
+                                    message.DescriptionByteLength,
+                                )
+                            };
+                            let text = String::from_utf8_lossy(text).trim().to_owned();
+                            detail.push_str(&format!("; {text}"));
+                        }
+                    }
+                }
+            }
+            return Err(detail);
+        }
+    };
+    let properties: ID3D12StateObjectProperties1 = state_object
+        .cast()
+        .map_err(|error| format!("generic program properties: {error}"))?;
+    let identifier = unsafe { properties.GetProgramIdentifier(PCWSTR(program_name.as_ptr())) };
+    if identifier.OpaqueData.iter().all(|word| *word == 0) {
+        return Err("generic program unsupported: program identifier is empty".to_owned());
+    }
+    Ok((state_object, identifier))
+}
+
 fn create_stream_pipeline(
     device: &ID3D12Device2,
     mesh_bytes: &[u8],
@@ -407,9 +530,10 @@ fn barrier(
 
 fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     let window = Window::create()?;
+    let generic = mode == "generic" || mode == "generic_task";
     let mesh_bytes = read_bytes(&directory.join("mesh.cso"))?;
     let task_bytes = match mode {
-        "task" | "indirect_task" => Some(read_bytes(&directory.join("task.cso"))?),
+        "task" | "indirect_task" | "generic_task" => Some(read_bytes(&directory.join("task.cso"))?),
         _ => None,
     };
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
@@ -438,6 +562,21 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     }
     if options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
         return Err("mesh_shader unsupported on this device".to_owned());
+    }
+    let mut shader_model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_8,
+    };
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&mut shader_model as *mut D3D12_FEATURE_DATA_SHADER_MODEL).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32,
+            )
+            .map_err(|error| format!("shader model check: {error}"))?;
+    }
+    if generic && shader_model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_8.0 {
+        return Err("generic program unsupported: shader model 6.8 is not available".to_owned());
     }
     let device2: ID3D12Device2 = device.cast().map_err(|error| format!("device2: {error}"))?;
     let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -511,7 +650,28 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     };
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, blob_bytes) }
         .map_err(|error| format!("root signature: {error}"))?;
-    let pipeline = create_stream_pipeline(&device2, &mesh_bytes, task_bytes.as_deref(), &root)?;
+    let generic_program = if generic {
+        Some(create_generic_state_object(
+            &device,
+            &mesh_bytes,
+            task_bytes.as_deref(),
+            &root,
+            "MeshMain",
+            "TaskMain",
+        )?)
+    } else {
+        None
+    };
+    let pipeline = if generic {
+        None
+    } else {
+        Some(create_stream_pipeline(
+            &device2,
+            &mesh_bytes,
+            task_bytes.as_deref(),
+            &root,
+        )?)
+    };
     let indirect = if mode.starts_with("indirect") {
         let size = 256u64;
         let heap = D3D12_HEAP_PROPERTIES {
@@ -633,12 +793,20 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
         })
         .collect::<Result<_, String>>()?;
     let list: ID3D12GraphicsCommandList = unsafe {
-        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocators[0], &pipeline)
+        device.CreateCommandList(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &allocators[0],
+            pipeline.as_ref(),
+        )
     }
     .map_err(|error| format!("command list: {error}"))?;
     let list6: ID3D12GraphicsCommandList6 = list
         .cast()
         .map_err(|error| format!("command list6 (mesh dispatch) unsupported: {error}"))?;
+    let list10: ID3D12GraphicsCommandList10 = list
+        .cast()
+        .map_err(|error| format!("command list10 (generic program) unsupported: {error}"))?;
     unsafe { list.Close() }.map_err(|error| format!("close: {error}"))?;
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
         .map_err(|error| format!("fence: {error}"))?;
@@ -654,7 +822,7 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
             allocator
                 .Reset()
                 .map_err(|error| format!("allocator reset: {error}"))?;
-            list.Reset(allocator, &pipeline)
+            list.Reset(allocator, pipeline.as_ref())
                 .map_err(|error| format!("list reset: {error}"))?;
         }
         let to_render = barrier(
@@ -683,31 +851,66 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
                 bottom: HEIGHT as i32,
             };
             list.RSSetScissorRects(&[scissor]);
-            list.SetPipelineState(&pipeline);
-            list.SetGraphicsRootSignature(&root);
-            match &indirect {
-                Some((buffer, count_buffer, signature, _, alternating)) => {
-                    let stride = if *alternating || mode == "indirect_zero" {
-                        3
-                    } else {
-                        2
-                    };
-                    let argument_offset = if *alternating {
-                        u64::from(index) * 128
-                    } else {
-                        0
-                    };
-                    list.ExecuteIndirect(
-                        signature,
-                        stride,
-                        buffer,
-                        argument_offset,
-                        count_buffer.as_ref(),
-                        0,
-                    );
+            if let Some((_, identifier)) = &generic_program {
+                list.SetGraphicsRootSignature(&root);
+                let program = D3D12_SET_PROGRAM_DESC {
+                    Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
+                    Anonymous: D3D12_SET_PROGRAM_DESC_0 {
+                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                            ProgramIdentifier: *identifier,
+                        },
+                    },
+                };
+                list10.SetProgram(&program);
+                match &indirect {
+                    Some((buffer, count_buffer, signature, _, alternating)) => {
+                        let stride = if *alternating || mode == "indirect_zero" {
+                            3
+                        } else {
+                            2
+                        };
+                        let argument_offset = if *alternating {
+                            u64::from(index) * 128
+                        } else {
+                            0
+                        };
+                        list.ExecuteIndirect(
+                            signature,
+                            stride,
+                            buffer,
+                            argument_offset,
+                            count_buffer.as_ref(),
+                            0,
+                        );
+                    }
+                    None => list6.DispatchMesh(2, 1, 1),
                 }
-                None => {
-                    list6.DispatchMesh(2, 1, 1);
+            } else {
+                let pipeline = pipeline.as_ref().expect("stream pipeline exists");
+                list.SetPipelineState(pipeline);
+                list.SetGraphicsRootSignature(&root);
+                match &indirect {
+                    Some((buffer, count_buffer, signature, _, alternating)) => {
+                        let stride = if *alternating || mode == "indirect_zero" {
+                            3
+                        } else {
+                            2
+                        };
+                        let argument_offset = if *alternating {
+                            u64::from(index) * 128
+                        } else {
+                            0
+                        };
+                        list.ExecuteIndirect(
+                            signature,
+                            stride,
+                            buffer,
+                            argument_offset,
+                            count_buffer.as_ref(),
+                            0,
+                        );
+                    }
+                    None => list6.DispatchMesh(2, 1, 1),
                 }
             }
         }

@@ -70,6 +70,8 @@ pub struct Capture {
     pub names: BTreeMap<ObjectId, String>,
     pub libraries: BTreeMap<ObjectId, md::Library>,
     pub functions: BTreeMap<ObjectId, md::Function>,
+    pub binary_functions: BTreeMap<ObjectId, md::BinaryFunction>,
+    pub pipeline_linking: BTreeMap<ObjectId, md::PipelineLinkingDesc>,
     pub render_pipelines: BTreeMap<ObjectId, md::RenderPipelineDesc>,
     pub compute_pipelines: BTreeMap<ObjectId, md::ComputePipelineDesc>,
     pub depth_stencil_states: BTreeMap<ObjectId, md::DepthStencilDesc>,
@@ -105,6 +107,8 @@ impl Capture {
             names: BTreeMap::new(),
             libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
+            binary_functions: BTreeMap::new(),
+            pipeline_linking: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             compute_pipelines: BTreeMap::new(),
             depth_stencil_states: BTreeMap::new(),
@@ -178,6 +182,22 @@ impl Capture {
                         return Err(Error::DuplicateObject {
                             kind: "function",
                             id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::BinaryFunction { id, binary } => {
+                    if capture.binary_functions.insert(id, binary).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "binary function",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::PipelineLinking { pipeline, linking } => {
+                    if capture.pipeline_linking.insert(pipeline, linking).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "pipeline linking",
+                            id: pipeline.raw(),
                         });
                     }
                 }
@@ -348,6 +368,104 @@ impl Capture {
                     kind: "library",
                     id: function.library.raw(),
                 });
+            }
+        }
+        for binary in self.binary_functions.values() {
+            self.require_function(binary.function, "binary function")?;
+        }
+        for (&pipeline, linking) in &self.pipeline_linking {
+            let render = self.render_pipelines.contains_key(&pipeline);
+            let compute = self.compute_pipelines.contains_key(&pipeline);
+            if !render && !compute {
+                return Err(Error::MissingObject {
+                    kind: "pipeline",
+                    id: pipeline.raw(),
+                });
+            }
+            let require_binary = |function: ObjectId| -> Result<(), Error> {
+                if self.binary_functions.contains_key(&function) {
+                    Ok(())
+                } else {
+                    Err(Error::MissingObject {
+                        kind: "binary function",
+                        id: function.raw(),
+                    })
+                }
+            };
+            let require_stage = |stage: &Option<md::StageLinkingDesc>| -> Result<(), Error> {
+                if let Some(stage) = stage {
+                    for &function in &stage.binary_functions {
+                        require_binary(function)?;
+                    }
+                }
+                Ok(())
+            };
+            match linking {
+                md::PipelineLinkingDesc::DynamicRender {
+                    vertex,
+                    fragment,
+                    tile,
+                    object,
+                    mesh,
+                    ..
+                } => {
+                    if !render {
+                        return Err(Error::Metal(format!(
+                            "metal pipeline linking for pipeline {} describes a render pipeline, but it is not a render pipeline",
+                            pipeline.raw()
+                        )));
+                    }
+                    for stage in [vertex, fragment, tile, object, mesh] {
+                        require_stage(stage)?;
+                    }
+                }
+                md::PipelineLinkingDesc::DynamicCompute { stage, .. } => {
+                    if !compute {
+                        return Err(Error::Metal(format!(
+                            "metal pipeline linking for pipeline {} describes a compute pipeline, but it is not a compute pipeline",
+                            pipeline.raw()
+                        )));
+                    }
+                    require_stage(stage)?;
+                }
+                md::PipelineLinkingDesc::DerivedRender {
+                    base,
+                    vertex,
+                    fragment,
+                    tile,
+                    object,
+                    mesh,
+                } => {
+                    if !render || !self.render_pipelines.contains_key(base) {
+                        return Err(Error::MissingObject {
+                            kind: "render pipeline",
+                            id: if render { base.raw() } else { pipeline.raw() },
+                        });
+                    }
+                    for function in vertex
+                        .iter()
+                        .chain(fragment)
+                        .chain(tile)
+                        .chain(object)
+                        .chain(mesh)
+                    {
+                        require_binary(*function)?;
+                    }
+                }
+                md::PipelineLinkingDesc::DerivedCompute {
+                    base,
+                    binary_functions,
+                } => {
+                    if !compute || !self.compute_pipelines.contains_key(base) {
+                        return Err(Error::MissingObject {
+                            kind: "compute pipeline",
+                            id: if compute { base.raw() } else { pipeline.raw() },
+                        });
+                    }
+                    for function in binary_functions {
+                        require_binary(*function)?;
+                    }
+                }
             }
         }
         for pipeline in self.render_pipelines.values() {
@@ -1802,6 +1920,7 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
     let _ = writeln!(out, "functions {}\n", capture.functions.len());
+    let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
         out,
@@ -1851,6 +1970,7 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "libraries {}\n", capture.libraries.len());
     let _ = writeln!(out, "functions {}\n", capture.functions.len());
+    let _ = writeln!(out, "binaryFunctions {}\n", capture.binary_functions.len());
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
         out,

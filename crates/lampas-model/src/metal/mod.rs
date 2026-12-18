@@ -29,11 +29,12 @@ pub use indirect::{
 };
 pub use pipeline::{
     ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, MeshPipelineDesc,
-    RenderPipelineDesc, SamplerDesc, StencilDesc, TessellationDesc, TilePipelineDesc,
-    VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc,
+    PipelineLinkingDesc, RenderBinaryAdditions, RenderPipelineDesc, SamplerDesc, StageLinkingDesc,
+    StencilDesc, TessellationDesc, TilePipelineDesc, VertexAttributeDesc, VertexBufferLayoutDesc,
+    VertexDescriptorDesc, VertexPipelineDesc,
 };
 pub use resource::{
-    ArgumentTableDesc, BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
+    ArgumentTableDesc, BinaryFunction, BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,
     INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS, IndirectCommandBufferDesc, Library, ResourceDesc,
     ResourceKind, TextureDesc,
 };
@@ -134,6 +135,14 @@ pub enum Record {
         id: ObjectId,
         function: Function,
     },
+    BinaryFunction {
+        id: ObjectId,
+        binary: BinaryFunction,
+    },
+    PipelineLinking {
+        pipeline: ObjectId,
+        linking: PipelineLinkingDesc,
+    },
     RenderPipeline {
         id: ObjectId,
         pipeline: RenderPipelineDesc,
@@ -206,6 +215,8 @@ impl Record {
             Self::ObjectNamed { .. } => ids::OBJECT_NAMED,
             Self::Library { .. } => ids::METAL_LIBRARY,
             Self::Function { .. } => ids::METAL_FUNCTION,
+            Self::BinaryFunction { .. } => ids::METAL_BINARY_FUNCTION,
+            Self::PipelineLinking { .. } => ids::METAL_PIPELINE_LINKING,
             Self::RenderPipeline { .. } => ids::METAL_RENDER_PIPELINE,
             Self::ComputePipeline { .. } => ids::METAL_COMPUTE_PIPELINE,
             Self::DepthStencilState { .. } => ids::METAL_DEPTH_STENCIL,
@@ -262,6 +273,14 @@ impl Record {
             Self::Function { id, function } => {
                 writer.u32(id.raw());
                 function.encode(&mut writer)?;
+            }
+            Self::BinaryFunction { id, binary } => {
+                writer.u32(id.raw());
+                binary.encode(&mut writer)?;
+            }
+            Self::PipelineLinking { pipeline, linking } => {
+                writer.u32(pipeline.raw());
+                linking.encode(&mut writer)?;
             }
             Self::RenderPipeline { id, pipeline } => {
                 writer.u32(id.raw());
@@ -370,6 +389,16 @@ impl Record {
             Self::Function {
                 id: ObjectId::from_raw(reader.u32()?),
                 function: Function::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_BINARY_FUNCTION {
+            Self::BinaryFunction {
+                id: ObjectId::from_raw(reader.u32()?),
+                binary: BinaryFunction::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_PIPELINE_LINKING {
+            Self::PipelineLinking {
+                pipeline: ObjectId::from_raw(reader.u32()?),
+                linking: PipelineLinkingDesc::decode(&mut reader)?,
             }
         } else if id == ids::METAL_RENDER_PIPELINE {
             Self::RenderPipeline {

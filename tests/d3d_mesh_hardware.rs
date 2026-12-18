@@ -68,6 +68,17 @@ fn compile_shader(
     output_name: &str,
     defines: &[&str],
 ) -> Result<(), String> {
+    compile_shader_entry(directory, source, target, "main", output_name, defines)
+}
+
+fn compile_shader_entry(
+    directory: &Path,
+    source: &str,
+    target: &str,
+    entry: &str,
+    output_name: &str,
+    defines: &[&str],
+) -> Result<(), String> {
     let Some(dxc) = dxc() else {
         return Err("dxc is not installed".to_owned());
     };
@@ -77,7 +88,7 @@ fn compile_shader(
         .arg("-T")
         .arg(target)
         .arg("-E")
-        .arg("main")
+        .arg(entry)
         .arg(source)
         .arg("-Fo")
         .arg(&output);
@@ -192,6 +203,7 @@ fn wait_alive(registry: &Path, name: &str) {
 fn skip_reason(error: &str) -> bool {
     error.contains("dxc is not installed")
         || error.contains("mesh_shader unsupported")
+        || error.contains("generic program unsupported")
         || error.contains("device:")
         || error.contains("dxcompiler")
 }
@@ -495,29 +507,45 @@ fn export_obj_via_cli(registry: &Path, capture_path: &Path, frame: u32, event: u
 
 fn run_probe(mode: &str, verify: fn(&Path, &Path, &Path)) {
     let directory = TempDir::new(mode);
-    if compile_shader(
+    let generic = mode.starts_with("generic");
+    let task_present =
+        mode.starts_with("task") || mode.starts_with("indirect_task") || mode == "generic_task";
+    let mesh_defines: Vec<&str> = if generic {
+        if task_present {
+            vec!["MESH_ENTRY=MeshMain", "WITH_PAYLOAD"]
+        } else {
+            vec!["MESH_ENTRY=MeshMain"]
+        }
+    } else if task_present {
+        vec!["WITH_PAYLOAD"]
+    } else {
+        Vec::new()
+    };
+    if compile_shader_entry(
         directory.path(),
         "tests/fixtures/d3d_mesh_probe.ms.hlsl",
-        "ms_6_5",
+        if generic { "ms_6_8" } else { "ms_6_5" },
+        if generic { "MeshMain" } else { "main" },
         "mesh.cso",
-        if mode.starts_with("task") || mode.starts_with("indirect_task") {
-            &["WITH_PAYLOAD"]
-        } else {
-            &[]
-        },
+        &mesh_defines,
     )
     .is_err()
     {
-        eprintln!("skipping d3d mesh {mode} hardware test: dxc is not installed");
+        eprintln!("skipping d3d mesh {mode} hardware test: mesh compilation failed");
         return;
     }
-    if (mode == "task" || mode == "indirect_task")
-        && compile_shader(
+    if task_present
+        && compile_shader_entry(
             directory.path(),
             "tests/fixtures/d3d_mesh_probe.as.hlsl",
-            "as_6_5",
+            if generic { "as_6_8" } else { "as_6_5" },
+            if generic { "TaskMain" } else { "main" },
             "task.cso",
-            &[],
+            if generic {
+                &["TASK_ENTRY=TaskMain"]
+            } else {
+                &[]
+            },
         )
         .is_err()
     {
@@ -560,8 +588,18 @@ fn mesh_direct_hardware() {
 }
 
 #[test]
+fn mesh_generic_hardware() {
+    run_probe("generic", verify_direct);
+}
+
+#[test]
 fn mesh_task_hardware() {
     run_probe("task", verify_task);
+}
+
+#[test]
+fn mesh_generic_task_hardware() {
+    run_probe("generic_task", verify_task);
 }
 #[test]
 fn mesh_indirect_hardware() {

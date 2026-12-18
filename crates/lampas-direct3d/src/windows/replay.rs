@@ -488,11 +488,19 @@ struct TraceState {
     binding: TraceBinding,
 }
 
+enum MirrorBinding {
+    Pipeline(ID3D12PipelineState),
+    GenericProgram {
+        program_identifier: [u64; 4],
+        _keep_alive: Vec<ID3D12StateObject>,
+    },
+}
+
 struct MirrorState {
     event: u32,
     root_parameter: u32,
     root_signature: ID3D12RootSignature,
-    pipelines: Vec<ID3D12PipelineState>,
+    bindings: Vec<MirrorBinding>,
     buffer: ID3D12Resource,
     upload: ID3D12Resource,
     size: u64,
@@ -4562,7 +4570,6 @@ fn prepare_trace(
         d3d_trace::TraceTarget::GenericProgram {
             state_object,
             program_name,
-            captured_program_identifier,
             patches,
             root_blob,
             root_node_mask,
@@ -4577,9 +4584,6 @@ fn prepare_trace(
                 *root_node_mask,
             )?;
             let traced_identifier = state_object_program_identifier(&bound, program_name)?;
-            state
-                .relocation
-                .redirect_identifier(captured_program_identifier, &traced_identifier)?;
             let program_identifier: [u64; 4] = std::array::from_fn(|index| {
                 u64::from_le_bytes(
                     traced_identifier[index * 8..(index + 1) * 8]
@@ -4921,11 +4925,12 @@ fn prepare_mesh_mirror(
         Error::Windows("Direct3D 12 mesh mirror size does not fit this host".to_owned())
     })?;
     map_write(&upload, &vec![0u8; length])?;
+    let pipelines = pipelines.into_iter().map(MirrorBinding::Pipeline).collect();
     state.mesh = Some(MirrorState {
         event: plan.event,
         root_parameter: plan.root_parameter,
         root_signature,
-        pipelines,
+        bindings: pipelines,
         buffer,
         upload,
         size,
@@ -4950,8 +4955,30 @@ fn apply_mesh_mirror(
         0,
     );
     unsafe { list.ResourceBarrier(&[barrier]) };
-    if let Some(pipeline) = mirror.pipelines.first() {
-        unsafe { list.SetPipelineState(pipeline) };
+    if let Some(binding) = mirror.bindings.first() {
+        match binding {
+            MirrorBinding::Pipeline(pipeline) => unsafe { list.SetPipelineState(pipeline) },
+            MirrorBinding::GenericProgram {
+                program_identifier, ..
+            } => {
+                let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
+                    Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
+                })?;
+                let native = D3D12_SET_PROGRAM_DESC {
+                    Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
+                    Anonymous: D3D12_SET_PROGRAM_DESC_0 {
+                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                            ProgramIdentifier: D3D12_PROGRAM_IDENTIFIER {
+                                OpaqueData: *program_identifier,
+                            },
+                        },
+                    },
+                };
+                unsafe {
+                    list10.SetProgram(&native);
+                }
+            }
+        }
     }
     unsafe { list.SetGraphicsRootSignature(&mirror.root_signature) };
     apply_graphics_root_arguments(list, &state.graphics.root_arguments);
@@ -4967,9 +4994,14 @@ fn record_mesh_passes(
 ) -> Result<(), Error> {
     let base = unsafe { mirror.buffer.GetGPUVirtualAddress() };
     for (index, draw) in mirror.passes.iter().enumerate() {
-        let pipeline = mirror.pipelines.get(index).ok_or_else(|| {
-            Error::Windows("Direct3D 12 mesh mirror pipeline is missing".to_owned())
-        })?;
+        let pipeline = match mirror.bindings.get(index) {
+            Some(MirrorBinding::Pipeline(pipeline)) => pipeline,
+            _ => {
+                return Err(Error::Windows(
+                    "Direct3D 12 mesh mirror pipeline is missing".to_owned(),
+                ));
+            }
+        };
         unsafe { list.SetPipelineState(pipeline) };
         let offset = u64::try_from(index)
             .unwrap_or(u64::MAX)
@@ -5127,18 +5159,6 @@ fn prepare_mesh_shader_mirror(
     mesh_pass: bool,
     buffer_bytes: u64,
 ) -> Result<(), Error> {
-    let description = capture
-        .pipelines
-        .get(&plan.pipeline)
-        .ok_or(Error::MissingPipeline {
-            pipeline: plan.pipeline.raw(),
-        })?;
-    let md::PipelineDesc::Stream(stream) = description else {
-        return Err(Error::Windows(format!(
-            "Direct3D 12 pipeline {} is not a pipeline state stream for mesh capture",
-            plan.pipeline.raw()
-        )));
-    };
     let uav_slot = if mesh_pass {
         plan.mesh_instrumented.uav_slot
     } else {
@@ -5152,26 +5172,96 @@ fn prepare_mesh_shader_mirror(
             })?
             .uav_slot
     };
-    let extended_blob = d3d_trace::materialize_root_signature(&plan.root_blob, uav_slot)?;
-    let root =
-        capture
-            .root_signatures
-            .get(&plan.root_signature)
-            .ok_or(Error::MissingRootSignature {
-                root_signature: plan.root_signature.raw(),
-            })?;
-    let root_signature =
-        d3d_trace::create_root_signature_from_blob(&state.device, root.node_mask, &extended_blob)?;
-    let root_raw = Interface::as_raw(&root_signature);
-    let pipeline_state = build_mirror_stream_pipeline(
-        state,
-        stream,
-        mesh_pass.then_some(plan.mesh_bytecode.as_slice()),
-        (!mesh_pass)
-            .then_some(plan.task_bytecode.as_deref())
-            .flatten(),
-        root_raw,
-    )?;
+    let (root_parameter, root_signature, bindings) = match &plan.target {
+        crate::windows::mesh::MeshShaderTarget::Pipeline {
+            pipeline,
+            root_signature,
+            root_blob,
+            root_parameter,
+        } => {
+            let description = capture
+                .pipelines
+                .get(pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let md::PipelineDesc::Stream(stream) = description else {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 pipeline {} is not a pipeline state stream for mesh capture",
+                    pipeline.raw()
+                )));
+            };
+            let extended_blob = d3d_trace::materialize_root_signature(root_blob, uav_slot)?;
+            let root =
+                capture
+                    .root_signatures
+                    .get(root_signature)
+                    .ok_or(Error::MissingRootSignature {
+                        root_signature: root_signature.raw(),
+                    })?;
+            let root_signature = d3d_trace::create_root_signature_from_blob(
+                &state.device,
+                root.node_mask,
+                &extended_blob,
+            )?;
+            let root_raw = Interface::as_raw(&root_signature);
+            let pipeline_state = build_mirror_stream_pipeline(
+                state,
+                stream,
+                mesh_pass.then_some(plan.mesh_bytecode.as_slice()),
+                (!mesh_pass)
+                    .then_some(plan.task_bytecode.as_deref())
+                    .flatten(),
+                root_raw,
+            )?;
+            (
+                *root_parameter,
+                root_signature,
+                vec![MirrorBinding::Pipeline(pipeline_state)],
+            )
+        }
+        crate::windows::mesh::MeshShaderTarget::GenericProgram {
+            state_object,
+            program_name,
+            mesh,
+            task,
+        } => {
+            let pass = if mesh_pass {
+                mesh
+            } else {
+                task.as_ref().ok_or_else(|| {
+                    Error::Windows(
+                        "Direct3D 12 mesh capture amplification pass has no instrumented shader"
+                            .to_owned(),
+                    )
+                })?
+            };
+            let (bound, root_signature, keep_alive) = build_traced_state_object(
+                state,
+                capture,
+                *state_object,
+                &pass.patches,
+                &pass.root_blob,
+                pass.root_node_mask,
+            )?;
+            let traced_identifier = state_object_program_identifier(&bound, program_name)?;
+            let program_identifier: [u64; 4] = std::array::from_fn(|index| {
+                u64::from_le_bytes(
+                    traced_identifier[index * 8..(index + 1) * 8]
+                        .try_into()
+                        .expect("thirty-two byte program identifier"),
+                )
+            });
+            (
+                pass.root_parameter,
+                root_signature,
+                vec![MirrorBinding::GenericProgram {
+                    program_identifier,
+                    _keep_alive: keep_alive,
+                }],
+            )
+        }
+    };
     let size = buffer_bytes.max(1);
     let properties = resource::heap_properties(md::HeapType::Default);
     let desc = D3D12_RESOURCE_DESC {
@@ -5216,9 +5306,9 @@ fn prepare_mesh_shader_mirror(
     map_write(&upload, &vec![0u8; length])?;
     state.mesh = Some(MirrorState {
         event: plan.event,
-        root_parameter: plan.root_parameter,
+        root_parameter,
         root_signature,
-        pipelines: vec![pipeline_state],
+        bindings,
         buffer,
         upload,
         size,

@@ -31,6 +31,7 @@ pub enum ObjectKind {
     AccelerationStructure,
     Library,
     Function,
+    BinaryFunction,
     RenderPipeline,
     ComputePipeline,
     DepthStencilState,
@@ -126,6 +127,9 @@ pub struct Capturer {
     pub retained: Vec<RetainedObject>,
     pub stacks: BTreeMap<CallStack, u32>,
     pub argument_table_runtime: BTreeMap<ObjectId, ArgumentTableRuntime>,
+    pub render_pipeline_descs: BTreeMap<ObjectId, md::RenderPipelineDesc>,
+    pub compute_pipeline_descs: BTreeMap<ObjectId, md::ComputePipelineDesc>,
+    pub pipeline_linking_registered: BTreeSet<ObjectId>,
     pub mtl4_bindings: BTreeMap<usize, Mtl4EncoderBindings>,
     pub snapshot_queue: usize,
 }
@@ -183,6 +187,9 @@ impl Capturer {
             retained: Vec::new(),
             stacks: BTreeMap::new(),
             argument_table_runtime: BTreeMap::new(),
+            render_pipeline_descs: BTreeMap::new(),
+            compute_pipeline_descs: BTreeMap::new(),
+            pipeline_linking_registered: BTreeSet::new(),
             mtl4_bindings: BTreeMap::new(),
             snapshot_queue: 0,
         }))

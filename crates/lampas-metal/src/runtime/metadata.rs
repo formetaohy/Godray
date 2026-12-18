@@ -5,21 +5,23 @@ use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
-use objc2_foundation::{NSBundle, NSString, NSURL};
+use objc2_foundation::{NSArray, NSBundle, NSString, NSURL};
 use objc2_metal::{
     MTL4AccelerationStructureBoundingBoxGeometryDescriptor,
     MTL4AccelerationStructureGeometryDescriptor,
     MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTL4AccelerationStructureMotionTriangleGeometryDescriptor,
     MTL4AccelerationStructureTriangleGeometryDescriptor, MTL4ArgumentTableDescriptor,
-    MTL4BlendState, MTL4BufferRange, MTL4ComputePipelineDescriptor,
-    MTL4IndirectCommandBufferSupportState, MTL4IndirectInstanceAccelerationStructureDescriptor,
+    MTL4BinaryFunction, MTL4BinaryFunctionDescriptor, MTL4BlendState, MTL4BufferRange,
+    MTL4ComputePipelineDescriptor, MTL4IndirectCommandBufferSupportState,
+    MTL4IndirectInstanceAccelerationStructureDescriptor,
     MTL4InstanceAccelerationStructureDescriptor, MTL4LibraryDescriptor,
     MTL4LibraryFunctionDescriptor, MTL4MeshRenderPipelineDescriptor,
-    MTL4PrimitiveAccelerationStructureDescriptor, MTL4RenderPassDescriptor,
-    MTL4RenderPipelineDescriptor, MTL4TileRenderPipelineDescriptor,
-    MTLAccelerationStructureBoundingBoxGeometryDescriptor, MTLAccelerationStructureDescriptor,
-    MTLAccelerationStructureGeometryDescriptor,
+    MTL4PipelineStageDynamicLinkingDescriptor, MTL4PrimitiveAccelerationStructureDescriptor,
+    MTL4RenderPassDescriptor, MTL4RenderPipelineBinaryFunctionsDescriptor,
+    MTL4RenderPipelineDescriptor, MTL4RenderPipelineDynamicLinkingDescriptor,
+    MTL4TileRenderPipelineDescriptor, MTLAccelerationStructureBoundingBoxGeometryDescriptor,
+    MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
@@ -1330,6 +1332,35 @@ pub fn register_function(
     id
 }
 
+pub fn register_binary_function(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    binary: md::BinaryFunction,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::BinaryFunction) {
+        return id;
+    }
+    let id = capturer.register_object(raw, ObjectKind::BinaryFunction);
+    retain(capturer, pointer);
+    capturer.record(md::Record::BinaryFunction {
+        id,
+        binary: binary.clone(),
+    });
+    id
+}
+
+pub fn register_pipeline_linking(
+    capturer: &mut Capturer,
+    pipeline: ObjectId,
+    linking: md::PipelineLinkingDesc,
+) {
+    if !capturer.pipeline_linking_registered.insert(pipeline) {
+        return;
+    }
+    capturer.record(md::Record::PipelineLinking { pipeline, linking });
+}
+
 pub fn register_render_pipeline(
     capturer: &mut Capturer,
     pointer: *mut AnyObject,
@@ -1341,6 +1372,7 @@ pub fn register_render_pipeline(
     }
     let id = capturer.register_object(raw, ObjectKind::RenderPipeline);
     retain(capturer, pointer);
+    capturer.render_pipeline_descs.insert(id, desc.clone());
     capturer.record(md::Record::RenderPipeline { id, pipeline: desc });
     id
 }
@@ -1356,10 +1388,9 @@ pub fn register_compute_pipeline(
     }
     let id = capturer.register_object(raw, ObjectKind::ComputePipeline);
     retain(capturer, pointer);
-    capturer.record(md::Record::ComputePipeline {
-        id,
-        desc: md::ComputePipelineDesc { function },
-    });
+    let desc = md::ComputePipelineDesc { function };
+    capturer.compute_pipeline_descs.insert(id, desc);
+    capturer.record(md::Record::ComputePipeline { id, desc });
     id
 }
 
@@ -2011,6 +2042,220 @@ pub fn call_return_usize(pointer: *mut AnyObject, sel: Sel) -> Option<usize> {
     let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize =
         unsafe { std::mem::transmute(imp) };
     Some(unsafe { call(pointer, sel) })
+}
+
+fn call_return_bool(pointer: *mut AnyObject, sel: Sel) -> Option<bool> {
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    let method = object.class().instance_method(sel)?;
+    let imp = method.implementation();
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> bool =
+        unsafe { std::mem::transmute(imp) };
+    Some(unsafe { call(pointer, sel) })
+}
+
+fn selector_flag(pointer: *mut AnyObject, sel: Sel) -> bool {
+    call_return_bool(pointer, sel).unwrap_or(false)
+}
+
+pub fn mtl4_binary_function_desc(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::BinaryFunction, String> {
+    if pointer.is_null() {
+        return Err("MTL4 binary function descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(pointer as *const MTL4BinaryFunctionDescriptor) };
+    let function_ptr = raw_pointer(&*descriptor.functionDescriptor());
+    let function = mtl4_function_id(capturer, function_ptr)?;
+    Ok(md::BinaryFunction {
+        name: descriptor.name().to_string(),
+        function,
+        options: descriptor.options().0 as u64,
+    })
+}
+
+fn mtl4_binary_function_ids(
+    capturer: &Capturer,
+    array: &NSArray<ProtocolObject<dyn MTL4BinaryFunction>>,
+    what: &str,
+) -> Result<Vec<ObjectId>, String> {
+    let mut ids = Vec::with_capacity(array.count());
+    for index in 0..array.count() {
+        let object = array.objectAtIndex(index);
+        let pointer = raw_pointer(&*object);
+        let id = capturer
+            .lookup(pointer as usize, ObjectKind::BinaryFunction)
+            .ok_or_else(|| format!("Metal 4 {what} binary function was not captured"))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn mtl4_stage_linking_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+    what: &str,
+) -> Result<Option<md::StageLinkingDesc>, String> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    let descriptor = unsafe { &*(pointer as *const MTL4PipelineStageDynamicLinkingDescriptor) };
+    if descriptor.preloadedLibraries().count() != 0 {
+        return Err(format!(
+            "Metal 4 {what} preloaded dynamic libraries are not captured yet"
+        ));
+    }
+    let binary_functions = match descriptor.binaryLinkedFunctions() {
+        Some(array) => mtl4_binary_function_ids(capturer, &array, what)?,
+        None => Vec::new(),
+    };
+    let max_call_stack_depth = descriptor.maxCallStackDepth() as u64;
+    if binary_functions.is_empty() && max_call_stack_depth == 0 {
+        return Ok(None);
+    }
+    Ok(Some(md::StageLinkingDesc {
+        max_call_stack_depth,
+        binary_functions,
+    }))
+}
+
+pub fn mtl4_render_pipeline_linking_desc(
+    capturer: &Capturer,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+) -> Result<Option<md::PipelineLinkingDesc>, String> {
+    let (mut vertex, mut fragment, mut tile, mut object, mut mesh) = (None, None, None, None, None);
+    if !linking.is_null() {
+        let linking = unsafe { &*(linking as *const MTL4RenderPipelineDynamicLinkingDescriptor) };
+        vertex = mtl4_stage_linking_desc(
+            capturer,
+            raw_pointer(&*linking.vertexLinkingDescriptor()),
+            "render pipeline vertex",
+        )?;
+        fragment = mtl4_stage_linking_desc(
+            capturer,
+            raw_pointer(&*linking.fragmentLinkingDescriptor()),
+            "render pipeline fragment",
+        )?;
+        tile = mtl4_stage_linking_desc(
+            capturer,
+            raw_pointer(&*linking.tileLinkingDescriptor()),
+            "render pipeline tile",
+        )?;
+        object = mtl4_stage_linking_desc(
+            capturer,
+            raw_pointer(&*linking.objectLinkingDescriptor()),
+            "render pipeline object",
+        )?;
+        mesh = mtl4_stage_linking_desc(
+            capturer,
+            raw_pointer(&*linking.meshLinkingDescriptor()),
+            "render pipeline mesh",
+        )?;
+    }
+    let support_vertex_binary_linking = selector_flag(descriptor, sel!(supportVertexBinaryLinking));
+    let support_fragment_binary_linking =
+        selector_flag(descriptor, sel!(supportFragmentBinaryLinking));
+    let support_object_binary_linking = selector_flag(descriptor, sel!(supportObjectBinaryLinking));
+    let support_mesh_binary_linking = selector_flag(descriptor, sel!(supportMeshBinaryLinking));
+    let support_binary_linking = selector_flag(descriptor, sel!(supportBinaryLinking));
+    if linking.is_null()
+        && vertex.is_none()
+        && fragment.is_none()
+        && tile.is_none()
+        && object.is_none()
+        && mesh.is_none()
+        && !support_vertex_binary_linking
+        && !support_fragment_binary_linking
+        && !support_object_binary_linking
+        && !support_mesh_binary_linking
+        && !support_binary_linking
+    {
+        return Ok(None);
+    }
+    Ok(Some(md::PipelineLinkingDesc::DynamicRender {
+        vertex,
+        fragment,
+        tile,
+        object,
+        mesh,
+        support_vertex_binary_linking,
+        support_fragment_binary_linking,
+        support_object_binary_linking,
+        support_mesh_binary_linking,
+        support_binary_linking,
+    }))
+}
+
+pub fn mtl4_compute_pipeline_linking_desc(
+    capturer: &Capturer,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+) -> Result<Option<md::PipelineLinkingDesc>, String> {
+    let stage = if linking.is_null() {
+        None
+    } else {
+        mtl4_stage_linking_desc(capturer, linking, "compute pipeline")?
+    };
+    let support_binary_linking = selector_flag(descriptor, sel!(supportBinaryLinking));
+    if stage.is_none() && !support_binary_linking {
+        return Ok(None);
+    }
+    Ok(Some(md::PipelineLinkingDesc::DynamicCompute {
+        stage,
+        support_binary_linking,
+    }))
+}
+
+pub fn mtl4_render_pipeline_binary_functions_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<md::RenderBinaryAdditions, String> {
+    if pointer.is_null() {
+        return Err("Metal 4 render pipeline binary functions descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(pointer as *const MTL4RenderPipelineBinaryFunctionsDescriptor) };
+    let convert = |array: Option<Retained<NSArray<ProtocolObject<dyn MTL4BinaryFunction>>>>,
+                   what: &str|
+     -> Result<Vec<ObjectId>, String> {
+        match array {
+            Some(array) => mtl4_binary_function_ids(capturer, &array, what),
+            None => Ok(Vec::new()),
+        }
+    };
+    Ok(md::RenderBinaryAdditions {
+        vertex: convert(
+            descriptor.vertexAdditionalBinaryFunctions(),
+            "render pipeline vertex",
+        )?,
+        fragment: convert(
+            descriptor.fragmentAdditionalBinaryFunctions(),
+            "render pipeline fragment",
+        )?,
+        tile: convert(
+            descriptor.tileAdditionalBinaryFunctions(),
+            "render pipeline tile",
+        )?,
+        object: convert(
+            descriptor.objectAdditionalBinaryFunctions(),
+            "render pipeline object",
+        )?,
+        mesh: convert(
+            descriptor.meshAdditionalBinaryFunctions(),
+            "render pipeline mesh",
+        )?,
+    })
+}
+
+pub fn mtl4_compute_pipeline_binary_functions(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<Vec<ObjectId>, String> {
+    if pointer.is_null() {
+        return Err("Metal 4 compute pipeline binary functions array is null".to_owned());
+    }
+    let array = unsafe { &*(pointer as *const NSArray<ProtocolObject<dyn MTL4BinaryFunction>>) };
+    mtl4_binary_function_ids(capturer, array, "compute pipeline")
 }
 
 pub fn mtl4_function_id(

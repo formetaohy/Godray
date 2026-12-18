@@ -313,6 +313,32 @@ fn records() -> Vec<md::Record> {
                 name: "main_vertex".to_owned(),
             },
         },
+        md::Record::BinaryFunction {
+            id: id(20),
+            binary: md::BinaryFunction {
+                name: "linked".to_owned(),
+                function: id(4),
+                options: 2,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(5),
+            linking: md::PipelineLinkingDesc::DynamicRender {
+                vertex: Some(md::StageLinkingDesc {
+                    max_call_stack_depth: 3,
+                    binary_functions: vec![id(20)],
+                }),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_vertex_binary_linking: true,
+                support_fragment_binary_linking: false,
+                support_object_binary_linking: false,
+                support_mesh_binary_linking: false,
+                support_binary_linking: false,
+            },
+        },
         md::Record::RenderPipeline {
             id: id(5),
             pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
@@ -988,6 +1014,56 @@ fn metal_vertex_descriptor_tolerates_sparse_attributes() {
     let decoded = md::VertexDescriptorDesc::decode(&mut reader).unwrap();
     assert_eq!(decoded, descriptor);
     reader.finish().unwrap();
+}
+
+#[test]
+fn metal_pipeline_linking_variants_round_trip() {
+    let records = vec![
+        md::Record::BinaryFunction {
+            id: id(20),
+            binary: md::BinaryFunction {
+                name: "binary".to_owned(),
+                function: id(40),
+                options: 3,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(30),
+            linking: md::PipelineLinkingDesc::DynamicCompute {
+                stage: Some(md::StageLinkingDesc {
+                    max_call_stack_depth: 2,
+                    binary_functions: vec![id(20), id(21)],
+                }),
+                support_binary_linking: true,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(31),
+            linking: md::PipelineLinkingDesc::DerivedRender {
+                base: id(30),
+                vertex: vec![id(20)],
+                fragment: vec![id(21)],
+                tile: Vec::new(),
+                object: vec![id(22)],
+                mesh: vec![id(23)],
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(32),
+            linking: md::PipelineLinkingDesc::DerivedCompute {
+                base: id(33),
+                binary_functions: vec![id(20), id(21)],
+            },
+        },
+    ];
+    for record in records {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
 }
 
 #[test]

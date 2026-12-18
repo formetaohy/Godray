@@ -1285,12 +1285,33 @@ impl MeshShaderScan {
 }
 
 #[derive(Clone, Debug)]
+pub enum MeshShaderTarget {
+    Pipeline {
+        pipeline: ObjectId,
+        root_signature: ObjectId,
+        root_blob: Vec<u8>,
+        root_parameter: u32,
+    },
+    GenericProgram {
+        state_object: ObjectId,
+        program_name: String,
+        mesh: GenericProgramPass,
+        task: Option<GenericProgramPass>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct GenericProgramPass {
+    pub(super) root_parameter: u32,
+    pub(super) patches: std::collections::BTreeMap<ObjectId, d3d_trace::StateObjectPatch>,
+    pub(super) root_blob: Vec<u8>,
+    pub(super) root_node_mask: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct MeshShaderPlan {
     pub event: u32,
-    pub pipeline: ObjectId,
-    pub root_signature: ObjectId,
-    pub root_parameter: u32,
-    pub root_blob: Vec<u8>,
+    pub target: MeshShaderTarget,
     pub segments: Vec<[u32; 3]>,
     pub indirect: bool,
     pub has_task: bool,
@@ -1349,7 +1370,23 @@ pub fn plan_mesh_shader_capture(
         .ok()
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
-    let (pipeline, root_signature) = match d3d_trace::scan_binding(
+    struct GenericProgramSource {
+        state_object: ObjectId,
+        program_name: String,
+        mesh: (d3d_trace::StateObjectStageContext, Vec<u8>),
+        task: Option<(d3d_trace::StateObjectStageContext, Vec<u8>)>,
+    }
+    enum ProgramSource {
+        Pipeline {
+            pipeline: ObjectId,
+            root_signature: ObjectId,
+            serialized_root: Option<Vec<u8>>,
+            mesh_code: Vec<u8>,
+            task_code: Option<Vec<u8>>,
+        },
+        GenericProgram(Box<GenericProgramSource>),
+    }
+    let source = match d3d_trace::scan_binding(
         capture,
         &commands,
         index,
@@ -1358,60 +1395,136 @@ pub fn plan_mesh_shader_capture(
         ShaderBinding::Pipeline {
             pipeline,
             root_signature,
-        } => (pipeline, root_signature),
-        ShaderBinding::GenericProgram { .. } => {
-            return Err(windows_error(
-                "Direct3D 12 mesh capture does not support generic programs; capture a pipeline-state DispatchMesh",
-            ));
+        } => {
+            let description = capture
+                .pipelines
+                .get(&pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let md::PipelineDesc::Stream(stream) = description else {
+                return Err(windows_error(format!(
+                    "Direct3D 12 mesh capture of event {event} requires a pipeline state stream with a mesh shader"
+                )));
+            };
+            let mesh_code = stream_shader(stream, true).ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 12 pipeline {} has no mesh shader for mesh capture",
+                    pipeline.raw()
+                ))
+            })?;
+            if !lampas_shader::dxil::is_dxil_container(mesh_code) {
+                return Err(windows_error(format!(
+                    "Direct3D 12 pipeline {} mesh shader is not a DXIL container and cannot be instrumented",
+                    pipeline.raw()
+                )));
+            }
+            let task_code = stream_shader(stream, false);
+            if let Some(code) = task_code
+                && !lampas_shader::dxil::is_dxil_container(code)
+            {
+                return Err(windows_error(format!(
+                    "Direct3D 12 pipeline {} amplification shader is not a DXIL container and cannot be instrumented",
+                    pipeline.raw()
+                )));
+            }
+            let serialized_root = stream.subobjects.iter().position(|subobject| {
+                matches!(subobject, md::PipelineSubobject::SerializedRootSignature(_))
+            });
+            let serialized_root = match serialized_root {
+                Some(index) => match &stream.subobjects[index] {
+                    md::PipelineSubobject::SerializedRootSignature(blob) => Some(blob.clone()),
+                    _ => unreachable!("serialized root signature index"),
+                },
+                None => None,
+            };
+            ProgramSource::Pipeline {
+                pipeline,
+                root_signature,
+                serialized_root,
+                mesh_code: mesh_code.to_vec(),
+                task_code: task_code.map(<[u8]>::to_vec),
+            }
+        }
+        ShaderBinding::GenericProgram {
+            state_object,
+            program_name,
+            ..
+        } => {
+            let object =
+                capture
+                    .state_objects
+                    .get(&state_object)
+                    .ok_or(Error::MissingStateObject {
+                        state_object: state_object.raw(),
+                    })?;
+            if object.desc.object_type != 4 {
+                return Err(windows_error(format!(
+                    "Direct3D 12 generic program {program_name:?} requires an executable state object, got state object {}",
+                    state_object.raw()
+                )));
+            }
+            let mesh_candidate = d3d_trace::find_generic_program_export(
+                capture,
+                state_object,
+                &program_name,
+                lampas_shader::trace::TraceStage::Mesh,
+            )?
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 12 generic program {program_name:?} has no mesh shader export"
+                ))
+            })?;
+            let mesh_context = d3d_trace::prepare_state_object_context(
+                capture,
+                state_object,
+                mesh_candidate,
+                "mesh capture",
+            )?;
+            let task_candidate = d3d_trace::find_generic_program_export(
+                capture,
+                state_object,
+                &program_name,
+                lampas_shader::trace::TraceStage::Task,
+            )?;
+            let task_context = match task_candidate {
+                Some(candidate) => Some(d3d_trace::prepare_state_object_context(
+                    capture,
+                    state_object,
+                    candidate,
+                    "mesh capture",
+                )?),
+                None => None,
+            };
+            let mesh_code = mesh_context.library.clone();
+            if !lampas_shader::dxil::is_dxil_container(&mesh_code) {
+                return Err(windows_error(format!(
+                    "Direct3D 12 generic program {program_name:?} mesh shader is not a DXIL container and cannot be instrumented"
+                )));
+            }
+            let task = match task_context {
+                Some(context) => {
+                    if !lampas_shader::dxil::is_dxil_container(&context.library) {
+                        return Err(windows_error(format!(
+                            "Direct3D 12 generic program {program_name:?} amplification shader is not a DXIL container and cannot be instrumented"
+                        )));
+                    }
+                    let code = context.library.clone();
+                    Some((context, code))
+                }
+                None => None,
+            };
+            ProgramSource::GenericProgram(Box::new(GenericProgramSource {
+                state_object,
+                program_name,
+                mesh: (mesh_context, mesh_code),
+                task,
+            }))
         }
     };
-    let description = capture
-        .pipelines
-        .get(&pipeline)
-        .ok_or(Error::MissingPipeline {
-            pipeline: pipeline.raw(),
-        })?;
-    let md::PipelineDesc::Stream(stream) = description else {
-        return Err(windows_error(format!(
-            "Direct3D 12 mesh capture of event {event} requires a pipeline state stream with a mesh shader"
-        )));
-    };
-    let mesh_code = stream_shader(stream, true).ok_or_else(|| {
-        windows_error(format!(
-            "Direct3D 12 pipeline {} has no mesh shader for mesh capture",
-            pipeline.raw()
-        ))
-    })?;
-    if !lampas_shader::dxil::is_dxil_container(mesh_code) {
-        return Err(windows_error(format!(
-            "Direct3D 12 pipeline {} mesh shader is not a DXIL container and cannot be instrumented",
-            pipeline.raw()
-        )));
-    }
-    let task_code = stream_shader(stream, false);
-    let has_task = task_code.is_some();
-    let root = capture
-        .root_signatures
-        .get(&root_signature)
-        .ok_or(Error::MissingRootSignature {
-            root_signature: root_signature.raw(),
-        })?;
-    if root.library.is_some() {
-        return Err(windows_error(format!(
-            "Direct3D 12 root signature {} is created from a library and cannot be extended for mesh capture",
-            root_signature.raw()
-        )));
-    }
-    let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
-    let serialized_root = stream.subobjects.iter().position(|subobject| {
-        matches!(subobject, md::PipelineSubobject::SerializedRootSignature(_))
-    });
-    let root_blob = match serialized_root {
-        Some(index) => match &stream.subobjects[index] {
-            md::PipelineSubobject::SerializedRootSignature(blob) => blob.clone(),
-            _ => unreachable!("serialized root signature index"),
-        },
-        None => root.blob.clone(),
+    let has_task = match &source {
+        ProgramSource::Pipeline { task_code, .. } => task_code.is_some(),
+        ProgramSource::GenericProgram(source) => source.task.is_some(),
     };
     let first = segments[0];
     let addressing = if has_task || scan.indirect() {
@@ -1419,28 +1532,70 @@ pub fn plan_mesh_shader_capture(
     } else {
         lampas_shader::dxil::msout::MeshAddressing::Linear { dims: first }
     };
-    let mesh_ir = super::dxc::disassemble_ir(mesh_code).map_err(windows_error)?;
-    let mesh_instrumented = lampas_shader::dxil::msout::instrument_mesh(
-        &mesh_ir, addressing, occupied,
-    )
-    .map_err(|error| {
-        windows_error(format!(
-            "Direct3D 12 mesh shader capture instrumentation: {error}"
-        ))
-    })?;
-    let mesh_bytecode =
-        super::dxc::assemble_container(&mesh_instrumented.ir).map_err(windows_error)?;
-    let (task_instrumented, task_bytecode) = match task_code {
-        Some(code) => {
-            if !lampas_shader::dxil::is_dxil_container(code) {
+    let (mesh_code, mesh_occupied) = match &source {
+        ProgramSource::Pipeline {
+            root_signature,
+            mesh_code,
+            ..
+        } => {
+            let root =
+                capture
+                    .root_signatures
+                    .get(root_signature)
+                    .ok_or(Error::MissingRootSignature {
+                        root_signature: root_signature.raw(),
+                    })?;
+            if root.library.is_some() {
                 return Err(windows_error(format!(
-                    "Direct3D 12 pipeline {} amplification shader is not a DXIL container and cannot be instrumented",
-                    pipeline.raw()
+                    "Direct3D 12 root signature {} is created from a library and cannot be extended for mesh capture",
+                    root_signature.raw()
                 )));
             }
+            let (_, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
+            (mesh_code.as_slice(), occupied)
+        }
+        ProgramSource::GenericProgram(source) => {
+            (source.mesh.1.as_slice(), source.mesh.0.occupied_uav_slots)
+        }
+    };
+    let mesh_ir = super::dxc::disassemble_ir(mesh_code).map_err(windows_error)?;
+    let mesh_instrumented =
+        lampas_shader::dxil::msout::instrument_mesh(&mesh_ir, addressing, mesh_occupied).map_err(
+            |error| {
+                windows_error(format!(
+                    "Direct3D 12 mesh shader capture instrumentation: {error}"
+                ))
+            },
+        )?;
+    let mesh_bytecode =
+        super::dxc::assemble_container(&mesh_instrumented.ir).map_err(windows_error)?;
+    let task_code = match &source {
+        ProgramSource::Pipeline { task_code, .. } => task_code.as_deref(),
+        ProgramSource::GenericProgram(source) => {
+            source.task.as_ref().map(|(_, code)| code.as_slice())
+        }
+    };
+    let task_occupied =
+        match &source {
+            ProgramSource::Pipeline { root_signature, .. } => {
+                let root = capture.root_signatures.get(root_signature).ok_or(
+                    Error::MissingRootSignature {
+                        root_signature: root_signature.raw(),
+                    },
+                )?;
+                let (_, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
+                occupied
+            }
+            ProgramSource::GenericProgram(source) => source
+                .task
+                .as_ref()
+                .map_or(0, |(context, _)| context.occupied_uav_slots),
+        };
+    let (task_instrumented, task_bytecode) = match task_code {
+        Some(code) => {
             let task_ir = super::dxc::disassemble_ir(code).map_err(windows_error)?;
             let instrumented =
-                lampas_shader::dxil::msout::instrument_task(&task_ir, addressing, occupied)
+                lampas_shader::dxil::msout::instrument_task(&task_ir, addressing, task_occupied)
                     .map_err(|error| {
                         windows_error(format!(
                             "Direct3D 12 amplification shader capture instrumentation: {error}"
@@ -1451,6 +1606,73 @@ pub fn plan_mesh_shader_capture(
             (Some(instrumented), Some(bytecode))
         }
         None => (None, None),
+    };
+    let target = match source {
+        ProgramSource::Pipeline {
+            pipeline,
+            root_signature,
+            serialized_root,
+            ..
+        } => {
+            let root = capture.root_signatures.get(&root_signature).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature.raw(),
+                },
+            )?;
+            let (root_parameter, _) = d3d_trace::inspect_root_signature(&root.blob)?;
+            let root_blob = serialized_root.unwrap_or_else(|| root.blob.clone());
+            MeshShaderTarget::Pipeline {
+                pipeline,
+                root_signature,
+                root_blob,
+                root_parameter,
+            }
+        }
+        ProgramSource::GenericProgram(source) => {
+            let GenericProgramSource {
+                state_object,
+                program_name,
+                mesh: (mesh_context, _),
+                task,
+            } = *source;
+            let mesh_patches = d3d_trace::finalize_state_object_patches(
+                &mesh_context,
+                mesh_bytecode.clone(),
+                mesh_instrumented.uav_slot,
+            )?;
+            let task_patches = match (task, &task_instrumented, &task_bytecode) {
+                (Some((task_context, _)), Some(task_instrumented), Some(task_bytecode)) => {
+                    Some(d3d_trace::finalize_state_object_patches(
+                        &task_context,
+                        task_bytecode.clone(),
+                        task_instrumented.uav_slot,
+                    )?)
+                }
+                (Some(_), _, _) => {
+                    return Err(windows_error(
+                        "Direct3D 12 generic program amplification shader was not instrumented"
+                            .to_owned(),
+                    ));
+                }
+                (None, _, _) => None,
+            };
+            MeshShaderTarget::GenericProgram {
+                state_object,
+                program_name,
+                mesh: GenericProgramPass {
+                    root_parameter: mesh_patches.root_parameter,
+                    patches: mesh_patches.patches,
+                    root_blob: mesh_patches.root_blob,
+                    root_node_mask: mesh_patches.root_node_mask,
+                },
+                task: task_patches.map(|patches| GenericProgramPass {
+                    root_parameter: patches.root_parameter,
+                    patches: patches.patches,
+                    root_blob: patches.root_blob,
+                    root_node_mask: patches.root_node_mask,
+                }),
+            }
+        }
     };
     let task_slots = meshlets;
     let task_buffer_bytes = task_slots
@@ -1464,10 +1686,7 @@ pub fn plan_mesh_shader_capture(
         .ok_or_else(|| windows_error("Direct3D 12 amplification mirror size overflow"))?;
     Ok(MeshShaderPlan {
         event,
-        pipeline,
-        root_signature,
-        root_parameter,
-        root_blob,
+        target,
         segments: segments.to_vec(),
         indirect: scan.indirect(),
         has_task,

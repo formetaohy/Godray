@@ -305,3 +305,27 @@ impl Function {
         })
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryFunction {
+    pub name: String,
+    pub function: ObjectId,
+    pub options: u64,
+}
+
+impl BinaryFunction {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.name)?;
+        writer.u32(self.function.raw());
+        writer.u64(self.options);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            name: reader.string()?,
+            function: ObjectId::from_raw(reader.u32()?),
+            options: reader.u64()?,
+        })
+    }
+}

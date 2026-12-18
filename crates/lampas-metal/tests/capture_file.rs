@@ -309,6 +309,134 @@ fn metal_capture_file_round_trips_and_validates() {
     assert!(error.to_string().contains("frame 9"), "{error}");
 }
 
+fn binary_linking_records() -> Vec<md::Record> {
+    let mut records = records();
+    records.extend([
+        md::Record::BinaryFunction {
+            id: id(20),
+            binary: md::BinaryFunction {
+                name: "linked".to_owned(),
+                function: id(4),
+                options: 2,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(5),
+            linking: md::PipelineLinkingDesc::DynamicRender {
+                vertex: Some(md::StageLinkingDesc {
+                    max_call_stack_depth: 4,
+                    binary_functions: vec![id(20)],
+                }),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_vertex_binary_linking: true,
+                support_fragment_binary_linking: false,
+                support_object_binary_linking: false,
+                support_mesh_binary_linking: false,
+                support_binary_linking: false,
+            },
+        },
+        md::Record::ComputePipeline {
+            id: id(22),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::ComputePipeline {
+            id: id(21),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(21),
+            linking: md::PipelineLinkingDesc::DerivedCompute {
+                base: id(22),
+                binary_functions: vec![id(20)],
+            },
+        },
+    ]);
+    records
+}
+
+#[test]
+fn metal_capture_validates_binary_functions_and_pipeline_linking() {
+    let dir = TempDir::new("binary-functions");
+    let path = dir.path().join("capture.lcap");
+    file::write(&path, &binary_linking_records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(
+        capture.binary_functions[&id(20)],
+        md::BinaryFunction {
+            name: "linked".to_owned(),
+            function: id(4),
+            options: 2,
+        }
+    );
+    assert!(matches!(
+        capture.pipeline_linking[&id(5)],
+        md::PipelineLinkingDesc::DynamicRender { .. }
+    ));
+    assert!(matches!(
+        capture.pipeline_linking[&id(21)],
+        md::PipelineLinkingDesc::DerivedCompute { base, .. } if base == id(22)
+    ));
+    let summary = file::summary(&capture);
+    assert!(summary.contains("binaryFunctions 1"), "{summary}");
+    let validation = file::validate_text(&capture);
+    assert!(validation.contains("binaryFunctions 1"), "{validation}");
+    assert!(validation.contains("valid "), "{validation}");
+
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+
+    let mut missing_function = binary_linking_records();
+    for record in &mut missing_function {
+        if let md::Record::BinaryFunction { binary, .. } = record {
+            binary.function = id(99);
+        }
+    }
+    let error = write_and_load("missing-function.lcap", missing_function);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut missing_binary = binary_linking_records();
+    for record in &mut missing_binary {
+        if let md::Record::PipelineLinking {
+            linking: md::PipelineLinkingDesc::DynamicRender { vertex, .. },
+            ..
+        } = record
+            && let Some(stage) = vertex
+        {
+            stage.binary_functions = vec![id(99)];
+        }
+    }
+    let error = write_and_load("missing-binary.lcap", missing_binary);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut missing_base = binary_linking_records();
+    for record in &mut missing_base {
+        if let md::Record::PipelineLinking {
+            linking: md::PipelineLinkingDesc::DerivedCompute { base, .. },
+            ..
+        } = record
+        {
+            *base = id(99);
+        }
+    }
+    let error = write_and_load("missing-base.lcap", missing_base);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+}
+
 #[test]
 fn metal_capture_layout_reports_subresources() {
     let slices = layout::texture_layout(&texture_desc()).unwrap();

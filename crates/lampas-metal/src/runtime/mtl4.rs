@@ -665,12 +665,180 @@ unsafe extern "C-unwind" fn replacement_argument_sampler(
     });
 }
 
+fn install_pipeline_state(pipeline: *mut AnyObject) {
+    let _ = hook::install_optional(
+        pipeline,
+        "newRenderPipelineStateWithBinaryFunctions:error:",
+        sel!(newRenderPipelineStateWithBinaryFunctions:error:),
+        replacement_render_pipeline_binary_functions as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        pipeline,
+        "newComputePipelineStateWithBinaryFunctions:error:",
+        sel!(newComputePipelineStateWithBinaryFunctions:error:),
+        replacement_compute_pipeline_binary_functions as *const () as usize,
+    );
+}
+
+fn register_render_pipeline_capture(
+    capturer: &mut Capturer,
+    result: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+) -> Result<(), String> {
+    let desc = metadata::mtl4_render_pipeline_desc(capturer, descriptor)?;
+    let id = metadata::register_render_pipeline(capturer, result, desc);
+    match metadata::mtl4_render_pipeline_linking_desc(capturer, descriptor, linking) {
+        Ok(Some(linking)) => metadata::register_pipeline_linking(capturer, id, linking),
+        Ok(None) => {}
+        Err(message) => capturer.note_blocker(format!(
+            "Metal 4 render pipeline linking is not captured: {message}"
+        )),
+    }
+    install_pipeline_state(result);
+    Ok(())
+}
+
+fn register_compute_pipeline_capture(
+    capturer: &mut Capturer,
+    result: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    linking: *mut AnyObject,
+) -> Result<(), String> {
+    let function = metadata::mtl4_compute_pipeline_function(capturer, descriptor)?;
+    let id = metadata::register_compute_pipeline(capturer, result, function);
+    match metadata::mtl4_compute_pipeline_linking_desc(capturer, descriptor, linking) {
+        Ok(Some(linking)) => metadata::register_pipeline_linking(capturer, id, linking),
+        Ok(None) => {}
+        Err(message) => capturer.note_blocker(format!(
+            "Metal 4 compute pipeline linking is not captured: {message}"
+        )),
+    }
+    install_pipeline_state(result);
+    Ok(())
+}
+
+unsafe extern "C-unwind" fn replacement_render_pipeline_binary_functions(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newRenderPipelineStateWithBinaryFunctions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(base) = capturer.lookup(this as usize, ObjectKind::RenderPipeline) else {
+                capturer
+                    .note_blocker("Metal 4 derived render pipeline base pipeline was not captured");
+                return;
+            };
+            let Some(desc) = capturer.render_pipeline_descs.get(&base).cloned() else {
+                capturer.note_blocker(
+                    "Metal 4 derived render pipeline base pipeline has no captured descriptor",
+                );
+                return;
+            };
+            match metadata::mtl4_render_pipeline_binary_functions_desc(capturer, descriptor) {
+                Ok(additions) => {
+                    let id = metadata::register_render_pipeline(capturer, result, desc);
+                    metadata::register_pipeline_linking(
+                        capturer,
+                        id,
+                        md::PipelineLinkingDesc::DerivedRender {
+                            base,
+                            vertex: additions.vertex,
+                            fragment: additions.fragment,
+                            tile: additions.tile,
+                            object: additions.object,
+                            mesh: additions.mesh,
+                        },
+                    );
+                    install_pipeline_state(result);
+                }
+                Err(message) => capturer.note_blocker(format!(
+                    "Metal 4 derived render pipeline is not captured: {message}"
+                )),
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compute_pipeline_binary_functions(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newComputePipelineStateWithBinaryFunctions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let Some(base) = capturer.lookup(this as usize, ObjectKind::ComputePipeline) else {
+                capturer.note_blocker(
+                    "Metal 4 derived compute pipeline base pipeline was not captured",
+                );
+                return;
+            };
+            let Some(desc) = capturer.compute_pipeline_descs.get(&base).cloned() else {
+                capturer.note_blocker(
+                    "Metal 4 derived compute pipeline base pipeline has no captured descriptor",
+                );
+                return;
+            };
+            match metadata::mtl4_compute_pipeline_binary_functions(capturer, descriptor) {
+                Ok(binary_functions) => {
+                    let id = metadata::register_compute_pipeline(capturer, result, desc.function);
+                    metadata::register_pipeline_linking(
+                        capturer,
+                        id,
+                        md::PipelineLinkingDesc::DerivedCompute {
+                            base,
+                            binary_functions,
+                        },
+                    );
+                    install_pipeline_state(result);
+                }
+                Err(message) => capturer.note_blocker(format!(
+                    "Metal 4 derived compute pipeline is not captured: {message}"
+                )),
+            }
+        });
+    }
+    result
+}
+
 fn install_compiler(compiler: *mut AnyObject) {
     let _ = hook::install_optional(
         compiler,
         "newLibraryWithDescriptor:error:",
         sel!(newLibraryWithDescriptor:error:),
         replacement_compiler_library as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newBinaryFunctionWithDescriptor:compilerTaskOptions:error:",
+        sel!(newBinaryFunctionWithDescriptor:compilerTaskOptions:error:),
+        replacement_compiler_binary_function as *const () as usize,
     );
     let _ = hook::install_optional(
         compiler,
@@ -720,6 +888,71 @@ fn install_compiler(compiler: *mut AnyObject) {
         sel!(newComputePipelineStateWithDescriptor:compilerTaskOptions:completionHandler:),
         replacement_compiler_compute_pipeline_async as *const () as usize,
     );
+    let _ = hook::install_optional(
+        compiler,
+        "newBinaryFunctionWithDescriptor:compilerTaskOptions:completionHandler:",
+        sel!(newBinaryFunctionWithDescriptor:compilerTaskOptions:completionHandler:),
+        replacement_compiler_binary_function_async as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_binary_function(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    task_options: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newBinaryFunctionWithDescriptor:compilerTaskOptions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, task_options, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::mtl4_binary_function_desc(capturer, descriptor) {
+                Ok(binary) => {
+                    metadata::register_binary_function(capturer, result, binary);
+                }
+                Err(message) => capturer.note_blocker(format!(
+                    "Metal 4 binary function is not captured: {message}"
+                )),
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_binary_function_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    task_options: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newBinaryFunctionWithDescriptor:compilerTaskOptions:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    state::observe(|capturer| {
+        capturer
+            .note_blocker("Metal 4 asynchronous binary function compilation is not captured yet");
+    });
+    unsafe { call(this, sel, descriptor, task_options, completion) }
 }
 
 unsafe extern "C-unwind" fn replacement_compiler_library(
@@ -777,15 +1010,12 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline(
     let result = unsafe { call(this, sel, descriptor, task_options, error) };
     if !result.is_null() {
         state::observe(|capturer| {
-            match metadata::mtl4_render_pipeline_desc(capturer, descriptor) {
-                Ok(desc) => {
-                    metadata::register_render_pipeline(capturer, result, desc);
-                }
-                Err(message) => {
-                    capturer.note_blocker(format!(
-                        "Metal 4 render pipeline is not captured: {message}"
-                    ));
-                }
+            if let Err(message) =
+                register_render_pipeline_capture(capturer, result, descriptor, std::ptr::null_mut())
+            {
+                capturer.note_blocker(format!(
+                    "Metal 4 render pipeline is not captured: {message}"
+                ));
             }
         });
     }
@@ -815,20 +1045,12 @@ unsafe extern "C-unwind" fn replacement_compiler_render_pipeline_linking(
     let result = unsafe { call(this, sel, descriptor, linking, task_options, error) };
     if !result.is_null() {
         state::observe(|capturer| {
-            if !linking.is_null() {
-                capturer.note_blocker(
-                    "Metal 4 render pipeline dynamic linking descriptors are not captured yet",
-                );
-            }
-            match metadata::mtl4_render_pipeline_desc(capturer, descriptor) {
-                Ok(desc) => {
-                    metadata::register_render_pipeline(capturer, result, desc);
-                }
-                Err(message) => {
-                    capturer.note_blocker(format!(
-                        "Metal 4 render pipeline is not captured: {message}"
-                    ));
-                }
+            if let Err(message) =
+                register_render_pipeline_capture(capturer, result, descriptor, linking)
+            {
+                capturer.note_blocker(format!(
+                    "Metal 4 render pipeline is not captured: {message}"
+                ));
             }
         });
     }
@@ -856,15 +1078,15 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline(
     let result = unsafe { call(this, sel, descriptor, task_options, error) };
     if !result.is_null() {
         state::observe(|capturer| {
-            match metadata::mtl4_compute_pipeline_function(capturer, descriptor) {
-                Ok(function) => {
-                    metadata::register_compute_pipeline(capturer, result, function);
-                }
-                Err(message) => {
-                    capturer.note_blocker(format!(
-                        "Metal 4 compute pipeline is not captured: {message}"
-                    ));
-                }
+            if let Err(message) = register_compute_pipeline_capture(
+                capturer,
+                result,
+                descriptor,
+                std::ptr::null_mut(),
+            ) {
+                capturer.note_blocker(format!(
+                    "Metal 4 compute pipeline is not captured: {message}"
+                ));
             }
         });
     }
@@ -894,20 +1116,12 @@ unsafe extern "C-unwind" fn replacement_compiler_compute_pipeline_linking(
     let result = unsafe { call(this, sel, descriptor, linking, task_options, error) };
     if !result.is_null() {
         state::observe(|capturer| {
-            if !linking.is_null() {
-                capturer.note_blocker(
-                    "Metal 4 compute pipeline dynamic linking descriptors are not captured yet",
-                );
-            }
-            match metadata::mtl4_compute_pipeline_function(capturer, descriptor) {
-                Ok(function) => {
-                    metadata::register_compute_pipeline(capturer, result, function);
-                }
-                Err(message) => {
-                    capturer.note_blocker(format!(
-                        "Metal 4 compute pipeline is not captured: {message}"
-                    ));
-                }
+            if let Err(message) =
+                register_compute_pipeline_capture(capturer, result, descriptor, linking)
+            {
+                capturer.note_blocker(format!(
+                    "Metal 4 compute pipeline is not captured: {message}"
+                ));
             }
         });
     }
@@ -935,15 +1149,12 @@ unsafe extern "C-unwind" fn replacement_compiler_specialized_pipeline(
     let result = unsafe { call(this, sel, descriptor, pipeline, error) };
     if !result.is_null() {
         state::observe(|capturer| {
-            match metadata::mtl4_render_pipeline_desc(capturer, descriptor) {
-                Ok(desc) => {
-                    metadata::register_render_pipeline(capturer, result, desc);
-                }
-                Err(message) => {
-                    capturer.note_blocker(format!(
-                        "Metal 4 specialized render pipeline is not captured: {message}"
-                    ));
-                }
+            if let Err(message) =
+                register_render_pipeline_capture(capturer, result, descriptor, std::ptr::null_mut())
+            {
+                capturer.note_blocker(format!(
+                    "Metal 4 specialized render pipeline is not captured: {message}"
+                ));
             }
         });
     }
@@ -1159,6 +1370,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_commit_options(
 
 type FinishFrame = (u32, usize, Vec<(ObjectId, md::ResourceKind, usize)>);
 type FeedbackState = Arc<(Mutex<Option<Result<(f64, f64), String>>>, Condvar)>;
+type CommitFeedbackBlock = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTL4CommitFeedback>>)>;
 
 struct CommitPlan {
     frame: u32,
@@ -1293,9 +1505,7 @@ fn mtl4_commit(
             }
         }
     }
-    let mut feedback_block: Option<
-        RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTL4CommitFeedback>>)>,
-    > = None;
+    let mut feedback_block: Option<CommitFeedbackBlock> = None;
     let mut feedback_state: Option<FeedbackState> = None;
     let mut created_options: Option<Retained<MTL4CommitOptions>> = None;
     if plan.is_some() {

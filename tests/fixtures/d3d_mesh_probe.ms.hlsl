@@ -1,3 +1,7 @@
+#ifndef MESH_ENTRY
+#define MESH_ENTRY main
+#endif
+
 struct VertexOut {
     float4 position : SV_Position;
     float4 color : COLOR0;
@@ -13,7 +17,7 @@ struct MeshPayload {
 
 [outputtopology("triangle")]
 [numthreads(3, 1, 1)]
-void main(
+void MESH_ENTRY(
     uint gtid : SV_GroupIndex,
     uint3 gid : SV_GroupID,
 #ifdef WITH_PAYLOAD

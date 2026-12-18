@@ -2425,6 +2425,14 @@ fn write_mtl4_capture(path: &Path) {
                 name: "main".to_owned(),
             },
         },
+        md::Record::BinaryFunction {
+            id: id(7),
+            binary: md::BinaryFunction {
+                name: "linked".to_owned(),
+                function: id(4),
+                options: 2,
+            },
+        },
         md::Record::RenderPipeline {
             id: id(5),
             pipeline: md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
@@ -2455,6 +2463,24 @@ fn write_mtl4_capture(path: &Path) {
         md::Record::ComputePipeline {
             id: id(6),
             desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(5),
+            linking: md::PipelineLinkingDesc::DynamicRender {
+                vertex: Some(md::StageLinkingDesc {
+                    max_call_stack_depth: 4,
+                    binary_functions: vec![id(7)],
+                }),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_vertex_binary_linking: true,
+                support_fragment_binary_linking: false,
+                support_object_binary_linking: false,
+                support_mesh_binary_linking: false,
+                support_binary_linking: false,
+            },
         },
         md::Record::ArgumentTable {
             id: id(10),
@@ -2583,6 +2609,14 @@ fn metal4_argument_table_capture_reports_state_and_validation() {
         "{}",
         summary.text
     );
+    assert!(
+        summary.text.contains("binaryFunctions 1"),
+        "{}",
+        summary.text
+    );
+    let shaders = run_command(format!("shaders {quoted_capture}"));
+    assert_eq!(shaders.code, 0, "{}", shaders.text);
+    assert!(shaders.text.contains("4:main"), "{}", shaders.text);
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
     assert!(
