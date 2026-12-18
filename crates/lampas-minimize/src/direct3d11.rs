@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lampas_core::{GraphicsApi, ObjectId};
@@ -103,9 +103,9 @@ fn filter_commands(
     commands: Vec<md::Command>,
     selection: &Selection,
     positions: &[usize],
-) -> Vec<md::Command> {
+) -> (Vec<md::Command>, BTreeMap<u32, u32>) {
     if !selection.roots.contains(&0) {
-        return Vec::new();
+        return (Vec::new(), BTreeMap::new());
     }
     let deletable: BTreeSet<usize> = positions.iter().copied().collect();
     let kept: BTreeSet<usize> = positions
@@ -114,13 +114,15 @@ fn filter_commands(
         .filter(|(ordinal, _)| selection.actions.contains(&(0, *ordinal as u32)))
         .map(|(_, position)| *position)
         .collect();
-    commands
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, command)| {
-            (!deletable.contains(&index) || kept.contains(&index)).then_some(command)
-        })
-        .collect()
+    let mut result = Vec::new();
+    let mut events = BTreeMap::new();
+    for (index, command) in commands.into_iter().enumerate() {
+        if !deletable.contains(&index) || kept.contains(&index) {
+            result.push(command);
+            events.insert(index as u32 + 1, result.len() as u32);
+        }
+    }
+    (result, events)
 }
 
 impl Plan for Direct3D11Plan {
@@ -194,6 +196,7 @@ impl Plan for Direct3D11Plan {
         }
         let original = source.file_len;
         let mut spools = Spools::new(output);
+        let mut event_map = BTreeMap::new();
         transform_section(
             &mut source,
             SectionKind::Objects,
@@ -245,7 +248,9 @@ impl Plan for Direct3D11Plan {
                 let record = md::Record::decode(id, &payload)?;
                 match record {
                     md::Record::Commands { frame, commands } if frame == self.frame => {
-                        let commands = filter_commands(commands, selection, &self.action_positions);
+                        let (commands, map) =
+                            filter_commands(commands, selection, &self.action_positions);
+                        event_map = map;
                         let record = md::Record::Commands { frame, commands };
                         let payload = record.encode()?;
                         Ok(Some((record.chunk_id(), record.category(), payload)))
@@ -267,15 +272,21 @@ impl Plan for Direct3D11Plan {
             SectionKind::Frames,
             &mut spools.frames,
             |id, payload| {
-                let record = md::Record::decode(id, &payload)?;
-                match &record {
+                let mut record = md::Record::decode(id, &payload)?;
+                match &mut record {
                     md::Record::FrameBegin(frame) | md::Record::FrameEnd(frame)
                         if *frame != self.frame =>
                     {
                         return Ok(None);
                     }
-                    md::Record::QueryResult { frame, .. } if *frame != self.frame => {
+                    md::Record::QueryResult { frame, result } if *frame != self.frame => {
                         return Ok(None);
+                    }
+                    md::Record::QueryResult { frame, result } if *frame == self.frame => {
+                        let Some(event) = event_map.get(&result.event) else {
+                            return Ok(None);
+                        };
+                        result.event = *event;
                     }
                     _ => {}
                 }

@@ -22,7 +22,7 @@ pub struct Resource {
 pub struct Frame {
     pub commands: Vec<md::Command>,
     pub present: Option<Present>,
-    pub query_results: BTreeMap<ObjectId, md::QueryResult>,
+    pub query_results: Vec<md::QueryResult>,
     pub event_stacks: BTreeMap<u32, u32>,
     pub begun: bool,
     pub ended: bool,
@@ -210,13 +210,12 @@ impl Capture {
                             id: result.query.raw(),
                         });
                     }
-                    let entry = capture.frames.entry(frame).or_default();
-                    if entry.query_results.insert(result.query, result).is_some() {
-                        return Err(Error::DuplicateObject {
-                            kind: "query result",
-                            id: frame,
-                        });
-                    }
+                    capture
+                        .frames
+                        .entry(frame)
+                        .or_default()
+                        .query_results
+                        .push(result);
                 }
                 md::Record::Counter { id, desc } => {
                     if capture.counters.insert(id, desc).is_some() {
@@ -391,6 +390,16 @@ impl Capture {
                     frame,
                     part: "frame end",
                 });
+            }
+            let commands = u32::try_from(entry.commands.len()).unwrap_or(u32::MAX);
+            for result in &entry.query_results {
+                if result.event == 0 || result.event > commands {
+                    return Err(Error::InvalidQueryResultEvent {
+                        frame,
+                        event: result.event,
+                        commands,
+                    });
+                }
             }
         }
         for (_, operation) in &capture.tile_mappings {

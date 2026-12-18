@@ -1530,7 +1530,7 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
     if entry.query_results.is_empty() {
         return None;
     }
-    let frequency = entry.query_results.values().find_map(|result| {
+    let frequency = entry.query_results.iter().find_map(|result| {
         if result.query_type != 3 || result.data.len() < 16 {
             return None;
         }
@@ -1546,36 +1546,34 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
         ) != 0;
         (frequency != 0 && !disjoint).then_some(frequency)
     });
-    let mut samples = Vec::new();
-    for (index, command) in entry.commands.iter().enumerate() {
-        let event = index as u32 + 1;
-        let md::Command::EndQuery(query) = command else {
-            continue;
-        };
-        let Some(result) = entry.query_results.get(query) else {
-            continue;
-        };
-        if result.query_type != 2 || result.data.len() < 8 {
-            continue;
-        }
-        let ticks =
-            u64::from_le_bytes(result.data[0..8].try_into().expect("timestamp query bytes"));
-        let nanoseconds = frequency
-            .filter(|value| *value != 0)
-            .map_or(0.0, |frequency| {
-                ticks as f64 * 1_000_000_000.0 / frequency as f64
-            });
-        samples.push(TimestampSample {
-            event,
-            heap: *query,
-            query: 0,
-            ticks,
-            nanoseconds,
-        });
-    }
-    let queries = entry
+    let mut samples: Vec<TimestampSample> = entry
         .query_results
-        .values()
+        .iter()
+        .filter_map(|result| {
+            if result.query_type != 2 || result.data.len() < 8 {
+                return None;
+            }
+            let ticks =
+                u64::from_le_bytes(result.data[0..8].try_into().expect("timestamp query bytes"));
+            let nanoseconds = frequency
+                .filter(|value| *value != 0)
+                .map_or(0.0, |frequency| {
+                    ticks as f64 * 1_000_000_000.0 / frequency as f64
+                });
+            Some(TimestampSample {
+                event: result.event,
+                heap: result.query,
+                query: 0,
+                ticks,
+                nanoseconds,
+            })
+        })
+        .collect();
+    samples.sort_by_key(|sample| (sample.event, sample.heap.raw()));
+    let mut results: Vec<&md::QueryResult> = entry.query_results.iter().collect();
+    results.sort_by_key(|result| (result.query.raw(), result.event));
+    let queries = results
+        .into_iter()
         .map(|result| {
             let values = result
                 .data

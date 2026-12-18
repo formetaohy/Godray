@@ -1582,6 +1582,7 @@ fn direct3d11_timing_decodes_captured_query_results() {
             result: md::QueryResult {
                 query: id(10),
                 query_type: 3,
+                event: 1,
                 data: disjoint,
             },
         },
@@ -1590,12 +1591,26 @@ fn direct3d11_timing_decodes_captured_query_results() {
             result: md::QueryResult {
                 query: id(11),
                 query_type: 2,
+                event: 2,
                 data: 250_000_000u64.to_le_bytes().to_vec(),
+            },
+        },
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                query: id(11),
+                query_type: 2,
+                event: 3,
+                data: 750_000_000u64.to_le_bytes().to_vec(),
             },
         },
         md::Record::Commands {
             frame: 1,
-            commands: vec![md::Command::EndQuery(id(11))],
+            commands: vec![
+                md::Command::EndQuery(id(10)),
+                md::Command::EndQuery(id(11)),
+                md::Command::EndQuery(id(11)),
+            ],
         },
         md::Record::FrameEnd(1),
     ];
@@ -1605,11 +1620,13 @@ fn direct3d11_timing_decodes_captured_query_results() {
     for expected in [
         "timestamp-frequency 1000000000",
         "event heap query ticks ns",
-        "1 11 0 250000000 250000000",
-        "timestamps 1",
-        "queries 2",
+        "2 11 0 250000000 250000000",
+        "3 11 0 750000000 750000000",
+        "timestamps 2",
+        "queries 3",
         "query 10 type 3 counters 2 values 1000000000,0",
         "query 11 type 2 counters 1 values 250000000",
+        "query 11 type 2 counters 1 values 750000000",
     ] {
         assert!(
             timing.text.contains(expected),

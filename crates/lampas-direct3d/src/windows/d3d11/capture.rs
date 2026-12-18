@@ -26,7 +26,7 @@ use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 use super::content;
 use super::msaa;
-use super::query_capture::{self, LiveQuery};
+use super::query_capture::{self, LiveQuery, QueryTracker};
 use super::translate;
 use crate::d3d11::{planar_layout, resource_layout};
 
@@ -282,6 +282,7 @@ struct ActiveFrame {
     start: BTreeMap<u32, Vec<u8>>,
     commands: Vec<md::Command>,
     command_stacks: Vec<u32>,
+    queries: QueryTracker,
 }
 
 struct LiveSwapchain {
@@ -664,7 +665,7 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     if guard.finished {
         return None;
     }
-    if let Some(active) = guard.active.take() {
+    if let Some(mut active) = guard.active.take() {
         let frame = active.frame;
         if !active.commands.is_empty() {
             guard.records.push(md::Record::Commands {
@@ -678,6 +679,11 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
                     stacks: active.command_stacks,
                 });
             }
+        }
+        for result in active.queries.take_captured() {
+            guard
+                .records
+                .push(md::Record::QueryResult { frame, result });
         }
         for (id, data) in active.start {
             guard.records.push(md::Record::Content {
@@ -2058,6 +2064,10 @@ fn context_table() -> Vec<usize> {
             context_end_query as *const () as usize,
         ),
         (
+            std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetData) / 8,
+            context_get_data as *const () as usize,
+        ),
+        (
             std::mem::offset_of!(ID3D11DeviceContext_Vtbl, SetPredication) / 8,
             context_set_predication as *const () as usize,
         ),
@@ -2192,7 +2202,6 @@ fn context_table() -> Vec<usize> {
         std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSGetShaderResources) / 8,
         std::mem::offset_of!(ID3D11DeviceContext_Vtbl, VSGetSamplers) / 8,
         std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetPredication) / 8,
-        std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GetData) / 8,
         std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GSGetShaderResources) / 8,
         std::mem::offset_of!(ID3D11DeviceContext_Vtbl, GSGetSamplers) / 8,
         std::mem::offset_of!(ID3D11DeviceContext_Vtbl, OMGetRenderTargets) / 8,
@@ -5692,59 +5701,9 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         start,
         commands: initial_commands,
         command_stacks: initial_stacks,
+        queries: QueryTracker::new(),
     });
     Ok(())
-}
-
-fn collect_frame_queries(
-    records: &[md::Record],
-    frame: u32,
-    query_ids: &mut BTreeSet<u32>,
-    resolved_lists: &mut BTreeSet<u32>,
-) {
-    let Some(commands) = records.iter().find_map(|record| match record {
-        md::Record::Commands {
-            frame: candidate,
-            commands,
-        } if *candidate == frame => Some(commands.as_slice()),
-        _ => None,
-    }) else {
-        return;
-    };
-    collect_command_queries(records, commands, query_ids, resolved_lists);
-}
-
-fn collect_command_queries(
-    records: &[md::Record],
-    commands: &[md::Command],
-    query_ids: &mut BTreeSet<u32>,
-    resolved_lists: &mut BTreeSet<u32>,
-) {
-    for command in commands {
-        match command {
-            md::Command::BeginQuery(query) | md::Command::EndQuery(query) => {
-                query_ids.insert(query.raw());
-            }
-            md::Command::ExecuteCommandList { list, .. } => {
-                if !resolved_lists.insert(list.raw()) {
-                    continue;
-                }
-                if let Some(md::Record::CommandList {
-                    list: command_list, ..
-                }) = records.iter().find(
-                    |record| matches!(record, md::Record::CommandList { id, .. } if *id == *list),
-                ) {
-                    collect_command_queries(
-                        records,
-                        &command_list.commands,
-                        query_ids,
-                        resolved_lists,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<PendingWrite>, String> {
@@ -5788,19 +5747,16 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
             });
         }
     }
-    let mut query_ids = BTreeSet::new();
-    let mut resolved_lists = BTreeSet::new();
-    collect_frame_queries(&guard.records, frame, &mut query_ids, &mut resolved_lists);
-    if !query_ids.is_empty() {
-        let results = query_capture::capture(&device, &context, &guard.queries, &query_ids)
-            .map_err(|message| {
-                format!("Direct3D 11 capture could not read frame {frame} query results: {message}")
-            })?;
-        for result in results {
-            guard
-                .records
-                .push(md::Record::QueryResult { frame, result });
-        }
+    let results = active
+        .queries
+        .finish(&device, &context, &guard.queries)
+        .map_err(|message| {
+            format!("Direct3D 11 capture could not read frame {frame} query results: {message}")
+        })?;
+    for result in results {
+        guard
+            .records
+            .push(md::Record::QueryResult { frame, result });
     }
     guard.records.push(md::Record::Present { frame, present });
     guard.records.push(md::Record::FrameEnd(frame));
@@ -5907,10 +5863,16 @@ fn append_context_command(wrapper: &Wrapper, command: md::Command) {
             .is_some_and(|active| active.frame == frame)
         {
             let stack = guard.capture_stack();
-            if let Some(active) = guard.active.as_mut() {
-                active.commands.push(command);
-                active.command_stacks.push(stack);
-            }
+            let state = &mut *guard;
+            let active = state
+                .active
+                .as_mut()
+                .expect("Direct3D 11 active frame exists");
+            let event = u32::try_from(active.commands.len() + 1)
+                .expect("Direct3D 11 command count fits u32");
+            active.queries.track(&state.records, &command, event);
+            active.commands.push(command);
+            active.command_stacks.push(stack);
         }
     } else if guard
         .deferred_contexts
@@ -10168,6 +10130,58 @@ unsafe extern "system" fn context_end_query(this: *mut c_void, query: *mut c_voi
     prepare_context(wrapper);
     unsafe { (vtable.End)(wrapper.inner, inner as *mut c_void) };
     append_context_command(wrapper, md::Command::EndQuery(ObjectId::from_raw(id)));
+}
+
+unsafe extern "system" fn context_get_data(
+    this: *mut c_void,
+    query: *mut c_void,
+    output: *mut c_void,
+    data_size: u32,
+    flags: u32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { context_vtable(wrapper.inner) };
+    if wrapper.object_id != 0 || state().finished {
+        return unsafe {
+            (vtable.GetData)(
+                wrapper.inner,
+                unwrap_object_pointer(query),
+                output,
+                data_size,
+                flags,
+            )
+        };
+    }
+    let (inner, id) = match resolve_object(query, "query") {
+        Ok(value) => value,
+        Err(message) => abort_capture(&message),
+    };
+    let result = unsafe {
+        (vtable.GetData)(
+            wrapper.inner,
+            inner as *mut c_void,
+            output,
+            data_size,
+            flags,
+        )
+    };
+    if result.0 != 0 || output.is_null() || data_size == 0 {
+        return result;
+    }
+    let mut guard = state();
+    if guard.finished {
+        return result;
+    }
+    let Some(query_type) = guard.queries.get(&id).map(|live| live.desc.query) else {
+        return result;
+    };
+    let Some(data) = (unsafe { query_capture::copy_data(query_type, output, data_size) }) else {
+        return result;
+    };
+    if let Some(active) = guard.active.as_mut() {
+        active.queries.complete(id, query_type, data);
+    }
+    result
 }
 
 unsafe extern "system" fn context_set_predication(

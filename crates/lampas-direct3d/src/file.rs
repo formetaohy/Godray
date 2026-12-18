@@ -113,6 +113,14 @@ pub enum Error {
     DuplicateFramePart { frame: u32, part: &'static str },
     #[error("direct3d capture frame {frame} is missing its {part}")]
     IncompleteFrame { frame: u32, part: &'static str },
+    #[error(
+        "direct3d capture frame {frame} query result event {event} is outside its {commands} commands"
+    )]
+    InvalidQueryResultEvent {
+        frame: u32,
+        event: u32,
+        commands: u32,
+    },
     #[error("direct3d capture carries blocker: {0}")]
     Blocker(String),
     #[error("invalid direct3d override: {0}")]

@@ -86,3 +86,79 @@ fn exports_metal_tessellation_vertices_and_control_cage() {
     assert!(obj.contains("l 4 3"), "{obj}");
     assert!(obj.contains("l 3 1"), "{obj}");
 }
+
+#[test]
+fn reconstructs_metal_post_tessellation_triangles() {
+    let base_output = output();
+    let corners = [
+        [0.0f32, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let mut records: Vec<TessRecord> = corners
+        .iter()
+        .enumerate()
+        .map(|(index, coord)| TessRecord {
+            ordinal: index as u32,
+            patch: 0,
+            instance: 0,
+            tesscoord: *coord,
+            values: vec![[f64::from(coord[0]), f64::from(coord[1]), 0.0, 1.0]],
+        })
+        .collect();
+    records.push(TessRecord {
+        ordinal: 4,
+        patch: 0,
+        instance: 0,
+        tesscoord: [0.5, 0.5, 0.0],
+        values: vec![[0.5, 0.5, 0.0, 1.0]],
+    });
+    let mesh = lampas_frame::tessgeom::metal_post_tess_mesh(&base_output, &records)
+        .expect("post-tessellation mesh exports");
+    assert_eq!(mesh.position.len(), 5);
+    assert_eq!(mesh.primitive.len(), 4);
+    assert!(
+        mesh.primitive
+            .iter()
+            .all(|primitive| primitive.kind == lampas_frame::vsgeom::PrimitiveKind::Triangle)
+    );
+    let obj = mesh.write_obj();
+    assert!(obj.contains("f "), "{obj}");
+    assert!(!obj.contains("p "), "{obj}");
+
+    let mut triangle_output = base_output;
+    triangle_output.tesscoord_components = 3;
+    let triangle_records: Vec<TessRecord> = [
+        [1.0f32, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.0],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, coord)| TessRecord {
+        ordinal: index as u32,
+        patch: 0,
+        instance: 0,
+        tesscoord: *coord,
+        values: vec![[
+            f64::from(coord[0]),
+            f64::from(coord[1]),
+            f64::from(coord[2]),
+            1.0,
+        ]],
+    })
+    .collect();
+    let mesh = lampas_frame::tessgeom::metal_post_tess_mesh(&triangle_output, &triangle_records)
+        .expect("triangle patch exports");
+    assert_eq!(mesh.position.len(), 6);
+    assert_eq!(mesh.primitive.len(), 4);
+    assert!(
+        mesh.primitive
+            .iter()
+            .all(|primitive| primitive.kind == lampas_frame::vsgeom::PrimitiveKind::Triangle)
+    );
+}

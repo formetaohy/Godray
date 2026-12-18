@@ -735,6 +735,119 @@ fn record_rows(values: &[[f64; 4]]) -> Vec<Vec<f64>> {
     values.iter().map(|value| value.to_vec()).collect()
 }
 
+fn tess_coord_2d(tesscoord: [f32; 3], components: u32) -> [f64; 2] {
+    let u = f64::from(tesscoord[0]);
+    let v = f64::from(tesscoord[1]);
+    if components == 3 {
+        let w = f64::from(tesscoord[2]);
+        [v + 0.5 * w, w * 0.866_025_403_784_438_6]
+    } else {
+        [u, v]
+    }
+}
+
+fn cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn in_circle(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2]) -> f64 {
+    let ax = a[0] - p[0];
+    let ay = a[1] - p[1];
+    let bx = b[0] - p[0];
+    let by = b[1] - p[1];
+    let cx = c[0] - p[0];
+    let cy = c[1] - p[1];
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    ax * (by * c2 - b2 * cy) - ay * (bx * c2 - b2 * cx) + a2 * (bx * cy - by * cx)
+}
+
+fn oriented_triangle(points: &[[f64; 2]], a: usize, b: usize, c: usize) -> Option<[usize; 3]> {
+    let area = cross(points[a], points[b], points[c]);
+    if area > 1e-14 {
+        Some([a, b, c])
+    } else if area < -1e-14 {
+        Some([a, c, b])
+    } else {
+        None
+    }
+}
+
+fn delaunay(points: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    if points.len() < 3 {
+        return Vec::new();
+    }
+    let min_x = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_x = points
+        .iter()
+        .map(|p| p[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_y = points
+        .iter()
+        .map(|p| p[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let center = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+    let span = (max_x - min_x).max(max_y - min_y).max(1e-6);
+    let mut all = points.to_vec();
+    let base = all.len();
+    all.push([center[0] - 20.0 * span, center[1] - 10.0 * span]);
+    all.push([center[0] + 20.0 * span, center[1] - 10.0 * span]);
+    all.push([center[0], center[1] + 20.0 * span]);
+    let mut triangles = vec![[base, base + 1, base + 2]];
+    for index in 0..points.len() {
+        let point = all[index];
+        let mut bad = vec![false; triangles.len()];
+        let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for (slot, triangle) in triangles.iter().enumerate() {
+            if in_circle(all[triangle[0]], all[triangle[1]], all[triangle[2]], point) > 0.0 {
+                bad[slot] = true;
+                for (a, b) in [
+                    (triangle[0], triangle[1]),
+                    (triangle[1], triangle[2]),
+                    (triangle[2], triangle[0]),
+                ] {
+                    let key = (a.min(b), a.max(b));
+                    *edges.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        let boundary: Vec<(usize, usize)> = edges
+            .into_iter()
+            .filter_map(|(edge, count)| (count == 1).then_some(edge))
+            .collect();
+        let mut next = Vec::with_capacity(triangles.len() + boundary.len());
+        for (slot, triangle) in triangles.into_iter().enumerate() {
+            if !bad[slot] {
+                next.push(triangle);
+            }
+        }
+        for (a, b) in boundary {
+            if let Some(triangle) = oriented_triangle(&all, a, b, index) {
+                next.push(triangle);
+            }
+        }
+        triangles = next;
+    }
+    let mut result: Vec<[usize; 3]> = triangles
+        .into_iter()
+        .filter(|triangle| triangle.iter().all(|vertex| *vertex < base))
+        .filter(|triangle| {
+            cross(
+                points[triangle[0]],
+                points[triangle[1]],
+                points[triangle[2]],
+            )
+            .abs()
+                > 1e-14
+        })
+        .collect();
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
 pub fn metal_post_tess_mesh(
     output: &lampas_shader::msltess::TessOutput,
     records: &[lampas_shader::msltess::TessRecord],
@@ -743,21 +856,64 @@ pub fn metal_post_tess_mesh(
     ordered.sort_by(|left, right| {
         left.patch
             .cmp(&right.patch)
+            .then_with(|| left.instance.cmp(&right.instance))
             .then_with(|| left.tesscoord[1].total_cmp(&right.tesscoord[1]))
             .then_with(|| left.tesscoord[0].total_cmp(&right.tesscoord[0]))
             .then_with(|| left.tesscoord[2].total_cmp(&right.tesscoord[2]))
             .then_with(|| left.ordinal.cmp(&right.ordinal))
     });
-    let rows: Vec<Vec<Vec<f64>>> = ordered
-        .iter()
-        .map(|record| record_rows(&record.values))
-        .collect();
-    let primitive = (0..rows.len() as u32)
-        .map(|vertex| Primitive {
-            kind: PrimitiveKind::Point,
-            vertex: vec![vertex],
-        })
-        .collect();
+    let mut rows = Vec::new();
+    let mut primitive = Vec::new();
+    let mut start = 0usize;
+    while start < ordered.len() {
+        let patch = ordered[start].patch;
+        let instance = ordered[start].instance;
+        let mut end = start + 1;
+        while end < ordered.len()
+            && ordered[end].patch == patch
+            && ordered[end].instance == instance
+        {
+            end += 1;
+        }
+        let group = &ordered[start..end];
+        let base = rows.len() as u32;
+        for record in group {
+            rows.push(record_rows(&record.values));
+        }
+        let mut seen: BTreeMap<[u32; 3], usize> = BTreeMap::new();
+        let mut points = Vec::new();
+        let mut row_map = Vec::new();
+        for (local, record) in group.iter().enumerate() {
+            let key = [
+                record.tesscoord[0].to_bits(),
+                record.tesscoord[1].to_bits(),
+                record.tesscoord[2].to_bits(),
+            ];
+            if seen.contains_key(&key) {
+                continue;
+            }
+            seen.insert(key, points.len());
+            points.push(tess_coord_2d(record.tesscoord, output.tesscoord_components));
+            row_map.push(local as u32);
+        }
+        let triangles = delaunay(&points);
+        if triangles.is_empty() {
+            for local in 0..group.len() as u32 {
+                primitive.push(Primitive {
+                    kind: PrimitiveKind::Point,
+                    vertex: vec![base + local],
+                });
+            }
+        } else {
+            for [a, b, c] in triangles {
+                primitive.push(Primitive {
+                    kind: PrimitiveKind::Triangle,
+                    vertex: vec![base + row_map[a], base + row_map[b], base + row_map[c]],
+                });
+            }
+        }
+        start = end;
+    }
     export_mesh_rows(output.stride, &output.slot, &rows, primitive)
 }
 

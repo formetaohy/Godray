@@ -1051,6 +1051,7 @@ fn direct3d11_records_round_trip_every_variant() {
         result: md::QueryResult {
             query: id(30),
             query_type: 2,
+            event: 2,
             data: vec![1, 2, 3, 4, 5, 6, 7, 8],
         },
     });

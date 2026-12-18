@@ -65,6 +65,7 @@ impl QueryDesc {
 pub struct QueryResult {
     pub query: ObjectId,
     pub query_type: u32,
+    pub event: u32,
     pub data: Vec<u8>,
 }
 
@@ -72,6 +73,7 @@ impl QueryResult {
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.query.raw());
         writer.u32(self.query_type);
+        writer.u32(self.event);
         writer.count(self.data.len())?;
         writer.bytes(&self.data);
         Ok(())
@@ -81,6 +83,7 @@ impl QueryResult {
         Ok(Self {
             query: ObjectId::from_raw(reader.u32()?),
             query_type: reader.u32()?,
+            event: reader.u32()?,
             data: reader.bytes()?,
         })
     }
