@@ -106,7 +106,17 @@ fragment float4 shade(VertexOut in [[stage_in]], constant float4 &params [[buffe
             ("d = 0.0;".to_owned(), ScalarKind::Float32, 1),
             ("d += 1.0;".to_owned(), ScalarKind::Float32, 1),
             ("unsigned long big = 7ul;".to_owned(), ScalarKind::Uint64, 1),
+            (
+                "return float4(uv2, d, 1.0);".to_owned(),
+                ScalarKind::Float32,
+                4
+            ),
         ]
+    );
+    assert!(
+        result
+            .source
+            .contains("auto __lampas_trace_return11 = (float4(uv2, d, 1.0));{")
     );
     for (index, point) in result.points.iter().enumerate() {
         assert_eq!(point.result_id as usize, index);
@@ -159,8 +169,74 @@ vertex float4 vs(VIn in [[stage_in]], constant Params &p [[buffer(1)]]) {
     assert!(result.source.contains(
         "bool __lampas_trace_match = (metal::uint(__lampas_trace_vertex_id) == 5u && metal::uint(__lampas_trace_instance_id) == 2u);"
     ));
-    assert_eq!(result.points.len(), 1);
+    assert_eq!(result.points.len(), 2);
     assert_eq!(result.points[0].instruction, "float x = in.pos.x;");
+    assert_eq!(
+        result.points[1].instruction,
+        "return float4(x, 0.0, 0.0, 1.0);"
+    );
+    assert_eq!(result.points[1].components, 4);
+    assert!(
+        result
+            .source
+            .contains("auto __lampas_trace_return1 = (float4(x, 0.0, 0.0, 1.0));")
+    );
+}
+
+#[test]
+fn traces_struct_return_fields() {
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float weights[2];
+};
+vertex VertexOut vs(uint vid [[vertex_id]]) {
+    VertexOut out;
+    out.position = float4(0.0, 0.0, 0.0, 1.0);
+    out.uv = float2(0.5, 0.25);
+    return out;
+}
+"#;
+    let result = instrument(
+        source,
+        &TraceConfig {
+            function: "vs".to_owned(),
+            stage: TraceStage::Vertex,
+            invocation: Invocation::Vertex {
+                vertex: 0,
+                instance: 0,
+            },
+            capacity: 8,
+            reserved_buffers: Vec::new(),
+        },
+    )
+    .unwrap();
+    let points: Vec<(String, ScalarKind, u32)> = result
+        .points
+        .iter()
+        .map(|point| (point.instruction.clone(), point.kind, point.components))
+        .collect();
+    assert_eq!(
+        points,
+        vec![
+            ("return out;".to_owned(), ScalarKind::Float32, 4),
+            ("return out;".to_owned(), ScalarKind::Float32, 2),
+        ]
+    );
+    assert!(
+        result
+            .source
+            .contains("auto __lampas_trace_return0 = (out);")
+    );
+    assert!(result.source.contains(
+        "__lampas_trace_buffer[__lampas_trace_base + 5u] = as_type<metal::uint>(float(__lampas_trace_return0.position.w));"
+    ));
+    assert!(result.source.contains(
+        "__lampas_trace_buffer[__lampas_trace_base + 3u] = as_type<metal::uint>(float(__lampas_trace_return0.uv.y));"
+    ));
 }
 
 #[test]
@@ -190,11 +266,16 @@ fragment float4 fs(Out in [[stage_in]]) {
     .unwrap();
     assert!(fragment.source.contains("(in.pos).x >= 0.0f"));
     assert!(fragment.source.contains("(in.pos).x < 1.0f"));
-    assert_eq!(fragment.points.len(), 1);
+    assert_eq!(fragment.points.len(), 2);
     assert_eq!(fragment.points[0].components, 4);
     assert!(fragment.source.contains(
         "__lampas_trace_buffer[__lampas_trace_base + 5u] = as_type<metal::uint>(float(c.w));"
     ));
+    assert!(
+        fragment
+            .source
+            .contains("auto __lampas_trace_return1 = (c);")
+    );
 
     let direct_fragment = instrument(
         r#"
@@ -324,6 +405,10 @@ fragment float4 fs() {
             ("int x = 2;".to_owned(), ScalarKind::Int32),
             ("x += 1;".to_owned(), ScalarKind::Int32),
             ("x = 3.0;".to_owned(), ScalarKind::Float32),
+            (
+                "return float4(a, b, x, 1.0);".to_owned(),
+                ScalarKind::Float32
+            ),
         ]
     );
     assert!(result.source.contains(
@@ -388,12 +473,18 @@ fn rejects_invalid_inputs() {
         Err(Error::MslUnsupported(message)) if message.contains("vertex shader, not fragment")
     ));
     assert!(matches!(
-        instrument(
-            "fragment float4 main() { return float4(1.0); }",
-            &base
-        ),
+        instrument("fragment float4 main() { }", &base),
         Err(Error::MslUnsupported(message)) if message.contains("no traceable scalar values")
     ));
+    let constant_return = instrument("fragment float4 main() { return float4(1.0); }", &base)
+        .expect("constant return is traced");
+    assert_eq!(constant_return.points.len(), 1);
+    assert_eq!(constant_return.points[0].components, 4);
+    assert!(
+        constant_return
+            .source
+            .contains("auto __lampas_trace_return0 = (float4(1.0));")
+    );
     assert!(matches!(
         instrument(
             "fragment float4 main() { float x = 1.0; return float4(x); }",
@@ -447,7 +538,7 @@ fn rejects_invalid_inputs() {
             "static inline float helper() { return 1.0; }\nfragment float4 main() { float x = helper(); return float4(x); }",
             &base
         ),
-        Ok(result) if result.points.len() == 1
+        Ok(result) if result.points.len() == 2
     ));
     let void_params = instrument(
         "fragment float4 main(void) { float x = 1.0; return float4(x); }",
@@ -501,7 +592,10 @@ fragment float4 main() {
         .iter()
         .map(|point| point.instruction.as_str())
         .collect();
-    assert_eq!(texts, vec!["float x = 1.0;", "x = x + 1.0;"]);
+    assert_eq!(
+        texts,
+        vec!["float x = 1.0;", "x = x + 1.0;", "return float4(x);"]
+    );
     assert!(!result.source.contains("float(saved)") && !result.source.contains("(float(skipped))"));
     assert!(
         result

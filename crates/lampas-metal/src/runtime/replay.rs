@@ -843,6 +843,8 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetThreadgroupMemoryLength { .. }
             | md::Command::SetObjectThreadgroupMemoryLength { .. }
             | md::Command::SetRenderThreadgroupMemoryLength { .. }
+            | md::Command::PushDebugGroup { .. }
+            | md::Command::PopDebugGroup
     )
 }
 
@@ -4696,6 +4698,7 @@ impl Replay {
                     }
                 }
             }
+            (_, md::Command::PushDebugGroup { .. }) | (_, md::Command::PopDebugGroup) => {}
             _ => {
                 return Err(metal(
                     "Metal replay encountered a command that does not match its encoder",

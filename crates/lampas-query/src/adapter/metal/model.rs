@@ -418,5 +418,26 @@ pub fn command_description(command: &md::Command) -> String {
             offset,
             index,
         } => format!("threadgroup-memory {index} offset {offset} length {length}"),
+        md::Command::PushDebugGroup { label } => format!("push-debug-group \"{label}\""),
+        md::Command::PopDebugGroup => "pop-debug-group".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_debug_group_commands() {
+        assert_eq!(
+            command_description(&md::Command::PushDebugGroup {
+                label: "Shadow pass".to_owned(),
+            }),
+            "push-debug-group \"Shadow pass\""
+        );
+        assert_eq!(
+            command_description(&md::Command::PopDebugGroup),
+            "pop-debug-group"
+        );
     }
 }

@@ -201,6 +201,7 @@ fn event_kind(command: &md::Command) -> EventKind {
         md::Command::WriteCompactedAccelerationStructureSize { .. } => {
             EventKind::AccelerationStructureOperation
         }
+        md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => EventKind::Marker,
         _ => EventKind::Other,
     }
 }

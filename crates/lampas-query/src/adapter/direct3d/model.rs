@@ -1016,18 +1016,7 @@ pub fn command_description(command: &md::Command) -> String {
             );
             format!("predication {buffer} op {operation}")
         }
-        md::Command::Marker(marker) => {
-            let kind = match marker.kind {
-                md::MarkerKind::Set => "marker",
-                md::MarkerKind::Begin => "marker-begin",
-                md::MarkerKind::End => "marker-end",
-            };
-            format!(
-                "{kind} metadata {} bytes {}",
-                marker.metadata,
-                marker.data.len()
-            )
-        }
+        md::Command::Marker(marker) => super::marker::marker_description(marker),
         md::Command::CopyTiles {
             resource,
             buffer,

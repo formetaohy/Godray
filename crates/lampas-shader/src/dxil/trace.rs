@@ -446,6 +446,11 @@ pub(crate) struct Emitter<'a> {
 
 impl Emitter<'_> {
     fn instruction(&mut self, line: &str) -> Option<Vec<String>> {
+        self.result_instruction(line)
+            .or_else(|| self.store_output(line))
+    }
+
+    fn result_instruction(&mut self, line: &str) -> Option<Vec<String>> {
         let trimmed = line.trim_start();
         if trimmed.starts_with(';')
             || trimmed.starts_with("tr.")
@@ -465,6 +470,45 @@ impl Emitter<'_> {
         let mut lines = Vec::new();
         let mut words = Vec::new();
         self.convert_value(&mut lines, &mut words, point, result, &ty, kind, components)?;
+        self.emit_record(&mut lines, &words, point)?;
+        self.points.push(TracePoint {
+            result_id: point,
+            instruction: code.to_owned(),
+            kind,
+            components,
+        });
+        Some(lines)
+    }
+
+    fn store_output(&mut self, line: &str) -> Option<Vec<String>> {
+        let trimmed = line.trim_start();
+        let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+        let rest = code.strip_prefix("call void @")?;
+        let (callee, args) = rest.split_once('(')?;
+        callee.strip_prefix("dx.op.storeOutput.")?;
+        let args = args.strip_suffix(')')?.trim();
+        let arguments = split_top_level(args);
+        let (ty, remainder) = parse_type(arguments.last()?.trim())?;
+        let value = remainder.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let (kind, components) = value_shape(&ty, Signedness::Default)?;
+        let point = u32::try_from(self.points.len()).ok()?;
+        let mut lines = Vec::new();
+        let mut words = Vec::new();
+        self.convert_value(&mut lines, &mut words, point, value, &ty, kind, components)?;
+        self.emit_record(&mut lines, &words, point)?;
+        self.points.push(TracePoint {
+            result_id: point,
+            instruction: code.to_owned(),
+            kind,
+            components,
+        });
+        Some(lines)
+    }
+
+    fn emit_record(&self, lines: &mut Vec<String>, words: &[String], point: u32) -> Option<()> {
         if u32::try_from(words.len()).ok()? > MAX_PAYLOAD_WORDS {
             return None;
         }
@@ -493,13 +537,7 @@ impl Emitter<'_> {
                 "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.a{point}_{index}, i32 undef, i32 {word}, i32 undef, i32 undef, i32 undef, i8 1)"
             ));
         }
-        self.points.push(TracePoint {
-            result_id: point,
-            instruction: code.to_owned(),
-            kind,
-            components,
-        });
-        Some(lines)
+        Some(())
     }
 
     fn convert_value(
@@ -542,42 +580,78 @@ impl Emitter<'_> {
         kind: ScalarKind,
     ) -> Option<()> {
         match (ty, kind) {
-            (IrType::Int(32), _) => words.push(value.to_owned()),
+            (IrType::Int(32), _) => {
+                if value.starts_with('%') {
+                    words.push(value.to_owned());
+                } else {
+                    let literal = value.parse::<i32>().ok()?;
+                    words.push(literal.to_string());
+                }
+            }
             (IrType::Bool, _) => {
-                let name = format!("%tr.z{point}_{component}");
-                lines.push(format!("  {name} = zext i1 {value} to i32"));
-                words.push(name);
+                if let Some(literal) = boolean_literal(value) {
+                    words.push(literal.to_owned());
+                } else {
+                    let name = format!("%tr.z{point}_{component}");
+                    lines.push(format!("  {name} = zext i1 {value} to i32"));
+                    words.push(name);
+                }
             }
             (IrType::Float, _) => {
-                let name = format!("%tr.f{point}_{component}");
-                lines.push(format!("  {name} = bitcast float {value} to i32"));
-                words.push(name);
+                if value.starts_with('%') {
+                    let name = format!("%tr.f{point}_{component}");
+                    lines.push(format!("  {name} = bitcast float {value} to i32"));
+                    words.push(name);
+                } else {
+                    let bits = value.parse::<f32>().ok()?.to_bits() as i32;
+                    words.push(bits.to_string());
+                }
             }
             (IrType::Int(64), _) => {
-                let low = format!("%tr.lo{point}_{component}");
-                let shifted = format!("%tr.sh{point}_{component}");
-                let high = format!("%tr.hi{point}_{component}");
-                lines.push(format!("  {low} = trunc i64 {value} to i32"));
-                lines.push(format!("  {shifted} = lshr i64 {value}, 32"));
-                lines.push(format!("  {high} = trunc i64 {shifted} to i32"));
-                words.push(low);
-                words.push(high);
+                if value.starts_with('%') {
+                    let low = format!("%tr.lo{point}_{component}");
+                    let shifted = format!("%tr.sh{point}_{component}");
+                    let high = format!("%tr.hi{point}_{component}");
+                    lines.push(format!("  {low} = trunc i64 {value} to i32"));
+                    lines.push(format!("  {shifted} = lshr i64 {value}, 32"));
+                    lines.push(format!("  {high} = trunc i64 {shifted} to i32"));
+                    words.push(low);
+                    words.push(high);
+                } else {
+                    let bits = value.parse::<i64>().ok()? as u64;
+                    words.push((bits as u32 as i32).to_string());
+                    words.push(((bits >> 32) as u32 as i32).to_string());
+                }
             }
             (IrType::Double, _) => {
-                let bits = format!("%tr.d{point}_{component}");
-                lines.push(format!("  {bits} = bitcast double {value} to i64"));
-                let low = format!("%tr.lo{point}_{component}");
-                let shifted = format!("%tr.sh{point}_{component}");
-                let high = format!("%tr.hi{point}_{component}");
-                lines.push(format!("  {low} = trunc i64 {bits} to i32"));
-                lines.push(format!("  {shifted} = lshr i64 {bits}, 32"));
-                lines.push(format!("  {high} = trunc i64 {shifted} to i32"));
-                words.push(low);
-                words.push(high);
+                if value.starts_with('%') {
+                    let bits = format!("%tr.d{point}_{component}");
+                    lines.push(format!("  {bits} = bitcast double {value} to i64"));
+                    let low = format!("%tr.lo{point}_{component}");
+                    let shifted = format!("%tr.sh{point}_{component}");
+                    let high = format!("%tr.hi{point}_{component}");
+                    lines.push(format!("  {low} = trunc i64 {bits} to i32"));
+                    lines.push(format!("  {shifted} = lshr i64 {bits}, 32"));
+                    lines.push(format!("  {high} = trunc i64 {shifted} to i32"));
+                    words.push(low);
+                    words.push(high);
+                } else {
+                    let bits = value.parse::<f64>().ok()?.to_bits();
+                    words.push((bits as u32 as i32).to_string());
+                    words.push(((bits >> 32) as u32 as i32).to_string());
+                }
             }
             _ => return None,
         }
         Some(())
+    }
+}
+
+fn boolean_literal(value: &str) -> Option<&'static str> {
+    match value {
+        "true" => Some("1"),
+        "false" => Some("0"),
+        _ => None,
     }
 }
 
@@ -1286,6 +1360,33 @@ define void @main() {
                 .ir
                 .contains("br i1 %tr.gm, label %tr.body, label %tr.reject")
         );
+        assert_eq!(result.points.len(), 2);
+        assert_eq!(
+            result.points[1].instruction,
+            "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %2)"
+        );
+        assert_eq!(result.points[1].kind, ScalarKind::Float32);
+        assert_eq!(result.points[1].components, 1);
+        assert!(result.ir.contains("%tr.f1_0 = bitcast float %2 to i32"));
+        assert!(result.ir.contains("%tr.a1_0 = add i32 %tr.base1, 8"));
+    }
+
+    #[test]
+    fn instruments_constant_store_output_values() {
+        let ir = FRAGMENT_IR.replace(
+            "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %2)",
+            "call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %2)\n  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1.000000e+00)",
+        );
+        let result =
+            instrument(&ir, Invocation::Fragment { x: 1, y: 2 }, 8, 0).expect("instrumented");
+        assert_eq!(result.points.len(), 3);
+        assert_eq!(result.points[2].kind, ScalarKind::Float32);
+        assert!(
+            result.points[2]
+                .instruction
+                .ends_with("float 1.000000e+00)")
+        );
+        assert!(result.ir.contains("i32 1065353216"));
     }
 
     #[test]

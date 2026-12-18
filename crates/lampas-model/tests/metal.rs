@@ -1135,6 +1135,10 @@ fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
             tessellation_factor_buffer_instance_stride: 32,
         }),
         md::Command::SetTessellationFactorScale(0.5),
+        md::Command::PushDebugGroup {
+            label: "Shadow pass".to_owned(),
+        },
+        md::Command::PopDebugGroup,
     ];
     for command in commands {
         let mut writer = lampas_core::binary::Writer::new();

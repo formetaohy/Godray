@@ -261,8 +261,12 @@ fn plans_vertex_fragment_and_compute_traces() {
     assert_eq!(vertex.stage, TraceStage::Vertex);
     assert_eq!(vertex.event, 5);
     assert_eq!(vertex.buffer_index, 2);
-    assert_eq!(vertex.points.len(), 1);
+    assert_eq!(vertex.points.len(), 2);
     assert_eq!(vertex.points[0].instruction, "float x = verts[0];");
+    assert_eq!(
+        vertex.points[1].instruction,
+        "return float4(x, 0.0, 0.0, 1.0);"
+    );
     assert!(
         vertex
             .instrumented_source
@@ -279,7 +283,9 @@ fn plans_vertex_fragment_and_compute_traces() {
     assert_eq!(fragment.shader, id(3));
     assert_eq!(fragment.stage, TraceStage::Fragment);
     assert_eq!(fragment.buffer_index, 0);
+    assert_eq!(fragment.points.len(), 2);
     assert_eq!(fragment.points[0].instruction, "float x = p.x;");
+    assert_eq!(fragment.points[1].instruction, "return float4(x);");
     assert!(fragment.instrumented_source.contains("(p).x >= 1.0f"));
     assert!(fragment.instrumented_source.contains("(p).x < 2.0f"));
 

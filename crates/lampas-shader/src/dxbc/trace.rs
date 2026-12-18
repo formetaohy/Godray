@@ -35,6 +35,7 @@ const OP_HS_JOIN_PHASE: u16 = 116;
 
 const OPERAND_TYPE_TEMP: u32 = 0;
 const OPERAND_TYPE_INPUT: u32 = 1;
+const OPERAND_TYPE_OUTPUT: u32 = 2;
 const OPERAND_TYPE_IMMEDIATE32: u32 = 4;
 const OPERAND_TYPE_INPUT_PRIMITIVE_ID: u32 = 11;
 const OPERAND_TYPE_INPUT_CONTROL_POINT_ID: u32 = 22;
@@ -47,7 +48,7 @@ const NAME_POSITION: u32 = 1;
 const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
 
-const EXTRA_TEMPS: u32 = 4;
+const EXTRA_TEMPS: u32 = 5;
 pub const RECORD_BYTES: u32 = 64;
 const PAYLOAD_WORD: u32 = 2;
 const MAX_UAV_SLOTS: u32 = 8;
@@ -62,6 +63,7 @@ pub struct Instrumented {
 #[derive(Clone, Copy)]
 pub(super) struct Dest {
     pub(super) register: u32,
+    pub(super) register_type: u32,
     pub(super) mask: u8,
 }
 
@@ -335,7 +337,7 @@ pub(super) fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
             let representation = (operand >> 22) & 7;
             if components == 2
                 && selection == 0
-                && register_type == OPERAND_TYPE_TEMP
+                && matches!(register_type, OPERAND_TYPE_TEMP | OPERAND_TYPE_OUTPUT)
                 && dimension == 1
                 && representation == 0
             {
@@ -343,6 +345,7 @@ pub(super) fn parse_instructions(tokens: &[u32]) -> Result<Vec<Instruction>> {
                 if mask != 0 {
                     dest = Some(Dest {
                         register: tokens[position + 1],
+                        register_type,
                         mask,
                     });
                 }
@@ -365,7 +368,14 @@ pub(super) fn dest_temp(register: u32, mask: u8) -> Vec<u32> {
 }
 
 pub(super) fn src_temp_component(register: u32, component: u32) -> Vec<u32> {
-    vec![2 | (2 << 2) | (component << 4) | (1 << 20), register]
+    src_register_component(OPERAND_TYPE_TEMP, register, component)
+}
+
+fn src_register_component(register_type: u32, register: u32, component: u32) -> Vec<u32> {
+    vec![
+        2 | (2 << 2) | (component << 4) | (register_type << 12) | (1 << 20),
+        register,
+    ]
 }
 
 pub(super) fn immediate(value: u32) -> Vec<u32> {
@@ -852,7 +862,12 @@ fn point_text(opcode: u16, dest: Dest) -> String {
         .filter(|component| dest.mask & (1 << component) != 0)
         .map(|component| letters[component])
         .collect::<String>();
-    format!("{} r{}.{}", mnemonic(opcode), dest.register, mask)
+    let prefix = if dest.register_type == OPERAND_TYPE_OUTPUT {
+        'o'
+    } else {
+        'r'
+    };
+    format!("{} {prefix}{}.{}", mnemonic(opcode), dest.register, mask)
 }
 
 fn emit_point(
@@ -915,7 +930,7 @@ fn emit_point(
             out,
             slot,
             address_two_temp,
-            src_temp_component(dest.register, component),
+            src_register_component(dest.register_type, dest.register, component),
             model,
         );
         remaining -= 1;
@@ -1134,6 +1149,7 @@ pub fn instrument_reserved(
     let mut output = Vec::with_capacity(tokens.len() + 1024);
     output.push(tokens[0]);
     output.push(0);
+    let scratch_temp = base_temp + 4;
     let mut points = Vec::new();
     let mut inserted = false;
     for instruction in &instructions {
@@ -1142,22 +1158,63 @@ pub fn instrument_reserved(
             output.append(&mut prologue);
             inserted = true;
         }
-        output.extend_from_slice(&tokens[instruction.start..instruction.start + instruction.len]);
+        let mut words = tokens[instruction.start..instruction.start + instruction.len].to_vec();
         if is_declaration(instruction.opcode) || instruction.opcode == OP_CUSTOMDATA {
+            output.extend_from_slice(&words);
             continue;
         }
         if instruction.start < region_start || instruction.start >= region_end {
+            output.extend_from_slice(&words);
             continue;
         }
         let Some(dest) = instruction.dest else {
+            output.extend_from_slice(&words);
             continue;
         };
         let Some(kind) = instruction_kind(instruction.opcode) else {
+            output.extend_from_slice(&words);
             continue;
         };
         let components = dest.mask.count_ones();
         if components == 0 || components * kind.words() > RECORD_BYTES / 4 - PAYLOAD_WORD {
+            output.extend_from_slice(&words);
             continue;
+        }
+        let mut trace_dest = dest;
+        if dest.register_type == OPERAND_TYPE_OUTPUT {
+            let relative = instruction.operand_start - instruction.start;
+            let Some(destination) = words.get_mut(relative) else {
+                output.extend_from_slice(&words);
+                continue;
+            };
+            *destination = (*destination & !(0xff << 12)) | (OPERAND_TYPE_TEMP << 12);
+            let Some(register) = words.get_mut(relative + 1) else {
+                output.extend_from_slice(&words);
+                continue;
+            };
+            *register = scratch_temp;
+            trace_dest = Dest {
+                register: scratch_temp,
+                register_type: OPERAND_TYPE_TEMP,
+                mask: dest.mask,
+            };
+        }
+        output.extend_from_slice(&words);
+        if dest.register_type == OPERAND_TYPE_OUTPUT {
+            for component in 0..4u32 {
+                if dest.mask & (1 << component) == 0 {
+                    continue;
+                }
+                emit(
+                    &mut output,
+                    OP_MOV,
+                    0,
+                    &[
+                        dest_output_component(dest.register, component),
+                        src_temp_component(scratch_temp, component),
+                    ],
+                );
+            }
         }
         let point = points.len() as u32;
         points.push(TracePoint {
@@ -1172,7 +1229,7 @@ pub fn instrument_reserved(
             capacity,
             point,
             base_temp,
-            dest,
+            trace_dest,
             model,
         );
     }
@@ -1649,6 +1706,16 @@ mod tests {
         ]
     }
 
+    fn mov_output_literal(register: u32, mask: u8, value: u32) -> Vec<u32> {
+        vec![
+            0x0500_0036,
+            2 | (u32::from(mask) << 4) | (2 << 12) | (1 << 20),
+            register,
+            0x4001,
+            value,
+        ]
+    }
+
     fn stage_program(version: u32, body: &[Vec<u32>]) -> Vec<u32> {
         let mut tokens = vec![version, 0];
         tokens.extend_from_slice(&[0x0200_0068, 1]);
@@ -1719,6 +1786,25 @@ mod tests {
         assert!(start.is_some());
         assert!(result.bytecode.len() > code.len());
         assert_eq!(RECORD_BYTES, 64);
+    }
+
+    #[test]
+    fn instruments_output_register_writes_into_trace_points() {
+        let vertex = stage_program(0x0001_0050, &[mov_output_literal(0, 0xf, 0x3f80_0000)]);
+        let result = instrument(
+            &container(&vertex),
+            Invocation::Vertex {
+                vertex: 0,
+                instance: 0,
+            },
+            8,
+        )
+        .expect("vertex output instrumentation");
+        assert_eq!(result.points.len(), 1);
+        assert_eq!(result.points[0].instruction, "mov o0.xyzw");
+        assert_eq!(result.points[0].kind, ScalarKind::Float32);
+        assert_eq!(result.points[0].components, 4);
+        assert!(result.bytecode.len() > container(&vertex).len());
     }
 
     #[test]

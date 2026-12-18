@@ -1075,6 +1075,92 @@ struct PendingPoint {
     point_index: u32,
     variable_type: ValueType,
     variable: String,
+    prelude: Option<String>,
+}
+
+#[derive(Clone)]
+enum ReturnShape {
+    None,
+    Scalar(ValueType),
+    Struct(Vec<ReturnField>),
+}
+
+#[derive(Clone)]
+struct ReturnField {
+    name: String,
+    value: ValueType,
+}
+
+fn field_value_type(field: &StructField) -> Option<ValueType> {
+    if !field.valid
+        || field.array.is_some()
+        || field
+            .type_tokens
+            .iter()
+            .any(|token| matches!(token.as_str(), "*" | "&" | "&&" | ","))
+    {
+        return None;
+    }
+    let last = field.type_tokens.last()?;
+    if field.type_tokens.iter().any(|token| token == "unsigned") {
+        return match last.as_str() {
+            "int" => Some(ValueType {
+                scalar: SourceScalar::UnsignedInt,
+                components: 1,
+            }),
+            "long" => Some(ValueType {
+                scalar: SourceScalar::Ulong,
+                components: 1,
+            }),
+            _ => None,
+        };
+    }
+    scalar_and_components(last)
+}
+
+fn return_shape(
+    source: &str,
+    tokens: &[Token],
+    found: &FoundFunction,
+    structs: &BTreeMap<String, StructDef>,
+) -> ReturnShape {
+    let (Some(&first), Some(&last)) = (found.return_indices.first(), found.return_indices.last())
+    else {
+        return ReturnShape::None;
+    };
+    if let Some((value, _)) = parse_type(source, tokens, first, last + 1) {
+        return ReturnShape::Scalar(value);
+    }
+    let Some(name) = found.return_indices.iter().rev().find_map(|index| {
+        let token = tokens[*index];
+        (token.kind == TokenKind::Ident
+            && !is_qualifier(token.text(source))
+            && !matches!(
+                token.text(source),
+                "vertex" | "fragment" | "kernel" | "object" | "mesh"
+            ))
+        .then(|| token.text(source))
+    }) else {
+        return ReturnShape::None;
+    };
+    let Some(definition) = structs.get(name) else {
+        return ReturnShape::None;
+    };
+    let fields: Vec<ReturnField> = definition
+        .fields
+        .iter()
+        .filter_map(|field| {
+            field_value_type(field).map(|value| ReturnField {
+                name: field.name.clone(),
+                value,
+            })
+        })
+        .collect();
+    if fields.is_empty() {
+        ReturnShape::None
+    } else {
+        ReturnShape::Struct(fields)
+    }
 }
 
 struct Instrumenter<'a> {
@@ -1082,6 +1168,7 @@ struct Instrumenter<'a> {
     tokens: &'a [Token],
     current_instruction: String,
     current_offset: usize,
+    return_shape: ReturnShape,
     scopes: Vec<BTreeMap<String, Option<ValueType>>>,
     points: Vec<TracePoint>,
     pending: Vec<PendingPoint>,
@@ -1108,18 +1195,36 @@ impl<'a> Instrumenter<'a> {
     }
 
     fn add_point(&mut self, name: &str, value: ValueType) {
+        self.push_point(
+            name.to_owned(),
+            value,
+            self.current_offset,
+            None,
+            self.current_instruction.clone(),
+        );
+    }
+
+    fn push_point(
+        &mut self,
+        variable: String,
+        variable_type: ValueType,
+        offset: usize,
+        prelude: Option<String>,
+        instruction: String,
+    ) {
         let point_index = self.points.len() as u32;
         self.points.push(TracePoint {
             result_id: point_index,
-            instruction: self.current_instruction.clone(),
-            kind: value.kind(),
-            components: value.components,
+            instruction,
+            kind: variable_type.kind(),
+            components: variable_type.components,
         });
         self.pending.push(PendingPoint {
-            offset: self.current_offset,
+            offset,
             point_index,
-            variable_type: value,
-            variable: name.to_owned(),
+            variable_type,
+            variable,
+            prelude,
         });
     }
 
@@ -1263,6 +1368,9 @@ impl<'a> Instrumenter<'a> {
         }
         if text == "return" {
             let semicolon = self.statement_end(start, end)?;
+            if trace_insert {
+                self.analyze_return(start, semicolon);
+            }
             return Ok(semicolon + 1);
         }
         let semicolon = self.statement_end(start, end)?;
@@ -1306,6 +1414,53 @@ impl<'a> Instrumenter<'a> {
         let next = self.parse_statement(start, end, false);
         self.scopes.pop();
         next
+    }
+
+    fn analyze_return(&mut self, start: usize, semicolon: usize) {
+        if semicolon <= start + 1 {
+            return;
+        }
+        let expression = self.source[self.tokens[start + 1].start..self.tokens[semicolon].start]
+            .trim()
+            .to_owned();
+        if expression.is_empty() {
+            return;
+        }
+        let instruction = normalize_statement(
+            self.source,
+            self.tokens[start].start,
+            self.tokens[semicolon].end,
+        );
+        let offset = self.tokens[start].start;
+        match self.return_shape.clone() {
+            ReturnShape::None => {}
+            ReturnShape::Scalar(value) => {
+                let point = self.points.len() as u32;
+                let variable = format!("__lampas_trace_return{point}");
+                let prelude = format!("auto {variable} = ({expression});");
+                self.push_point(variable, value, offset, Some(prelude), instruction);
+            }
+            ReturnShape::Struct(fields) => {
+                let point = self.points.len() as u32;
+                let temp = format!("__lampas_trace_return{point}");
+                let mut first = true;
+                for field in fields {
+                    let prelude = if first {
+                        first = false;
+                        Some(format!("auto {temp} = ({expression});"))
+                    } else {
+                        None
+                    };
+                    self.push_point(
+                        format!("{temp}.{}", field.name),
+                        field.value,
+                        offset,
+                        prelude,
+                        instruction.clone(),
+                    );
+                }
+            }
+        }
     }
 
     fn analyze_statement(
@@ -1857,11 +2012,13 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
         format!("\nmetal::uint __lampas_trace_count = 0u;\nbool __lampas_trace_match = {guard};\n"),
     ));
 
+    let return_type = return_shape(source, &tokens, &found, &structs);
     let mut instrumenter = Instrumenter {
         source,
         tokens: &tokens,
         current_instruction: String::new(),
         current_offset: 0,
+        return_shape: return_type,
         scopes: vec![BTreeMap::new()],
         points: Vec::new(),
         pending: Vec::new(),
@@ -1880,6 +2037,9 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
     let mut point_edits: Vec<(usize, u32, String)> = Vec::new();
     for pending in &instrumenter.pending {
         let mut code = String::new();
+        if let Some(prelude) = &pending.prelude {
+            code.push_str(prelude);
+        }
         emit_point_code(
             &mut code,
             pending.point_index as usize,
@@ -1890,12 +2050,29 @@ pub fn instrument(source: &str, config: &TraceConfig) -> Result<Instrumented> {
         point_edits.push((pending.offset, pending.point_index, code));
     }
     point_edits.sort_by_key(|(offset, point_index, _)| (*offset, *point_index));
-    token_edits.extend(
-        point_edits
-            .into_iter()
-            .map(|(offset, _, code)| (offset, code)),
-    );
+    let mut merged: Vec<(usize, String)> = Vec::new();
+    for (offset, _, code) in point_edits {
+        if let Some((last_offset, last_code)) = merged.last_mut()
+            && *last_offset == offset
+        {
+            last_code.push_str(&code);
+        } else {
+            merged.push((offset, code));
+        }
+    }
+    token_edits.extend(merged);
     token_edits.sort_by_key(|(offset, _)| *offset);
+    let mut merged: Vec<(usize, String)> = Vec::new();
+    for (offset, text) in token_edits {
+        if let Some((last_offset, last_text)) = merged.last_mut()
+            && *last_offset == offset
+        {
+            last_text.push_str(&text);
+        } else {
+            merged.push((offset, text));
+        }
+    }
+    let token_edits = merged;
     let mut output = String::with_capacity(
         source.len()
             + token_edits

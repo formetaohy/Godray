@@ -783,7 +783,6 @@ fn write_trace_capture(path: &Path) {
 #include <metal_stdlib>
 using namespace metal;
 vertex float4 vs() {
-    return float4(0.0, 0.0, 0.0, 1.0);
 }
 fragment float4 fs(float4 p [[position]]) {
     float x = p.x;

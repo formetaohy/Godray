@@ -7,7 +7,7 @@ use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
 
 use crate::{Command, ContentStageArg, Error};
-use lampas_query::adapter::direct3d::command_description;
+use lampas_query::adapter::direct3d::{command_description, marker_detail};
 
 fn is_direct3d(path: &Path) -> Result<bool, Error> {
     let file = lampas_format::RawFile::open(path)?;
@@ -1018,13 +1018,12 @@ fn calls_text(capture: &Capture, frame: u32) -> String {
                         md::MarkerKind::Begin => "marker-begin",
                         md::MarkerKind::End => "marker-end",
                     };
-                    let _ = writeln!(
-                        out,
-                        "{sequence} q{} 0 {kind} metadata {} bytes {}",
-                        queue.raw(),
-                        marker.metadata,
-                        marker.data.len()
-                    );
+                    let detail = marker_detail(marker);
+                    if detail.is_empty() {
+                        let _ = writeln!(out, "{sequence} q{} 0 {kind}", queue.raw());
+                    } else {
+                        let _ = writeln!(out, "{sequence} q{} 0 {kind} {detail}", queue.raw());
+                    }
                     count += 1;
                 }
                 md::Submission::UpdateTileMappings { queue, update } => {

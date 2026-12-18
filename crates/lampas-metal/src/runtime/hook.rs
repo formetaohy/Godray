@@ -370,7 +370,56 @@ fn install_command_buffer(command_buffer: *mut AnyObject) {
     );
 }
 
+pub(super) fn install_debug_groups(encoder: *mut AnyObject) {
+    let _ = install_optional(
+        encoder,
+        "pushDebugGroup:",
+        sel!(pushDebugGroup:),
+        replacement_push_debug_group as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "popDebugGroup",
+        sel!(popDebugGroup),
+        replacement_pop_debug_group as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_push_debug_group(
+    this: *mut AnyObject,
+    sel: Sel,
+    label: *mut AnyObject,
+) {
+    let call = original!(
+        "pushDebugGroup:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, label) };
+    let text = if label.is_null() {
+        String::new()
+    } else {
+        unsafe { metadata::nsstring(label) }.to_string()
+    };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(capturer, owner, md::Command::PushDebugGroup { label: text });
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_pop_debug_group(this: *mut AnyObject, sel: Sel) {
+    let call = original!(
+        "popDebugGroup",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(capturer, owner, md::Command::PopDebugGroup);
+    });
+}
+
 fn install_render_encoder(encoder: *mut AnyObject) {
+    install_debug_groups(encoder);
     let _ = install(
         encoder,
         "setRenderPipelineState:",
@@ -676,6 +725,7 @@ fn install_render_encoder(encoder: *mut AnyObject) {
 }
 
 fn install_compute_encoder(encoder: *mut AnyObject) {
+    install_debug_groups(encoder);
     let _ = install(
         encoder,
         "setComputePipelineState:",
@@ -745,6 +795,7 @@ fn install_compute_encoder(encoder: *mut AnyObject) {
 }
 
 fn install_blit_encoder(encoder: *mut AnyObject) {
+    install_debug_groups(encoder);
     let _ = install(
         encoder,
         "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
@@ -766,6 +817,7 @@ fn install_blit_encoder(encoder: *mut AnyObject) {
 }
 
 fn install_acceleration_encoder(encoder: *mut AnyObject) {
+    install_debug_groups(encoder);
     let _ = install_optional(
         encoder,
         "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:",

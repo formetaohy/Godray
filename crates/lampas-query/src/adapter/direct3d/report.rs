@@ -207,6 +207,7 @@ fn event_kind(command: &md::Command) -> EventKind {
             EventKind::AccelerationStructureOperation
         }
         md::Command::VideoSetProtectedSession { .. } => EventKind::State,
+        md::Command::Marker(_) => EventKind::Marker,
         _ => EventKind::Other,
     }
 }
@@ -3539,7 +3540,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 }
                 .to_owned(),
                 queue: queue.raw().to_string(),
-                detail: format!("metadata {} bytes {}", marker.metadata, marker.data.len()),
+                detail: crate::adapter::direct3d::marker_detail(marker),
             },
             md::Submission::UpdateTileMappings { queue, update } => SubmissionInfo {
                 sequence,

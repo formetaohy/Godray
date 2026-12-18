@@ -904,7 +904,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
         "event 6 resolve-query heap 10 type 2 start 0 count 1 -> 1@0",
     );
     assert_success(&reply, "event 7 predication 1@0 op 0");
-    assert_success(&reply, "event 8 marker metadata 1 bytes 1");
+    assert_success(&reply, "event 8 marker \"A\"");
     assert_success(&reply, "event 9 copy-tiles 2 -> 1@0");
     assert_success(&reply, "event 10 clear-state pipeline none");
     assert_success(&reply, "events 10");
@@ -925,7 +925,7 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     assert_success(&reply, "5 10 0 1 1000000000");
     let reply = run_command(format!("events {quoted_capture}"));
     assert_success(&reply, "event 1 resolve-subresource 1:0 -> 2:0 format 0x1c");
-    assert_success(&reply, "event 8 marker metadata 1 bytes 1");
+    assert_success(&reply, "event 8 marker \"A\"");
 }
 
 #[test]

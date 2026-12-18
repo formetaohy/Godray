@@ -516,6 +516,10 @@ pub enum Command {
     DrawPatches(PatchDrawArguments),
     DrawIndexedPatches(IndexedPatchDrawArguments),
     SetTessellationFactorScale(f32),
+    PushDebugGroup {
+        label: String,
+    },
+    PopDebugGroup,
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -1038,6 +1042,11 @@ impl Command {
                 writer.u8(71);
                 writer.u32(scale.to_bits());
             }
+            Self::PushDebugGroup { label } => {
+                writer.u8(72);
+                writer.string(label)?;
+            }
+            Self::PopDebugGroup => writer.u8(73),
         }
         Ok(())
     }
@@ -1336,6 +1345,10 @@ impl Command {
                 tessellation_factor_buffer_instance_stride: reader.u64()?,
             }),
             71 => Self::SetTessellationFactorScale(f32::from_bits(reader.u32()?)),
+            72 => Self::PushDebugGroup {
+                label: reader.string()?,
+            },
+            73 => Self::PopDebugGroup,
             value => return Err(unknown_tag("metal command", value)),
         };
         Ok(command)

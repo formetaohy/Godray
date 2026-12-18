@@ -1224,6 +1224,8 @@ impl Capture {
             | md::Command::SetFrontFacingWinding(_)
             | md::Command::SetTriangleFillMode(_)
             | md::Command::SetTessellationFactorScale(_)
+            | md::Command::PushDebugGroup { .. }
+            | md::Command::PopDebugGroup
             | md::Command::DrawPrimitives(_)
             | md::Command::DispatchThreadgroups { .. }
             | md::Command::DispatchThreads { .. }

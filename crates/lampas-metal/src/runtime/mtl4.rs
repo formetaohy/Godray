@@ -1617,6 +1617,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
 }
 
 fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
+    hook::install_debug_groups(encoder);
     let _ = hook::install_optional(
         encoder,
         "endEncoding",
@@ -1800,6 +1801,7 @@ fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
 }
 
 fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
+    hook::install_debug_groups(encoder);
     let _ = hook::install_optional(
         encoder,
         "endEncoding",

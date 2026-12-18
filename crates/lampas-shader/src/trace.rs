@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use lampas_core::ObjectId;
 use rspirv::binary::Disassemble;
 use rspirv::dr::{Block, Instruction, Operand};
@@ -374,6 +376,8 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     let spec_id = resolve_instrument_spec_id(&edit, config.spec_id)?;
     prepare_physical_module(&mut edit);
     let base = emit_address_spec_constant(&mut edit, spec_id);
+    let value_types = collect_value_types(&edit.module);
+    let pointer_bases = collect_pointer_bases(&edit.module);
 
     let mut points = Vec::new();
     let mut pending = Vec::new();
@@ -384,6 +388,29 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 .iter()
                 .rposition(|instruction| instruction.class.opcode == Op::Phi);
             for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                if instruction.class.opcode == Op::Store {
+                    if let Some((pointer, value)) = store_operands(instruction)
+                        && is_output_pointer(&types, &pointer_bases, pointer)
+                        && let Some(value_type) = value_types.get(&value)
+                        && let Some(info) = scalar_info(&types, *value_type)
+                        && info.words() <= MAX_PAYLOAD_WORDS
+                    {
+                        let point = points.len() as u32;
+                        points.push(TracePoint {
+                            result_id: value,
+                            instruction: instruction.disassemble(),
+                            kind: info.kind,
+                            components: info.components,
+                        });
+                        pending.push((
+                            (function_index, block_index, instruction_index),
+                            info,
+                            value,
+                            point,
+                        ));
+                    }
+                    continue;
+                }
                 let (Some(result_type), Some(result_id)) =
                     (instruction.result_type, instruction.result_id)
                 else {
@@ -442,6 +469,82 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
         spec_id,
         capacity: config.capacity,
     })
+}
+
+fn collect_value_types(module: &rspirv::dr::Module) -> HashMap<Word, Word> {
+    let mut types = HashMap::new();
+    for instruction in &module.types_global_values {
+        if let (Some(result_type), Some(result_id)) =
+            (instruction.result_type, instruction.result_id)
+        {
+            types.insert(result_id, result_type);
+        }
+    }
+    for function in &module.functions {
+        for parameter in &function.parameters {
+            if let (Some(result_type), Some(result_id)) =
+                (parameter.result_type, parameter.result_id)
+            {
+                types.insert(result_id, result_type);
+            }
+        }
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if let (Some(result_type), Some(result_id)) =
+                    (instruction.result_type, instruction.result_id)
+                {
+                    types.insert(result_id, result_type);
+                }
+            }
+        }
+    }
+    types
+}
+
+fn collect_pointer_bases(module: &rspirv::dr::Module) -> HashMap<Word, Word> {
+    let mut bases = HashMap::new();
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                let Some(result_id) = instruction.result_id else {
+                    continue;
+                };
+                let is_pointer_op = matches!(
+                    instruction.class.opcode,
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                );
+                if !is_pointer_op {
+                    continue;
+                }
+                if let Some(Operand::IdRef(base)) = instruction.operands.first() {
+                    bases.insert(result_id, *base);
+                }
+            }
+        }
+    }
+    bases
+}
+
+fn is_output_pointer(types: &TypeIndex, bases: &HashMap<Word, Word>, pointer: Word) -> bool {
+    let mut current = pointer;
+    for _ in 0..32 {
+        if types.variable_storage(current) == Some(StorageClass::Output) {
+            return true;
+        }
+        let Some(base) = bases.get(&current) else {
+            return false;
+        };
+        current = *base;
+    }
+    false
+}
+
+fn store_operands(instruction: &Instruction) -> Option<(Word, Word)> {
+    let [Operand::IdRef(pointer), Operand::IdRef(value), ..] = instruction.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((*pointer, *value))
 }
 
 fn find_entry(edit: &EditModule, stage: TraceStage) -> Result<Word> {

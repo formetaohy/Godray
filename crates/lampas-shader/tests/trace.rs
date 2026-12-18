@@ -225,6 +225,36 @@ fn instrument_guards_compute_entry_and_traces_scalar_results() {
     assert!(stores >= 3);
 }
 
+fn fragment_output_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::Fragment as u32, 1];
+    entry.extend(pack_name("main"));
+    entry.push(10);
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::OriginUpperLeft as u32],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFloat, &[3, 32]));
+    words.extend(inst(Op::TypeVector, &[4, 3, 4]));
+    words.extend(inst(Op::TypeFunction, &[5, 2]));
+    words.extend(inst(Op::TypePointer, &[6, 3, 4]));
+    words.extend(inst(Op::Constant, &[3, 7, 0x3f80_0000]));
+    words.extend(inst(Op::Constant, &[3, 8, 0]));
+    words.extend(inst(Op::Variable, &[6, 10, 3]));
+    words.extend(inst(Op::Decorate, &[10, Decoration::Location as u32, 0]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 5]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::CompositeConstruct, &[4, 21, 7, 8, 8, 7]));
+    words.extend(inst(Op::Store, &[10, 21]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
 #[test]
 fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
     let source = fragment_module();
@@ -309,6 +339,39 @@ fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
         },
     );
     assert!(error.is_ok());
+}
+
+#[test]
+fn instrument_traces_output_variable_stores() {
+    let source = fragment_output_module();
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Fragment { x: 3, y: 4 },
+            capacity: 16,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(instrumented.points.len(), 2);
+    assert!(
+        instrumented.points[0]
+            .instruction
+            .contains("OpCompositeConstruct")
+    );
+    assert!(instrumented.points[1].instruction.contains("OpStore"));
+    assert_eq!(instrumented.points[1].result_id, 21);
+    assert_eq!(instrumented.points[1].kind, ScalarKind::Float32);
+    assert_eq!(instrumented.points[1].components, 4);
+    let module = load_module(&instrumented.spirv).unwrap();
+    assert!(module.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| instruction.class.opcode == Op::Store)
+        })
+    }));
 }
 
 fn write_record(bytes: &mut [u8], slot: u32, tag: u32, words: &[u32]) {

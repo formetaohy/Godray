@@ -3,6 +3,7 @@ pub mod constants;
 pub mod fault;
 pub mod history;
 pub mod input;
+pub mod marker;
 pub mod model;
 pub mod reflection;
 pub mod report;
@@ -16,6 +17,7 @@ pub use constants::constants_text;
 pub use fault::fault_report_text;
 pub use history::history_text;
 pub(crate) use input::vertex_input_lines;
+pub use marker::{decode_marker, marker_description, marker_detail};
 pub use model::{
     command_description, command_resources, descriptor_resource, descriptor_resource_id,
 };
