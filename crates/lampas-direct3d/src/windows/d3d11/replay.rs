@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT}
 use windows::Win32::Graphics::Dxgi::{DXGI_HDR_METADATA_TYPE, IDXGIAdapter};
 use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 
+use super::query::{begin_query_guard, create_query, end_query_guard, flush_context, wait_query};
 use super::{content, msaa, translate};
 use crate::d3d11::{Capture, planar_layout};
 use crate::file::Error;
@@ -361,13 +362,18 @@ enum AppliedVariant {
     },
 }
 
-pub(super) struct SceneTrace {
+pub(super) struct SceneProbe {
     pub(super) stage: md::ShaderStage,
     pub(super) shader: ObjectId,
     pub(super) alternate: *mut c_void,
     pub(super) uav: ID3D11UnorderedAccessView,
     pub(super) slot: u32,
     pub(super) event: usize,
+}
+
+pub(super) struct SceneStatistics {
+    pub(super) events: Vec<(u32, &'static str)>,
+    pub(super) queries: BTreeMap<u32, ID3D11Query>,
 }
 
 pub(super) struct SceneHullMirror {
@@ -383,39 +389,6 @@ struct SceneProfile {
     disjoint: ID3D11Query,
 }
 
-struct ProfileTimestampGuard {
-    context: ID3D11DeviceContext,
-    query: ID3D11Query,
-}
-
-impl Drop for ProfileTimestampGuard {
-    fn drop(&mut self) {
-        let context_raw = Interface::as_raw(&self.context);
-        let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
-        unsafe { (vtable.End)(context_raw, Interface::as_raw(&self.query)) };
-    }
-}
-
-fn create_profile_query(device: &ID3D11Device, query: D3D11_QUERY) -> Result<ID3D11Query, Error> {
-    let mut out: Option<ID3D11Query> = None;
-    unsafe {
-        device
-            .CreateQuery(
-                &D3D11_QUERY_DESC {
-                    Query: query,
-                    MiscFlags: 0,
-                },
-                Some(&mut out),
-            )
-            .map_err(|error| {
-                windows_error(format!(
-                    "Direct3D 11 profile query creation failed: {error}"
-                ))
-            })?;
-    }
-    out.ok_or_else(|| windows_error("Direct3D 11 profile query creation returned no query"))
-}
-
 fn create_scene_profile(
     scene: &Scene,
     commands: &[md::Command],
@@ -425,48 +398,15 @@ fn create_scene_profile(
         if lampas_model::profile::direct3d11_command(command).is_none() {
             continue;
         }
-        let start = create_profile_query(&scene.device, D3D11_QUERY_TIMESTAMP)?;
-        let end = create_profile_query(&scene.device, D3D11_QUERY_TIMESTAMP)?;
+        let start = create_query(&scene.device, D3D11_QUERY_TIMESTAMP, "profile")?;
+        let end = create_query(&scene.device, D3D11_QUERY_TIMESTAMP, "profile")?;
         events.insert(index as u32 + 1, (start, end));
     }
     if events.is_empty() {
         return Ok(None);
     }
-    let disjoint = create_profile_query(&scene.device, D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+    let disjoint = create_query(&scene.device, D3D11_QUERY_TIMESTAMP_DISJOINT, "profile")?;
     Ok(Some(SceneProfile { events, disjoint }))
-}
-
-fn read_profile_query<T: Default>(
-    context: &ID3D11DeviceContext,
-    query: &ID3D11Query,
-) -> Result<T, Error> {
-    let context_raw = Interface::as_raw(context);
-    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
-    let mut data = T::default();
-    let size = u32::try_from(std::mem::size_of::<T>())
-        .map_err(|_| windows_error("Direct3D 11 profile query size exceeds u32"))?;
-    loop {
-        let result = unsafe {
-            (vtable.GetData)(
-                context_raw,
-                Interface::as_raw(query),
-                (&mut data as *mut T).cast::<c_void>(),
-                size,
-                0,
-            )
-        };
-        if result.0 == 0 {
-            return Ok(data);
-        }
-        if result.0 == 1 {
-            std::thread::sleep(Duration::from_micros(10));
-            continue;
-        }
-        return Err(windows_error(format!(
-            "Direct3D 11 profile timestamp query failed: 0x{:08x}",
-            result.0
-        )));
-    }
 }
 
 fn finish_scene_profile(
@@ -481,13 +421,13 @@ fn finish_scene_profile(
     unsafe { (vtable.End)(context_raw, Interface::as_raw(&profile.disjoint)) };
     flush_context(context);
     let disjoint: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT =
-        read_profile_query(context, &profile.disjoint)?;
+        wait_query(context, &profile.disjoint, "profile timestamp")?;
     let valid = !disjoint.Disjoint.as_bool() && disjoint.Frequency != 0;
     let mut samples = Vec::with_capacity(profile.events.len());
     for (event, (start, end)) in &profile.events {
         let nanos = if valid {
-            let start = read_profile_query::<u64>(context, start)?;
-            let end = read_profile_query::<u64>(context, end)?;
+            let start = wait_query::<u64>(context, start, "profile timestamp")?;
+            let end = wait_query::<u64>(context, end, "profile timestamp")?;
             Some(end.saturating_sub(start) as f64 * 1_000_000_000.0 / disjoint.Frequency as f64)
         } else {
             None
@@ -529,8 +469,9 @@ pub(super) struct Scene {
     info_queue: Option<ID3D11InfoQueue>,
     bound: BoundState,
     variant_states: Vec<StateHandle>,
-    pub(super) trace: Option<SceneTrace>,
+    pub(super) probe: Option<SceneProbe>,
     pub(super) hull_mirror: Option<SceneHullMirror>,
+    pub(super) statistics: Option<SceneStatistics>,
     profile: Option<SceneProfile>,
 }
 
@@ -607,8 +548,9 @@ impl Scene {
             info_queue,
             bound: BoundState::default(),
             variant_states: Vec::new(),
-            trace: None,
+            probe: None,
             hull_mirror: None,
+            statistics: None,
             profile: None,
         };
         scene.create_resources(capture)?;
@@ -3662,15 +3604,15 @@ impl Scene {
                 }
             }
             if is_main_context
-                && let Some(trace) = self.trace.as_ref()
-                && index + 1 == trace.event
+                && let Some(probe) = self.probe.as_ref()
+                && index + 1 == probe.event
             {
-                let uav_raw = Interface::as_raw(&trace.uav);
-                match trace.stage {
+                let uav_raw = Interface::as_raw(&probe.uav);
+                match probe.stage {
                     md::ShaderStage::Compute => unsafe {
                         (vtable.CSSetUnorderedAccessViews)(
                             context_raw,
-                            trace.slot,
+                            probe.slot,
                             1,
                             &uav_raw,
                             std::ptr::null(),
@@ -3686,7 +3628,7 @@ impl Scene {
                             D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
                             std::ptr::null(),
                             std::ptr::null_mut(),
-                            trace.slot,
+                            probe.slot,
                             1,
                             &uav_raw,
                             std::ptr::null(),
@@ -3707,11 +3649,16 @@ impl Scene {
                     .and_then(|profile| profile.events.get(&event))
                     .map(|(start, end)| {
                         unsafe { (vtable.End)(context_raw, Interface::as_raw(start)) };
-                        ProfileTimestampGuard {
-                            context: context.clone(),
-                            query: end.clone(),
-                        }
+                        end_query_guard(context, end)
                     })
+            } else {
+                None
+            };
+            let statistics_guard = if is_main_context {
+                self.statistics
+                    .as_ref()
+                    .and_then(|statistics| statistics.queries.get(&event))
+                    .map(|query| begin_query_guard(context, query))
             } else {
                 None
             };
@@ -3795,11 +3742,11 @@ impl Scene {
                 } => {
                     let raw = match shader {
                         Some(id) => {
-                            if let Some(trace) = self.trace.as_ref()
-                                && *stage == trace.stage
-                                && *id == trace.shader
+                            if let Some(probe) = self.probe.as_ref()
+                                && *stage == probe.stage
+                                && *id == probe.shader
                             {
-                                trace.alternate
+                                probe.alternate
                             } else if let Some(hull) = self.hull_mirror.as_ref()
                                 && *stage == md::ShaderStage::Hull
                                 && *id == hull.shader
@@ -5086,6 +5033,7 @@ impl Scene {
                 }
             }
             drop(profile_guard);
+            drop(statistics_guard);
             if let Some(applied) = applied {
                 Self::restore_variant(context, applied)?;
             }
@@ -5525,12 +5473,6 @@ pub fn read_stream_output_vertices(
     let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
     unsafe { (vtable.Flush)(context_raw) };
     Ok(vertices)
-}
-
-fn flush_context(context: &ID3D11DeviceContext) {
-    let raw = Interface::as_raw(context);
-    let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext_Vtbl) };
-    unsafe { (vtable.Flush)(raw) };
 }
 
 fn read_scene_contents(

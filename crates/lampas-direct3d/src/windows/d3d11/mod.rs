@@ -1,8 +1,11 @@
 mod capture;
 mod content;
+mod instrumentation;
 pub mod mesh;
 mod msaa;
+mod query;
 mod replay;
+mod shader;
 mod trace;
 mod translate;
 
@@ -10,6 +13,7 @@ pub(crate) use capture::{
     DeviceOwner, ORIGINAL_CREATE_DEVICE, ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN, attach,
     create_device_and_swap_chain_hook, create_device_hook, device_owner,
 };
+pub use instrumentation::{instrumentation, shader_instrumentation};
 pub use mesh::capture_mesh;
 pub use replay::{profile, read_stream_output_vertices, replay};
 pub use trace::shader_trace;

@@ -2877,6 +2877,34 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
     GpuProfile::new(spans)
 }
 
+pub fn shader_counters_text(
+    out: &mut String,
+    layout: &lampas_shader::counts::Plan,
+    counters: &lampas_shader::counts::Counters,
+) {
+    use std::fmt::Write as _;
+    for block in &layout.blocks {
+        let _ = writeln!(
+            out,
+            "block index={} count={} firstInstruction={} instructions={}",
+            block.index,
+            counters.blocks[block.index as usize],
+            block.first_instruction,
+            block.instruction_count
+        );
+    }
+    for instruction in &layout.instructions {
+        let _ = writeln!(
+            out,
+            "instruction index={} block={} count={} text={}",
+            instruction.index,
+            instruction.block,
+            counters.instructions[instruction.index as usize],
+            crate::adapter::format::quote(&instruction.text)
+        );
+    }
+}
+
 pub fn shader_instrumentation_text(
     frame: u32,
     event: u32,
@@ -2892,26 +2920,7 @@ pub fn shader_instrumentation_text(
         report.layout.blocks.len(),
         report.layout.instructions.len()
     );
-    for block in &report.layout.blocks {
-        let _ = writeln!(
-            out,
-            "block index={} count={} firstInstruction={} instructions={}",
-            block.index,
-            report.counters.blocks[block.index as usize],
-            block.first_instruction,
-            block.instruction_count
-        );
-    }
-    for instruction in &report.layout.instructions {
-        let _ = writeln!(
-            out,
-            "instruction index={} block={} count={} text={}",
-            instruction.index,
-            instruction.block,
-            report.counters.instructions[instruction.index as usize],
-            crate::adapter::format::quote(&instruction.text)
-        );
-    }
+    shader_counters_text(&mut out, &report.layout, &report.counters);
     out
 }
 

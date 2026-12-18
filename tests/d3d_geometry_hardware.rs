@@ -622,6 +622,87 @@ fn instrumentation_counts_and_values_hardware() {
 }
 
 #[test]
+fn instrumentation_direct3d11_hardware() {
+    let capture = match capture_api_format("instrumentation-d3d11", "vertex", 3, true, true) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11 instrumentation hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 instrumentation setup failed: {reason}"),
+    };
+    let capture_arg = capture.capture.to_string_lossy().into_owned();
+    let event_arg = capture.event.to_string();
+    let output = lampas(
+        &capture.registry,
+        &[
+            "instrumentation",
+            &capture_arg,
+            "--event",
+            &event_arg,
+            "--stage",
+            "vertex",
+            "--validate",
+        ],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "instrumentation failed:\nstdout:{listing}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(listing.contains("stage vertex shader"), "{listing}");
+    assert!(listing.contains("block index=0 count=18"), "{listing}");
+    assert!(
+        listing.contains("instruction index=0 block=0 count=18"),
+        "{listing}"
+    );
+    let output = lampas(
+        &capture.registry,
+        &[
+            "instrumentation",
+            &capture_arg,
+            "--event",
+            &event_arg,
+            "--stage",
+            "vertex",
+            "--vertex",
+            "2",
+            "--instance",
+            "1",
+            "--validate",
+        ],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "instrumentation values failed:\nstdout:{listing}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(listing.contains("trace pipeline 0 shader"), "{listing}");
+    assert!(
+        listing.contains("invocation vertex 2 instance 1"),
+        "{listing}"
+    );
+    let output = lampas(
+        &capture.registry,
+        &["instrumentation", &capture_arg, "--validate"],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "instrumentation metrics failed:\nstdout:{listing}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(
+        listing.contains(&format!("value event={event_arg} kind=draw-instanced")),
+        "{listing}"
+    );
+    assert!(listing.contains("iaVertices=18"), "{listing}");
+    assert!(listing.contains("vsInvocations=18"), "{listing}");
+}
+
+#[test]
 fn vertex_parity_hardware() {
     assert_exact_parity("vertex", "vertex", 3);
 }

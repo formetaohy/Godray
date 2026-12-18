@@ -15,6 +15,25 @@ use lampas_model::profile::{GpuProfile, ProfileSample, ProfileSpan};
 use crate::adapter::Error;
 use crate::adapter::direct3d11::sampling::resource_format;
 
+pub fn shader_instrumentation_text(
+    frame: u32,
+    event: u32,
+    report: &lampas_direct3d::windows::D3D11ShaderInstrumentationReport,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "instrumentation frame {frame} event {event} stage {} shader {} blocks {} instructions {}",
+        report.stage.name(),
+        report.shader.raw(),
+        report.layout.blocks.len(),
+        report.layout.instructions.len()
+    );
+    crate::adapter::direct3d::shader_counters_text(&mut out, &report.layout, &report.counters);
+    out
+}
+
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(FileError::Windows(message.into()))
 }

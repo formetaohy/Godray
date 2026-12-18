@@ -43,9 +43,10 @@ mod write;
 pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use d3d11::{
-    capture_mesh as capture_mesh_d3d11, mesh as mesh_d3d11, profile as profile_d3d11,
+    capture_mesh as capture_mesh_d3d11, instrumentation as instrumentation_d3d11,
+    mesh as mesh_d3d11, profile as profile_d3d11,
     read_stream_output_vertices as read_stream_output_vertices_d3d11, replay as replay_d3d11,
-    shader_trace as shader_trace_d3d11,
+    shader_instrumentation as shader_instrumentation_d3d11, shader_trace as shader_trace_d3d11,
 };
 #[cfg(windows)]
 pub use inject::spawn_captured;
@@ -160,6 +161,14 @@ pub struct InstrumentationReport {
     pub frame: u32,
     pub events: Vec<InstrumentationEvent>,
     pub validation: Option<ValidationReport>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct D3D11ShaderInstrumentationReport {
+    pub shader: ObjectId,
+    pub stage: lampas_shader::trace::TraceStage,
+    pub layout: lampas_shader::counts::Plan,
+    pub counters: lampas_shader::counts::Counters,
 }
 
 #[cfg(not(windows))]
@@ -319,6 +328,30 @@ pub fn shader_trace_d3d11(
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 11 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn instrumentation_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _validate: bool,
+) -> Result<InstrumentationReport, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 instrumentation is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn shader_instrumentation_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: lampas_model::direct3d11::ShaderStage,
+    _validate: bool,
+) -> Result<D3D11ShaderInstrumentationReport, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 shader instrumentation is only available on Windows".to_owned(),
     ))
 }
 

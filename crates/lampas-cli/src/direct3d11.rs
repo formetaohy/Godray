@@ -21,6 +21,20 @@ fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(FileError::Windows(message.into()))
 }
 
+fn direct3d11_stage(stage: crate::ShaderTraceArg, purpose: &str) -> Result<md::ShaderStage, Error> {
+    match stage {
+        crate::ShaderTraceArg::Fragment => Ok(md::ShaderStage::Pixel),
+        crate::ShaderTraceArg::Compute => Ok(md::ShaderStage::Compute),
+        crate::ShaderTraceArg::Vertex => Ok(md::ShaderStage::Vertex),
+        crate::ShaderTraceArg::Geometry => Ok(md::ShaderStage::Geometry),
+        crate::ShaderTraceArg::TessellationControl => Ok(md::ShaderStage::Hull),
+        crate::ShaderTraceArg::TessellationEvaluation => Ok(md::ShaderStage::Domain),
+        _ => Err(d3d_error(format!(
+            "{purpose} supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages"
+        ))),
+    }
+}
+
 pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<String>, Error> {
     match command {
         Command::Summary { capture, .. } => {
@@ -592,13 +606,118 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 &data,
             )))
         }
-        Command::Instrumentation { capture, .. } => {
+        Command::Instrumentation {
+            capture,
+            event,
+            stage,
+            pixel,
+            vertex,
+            instance,
+            invocation,
+            primitive,
+            invocation_index,
+            tess_coord,
+            export,
+            records,
+            validate,
+            ..
+        } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
-            Err(Error::Direct3D11Unsupported {
-                command: "instrumentation",
-            })
+            let data = d3d11::Capture::load(capture, Verification::Complete)?;
+            let index = data.select_frame(frame)?;
+            match (event, stage) {
+                (None, None) => {
+                    if pixel.is_some()
+                        || vertex.is_some()
+                        || invocation.is_some()
+                        || primitive.is_some()
+                        || invocation_index.is_some()
+                        || tess_coord.is_some()
+                        || export.is_some()
+                    {
+                        return Err(Error::ShaderInstrumentationSelection(
+                            "shader value selection requires --event and --stage",
+                        ));
+                    }
+                    let report =
+                        lampas_direct3d::windows::instrumentation_d3d11(&data, index, *validate)?;
+                    if let Some(validation) = &report.validation
+                        && validation.errors > 0
+                    {
+                        return Err(Error::Direct3D11Validation {
+                            count: validation.errors,
+                            messages: validation.messages.join("\n"),
+                        });
+                    }
+                    Ok(Some(
+                        lampas_query::adapter::direct3d11::instrumentation_text(index, &report),
+                    ))
+                }
+                (Some(event), Some(stage)) => {
+                    if export.is_some() {
+                        return Err(d3d_error(
+                            "--export is only supported for Direct3D 12 ray tracing and state object shader instrumentation",
+                        ));
+                    }
+                    let shader_stage =
+                        direct3d11_stage(*stage, "Direct3D 11 shader instrumentation")?;
+                    let values_requested = pixel.is_some()
+                        || vertex.is_some()
+                        || invocation.is_some()
+                        || primitive.is_some()
+                        || invocation_index.is_some()
+                        || tess_coord.is_some();
+                    if values_requested
+                        && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
+                    {
+                        return Err(Error::ShaderTraceRecords {
+                            max: lampas_shader::trace::MAX_CAPACITY,
+                        });
+                    }
+                    let selection = if values_requested {
+                        Some(crate::trace_invocation(
+                            *stage,
+                            pixel.as_deref(),
+                            *vertex,
+                            *instance,
+                            invocation.as_deref(),
+                            *primitive,
+                            *invocation_index,
+                            tess_coord.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let report = lampas_direct3d::windows::shader_instrumentation_d3d11(
+                        &data,
+                        index,
+                        *event,
+                        shader_stage,
+                        *validate,
+                    )?;
+                    let mut text = lampas_query::adapter::direct3d11::shader_instrumentation_text(
+                        index, *event, &report,
+                    );
+                    if let Some(selection) = selection {
+                        let trace = lampas_direct3d::windows::shader_trace_d3d11(
+                            &data,
+                            index,
+                            *event,
+                            shader_stage,
+                            selection,
+                            *validate,
+                            *records,
+                        )?;
+                        text.push_str(&crate::report::shader_trace(&trace));
+                    }
+                    Ok(Some(text))
+                }
+                _ => Err(Error::ShaderInstrumentationSelection(
+                    "--event and --stage must be provided together",
+                )),
+            }
         }
         Command::Submissions { capture, .. } => {
             if !is_direct3d11(capture)? {
@@ -660,19 +779,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                     "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
-            let shader_stage = match stage {
-                crate::ShaderTraceArg::Fragment => md::ShaderStage::Pixel,
-                crate::ShaderTraceArg::Compute => md::ShaderStage::Compute,
-                crate::ShaderTraceArg::Vertex => md::ShaderStage::Vertex,
-                crate::ShaderTraceArg::Geometry => md::ShaderStage::Geometry,
-                crate::ShaderTraceArg::TessellationControl => md::ShaderStage::Hull,
-                crate::ShaderTraceArg::TessellationEvaluation => md::ShaderStage::Domain,
-                _ => {
-                    return Err(d3d_error(
-                        "Direct3D 11 shader trace supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages",
-                    ));
-                }
-            };
+            let shader_stage = direct3d11_stage(*stage, "Direct3D 11 shader trace")?;
             if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
                 return Err(Error::ShaderTraceRecords {
                     max: lampas_shader::trace::MAX_CAPACITY,

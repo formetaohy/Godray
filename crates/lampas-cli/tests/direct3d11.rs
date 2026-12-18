@@ -1983,6 +1983,25 @@ fn shader_trace_rejects_unsupported_direct3d11_stage() {
 }
 
 #[test]
+fn shader_instrumentation_rejects_unsupported_direct3d11_stage() {
+    let dir = TempDir::new("instrumentation-stage");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!(
+        "instrumentation {quoted_capture} --event 1 --stage task"
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(
+        reply.text.contains(
+            "Direct3D 11 shader instrumentation supports only vertex, tessellation control, tessellation evaluation, geometry, fragment and compute stages"
+        ),
+        "{}",
+        reply.text
+    );
+}
+
+#[test]
 fn direct3d11_messages_reports_unsupported() {
     let dir = TempDir::new("messages");
     let capture = dir.path().join("capture.lcap");
