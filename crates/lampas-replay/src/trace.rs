@@ -4,8 +4,9 @@ pub use lampas_shader::trace::Trace;
 use lampas_shader::trace::{self, Invocation, TraceConfig};
 
 use crate::error::Error;
-use crate::instrument::{InstrumentedModule, ShaderProbe};
+use crate::instrument::{InstrumentedModule, ShaderObjectBinding, ShaderProbe, ShaderProbeBinding};
 use crate::replay::{Boundary, Options, ProbeResult};
+use crate::shader_probe::ProbeBinding;
 
 pub fn trace(
     capture: &Capture,
@@ -27,11 +28,24 @@ pub fn trace(
     )
     .map_err(|error| Error::UnsupportedCapture(format!("shader trace instrumentation: {error}")))?;
     let alternate = ObjectId::from_raw(0x7fff_3000 + target.pipeline.raw());
+    let shader_object = target.binding == ProbeBinding::ShaderObject;
+    let binding = match target.binding {
+        ProbeBinding::Pipeline { bind_point } => ShaderProbeBinding::Pipeline {
+            original: target.pipeline,
+            alternate,
+            bind_point,
+        },
+        ProbeBinding::ShaderObject => {
+            ShaderProbeBinding::ShaderObjects(vec![ShaderObjectBinding {
+                original: target.pipeline,
+                alternate,
+                stage: target.stage_flag,
+            }])
+        }
+    };
     let points = instrumented.points;
     let probe = ShaderProbe {
-        pipeline: target.pipeline,
-        alternate,
-        bind_point: target.bind_point,
+        binding,
         start: target.start,
         end: target.end,
         command: target.command,
@@ -76,6 +90,7 @@ pub fn trace(
         value: Trace {
             pipeline: target.pipeline,
             shader: target.module,
+            shader_object,
             stage,
             invocation,
             points,

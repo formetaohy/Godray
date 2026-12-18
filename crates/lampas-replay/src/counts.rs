@@ -4,12 +4,16 @@ use lampas_shader::counts::{Counters, Plan};
 use lampas_shader::trace::TraceStage;
 
 use crate::error::Error;
-use crate::instrument::{Instrumentation, InstrumentedModule, ShaderProbe};
+use crate::instrument::{
+    Instrumentation, InstrumentedModule, ShaderObjectBinding, ShaderProbe, ShaderProbeBinding,
+};
 use crate::replay::{Boundary, Options, ValidationReport};
+use crate::shader_probe::ProbeBinding;
 
 pub struct ShaderCounters {
     pub pipeline: ObjectId,
     pub shader: ObjectId,
+    pub shader_object: bool,
     pub stage: TraceStage,
     pub plan: Plan,
     pub counters: Counters,
@@ -29,10 +33,23 @@ pub fn instrument(
     let plan = instrumented.plan;
     let alternate = ObjectId::from_raw(0x7fff_5000 + target.pipeline.raw());
     let module_id = ObjectId::from_raw(0x7fff_7000 + target.pipeline.raw());
+    let shader_object = target.binding == ProbeBinding::ShaderObject;
+    let binding = match target.binding {
+        ProbeBinding::Pipeline { bind_point } => ShaderProbeBinding::Pipeline {
+            original: target.pipeline,
+            alternate,
+            bind_point,
+        },
+        ProbeBinding::ShaderObject => {
+            ShaderProbeBinding::ShaderObjects(vec![ShaderObjectBinding {
+                original: target.pipeline,
+                alternate,
+                stage: target.stage_flag,
+            }])
+        }
+    };
     let probe = ShaderProbe {
-        pipeline: target.pipeline,
-        alternate,
-        bind_point: target.bind_point,
+        binding,
         start: target.start,
         end: target.end,
         command: target.command,
@@ -77,6 +94,7 @@ pub fn instrument(
     Ok(ShaderCounters {
         pipeline: target.pipeline,
         shader: target.module,
+        shader_object,
         stage,
         plan,
         counters,

@@ -1872,9 +1872,10 @@ pub fn profile(profile: &lampas_replay::Profile) -> String {
 }
 
 pub fn messages(messages: &lampas_replay::message::Messages) -> String {
-    messages_text(
+    messages_text_kind(
         messages.event,
         messages.pipeline,
+        messages.shader_object,
         &messages.sites,
         &messages.records,
         messages.capacity,
@@ -1890,15 +1891,39 @@ pub fn messages_text(
     capacity: u32,
     truncated: bool,
 ) -> String {
-    let mut out = format!(
-        "messages event={} pipeline={} sites={} count={} capacity={} truncated {}\n",
-        event,
-        pipeline,
-        sites.len(),
-        records.len(),
-        capacity,
-        flag(truncated),
-    );
+    messages_text_kind(event, pipeline, false, sites, records, capacity, truncated)
+}
+
+fn messages_text_kind(
+    event: u32,
+    pipeline: lampas_core::ObjectId,
+    shader_object: bool,
+    sites: &[lampas_shader::message::MessageSite],
+    records: &[lampas_shader::message::Message],
+    capacity: u32,
+    truncated: bool,
+) -> String {
+    let mut out = if shader_object {
+        format!(
+            "messages event={} shaderObject={} sites={} count={} capacity={} truncated {}\n",
+            event,
+            pipeline,
+            sites.len(),
+            records.len(),
+            capacity,
+            flag(truncated),
+        )
+    } else {
+        format!(
+            "messages event={} pipeline={} sites={} count={} capacity={} truncated {}\n",
+            event,
+            pipeline,
+            sites.len(),
+            records.len(),
+            capacity,
+            flag(truncated),
+        )
+    };
     for (index, message) in records.iter().enumerate() {
         out.push_str(&format!(
             "message {} site={} stage={} {} text={}\n",
@@ -1913,16 +1938,28 @@ pub fn messages_text(
 }
 
 pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
-    let mut out = format!(
-        "trace pipeline {} shader {} stage {} invocation {} records {} capacity {} truncated {}\n",
-        trace.pipeline,
-        trace.shader,
-        trace.stage.name(),
-        trace.invocation.describe(),
-        trace.records.len(),
-        trace.capacity,
-        flag(trace.truncated),
-    );
+    let mut out = if trace.shader_object {
+        format!(
+            "trace shaderObject {} stage {} invocation {} records {} capacity {} truncated {}\n",
+            trace.pipeline,
+            trace.stage.name(),
+            trace.invocation.describe(),
+            trace.records.len(),
+            trace.capacity,
+            flag(trace.truncated),
+        )
+    } else {
+        format!(
+            "trace pipeline {} shader {} stage {} invocation {} records {} capacity {} truncated {}\n",
+            trace.pipeline,
+            trace.shader,
+            trace.stage.name(),
+            trace.invocation.describe(),
+            trace.records.len(),
+            trace.capacity,
+            flag(trace.truncated),
+        )
+    };
     for (ordinal, record) in trace.records.iter().enumerate() {
         let point = &trace.points[record.point as usize];
         let values = record

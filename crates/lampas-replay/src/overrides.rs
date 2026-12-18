@@ -5,6 +5,7 @@ use lampas_core::ObjectId;
 use lampas_frame::Capture;
 use lampas_model::vulkan::{
     Completeness, Content, ContentLayer, ContentSnapshot, ContentStage, Object,
+    SHADER_CODE_TYPE_SPIRV,
 };
 
 use crate::error::{Error, check};
@@ -154,7 +155,7 @@ fn shader_object_replacement(
     shader: &lampas_model::vulkan::ShaderObject,
     words: &[u32],
 ) -> Result<lampas_model::vulkan::ShaderObject, Error> {
-    if shader.code_type != 0 {
+    if shader.code_type != SHADER_CODE_TYPE_SPIRV {
         return Err(Error::InvalidOverride(format!(
             "shader object {} uses code type {}, which is not SPIR-V and cannot be replaced with SPIR-V",
             id.raw(),
@@ -329,7 +330,7 @@ mod tests {
             flags: 0,
             stage: 0x10,
             next_stage: 0,
-            code_type: 0,
+            code_type: SHADER_CODE_TYPE_SPIRV,
             code: vec![],
             entry_point: "main".to_owned(),
             set_layouts: Vec::new(),
@@ -352,7 +353,7 @@ mod tests {
                 .collect::<Vec<u8>>()
         );
         assert_eq!(replacement.entry_point, "main");
-        shader.code_type = 1;
+        shader.code_type = lampas_model::vulkan::SHADER_CODE_TYPE_BINARY;
         let error = shader_object_replacement(id, &shader, &words).unwrap_err();
         assert!(error.to_string().contains("not SPIR-V"));
     }

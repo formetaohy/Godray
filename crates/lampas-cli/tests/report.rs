@@ -362,6 +362,7 @@ fn shader_trace_reports_typed_invocation_records() {
     let trace = lampas_replay::trace::Trace {
         pipeline: ObjectId::from_raw(16),
         shader: ObjectId::from_raw(15),
+        shader_object: false,
         stage: lampas_shader::trace::TraceStage::Fragment,
         invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
         points: vec![
@@ -405,6 +406,7 @@ trace pipeline 16 shader 15 stage fragment invocation pixel 3,4 records 2 capaci
     let trace = lampas_replay::trace::Trace {
         pipeline: ObjectId::from_raw(16),
         shader: ObjectId::from_raw(15),
+        shader_object: false,
         stage: lampas_shader::trace::TraceStage::Geometry,
         invocation: lampas_shader::trace::Invocation::Geometry {
             primitive: 2,
@@ -427,6 +429,7 @@ fn shader_messages_report_invocation_site_and_text() {
     let messages = lampas_replay::message::Messages {
         event: 8,
         pipeline: ObjectId::from_raw(16),
+        shader_object: false,
         sites: vec![lampas_shader::message::MessageSite {
             site: 0,
             stage: lampas_shader::reflect::ShaderStage::Fragment,

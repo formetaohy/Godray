@@ -283,6 +283,7 @@ pub struct Instrumented {
 pub struct Trace {
     pub pipeline: ObjectId,
     pub shader: ObjectId,
+    pub shader_object: bool,
     pub stage: TraceStage,
     pub invocation: Invocation,
     pub points: Vec<TracePoint>,

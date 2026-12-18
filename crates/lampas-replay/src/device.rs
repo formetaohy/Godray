@@ -403,8 +403,11 @@ impl Profile {
         Ok(profile)
     }
 
-    pub fn require_buffer_device_address(&mut self) {
+    pub fn require_probe_features(&mut self) {
         self.adopt_buffer_device_address();
+        self.core.resize(CORE_WORDS, 0);
+        let shader_int64 = std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int64) / 4;
+        self.core[shader_int64] = 1;
         self.normalize();
     }
 

@@ -615,6 +615,7 @@ pub(crate) fn dispatch(
                         index,
                         *event,
                         report.pipeline,
+                        report.shader_object,
                         trace_stage.name(),
                         &report.plan,
                         &report.counters,

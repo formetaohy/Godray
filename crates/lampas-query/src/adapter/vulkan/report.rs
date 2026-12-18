@@ -1701,16 +1701,26 @@ pub fn shader_instrumentation_text(
     frame: u32,
     event: u32,
     pipeline: ObjectId,
+    shader_object: bool,
     stage: &str,
     layout: &lampas_shader::counts::Plan,
     counters: &lampas_shader::counts::Counters,
 ) -> String {
-    let mut out = format!(
-        "instrumentation frame {frame} event {event} stage {stage} pipeline {} blocks {} instructions {}\n",
-        pipeline.raw(),
-        layout.blocks.len(),
-        layout.instructions.len()
-    );
+    let mut out = if shader_object {
+        format!(
+            "instrumentation frame {frame} event {event} stage {stage} shaderObject {} blocks {} instructions {}\n",
+            pipeline.raw(),
+            layout.blocks.len(),
+            layout.instructions.len()
+        )
+    } else {
+        format!(
+            "instrumentation frame {frame} event {event} stage {stage} pipeline {} blocks {} instructions {}\n",
+            pipeline.raw(),
+            layout.blocks.len(),
+            layout.instructions.len()
+        )
+    };
     crate::adapter::query_report::shader_counters_text(&mut out, layout, counters);
     out
 }

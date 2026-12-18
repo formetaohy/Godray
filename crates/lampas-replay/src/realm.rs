@@ -62,20 +62,15 @@ impl Realm {
         instance: &ash::Instance,
         capture: &Capture,
         device_index: usize,
-        buffer_device_address: bool,
+        probe_features: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Self, Error> {
         let plan = DevicePlan::of(capture, device_index)?;
         let (devices, choices) = crate::device::enumerate_physical_choices(instance)?;
         let target = plan.target_physical_name.as_deref();
         let assigned = crate::device::assign_physical_devices(&[target], &choices, warnings)?;
-        let realm = Self::create_planned(
-            entry,
-            instance,
-            &plan,
-            devices[assigned[0]],
-            buffer_device_address,
-        )?;
+        let realm =
+            Self::create_planned(entry, instance, &plan, devices[assigned[0]], probe_features)?;
         warnings.extend(realm.warnings.iter().cloned());
         Ok(realm)
     }
@@ -85,12 +80,12 @@ impl Realm {
         instance: &ash::Instance,
         plan: &DevicePlan,
         physical: vk::PhysicalDevice,
-        buffer_device_address: bool,
+        probe_features: bool,
     ) -> Result<Self, Error> {
         let device_index = plan.device_index;
         let mut profile = plan.profile.clone();
-        if buffer_device_address {
-            profile.require_buffer_device_address();
+        if probe_features {
+            profile.require_probe_features();
         }
         profile.require_timeline_semaphore();
         trace(&format!("device {device_index} physical selected"));

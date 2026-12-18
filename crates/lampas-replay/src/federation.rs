@@ -96,7 +96,7 @@ impl Federation {
     pub fn create_with(
         capture: &Capture,
         validate: bool,
-        buffer_device_address: bool,
+        probe_features: bool,
     ) -> Result<Self, Error> {
         if capture.devices.is_empty() {
             return Err(Error::NoDevice);
@@ -104,13 +104,13 @@ impl Federation {
         let plans: Vec<DevicePlan> = (0..capture.devices.len())
             .map(|index| DevicePlan::of(capture, index))
             .collect::<Result<_, Error>>()?;
-        Self::create_planned(&plans, validate, buffer_device_address)
+        Self::create_planned(&plans, validate, probe_features)
     }
 
     pub fn create_planned(
         plans: &[DevicePlan],
         validate: bool,
-        buffer_device_address: bool,
+        probe_features: bool,
     ) -> Result<Self, Error> {
         if plans.is_empty() {
             return Err(Error::NoDevice);
@@ -334,13 +334,7 @@ impl Federation {
             for (index, plan) in plans.iter().enumerate() {
                 let physical = physical_devices[assigned[index]];
                 handles.push(scope.spawn(move || {
-                    Realm::create_planned(
-                        entry_ref,
-                        instance_ref,
-                        plan,
-                        physical,
-                        buffer_device_address,
-                    )
+                    Realm::create_planned(entry_ref, instance_ref, plan, physical, probe_features)
                 }));
             }
             handles

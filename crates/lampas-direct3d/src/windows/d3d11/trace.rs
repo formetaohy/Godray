@@ -86,6 +86,7 @@ pub fn shader_trace(
     Ok(Trace {
         pipeline: ObjectId::NONE,
         shader: shader_id,
+        shader_object: false,
         stage: expected,
         invocation,
         points: instrumented.points,

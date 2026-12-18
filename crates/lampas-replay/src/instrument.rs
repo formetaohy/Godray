@@ -1,7 +1,8 @@
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{
-    ComputePipeline, GraphicsPipeline, Object, PipelineStage, SpecializationConstant,
+    ComputePipeline, GraphicsPipeline, Object, PipelineStage, SHADER_CODE_TYPE_SPIRV,
+    Specialization, SpecializationConstant,
 };
 
 use crate::error::{Error, check};
@@ -28,10 +29,25 @@ pub struct Instrumentation {
     pub prefill: Vec<(u64, Vec<u8>)>,
 }
 
-pub struct ShaderProbe {
-    pub pipeline: ObjectId,
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderObjectBinding {
+    pub original: ObjectId,
     pub alternate: ObjectId,
-    pub bind_point: u32,
+    pub stage: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum ShaderProbeBinding {
+    Pipeline {
+        original: ObjectId,
+        alternate: ObjectId,
+        bind_point: u32,
+    },
+    ShaderObjects(Vec<ShaderObjectBinding>),
+}
+
+pub struct ShaderProbe {
+    pub binding: ShaderProbeBinding,
     pub start: u32,
     pub end: u32,
     pub command: (u32, u32),
@@ -105,6 +121,16 @@ pub(crate) fn apply_instrumentation(
     let info = vk::BufferDeviceAddressInfo::default().buffer(state.buffer);
     let address = context.buffer_address(&info)?;
     for module in &instrumentation.modules {
+        let shader_object = matches!(
+            capture
+                .objects
+                .get(module.pipeline)
+                .map(|entry| &entry.object),
+            Some(Object::ShaderObject(_))
+        );
+        if shader_object {
+            continue;
+        }
         let create = vk::ShaderModuleCreateInfo::default().code(&module.spirv);
         let handle = check("vkCreateShaderModule", unsafe {
             context.device.create_shader_module(&create, None)
@@ -195,6 +221,37 @@ pub(crate) fn apply_instrumentation(
                     unsafe { context.device.destroy_pipeline(previous, None) };
                 }
             }
+            Object::ShaderObject(shader) => {
+                if modules.len() != 1 {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "shader object {} instrumentation grouped {} modules into one destination",
+                        pipeline_id.raw(),
+                        modules.len()
+                    )));
+                }
+                if shader.linked() {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "shader object {} uses linked stages, which lampas cannot instrument",
+                        pipeline_id.raw()
+                    )));
+                }
+                if shader.code_type != SHADER_CODE_TYPE_SPIRV {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "shader object {} does not carry SPIR-V code, which instrumentation requires",
+                        pipeline_id.raw()
+                    )));
+                }
+                let module = modules[0];
+                let mut patched = shader.clone();
+                patched.code = module
+                    .spirv
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
+                merge_specialization(&mut patched.specialization, module.spec_id, address);
+                scene.register_owner(destination, scene.owner(pipeline_id)?);
+                scene.replace_shader_object(context, destination, &patched)?;
+            }
             _ => return Err(Error::MissingObject(pipeline_id.raw())),
         }
     }
@@ -202,16 +259,18 @@ pub(crate) fn apply_instrumentation(
 }
 
 pub(crate) fn merge_spec_constant(stage: &mut PipelineStage, spec_id: u32, address: u64) {
-    let offset = stage.specialization.data.len() as u32;
-    stage
-        .specialization
+    merge_specialization(&mut stage.specialization, spec_id, address);
+}
+
+fn merge_specialization(specialization: &mut Specialization, spec_id: u32, address: u64) {
+    let offset = specialization.data.len() as u32;
+    specialization
         .data
         .extend_from_slice(&address.to_le_bytes());
-    stage
-        .specialization
+    specialization
         .constants
         .retain(|constant| constant.id != spec_id);
-    stage.specialization.constants.push(SpecializationConstant {
+    specialization.constants.push(SpecializationConstant {
         id: spec_id,
         offset,
         size: 8,

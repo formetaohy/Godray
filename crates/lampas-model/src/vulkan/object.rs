@@ -2909,6 +2909,8 @@ pub struct ShaderObject {
 
 pub const SHADER_LINK_STAGE_FLAG: u32 = 0x0000_0001;
 pub const SHADER_DESCRIPTOR_HEAP_FLAG: u32 = 0x0000_0400;
+pub const SHADER_CODE_TYPE_BINARY: u32 = 0;
+pub const SHADER_CODE_TYPE_SPIRV: u32 = 1;
 
 impl ShaderObject {
     pub fn linked(&self) -> bool {

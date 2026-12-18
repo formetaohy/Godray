@@ -1,6 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::{Object, ShaderObject};
+use lampas_model::vulkan::{Object, SHADER_CODE_TYPE_SPIRV, ShaderObject};
 use lampas_shader::{ArrayShape, Binding, Reflection};
 
 use crate::reflection::{
@@ -8,10 +8,8 @@ use crate::reflection::{
     ShaderReflection,
 };
 
-const SPIRV_CODE_TYPE: u32 = 1;
-
 pub fn words_of_object(object: &ShaderObject) -> Option<Vec<u32>> {
-    if object.code_type != SPIRV_CODE_TYPE
+    if object.code_type != SHADER_CODE_TYPE_SPIRV
         || object.code.is_empty()
         || !object.code.len().is_multiple_of(4)
     {

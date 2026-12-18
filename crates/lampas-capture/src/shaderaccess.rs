@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{
     DescriptorBindingContent, DescriptorContent, DescriptorKind, MappingSource, Object,
-    PipelineStage, ShaderMapping,
+    PipelineStage, SHADER_CODE_TYPE_SPIRV, ShaderMapping,
 };
 use lampas_shader::BindingKind;
 use lampas_shader::reflect::Reflection;
@@ -50,7 +50,6 @@ pub struct ModuleAccess {
 type WritableSet = Arc<WritableTargets>;
 type ModuleCache = RwLock<BTreeMap<ObjectId, Option<Arc<ModuleAccess>>>>;
 type PipelineCache = RwLock<BTreeMap<ObjectId, Option<WritableSet>>>;
-const SPIRV_CODE_TYPE: u32 = 1;
 
 fn module_cache() -> &'static ModuleCache {
     static CACHE: OnceLock<ModuleCache> = OnceLock::new();
@@ -140,7 +139,7 @@ fn parse_shader_object(
     code_type: u32,
     mappings: &[ShaderMapping],
 ) -> Option<Arc<ModuleAccess>> {
-    if code_type != SPIRV_CODE_TYPE || code.is_empty() || !code.len().is_multiple_of(4) {
+    if code_type != SHADER_CODE_TYPE_SPIRV || code.is_empty() || !code.len().is_multiple_of(4) {
         return None;
     }
     let words: Vec<u32> = code

@@ -117,6 +117,7 @@ pub fn trace(
     Ok(Trace {
         pipeline: plan.pipeline,
         shader: plan.shader,
+        shader_object: false,
         stage: plan.stage,
         invocation: plan.invocation,
         points: plan.points,
