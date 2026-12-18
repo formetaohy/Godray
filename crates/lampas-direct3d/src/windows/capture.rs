@@ -7003,7 +7003,7 @@ unsafe fn register_resource(
         != 0
     {
         guard.records.push(md::Record::Warning(format!(
-            "Direct3D 12 video reference-only resource {} content is not captured; replay recreates it through recorded video commands",
+            "Direct3D 12 video reference-only resource {} content is not captured; replay recreates it by replaying video commands from earlier captured frames",
             id
         )));
     }

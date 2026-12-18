@@ -1891,6 +1891,7 @@ pub(super) fn apply_command(
             unsafe { call(list.raw()) };
             Ok(())
         }
+        md::Command::DescriptorWrites { writes } => super::apply_descriptor_writes(state, writes),
         md::Command::Barrier(barrier) => unsafe { apply_video_barrier(state, list, barrier) },
         md::Command::EnhancedBarriers { barriers } => {
             let prepared = build_barrier_groups(state, barriers)?;

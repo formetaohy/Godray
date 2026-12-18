@@ -2205,6 +2205,19 @@ fn clear_descriptor(state: &ReplayState, reference: md::DescriptorRef) -> Result
     Ok(())
 }
 
+fn apply_descriptor_writes(
+    state: &mut ReplayState,
+    writes: &[md::DescriptorWrite],
+) -> Result<(), Error> {
+    for write in writes {
+        match &write.descriptor {
+            Some(descriptor) => create_descriptor(state, write.reference, descriptor)?,
+            None => clear_descriptor(state, write.reference)?,
+        }
+    }
+    Ok(())
+}
+
 fn create_descriptor(
     state: &ReplayState,
     reference: md::DescriptorRef,
@@ -5339,8 +5352,7 @@ pub fn mesh_shader_capture(
         crate::windows::mesh::MeshShaderDispatch::Direct { dims } => vec![dims],
         crate::windows::mesh::MeshShaderDispatch::Indirect(indirect) => {
             let mut scan_state = ReplayState::create(capture, frame, validate)?;
-            apply_initial_tile_mappings(&scan_state, capture, frame)?;
-            sync_frame_states(&mut scan_state, capture, frame)?;
+            initialize_frame_state(&mut scan_state, capture, frame)?;
             upload_start(&mut scan_state, capture, frame)?;
             run_commands_until(
                 &mut scan_state,
@@ -5396,8 +5408,7 @@ pub fn mesh_shader_capture(
         crate::windows::mesh::plan_mesh_shader_capture(capture, frame, event, &scan, &segments)?;
     let meshlets = if plan.has_task {
         let mut first = ReplayState::create(capture, frame, validate)?;
-        apply_initial_tile_mappings(&first, capture, frame)?;
-        sync_frame_states(&mut first, capture, frame)?;
+        initialize_frame_state(&mut first, capture, frame)?;
         prepare_mesh_shader_mirror(&mut first, capture, &plan, false, plan.task_buffer_bytes)?;
         upload_start(&mut first, capture, frame)?;
         run_commands_until(&mut first, capture, frame, frame_ref, Some(event), None)?;
@@ -5457,8 +5468,7 @@ pub fn mesh_shader_capture(
         })
         .ok_or_else(|| Error::Windows("Direct3D 12 mesh mirror buffer size overflow".to_owned()))?;
     let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
+    initialize_frame_state(&mut state, capture, frame)?;
     prepare_mesh_shader_mirror(&mut state, capture, &plan, true, mesh_buffer_bytes)?;
     upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
@@ -5544,8 +5554,7 @@ pub fn mesh_capture(
                     ))
                 })?;
                 let mut first = ReplayState::create(capture, frame, validate)?;
-                apply_initial_tile_mappings(&first, capture, frame)?;
-                sync_frame_states(&mut first, capture, frame)?;
+                initialize_frame_state(&mut first, capture, frame)?;
                 upload_start(&mut first, capture, frame)?;
                 run_commands_until(&mut first, capture, frame, frame_ref, Some(event - 1), None)?;
                 let buffers = read_contents(&mut first, &[view.resource])?;
@@ -5559,8 +5568,7 @@ pub fn mesh_capture(
             scan: indirect,
         } => {
             let mut first = ReplayState::create(capture, frame, validate)?;
-            apply_initial_tile_mappings(&first, capture, frame)?;
-            sync_frame_states(&mut first, capture, frame)?;
+            initialize_frame_state(&mut first, capture, frame)?;
             upload_start(&mut first, capture, frame)?;
             run_commands_until(&mut first, capture, frame, frame_ref, Some(event - 1), None)?;
             let mut resources = vec![indirect.argument_buffer];
@@ -5634,8 +5642,7 @@ pub fn mesh_capture(
         index_format,
     )?;
     let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
+    initialize_frame_state(&mut state, capture, frame)?;
     prepare_mesh_mirror(&mut state, capture, &plan)?;
     upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
@@ -7299,16 +7306,7 @@ fn record_command(
                 unsafe { list10.DispatchGraph(&native) };
             }
         }
-        md::Command::DescriptorWrites { writes } => {
-            for write in writes {
-                match &write.descriptor {
-                    Some(descriptor) => {
-                        create_descriptor(state, write.reference, descriptor)?;
-                    }
-                    None => clear_descriptor(state, write.reference)?,
-                }
-            }
-        }
+        md::Command::DescriptorWrites { writes } => apply_descriptor_writes(state, writes)?,
         md::Command::CopyDescriptors { heap_type, ranges } => {
             let list_raw = Interface::as_raw(list);
             let Some(native) = (unsafe {
@@ -8677,6 +8675,202 @@ fn restore_history_variant(
     Ok(())
 }
 
+fn apply_host_write(
+    state: &mut ReplayState,
+    resource: ObjectId,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Error> {
+    let entry = state
+        .resources
+        .get(&resource)
+        .ok_or(Error::MissingResource {
+            resource: resource.raw(),
+        })?;
+    let size = entry.desc.buffer_size().unwrap_or(0);
+    if offset.saturating_add(data.len() as u64) > size {
+        return Err(Error::Windows(format!(
+            "host write to resource {} exceeds its {size}-byte buffer",
+            resource.raw()
+        )));
+    }
+    let resource = entry.resource.clone();
+    let mut data = data.to_vec();
+    state.relocation.forward(&mut data, offset);
+    map_write_range(&resource, offset, &data)
+}
+
+fn apply_host_texture_write(
+    state: &mut ReplayState,
+    resource: ObjectId,
+    subresource: u32,
+    destination_box: Option<&md::Box3D>,
+    row_pitch: u32,
+    depth_pitch: u32,
+    data: &[u8],
+) -> Result<(), Error> {
+    let entry = state
+        .resources
+        .get(&resource)
+        .ok_or(Error::MissingResource {
+            resource: resource.raw(),
+        })?;
+    if entry.desc.is_buffer() {
+        return Err(Error::Windows(format!(
+            "host texture write targets buffer resource {}",
+            resource.raw()
+        )));
+    }
+    let bounds = destination_box.map(|bounds| D3D12_BOX {
+        left: bounds.left,
+        top: bounds.top,
+        front: bounds.front,
+        right: bounds.right,
+        bottom: bounds.bottom,
+        back: bounds.back,
+    });
+    unsafe {
+        entry.resource.WriteToSubresource(
+            subresource,
+            bounds.as_ref().map(std::ptr::from_ref),
+            data.as_ptr().cast(),
+            row_pitch,
+            depth_pitch,
+        )
+    }
+    .map_err(|error| {
+        Error::Windows(format!(
+            "host texture write to resource {} subresource {subresource} failed: {error}",
+            resource.raw()
+        ))
+    })
+}
+
+fn run_video_prefix_commands(state: &mut ReplayState, frame_entry: &Frame) -> Result<(), Error> {
+    for submission in &frame_entry.submissions {
+        match submission {
+            md::Submission::HostWrite {
+                resource,
+                offset,
+                data,
+            } => apply_host_write(state, *resource, *offset, data)?,
+            md::Submission::HostTextureWrite {
+                resource,
+                subresource,
+                destination_box,
+                row_pitch,
+                depth_pitch,
+                data,
+            } => apply_host_texture_write(
+                state,
+                *resource,
+                *subresource,
+                destination_box.as_ref(),
+                *row_pitch,
+                *depth_pitch,
+                data,
+            )?,
+            md::Submission::Execute { queue, commands } => {
+                if commands.is_empty() {
+                    continue;
+                }
+                let Some(queue_entry) = state.queues.get(queue) else {
+                    return Err(Error::MissingQueue { queue: queue.raw() });
+                };
+                let list_type = queue_entry.list_type;
+                if video::list_kind(list_type).is_none() {
+                    continue;
+                }
+                let queue_object = queue_entry.queue.clone();
+                let allocator: ID3D12CommandAllocator =
+                    unsafe { state.device.CreateCommandAllocator(list_type) }
+                        .map_err(windows_error("CreateCommandAllocator"))?;
+                let list = video::VideoList::create(
+                    &state.device,
+                    list_type,
+                    Interface::as_raw(&allocator),
+                )?;
+                for command in commands {
+                    if matches!(command, md::Command::DescriptorWrites { .. }) {
+                        continue;
+                    }
+                    video::apply_command(state, &list, command)?;
+                }
+                list.close()?;
+                let raw = list.raw();
+                unsafe { execute_lists(&queue_object, &[raw]) };
+                state
+                    .in_flight
+                    .push((allocator, ReplayCommandList::Video(list)));
+            }
+            _ => {}
+        }
+    }
+    state.wait_queues_idle()
+}
+
+fn initialize_frame_state(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+) -> Result<(), Error> {
+    seed_video_reference_frames(state, capture, frame)?;
+    apply_initial_tile_mappings(state, capture, frame)?;
+    sync_frame_states(state, capture, frame)
+}
+
+fn is_video_submission(state: &ReplayState, submission: &md::Submission) -> bool {
+    match submission {
+        md::Submission::Execute { queue, commands } => {
+            !commands.is_empty()
+                && state
+                    .queues
+                    .get(queue)
+                    .is_some_and(|entry| video::list_kind(entry.list_type).is_some())
+        }
+        _ => false,
+    }
+}
+
+fn seed_video_reference_frames(
+    state: &mut ReplayState,
+    capture: &Capture,
+    frame: u32,
+) -> Result<(), Error> {
+    const REFERENCE_FLAGS: u32 = (D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+        | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0)
+        as u32;
+    let has_reference = capture.resources.values().any(|resource| {
+        resource.created <= frame && resource.resource.flags & REFERENCE_FLAGS != 0
+    });
+    if !has_reference {
+        return Ok(());
+    }
+    let Some(target) = capture.frames.get(&frame) else {
+        return Ok(());
+    };
+    if !target
+        .submissions
+        .iter()
+        .any(|submission| is_video_submission(state, submission))
+    {
+        return Ok(());
+    }
+    for (&prior, entry) in capture.frames.range(..frame) {
+        if !entry
+            .submissions
+            .iter()
+            .any(|submission| is_video_submission(state, submission))
+        {
+            continue;
+        }
+        sync_frame_states(state, capture, prior)?;
+        upload_start(state, capture, prior)?;
+        run_video_prefix_commands(state, entry)?;
+    }
+    Ok(())
+}
+
 fn run_commands_until(
     state: &mut ReplayState,
     capture: &Capture,
@@ -8695,24 +8889,7 @@ fn run_commands_until(
                 resource,
                 offset,
                 data,
-            } => {
-                let entry = state
-                    .resources
-                    .get(resource)
-                    .ok_or(Error::MissingResource {
-                        resource: resource.raw(),
-                    })?;
-                let size = entry.desc.buffer_size().unwrap_or(0);
-                if offset.saturating_add(data.len() as u64) > size {
-                    return Err(Error::Windows(format!(
-                        "host write to resource {} exceeds its {size}-byte buffer",
-                        resource.raw()
-                    )));
-                }
-                let mut data = data.clone();
-                state.relocation.forward(&mut data, *offset);
-                map_write_range(&entry.resource, *offset, &data)?;
-            }
+            } => apply_host_write(state, *resource, *offset, data)?,
             md::Submission::HostTextureWrite {
                 resource,
                 subresource,
@@ -8720,43 +8897,15 @@ fn run_commands_until(
                 row_pitch,
                 depth_pitch,
                 data,
-            } => {
-                let entry = state
-                    .resources
-                    .get(resource)
-                    .ok_or(Error::MissingResource {
-                        resource: resource.raw(),
-                    })?;
-                if entry.desc.is_buffer() {
-                    return Err(Error::Windows(format!(
-                        "host texture write targets buffer resource {}",
-                        resource.raw()
-                    )));
-                }
-                let bounds = destination_box.map(|bounds| D3D12_BOX {
-                    left: bounds.left,
-                    top: bounds.top,
-                    front: bounds.front,
-                    right: bounds.right,
-                    bottom: bounds.bottom,
-                    back: bounds.back,
-                });
-                unsafe {
-                    entry.resource.WriteToSubresource(
-                        *subresource,
-                        bounds.as_ref().map(std::ptr::from_ref),
-                        data.as_ptr().cast(),
-                        *row_pitch,
-                        *depth_pitch,
-                    )
-                }
-                .map_err(|error| {
-                    Error::Windows(format!(
-                        "host texture write to resource {} subresource {subresource} failed: {error}",
-                        resource.raw()
-                    ))
-                })?;
-            }
+            } => apply_host_texture_write(
+                state,
+                *resource,
+                *subresource,
+                destination_box.as_ref(),
+                *row_pitch,
+                *depth_pitch,
+                data,
+            )?,
             md::Submission::Execute { queue, commands } => {
                 if commands.is_empty() {
                     continue;
@@ -9407,8 +9556,7 @@ pub fn replay(
     }
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, options.validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
+    initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
     let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();
     let requested_ids: Vec<ObjectId> = requested.iter().copied().collect();
@@ -9527,8 +9675,7 @@ pub fn shader_trace(
     let plan = d3d_trace::plan_trace(capture, frame, event, stage, invocation, export, capacity)?;
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
+    initialize_frame_state(&mut state, capture, frame)?;
     prepare_trace(&mut state, capture, &plan)?;
     upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
@@ -9557,8 +9704,7 @@ pub fn shader_instrumentation(
     let plan = d3d_trace::plan_counts(capture, frame, event, stage, export)?;
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
+    initialize_frame_state(&mut state, capture, frame)?;
     prepare_trace(&mut state, capture, &plan)?;
     upload_start(&mut state, capture, frame)?;
     run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
@@ -9700,8 +9846,7 @@ pub fn messages(
         };
         let frame_ref = capture.check_replayable(frame)?;
         let mut state = ReplayState::create(capture, frame, validate)?;
-        apply_initial_tile_mappings(&state, capture, frame)?;
-        sync_frame_states(&mut state, capture, frame)?;
+        initialize_frame_state(&mut state, capture, frame)?;
         prepare_trace(&mut state, capture, &plan)?;
         upload_start(&mut state, capture, frame)?;
         run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
@@ -10039,8 +10184,7 @@ pub fn instrumentation(
 ) -> Result<InstrumentationReport, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, validate)?;
-    apply_initial_tile_mappings(&state, capture, frame)?;
-    sync_frame_states(&mut state, capture, frame)?;
+    initialize_frame_state(&mut state, capture, frame)?;
     prepare_instrumentation(&mut state, frame_ref)?;
     upload_start(&mut state, capture, frame)?;
     run_commands(&mut state, capture, frame, frame_ref)?;
@@ -10057,6 +10201,7 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
     let total = std::time::Instant::now();
     let phase_start = std::time::Instant::now();
     let mut state = ReplayState::create(capture, frame, validate)?;
+    seed_video_reference_frames(&mut state, capture, frame)?;
     let create_nanos = phase_start.elapsed().as_nanos() as u64;
     let phase_start = std::time::Instant::now();
     apply_initial_tile_mappings(&state, capture, frame)?;
