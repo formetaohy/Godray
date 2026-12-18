@@ -1186,9 +1186,10 @@ fn texture_view<'a>(
         let aspect = match selection.aspect {
             Some(AspectChoice::Aspect(aspect)) => aspect,
             Some(AspectChoice::Recombined) => {
-                return Err(d3d_error(
-                    "Direct3D 11 recombined plane export is not supported yet",
-                ));
+                return Err(Error::MissingAspect {
+                    id: resource,
+                    aspect: "plane",
+                });
             }
             None => default_aspect(format),
         };
@@ -1241,7 +1242,7 @@ fn texture_view<'a>(
             Some(AspectChoice::Aspect(aspect)) => aspect,
             Some(AspectChoice::Recombined) => {
                 return Err(d3d_error(
-                    "Direct3D 11 recombined plane export must select a plane image",
+                    "Direct3D 11 recombined planes cannot be viewed as a single plane",
                 ));
             }
             None => default_aspect(format),
@@ -1285,9 +1286,10 @@ fn texture_view<'a>(
     let aspect = match selection.aspect {
         Some(AspectChoice::Aspect(aspect)) => aspect,
         Some(AspectChoice::Recombined) => {
-            return Err(d3d_error(
-                "Direct3D 11 recombined plane export is not supported yet",
-            ));
+            return Err(Error::MissingAspect {
+                id: resource,
+                aspect: "plane",
+            });
         }
         None => default_aspect(format),
     };
@@ -1526,15 +1528,27 @@ fn export(
     export_data(entry, resource.raw(), data, selection, out, force)
 }
 
-fn export_recombined(
+fn rgba8(image: &lampas_image::FloatImage) -> Vec<u8> {
+    image
+        .pixels
+        .iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+fn recombined(
     entry: &d3d11::Resource,
     data: &[u8],
     selection: Selection,
-    out: &Path,
-    force: bool,
     resource: u32,
-) -> Result<Exported, Error> {
+) -> Result<lampas_image::FloatImage, Error> {
     let format = resource_format(&entry.resource.kind)?;
+    if format.plane_count().is_none() {
+        return Err(Error::MissingAspect {
+            id: resource,
+            aspect: "plane",
+        });
+    }
     let layout = d3d11::planar_layout(&entry.resource.kind)
         .map_err(d3d_error)?
         .ok_or(Error::MissingAspect {
@@ -1550,6 +1564,13 @@ fn export_recombined(
             mip: selection.mip_level,
             layer: selection.array_layer,
         });
+    }
+    if data.len() as u64 != layout.total_bytes {
+        return Err(d3d_error(format!(
+            "Direct3D 11 planar texture content has {} bytes, expected {}",
+            data.len(),
+            layout.total_bytes
+        )));
     }
     let plane = |aspect: ImageAspect, name: &'static str| -> Result<ImageView<'_>, Error> {
         let slice = layout
@@ -1574,23 +1595,32 @@ fn export_recombined(
     };
     let luma = plane(ImageAspect::Plane0, "plane 0")?;
     let blue = plane(ImageAspect::Plane1, "plane 1")?;
-    let red =
-        match layout.slices.iter().find(|slice| {
-            slice.layer == selection.array_layer && slice.aspect == ImageAspect::Plane2
-        }) {
-            Some(_) => plane(ImageAspect::Plane2, "plane 2")?,
-            None => plane(ImageAspect::Plane1, "plane 1")?,
-        };
-    let converted = recombine(&luma, &blue, &red, Ycbcr::default())
-        .map_err(|error| d3d_error(format!("Direct3D 11 YCbCr recombine failed: {error}")))?;
+    let red = if layout
+        .planes
+        .iter()
+        .any(|plane| plane.aspect == ImageAspect::Plane2)
+    {
+        plane(ImageAspect::Plane2, "plane 2")?
+    } else {
+        blue
+    };
+    recombine(&luma, &blue, &red, Ycbcr::default())
+        .map_err(|error| d3d_error(format!("Direct3D 11 YCbCr recombine failed: {error}")))
+}
+
+fn export_recombined(
+    entry: &d3d11::Resource,
+    data: &[u8],
+    selection: Selection,
+    out: &Path,
+    force: bool,
+    resource: u32,
+) -> Result<Exported, Error> {
+    let converted = recombined(entry, data, selection, resource)?;
     let extension = Extension::parse(out)?;
     match extension {
         Extension::Raw => {
-            let bytes: Vec<u8> = converted
-                .pixels
-                .iter()
-                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect();
+            let bytes = rgba8(&converted);
             crate::content::write_file(out, &bytes, force)?;
             Ok(Exported {
                 bytes: bytes.len() as u64,
@@ -1598,12 +1628,7 @@ fn export_recombined(
             })
         }
         Extension::Png => {
-            let pixels: Vec<u8> = converted
-                .pixels
-                .iter()
-                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect();
-            let encoded = encode_png(converted.width, converted.height, &pixels)?;
+            let encoded = encode_png(converted.width, converted.height, &rgba8(&converted))?;
             crate::content::write_file(out, &encoded, force)?;
             Ok(Exported {
                 bytes: encoded.len() as u64,
@@ -1621,17 +1646,12 @@ fn export_recombined(
         Extension::Dds => crate::content::write_dds_rgba8(
             converted.width,
             converted.height,
-            &converted
-                .pixels
-                .iter()
-                .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect::<Vec<_>>(),
+            &rgba8(&converted),
             out,
             force,
         ),
     }
 }
-
 fn export_all(
     capture: &d3d11::Capture,
     resource: ObjectId,
@@ -1661,6 +1681,34 @@ fn export_all(
             bytes: data.len() as u64,
         });
     }
+    if matches!(aspect, Some(AspectChoice::Recombined)) {
+        let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? else {
+            return Err(Error::MissingAspect {
+                id: resource.raw(),
+                aspect: "plane",
+            });
+        };
+        let mut files = Vec::new();
+        let mut bytes = 0u64;
+        for layer in 0..layout.layers {
+            let selection = Selection {
+                mip_level: 0,
+                array_layer: layer,
+                sample: 0,
+                aspect: Some(AspectChoice::Recombined),
+                depth_slice: None,
+            };
+            let rgba = rgba8(&recombined(entry, data, selection, resource.raw())?);
+            let path = directory.join(format!(
+                "{}-mip0-layer{layer}-planes.rgba.raw",
+                resource.raw()
+            ));
+            crate::content::write_file(&path, &rgba, force)?;
+            bytes += rgba.len() as u64;
+            files.push(path);
+        }
+        return Ok(ExportedSet { files, bytes });
+    }
     if let md::ResourceKind::Texture2D(texture) = &entry.resource.kind
         && texture.sample_count > 1
     {
@@ -1673,13 +1721,8 @@ fn export_all(
             )));
         }
         let chosen_aspect = match aspect {
-            Some(AspectChoice::Recombined) => {
-                return Err(d3d_error(
-                    "Direct3D 11 recombined plane export is not supported yet",
-                ));
-            }
             Some(AspectChoice::Aspect(value)) => Some(value),
-            None => None,
+            Some(AspectChoice::Recombined) | None => None,
         };
         let mut files = Vec::new();
         let mut bytes = 0u64;
@@ -1710,13 +1753,8 @@ fn export_all(
     }
     if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
         let chosen_aspect = match aspect {
-            Some(AspectChoice::Recombined) => {
-                return Err(d3d_error(
-                    "Direct3D 11 recombined plane export requires a single output file",
-                ));
-            }
             Some(AspectChoice::Aspect(value)) => Some(value),
-            None => None,
+            Some(AspectChoice::Recombined) | None => None,
         };
         let mut files = Vec::new();
         let mut bytes = 0u64;
@@ -1747,13 +1785,8 @@ fn export_all(
     let slices = d3d11::resource_slices(&entry.resource.kind, data).map_err(d3d_error)?;
     let format = resource_format(&entry.resource.kind)?;
     let chosen_aspect = match aspect {
-        Some(AspectChoice::Recombined) => {
-            return Err(d3d_error(
-                "Direct3D 11 recombined plane export requires a single output file",
-            ));
-        }
         Some(AspectChoice::Aspect(value)) => Some(value),
-        None => None,
+        Some(AspectChoice::Recombined) | None => None,
     };
     let aspect_value = chosen_aspect.unwrap_or_else(|| default_aspect(format));
     let layout = format.aspect_layout(aspect_value).ok_or_else(|| {

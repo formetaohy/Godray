@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use crate::dxbc::reflect::ConstantBuffer;
-use crate::dxil::rdat::{self, SubobjectKind, SubobjectPayload};
+use crate::dxil::rdat::{self, FuncAttrib, StageExtension, SubobjectKind, SubobjectPayload};
 use crate::dxil::reflect::{self, LibraryReflection};
 use crate::error::Result;
 use crate::reflect::ShaderStage;
@@ -16,14 +18,20 @@ pub struct SubobjectAssociation {
     pub exports: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryExport {
+    pub name: String,
+    pub stage: ShaderStage,
+    pub constant_buffers: Vec<ConstantBuffer>,
+    pub local_root_arguments_table_index: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LibraryRuntime {
     pub global_signatures: Vec<(String, Vec<u8>)>,
     pub local_signatures: Vec<(String, Vec<u8>)>,
     pub associations: Vec<SubobjectAssociation>,
-    pub constant_buffers: Vec<ConstantBuffer>,
-    pub export_stage: Vec<(String, ShaderStage)>,
-    pub export_functions: Vec<String>,
+    pub exports: Vec<LibraryExport>,
 }
 
 fn function_stage(shader_kind: u32) -> ShaderStage {
@@ -42,15 +50,58 @@ fn function_stage(shader_kind: u32) -> ShaderStage {
     }
 }
 
+fn local_root_arguments_table_index(function: &rdat::Function) -> Option<u32> {
+    let Some(StageExtension::Node(node)) = &function.extension else {
+        return None;
+    };
+    node.attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            FuncAttrib::LocalRootArgumentsTableIndex(index) if *index != u32::MAX => Some(*index),
+            _ => None,
+        })
+}
+
+fn function_constant_buffers(
+    resources: &[rdat::Resource],
+    constant_buffers: &[ConstantBuffer],
+    function: &rdat::Function,
+) -> Vec<ConstantBuffer> {
+    let mut selected = BTreeSet::new();
+    for &index in &function.resources {
+        let Some(resource) = resources.get(index as usize) else {
+            continue;
+        };
+        if !(resource.class == rdat::RESOURCE_CBUFFER
+            || matches!(resource.kind, rdat::KIND_CBUFFER | rdat::KIND_TBUFFER))
+        {
+            continue;
+        }
+        let upper = resource.upper_bound;
+        let lower = resource.lower_bound;
+        for buffer in constant_buffers {
+            if buffer.space == resource.space
+                && buffer.register >= lower
+                && buffer.register <= upper
+                && selected.insert((buffer.space, buffer.register))
+            {
+                break;
+            }
+        }
+    }
+    constant_buffers
+        .iter()
+        .filter(|buffer| selected.contains(&(buffer.space, buffer.register)))
+        .cloned()
+        .collect()
+}
+
 pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option<LibraryRuntime>> {
     let Some(chunk) = reflect::container_chunk(code, b"RDAT") else {
         return Ok(None);
     };
     let data = rdat::parse(chunk)?;
-    let mut runtime = LibraryRuntime {
-        constant_buffers: library.reflection.constant_buffers,
-        ..LibraryRuntime::default()
-    };
+    let mut runtime = LibraryRuntime::default();
     for subobject in &data.subobjects {
         match (&subobject.kind, &subobject.payload) {
             (
@@ -84,10 +135,16 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
         } else {
             function.unmangled_name.clone()
         };
-        runtime
-            .export_stage
-            .push((name.clone(), function_stage(function.shader_kind)));
-        runtime.export_functions.push(name);
+        runtime.exports.push(LibraryExport {
+            name,
+            stage: function_stage(function.shader_kind),
+            constant_buffers: function_constant_buffers(
+                &library.resources,
+                &library.reflection.constant_buffers,
+                function,
+            ),
+            local_root_arguments_table_index: local_root_arguments_table_index(function),
+        });
     }
     Ok(Some(runtime))
 }

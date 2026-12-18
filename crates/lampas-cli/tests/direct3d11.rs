@@ -669,6 +669,129 @@ fn direct3d11_exports_multiplanar_planes_and_recombines_rgb() {
 }
 
 #[test]
+fn direct3d11_recombined_exports_handle_p010_layers_directories_and_nonplanar_validation() {
+    let dir = TempDir::new("planar-paths");
+    let capture = dir.path().join("p010.lcap");
+    let black = 64_u16 << 6;
+    let white = 940_u16 << 6;
+    let neutral = 512_u16 << 6;
+    let mut content = Vec::new();
+    for _ in 0..4 {
+        content.extend_from_slice(&black.to_le_bytes());
+    }
+    for _ in 0..4 {
+        content.extend_from_slice(&white.to_le_bytes());
+    }
+    for _ in 0..4 {
+        content.extend_from_slice(&neutral.to_le_bytes());
+    }
+    assert_eq!(content.len(), 24);
+    let texture = |format: u32, array_size: u32| md::Texture2DDesc {
+        width: 2,
+        height: 2,
+        mip_levels: 1,
+        array_size,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: 0,
+        bind_flags: 0x20,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+        layout: 0,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xb000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(texture(104, 2)),
+                initial: None,
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Texture2D(texture(28, 1)),
+                initial: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            data: content,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(3),
+            data: vec![1; 16],
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let black_pixels = [0_u8, 0, 0, 255].repeat(4);
+    let white_pixels = [255_u8; 4].repeat(4);
+    let layer0 = dir.path().join("layer0.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 1 --layer 0 --aspect planes --out {}",
+        quoted(&layer0)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(std::fs::read(&layer0).unwrap(), black_pixels);
+    let layer1 = dir.path().join("layer1.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 1 --layer 1 --aspect planes --out {}",
+        quoted(&layer1)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert_eq!(std::fs::read(&layer1).unwrap(), white_pixels);
+    let directory = dir.path().join("recombined");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 1 --dir {} --aspect planes",
+        quoted(&directory)
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(reply.text.contains("files=2"), "{}", reply.text);
+    assert_eq!(
+        std::fs::read(directory.join("1-mip0-layer0-planes.rgba.raw")).unwrap(),
+        black_pixels
+    );
+    assert_eq!(
+        std::fs::read(directory.join("1-mip0-layer1-planes.rgba.raw")).unwrap(),
+        white_pixels
+    );
+    let bad = dir.path().join("bad.raw");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 3 --aspect planes --out {}",
+        quoted(&bad)
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(reply.text.contains("has no plane aspect"), "{}", reply.text);
+    let bad_directory = dir.path().join("bad-dir");
+    let reply = run_command(format!(
+        "content {quoted_capture} --resource 3 --dir {} --aspect planes",
+        quoted(&bad_directory)
+    ));
+    assert_eq!(reply.code, 1, "{}", reply.text);
+    assert!(reply.text.contains("has no plane aspect"), "{}", reply.text);
+}
+
+#[test]
 fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
     let dir = TempDir::new("extended");
     let capture = dir.path().join("capture.lcap");

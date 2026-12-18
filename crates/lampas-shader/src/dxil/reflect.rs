@@ -128,6 +128,7 @@ pub fn resource_bindings(data: &RuntimeData) -> Vec<ResourceBinding> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryReflection {
     pub reflection: Reflection,
+    pub resources: Vec<rdat::Resource>,
     pub functions: Vec<rdat::Function>,
     pub subobjects: Vec<rdat::Subobject>,
 }
@@ -348,6 +349,7 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
             constant_buffers,
             bindings: resource_bindings(&data),
         },
+        resources: data.resources,
         functions: data.functions,
         subobjects: data.subobjects,
     }))

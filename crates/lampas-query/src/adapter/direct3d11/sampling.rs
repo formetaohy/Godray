@@ -175,7 +175,7 @@ fn sampled_view<'a>(
             Some(AspectChoice::Aspect(aspect)) => aspect,
             Some(AspectChoice::Recombined) => {
                 return Err(d3d_error(
-                    "Direct3D 11 recombined plane export is not supported yet",
+                    "Direct3D 11 recombined planes cannot be sampled as a single pixel",
                 ));
             }
             None => default_aspect(format),
@@ -227,7 +227,7 @@ fn sampled_view<'a>(
             Some(AspectChoice::Aspect(aspect)) => aspect,
             Some(AspectChoice::Recombined) => {
                 return Err(d3d_error(
-                    "Direct3D 11 recombined plane export must select a plane image",
+                    "Direct3D 11 recombined planes cannot be sampled as a single pixel",
                 ));
             }
             None => default_aspect(format),
@@ -284,7 +284,7 @@ fn sampled_view<'a>(
         Some(AspectChoice::Aspect(aspect)) => aspect,
         Some(AspectChoice::Recombined) => {
             return Err(d3d_error(
-                "Direct3D 11 recombined plane export is not supported yet",
+                "Direct3D 11 recombined planes cannot be sampled as a single pixel",
             ));
         }
         None => default_aspect(format),

@@ -27,6 +27,7 @@ impl ConstantKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstantBinding {
     pub stage: String,
+    pub node: Option<String>,
     pub kind: ConstantKind,
     pub set: Option<u32>,
     pub binding: Option<u32>,
@@ -66,6 +67,9 @@ pub fn constants_text(constants: &Constants) -> String {
             binding.offset,
             binding.size
         );
+        if let Some(node) = &binding.node {
+            let _ = write!(out, " node={}", quote(node));
+        }
         if let Some(set) = binding.set {
             let _ = write!(out, " set={set}");
         }
@@ -98,6 +102,9 @@ pub fn constants_text(constants: &Constants) -> String {
                     quote(&member.ty.type_name()),
                     value
                 );
+                if let Some(node) = &binding.node {
+                    let _ = write!(out, " node={}", quote(node));
+                }
                 if member.origin.is_inferred() {
                     out.push_str(" inferred=1");
                 }
@@ -105,7 +112,7 @@ pub fn constants_text(constants: &Constants) -> String {
             }
         } else {
             let value = layout.decode(bytes).render();
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "value stage={} kind={} path=\"value\" offset=0 type={} value={}",
                 quote(&binding.stage),
@@ -113,6 +120,10 @@ pub fn constants_text(constants: &Constants) -> String {
                 quote(&layout.type_name()),
                 value
             );
+            if let Some(node) = &binding.node {
+                let _ = write!(out, " node={}", quote(node));
+            }
+            out.push('\n');
         }
     }
     out

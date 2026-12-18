@@ -218,6 +218,110 @@ fn recombine_subsamples_chroma_and_supports_interleaved_and_separate_planes() {
 }
 
 #[test]
+fn recombine_handles_high_bit_depth_narrow_range_luma() {
+    for (format, black, white, neutral) in [
+        (
+            PixelFormat::G10X6B10X6R10X62Plane420Unorm3Pack16,
+            64_u16 << 6,
+            940_u16 << 6,
+            512_u16 << 6,
+        ),
+        (PixelFormat::G16B16R162Plane420Unorm, 4096, 60160, 32768),
+    ] {
+        let luma_rows = black
+            .to_le_bytes()
+            .into_iter()
+            .chain(black.to_le_bytes())
+            .chain(black.to_le_bytes())
+            .chain(black.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let luma = ImageView::new(format, ImageAspect::Plane0, [2, 2, 1], 4, &luma_rows).unwrap();
+        let mut chroma_bytes = Vec::new();
+        chroma_bytes.extend_from_slice(&neutral.to_le_bytes());
+        chroma_bytes.extend_from_slice(&neutral.to_le_bytes());
+        let chroma =
+            ImageView::new(format, ImageAspect::Plane1, [2, 2, 1], 4, &chroma_bytes).unwrap();
+        let image = recombine(&luma, &chroma, &chroma, Ycbcr::default()).unwrap();
+        for pixel in image.pixels.as_chunks::<4>().0 {
+            assert!(pixel[0].abs() < 1e-4, "{format}: {pixel:?}");
+            assert!(pixel[1].abs() < 1e-4, "{format}: {pixel:?}");
+            assert!(pixel[2].abs() < 1e-4, "{format}: {pixel:?}");
+            assert_eq!(pixel[3], 1.0);
+        }
+        let mut luma_rows = Vec::new();
+        for _ in 0..4 {
+            luma_rows.extend_from_slice(&white.to_le_bytes());
+        }
+        let luma = ImageView::new(format, ImageAspect::Plane0, [2, 2, 1], 4, &luma_rows).unwrap();
+        let image = recombine(&luma, &chroma, &chroma, Ycbcr::default()).unwrap();
+        for pixel in image.pixels.as_chunks::<4>().0 {
+            for channel in &pixel[..3] {
+                assert!((channel - 1.0).abs() < 1e-4, "{format}: {pixel:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn recombine_rejects_mismatched_planar_views() {
+    let luma_data = [16_u8; 4];
+    let chroma_data = [128_u8, 128];
+    let luma = luma_view(&luma_data);
+    let two_plane_chroma = chroma_view(&chroma_data);
+    let three_plane = PixelFormat::G8B8R83Plane420Unorm;
+    let mismatched =
+        ImageView::new(three_plane, ImageAspect::Plane1, [2, 2, 1], 1, &[128]).unwrap();
+    assert!(matches!(
+        recombine(&luma, &mismatched, &two_plane_chroma, Ycbcr::default()),
+        Err(Error::InvalidRecombine(_))
+    ));
+    let red = ImageView::new(three_plane, ImageAspect::Plane2, [2, 2, 1], 1, &[128]).unwrap();
+    assert!(matches!(
+        recombine(&luma, &mismatched, &red, Ycbcr::default()),
+        Err(Error::InvalidRecombine(_))
+    ));
+    let wrong_luma = ImageView::new(
+        PixelFormat::G8B8R82Plane420Unorm,
+        ImageAspect::Plane1,
+        [2, 2, 1],
+        2,
+        &[128, 128],
+    )
+    .unwrap();
+    assert!(matches!(
+        recombine(
+            &wrong_luma,
+            &two_plane_chroma,
+            &two_plane_chroma,
+            Ycbcr::default()
+        ),
+        Err(Error::MissingAspect {
+            aspect: "plane 0",
+            ..
+        })
+    ));
+    let short_chroma = ImageView::new(
+        PixelFormat::G8B8R82Plane420Unorm,
+        ImageAspect::Plane1,
+        [1, 1, 1],
+        2,
+        &[128, 128],
+    )
+    .unwrap();
+    let larger_luma = planar_view(
+        PixelFormat::G8B8R82Plane420Unorm,
+        ImageAspect::Plane0,
+        [4, 4, 1],
+        4,
+        &[16_u8; 16],
+    );
+    assert!(matches!(
+        recombine(&larger_luma, &short_chroma, &short_chroma, Ycbcr::default()),
+        Err(Error::InvalidRecombine(_))
+    ));
+}
+
+#[test]
 fn recombine_rejects_unsupported_conversion_and_nonplanar_views() {
     let luma = [16_u8; 4];
     let chroma = [128_u8, 128];

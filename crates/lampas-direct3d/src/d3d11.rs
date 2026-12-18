@@ -1046,7 +1046,7 @@ pub fn planar_layout(kind: &md::ResourceKind) -> Result<Option<PlanarLayout>, St
     let Some(plane_count) = format.plane_count() else {
         return Ok(None);
     };
-    if plane_count != 2 {
+    if !(2..=3).contains(&plane_count) {
         return Err(format!(
             "Direct3D 11 planar format {format} has {plane_count} planes, which is not supported"
         ));
@@ -1070,13 +1070,14 @@ pub fn planar_layout(kind: &md::ResourceKind) -> Result<Option<PlanarLayout>, St
     }
     let layers = desc.array_size;
     let extent = [desc.width, desc.height, 1];
-    let mut planes = Vec::with_capacity(2);
-    let mut slices = Vec::with_capacity(2 * layers as usize);
+    let mut planes = Vec::with_capacity(plane_count as usize);
+    let mut slices = Vec::with_capacity(plane_count as usize * layers as usize);
     let mut offset = 0u64;
     for plane in 0..plane_count {
         let aspect = match plane {
             0 => ImageAspect::Plane0,
             1 => ImageAspect::Plane1,
+            2 => ImageAspect::Plane2,
             _ => return Err("Direct3D 11 planar plane index is out of range".to_owned()),
         };
         let layout = format.aspect_layout(aspect).ok_or_else(|| {

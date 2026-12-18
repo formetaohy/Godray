@@ -48,6 +48,8 @@ pub enum Error {
     },
     #[error("ycbcr conversion value {value} is not modeled")]
     UnsupportedYcbcr { value: u32 },
+    #[error("YCbCr recombination cannot combine these planes: {0}")]
+    InvalidRecombine(String),
     #[error("DDS cannot encode {format} {aspect}: {reason}")]
     Dds {
         format: &'static str,
