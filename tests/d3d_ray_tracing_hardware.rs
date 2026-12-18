@@ -363,6 +363,115 @@ fn ray_tracing_pipeline_capture_trace_instrumentation_override_hardware() {
         "ray tracing draw did not describe the state object and bindings:\n{draw}"
     );
 
+    let commands: Vec<&lampas_model::direct3d::Command> = data
+        .frames
+        .get(&frame)
+        .expect("captured frame exists")
+        .commands()
+        .collect();
+    let builds: Vec<(u32, bool)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| match command {
+            lampas_model::direct3d::Command::BuildRaytracingAccelerationStructure { build } => {
+                Some((
+                    index as u32 + 1,
+                    matches!(
+                        build.inputs,
+                        lampas_model::direct3d::AccelerationStructureInputs::TopLevel { .. }
+                    ),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        builds.len(),
+        2,
+        "probe must build BLAS and TLAS: {builds:?}"
+    );
+    let blas = data
+        .resources
+        .values()
+        .find(|resource| resource.name == "probe-blas")
+        .map(|resource| resource.id)
+        .expect("capture holds probe-blas");
+    let tlas = data
+        .resources
+        .values()
+        .find(|resource| resource.name == "probe-tlas")
+        .map(|resource| resource.id)
+        .expect("capture holds probe-tlas");
+    let (blas_event, blas_top) = builds
+        .iter()
+        .copied()
+        .find(|(_, top)| !*top)
+        .expect("BLAS build event");
+    let (tlas_event, tlas_top) = builds
+        .iter()
+        .copied()
+        .find(|(_, top)| *top)
+        .expect("TLAS build event");
+    assert!(!blas_top && tlas_top);
+    let acceleration = run_ok(
+        &registry,
+        &["acceleration", &capture_arg, "--frame", &frame_arg],
+        "acceleration scene query",
+    );
+    assert!(
+        acceleration.contains("frame ") && acceleration.contains("structures 2"),
+        "acceleration query lacks both structures:\n{acceleration}"
+    );
+    assert!(
+        acceleration.contains(&format!(
+            "structure {} offset 0 kind bottom flags 4 event {blas_event} geometries 1 instances 0 primitives 1",
+            blas.raw()
+        )) && acceleration.contains("geometry 0 triangles flags 0 primitives 1")
+            && acceleration.contains("format R32G32B32_SFLOAT stride 12")
+            && acceleration.contains("indices - index-format -"),
+        "acceleration query did not decode build-time BLAS geometry:\n{acceleration}"
+    );
+    assert!(
+        acceleration.contains(&format!(
+            "structure {} offset 0 kind top flags 4 event {tlas_event} geometries 0 instances 2 primitives 0",
+            tlas.raw()
+        )) && acceleration.contains(&format!("instance 0 blas {}@0", blas.raw()))
+            && acceleration.contains(&format!("instance 1 blas {}@0", blas.raw()))
+            && acceleration.contains("transform 1,0,0,-1.5,0,1,0,0,0,0,1,0")
+            && acceleration.contains("transform 1,0,0,1.5,0,1,0,0,0,0,1,0"),
+        "acceleration query did not decode build-time TLAS instances:\n{acceleration}"
+    );
+    let obj_path = directory.path().join("scene.obj");
+    let obj_arg = obj_path.to_string_lossy().into_owned();
+    run_ok(
+        &registry,
+        &[
+            "acceleration",
+            &capture_arg,
+            "--frame",
+            &frame_arg,
+            "--out",
+            &obj_arg,
+            "--force",
+        ],
+        "acceleration OBJ export",
+    );
+    let obj = std::fs::read_to_string(&obj_path).expect("acceleration OBJ export exists");
+    assert_eq!(
+        obj.lines().filter(|line| line.starts_with("v ")).count(),
+        6,
+        "two instances must export six world-space vertices:\n{obj}"
+    );
+    assert_eq!(
+        obj.lines().filter(|line| line.starts_with("f ")).count(),
+        2,
+        "two instances must export two triangles:\n{obj}"
+    );
+    assert!(
+        obj.contains("v -2.5 -1 0\n") && obj.contains("v 2.5 -1 0\n"),
+        "accelerated triangle positions are missing:\n{obj}"
+    );
+
     let raw_path = directory.path().join("output.raw");
     let raw_arg = raw_path.to_string_lossy().into_owned();
     let replay_output = run_ok(

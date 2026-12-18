@@ -101,6 +101,26 @@ fn function_constant_buffers(
         .collect()
 }
 
+pub fn root_signature_blob(code: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(chunk) = reflect::container_chunk(code, b"RDAT") else {
+        return Ok(None);
+    };
+    let data = rdat::parse(chunk)?;
+    for subobject in &data.subobjects {
+        if subobject.name != name {
+            continue;
+        }
+        if let (
+            SubobjectKind::GlobalRootSignature | SubobjectKind::LocalRootSignature,
+            SubobjectPayload::RootSignature { data },
+        ) = (&subobject.kind, &subobject.payload)
+        {
+            return Ok(Some(data.clone()));
+        }
+    }
+    Ok(None)
+}
+
 pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option<LibraryRuntime>> {
     let Some(chunk) = reflect::container_chunk(code, b"RDAT") else {
         return Ok(None);

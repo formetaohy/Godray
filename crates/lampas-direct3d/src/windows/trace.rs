@@ -814,14 +814,9 @@ pub(super) fn prepare_state_object_context(
                     root_signature: root_signature.raw(),
                 },
             )?;
-            if root.library.is_some() {
-                return Err(windows_error(format!(
-                    "Direct3D 12 root signature {} is created from a library and cannot be extended for {word}",
-                    root_signature.raw()
-                )));
-            }
+            let blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
             (
-                root.blob.clone(),
+                blob,
                 root.node_mask,
                 (owner, RootSignaturePatch::Reference { root_signature }),
             )
@@ -1569,43 +1564,37 @@ fn plan_instrumented(
             mode,
         );
     }
-    match stage {
-        TraceStage::Compute
-            if !matches!(
-                command,
-                md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
-            ) =>
-        {
+    if stage == TraceStage::Compute {
+        if !matches!(
+            command,
+            md::Command::Dispatch { .. } | md::Command::ExecuteIndirect { .. }
+        ) {
             return Err(windows_error(format!(
                 "Direct3D 12 compute {word} requires a dispatch event, but event {event} is not a dispatch"
             )));
         }
-        TraceStage::Mesh | TraceStage::Task
-            if !matches!(
-                command,
-                md::Command::DispatchMesh { .. } | md::Command::ExecuteIndirect { .. }
-            ) =>
-        {
+    } else if supports_mesh_stage(stage) {
+        if !matches!(
+            command,
+            md::Command::DispatchMesh { .. } | md::Command::ExecuteIndirect { .. }
+        ) {
             return Err(windows_error(format!(
                 "Direct3D 12 {} {word} requires a DispatchMesh event, but event {event} is not a mesh dispatch",
                 stage.name()
             )));
         }
-        stage
-            if supports_dxbc_stage(stage)
-                && !matches!(
-                    command,
-                    md::Command::DrawInstanced { .. }
-                        | md::Command::DrawIndexedInstanced { .. }
-                        | md::Command::ExecuteIndirect { .. }
-                ) =>
-        {
-            return Err(windows_error(format!(
-                "Direct3D 12 {} {word} requires a draw event, but event {event} is not a draw",
-                stage.name()
-            )));
-        }
-        _ => {}
+    } else if supports_dxbc_stage(stage)
+        && !matches!(
+            command,
+            md::Command::DrawInstanced { .. }
+                | md::Command::DrawIndexedInstanced { .. }
+                | md::Command::ExecuteIndirect { .. }
+        )
+    {
+        return Err(windows_error(format!(
+            "Direct3D 12 {} {word} requires a draw event, but event {event} is not a draw",
+            stage.name()
+        )));
     }
     let (pipeline, root_signature) =
         match scan_binding_mode(capture, &commands, index, stage, word)? {
@@ -1648,13 +1637,8 @@ fn plan_instrumented(
         .ok_or(Error::MissingRootSignature {
             root_signature: root_signature.raw(),
         })?;
-    if root.library.is_some() {
-        return Err(windows_error(format!(
-            "Direct3D 12 root signature {} is created from a library and cannot be extended for {word}",
-            root_signature.raw()
-        )));
-    }
-    let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
+    let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
+    let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let instrumented = instrument_pipeline_shader(&bytecode, occupied, mode)?;
     let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
@@ -2274,13 +2258,8 @@ pub(super) fn plan_messages(
         .ok_or(Error::MissingRootSignature {
             root_signature: root_signature.raw(),
         })?;
-    if root.library.is_some() {
-        return Err(windows_error(format!(
-            "Direct3D 12 root signature {} is created from a library and cannot be extended for shader messages",
-            root_signature.raw()
-        )));
-    }
-    let (root_parameter, occupied) = inspect_root_signature(&root.blob)?;
+    let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
+    let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let instrumented = instrument_pipeline_shader(
         bytecode,
         occupied,
@@ -3037,6 +3016,153 @@ mod tests {
                 },
             }],
         }
+    }
+
+    fn rdat_library_with_root_signature(name: &str, blob: &[u8]) -> Vec<u8> {
+        let mut strings = name.as_bytes().to_vec();
+        strings.push(0);
+        let mut subobject = Vec::new();
+        subobject.extend_from_slice(&1u32.to_le_bytes());
+        subobject.extend_from_slice(&0u32.to_le_bytes());
+        subobject.extend_from_slice(&0u32.to_le_bytes());
+        subobject.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        let mut subobjects = Vec::new();
+        subobjects.extend_from_slice(&1u32.to_le_bytes());
+        subobjects.extend_from_slice(&(subobject.len() as u32).to_le_bytes());
+        subobjects.extend_from_slice(&subobject);
+        let parts: [(u32, Vec<u8>); 3] = [(1, strings), (5, blob.to_vec()), (6, subobjects)];
+        let mut rdat = Vec::new();
+        rdat.extend_from_slice(&0x10u32.to_le_bytes());
+        rdat.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        let table = rdat.len();
+        rdat.resize(table + parts.len() * 4, 0);
+        for (index, (kind, body)) in parts.iter().enumerate() {
+            let offset = rdat.len() as u32;
+            rdat[table + index * 4..table + index * 4 + 4].copy_from_slice(&offset.to_le_bytes());
+            rdat.extend_from_slice(&kind.to_le_bytes());
+            rdat.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            rdat.extend_from_slice(body);
+        }
+        let mut container = vec![0u8; 36];
+        container[..4].copy_from_slice(b"DXBC");
+        container[28..32].copy_from_slice(&1u32.to_le_bytes());
+        container[32..36].copy_from_slice(&36u32.to_le_bytes());
+        container.extend_from_slice(b"RDAT");
+        container.extend_from_slice(&(rdat.len() as u32).to_le_bytes());
+        container.extend_from_slice(&rdat);
+        container
+    }
+
+    #[test]
+    fn pipeline_trace_extends_root_signature_created_from_library() {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "lampas-direct3d-trace-library-root-{}-{sequence}.lcap",
+            std::process::id()
+        ));
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 0,
+            pParameters: std::ptr::null(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        unsafe {
+            D3D12SerializeRootSignature(
+                &desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                Some(&mut error),
+            )
+        }
+        .expect("root signature serialization");
+        let blob = blob.expect("root signature blob");
+        let root_blob = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        }
+        .to_vec();
+        let library = rdat_library_with_root_signature("RootSig", &root_blob);
+        let shader = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lampas-shader/tests/fixtures/cbuffer_cs66.dxil"
+        ))
+        .expect("compute shader fixture");
+        let records = vec![
+            md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md::Record::RootSignature {
+                id: id(4),
+                root_signature: md::RootSignature {
+                    node_mask: 0,
+                    blob: Vec::new(),
+                    library: Some(md::RootSignatureLibrary {
+                        blob: library,
+                        subobject_name: "RootSig".to_owned(),
+                    }),
+                },
+            },
+            md::Record::Pipeline {
+                id: id(5),
+                pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                    root_signature: Some(id(4)),
+                    cs: shader,
+                    node_mask: 0,
+                    cached_pso: Vec::new(),
+                    flags: 0,
+                })),
+            },
+            md::Record::Queue {
+                id: id(20),
+                queue: md::QueueDesc {
+                    queue_type: 0,
+                    priority: 0,
+                    flags: 0,
+                    node_mask: 0,
+                },
+                timestamp_frequency: 1,
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Submission {
+                frame: 1,
+                submission: md::Submission::Execute {
+                    queue: id(20),
+                    commands: vec![
+                        md::Command::SetPipelineState {
+                            pipeline: Some(id(5)),
+                        },
+                        md::Command::SetComputeRootSignature {
+                            root_signature: Some(id(4)),
+                        },
+                        md::Command::Dispatch { x: 1, y: 1, z: 1 },
+                    ],
+                },
+            },
+            md::Record::FrameEnd(1),
+        ];
+        crate::file::write(&path, &records).expect("capture written");
+        let capture = Capture::load(&path, Verification::Complete).expect("capture loaded");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(capture.root_signatures[&id(4)].blob, root_blob);
+        let plan = plan_trace(
+            &capture,
+            1,
+            3,
+            TraceStage::Compute,
+            Invocation::Compute { x: 0, y: 0, z: 0 },
+            None,
+            16,
+        )
+        .expect("library root signature trace plan must extend the root signature");
+        let TraceTarget::Pipeline { root_parameter, .. } = plan.target else {
+            panic!("trace plan must target the pipeline");
+        };
+        assert_eq!(root_parameter, 0);
+        plan_counts(&capture, 1, 3, TraceStage::Compute, None)
+            .expect("compute instrumentation plan must accept a dispatch event");
+        plan_messages(&capture, 1, 3, TraceStage::Compute, None, 0, 16)
+            .expect("compute message plan must accept a dispatch event");
     }
 
     fn generic_program() -> md::StateSubobject {

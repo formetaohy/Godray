@@ -208,6 +208,81 @@ fn load_records(dir: &Path, name: &str, records: &[md::Record]) -> Result<Captur
     Capture::load(&path, Verification::Complete)
 }
 
+fn rdat_library_with_root_signature(name: &str, blob: &[u8]) -> Vec<u8> {
+    let mut strings = name.as_bytes().to_vec();
+    strings.push(0);
+    let mut subobject = Vec::new();
+    subobject.extend_from_slice(&1u32.to_le_bytes());
+    subobject.extend_from_slice(&0u32.to_le_bytes());
+    subobject.extend_from_slice(&0u32.to_le_bytes());
+    subobject.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+    let mut subobjects = Vec::new();
+    subobjects.extend_from_slice(&1u32.to_le_bytes());
+    subobjects.extend_from_slice(&(subobject.len() as u32).to_le_bytes());
+    subobjects.extend_from_slice(&subobject);
+    let parts: [(u32, Vec<u8>); 3] = [(1, strings), (5, blob.to_vec()), (6, subobjects)];
+    let mut rdat = Vec::new();
+    rdat.extend_from_slice(&0x10u32.to_le_bytes());
+    rdat.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    let table = rdat.len();
+    rdat.resize(table + parts.len() * 4, 0);
+    for (index, (kind, body)) in parts.iter().enumerate() {
+        let offset = rdat.len() as u32;
+        rdat[table + index * 4..table + index * 4 + 4].copy_from_slice(&offset.to_le_bytes());
+        rdat.extend_from_slice(&kind.to_le_bytes());
+        rdat.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        rdat.extend_from_slice(body);
+    }
+    let mut container = vec![0u8; 36];
+    container[..4].copy_from_slice(b"DXBC");
+    container[28..32].copy_from_slice(&1u32.to_le_bytes());
+    container[32..36].copy_from_slice(&36u32.to_le_bytes());
+    container.extend_from_slice(b"RDAT");
+    container.extend_from_slice(&(rdat.len() as u32).to_le_bytes());
+    container.extend_from_slice(&rdat);
+    container
+}
+
+#[test]
+fn normalizes_root_signatures_created_from_library_subobjects() {
+    let scratch = Scratch::new("root-library");
+    let raw = vec![
+        2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let library = rdat_library_with_root_signature("GlobalSig", &raw);
+    let records = vec![
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Runtime(md::RuntimeInfo {
+            sdk_version: 621,
+            library_path: "D3D12\\D3D12Core.dll".to_owned(),
+        }),
+        md::Record::RootSignature {
+            id: id(8),
+            root_signature: md::RootSignature {
+                node_mask: 3,
+                blob: Vec::new(),
+                library: Some(md::RootSignatureLibrary {
+                    blob: library,
+                    subobject_name: "GlobalSig".to_owned(),
+                }),
+            },
+        },
+    ];
+    let capture = load_records(&scratch.dir, "root-library", &records).unwrap();
+    assert_eq!(capture.root_signatures[&id(8)].blob, raw);
+    assert_eq!(capture.root_signatures[&id(8)].node_mask, 3);
+}
+
 #[test]
 fn capture_file_round_trips_records_and_exposes_queries() {
     let scratch = Scratch::new("roundtrip");

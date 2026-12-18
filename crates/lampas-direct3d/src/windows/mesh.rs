@@ -556,13 +556,9 @@ pub fn plan_mesh_capture(
         .ok_or(Error::MissingRootSignature {
             root_signature: root_signature.raw(),
         })?;
-    if root.library.is_some() {
-        return Err(windows_error(format!(
-            "Direct3D 12 root signature {} is created from a library and cannot be extended for mesh capture",
-            root_signature.raw()
-        )));
-    }
-    let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
+    let blob =
+        crate::windows::root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
+    let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&blob)?;
     let strip_cut = graphics.ib_strip_cut_value;
     let stream = if scan.indexed {
         index_stream(
@@ -1532,32 +1528,27 @@ pub fn plan_mesh_shader_capture(
     } else {
         lampas_shader::dxil::msout::MeshAddressing::Linear { dims: first }
     };
-    let (mesh_code, mesh_occupied) = match &source {
-        ProgramSource::Pipeline {
-            root_signature,
-            mesh_code,
-            ..
-        } => {
-            let root =
-                capture
-                    .root_signatures
-                    .get(root_signature)
-                    .ok_or(Error::MissingRootSignature {
+    let (mesh_code, mesh_occupied) =
+        match &source {
+            ProgramSource::Pipeline {
+                root_signature,
+                mesh_code,
+                ..
+            } => {
+                let root = capture.root_signatures.get(root_signature).ok_or(
+                    Error::MissingRootSignature {
                         root_signature: root_signature.raw(),
-                    })?;
-            if root.library.is_some() {
-                return Err(windows_error(format!(
-                    "Direct3D 12 root signature {} is created from a library and cannot be extended for mesh capture",
-                    root_signature.raw()
-                )));
+                    },
+                )?;
+                let blob = crate::windows::root_signature::resolve_root_signature_blob(root)
+                    .map_err(windows_error)?;
+                let (_, occupied) = d3d_trace::inspect_root_signature(&blob)?;
+                (mesh_code.as_slice(), occupied)
             }
-            let (_, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
-            (mesh_code.as_slice(), occupied)
-        }
-        ProgramSource::GenericProgram(source) => {
-            (source.mesh.1.as_slice(), source.mesh.0.occupied_uav_slots)
-        }
-    };
+            ProgramSource::GenericProgram(source) => {
+                (source.mesh.1.as_slice(), source.mesh.0.occupied_uav_slots)
+            }
+        };
     let mesh_ir = super::dxc::disassemble_ir(mesh_code).map_err(windows_error)?;
     let mesh_instrumented =
         lampas_shader::dxil::msout::instrument_mesh(&mesh_ir, addressing, mesh_occupied).map_err(
@@ -1583,7 +1574,9 @@ pub fn plan_mesh_shader_capture(
                         root_signature: root_signature.raw(),
                     },
                 )?;
-                let (_, occupied) = d3d_trace::inspect_root_signature(&root.blob)?;
+                let blob = crate::windows::root_signature::resolve_root_signature_blob(root)
+                    .map_err(windows_error)?;
+                let (_, occupied) = d3d_trace::inspect_root_signature(&blob)?;
                 occupied
             }
             ProgramSource::GenericProgram(source) => source
@@ -1619,8 +1612,10 @@ pub fn plan_mesh_shader_capture(
                     root_signature: root_signature.raw(),
                 },
             )?;
-            let (root_parameter, _) = d3d_trace::inspect_root_signature(&root.blob)?;
-            let root_blob = serialized_root.unwrap_or_else(|| root.blob.clone());
+            let resolved = crate::windows::root_signature::resolve_root_signature_blob(root)
+                .map_err(windows_error)?;
+            let (root_parameter, _) = d3d_trace::inspect_root_signature(&resolved)?;
+            let root_blob = serialized_root.unwrap_or(resolved);
             MeshShaderTarget::Pipeline {
                 pipeline,
                 root_signature,

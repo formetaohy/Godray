@@ -6462,6 +6462,11 @@ unsafe extern "system" fn device_create_root_signature_from_subobject_in_library
         unsafe { std::slice::from_raw_parts(library_blob.cast::<u8>(), library_blob_size) }.to_vec()
     };
     let name = unsafe { read_wide_name(subobject_name) };
+    let resolved = root_signature::library_root_signature_blob(&md::RootSignatureLibrary {
+        blob: blob.clone(),
+        subobject_name: name.clone(),
+    })
+    .unwrap_or_default();
     let mut guard = state();
     let id = guard.next_id;
     guard.next_id += 1;
@@ -6470,7 +6475,7 @@ unsafe extern "system" fn device_create_root_signature_from_subobject_in_library
             id: ObjectId::from_raw(id),
             root_signature: md::RootSignature {
                 node_mask,
-                blob: Vec::new(),
+                blob: resolved,
                 library: Some(md::RootSignatureLibrary {
                     blob,
                     subobject_name: name,

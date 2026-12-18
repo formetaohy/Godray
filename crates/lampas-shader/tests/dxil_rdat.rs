@@ -416,6 +416,35 @@ fn parses_root_signature_subobject_bytes() {
 }
 
 #[test]
+fn extracts_named_root_signature_from_library_rdat() {
+    let mut strings = Strings::new();
+    let name = strings.push("GlobalSig");
+    let raw = vec![9u8, 8, 7, 6, 5];
+    let mut record = Vec::new();
+    record.extend_from_slice(&1u32.to_le_bytes());
+    record.extend_from_slice(&name.to_le_bytes());
+    record.extend_from_slice(&0u32.to_le_bytes());
+    record.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    let subobjects = table(&[record]);
+    let container = container(&[(
+        b"RDAT",
+        rdat(&[(1, strings.data.clone()), (5, raw.clone()), (6, subobjects)]),
+    )]);
+    assert_eq!(
+        lampas_shader::dxil::state::root_signature_blob(&container, "GlobalSig").unwrap(),
+        Some(raw)
+    );
+    assert_eq!(
+        lampas_shader::dxil::state::root_signature_blob(&container, "Other").unwrap(),
+        None
+    );
+    assert_eq!(
+        lampas_shader::dxil::state::root_signature_blob(b"DXBC", "GlobalSig").unwrap(),
+        None
+    );
+}
+
+#[test]
 fn tolerates_unknown_subobject_kinds() {
     let mut strings = Strings::new();
     let name = strings.push("custom");

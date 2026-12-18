@@ -582,7 +582,17 @@ impl Capture {
                         return Err(Error::DuplicateResource { resource: id.raw() });
                     }
                 }
-                md::Record::RootSignature { id, root_signature } => {
+                md::Record::RootSignature {
+                    id,
+                    mut root_signature,
+                } => {
+                    if root_signature.blob.is_empty()
+                        && let Some(library) = &root_signature.library
+                        && let Ok(blob) =
+                            crate::windows::root_signature::library_root_signature_blob(library)
+                    {
+                        root_signature.blob = blob;
+                    }
                     if capture.root_signatures.insert(id, root_signature).is_some() {
                         return Err(Error::DuplicateRootSignature {
                             root_signature: id.raw(),

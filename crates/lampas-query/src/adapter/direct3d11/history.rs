@@ -522,6 +522,7 @@ fn plan_for_draw(capture: &Capture, request: &HistoryRequest, bindings: &Binding
         blockers,
         tests: Some(tests),
         color_slot,
+        variant_replay: true,
     }
 }
 

@@ -4305,8 +4305,9 @@ fn prepare_trace(
                     root_signature: root_signature_id.raw(),
                 },
             )?;
+            let blob = root_signature::resolve_root_signature_blob(root).map_err(Error::Windows)?;
             let extended_blob =
-                d3d_trace::materialize_root_signature(&root.blob, plan.instrumented.uav_slot)?;
+                d3d_trace::materialize_root_signature(&blob, plan.instrumented.uav_slot)?;
             let root_signature = d3d_trace::create_root_signature_from_blob(
                 &state.device,
                 root.node_mask,
@@ -4787,8 +4788,8 @@ fn prepare_mesh_mirror(
             .ok_or(Error::MissingRootSignature {
                 root_signature: plan.root_signature.raw(),
             })?;
-    let extended_blob =
-        d3d_trace::materialize_root_signature(&root.blob, plan.stage.output().uav_slot)?;
+    let blob = root_signature::resolve_root_signature_blob(root).map_err(Error::Windows)?;
+    let extended_blob = d3d_trace::materialize_root_signature(&blob, plan.stage.output().uav_slot)?;
     let root_signature =
         d3d_trace::create_root_signature_from_blob(&state.device, root.node_mask, &extended_blob)?;
     let description = capture

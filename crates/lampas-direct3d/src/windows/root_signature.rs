@@ -1,3 +1,4 @@
+use lampas_model::direct3d as md;
 use lampas_shader::dxbc::dxbc_checksum;
 
 const HEADER_BYTES: usize = 32;
@@ -121,6 +122,28 @@ pub fn strip_root_signature(container: &[u8]) -> Result<Vec<u8>, String> {
 
 pub fn embedded_root_signature_blob(bytecode: &[u8]) -> Option<Vec<u8>> {
     contains_root_signature(bytecode).then(|| bytecode.to_vec())
+}
+
+pub fn library_root_signature_blob(library: &md::RootSignatureLibrary) -> Result<Vec<u8>, String> {
+    let resolved =
+        lampas_shader::dxil::state::root_signature_blob(&library.blob, &library.subobject_name)
+            .map_err(|error| format!("root signature library RDAT parsing failed: {error}"))?;
+    resolved.ok_or_else(|| {
+        format!(
+            "root signature library has no root signature subobject {:?}",
+            library.subobject_name
+        )
+    })
+}
+
+pub fn resolve_root_signature_blob(root: &md::RootSignature) -> Result<Vec<u8>, String> {
+    if !root.blob.is_empty() {
+        return Ok(root.blob.clone());
+    }
+    let Some(library) = &root.library else {
+        return Err("root signature carries no serialized blob".to_owned());
+    };
+    library_root_signature_blob(library)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

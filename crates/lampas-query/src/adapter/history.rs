@@ -70,6 +70,7 @@ pub(crate) struct ProbePlan {
     pub blockers: Vec<&'static str>,
     pub tests: Option<HistoryTests>,
     pub color_slot: Option<u32>,
+    pub variant_replay: bool,
 }
 
 pub(crate) fn populate_unprobed(history: &mut History, limit: usize) {
@@ -622,6 +623,7 @@ mod tests {
                 blockers: vec!["sample mask"],
                 tests: None,
                 color_slot: Some(0),
+                variant_replay: false,
             },
             ProbePlan {
                 probes: vec![
@@ -641,6 +643,7 @@ mod tests {
                 blockers: Vec::new(),
                 tests: None,
                 color_slot: Some(0),
+                variant_replay: false,
             },
             ProbePlan {
                 probes: vec![
@@ -660,6 +663,7 @@ mod tests {
                 blockers: Vec::new(),
                 tests: None,
                 color_slot: Some(0),
+                variant_replay: false,
             },
             ProbePlan::default(),
         ];

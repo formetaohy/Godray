@@ -9,6 +9,7 @@ use lampas_shader::dxil::state::{LibraryExport, LibraryRuntime};
 use lampas_shader::reflect::ShaderStage;
 
 use super::scope::{local_record_footprint, program_identifier_bytes};
+use super::state::D3d12State;
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 
@@ -700,4 +701,143 @@ pub fn work_graph_program(
         global_desc,
         instances,
     })
+}
+
+fn state_object_error(message: impl Into<String>) -> Error {
+    Error::Direct3D(lampas_direct3d::file::Error::Windows(message.into()))
+}
+
+#[derive(Default)]
+pub(crate) struct GenericProgramGraphics {
+    pub(crate) program_name: String,
+    pub(crate) stages: Vec<(ShaderStage, &'static str, Vec<u8>)>,
+    pub(crate) input_layout: Vec<md::InputElement>,
+    pub(crate) ib_strip_cut_value: u32,
+    pub(crate) primitive_topology: Option<u32>,
+    pub(crate) render_targets: Option<(u32, [u32; 8])>,
+    pub(crate) depth_stencil_format: Option<u32>,
+    pub(crate) sample_desc: Option<(u32, u32)>,
+    pub(crate) sample_mask: Option<u32>,
+    pub(crate) blend: Option<md::BlendDesc>,
+    pub(crate) rasterizer: Option<md::RasterizerDesc>,
+    pub(crate) depth_stencil: Option<md::DepthStencilDesc>,
+}
+
+fn collect_program_graphics(
+    capture: &Capture,
+    state_object: ObjectId,
+    indices: &[u32],
+    graphics: &mut GenericProgramGraphics,
+    depth: u32,
+) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return Err(state_object_error(format!(
+            "Direct3D 12 state object {} program {} nests partial programs too deeply",
+            state_object.raw(),
+            graphics.program_name
+        )));
+    }
+    let object = capture.state_objects.get(&state_object).ok_or_else(|| {
+        state_object_error(format!(
+            "Direct3D 12 state object {} is missing from the capture",
+            state_object.raw()
+        ))
+    })?;
+    for index in indices {
+        let subobject = object.desc.subobjects.get(*index as usize).ok_or_else(|| {
+            state_object_error(format!(
+                "Direct3D 12 state object {} program {} references subobject {} of {}",
+                state_object.raw(),
+                graphics.program_name,
+                index,
+                object.desc.subobjects.len()
+            ))
+        })?;
+        match subobject {
+            md::StateSubobject::Graphics(graphics_subobject) => match graphics_subobject.as_ref() {
+                md::PipelineSubobject::InputLayout(elements) => {
+                    graphics.input_layout = elements.clone();
+                }
+                md::PipelineSubobject::IbStripCutValue(value) => {
+                    graphics.ib_strip_cut_value = *value;
+                }
+                md::PipelineSubobject::PrimitiveTopology(value) => {
+                    graphics.primitive_topology = Some(*value);
+                }
+                md::PipelineSubobject::RenderTargetFormats {
+                    num_render_targets,
+                    formats,
+                } => {
+                    graphics.render_targets = Some((*num_render_targets, *formats));
+                }
+                md::PipelineSubobject::DepthStencilFormat(value) => {
+                    graphics.depth_stencil_format = Some(*value);
+                }
+                md::PipelineSubobject::SampleDesc { count, quality } => {
+                    graphics.sample_desc = Some((*count, *quality));
+                }
+                md::PipelineSubobject::SampleMask(value) => {
+                    graphics.sample_mask = Some(*value);
+                }
+                md::PipelineSubobject::Blend(blend) => {
+                    graphics.blend = Some(blend.as_ref().clone());
+                }
+                md::PipelineSubobject::Rasterizer(rasterizer) => {
+                    graphics.rasterizer = Some(*rasterizer);
+                }
+                md::PipelineSubobject::DepthStencil(state) => {
+                    graphics.depth_stencil = Some(*state);
+                }
+                other => {
+                    if let Some((stage, name, _, bytecode)) =
+                        super::constants::stage_for_subobject(other)
+                    {
+                        graphics.stages.push((stage, name, bytecode.to_vec()));
+                    }
+                }
+            },
+            md::StateSubobject::PartialGraphicsProgram { subobjects, .. } => {
+                collect_program_graphics(capture, state_object, subobjects, graphics, depth + 1)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_generic_program(
+    capture: &Capture,
+    state: &D3d12State,
+) -> Result<Option<GenericProgramGraphics>, Error> {
+    let Some(state_object) = state.state_object else {
+        return Ok(None);
+    };
+    let Some(md::SetProgram::GenericPipeline { program_identifier }) = state.program.as_ref()
+    else {
+        return Ok(None);
+    };
+    let identifier = program_identifier_bytes(program_identifier);
+    let Some(name) =
+        capture
+            .state_object_identifiers
+            .iter()
+            .find_map(|((object, kind, name), data)| {
+                (*object == state_object
+                    && *kind == md::IdentifierKind::Program
+                    && *data == identifier)
+                    .then(|| name.clone())
+            })
+    else {
+        return Ok(None);
+    };
+    let (_, indices) = match generic_program(capture, state_object, &name) {
+        Ok(program) => program,
+        Err(_) => return Ok(None),
+    };
+    let mut graphics = GenericProgramGraphics {
+        program_name: name,
+        ..GenericProgramGraphics::default()
+    };
+    collect_program_graphics(capture, state_object, &indices, &mut graphics, 0)?;
+    Ok(Some(graphics))
 }

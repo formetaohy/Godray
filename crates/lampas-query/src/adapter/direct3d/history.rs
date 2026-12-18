@@ -9,6 +9,8 @@ use lampas_model::direct3d as md;
 
 use crate::adapter::Error;
 use crate::adapter::direct3d::sampling::{pixel_readings, sample_pixel};
+use crate::adapter::direct3d::state::D3d12State;
+use crate::adapter::direct3d::stateobject::resolve_generic_program;
 use crate::adapter::history::{self, ProbePlan, ProbeTarget};
 use crate::adapter::selection::{AspectChoice, Selection};
 
@@ -176,21 +178,11 @@ fn topology_to_display(raw: u32) -> u32 {
     }
 }
 
-#[derive(Clone, Default)]
-struct Bindings {
-    pipeline: Option<ObjectId>,
-    render_targets: Vec<ObjectId>,
-    depth_stencil: Option<ObjectId>,
-    depth_flags: u32,
-    viewports_known: bool,
-    scissors_known: bool,
-}
-
 fn descriptor_view(
-    descriptors: &BTreeMap<md::DescriptorRef, &md::Descriptor>,
+    descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     reference: md::DescriptorRef,
 ) -> Option<(ObjectId, u32)> {
-    match descriptors.get(&reference).copied()? {
+    match descriptors.get(&reference)? {
         md::Descriptor::RenderTargetView {
             resource: Some(resource),
             ..
@@ -203,83 +195,26 @@ fn descriptor_view(
     }
 }
 
-impl Bindings {
-    fn apply(
-        &mut self,
-        command: &md::Command,
-        descriptors: &BTreeMap<md::DescriptorRef, &md::Descriptor>,
-    ) {
-        match command {
-            md::Command::SetPipelineState { pipeline } => self.pipeline = *pipeline,
-            md::Command::ClearState { pipeline } => {
-                *self = Self {
-                    pipeline: *pipeline,
-                    ..Self::default()
-                };
-            }
-            md::Command::SetStateObject { .. } | md::Command::SetProgram { .. } => {
-                self.pipeline = None;
-            }
-            md::Command::OMSetRenderTargets {
-                render_targets,
-                depth_stencil,
-            } => {
-                self.render_targets = render_targets
-                    .iter()
-                    .filter_map(|target| descriptor_view(descriptors, *target).map(|view| view.0))
-                    .collect();
-                let depth = depth_stencil.and_then(|target| descriptor_view(descriptors, target));
-                self.depth_stencil = depth.map(|view| view.0);
-                self.depth_flags = depth.map_or(0, |view| view.1);
-            }
-            md::Command::BeginRenderPass {
-                render_targets,
-                depth_stencil,
-                ..
-            } => {
-                self.render_targets = render_targets
-                    .iter()
-                    .filter_map(|target| {
-                        descriptor_view(descriptors, target.view).map(|view| view.0)
-                    })
-                    .collect();
-                let depth = depth_stencil
-                    .as_ref()
-                    .and_then(|depth| descriptor_view(descriptors, depth.view));
-                self.depth_stencil = depth.map(|view| view.0);
-                self.depth_flags = depth.map_or(0, |view| view.1);
-            }
-            md::Command::EndRenderPass => {
-                self.render_targets.clear();
-                self.depth_stencil = None;
-                self.depth_flags = 0;
-            }
-            md::Command::RSSetViewports { viewports } => {
-                self.viewports_known = !viewports.is_empty();
-            }
-            md::Command::RSSetScissorRects { rects } => {
-                self.scissors_known = !rects.is_empty();
-            }
-            _ => {}
-        }
-    }
-}
-
 fn resource_format(capture: &Capture, resource: ObjectId) -> Option<PixelFormat> {
     capture.resources.get(&resource)?.resource.pixel_format()
+}
+
+fn depth_binding(state: &D3d12State) -> Option<(ObjectId, u32)> {
+    let reference = state.depth_stencil?;
+    descriptor_view(&state.descriptors, reference)
 }
 
 fn aspect_probes(
     capture: &Capture,
     request: &HistoryRequest,
-    bindings: &Bindings,
+    depth: Option<ObjectId>,
 ) -> Vec<ProbeTarget> {
     let mut probes = vec![ProbeTarget {
         resource: request.image,
         aspect: request.aspect,
     }];
     if request.aspect == ImageAspect::Color
-        && let Some(depth) = bindings.depth_stencil
+        && let Some(depth) = depth
         && depth != request.image
         && let Some(format) = resource_format(capture, depth)
     {
@@ -295,13 +230,18 @@ fn aspect_probes(
     probes
 }
 
-fn tests_from_graphics(
-    graphics: &md::GraphicsPipelineView<'_>,
-    bindings: &Bindings,
+fn tests_from_parts(
+    depth_state: &md::DepthStencilDesc,
+    blend_state: &md::BlendDesc,
+    sample_mask: u32,
+    rasterizer_state: &md::RasterizerDesc,
+    primitive_topology: u32,
+    depth_flags: u32,
+    viewports_known: bool,
+    scissors_known: bool,
     color_slot: Option<u32>,
 ) -> HistoryTests {
-    let depth_state = &graphics.depth_stencil_state;
-    let target = active_target(&graphics.blend_state, color_slot);
+    let target = active_target(blend_state, color_slot);
     let color_write_mask = target.map(|target| u32::from(target.render_target_write_mask) & 0xf);
     let blend = target.is_some_and(|target| target.blend_enable);
     let logic_op_enable = target.is_some_and(|target| target.logic_op_enable);
@@ -309,17 +249,14 @@ fn tests_from_graphics(
     let write_mask = color_write_mask.unwrap_or(0xf);
     let channels = channels(write_mask, blend, logic_op_enable, logic_op, target);
     let depth_compare = depth_state.depth_func.saturating_sub(D3D12_COMPARE_SHIFT);
-    let cull_mode = graphics
-        .rasterizer_state
-        .cull_mode
-        .saturating_sub(D3D12_CULL_SHIFT);
+    let cull_mode = rasterizer_state.cull_mode.saturating_sub(D3D12_CULL_SHIFT);
     HistoryTests {
         depth_test: depth_state.depth_enable,
         depth_write: depth_state.depth_write_mask != 0,
         depth_compare,
         stencil_test: depth_state.stencil_enable,
         cull_mode,
-        topology: topology_to_display(graphics.primitive_topology_type),
+        topology: topology_to_display(primitive_topology),
         color_write_mask,
         color_write_enable: None,
         blend,
@@ -327,68 +264,225 @@ fn tests_from_graphics(
         logic_op,
         channels,
         rasterizer_discard: false,
-        sample_mask: [graphics.sample_mask, 0],
-        depth_read_only: bindings.depth_flags & 1 != 0,
-        stencil_read_only: bindings.depth_flags & 2 != 0,
+        sample_mask: [sample_mask, 0],
+        depth_read_only: depth_flags & 1 != 0,
+        stencil_read_only: depth_flags & 2 != 0,
         discard_rectangles: None,
         exclusive_scissors: 0,
-        viewport_known: bindings.viewports_known,
-        scissor_known: bindings.scissors_known,
+        viewport_known: viewports_known,
+        scissor_known: scissors_known,
     }
 }
 
-fn plan_for_draw(capture: &Capture, request: &HistoryRequest, bindings: &Bindings) -> ProbePlan {
-    let mut probes = aspect_probes(capture, request, bindings);
-    let color_slot = bindings
+fn tests_from_graphics(
+    graphics: &md::GraphicsPipelineView<'_>,
+    depth_flags: u32,
+    viewports_known: bool,
+    scissors_known: bool,
+    color_slot: Option<u32>,
+) -> HistoryTests {
+    tests_from_parts(
+        &graphics.depth_stencil_state,
+        &graphics.blend_state,
+        graphics.sample_mask,
+        &graphics.rasterizer_state,
+        graphics.primitive_topology_type,
+        depth_flags,
+        viewports_known,
+        scissors_known,
+        color_slot,
+    )
+}
+
+fn default_render_target_blend() -> md::RenderTargetBlend {
+    md::RenderTargetBlend {
+        blend_enable: false,
+        logic_op_enable: false,
+        src_blend: 1,
+        dest_blend: 0,
+        blend_op: 1,
+        src_blend_alpha: 1,
+        dest_blend_alpha: 0,
+        blend_op_alpha: 1,
+        logic_op: 0,
+        render_target_write_mask: 0xf,
+    }
+}
+
+fn default_blend_state() -> md::BlendDesc {
+    md::BlendDesc {
+        alpha_to_coverage_enable: false,
+        independent_blend_enable: false,
+        render_targets: [default_render_target_blend(); 8],
+    }
+}
+
+fn default_rasterizer_state() -> md::RasterizerDesc {
+    md::RasterizerDesc {
+        fill_mode: 3,
+        cull_mode: 3,
+        front_counter_clockwise: false,
+        depth_bias: 0,
+        depth_bias_clamp: 0.0,
+        slope_scaled_depth_bias: 0.0,
+        depth_clip_enable: true,
+        multisample_enable: false,
+        antialiased_line_enable: false,
+        forced_sample_count: 0,
+        conservative_raster: 0,
+    }
+}
+
+fn default_depth_stencil_state() -> md::DepthStencilDesc {
+    let stencil_op = md::DepthStencilOp {
+        stencil_fail_op: 1,
+        stencil_depth_fail_op: 1,
+        stencil_pass_op: 1,
+        stencil_func: 8,
+    };
+    md::DepthStencilDesc {
+        depth_enable: true,
+        depth_write_mask: 1,
+        depth_func: 2,
+        stencil_enable: false,
+        stencil_read_mask: 0xff,
+        stencil_write_mask: 0xff,
+        front_face: stencil_op,
+        back_face: stencil_op,
+    }
+}
+
+fn tests_from_program(
+    graphics: &super::stateobject::GenericProgramGraphics,
+    depth_flags: u32,
+    viewports_known: bool,
+    scissors_known: bool,
+    color_slot: Option<u32>,
+) -> (HistoryTests, u32) {
+    let depth_state = graphics
+        .depth_stencil
+        .unwrap_or_else(default_depth_stencil_state);
+    let blend_state = graphics.blend.clone().unwrap_or_else(default_blend_state);
+    let rasterizer = graphics.rasterizer.unwrap_or_else(default_rasterizer_state);
+    let tests = tests_from_parts(
+        &depth_state,
+        &blend_state,
+        graphics.sample_mask.unwrap_or(u32::MAX),
+        &rasterizer,
+        graphics.primitive_topology.unwrap_or(0),
+        depth_flags,
+        viewports_known,
+        scissors_known,
+        color_slot,
+    );
+    (tests, u32::from(depth_state.stencil_write_mask))
+}
+
+fn plan_for_draw(
+    capture: &Capture,
+    request: &HistoryRequest,
+    state: &D3d12State,
+) -> Result<ProbePlan, Error> {
+    let depth = depth_binding(state);
+    let probes = aspect_probes(capture, request, depth.map(|view| view.0));
+    let color_slot = state
         .render_targets
         .iter()
-        .position(|resource| *resource == request.image)
+        .position(|target| {
+            descriptor_view(&state.descriptors, *target).is_some_and(|view| view.0 == request.image)
+        })
         .map(|index| index as u32);
-    let graphics = if let Some(pipeline_id) = bindings.pipeline {
+    let depth_flags = depth.map_or(0, |view| view.1);
+    let viewports_known = !state.viewports.is_empty();
+    let scissors_known = !state.scissors.is_empty();
+    let (tests, stencil_write_mask, variant_replay) = if let Some(pipeline_id) = state.pipeline {
         let Some(graphics) = capture
             .pipelines
             .get(&pipeline_id)
             .and_then(md::PipelineDesc::graphics)
         else {
-            return ProbePlan {
-                probes: std::mem::take(&mut probes),
+            return Ok(ProbePlan {
+                probes,
                 blockers: Vec::new(),
                 tests: None,
                 color_slot,
-            };
+                variant_replay: false,
+            });
         };
-        graphics
+        let tests = tests_from_graphics(
+            &graphics,
+            depth_flags,
+            viewports_known,
+            scissors_known,
+            color_slot,
+        );
+        (
+            Some(tests),
+            u32::from(graphics.depth_stencil_state.stencil_write_mask),
+            true,
+        )
+    } else if state.state_object.is_some() {
+        let Some(graphics) = resolve_generic_program(capture, state)? else {
+            return Ok(ProbePlan {
+                probes,
+                blockers: Vec::new(),
+                tests: None,
+                color_slot,
+                variant_replay: false,
+            });
+        };
+        let (tests, stencil_write_mask) = tests_from_program(
+            &graphics,
+            depth_flags,
+            viewports_known,
+            scissors_known,
+            color_slot,
+        );
+        (Some(tests), stencil_write_mask, false)
     } else {
-        return ProbePlan {
-            probes: std::mem::take(&mut probes),
+        return Ok(ProbePlan {
+            probes,
             blockers: Vec::new(),
             tests: None,
             color_slot,
-        };
+            variant_replay: false,
+        });
     };
-    let tests = tests_from_graphics(&graphics, bindings, color_slot);
+    let Some(tests) = tests else {
+        return Ok(ProbePlan {
+            probes,
+            blockers: Vec::new(),
+            tests: None,
+            color_slot,
+            variant_replay,
+        });
+    };
     let mut blockers = history::analytic_blockers(&tests, request.aspect);
     if request.aspect == ImageAspect::Stencil
-        && graphics.depth_stencil_state.stencil_write_mask == 0
+        && stencil_write_mask == 0
         && !blockers.contains(&"stencil write mask")
     {
         blockers.push("stencil write mask");
     }
-    ProbePlan {
-        probes: std::mem::take(&mut probes),
+    Ok(ProbePlan {
+        probes,
         blockers,
         tests: Some(tests),
         color_slot,
-    }
+        variant_replay,
+    })
 }
 
-fn analyze(capture: &Capture, frame: u32, request: &HistoryRequest) -> BTreeMap<u32, ProbePlan> {
+fn analyze(
+    capture: &Capture,
+    frame: u32,
+    request: &HistoryRequest,
+) -> Result<BTreeMap<u32, ProbePlan>, Error> {
     let mut plans = BTreeMap::new();
     let Some(entry) = capture.frames.get(&frame) else {
-        return plans;
+        return Ok(plans);
     };
-    let descriptors = capture.descriptors_for_frame(frame);
-    let mut bindings = Bindings::default();
+    let mut state = D3d12State::new(capture, frame);
     for (index, command) in entry.commands().enumerate() {
         let event = index as u32 + 1;
         if matches!(
@@ -397,11 +491,11 @@ fn analyze(capture: &Capture, frame: u32, request: &HistoryRequest) -> BTreeMap<
                 | md::Command::DrawIndexedInstanced { .. }
                 | md::Command::ExecuteIndirect { .. }
         ) {
-            plans.insert(event, plan_for_draw(capture, request, &bindings));
+            plans.insert(event, plan_for_draw(capture, request, &state)?);
         }
-        bindings.apply(command, &descriptors);
+        state.apply(command);
     }
-    plans
+    Ok(plans)
 }
 
 pub fn history_text(
@@ -464,7 +558,7 @@ pub fn history_text(
         .transpose()?;
     history.end = sample_pixel(capture, resource, ContentStage::End, frame, selection, x, y)?;
     history::populate_unprobed(&mut history, events_limit);
-    let plans_by_event = analyze(capture, frame, &request);
+    let plans_by_event = analyze(capture, frame, &request)?;
     let plans: Vec<ProbePlan> = history
         .entries
         .iter()
@@ -517,11 +611,12 @@ pub fn history_text(
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
+        .filter(|(index, entry)| {
             entry.writer.kind == "draw"
                 && entry.probed
                 && !entry.changed
                 && entry.blockers.is_empty()
+                && plans.get(*index).is_some_and(|plan| plan.variant_replay)
         })
         .map(|(index, _)| index)
         .collect();
@@ -623,7 +718,7 @@ mod tests {
     use lampas_model::direct3d as md;
 
     use super::{
-        Bindings, active_target, channels, logic_op_to_display, tests_from_graphics,
+        active_target, analyze, channels, logic_op_to_display, tests_from_graphics,
         topology_to_display,
     };
     use crate::adapter::history::{analytic_blockers, candidate_variants};
@@ -721,18 +816,13 @@ mod tests {
 
     #[test]
     fn graphics_tests_map_depth_cull_write_mask_and_variants() {
-        let bindings = Bindings {
-            depth_flags: 1,
-            viewports_known: true,
-            ..Bindings::default()
-        };
         let pipeline = graphics(
             depth(true, 1, 2, true),
             2,
             blend(0x7, true, false),
             0xffff_ffff,
         );
-        let tests = tests_from_graphics(&pipeline.view(), &bindings, Some(0));
+        let tests = tests_from_graphics(&pipeline.view(), 1, true, true, Some(0));
         assert!(tests.depth_test);
         assert!(tests.depth_write);
         assert_eq!(tests.depth_compare, 1);
@@ -764,7 +854,7 @@ mod tests {
         );
         let mut zero_mask = pipeline;
         zero_mask.blend_state.render_targets[0].render_target_write_mask = 0;
-        let tests = tests_from_graphics(&zero_mask.view(), &bindings, Some(0));
+        let tests = tests_from_graphics(&zero_mask.view(), 1, true, true, Some(0));
         assert_eq!(
             analytic_blockers(&tests, ImageAspect::Color),
             vec!["color write mask", "blend keeps destination"]
@@ -800,5 +890,290 @@ mod tests {
         assert_eq!(topology_to_display(1), 0);
         assert_eq!(topology_to_display(2), 1);
         assert_eq!(topology_to_display(4), 10);
+    }
+
+    #[test]
+    fn state_object_generic_program_draws_produce_history_tests_and_blockers() {
+        use lampas_core::ObjectId;
+        use lampas_model::direct3d as md;
+
+        let path = std::env::temp_dir().join(format!(
+            "lampas-query-d3d12-history-state-object-{}.lcap",
+            std::process::id()
+        ));
+        let identifier = md::ProgramIdentifier {
+            opaque_data: [0x0102_0304_0506_0708, 2, 3, 4],
+        };
+        let mut identifier_bytes = Vec::new();
+        for word in identifier.opaque_data {
+            identifier_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let texture = |name: &str, format: u32| md::ResourceDesc {
+            name: name.to_owned(),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Texture(md::TextureDesc {
+                dimension: md::TextureDimension::Texture2D,
+                width: 4,
+                height: 4,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                layout_guid: None,
+                sampler_feedback_mip_region: [0, 0, 0],
+            }),
+            placement: md::ResourcePlacement::Committed,
+        };
+        let id = ObjectId::from_raw;
+        let mut blend = blend(0x7, true, false);
+        blend.render_targets[0].blend_enable = true;
+        let records = vec![
+            md::Record::CaptureInfo(md::CaptureInfo {
+                tool_version: "0.1.0".to_owned(),
+                feature_level: 0xc000,
+                executable: "probe.exe".to_owned(),
+                started_unix_seconds: 1,
+                process_id: 2,
+            }),
+            md::Record::Device(md::DeviceInfo {
+                name: "adapter".to_owned(),
+                adapter_luid: 3,
+            }),
+            md::Record::Resource {
+                id: id(1),
+                created: 1,
+                resource: texture("color", 28),
+            },
+            md::Record::Resource {
+                id: id(2),
+                created: 1,
+                resource: texture("depth", 45),
+            },
+            md::Record::DescriptorHeap {
+                id: id(3),
+                heap: md::DescriptorHeapDesc {
+                    heap_type: 2,
+                    num_descriptors: 1,
+                    flags: 0,
+                    node_mask: 0,
+                    gpu_start: 0,
+                    increment: 32,
+                },
+            },
+            md::Record::DescriptorHeap {
+                id: id(4),
+                heap: md::DescriptorHeapDesc {
+                    heap_type: 3,
+                    num_descriptors: 1,
+                    flags: 0,
+                    node_mask: 0,
+                    gpu_start: 0,
+                    increment: 32,
+                },
+            },
+            md::Record::Descriptor {
+                frame: 1,
+                heap: id(3),
+                index: 0,
+                descriptor: md::Descriptor::RenderTargetView {
+                    resource: Some(id(1)),
+                    desc: None,
+                },
+            },
+            md::Record::Descriptor {
+                frame: 1,
+                heap: id(4),
+                index: 0,
+                descriptor: md::Descriptor::DepthStencilView {
+                    resource: Some(id(2)),
+                    desc: Some(md::DsvDesc {
+                        format: 45,
+                        flags: 1,
+                        dimension: md::DsvDimension::Texture2D { mip_slice: 0 },
+                    }),
+                },
+            },
+            md::Record::StateObject {
+                id: id(6),
+                state_object: md::StateObject {
+                    base: None,
+                    desc: md::StateObjectDesc {
+                        object_type: 4,
+                        roots: Vec::new(),
+                        subobjects: vec![
+                            md::StateSubobject::Graphics(Box::new(
+                                md::PipelineSubobject::PrimitiveTopology(2),
+                            )),
+                            md::StateSubobject::Graphics(Box::new(
+                                md::PipelineSubobject::SampleMask(0xffff_ffff),
+                            )),
+                            md::StateSubobject::Graphics(Box::new(md::PipelineSubobject::Blend(
+                                Box::new(blend),
+                            ))),
+                            md::StateSubobject::Graphics(Box::new(
+                                md::PipelineSubobject::DepthStencil(md::DepthStencilDesc {
+                                    depth_enable: true,
+                                    depth_write_mask: 1,
+                                    depth_func: 2,
+                                    stencil_enable: true,
+                                    stencil_read_mask: 0xff,
+                                    stencil_write_mask: 0,
+                                    front_face: md::DepthStencilOp {
+                                        stencil_fail_op: 1,
+                                        stencil_depth_fail_op: 1,
+                                        stencil_pass_op: 1,
+                                        stencil_func: 8,
+                                    },
+                                    back_face: md::DepthStencilOp {
+                                        stencil_fail_op: 1,
+                                        stencil_depth_fail_op: 1,
+                                        stencil_pass_op: 1,
+                                        stencil_func: 8,
+                                    },
+                                }),
+                            )),
+                            md::StateSubobject::Graphics(Box::new(
+                                md::PipelineSubobject::Rasterizer(md::RasterizerDesc {
+                                    fill_mode: 3,
+                                    cull_mode: 3,
+                                    front_counter_clockwise: false,
+                                    depth_bias: 0,
+                                    depth_bias_clamp: 0.0,
+                                    slope_scaled_depth_bias: 0.0,
+                                    depth_clip_enable: true,
+                                    multisample_enable: false,
+                                    antialiased_line_enable: false,
+                                    forced_sample_count: 0,
+                                    conservative_raster: 0,
+                                }),
+                            )),
+                            md::StateSubobject::GenericProgram {
+                                program_name: "Main".to_owned(),
+                                exports: Vec::new(),
+                                subobjects: vec![0, 1, 2, 3, 4],
+                            },
+                        ],
+                    },
+                },
+            },
+            md::Record::StateObjectIdentifier(md::StateObjectIdentifier {
+                state_object: id(6),
+                kind: md::IdentifierKind::Program,
+                name: "Main".to_owned(),
+                data: identifier_bytes,
+            }),
+            md::Record::Queue {
+                id: id(20),
+                queue: md::QueueDesc {
+                    queue_type: 0,
+                    priority: 0,
+                    flags: 0,
+                    node_mask: 0,
+                },
+                timestamp_frequency: 1,
+            },
+            md::Record::FrameBegin(1),
+            md::Record::Submission {
+                frame: 1,
+                submission: md::Submission::Execute {
+                    queue: id(20),
+                    commands: vec![
+                        md::Command::SetStateObject {
+                            state_object: Some(id(6)),
+                        },
+                        md::Command::SetProgram {
+                            program: md::SetProgram::GenericPipeline {
+                                program_identifier: identifier,
+                            },
+                        },
+                        md::Command::OMSetRenderTargets {
+                            render_targets: vec![md::DescriptorRef {
+                                heap: id(3),
+                                index: 0,
+                            }],
+                            depth_stencil: Some(md::DescriptorRef {
+                                heap: id(4),
+                                index: 0,
+                            }),
+                        },
+                        md::Command::RSSetViewports {
+                            viewports: vec![md::Viewport {
+                                top_left_x: 0.0,
+                                top_left_y: 0.0,
+                                width: 4.0,
+                                height: 4.0,
+                                min_depth: 0.0,
+                                max_depth: 1.0,
+                            }],
+                        },
+                        md::Command::DrawInstanced {
+                            vertex_count_per_instance: 3,
+                            instance_count: 1,
+                            start_vertex_location: 0,
+                            start_instance_location: 0,
+                        },
+                    ],
+                },
+            },
+            md::Record::FrameEnd(1),
+        ];
+        let mut prepared = vec![md::Record::CaptureEnvironment(
+            lampas_core::CaptureEnvironment::current(),
+        )];
+        prepared.extend_from_slice(&records);
+        lampas_direct3d::file::write(&path, &prepared).unwrap();
+        let capture = lampas_direct3d::file::Capture::load(
+            &path,
+            lampas_format::reader::Verification::Complete,
+        )
+        .unwrap();
+        let request = crate::HistoryRequest {
+            image: id(1),
+            x: 0,
+            y: 0,
+            mip_level: 0,
+            array_layer: 0,
+            aspect: ImageAspect::Color,
+        };
+        let plans = analyze(&capture, 1, &request).unwrap();
+        let plan = plans.get(&5).expect("draw plan");
+        assert_eq!(plan.probes.len(), 3);
+        assert_eq!(plan.probes[1].resource, id(2));
+        assert_eq!(plan.color_slot, Some(0));
+        assert!(!plan.variant_replay);
+        assert!(plan.blockers.is_empty());
+        let tests = plan.tests.as_ref().expect("tests");
+        assert!(tests.depth_test);
+        assert!(tests.depth_write);
+        assert_eq!(tests.depth_compare, 1);
+        assert!(tests.stencil_test);
+        assert_eq!(tests.cull_mode, 2);
+        assert_eq!(tests.topology, 1);
+        assert_eq!(tests.color_write_mask, Some(7));
+        assert!(tests.blend);
+        assert_eq!(tests.channels, 7);
+        assert_eq!(tests.sample_mask, [0xffff_ffff, 0]);
+        assert!(tests.depth_read_only);
+        assert!(!tests.stencil_read_only);
+        assert!(tests.viewport_known);
+        assert!(!tests.scissor_known);
+
+        let depth_request = crate::HistoryRequest {
+            aspect: ImageAspect::Depth,
+            ..request
+        };
+        let plans = analyze(&capture, 1, &depth_request).unwrap();
+        let plan = plans.get(&5).expect("depth plan");
+        assert_eq!(plan.blockers, vec!["depth read-only"]);
+        let _ = std::fs::remove_file(&path);
     }
 }
