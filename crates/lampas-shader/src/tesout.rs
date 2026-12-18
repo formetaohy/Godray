@@ -161,15 +161,18 @@ fn acquire_input(
     built_in: BuiltIn,
     entries: &[Word],
     pointee: Word,
-) -> Word {
+) -> (Word, Word) {
     let existing = types
         .variables
         .iter()
         .filter(|(_, (_, storage))| *storage == StorageClass::Input)
         .map(|(variable, _)| *variable)
         .find(|variable| decorations.built_in(*variable) == Some(built_in));
-    let variable = match existing {
-        Some(variable) => variable,
+    let (variable, pointee) = match existing {
+        Some(variable) => (
+            variable,
+            types.variable_pointee(variable).unwrap_or(pointee),
+        ),
         None => {
             let pointer = edit.type_pointer(StorageClass::Input, pointee);
             let variable = edit.add_global_variable(pointer, StorageClass::Input);
@@ -178,13 +181,13 @@ fn acquire_input(
                 Decoration::BuiltIn,
                 vec![Operand::BuiltIn(built_in)],
             );
-            variable
+            (variable, pointee)
         }
     };
     for entry in entries {
         edit.append_entry_point_interface(*entry, variable);
     }
-    variable
+    (variable, pointee)
 }
 
 fn mirror_leaf_type(emitter: &mut Emitter, types: &TypeIndex, type_id: Word) -> Result<Word> {
@@ -361,7 +364,7 @@ pub fn instrument_evaluation(
         let float = edit.type_float(32);
         edit.type_vector(float, 3)
     };
-    let coord_input = acquire_input(
+    let (coord_input, coord_pointee) = acquire_input(
         &mut edit,
         &types,
         &decorations,
@@ -370,7 +373,7 @@ pub fn instrument_evaluation(
         float3,
     );
     let uint32 = edit.type_int(32, false);
-    let primitive_input = acquire_input(
+    let (primitive_input, _) = acquire_input(
         &mut edit,
         &types,
         &decorations,
@@ -414,6 +417,7 @@ pub fn instrument_evaluation(
             &leaf_types,
             base_addr,
             coord_input,
+            coord_pointee,
             primitive_input,
             instance_input,
             config,
@@ -465,6 +469,7 @@ fn emit_evaluation_epilogue(
     leaf_types: &HashMap<(Word, usize), Word>,
     base_addr: Word,
     coord_input: Word,
+    coord_pointee: Word,
     primitive_input: Word,
     instance_input: Option<Word>,
     config: &EvaluationConfig,
@@ -475,12 +480,13 @@ fn emit_evaluation_epilogue(
     let uint = emitter.uint();
     let ulong = emitter.ulong();
     let boolean = emitter.boolean();
-    let patch = emitter.append(
+    let patch = crate::rewrite::load_uint_builtin(
+        &mut *emitter.edit,
+        types,
         &mut out,
-        Op::Load,
+        primitive_input,
         uint,
-        vec![Operand::IdRef(primitive_input)],
-    );
+    )?;
     let instance = match instance_input {
         Some(variable) => {
             let zero = emitter.c32(0);
@@ -715,22 +721,12 @@ fn emit_evaluation_epilogue(
         vec![Operand::IdRef(base_addr), Operand::IdRef(vertex_region)],
     );
     let float = emitter.float();
-    let coord = emitter.append(&mut out, Op::Load, float, vec![Operand::IdRef(coord_input)]);
-    let coord_variable_type = types
-        .variables
-        .get(&coord_input)
-        .and_then(|(pointer, _)| types.pointee(*pointer))
-        .unwrap_or(float);
-    let coord = if coord_variable_type == float {
-        coord
-    } else {
-        emitter.append(
-            &mut out,
-            Op::Load,
-            coord_variable_type,
-            vec![Operand::IdRef(coord_input)],
-        )
-    };
+    let coord = emitter.append(
+        &mut out,
+        Op::Load,
+        coord_pointee,
+        vec![Operand::IdRef(coord_input)],
+    );
     let mut key_components = Vec::new();
     for component in 0..3 {
         let value = emitter.append(

@@ -157,7 +157,7 @@ pub fn history_text(
     layer: u32,
     events_limit: usize,
     validate: bool,
-) -> Result<String, Error> {
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
     let image = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -173,7 +173,7 @@ pub fn history_text(
     capture.attach_content(path, |candidate, _, stage| {
         candidate == frame && stage == lampas_model::ContentStage::Start
     })?;
-    let source = lampas_replay::history::history(
+    let report = lampas_replay::history::history(
         capture,
         lampas_replay::history::Args {
             request: lampas_frame::history::Request {
@@ -189,8 +189,11 @@ pub fn history_text(
             validate,
         },
     )?;
-    let history = convert(&source);
-    Ok(crate::adapter::query_report::history_text(&history))
+    let history = convert(&report.history);
+    Ok(lampas_replay::ProbeResult {
+        value: crate::adapter::query_report::history_text(&history),
+        validation: report.validation,
+    })
 }
 
 #[cfg(test)]

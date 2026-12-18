@@ -8,7 +8,7 @@ use lampas_shader::reflect::ShaderStage;
 
 use crate::error::Error;
 use crate::instrument::{InstrumentedModule, ShaderProbe};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ValidationReport};
 
 const RAY_TRACING_BIND_POINT: u32 = 1_000_165_000;
 
@@ -19,6 +19,7 @@ pub struct Messages {
     pub records: Vec<Message>,
     pub capacity: u32,
     pub truncated: bool,
+    pub validation: Option<ValidationReport>,
 }
 
 pub fn collect(
@@ -132,6 +133,7 @@ pub fn collect(
             records: Vec::new(),
             capacity,
             truncated: false,
+            validation: validate.then(ValidationReport::default),
         });
     }
     if start == end {
@@ -173,8 +175,8 @@ pub fn collect(
         variant: None,
         overrides: Default::default(),
     };
-    let bytes = crate::replay::execute_probed(capture, &options, &probe)?;
-    let (records, truncated) = message::decode_records(&sites, &bytes, capacity)
+    let output = crate::replay::execute_probed(capture, &options, &probe)?;
+    let (records, truncated) = message::decode_records(&sites, &output.value, capacity)
         .map_err(|error| Error::UnsupportedCapture(format!("shader message decoding: {error}")))?;
     Ok(Messages {
         event: event_id,
@@ -183,5 +185,6 @@ pub fn collect(
         records,
         capacity,
         truncated,
+        validation: output.validation,
     })
 }

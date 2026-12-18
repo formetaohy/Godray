@@ -68,14 +68,19 @@ pub use replay::{
 pub use shader::disassemble_dxil;
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use lampas_core::ObjectId;
 
+#[cfg(windows)]
 pub(super) const CAPTURE_API_DIRECT3D12: u8 = 1;
+#[cfg(windows)]
 pub(super) const CAPTURE_API_DIRECT3D11: u8 = 2;
+#[cfg(windows)]
 static CAPTURE_API: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(windows)]
 pub(super) fn claim_capture_api(api: u8) -> bool {
     match CAPTURE_API.compare_exchange(0, api, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => true,

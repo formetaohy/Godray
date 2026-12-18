@@ -112,6 +112,59 @@ fn instrument_rejects_vertex_modules() {
 }
 
 #[test]
+fn instrumented_evaluation_loads_tess_coord_with_vector_type() {
+    let words = evaluation_module();
+    let instrumented = instrument_evaluation(&words, &config(), None).expect("instrumented");
+    let loaded = load_module(&instrumented.spirv).expect("parses");
+    let coord_variable = loaded
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Variable)
+        .filter_map(|instruction| instruction.result_id)
+        .find(|variable| {
+            loaded.annotations.iter().any(|annotation| {
+                matches!(
+                    annotation.operands.as_slice(),
+                    [
+                        Operand::IdRef(target),
+                        Operand::Decoration(Decoration::BuiltIn),
+                        Operand::BuiltIn(BuiltIn::TessCoord)
+                    ] if target == variable
+                )
+            })
+        })
+        .expect("tess coord input variable");
+    let vectors: std::collections::HashSet<u32> = loaded
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::TypeVector)
+        .filter_map(|instruction| instruction.result_id)
+        .collect();
+    let mut loads = 0usize;
+    for function in &loaded.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if instruction.class.opcode == Op::Load
+                    && matches!(
+                        instruction.operands.as_slice(),
+                        [Operand::IdRef(target)] if *target == coord_variable
+                    )
+                {
+                    loads += 1;
+                    assert!(
+                        instruction
+                            .result_type
+                            .is_some_and(|ty| vectors.contains(&ty)),
+                        "tess coord load must use the vector pointee type"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(loads, 1, "tess coord input is loaded exactly once");
+}
+
+#[test]
 fn instrument_assigns_packed_layout_with_key_header() {
     let words = evaluation_module();
     let instrumented = instrument_evaluation(&words, &config(), None).expect("instrumented");

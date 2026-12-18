@@ -903,7 +903,7 @@ fn mesh_geometry_text(
     index: u32,
     validate: bool,
     sub: Option<u32>,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<lampas_replay::ProbeResult<String>>, Error> {
     let Ok(shape) = lampas_frame::meshgeom::MeshShape::of(data, model, event) else {
         return Ok(None);
     };
@@ -948,7 +948,10 @@ fn mesh_geometry_text(
     let mut geometry =
         lampas_frame::meshgeom::decode_mesh(mesh_output, &extraction.bytes, extraction.meshlets)?;
     geometry.event = event;
-    Ok(Some(mesh_geometry_output(&geometry)))
+    Ok(Some(lampas_replay::ProbeResult {
+        value: mesh_geometry_output(&geometry),
+        validation: extraction.validation,
+    }))
 }
 
 fn export_obj_text(
@@ -963,7 +966,7 @@ fn export_obj_text(
     out: &Path,
     cage: bool,
     force: bool,
-) -> Result<String, Error> {
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
     use std::fmt::Write as _;
     capture.attach_content(path, |frame_id, _, stage| {
         frame_id == frame_index && stage == ContentStage::Start
@@ -990,7 +993,7 @@ fn export_obj_text(
     let geometry_pipeline = entry
         .pipeline
         .is_some_and(|pipeline| lampas_replay::postgs::pipeline_has_geometry(capture, pipeline));
-    let (export, note) = if cage {
+    let (export, note, validation) = if cage {
         let extraction =
             lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
         let export = lampas_frame::vsgeom::decode_export_cage(
@@ -1007,6 +1010,7 @@ fn export_obj_text(
                 "patches={} controlPoints={} instances={}",
                 extraction.patches, extraction.output.output_vertices, extraction.instances
             ),
+            extraction.validation,
         )
     } else if mesh_pipeline {
         let contents = mesh_indirect_contents(capture, frame, event);
@@ -1049,6 +1053,7 @@ fn export_obj_text(
         (
             export,
             format!("meshlets={} sub={chosen}", extraction.meshlets),
+            extraction.validation,
         )
     } else if geometry_pipeline {
         let extraction =
@@ -1065,6 +1070,7 @@ fn export_obj_text(
                 "invocations={} emits={} instance={instance}",
                 extraction.invocations, stream.records
             ),
+            extraction.validation,
         )
     } else if tessellation_pipeline {
         let extraction = lampas_replay::posttes::extract_tessellation(
@@ -1097,6 +1103,7 @@ fn export_obj_text(
                 "patches={} matched={} unmatchedLattice={orphans}",
                 extraction.patches, matched
             ),
+            extraction.validation,
         )
     } else {
         let extraction =
@@ -1116,6 +1123,7 @@ fn export_obj_text(
         (
             export,
             format!("draws={} instance={instance}", extraction.draws.len()),
+            extraction.validation,
         )
     };
     let text_obj = export.write_obj();
@@ -1130,7 +1138,10 @@ fn export_obj_text(
         export.primitive.len(),
         note
     );
-    Ok(text)
+    Ok(lampas_replay::ProbeResult {
+        value: text,
+        validation,
+    })
 }
 
 pub fn geometry_text(
@@ -1147,7 +1158,7 @@ pub fn geometry_text(
     out: Option<&Path>,
     cage: bool,
     force: bool,
-) -> Result<String, Error> {
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
     if !frame
         .events
         .iter()
@@ -1178,9 +1189,10 @@ pub fn geometry_text(
             force,
         );
     }
-    if let Some(text) = mesh_geometry_text(capture, path, frame, event, frame_index, validate, sub)?
+    if let Some(result) =
+        mesh_geometry_text(capture, path, frame, event, frame_index, validate, sub)?
     {
-        return Ok(text);
+        return Ok(result);
     }
     let plan = Plan::of(capture, frame, event)?;
     capture.attach_content(path, |frame_id, _, stage| {
@@ -1191,7 +1203,7 @@ pub fn geometry_text(
         .iter()
         .find(|candidate| candidate.id.raw() == event)
         .expect("geometry event checked present");
-    let reads = lampas_replay::read_buffers(
+    let probe = lampas_replay::read_buffers(
         capture,
         &Options {
             compare: false,
@@ -1210,7 +1222,8 @@ pub fn geometry_text(
         },
         plan.ranges(),
     )?;
-    let contents: BTreeMap<ObjectId, Vec<u8>> = reads
+    let contents: BTreeMap<ObjectId, Vec<u8>> = probe
+        .value
         .into_iter()
         .map(|read| (read.buffer, read.data))
         .collect();
@@ -1265,5 +1278,8 @@ pub fn geometry_text(
             }
         }
     }
-    Ok(text)
+    Ok(lampas_replay::ProbeResult {
+        value: text,
+        validation: probe.validation,
+    })
 }

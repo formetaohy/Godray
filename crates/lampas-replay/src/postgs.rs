@@ -7,7 +7,7 @@ use lampas_shader::gsout::{CAPACITY_OFFSET, InputPrimitive, RECORD_BASE_OFFSET};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ValidationReport, merge_validation};
 
 const STAGE_GEOMETRY: u32 = lampas_shader::ShaderStage::Geometry.vulkan_flag();
 const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
@@ -21,6 +21,7 @@ pub struct GeometryExtraction {
     pub output: lampas_shader::gsout::InstrumentedGeometry,
     pub bytes: Vec<u8>,
     pub invocations: u32,
+    pub validation: Option<ValidationReport>,
 }
 
 pub fn pipeline_has_geometry(capture: &Capture, pipeline: ObjectId) -> bool {
@@ -304,8 +305,11 @@ pub fn extract_geometry(
     }
     let options = || options_of(event, depth, frame, validate);
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut validation = None;
     if !ranges.is_empty() {
-        for read in crate::replay::read_buffers(capture, &options(), &ranges)? {
+        let read = crate::replay::read_buffers(capture, &options(), &ranges)?;
+        merge_validation(&mut validation, read.validation);
+        for read in read.value {
             contents.insert(read.buffer, read.data);
         }
     }
@@ -439,10 +443,13 @@ pub fn extract_geometry(
         fill: Some(0),
         prefill: vec![(CAPACITY_OFFSET, capacity32.to_le_bytes().to_vec())],
     };
-    let bytes = crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
+    let executed =
+        crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
+    merge_validation(&mut validation, executed.validation);
     Ok(GeometryExtraction {
         invocations: output.mode.invocations,
         output,
-        bytes,
+        bytes: executed.value,
+        validation,
     })
 }

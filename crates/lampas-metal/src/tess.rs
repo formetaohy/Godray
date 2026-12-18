@@ -127,25 +127,53 @@ fn indirect_patch_draw(
             }
         }
     }
-    let [draw] = draws.as_slice() else {
-        return Err(match draws.len() {
-            0 => metal(format!(
-                "Metal tessellation capture of event {event} executes no patch draws"
-            )),
-            count => metal(format!(
-                "Metal tessellation capture of event {event} executes {count} patch draws in its indirect range; capture a range with one patch draw"
-            )),
-        });
-    };
-    let mut draw = *draw;
-    draw.indirect = Some(IndirectTracePlan {
+    let mut draws = draws.into_iter();
+    let first = draws.next().ok_or_else(|| {
+        metal(format!(
+            "Metal tessellation capture of event {event} executes no patch draws"
+        ))
+    })?;
+    let mut merged = first;
+    for draw in draws {
+        if draw.control_points != merged.control_points {
+            return Err(metal(format!(
+                "Metal tessellation capture of event {event} indirect range mixes patch draws with {} and {} control points",
+                merged.control_points, draw.control_points
+            )));
+        }
+        let draw_end = draw
+            .patch_start
+            .checked_add(draw.patch_count)
+            .ok_or_else(|| metal("Metal tessellation patch range overflows"))?;
+        let merged_end = merged
+            .patch_start
+            .checked_add(merged.patch_count)
+            .ok_or_else(|| metal("Metal tessellation patch range overflows"))?;
+        let start = merged.patch_start.min(draw.patch_start);
+        let end = merged_end.max(draw_end);
+        merged.patch_start = start;
+        merged.patch_count = end - start;
+        let merged_instance_end = merged
+            .base_instance
+            .checked_add(merged.instance_count)
+            .ok_or_else(|| metal("Metal tessellation instance range overflows"))?;
+        let draw_instance_end = draw
+            .base_instance
+            .checked_add(draw.instance_count)
+            .ok_or_else(|| metal("Metal tessellation instance range overflows"))?;
+        let base_instance = merged.base_instance.min(draw.base_instance);
+        let instance_end = merged_instance_end.max(draw_instance_end);
+        merged.base_instance = base_instance;
+        merged.instance_count = instance_end - base_instance;
+    }
+    merged.indirect = Some(IndirectTracePlan {
         buffer,
         start,
         count,
         inherit_pipeline_state: resource_inherit_pipeline(capture, buffer),
         inherit_buffers: resource_inherit_buffers(capture, buffer),
     });
-    Ok(draw)
+    Ok(merged)
 }
 
 fn patch_draw(capture: &Capture, frame: u32, event: u32) -> Result<PatchDraw, Error> {
@@ -275,6 +303,13 @@ fn indirect_pipeline(
                             "Metal tessellation capture of event {event} indirect patch draw has no render pipeline"
                         ))
                     })?;
+                    if let Some(existing) = pipeline
+                        && existing != value
+                    {
+                        return Err(metal(format!(
+                            "Metal tessellation capture of event {event} executes patch draws with multiple pipelines, so a single capture target is ambiguous"
+                        )));
+                    }
                     pipeline = Some(value);
                 }
                 _ => {}

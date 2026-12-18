@@ -6,7 +6,7 @@ use lampas_model::vulkan::{DynamicKind, DynamicState, Object};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ValidationReport, merge_validation};
 
 const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
 const STAGE_TASK_EXT: u32 = lampas_shader::ShaderStage::Task.vulkan_flag();
@@ -26,6 +26,7 @@ pub struct VertexExtraction {
     pub patch_control_points: u32,
     pub restart: Option<u32>,
     pub mapping: lampas_shader::vsout::VertexMapping,
+    pub validation: Option<ValidationReport>,
 }
 
 pub(crate) struct Sub {
@@ -453,8 +454,11 @@ pub fn extract_vertex(
         overrides: Default::default(),
     };
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut validation = None;
     if !ranges.is_empty() {
-        for read in crate::replay::read_buffers(capture, &options(), &ranges)? {
+        let read = crate::replay::read_buffers(capture, &options(), &ranges)?;
+        merge_validation(&mut validation, read.validation);
+        for read in read.value {
             contents.insert(read.buffer, read.data);
         }
     }
@@ -547,7 +551,9 @@ pub fn extract_vertex(
         fill: Some(0),
         prefill: Vec::new(),
     };
-    let bytes = crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
+    let output = crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
+    merge_validation(&mut validation, output.validation);
+    let bytes = &output.value;
     let bytes = bytes[..(size.min(bytes.len() as u64)) as usize].to_vec();
     let draws = subs
         .into_iter()
@@ -572,5 +578,6 @@ pub fn extract_vertex(
         patch_control_points: plan.patch_control_points,
         restart: plan.restart,
         mapping,
+        validation,
     })
 }

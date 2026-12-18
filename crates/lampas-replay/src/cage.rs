@@ -6,7 +6,7 @@ use lampas_model::vulkan::{DynamicKind, DynamicState, Object};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ValidationReport, merge_validation};
 
 #[derive(Clone, Debug)]
 pub struct CageExtraction {
@@ -15,6 +15,7 @@ pub struct CageExtraction {
     pub patches: u32,
     pub instances: u32,
     pub mapping: lampas_shader::tcsout::PatchMapping,
+    pub validation: Option<ValidationReport>,
 }
 
 struct CagePlan {
@@ -190,8 +191,11 @@ pub fn extract_cage(
         overrides: Default::default(),
     };
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut validation = None;
     if !ranges.is_empty() {
-        for read in crate::replay::read_buffers(capture, &options(), &ranges)? {
+        let read = crate::replay::read_buffers(capture, &options(), &ranges)?;
+        merge_validation(&mut validation, read.validation);
+        for read in read.value {
             contents.insert(read.buffer, read.data);
         }
     }
@@ -342,7 +346,10 @@ pub fn extract_cage(
         fill: Some(0),
         prefill: Vec::new(),
     };
-    let bytes = crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
+    let executed =
+        crate::replay::execute_instrumented(capture, &options(), &instrumentation, None)?;
+    merge_validation(&mut validation, executed.validation);
+    let bytes = &executed.value;
     let bytes = bytes[..(size.min(bytes.len() as u64)) as usize].to_vec();
     Ok(CageExtraction {
         output: instrumented,
@@ -350,5 +357,6 @@ pub fn extract_cage(
         patches,
         instances,
         mapping,
+        validation,
     })
 }

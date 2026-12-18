@@ -349,6 +349,80 @@ fn instrument_uses_existing_vertex_index_input() {
 }
 
 #[test]
+fn instrument_loads_existing_signed_instance_index_as_signed_and_bitcasts() {
+    let words = vertex_module_with_outputs();
+    let signed_type = inst(Op::TypeInt, &[52, 32, 1]);
+    let pointer = inst(Op::TypePointer, &[53, STORAGE_INPUT, 52]);
+    let variable = inst(Op::Variable, &[53, 54, STORAGE_INPUT]);
+    let decoration = inst(
+        Op::Decorate,
+        &[
+            54,
+            Decoration::BuiltIn as u32,
+            BuiltIn::InstanceIndex as u32,
+        ],
+    );
+    let mut rebuilt = words[..5].to_vec();
+    let mut cursor = 5usize;
+    let mut injected = false;
+    while cursor < words.len() {
+        let length = (words[cursor] >> 16) as usize;
+        let opcode = words[cursor] & 0xffff;
+        if opcode == Op::TypeVoid as u32 && !injected {
+            rebuilt.extend_from_slice(&decoration);
+            rebuilt.extend_from_slice(&signed_type);
+            rebuilt.extend_from_slice(&pointer);
+            rebuilt.extend_from_slice(&variable);
+            injected = true;
+        }
+        rebuilt.extend_from_slice(&words[cursor..cursor + length]);
+        cursor += length;
+    }
+    assert!(injected);
+    let instrumented = instrument_vertex(&rebuilt, &mapping(), None).expect("instrumented");
+    let loaded = load_module(&instrumented.spirv).expect("parses");
+    let mut loads = 0usize;
+    for function in &loaded.functions {
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if instruction.class.opcode == Op::Load
+                    && matches!(instruction.operands.as_slice(), [Operand::IdRef(54)])
+                {
+                    loads += 1;
+                    assert_eq!(
+                        instruction.result_type,
+                        Some(52),
+                        "signed builtin must be loaded with its declared pointee type"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(loads, 1, "instance input is loaded exactly once");
+    let load_id = loaded
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instructions.iter())
+        .find(|instruction| {
+            instruction.class.opcode == Op::Load
+                && matches!(instruction.operands.as_slice(), [Operand::IdRef(54)])
+        })
+        .and_then(|instruction| instruction.result_id)
+        .expect("signed instance load");
+    let bitcasted = loaded
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instructions.iter())
+        .any(|instruction| {
+            instruction.class.opcode == Op::Bitcast
+                && matches!(instruction.operands.as_slice(), [Operand::IdRef(id)] if *id == load_id)
+        });
+    assert!(bitcasted, "signed instance index must be bitcast to uint");
+}
+
+#[test]
 fn slot_index_mapping_follows_instance_then_vertex() {
     let mapping = mapping();
     assert_eq!(slot_index_of(&mapping, 1, 2), 0);

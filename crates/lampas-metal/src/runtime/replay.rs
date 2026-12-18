@@ -881,6 +881,7 @@ struct MeshMirrorState {
 enum IndirectReplacement<'a> {
     Probe(&'a ProbeState),
     Mirror(&'a MeshMirrorState),
+    MeshStageMirror(&'a MeshStageMirrorState),
 }
 
 impl<'a> IndirectReplacement<'a> {
@@ -888,6 +889,7 @@ impl<'a> IndirectReplacement<'a> {
         match self {
             Self::Probe(probe) => probe.event,
             Self::Mirror(mirror) => mirror.event,
+            Self::MeshStageMirror(mirror) => mirror.event,
         }
     }
 
@@ -895,6 +897,7 @@ impl<'a> IndirectReplacement<'a> {
         match self {
             Self::Probe(probe) => probe.pipeline,
             Self::Mirror(mirror) => mirror.pipeline,
+            Self::MeshStageMirror(mirror) => mirror.pipeline,
         }
     }
 
@@ -902,6 +905,7 @@ impl<'a> IndirectReplacement<'a> {
         match self {
             Self::Probe(probe) => probe.stage,
             Self::Mirror(_) => TraceStage::Vertex,
+            Self::MeshStageMirror(_) => TraceStage::Mesh,
         }
     }
 
@@ -909,6 +913,7 @@ impl<'a> IndirectReplacement<'a> {
         match self {
             Self::Probe(probe) => probe.buffer_index as u32,
             Self::Mirror(mirror) => mirror.buffer_index as u32,
+            Self::MeshStageMirror(mirror) => mirror.mesh_buffer_index as u32,
         }
     }
 
@@ -916,6 +921,7 @@ impl<'a> IndirectReplacement<'a> {
         match self {
             Self::Probe(probe) => &probe.buffer,
             Self::Mirror(mirror) => &mirror.buffer,
+            Self::MeshStageMirror(mirror) => &mirror.mesh_buffer,
         }
     }
 
@@ -923,6 +929,7 @@ impl<'a> IndirectReplacement<'a> {
         match self {
             Self::Probe(probe) => probe.render_pipeline.as_ref().map(|pipeline| &**pipeline),
             Self::Mirror(mirror) => Some(&mirror.render_pipeline),
+            Self::MeshStageMirror(mirror) => Some(&mirror.render_pipeline),
         }
     }
 
@@ -932,12 +939,16 @@ impl<'a> IndirectReplacement<'a> {
             Self::Mirror(mirror) => mirror
                 .indirect
                 .expect("indirect mirror replacement carries a plan"),
+            Self::MeshStageMirror(mirror) => mirror
+                .indirect
+                .expect("indirect mesh shader mirror replacement carries a plan"),
         }
     }
 }
 
 struct MeshStageMirrorState {
     event: u32,
+    pipeline: ObjectId,
     mesh_buffer_index: usize,
     object_buffer_index: usize,
     mesh_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -945,6 +956,7 @@ struct MeshStageMirrorState {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     mesh_function: Retained<ProtocolObject<dyn MTLFunction>>,
     render_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    indirect: Option<crate::probe::IndirectTracePlan>,
 }
 
 struct ProbeState {
@@ -1801,6 +1813,7 @@ impl Replay {
         };
         *self.meshstage_mirror.borrow_mut() = Some(MeshStageMirrorState {
             event: plan.event,
+            pipeline: plan.pipeline,
             mesh_buffer_index: plan.mesh_buffer_index as usize,
             object_buffer_index: plan.object_buffer_index.unwrap_or(0) as usize,
             mesh_buffer,
@@ -1808,6 +1821,7 @@ impl Replay {
             library,
             mesh_function,
             render_pipeline,
+            indirect: plan.indirect,
         });
         Ok(())
     }
@@ -2927,7 +2941,9 @@ impl Replay {
                 };
                 let compute_trace = match targeted {
                     Some(IndirectReplacement::Probe(probe)) => Some(probe),
-                    Some(IndirectReplacement::Mirror(_)) => {
+                    Some(
+                        IndirectReplacement::Mirror(_) | IndirectReplacement::MeshStageMirror(_),
+                    ) => {
                         return Err(metal(
                             "Metal replay indirect mesh mirror cannot target a compute command buffer",
                         ));
@@ -2986,6 +3002,7 @@ impl Replay {
         };
         let probe = self.probe.borrow();
         let mirror = self.mesh_mirror.borrow();
+        let stage_mirror = self.meshstage_mirror.borrow();
         for (&buffer_id, slots) in &frame_data.indirect_commands {
             let resource = capture
                 .resource(buffer_id)
@@ -3006,6 +3023,13 @@ impl Replay {
                     mirror.as_ref().and_then(|trace| {
                         let indirect = trace.indirect?;
                         (indirect.buffer == buffer_id).then_some(IndirectReplacement::Mirror(trace))
+                    })
+                })
+                .or_else(|| {
+                    stage_mirror.as_ref().and_then(|trace| {
+                        let indirect = trace.indirect?;
+                        (indirect.buffer == buffer_id)
+                            .then_some(IndirectReplacement::MeshStageMirror(trace))
                     })
                 });
             if let Some(replacement) = target {
@@ -3036,6 +3060,23 @@ impl Replay {
         trace: IndirectReplacement<'_>,
         command: &ProtocolObject<dyn MTLIndirectRenderCommand>,
     ) {
+        if let IndirectReplacement::MeshStageMirror(mirror) = trace {
+            unsafe {
+                command.setMeshBuffer_offset_atIndex(
+                    &*mirror.mesh_buffer,
+                    0,
+                    mirror.mesh_buffer_index,
+                );
+                if let Some(object_buffer) = mirror.object_buffer.as_ref() {
+                    command.setObjectBuffer_offset_atIndex(
+                        &**object_buffer,
+                        0,
+                        mirror.object_buffer_index,
+                    );
+                }
+            }
+            return;
+        }
         unsafe {
             match trace.stage() {
                 TraceStage::Vertex => command.setVertexBuffer_offset_atIndex(
@@ -5388,7 +5429,7 @@ pub fn meshstage_capture(
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
     let scan = crate::meshstage::scan_mesh_draw(capture, frame, event)?;
-    let plan = crate::meshstage::plan_meshstage_capture(capture, frame, event, &scan)?;
+    let plan = crate::meshstage::plan_meshstage_capture(capture, event, &scan)?;
     let replay = Replay::create(capture, frame)?;
     replay.prepare_meshstage_mirror(capture, &plan)?;
     replay.upload(capture, frame)?;

@@ -1,7 +1,11 @@
 use lampas_core::ObjectId;
+use lampas_model::ContentStage;
 use lampas_model::metal as md;
 
 use crate::file::{Capture, Error};
+use crate::probe::{
+    IndirectTracePlan, indirect_slot_range, resource_inherit_buffers, resource_inherit_pipeline,
+};
 
 fn metal(message: impl Into<String>) -> Error {
     Error::Metal(message.into())
@@ -30,6 +34,7 @@ pub struct MeshStagePlan {
     pub object_buffer_bytes: u64,
     pub meshlet_slots: u64,
     pub object_group_slots: u64,
+    pub indirect: Option<IndirectTracePlan>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,64 +42,58 @@ pub struct MeshStageScan {
     pub threadgroups: [u32; 3],
     pub threads_per_object: [u32; 3],
     pub threads_per_mesh: [u32; 3],
+    pub pipeline: ObjectId,
+    pub indirect: Option<IndirectTracePlan>,
 }
 
-pub fn scan_mesh_draw(capture: &Capture, frame: u32, event: u32) -> Result<MeshStageScan, Error> {
-    let frame_entry = capture.check_replayable(frame)?;
-    if event == 0 {
-        return Err(metal("Metal mesh shader capture event ids start at 1"));
+fn ceil_div(threads: u32, unit: u32, label: &str) -> Result<u32, Error> {
+    if threads == 0 {
+        return Ok(0);
     }
-    let commands: Vec<&md::Command> = frame_entry.commands.iter().collect();
-    let index = usize::try_from(event - 1)
-        .ok()
-        .filter(|index| *index < commands.len())
-        .ok_or_else(|| metal(format!("Metal frame {frame} has no event {event}")))?;
-    match commands[index] {
-        md::Command::DrawMeshThreadgroups {
-            threadgroups,
-            threads_per_object,
-            threads_per_mesh,
-        } => Ok(MeshStageScan {
-            threadgroups: *threadgroups,
-            threads_per_object: *threads_per_object,
-            threads_per_mesh: *threads_per_mesh,
-        }),
-        md::Command::DrawMeshThreads { .. } => Err(metal(format!(
-            "Metal mesh shader capture of drawMeshThreads event {event} is not supported; capture a threadgroup dispatch"
-        ))),
-        md::Command::DrawMeshThreadgroupsIndirect { .. } => Err(metal(format!(
-            "Metal mesh shader capture of indirect event {event} is not supported; capture a direct draw"
-        ))),
-        _ => Err(metal(format!(
-            "Metal mesh shader capture requires a mesh threadgroup draw event, but event {event} is not one"
-        ))),
+    if unit == 0 {
+        return Err(metal(format!(
+            "Metal mesh shader draw uses zero threads per {label} threadgroup"
+        )));
     }
+    Ok(threads.div_ceil(unit))
 }
 
-pub fn scan_mesh_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<ObjectId, Error> {
+fn threads_grid(
+    threads: [u32; 3],
+    threads_per_object: [u32; 3],
+    threads_per_mesh: [u32; 3],
+) -> Result<[u32; 3], Error> {
+    let mut grid = [0u32; 3];
+    for axis in 0..3 {
+        let object = ceil_div(threads[axis], threads_per_object[axis], "object")?;
+        let mesh = ceil_div(threads[axis], threads_per_mesh[axis], "mesh")?;
+        grid[axis] = object.max(mesh);
+    }
+    Ok(grid)
+}
+
+fn encoder_pipeline(
+    capture: &Capture,
+    frame: u32,
+    index: usize,
+) -> Result<Option<ObjectId>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
-    let commands: Vec<&md::Command> = frame_entry.commands.iter().collect();
-    let index = usize::try_from(event - 1)
-        .ok()
-        .filter(|index| *index < commands.len())
-        .ok_or_else(|| metal(format!("Metal frame {frame} has no event {event}")))?;
     let mut pipeline = None;
-    for command in &commands[..index] {
+    for command in frame_entry.commands.iter().take(index) {
         match command {
-            md::Command::BeginRenderPass(_) => {
-                pipeline = None;
-            }
-            md::Command::SetRenderPipelineState(value) => {
-                pipeline = *value;
-            }
+            md::Command::BeginRenderPass(_) => pipeline = None,
+            md::Command::SetRenderPipelineState(value) => pipeline = *value,
             _ => {}
         }
     }
-    let pipeline = pipeline.ok_or_else(|| {
-        metal(format!(
-            "Metal mesh shader capture of event {event} has no bound render pipeline"
-        ))
-    })?;
+    Ok(pipeline)
+}
+
+fn check_mesh_pipeline(
+    capture: &Capture,
+    pipeline: ObjectId,
+    event: u32,
+) -> Result<ObjectId, Error> {
     let description = capture
         .render_pipelines
         .get(&pipeline)
@@ -109,10 +108,276 @@ pub fn scan_mesh_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<O
             pipeline.raw()
         ))),
         md::RenderPipelineDesc::Tile(_) => Err(metal(format!(
-            "Metal mesh shader capture of pipeline {} tile pipelines is not supported",
+            "Metal mesh shader capture of event {event} pipeline {} tile pipelines is not supported",
             pipeline.raw()
         ))),
     }
+}
+
+fn indirect_threadgroups(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    buffer: ObjectId,
+    offset: u64,
+) -> Result<[u32; 3], Error> {
+    let data = capture
+        .content(frame, buffer, ContentStage::Start)
+        .ok_or_else(|| {
+            metal(format!(
+                "Metal mesh shader capture of event {event} indirect buffer {} has no captured start content",
+                buffer.raw()
+            ))
+        })?;
+    let start = usize::try_from(offset)
+        .map_err(|_| metal("Metal mesh shader indirect draw offset is too large".to_owned()))?;
+    let end = start
+        .checked_add(12)
+        .ok_or_else(|| metal("Metal mesh shader indirect draw offset overflows".to_owned()))?;
+    let bytes = data.get(start..end).ok_or_else(|| {
+        metal(format!(
+            "Metal mesh shader capture of event {event} indirect buffer {} at offset {offset} is truncated",
+            buffer.raw()
+        ))
+    })?;
+    let read = |index: usize| {
+        u32::from_le_bytes(
+            bytes[index * 4..index * 4 + 4]
+                .try_into()
+                .expect("four bytes"),
+        )
+    };
+    Ok([read(0), read(1), read(2)])
+}
+
+fn scan_indirect_mesh_draw(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    buffer: ObjectId,
+    range: &md::IndirectRange,
+    encoder: Option<ObjectId>,
+) -> Result<MeshStageScan, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    let resource = capture
+        .resource(buffer)
+        .map_err(|error| metal(error.to_string()))?;
+    let md::ResourceKind::IndirectCommandBuffer(desc) = resource.resource.kind else {
+        return Err(metal(format!(
+            "Metal mesh shader capture of event {event} resource {} is not an indirect command buffer",
+            buffer.raw()
+        )));
+    };
+    if desc.compute() {
+        return Err(metal(format!(
+            "Metal mesh shader capture of event {event} executes a compute indirect command buffer"
+        )));
+    }
+    let (start, count) = indirect_slot_range(capture, frame, range)?;
+    let slots = frame_entry
+        .indirect_commands
+        .get(&buffer)
+        .map_or(&[][..], Vec::as_slice);
+    let start_slot = start.min(slots.len() as u32) as usize;
+    let end_slot = start.saturating_add(count).min(slots.len() as u32) as usize;
+    let mut current = if desc.inherit_pipeline_state {
+        encoder
+    } else {
+        None
+    };
+    let mut draws = Vec::new();
+    for commands in &slots[start_slot..end_slot] {
+        for command in commands {
+            match command {
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                    pipeline,
+                )) => current = *pipeline,
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawMeshThreadgroups {
+                    threadgroups,
+                    threads_per_object,
+                    threads_per_mesh,
+                }) => {
+                    let pipeline = current.ok_or_else(|| {
+                        metal(format!(
+                            "Metal mesh shader capture of event {event} indirect mesh draw has no render pipeline"
+                        ))
+                    })?;
+                    draws.push((
+                        *threadgroups,
+                        *threads_per_object,
+                        *threads_per_mesh,
+                        pipeline,
+                    ));
+                }
+                md::IndirectCommand::Render(md::IndirectRenderCommand::DrawMeshThreads {
+                    threads,
+                    threads_per_object,
+                    threads_per_mesh,
+                }) => {
+                    let pipeline = current.ok_or_else(|| {
+                        metal(format!(
+                            "Metal mesh shader capture of event {event} indirect mesh draw has no render pipeline"
+                        ))
+                    })?;
+                    let grid = threads_grid(*threads, *threads_per_object, *threads_per_mesh)?;
+                    draws.push((grid, *threads_per_object, *threads_per_mesh, pipeline));
+                }
+                md::IndirectCommand::Render(
+                    md::IndirectRenderCommand::DrawPrimitives(_)
+                    | md::IndirectRenderCommand::DrawIndexedPrimitives(_)
+                    | md::IndirectRenderCommand::DrawPatches(_)
+                    | md::IndirectRenderCommand::DrawIndexedPatches(_),
+                ) => {
+                    return Err(metal(format!(
+                        "Metal mesh shader capture of event {event} indirect range mixes non-mesh draw commands"
+                    )));
+                }
+                md::IndirectCommand::Render(_) => {}
+                md::IndirectCommand::Compute(_) => {
+                    return Err(metal(format!(
+                        "Metal mesh shader capture of event {event} mixes compute commands into a render indirect command buffer"
+                    )));
+                }
+            }
+        }
+    }
+    let [(threadgroups, threads_per_object, threads_per_mesh, pipeline)] = draws.as_slice() else {
+        return Err(match draws.len() {
+            0 => metal(format!(
+                "Metal mesh shader capture of event {event} executes no mesh draws"
+            )),
+            count => metal(format!(
+                "Metal mesh shader capture of event {event} executes {count} mesh draws in its indirect range; capture a range with one mesh draw"
+            )),
+        });
+    };
+    let pipeline = check_mesh_pipeline(capture, *pipeline, event)?;
+    Ok(MeshStageScan {
+        threadgroups: *threadgroups,
+        threads_per_object: *threads_per_object,
+        threads_per_mesh: *threads_per_mesh,
+        pipeline,
+        indirect: Some(IndirectTracePlan {
+            buffer,
+            start,
+            count,
+            inherit_pipeline_state: resource_inherit_pipeline(capture, buffer),
+            inherit_buffers: resource_inherit_buffers(capture, buffer),
+        }),
+    })
+}
+
+pub fn scan_mesh_draw(capture: &Capture, frame: u32, event: u32) -> Result<MeshStageScan, Error> {
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(metal("Metal mesh shader capture event ids start at 1"));
+    }
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < frame_entry.commands.len())
+        .ok_or_else(|| metal(format!("Metal frame {frame} has no event {event}")))?;
+    let encoder = encoder_pipeline(capture, frame, index)?;
+    let direct = |threadgroups: [u32; 3],
+                  threads_per_object: [u32; 3],
+                  threads_per_mesh: [u32; 3]|
+     -> Result<MeshStageScan, Error> {
+        let pipeline = encoder.ok_or_else(|| {
+            metal(format!(
+                "Metal mesh shader capture of event {event} has no bound render pipeline"
+            ))
+        })?;
+        let pipeline = check_mesh_pipeline(capture, pipeline, event)?;
+        Ok(MeshStageScan {
+            threadgroups,
+            threads_per_object,
+            threads_per_mesh,
+            pipeline,
+            indirect: None,
+        })
+    };
+    match &frame_entry.commands[index] {
+        md::Command::DrawMeshThreadgroups {
+            threadgroups,
+            threads_per_object,
+            threads_per_mesh,
+        } => direct(*threadgroups, *threads_per_object, *threads_per_mesh),
+        md::Command::DrawMeshThreads {
+            threads,
+            threads_per_object,
+            threads_per_mesh,
+        } => direct(
+            threads_grid(*threads, *threads_per_object, *threads_per_mesh)?,
+            *threads_per_object,
+            *threads_per_mesh,
+        ),
+        md::Command::DrawMeshThreadgroupsIndirect {
+            indirect_buffer,
+            indirect_buffer_offset,
+            threads_per_object,
+            threads_per_mesh,
+        } => direct(
+            indirect_threadgroups(
+                capture,
+                frame,
+                event,
+                *indirect_buffer,
+                *indirect_buffer_offset,
+            )?,
+            *threads_per_object,
+            *threads_per_mesh,
+        ),
+        md::Command::ExecuteIndirect { buffer, range } => {
+            scan_indirect_mesh_draw(capture, frame, event, *buffer, range, encoder)
+        }
+        _ => Err(metal(format!(
+            "Metal mesh shader capture requires a mesh threadgroup draw event, but event {event} is not one"
+        ))),
+    }
+}
+
+pub fn is_meshstage_event(capture: &Capture, frame: u32, event: u32) -> bool {
+    let Ok(frame_entry) = capture.check_replayable(frame) else {
+        return false;
+    };
+    let Some(index) = event
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+    else {
+        return false;
+    };
+    let Some(command) = frame_entry.commands.get(index) else {
+        return false;
+    };
+    match command {
+        md::Command::DrawMeshThreadgroups { .. }
+        | md::Command::DrawMeshThreads { .. }
+        | md::Command::DrawMeshThreadgroupsIndirect { .. } => true,
+        md::Command::ExecuteIndirect { buffer, range } => {
+            let Ok((start, count)) = indirect_slot_range(capture, frame, range) else {
+                return false;
+            };
+            let slots = frame_entry
+                .indirect_commands
+                .get(buffer)
+                .map_or(&[][..], Vec::as_slice);
+            let start_slot = start.min(slots.len() as u32) as usize;
+            let end_slot = start.saturating_add(count).min(slots.len() as u32) as usize;
+            slots[start_slot..end_slot].iter().flatten().any(|command| {
+                matches!(
+                    command,
+                    md::IndirectCommand::Render(
+                        md::IndirectRenderCommand::DrawMeshThreadgroups { .. }
+                            | md::IndirectRenderCommand::DrawMeshThreads { .. }
+                    )
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+pub fn scan_mesh_pipeline(capture: &Capture, frame: u32, event: u32) -> Result<ObjectId, Error> {
+    Ok(scan_mesh_draw(capture, frame, event)?.pipeline)
 }
 
 fn library_source(capture: &Capture, function: ObjectId) -> Result<(String, String), Error> {
@@ -143,7 +408,6 @@ fn library_source(capture: &Capture, function: ObjectId) -> Result<(String, Stri
 
 pub fn plan_meshstage_capture(
     capture: &Capture,
-    frame: u32,
     event: u32,
     scan: &MeshStageScan,
 ) -> Result<MeshStagePlan, Error> {
@@ -152,7 +416,7 @@ pub fn plan_meshstage_capture(
             "Metal mesh shader capture of event {event} dispatches no threadgroups"
         )));
     }
-    let pipeline = scan_mesh_pipeline(capture, frame, event)?;
+    let pipeline = scan.pipeline;
     let description = capture
         .render_pipelines
         .get(&pipeline)
@@ -249,6 +513,7 @@ pub fn plan_meshstage_capture(
         object_buffer_bytes,
         meshlet_slots,
         object_group_slots,
+        indirect: scan.indirect,
     })
 }
 

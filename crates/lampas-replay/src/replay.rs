@@ -98,9 +98,50 @@ pub struct Comparison {
     pub differences: Vec<crate::verify::Difference>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ValidationReport {
     pub messages: Vec<String>,
+}
+
+impl ValidationReport {
+    pub fn errors(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|message| message.starts_with("error"))
+            .count()
+    }
+
+    pub fn merge(&mut self, other: ValidationReport) {
+        for message in other.messages {
+            if !self.messages.contains(&message) {
+                self.messages.push(message);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeResult<T> {
+    pub value: T,
+    pub validation: Option<ValidationReport>,
+}
+
+pub fn merge_validation(slot: &mut Option<ValidationReport>, incoming: Option<ValidationReport>) {
+    if let Some(incoming) = incoming {
+        match slot {
+            Some(existing) => existing.merge(incoming),
+            None => *slot = Some(incoming),
+        }
+    }
+}
+
+fn validation_report(federation: &crate::federation::Federation) -> Option<ValidationReport> {
+    federation
+        .validation
+        .as_ref()
+        .map(|validation| ValidationReport {
+            messages: validation.messages(),
+        })
 }
 
 pub use lampas_model::profile::{GpuProfile as Profile, ProfileSpan};
@@ -289,13 +330,7 @@ fn finish_replay(
         .take()
         .map(|data| profile_report(&model, data));
     trace("report");
-    let validation = replayer
-        .federation
-        .validation
-        .as_ref()
-        .map(|validation| ValidationReport {
-            messages: validation.messages(),
-        });
+    let validation = validation_report(&replayer.federation);
     let report = Report {
         device: replayer.federation.name(),
         image: readback.image,
@@ -327,24 +362,11 @@ pub fn read_buffers(
     capture: &Capture,
     options: &Options,
     ranges: &[BufferRange],
-) -> Result<Vec<BufferRead>, Error> {
+) -> Result<ProbeResult<Vec<BufferRead>>, Error> {
     let (mut replayer, model) = execute(capture, options)?;
-    let errors = replayer
-        .federation
-        .validation
-        .as_ref()
-        .map(|validation| {
-            validation
-                .messages()
-                .iter()
-                .filter(|message| message.starts_with("error"))
-                .count()
-        })
-        .unwrap_or(0);
-    if errors > 0 {
-        return Err(Error::Validation { count: errors });
-    }
-    replayer.read_buffers(capture, model.frame, ranges)
+    let validation = validation_report(&replayer.federation);
+    let value = replayer.read_buffers(capture, model.frame, ranges)?;
+    Ok(ProbeResult { value, validation })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -369,41 +391,23 @@ pub fn read_pixels(
     capture: &Capture,
     options: &Options,
     probes: &[PixelProbe],
-) -> Result<Vec<PixelValue>, Error> {
+) -> Result<ProbeResult<Vec<PixelValue>>, Error> {
     let (mut replayer, model) = execute(capture, options)?;
-    let errors = replayer
-        .federation
-        .validation
-        .as_ref()
-        .map(|validation| {
-            validation
-                .messages()
-                .iter()
-                .filter(|message| message.starts_with("error"))
-                .count()
-        })
-        .unwrap_or(0);
-    if errors > 0 {
-        return Err(Error::Validation { count: errors });
-    }
-    replayer.read_pixels(capture, model.frame, probes)
+    let validation = validation_report(&replayer.federation);
+    let value = replayer.read_pixels(capture, model.frame, probes)?;
+    Ok(ProbeResult { value, validation })
 }
 
 pub fn profile_frame(
     capture: &Capture,
     options: &Options,
-) -> Result<(Profile, Vec<String>), Error> {
+) -> Result<(Profile, Option<ValidationReport>), Error> {
     let (mut replayer, model) = execute(capture, options)?;
     let data = replayer.profile_data.take().ok_or_else(|| {
         Error::ProfileUnsupported("profiling was not requested for this replay".to_owned())
     })?;
-    let messages = replayer
-        .federation
-        .validation
-        .as_ref()
-        .map(|validation| validation.messages())
-        .unwrap_or_default();
-    Ok((profile_report(&model, data), messages))
+    let validation = validation_report(&replayer.federation);
+    Ok((profile_report(&model, data), validation))
 }
 
 pub fn execute_instrumented(
@@ -411,22 +415,27 @@ pub fn execute_instrumented(
     options: &Options,
     instrumentation: &crate::mesh::MeshInstrumentation,
     patch: Option<&crate::mesh::MeshPatch>,
-) -> Result<Vec<u8>, Error> {
-    let (_, _, bytes) = execute_core(capture, options, Some(Probe::Mesh(instrumentation, patch)))?;
-    bytes.ok_or(Error::UnsupportedCapture(
+) -> Result<ProbeResult<Vec<u8>>, Error> {
+    let (replayer, _, bytes) =
+        execute_core(capture, options, Some(Probe::Mesh(instrumentation, patch)))?;
+    let validation = validation_report(&replayer.federation);
+    let value = bytes.ok_or(Error::UnsupportedCapture(
         "mesh extraction replay produced no output".to_owned(),
-    ))
+    ))?;
+    Ok(ProbeResult { value, validation })
 }
 
 pub(crate) fn execute_probed(
     capture: &Capture,
     options: &Options,
     probe: &crate::instrument::ShaderProbe,
-) -> Result<Vec<u8>, Error> {
-    let (_, _, bytes) = execute_core(capture, options, Some(Probe::Shader(probe)))?;
-    bytes.ok_or(Error::UnsupportedCapture(
+) -> Result<ProbeResult<Vec<u8>>, Error> {
+    let (replayer, _, bytes) = execute_core(capture, options, Some(Probe::Shader(probe)))?;
+    let validation = validation_report(&replayer.federation);
+    let value = bytes.ok_or(Error::UnsupportedCapture(
         "shader probe replay produced no output".to_owned(),
-    ))
+    ))?;
+    Ok(ProbeResult { value, validation })
 }
 
 #[derive(Clone, Copy)]
@@ -11834,6 +11843,49 @@ fn route_semaphores(
 
 #[cfg(test)]
 mod tests {
+    use super::{ValidationReport, merge_validation};
+
+    #[test]
+    fn validation_report_counts_errors_and_merges_unique_messages() {
+        let mut report = ValidationReport {
+            messages: vec![
+                "warning[validation] first".to_owned(),
+                "error[validation] second".to_owned(),
+            ],
+        };
+        assert_eq!(report.errors(), 1);
+        report.merge(ValidationReport {
+            messages: vec![
+                "error[validation] second".to_owned(),
+                "warning[general] third".to_owned(),
+            ],
+        });
+        assert_eq!(
+            report.messages,
+            vec![
+                "warning[validation] first".to_owned(),
+                "error[validation] second".to_owned(),
+                "warning[general] third".to_owned(),
+            ]
+        );
+        let mut slot = None;
+        merge_validation(
+            &mut slot,
+            Some(ValidationReport {
+                messages: vec!["error[validation] fourth".to_owned()],
+            }),
+        );
+        merge_validation(
+            &mut slot,
+            Some(ValidationReport {
+                messages: vec!["warning[validation] first".to_owned()],
+            }),
+        );
+        let slot = slot.expect("merged report");
+        assert_eq!(slot.errors(), 1);
+        assert_eq!(slot.messages.len(), 2);
+    }
+
     use super::*;
     use lampas_core::{GraphicsApi, ObjectId};
     use lampas_model::vulkan::{

@@ -386,13 +386,15 @@ fn emit_epilogue(
     let mut out = Vec::new();
     let uint = emitter.edit.type_int(32, false);
     let ulong = emitter.ulong();
-    let vertex32 = emitter.append(&mut out, Op::Load, uint, vec![Operand::IdRef(vertex_index)]);
-    let instance32 = emitter.append(
+    let vertex32 =
+        crate::rewrite::load_uint_builtin(&mut *emitter.edit, types, &mut out, vertex_index, uint)?;
+    let instance32 = crate::rewrite::load_uint_builtin(
+        &mut *emitter.edit,
+        types,
         &mut out,
-        Op::Load,
+        instance_index,
         uint,
-        vec![Operand::IdRef(instance_index)],
-    );
+    )?;
     let vertex_base32 = emitter.edit.constant_u32(mapping.vertex_base);
     let instance_base32 = emitter.edit.constant_u32(mapping.instance_base);
     let rel_vertex32 = emitter.append(

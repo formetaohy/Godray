@@ -5,7 +5,7 @@ use lampas_shader::trace::{self, Invocation, TraceConfig};
 
 use crate::error::Error;
 use crate::instrument::{InstrumentedModule, ShaderProbe};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ProbeResult};
 
 pub fn trace(
     capture: &Capture,
@@ -14,7 +14,7 @@ pub fn trace(
     invocation: Invocation,
     validate: bool,
     capacity: u32,
-) -> Result<Trace, Error> {
+) -> Result<ProbeResult<Trace>, Error> {
     let stage = invocation.stage();
     let target = crate::shader_probe::resolve(capture, frame, event_id, stage)?;
     let instrumented = trace::instrument(
@@ -69,17 +69,20 @@ pub fn trace(
         variant: None,
         overrides: Default::default(),
     };
-    let bytes = crate::replay::execute_probed(capture, &options, &probe)?;
-    let (records, truncated) = trace::decode_records(&points, &bytes, capacity)
+    let output = crate::replay::execute_probed(capture, &options, &probe)?;
+    let (records, truncated) = trace::decode_records(&points, &output.value, capacity)
         .map_err(|error| Error::UnsupportedCapture(format!("shader trace decoding: {error}")))?;
-    Ok(Trace {
-        pipeline: target.pipeline,
-        shader: target.module,
-        stage,
-        invocation,
-        points,
-        records,
-        capacity,
-        truncated,
+    Ok(ProbeResult {
+        value: Trace {
+            pipeline: target.pipeline,
+            shader: target.module,
+            stage,
+            invocation,
+            points,
+            records,
+            capacity,
+            truncated,
+        },
+        validation: output.validation,
     })
 }

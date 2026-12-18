@@ -1307,17 +1307,7 @@ fn export_topology(primitive_type: u32) -> Result<u32, Error> {
 }
 
 fn meshstage_event(capture: &Capture, frame: u32, event: u32) -> bool {
-    let Some(frame_entry) = capture.frames.get(&frame) else {
-        return false;
-    };
-    let commands: Vec<&lampas_model::metal::Command> = frame_entry.commands.iter().collect();
-    let index = usize::try_from(event.max(1) - 1).ok().unwrap_or(usize::MAX);
-    matches!(
-        commands.get(index),
-        Some(lampas_model::metal::Command::DrawMeshThreadgroups { .. })
-            | Some(lampas_model::metal::Command::DrawMeshThreads { .. })
-            | Some(lampas_model::metal::Command::DrawMeshThreadgroupsIndirect { .. })
-    )
+    lampas_metal::meshstage::is_meshstage_event(capture, frame, event)
 }
 
 fn tessellation_event(capture: &Capture, frame: u32, event: u32) -> bool {

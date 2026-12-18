@@ -6,7 +6,9 @@ use lampas_frame::history::{
 use lampas_image::ImageAspect;
 
 use crate::error::Error;
-use crate::replay::{self, Boundary, Options, PixelProbe, Variant};
+use crate::replay::{
+    self, Boundary, Options, PixelProbe, ValidationReport, Variant, merge_validation,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Args {
@@ -16,12 +18,18 @@ pub struct Args {
     pub validate: bool,
 }
 
+pub struct HistoryReport {
+    pub history: History,
+    pub validation: Option<ValidationReport>,
+}
+
 const VARIANT_BUDGET: usize = 8;
 
-pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
+pub fn history(capture: &Capture, args: Args) -> Result<HistoryReport, Error> {
     let model = lampas_frame::Frame::build(capture, args.frame)?;
     let plan = lampas_frame::history::plan(capture, &model, args.request, args.limit)?;
     let initial = plan.initial(capture, args.frame)?;
+    let mut validation = None;
     let options = Options {
         compare: false,
         validate: args.validate,
@@ -70,7 +78,16 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
             .iter()
             .map(|position| &plan.writers[*position])
             .collect();
-        let afters = read_group(capture, &plan, &writers, probe, event, depth, &options)?;
+        let afters = read_group(
+            capture,
+            &plan,
+            &writers,
+            probe,
+            event,
+            depth,
+            &options,
+            &mut validation,
+        )?;
         for (position, after) in positions.iter().zip(afters) {
             observations[*position].after = after;
         }
@@ -113,7 +130,14 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         let after = history.entries[index].after.clone();
         let mut variants = Vec::new();
         for kind in lampas_frame::history::candidate_variants(&writer) {
-            let probed = read_writer(capture, &history.plan, &writer, Some(kind), &options)?;
+            let probed = read_writer(
+                capture,
+                &history.plan,
+                &writer,
+                Some(kind),
+                &options,
+                &mut validation,
+            )?;
             let wrote = merged_differs(&probed, &after);
             variants.push(VariantResult { kind, wrote });
         }
@@ -122,7 +146,10 @@ pub fn history(capture: &Capture, args: Args) -> Result<History, Error> {
         }
         history.entries[index].variants = variants;
     }
-    Ok(history)
+    Ok(HistoryReport {
+        history,
+        validation,
+    })
 }
 
 fn merged_differs(probed: &Snapshot, after: &Snapshot) -> bool {
@@ -206,6 +233,7 @@ fn read_group(
     event: u32,
     depth: u32,
     options: &Options,
+    validation: &mut Option<ValidationReport>,
 ) -> Result<Vec<Snapshot>, Error> {
     let mut probes: Vec<PixelProbe> = Vec::new();
     for writer in writers {
@@ -220,7 +248,7 @@ fn read_group(
             }
         }
     }
-    let values = replay::read_pixels(
+    let read = replay::read_pixels(
         capture,
         &Options {
             compare: false,
@@ -239,6 +267,8 @@ fn read_group(
         },
         &probes,
     )?;
+    merge_validation(validation, read.validation);
+    let values = read.value;
     writers
         .iter()
         .map(|writer| assemble(plan, writer, &probes, &values))
@@ -251,9 +281,10 @@ fn read_writer(
     writer: &Writer,
     variant: Option<lampas_frame::history::VariantKind>,
     options: &Options,
+    validation: &mut Option<ValidationReport>,
 ) -> Result<Snapshot, Error> {
     let probes: Vec<PixelProbe> = probe_pixels(plan, &writer.probes);
-    let values = replay::read_pixels(
+    let read = replay::read_pixels(
         capture,
         &Options {
             compare: false,
@@ -275,6 +306,8 @@ fn read_writer(
         },
         &probes,
     )?;
+    merge_validation(validation, read.validation);
+    let values = read.value;
     let mut snapshot = Snapshot::default();
     let mut per_sample = Vec::new();
     for (probe, value) in probes.iter().zip(values.iter()) {

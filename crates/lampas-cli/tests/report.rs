@@ -444,6 +444,7 @@ fn shader_messages_report_invocation_site_and_text() {
         }],
         capacity: 1024,
         truncated: true,
+        validation: None,
     };
     let text = lampas_cli::report::messages(&messages);
     let expected = "\
@@ -451,4 +452,27 @@ messages event=8 pipeline=16 sites=1 count=1 capacity=1024 truncated 1
 message 1 site=0 stage=fragment pixel 3,4 text=\"line one\\nx=7\"
 ";
     assert_eq!(text, expected);
+}
+
+#[test]
+fn validation_report_section_prints_messages_and_counts_errors() {
+    let report = lampas_replay::ValidationReport {
+        messages: vec![
+            "warning[validation] unused".to_owned(),
+            "error[validation] invalid".to_owned(),
+        ],
+    };
+    let mut text = String::from("probe\n");
+    let errors = lampas_cli::report::validation(&mut text, Some(&report));
+    assert_eq!(errors, 1);
+    assert_eq!(
+        text,
+        "probe\nvalidate active messages=2\nv \"warning[validation] unused\"\nv \"error[validation] invalid\"\n"
+    );
+    let unchanged = lampas_cli::report::validation(&mut text, None);
+    assert_eq!(unchanged, 0);
+    assert_eq!(
+        text,
+        "probe\nvalidate active messages=2\nv \"warning[validation] unused\"\nv \"error[validation] invalid\"\n"
+    );
 }

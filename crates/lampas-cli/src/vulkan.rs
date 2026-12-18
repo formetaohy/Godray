@@ -149,7 +149,7 @@ pub(crate) fn dispatch(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(lampas_query::adapter::vulkan::geometry_text(
+            let result = lampas_query::adapter::vulkan::geometry_text(
                 &mut data,
                 capture,
                 &model,
@@ -163,6 +163,10 @@ pub(crate) fn dispatch(
                 out.as_deref(),
                 *cage,
                 *force,
+            )?;
+            Ok(Some(crate::finish_probe(
+                result.value,
+                result.validation.as_ref(),
             )?))
         }
         Command::Acceleration {
@@ -208,7 +212,7 @@ pub(crate) fn dispatch(
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(lampas_query::adapter::vulkan::history_text(
+            let result = lampas_query::adapter::vulkan::history_text(
                 &mut data,
                 capture,
                 index,
@@ -220,6 +224,10 @@ pub(crate) fn dispatch(
                 *layer,
                 *events,
                 *validate,
+            )?;
+            Ok(Some(crate::finish_probe(
+                result.value,
+                result.validation.as_ref(),
             )?))
         }
         Command::Constants {
@@ -318,7 +326,10 @@ pub(crate) fn dispatch(
             data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
             let messages =
                 lampas_replay::message::collect(&data, index, *event, stage, *validate, *limit)?;
-            Ok(Some(crate::report::messages(&messages)))
+            Ok(Some(crate::finish_probe(
+                crate::report::messages(&messages),
+                messages.validation.as_ref(),
+            )?))
         }
         Command::Fault { capture } => {
             if !is_vulkan(capture)? {
@@ -441,13 +452,15 @@ pub(crate) fn dispatch(
                         &report.plan,
                         &report.counters,
                     );
+                    let mut validation = report.validation;
                     if let Some(selection) = selection {
                         let trace = lampas_replay::trace::trace(
                             &data, index, *event, selection, *validate, *records,
                         )?;
-                        text.push_str(&crate::report::shader_trace(&trace));
+                        text.push_str(&crate::report::shader_trace(&trace.value));
+                        lampas_replay::merge_validation(&mut validation, trace.validation);
                     }
-                    Ok(Some(text))
+                    Ok(Some(crate::finish_probe(text, validation.as_ref())?))
                 }
                 _ => Err(Error::ShaderInstrumentationSelection(
                     "--event and --stage must be provided together",

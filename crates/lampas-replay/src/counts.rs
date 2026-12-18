@@ -5,7 +5,7 @@ use lampas_shader::trace::TraceStage;
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule, ShaderProbe};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ValidationReport};
 
 pub struct ShaderCounters {
     pub pipeline: ObjectId,
@@ -13,6 +13,7 @@ pub struct ShaderCounters {
     pub stage: TraceStage,
     pub plan: Plan,
     pub counters: Counters,
+    pub validation: Option<ValidationReport>,
 }
 
 pub fn instrument(
@@ -69,8 +70,8 @@ pub fn instrument(
         variant: None,
         overrides: Default::default(),
     };
-    let bytes = crate::replay::execute_probed(capture, &options, &probe)?;
-    let counters = lampas_shader::counts::decode(&plan, &bytes).map_err(|error| {
+    let output = crate::replay::execute_probed(capture, &options, &probe)?;
+    let counters = lampas_shader::counts::decode(&plan, &output.value).map_err(|error| {
         Error::UnsupportedCapture(format!("shader instrumentation decoding: {error}"))
     })?;
     Ok(ShaderCounters {
@@ -79,5 +80,6 @@ pub fn instrument(
         stage,
         plan,
         counters,
+        validation: output.validation,
     })
 }

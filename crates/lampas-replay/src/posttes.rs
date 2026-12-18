@@ -7,7 +7,7 @@ use lampas_shader::tesout::{TABLE_ENTRY_BYTES, TABLE_HEADER_BYTES};
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ValidationReport, merge_validation};
 
 const STAGE_VERTEX: u32 = lampas_shader::ShaderStage::Vertex.vulkan_flag();
 const STAGE_TESSELLATION_CONTROL: u32 =
@@ -29,6 +29,7 @@ pub struct TessExtraction {
     pub instances: u32,
     pub control_points: u32,
     pub mode: lampas_shader::tesout::TessMode,
+    pub validation: Option<ValidationReport>,
 }
 
 struct TessPlan {
@@ -244,8 +245,11 @@ pub fn extract_tessellation(
     }
     let options = || options_of(event, depth, frame, validate);
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut validation = None;
     if !ranges.is_empty() {
-        for read in crate::replay::read_buffers(capture, &options(), &ranges)? {
+        let read = crate::replay::read_buffers(capture, &options(), &ranges)?;
+        merge_validation(&mut validation, read.validation);
+        for read in read.value {
             contents.insert(read.buffer, read.data);
         }
     }
@@ -387,8 +391,10 @@ pub fn extract_tessellation(
         fill: Some(0),
         prefill: Vec::new(),
     };
-    let control_bytes =
+    let control_executed =
         crate::replay::execute_instrumented(capture, &options(), &control_instrumentation, None)?;
+    merge_validation(&mut validation, control_executed.validation);
+    let control_bytes = control_executed.value;
     let evaluation_code = shader_code(capture, plan.evaluation_module)?;
     let evaluation_forward = match instance_location {
         Some(location) => Some(
@@ -496,22 +502,24 @@ pub fn extract_tessellation(
         fill: Some(0),
         prefill: vec![(0, prefill)],
     };
-    let bytes = crate::replay::execute_instrumented(
+    let executed = crate::replay::execute_instrumented(
         capture,
         &options(),
         &evaluation_instrumentation,
         None,
     )?;
+    merge_validation(&mut validation, executed.validation);
     Ok(TessExtraction {
         output,
         control,
         control_bytes,
-        bytes,
+        bytes: executed.value,
         vertex_base: table_bytes,
         patches,
         instances,
         control_points: plan.control_points,
         mode,
+        validation,
     })
 }
 

@@ -1519,6 +1519,46 @@ pub fn apply_insertions(module: &mut Module, insertions: Insertions) {
     }
 }
 
+pub fn load_uint_builtin(
+    edit: &mut EditModule,
+    types: &TypeIndex,
+    out: &mut Vec<Instruction>,
+    variable: Word,
+    uint: Word,
+) -> Result<Word> {
+    let pointee = types.variable_pointee(variable).unwrap_or(uint);
+    let value = edit.fresh_id();
+    out.push(inst(
+        Op::Load,
+        Some(pointee),
+        Some(value),
+        vec![Operand::IdRef(variable)],
+    ));
+    if pointee == uint {
+        return Ok(value);
+    }
+    match types.node(pointee) {
+        Some(TypeNode::Int {
+            width: 32,
+            signed: false,
+        }) => Ok(value),
+        Some(TypeNode::Int {
+            width: 32,
+            signed: true,
+        }) => {
+            let converted = edit.fresh_id();
+            out.push(inst(
+                Op::Bitcast,
+                Some(uint),
+                Some(converted),
+                vec![Operand::IdRef(value)],
+            ));
+            Ok(converted)
+        }
+        _ => Err(Error::UnmirrorableType { type_id: pointee }),
+    }
+}
+
 pub fn inst(
     opcode: Op,
     result_type: Option<Word>,

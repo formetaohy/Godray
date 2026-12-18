@@ -296,12 +296,13 @@ pub fn forward_instance(words: &[u32], input_location: u32) -> Result<ForwardedT
         let mut emitter = Emitter { edit: &mut edit };
         let mut out = Vec::new();
         let uint = emitter.edit.type_int(32, false);
-        let invocation = emitter.append(
+        let invocation = crate::rewrite::load_uint_builtin(
+            &mut *emitter.edit,
+            &types,
             &mut out,
-            Op::Load,
+            invocation_input,
             uint,
-            vec![Operand::IdRef(invocation_input)],
-        );
+        )?;
         let zero = emitter.edit.constant_u32(0);
         let input_element_type = emitter.edit.type_pointer(StorageClass::Input, uint);
         let source = emitter.append(
@@ -576,18 +577,20 @@ fn emit_control_epilogue(
     let mut out = Vec::new();
     let uint = emitter.edit.type_int(32, false);
     let ulong = emitter.edit.type_int(64, false);
-    let invocation32 = emitter.append(
+    let invocation32 = crate::rewrite::load_uint_builtin(
+        &mut *emitter.edit,
+        types,
         &mut out,
-        Op::Load,
+        invocation_input,
         uint,
-        vec![Operand::IdRef(invocation_input)],
-    );
-    let primitive32 = emitter.append(
+    )?;
+    let primitive32 = crate::rewrite::load_uint_builtin(
+        &mut *emitter.edit,
+        types,
         &mut out,
-        Op::Load,
+        primitive_input,
         uint,
-        vec![Operand::IdRef(primitive_input)],
-    );
+    )?;
     let instance32 = match instance_input {
         Some(variable) => {
             let zero = emitter.edit.constant_u32(0);

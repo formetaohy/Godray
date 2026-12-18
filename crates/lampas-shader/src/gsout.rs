@@ -484,12 +484,13 @@ pub fn forward_instance(words: &[u32], instance_base: u32) -> Result<Option<Forw
         let mut emitter = Emitter { edit: &mut edit };
         let mut out = Vec::new();
         let uint = emitter.uint();
-        let value = emitter.append(
+        let value = crate::rewrite::load_uint_builtin(
+            &mut *emitter.edit,
+            &types,
             &mut out,
-            Op::Load,
+            instance_input,
             uint,
-            vec![Operand::IdRef(instance_input)],
-        );
+        )?;
         let normalized = match instance_base {
             0 => value,
             base => {

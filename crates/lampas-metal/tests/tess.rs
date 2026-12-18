@@ -223,7 +223,7 @@ fn plans_indirect_patch_draw_capture() {
 }
 
 #[test]
-fn rejects_indirect_range_with_multiple_patch_draws() {
+fn merges_indirect_range_with_multiple_patch_draws() {
     let dir = TempDir::new("multiple");
     let capture = load(
         &dir,
@@ -244,9 +244,49 @@ fn rejects_indirect_range_with_multiple_patch_draws() {
         ],
     );
     assert!(tess::is_tess_event(&capture, 1, 1));
-    let error = tess::plan_tess_capture(&capture, 1, 1).expect_err("multiple draws");
+    let plan = tess::plan_tess_capture(&capture, 1, 1).expect("plan");
+    assert_eq!(plan.pipeline, id(5));
+    assert_eq!(plan.patch_start, 0);
+    assert_eq!(plan.patch_count, 2);
+    let indirect = plan.indirect.expect("indirect plan");
+    assert_eq!(indirect.buffer, id(10));
+    assert_eq!((indirect.start, indirect.count), (0, 2));
     assert!(
-        format!("{error}").contains("executes 2 patch draws"),
-        "{error}"
+        plan.instrumented
+            .source
+            .contains("__lampas_tess_patch < 2u")
+    );
+}
+
+#[test]
+fn rejects_indirect_range_with_mixed_patch_control_points() {
+    let dir = TempDir::new("mixed-points");
+    let mut other = patch_draw(1, 1);
+    let md::IndirectRenderCommand::DrawPatches(draw) = &mut other else {
+        unreachable!("patch_draw builds a DrawPatches command");
+    };
+    draw.control_points = 3;
+    let capture = load(
+        &dir,
+        "mixed.lpcap",
+        vec![
+            vec![
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                    Some(id(5)),
+                )),
+                md::IndirectCommand::Render(patch_draw(0, 1)),
+            ],
+            vec![
+                md::IndirectCommand::Render(md::IndirectRenderCommand::SetRenderPipelineState(
+                    Some(id(5)),
+                )),
+                md::IndirectCommand::Render(other),
+            ],
+        ],
+    );
+    let error = tess::plan_tess_capture(&capture, 1, 1).expect_err("mixed points");
+    assert!(
+        format!("{error}").contains("control points"),
+        "mixed control point draws must be rejected: {error}"
     );
 }

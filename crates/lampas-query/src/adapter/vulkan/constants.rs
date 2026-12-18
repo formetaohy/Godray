@@ -378,7 +378,7 @@ pub fn constants_text(
             && needed.iter().any(|(id, _, _)| *id == resource)
     })?;
     if !replay_ranges.is_empty() {
-        let reads = lampas_replay::read_buffers(
+        let probe = lampas_replay::read_buffers(
             capture,
             &lampas_replay::Options {
                 compare: false,
@@ -397,7 +397,7 @@ pub fn constants_text(
             },
             &replay_ranges,
         )?;
-        for read in reads {
+        for read in probe.value {
             let key = (read.buffer, read.offset, read.data.len() as u64);
             if let Some(slot) = ranges.get_mut(&key) {
                 *slot = Some(read.data);

@@ -5,7 +5,7 @@ use lampas_model::vulkan::Object;
 
 use crate::error::Error;
 use crate::instrument::{Instrumentation, InstrumentedModule};
-use crate::replay::{Boundary, Options};
+use crate::replay::{Boundary, Options, ProbeResult, ValidationReport, merge_validation};
 
 const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
 const STAGE_TASK_EXT: u32 = lampas_shader::ShaderStage::Task.vulkan_flag();
@@ -29,6 +29,7 @@ pub struct MeshExtraction {
     pub task_output: Option<lampas_shader::meshout::TaskOutput>,
     pub bytes: Vec<u8>,
     pub meshlets: u64,
+    pub validation: Option<ValidationReport>,
 }
 
 pub type MeshInstrumentation = Instrumentation;
@@ -210,6 +211,7 @@ pub fn extract(
     patch: Option<&MeshPatch>,
 ) -> Result<MeshExtraction, Error> {
     let (pipeline, has_task) = mesh_pipeline(capture, frame, event)?;
+    let mut validation = None;
     if !has_task {
         let mut instrumentation = match instrument_pipeline(capture, pipeline, slots, false)? {
             Some(instrumentation) => instrumentation,
@@ -219,7 +221,7 @@ pub fn extract(
                 ));
             }
         };
-        let bytes = run_pass(
+        let output = run_pass(
             capture,
             event,
             depth,
@@ -228,16 +230,18 @@ pub fn extract(
             &instrumentation,
             patch,
         )?;
+        merge_validation(&mut validation, output.validation);
         return Ok(MeshExtraction {
             mesh_output: instrumentation.mesh_output.take(),
             task_output: None,
-            bytes,
+            bytes: output.value,
             meshlets: slots,
+            validation,
         });
     }
     let task_instrumentation = instrument_pipeline(capture, pipeline, slots, true)?
         .expect("a task mesh pipeline carries a task stage");
-    let task_bytes = run_pass(
+    let task_output = run_pass(
         capture,
         event,
         depth,
@@ -246,6 +250,8 @@ pub fn extract(
         &task_instrumentation,
         patch,
     )?;
+    merge_validation(&mut validation, task_output.validation);
+    let task_bytes = task_output.value;
     let emitted = meshlets_of(&task_instrumentation, &task_bytes).unwrap_or(slots);
     let mut instrumentation = match instrument_pipeline(capture, pipeline, emitted, false)? {
         Some(instrumentation) => instrumentation,
@@ -256,7 +262,7 @@ pub fn extract(
         }
     };
     instrumentation.prefixes = task_prefixes(&task_instrumentation, &task_bytes);
-    let bytes = run_pass(
+    let output = run_pass(
         capture,
         event,
         depth,
@@ -265,6 +271,8 @@ pub fn extract(
         &instrumentation,
         patch,
     )?;
+    merge_validation(&mut validation, output.validation);
+    let bytes = output.value;
     let table_bytes = emitted.saturating_add(1).saturating_mul(4) as usize;
     let bytes = if bytes.len() >= table_bytes {
         bytes[table_bytes..].to_vec()
@@ -276,6 +284,7 @@ pub fn extract(
         task_output: task_instrumentation.task_output.clone(),
         bytes,
         meshlets: emitted,
+        validation,
     })
 }
 
@@ -365,7 +374,7 @@ fn run_pass(
     validate: bool,
     instrumentation: &MeshInstrumentation,
     patch: Option<&MeshPatch>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<ProbeResult<Vec<u8>>, Error> {
     let options = Options {
         compare: false,
         validate,

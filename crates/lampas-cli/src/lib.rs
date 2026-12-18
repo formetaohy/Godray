@@ -1275,6 +1275,18 @@ fn replay_minimize_oracle(
     }
 }
 
+pub(crate) fn finish_probe(
+    mut text: String,
+    validation: Option<&lampas_replay::ValidationReport>,
+) -> Result<String, Error> {
+    let errors = report::validation(&mut text, validation);
+    if errors > 0 {
+        print!("{text}");
+        return Err(Error::ReplayValidation { count: errors });
+    }
+    Ok(text)
+}
+
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
     let frame = command.frame();
     if let Some(output) = replay_target::dispatch(&command, frame)? {
@@ -1691,7 +1703,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             data.attach_content(&capture, |frame, _, stage| {
                 frame == index && stage == ContentStage::Start
             })?;
-            let (profile, messages) = lampas_replay::profile_frame(
+            let (profile, validation) = lampas_replay::profile_frame(
                 &data,
                 &lampas_replay::Options {
                     compare: false,
@@ -1705,19 +1717,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 },
             )?;
             let mut out = report::profile(&profile);
-            if validate {
-                let errors = messages
-                    .iter()
-                    .filter(|message| message.starts_with("error"))
-                    .count();
-                out.push_str(&format!("validate active messages={}\n", messages.len()));
-                for message in &messages {
-                    out.push_str(&format!("v {}\n", format::quote(message)));
-                }
-                if errors > 0 {
-                    print!("{out}");
-                    return Err(Error::ReplayValidation { count: errors });
-                }
+            let errors = report::validation(&mut out, validation.as_ref());
+            if errors > 0 {
+                print!("{out}");
+                return Err(Error::ReplayValidation { count: errors });
             }
             out
         }
@@ -1778,7 +1781,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             data.attach_content(&capture, |frame_id, _, _| frame_id == index)?;
             let trace =
                 lampas_replay::trace::trace(&data, index, event, invocation, validate, records)?;
-            report::shader_trace(&trace)
+            crate::finish_probe(
+                report::shader_trace(&trace.value),
+                trace.validation.as_ref(),
+            )?
         }
         Command::Shaders {
             capture,

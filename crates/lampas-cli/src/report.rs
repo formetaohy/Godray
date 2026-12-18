@@ -1853,6 +1853,20 @@ pub fn replay(report: &lampas_replay::Report, capture: &Capture, output: Option<
     out
 }
 
+pub fn validation(out: &mut String, validation: Option<&lampas_replay::ValidationReport>) -> usize {
+    let Some(validation) = validation else {
+        return 0;
+    };
+    out.push_str(&format!(
+        "validate active messages={}\n",
+        validation.messages.len()
+    ));
+    for message in &validation.messages {
+        out.push_str(&format!("v {}\n", quote(message)));
+    }
+    validation.errors()
+}
+
 pub fn profile(profile: &lampas_replay::Profile) -> String {
     lampas_query::adapter::query_report::gpu_profile_text(profile)
 }
