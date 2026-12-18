@@ -13789,9 +13789,10 @@ fn publish_capture(pending: Option<PendingWrite>) {
     };
     let PendingWrite {
         path,
-        records,
+        mut records,
         capture_id,
     } = pending;
+    crate::debug::collect_d3d12(&mut records, &crate::debug::capture_search_roots(&path));
     match crate::file::write(&path, &records) {
         Ok(_) => {
             if let Some(id) = capture_id

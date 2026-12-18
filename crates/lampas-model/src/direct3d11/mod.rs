@@ -343,6 +343,7 @@ pub enum Record {
         stacks: Vec<u32>,
     },
     Fault(crate::direct3d::D3dFaultReport),
+    DebugFile(crate::direct3d::DebugFile),
 }
 
 impl Record {
@@ -379,6 +380,7 @@ impl Record {
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
             Self::Fault(_) => ids::D3D11_FAULT,
+            Self::DebugFile(_) => ids::SHADER_DEBUG_FILE,
         }
     }
 
@@ -514,6 +516,7 @@ impl Record {
                 }
             }
             Self::Fault(report) => report.encode(&mut writer)?,
+            Self::DebugFile(file) => file.encode(&mut writer)?,
         }
         Ok(writer.finish())
     }
@@ -665,6 +668,8 @@ impl Record {
             }
         } else if id == ids::D3D11_FAULT {
             Self::Fault(crate::direct3d::D3dFaultReport::decode(&mut reader)?)
+        } else if id == ids::SHADER_DEBUG_FILE {
+            Self::DebugFile(crate::direct3d::DebugFile::decode(&mut reader)?)
         } else {
             return Err(Error::UnknownChunk(id));
         };

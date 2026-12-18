@@ -1,12 +1,16 @@
 use lampas_direct3d::d3d11::Capture;
 use lampas_model::direct3d11 as md;
-use lampas_shader::dxbc::reflect;
 use lampas_shader::{BindingKind, ShaderStage};
 
+use crate::adapter::debug::DebugSearch;
 use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
 
-pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
-    let shaders: Vec<_> = reflection(capture)
+pub fn reflection_text(
+    capture: &Capture,
+    filter: Option<&str>,
+    pdb_dirs: &[std::path::PathBuf],
+) -> String {
+    let shaders: Vec<_> = reflection(capture, pdb_dirs)
         .into_iter()
         .filter(|shader| match filter {
             Some(filter) => crate::reflection::matches_filter(&shader.label, filter),
@@ -27,12 +31,14 @@ fn stage(stage: md::ShaderStage) -> ShaderStage {
     }
 }
 
-pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
+pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<ShaderReflection> {
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     let mut shaders = Vec::new();
     for (id, shader) in &capture.shaders {
         let label = format!("shader:{}", id.raw());
-        let stage = stage(shader.stage).name().to_owned();
-        match reflect::reflection(&shader.bytecode) {
+        let mapped = stage(shader.stage);
+        let stage = mapped.name().to_owned();
+        match search.reflect(&shader.bytecode, mapped) {
             Ok(Some(reflection)) => {
                 let mut bindings = Vec::new();
                 let mut used_buffers = std::collections::BTreeSet::new();
@@ -109,7 +115,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                 entries: Vec::new(),
                 bindings: Vec::new(),
                 push_constants: Vec::new(),
-                issue: Some(error.to_string()),
+                issue: Some(error),
             }),
         }
     }

@@ -9,6 +9,28 @@ fn accepted(argument: &[&str]) {
     }
 }
 
+#[test]
+fn accepts_shader_pdb_search_directories() {
+    accepted(&[
+        "lampas",
+        "reflection",
+        "capture.lcap",
+        "--pdb-dir",
+        "symbols",
+        "--pdb-dir",
+        "more/symbols",
+    ]);
+    accepted(&[
+        "lampas",
+        "constants",
+        "capture.lcap",
+        "4",
+        "--pdb-dir",
+        "symbols",
+    ]);
+    accepted(&["lampas", "capture", "--pdb-dir", "symbols"]);
+}
+
 fn rejected(argument: &[&str]) -> clap::Error {
     match Arguments::try_parse_from(argument.iter().copied()) {
         Err(error) => error,

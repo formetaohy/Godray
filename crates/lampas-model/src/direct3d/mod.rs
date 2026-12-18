@@ -184,6 +184,28 @@ impl DeviceInfo {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugFile {
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
+impl DebugFile {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.string(&self.path)?;
+        writer.count(self.data.len())?;
+        writer.bytes(&self.data);
+        Ok(())
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            path: reader.string()?,
+            data: reader.bytes()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -344,6 +366,7 @@ pub enum Record {
         stacks: Vec<u32>,
     },
     Fault(D3dFaultReport),
+    DebugFile(DebugFile),
 }
 
 impl Record {
@@ -397,6 +420,7 @@ impl Record {
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
             Self::Fault(_) => ids::D3D_FAULT,
+            Self::DebugFile(_) => ids::SHADER_DEBUG_FILE,
         }
     }
 
@@ -631,6 +655,7 @@ impl Record {
                 put_u32_slice(&mut writer, stacks)?;
             }
             Self::Fault(report) => report.encode(&mut writer)?,
+            Self::DebugFile(file) => file.encode(&mut writer)?,
         }
         Ok(writer.finish())
     }
@@ -878,6 +903,8 @@ impl Record {
             }
         } else if id == ids::D3D_FAULT {
             Self::Fault(D3dFaultReport::decode(&mut reader)?)
+        } else if id == ids::SHADER_DEBUG_FILE {
+            Self::DebugFile(DebugFile::decode(&mut reader)?)
         } else {
             return Err(Error::UnknownChunk(id));
         };

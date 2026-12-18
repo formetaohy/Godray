@@ -483,7 +483,11 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 *force,
             )?))
         }
-        Command::Reflection { capture, shader } => {
+        Command::Reflection {
+            capture,
+            shader,
+            debug,
+        } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
@@ -491,12 +495,14 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             Ok(Some(lampas_query::adapter::direct3d11::reflection_text(
                 &data,
                 shader.as_deref(),
+                &debug.pdb_dir,
             )))
         }
         Command::Constants {
             capture,
             event,
             stage,
+            debug,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -509,6 +515,7 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 index,
                 *event,
                 stage.map(crate::search::trace_stage),
+                &debug.pdb_dir,
             )?))
         }
         Command::Draw { capture, event, .. } => {

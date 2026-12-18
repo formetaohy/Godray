@@ -193,8 +193,9 @@ pub mod ids {
     pub const RESOURCE_STACK: ChunkId = chunk_id(b"RSTK");
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
+    pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 151] = [
+    pub const KNOWN: [ChunkId; 152] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -346,5 +347,6 @@ pub mod ids {
         RESOURCE_STACK,
         EVENT_STACKS,
         COMMAND_STACK,
+        SHADER_DEBUG_FILE,
     ];
 }

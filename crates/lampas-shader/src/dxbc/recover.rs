@@ -7,7 +7,7 @@ use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
 use crate::reflect::ShaderStage;
 
 use super::mnemonics::mnemonic;
-use super::operand::parse_instruction;
+use super::operand::{Operand, parse_instruction};
 use super::reflect::{ConstantBuffer, Reflection, ResourceBinding};
 use super::trace::has_dest;
 
@@ -25,7 +25,7 @@ const OPCODE_DCL_TESSELLATOR_OUTPUT_PRIMITIVE: u32 = 151;
 const OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT: u32 = 94;
 const OPCODE_DCL_GS_INPUT_PRIMITIVE: u32 = 93;
 
-const OPERAND_TEMP: u32 = 1;
+const OPERAND_TEMP: u32 = 0;
 const OPERAND_CONSTANT_BUFFER: u32 = 8;
 const OPERAND_SAMPLER: u32 = 6;
 const OPERAND_RESOURCE: u32 = 7;
@@ -157,7 +157,7 @@ fn source_hint(opcode: u32) -> Option<u8> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ConstantRef {
     space: u32,
     register: u32,
@@ -245,11 +245,92 @@ struct ConstantBufferUsage {
     count: u32,
     slots: BTreeMap<u32, SlotUsage>,
     dynamic: BTreeMap<u32, SlotUsage>,
+    dynamic_max: BTreeMap<u32, u32>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug)]
+struct IndexRange {
+    offset: u32,
+    span: u32,
+}
+
+impl IndexRange {
+    fn point(value: u32) -> Self {
+        Self {
+            offset: value,
+            span: 0,
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            offset: self.offset.saturating_add(other.offset),
+            span: self.span.saturating_add(other.span),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        let start = self.offset.min(other.offset);
+        let end = self
+            .offset
+            .saturating_add(self.span)
+            .max(other.offset.saturating_add(other.span));
+        Self {
+            offset: start,
+            span: end.saturating_sub(start),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 struct TempValue {
-    components: [Option<ConstantRef>; 4],
+    components: [BTreeSet<ConstantRef>; 4],
+    ranges: [Option<IndexRange>; 4],
+}
+
+impl TempValue {
+    fn merge(&mut self, other: &Self) {
+        for component in 0..4 {
+            self.components[component].extend(other.components[component].iter().copied());
+            self.ranges[component] = match (self.ranges[component], other.ranges[component]) {
+                (Some(left), Some(right)) => Some(left.union(right)),
+                _ => None,
+            };
+        }
+    }
+}
+
+fn merge_temps(target: &mut BTreeMap<u32, TempValue>, other: &BTreeMap<u32, TempValue>) {
+    for (register, other_value) in other {
+        target.entry(*register).or_default().merge(other_value);
+    }
+    for (register, target_value) in target.iter_mut() {
+        if !other.contains_key(register) {
+            target_value.ranges = Default::default();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BranchState {
+    before: BTreeMap<u32, TempValue>,
+    then_end: Option<BTreeMap<u32, TempValue>>,
+}
+
+fn source_range(operand: &Operand, temps: &BTreeMap<u32, TempValue>) -> Option<IndexRange> {
+    if let Some(immediate) = operand.immediate {
+        return Some(IndexRange::point(immediate));
+    }
+    if operand.register_type != OPERAND_TEMP {
+        return None;
+    }
+    let register = operand.index.first().copied().flatten()?;
+    let mask = operand.component_mask();
+    if mask.count_ones() != 1 {
+        return None;
+    }
+    let component = mask.trailing_zeros() as usize;
+    temps.get(&register)?.ranges[component]
 }
 
 fn vector_type(scalar: ScalarType, count: u32) -> LayoutType {
@@ -371,7 +452,10 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
         if mask == 0 {
             continue;
         }
-        let length = entry.count - base;
+        let mut length = entry.count - base;
+        if let Some(&max) = entry.dynamic_max.get(&base) {
+            length = length.min(max.saturating_sub(base).saturating_add(1).max(1));
+        }
         let element = element_layout(mask, &usage.hints);
         let array = LayoutType::Array {
             element: Box::new(element),
@@ -433,33 +517,30 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
         {
             end += 1;
         }
-        let run = (end - cursor) as u32;
-        let (chunk_columns, matrix_count) = if (2..=4).contains(&run) {
-            (run, 1)
-        } else if run > 4 && rows != 0 && run.is_multiple_of(rows) {
-            (rows, run / rows)
-        } else {
-            (0, 0)
-        };
-        if chunk_columns >= 2 {
-            for index in 0..matrix_count {
-                let slot = start_slot + index * chunk_columns;
-                members.push(LayoutMember {
-                    name: format!("{name}[{slot}]"),
-                    offset: slot.saturating_mul(16),
-                    ty: LayoutType::Matrix {
-                        scalar,
-                        rows,
-                        columns: chunk_columns,
-                        stride: 16,
-                        row_major: false,
-                    },
-                    origin: LayoutOrigin::Inferred,
-                });
-                for inner in 0..chunk_columns {
-                    matrix_slots.insert(slot + inner);
-                }
+        let mut offset = 0usize;
+        let run = end - cursor;
+        while offset < run {
+            let columns = (run - offset).min(4);
+            if columns < 2 {
+                break;
             }
+            let slot = start_slot + offset as u32;
+            members.push(LayoutMember {
+                name: format!("{name}[{slot}]"),
+                offset: slot.saturating_mul(16),
+                ty: LayoutType::Matrix {
+                    scalar,
+                    rows,
+                    columns: columns as u32,
+                    stride: 16,
+                    row_major: false,
+                },
+                origin: LayoutOrigin::Inferred,
+            });
+            for inner in 0..columns as u32 {
+                matrix_slots.insert(slot + inner);
+            }
+            offset += columns;
         }
         cursor = end;
     }
@@ -513,6 +594,7 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
     let mut cbuffer_identifiers: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut bindings: BTreeMap<(u32, u32, String), ResourceBinding> = BTreeMap::new();
     let mut temps: BTreeMap<u32, TempValue> = BTreeMap::new();
+    let mut branches: Vec<BranchState> = Vec::new();
     let mut cursor = 2usize;
     while cursor < tokens.len() {
         let token = tokens[cursor];
@@ -780,40 +862,101 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
             .filter(|_| !parsed.is_empty());
         let hint = source_hint(opcode);
         let op_name = mnemonic(opcode as u16);
+        match op_name {
+            "else" => {
+                if let Some(branch) = branches.last_mut() {
+                    branch.then_end = Some(std::mem::take(&mut temps));
+                    temps = branch.before.clone();
+                }
+            }
+            "endif" => {
+                if let Some(branch) = branches.pop() {
+                    let mut other = branch.then_end.unwrap_or(branch.before);
+                    merge_temps(&mut other, &temps);
+                    temps = other;
+                }
+            }
+            _ => {}
+        }
         if let Some(dest_index) = dest_index {
             let dest = &parsed[dest_index];
             if dest.register_type == OPERAND_TEMP
                 && let Some(register) = dest.index.first().copied().flatten()
             {
                 let mask = dest.component_mask();
-                let mut value = TempValue::default();
-                if matches!(op_name, "mov" | "movc") {
-                    let dest_components: Vec<u32> = mask_bits(mask).collect();
-                    for source in parsed.iter().skip(dest_index + 1) {
-                        let source_mask = source.component_mask();
-                        let source_components: Vec<u32> = mask_bits(source_mask).collect();
-                        if source_components.is_empty() {
-                            continue;
-                        }
-                        let source_refs =
-                            source_refs(source, &temps, five_one, &cbuffer_identifiers);
-                        if source_refs.iter().all(Option::is_none) {
-                            continue;
-                        }
-                        for (lane, component) in dest_components.iter().enumerate() {
-                            if value.components[*component as usize].is_some() {
+                let mut value = temps.get(&register).cloned().unwrap_or_default();
+                for component in mask_bits(mask) {
+                    value.components[component as usize].clear();
+                    value.ranges[component as usize] = None;
+                }
+                let sources = parsed.get(dest_index + 1..).unwrap_or(&[]);
+                match op_name {
+                    "mov" | "movc" => {
+                        let dest_components: Vec<u32> = mask_bits(mask).collect();
+                        for source in sources.iter().take(if op_name == "movc" { 2 } else { 1 }) {
+                            let source_mask = source.component_mask();
+                            let source_components: Vec<u32> = mask_bits(source_mask).collect();
+                            if source_components.is_empty() {
                                 continue;
                             }
-                            let source_component = source_components
-                                .get(lane)
-                                .copied()
-                                .unwrap_or(*source_components.last().expect("non-empty"));
-                            let slot = (source_component as usize).min(3);
-                            if let Some(reference) = source_refs[slot] {
-                                value.components[*component as usize] = Some(reference);
+                            let source_refs =
+                                source_refs(source, &temps, five_one, &cbuffer_identifiers);
+                            let source_range_value = source_range(source, &temps);
+                            for (lane, component) in dest_components.iter().enumerate() {
+                                let source_component = source_components
+                                    .get(lane)
+                                    .copied()
+                                    .unwrap_or(*source_components.last().expect("non-empty"));
+                                let slot = (source_component as usize).min(3);
+                                value.components[*component as usize]
+                                    .extend(source_refs[slot].iter().copied());
+                                if value.ranges[*component as usize].is_none()
+                                    && let Some(range) = source_range_value
+                                {
+                                    value.ranges[*component as usize] = Some(range);
+                                }
+                            }
+                        }
+                        if op_name == "movc" {
+                            let first = sources
+                                .first()
+                                .and_then(|source| source_range(source, &temps));
+                            let second = sources
+                                .get(1)
+                                .and_then(|source| source_range(source, &temps));
+                            if let (Some(first), Some(second)) = (first, second) {
+                                let range = first.union(second);
+                                for component in dest_components {
+                                    value.ranges[component as usize] = Some(range);
+                                }
                             }
                         }
                     }
+                    "and" => {
+                        if let Some(bits) = sources.last().and_then(|source| source.immediate) {
+                            let range = IndexRange {
+                                offset: 0,
+                                span: bits,
+                            };
+                            for component in mask_bits(mask) {
+                                value.ranges[component as usize] = Some(range);
+                            }
+                        }
+                    }
+                    "iadd" | "uadd" => {
+                        if sources.len() >= 2
+                            && let (Some(left), Some(right)) = (
+                                source_range(&sources[0], &temps),
+                                source_range(&sources[1], &temps),
+                            )
+                        {
+                            let range = left.add(right);
+                            for component in mask_bits(mask) {
+                                value.ranges[component as usize] = Some(range);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 temps.insert(register, value);
             }
@@ -832,12 +975,29 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                 let Some(entry) = constant_buffers.get_mut(&(space, register)) else {
                     continue;
                 };
-                let usage = if operand.relative {
-                    entry.dynamic.entry(base).or_default()
+                if operand.relative {
+                    let (base, max) = match operand
+                        .relative_operand
+                        .as_deref()
+                        .and_then(|relative| source_range(relative, &temps))
+                    {
+                        Some(range) => {
+                            let start = base.saturating_add(range.offset);
+                            let end = start.saturating_add(range.span);
+                            (start, Some(end))
+                        }
+                        None => (base, None),
+                    };
+                    let usage = entry.dynamic.entry(base).or_default();
+                    usage.record(mask, hint);
+                    if let Some(max) = max {
+                        let current = entry.dynamic_max.entry(base).or_insert(max);
+                        *current = (*current).max(max);
+                    }
                 } else {
-                    entry.slots.entry(base).or_default()
-                };
-                usage.record(mask, hint);
+                    let usage = entry.slots.entry(base).or_default();
+                    usage.record(mask, hint);
+                }
             } else if let Some(hint) = hint
                 && operand.register_type == OPERAND_TEMP
             {
@@ -853,6 +1013,12 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                     }
                 }
             }
+        }
+        if op_name == "if" {
+            branches.push(BranchState {
+                before: temps.clone(),
+                then_end: None,
+            });
         }
         cursor = end;
     }
@@ -906,19 +1072,19 @@ fn constant_buffer_access(
 }
 
 fn source_refs(
-    operand: &super::operand::Operand,
+    operand: &Operand,
     temps: &BTreeMap<u32, TempValue>,
     five_one: bool,
     identifiers: &BTreeMap<u32, (u32, u32)>,
-) -> [Option<ConstantRef>; 4] {
-    let mut refs = [None; 4];
+) -> [BTreeSet<ConstantRef>; 4] {
+    let mut refs: [BTreeSet<ConstantRef>; 4] = std::array::from_fn(|_| BTreeSet::new());
     let mask = operand.component_mask();
     if !operand.relative
         && let Some(((space, register), slot)) =
             constant_buffer_access(operand, five_one, identifiers)
     {
         for component in mask_bits(mask) {
-            refs[component as usize] = Some(ConstantRef {
+            refs[component as usize].insert(ConstantRef {
                 space,
                 register,
                 slot,
@@ -930,7 +1096,7 @@ fn source_refs(
         && let Some(temp) = temps.get(&register)
     {
         for component in mask_bits(mask) {
-            refs[component as usize] = temp.components[component as usize];
+            refs[component as usize].extend(temp.components[component as usize].iter().copied());
         }
     }
     refs

@@ -103,6 +103,8 @@ pub enum Error {
     DuplicatePsdbBinding { object: u32 },
     #[error("direct3d capture duplicates state object database {database}")]
     DuplicateStateObjectDatabase { database: u32 },
+    #[error("direct3d capture duplicates shader debug file {path}")]
+    DuplicateDebugFile { path: String },
     #[error("direct3d capture state object database {database} is missing")]
     MissingStateObjectDatabase { database: u32 },
     #[error("direct3d state object database: {0}")]
@@ -414,6 +416,7 @@ pub struct Capture {
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub faults: Vec<md::D3dFaultReport>,
+    pub debug_files: BTreeMap<String, Vec<u8>>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -470,6 +473,7 @@ impl Capture {
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
             faults: Vec::new(),
+            debug_files: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -806,6 +810,15 @@ impl Capture {
                     capture.contents.insert((frame, resource, stage), data);
                 }
                 md::Record::Fault(report) => capture.faults.push(report),
+                md::Record::DebugFile(file) => {
+                    if capture
+                        .debug_files
+                        .insert(file.path.clone(), file.data)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateDebugFile { path: file.path });
+                    }
+                }
                 md::Record::Blocker(reason) => capture.blockers.push(reason),
                 md::Record::Warning(reason) => capture.warnings.push(reason),
                 md::Record::CallStack { id, stack } => {

@@ -242,4 +242,39 @@ fn stripped_dxbc_without_pdb_keeps_inferred_reflection() {
             .iter()
             .any(|member| member.origin == LayoutOrigin::Inferred)
     );
+    let world = frame
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.offset == 0)
+        .expect("leading matrix");
+    assert_eq!(
+        world.ty,
+        LayoutType::Matrix {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            rows: 4,
+            columns: 4,
+            stride: 16,
+            row_major: false,
+        }
+    );
+    let offset = frame
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.offset == 64)
+        .expect("trailing vector");
+    assert_eq!(
+        offset.ty,
+        LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            count: 4,
+        }
+    );
 }

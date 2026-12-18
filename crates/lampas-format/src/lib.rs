@@ -15,7 +15,7 @@ pub mod tail;
 pub mod validate;
 pub mod writer;
 
-pub use append::append_record;
+pub use append::{append_record, append_records};
 pub use chunk::{ChunkId, END_PAYLOAD_LEN, MAX_CHUNK_BYTES, chunk_id, ids};
 pub use cursor::RecordCursor;
 pub use error::Error;

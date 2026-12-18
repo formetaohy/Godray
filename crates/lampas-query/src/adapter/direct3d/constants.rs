@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
@@ -11,6 +12,7 @@ use lampas_shader::dxbc::reflect::{ConstantBuffer, Reflection};
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::Error;
+use crate::adapter::debug::DebugSearch;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
 use super::stateobject::{export_reflections, signature_desc, state_graph};
@@ -271,9 +273,9 @@ fn stage_for_pipeline(pipeline: &md::PipelineDesc) -> Vec<(ShaderStage, &'static
 fn shader_reflection(
     bytecode: &[u8],
     stage: ShaderStage,
-    search_root: Option<&std::path::Path>,
+    search: &DebugSearch,
 ) -> Result<Option<Reflection>, String> {
-    super::reflect_bytecode(bytecode, stage, search_root)
+    super::reflect_bytecode(bytecode, stage, search)
 }
 
 fn buffer_size(capture: &Capture, resource: ObjectId) -> Option<u64> {
@@ -375,6 +377,7 @@ pub fn constants_text(
     frame: u32,
     event: u32,
     stage_filter: Option<ShaderStage>,
+    pdb_dirs: &[PathBuf],
 ) -> Result<String, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Direct3D(
         lampas_direct3d::file::Error::MissingFrame { frame },
@@ -440,11 +443,12 @@ pub fn constants_text(
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();
     let mut resolved = Vec::new();
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     for (stage, _name, visibility, bytecode) in stage_for_pipeline(pipeline) {
         if stage_filter.is_some_and(|requested| requested != stage) {
             continue;
         }
-        let reflection = match shader_reflection(bytecode, stage, capture.path.parent()) {
+        let reflection = match shader_reflection(bytecode, stage, &search) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
                 bindings.push(ConstantBinding {

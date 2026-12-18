@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11::Capture;
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 use lampas_shader::ShaderStage;
-use lampas_shader::dxbc::reflect;
 
 use crate::adapter::Error;
+use crate::adapter::debug::DebugSearch;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
 #[derive(Clone, Copy)]
@@ -178,6 +179,7 @@ pub fn constants_text(
     frame: u32,
     event: u32,
     stage_filter: Option<ShaderStage>,
+    pdb_dirs: &[PathBuf],
 ) -> Result<String, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Direct3D(
         lampas_direct3d::file::Error::MissingFrame { frame },
@@ -203,6 +205,7 @@ pub fn constants_text(
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();
     let mut resolved = Vec::new();
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     for stage in [
         md::ShaderStage::Vertex,
         md::ShaderStage::Pixel,
@@ -221,7 +224,7 @@ pub fn constants_text(
         let Some(shader) = capture.shaders.get(&shader_id) else {
             continue;
         };
-        let reflection = match reflect::reflection(&shader.bytecode) {
+        let reflection = match search.reflect(&shader.bytecode, mapped) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
                 bindings.push(ConstantBinding {
@@ -253,7 +256,7 @@ pub fn constants_text(
                     size: 0,
                     layout: None,
                     bytes: None,
-                    issue: Some(error.to_string()),
+                    issue: Some(error),
                 });
                 continue;
             }

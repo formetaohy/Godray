@@ -215,7 +215,7 @@ fn decodes_state_object_global_root_constants() {
     let path = scratch.dir.join("rays.lcap");
     write(&path, &records).unwrap();
     let capture = Capture::load(&path, Verification::Complete).unwrap();
-    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None).unwrap();
+    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None, &[]).unwrap();
     assert!(text.contains("kind=rootConstants"), "{text}");
     assert!(text.contains("name=Constants"), "{text}");
     assert!(text.contains("value=(1.0,2.0"), "{text}");
@@ -228,7 +228,7 @@ fn decodes_state_object_local_record_constants() {
     let path = scratch.dir.join("rays-local.lcap");
     write(&path, &records).unwrap();
     let capture = Capture::load(&path, Verification::Complete).unwrap();
-    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None).unwrap();
+    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 4, None, &[]).unwrap();
     assert!(text.contains("value=(3.0,4.0,5.0,6.0)"), "{text}");
     assert!(
         text.contains("[(7.0,?,?,?),(8.0,?,?,?),(9.0,?,?,?),(10.0,?,?,?)]"),

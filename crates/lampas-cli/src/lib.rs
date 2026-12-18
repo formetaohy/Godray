@@ -235,6 +235,16 @@ pub(crate) struct ReplayTargetArgs {
     pub(crate) adb: Option<PathBuf>,
 }
 
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct ShaderDebugArgs {
+    #[arg(
+        long = "pdb-dir",
+        value_name = "DIR",
+        help = "Directory to search recursively for external shader PDB files; may be repeated"
+    )]
+    pub(crate) pdb_dir: Vec<PathBuf>,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ContentStageArg {
     Start,
@@ -454,6 +464,8 @@ enum Command {
             help = "Fail the capture if its output would exceed this many bytes"
         )]
         max_bytes: Option<u64>,
+        #[command(flatten)]
+        debug: ShaderDebugArgs,
     },
     #[command(about = "List running launched targets")]
     Targets,
@@ -924,6 +936,8 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Only show the shader with this id or label")]
         shader: Option<String>,
+        #[command(flatten)]
+        debug: ShaderDebugArgs,
     },
     #[command(about = "Show constant buffer and push constant variable values at one event")]
     Constants {
@@ -936,6 +950,8 @@ enum Command {
         stage: Option<ShaderTraceArg>,
         #[command(flatten)]
         target: ReplayTargetArgs,
+        #[command(flatten)]
+        debug: ShaderDebugArgs,
     },
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
@@ -1302,12 +1318,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             frames,
             timeout,
             max_bytes,
+            debug,
         } => target::capture(target::CaptureArgs {
             target,
             out,
             frames,
             timeout,
             max_bytes,
+            pdb_dir: debug.pdb_dir,
         })?,
         Command::Targets => target::targets()?,
         Command::Stop { target, timeout } => target::stop(target::StopArgs { target, timeout })?,
@@ -1781,7 +1799,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 text
             }
         }
-        Command::Reflection { capture, shader } => {
+        Command::Reflection {
+            capture,
+            shader,
+            debug: _,
+        } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
             lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())

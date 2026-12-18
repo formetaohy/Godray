@@ -12,6 +12,8 @@ pub(super) struct Operand {
     pub index_dimension: u32,
     pub relative: bool,
     pub index: Vec<Option<u32>>,
+    pub immediate: Option<u32>,
+    pub relative_operand: Option<Box<Operand>>,
 }
 
 impl Operand {
@@ -66,6 +68,7 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
     let index_dimension = (header >> 20) & 3;
     let mut relative = false;
     let mut index = Vec::with_capacity(index_dimension as usize);
+    let mut relative_operand = None;
     for dimension in 0..index_dimension {
         let representation = (header >> (22 + 3 * dimension)) & 7;
         let read = |cursor: usize| -> Result<u32> {
@@ -103,11 +106,13 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
         };
         if matches!(representation, 2..=4) {
             relative = true;
-            let relative_operand = consume_operand(tokens, cursor, end, depth + 1)?;
-            cursor = relative_operand.start + relative_operand.len;
+            let relative = consume_operand(tokens, cursor, end, depth + 1)?;
+            cursor = relative.start + relative.len;
+            relative_operand = Some(Box::new(relative));
         }
         index.push(immediate);
     }
+    let mut immediate = None;
     if register_type == OPERAND_TYPE_IMMEDIATE32 || register_type == OPERAND_TYPE_IMMEDIATE64 {
         let components = match num_components {
             0 => 0usize,
@@ -124,6 +129,9 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
         } else {
             components
         };
+        if words > 0 {
+            immediate = tokens.get(cursor).filter(|_| cursor < end).copied();
+        }
         cursor = cursor
             .checked_add(words)
             .filter(|next| *next <= end)
@@ -140,6 +148,8 @@ fn consume_operand(tokens: &[u32], start: usize, end: usize, depth: u32) -> Resu
         index_dimension,
         relative,
         index,
+        immediate,
+        relative_operand,
     })
 }
 

@@ -28,6 +28,7 @@ pub struct CaptureArgs {
     pub frames: u32,
     pub timeout: u64,
     pub max_bytes: Option<u64>,
+    pub pdb_dir: Vec<PathBuf>,
 }
 
 pub struct StopArgs {
@@ -312,14 +313,20 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         max_bytes: args.max_bytes,
     };
     lampas_control::write_trigger(&directory, &trigger).map_err(control_error)?;
+    let finish_capture = |path: &Path| -> Result<String, Error> {
+        lampas_capture::clear_failure(&out);
+        crate::launcher::confirm_capture(path)?;
+        if !args.pdb_dir.is_empty() {
+            lampas_direct3d::debug::embed_in_capture(path, &args.pdb_dir)?;
+        }
+        Ok(format!("capture {}\n", path.display()))
+    };
     let deadline = Instant::now() + Duration::from_secs(args.timeout);
     loop {
         match lampas_control::read_result(&directory, id) {
             Ok(Some(Ok(path))) => {
                 lampas_control::remove_result(&directory, id);
-                lampas_capture::clear_failure(&out);
-                crate::launcher::confirm_capture(&path)?;
-                return Ok(format!("capture {}\n", path.display()));
+                return finish_capture(&path);
             }
             Ok(Some(Err(message))) => {
                 lampas_control::remove_result(&directory, id);
@@ -343,9 +350,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             TargetState::Captured => {
                 if let Ok(Some(Ok(path))) = lampas_control::read_result(&directory, id) {
                     lampas_control::remove_result(&directory, id);
-                    lampas_capture::clear_failure(&out);
-                    crate::launcher::confirm_capture(&path)?;
-                    return Ok(format!("capture {}\n", path.display()));
+                    return finish_capture(&path);
                 }
             }
             _ => {}
@@ -353,9 +358,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
         if !lampas_control::process_alive(record.pid) {
             if let Ok(Some(Ok(path))) = lampas_control::read_result(&directory, id) {
                 lampas_control::remove_result(&directory, id);
-                lampas_capture::clear_failure(&out);
-                crate::launcher::confirm_capture(&path)?;
-                return Ok(format!("capture {}\n", path.display()));
+                return finish_capture(&path);
             }
             lampas_control::cancel_trigger(&directory, id);
             let message = lampas_capture::read_failure(&out)?;

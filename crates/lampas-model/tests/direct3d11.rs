@@ -1241,6 +1241,10 @@ fn direct3d11_records_round_trip_every_variant() {
     });
     round_trip(md::Record::Blocker("blocked".to_owned()));
     round_trip(md::Record::Warning("warning".to_owned()));
+    round_trip(md::Record::DebugFile(lampas_model::direct3d::DebugFile {
+        path: "shaders/debug.pdb".to_owned(),
+        data: vec![5, 6, 7, 8],
+    }));
     let guid = [7u8; 16];
     let decoder_desc = md::VideoDecoderDesc {
         guid,

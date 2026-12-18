@@ -4,14 +4,15 @@ use lampas_shader::BindingKind;
 use lampas_shader::dxbc::reflect::Reflection;
 use lampas_shader::reflect::ShaderStage;
 
+use crate::adapter::debug::DebugSearch;
 use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
 
 fn reflect_bytecode(
     bytecode: &[u8],
     stage: ShaderStage,
-    search_root: Option<&std::path::Path>,
+    search: &DebugSearch,
 ) -> Result<Option<Reflection>, String> {
-    super::reflect_bytecode(bytecode, stage, search_root)
+    super::reflect_bytecode(bytecode, stage, search)
 }
 
 fn convert(
@@ -104,7 +105,7 @@ fn push_shader(
     stage_name: &str,
     stage: ShaderStage,
     bytecode: &[u8],
-    search_root: Option<&std::path::Path>,
+    search: &DebugSearch,
 ) {
     if bytecode.is_empty() {
         return;
@@ -113,12 +114,12 @@ fn push_shader(
     shaders.push(convert(
         label,
         stage,
-        reflect_bytecode(bytecode, stage, search_root),
+        reflect_bytecode(bytecode, stage, search),
     ));
 }
 
-pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
-    let search_root = capture.path.parent();
+pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<ShaderReflection> {
+    let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     let mut shaders = Vec::new();
     for (id, pipeline) in &capture.pipelines {
         let owner = format!("pipeline:{}", id.raw());
@@ -130,7 +131,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                     "vs",
                     ShaderStage::Vertex,
                     &graphics.vs,
-                    search_root,
+                    &search,
                 );
                 push_shader(
                     &mut shaders,
@@ -138,7 +139,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                     "hs",
                     ShaderStage::TessellationControl,
                     &graphics.hs,
-                    search_root,
+                    &search,
                 );
                 push_shader(
                     &mut shaders,
@@ -146,7 +147,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                     "ds",
                     ShaderStage::TessellationEvaluation,
                     &graphics.ds,
-                    search_root,
+                    &search,
                 );
                 push_shader(
                     &mut shaders,
@@ -154,7 +155,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                     "gs",
                     ShaderStage::Geometry,
                     &graphics.gs,
-                    search_root,
+                    &search,
                 );
                 push_shader(
                     &mut shaders,
@@ -162,7 +163,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                     "ps",
                     ShaderStage::Fragment,
                     &graphics.ps,
-                    search_root,
+                    &search,
                 );
             }
             md::PipelineDesc::Compute(compute) => {
@@ -172,7 +173,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                     "cs",
                     ShaderStage::Compute,
                     &compute.cs,
-                    search_root,
+                    &search,
                 );
             }
             md::PipelineDesc::Stream(stream) => {
@@ -185,7 +186,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "vs",
                                 ShaderStage::Vertex,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::PixelShader(bytes) => {
@@ -195,7 +196,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "ps",
                                 ShaderStage::Fragment,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::DomainShader(bytes) => {
@@ -205,7 +206,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "ds",
                                 ShaderStage::TessellationEvaluation,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::HullShader(bytes) => {
@@ -215,7 +216,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "hs",
                                 ShaderStage::TessellationControl,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::GeometryShader(bytes) => {
@@ -225,7 +226,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "gs",
                                 ShaderStage::Geometry,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::ComputeShader(bytes) => {
@@ -235,7 +236,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "cs",
                                 ShaderStage::Compute,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::AmplificationShader(bytes) => {
@@ -245,7 +246,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "as",
                                 ShaderStage::Task,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         md::PipelineSubobject::MeshShader(bytes) => {
@@ -255,7 +256,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                                 "ms",
                                 ShaderStage::Mesh,
                                 bytes,
-                                search_root,
+                                &search,
                             );
                         }
                         _ => {}
@@ -391,8 +392,12 @@ fn function_stage_name(kind: u32) -> &'static str {
     }
 }
 
-pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
-    let shaders: Vec<_> = reflection(capture)
+pub fn reflection_text(
+    capture: &Capture,
+    filter: Option<&str>,
+    pdb_dirs: &[std::path::PathBuf],
+) -> String {
+    let shaders: Vec<_> = reflection(capture, pdb_dirs)
         .into_iter()
         .filter(|shader| match filter {
             Some(filter) => crate::reflection::matches_filter(&shader.label, filter),
@@ -405,7 +410,9 @@ pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::reflect_bytecode;
+    use crate::adapter::debug::DebugSearch;
     use lampas_shader::reflect::ShaderStage;
+    use std::collections::BTreeMap;
 
     fn dxbc_without_rdef() -> Vec<u8> {
         let mut code = vec![0u8; 40];
@@ -419,8 +426,10 @@ mod tests {
 
     #[test]
     fn stripped_dxbc_reports_no_reflection_without_runtime_probe() {
+        let files = BTreeMap::new();
+        let search = DebugSearch::new(std::path::Path::new("capture.lcap"), &files, &[]);
         assert!(
-            reflect_bytecode(&dxbc_without_rdef(), ShaderStage::Vertex, None)
+            reflect_bytecode(&dxbc_without_rdef(), ShaderStage::Vertex, &search)
                 .unwrap()
                 .is_none()
         );

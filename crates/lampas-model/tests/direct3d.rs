@@ -986,6 +986,10 @@ fn direct3d_records_round_trip() {
     });
     round_trip(md::Record::Blocker("blocked".to_owned()));
     round_trip(md::Record::Warning("warning".to_owned()));
+    round_trip(md::Record::DebugFile(md::DebugFile {
+        path: "shaders/debug.pdb".to_owned(),
+        data: vec![1, 2, 3, 4],
+    }));
 }
 
 #[test]

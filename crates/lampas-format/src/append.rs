@@ -20,6 +20,14 @@ pub fn append_record(
     category: Category,
     payload: &[u8],
 ) -> Result<(), Error> {
+    append_records(path, section, &[(id, category, payload)])
+}
+
+pub fn append_records(
+    path: &Path,
+    section: SectionKind,
+    records: &[(ChunkId, Category, &[u8])],
+) -> Result<(), Error> {
     let _guard = APPEND_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -33,7 +41,7 @@ pub fn append_record(
     let target = temporary_path(path);
     let _ = std::fs::remove_file(&target);
     let spool_target = SpoolTarget::beside(&target);
-    let mut spools = Vec::with_capacity(kinds.len());
+    let mut spools: Vec<(SectionKind, ChunkSpool)> = Vec::with_capacity(kinds.len());
     for kind in &kinds {
         let mut spool = ChunkSpool::new(&spool_target);
         if let Some(entry) = directory.find(*kind) {
@@ -46,7 +54,9 @@ pub fn append_record(
             }
         }
         if *kind == section {
-            spool.push(id, category, payload)?;
+            for (id, category, payload) in records {
+                spool.push(*id, *category, payload)?;
+            }
         }
         spools.push((*kind, spool));
     }

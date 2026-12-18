@@ -1,3 +1,4 @@
+use lampas_shader::direct3d::reflection_with_pdb;
 use lampas_shader::dxbc::reflect::{parse_rdef, reflection};
 use lampas_shader::reflect::ShaderStage;
 use lampas_shader::{BindingKind, LayoutOrigin, LayoutType, ScalarKind, ScalarType};
@@ -457,4 +458,78 @@ fn stripped_dxbc_recovers_bindings_and_constant_layout_from_declarations() {
             count: 4,
         }
     );
+}
+
+const PROBE_CODE: &[u8] = include_bytes!("fixtures/dxbc_stripped_probe.cso");
+const PROBE_PDB: &[u8] = include_bytes!("fixtures/dxbc_stripped_probe.pdb");
+const BRANCH_CODE: &[u8] = include_bytes!("fixtures/dxbc_branch_probe.cso");
+const BRANCH_PDB: &[u8] = include_bytes!("fixtures/dxbc_branch_probe.pdb");
+
+#[test]
+fn real_stripped_shader_infers_bounded_dynamic_array_and_trailing_member() {
+    let inferred = reflection(PROBE_CODE)
+        .unwrap()
+        .expect("inferred reflection");
+    let declared = reflection_with_pdb(PROBE_CODE, ShaderStage::Fragment, PROBE_PDB)
+        .unwrap()
+        .expect("declared reflection");
+    let buffer = &inferred.constant_buffers[0];
+    let members = buffer.layout.members();
+    let world = members
+        .iter()
+        .find(|member| member.offset == 48)
+        .expect("world matrix");
+    let declared_world = declared.constant_buffers[0]
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.name == "world")
+        .expect("declared world");
+    assert_eq!(world.ty, declared_world.ty);
+    let values = members
+        .iter()
+        .find(|member| member.offset == 128)
+        .expect("values array");
+    let declared_values = declared.constant_buffers[0]
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.name == "values")
+        .expect("declared values");
+    assert_eq!(values.ty, declared_values.ty);
+    let marker = members
+        .iter()
+        .find(|member| member.offset == 192)
+        .expect("trailing marker");
+    let declared_marker = declared.constant_buffers[0]
+        .layout
+        .members()
+        .iter()
+        .find(|member| member.name == "marker")
+        .expect("declared marker");
+    assert_eq!(marker.ty, declared_marker.ty);
+}
+
+#[test]
+fn real_stripped_branch_merges_temp_types_across_paths() {
+    let inferred = reflection(BRANCH_CODE)
+        .unwrap()
+        .expect("inferred reflection");
+    let declared = reflection_with_pdb(BRANCH_CODE, ShaderStage::Fragment, BRANCH_PDB)
+        .unwrap()
+        .expect("declared reflection");
+    let members = inferred.constant_buffers[0].layout.members();
+    let declared_members = declared.constant_buffers[0].layout.members();
+    assert_eq!(members.len(), 3);
+    for (member, expected) in members.iter().zip(declared_members) {
+        assert_eq!(member.offset, expected.offset);
+        assert_eq!(member.ty, expected.ty);
+        assert_eq!(
+            member.ty,
+            LayoutType::Scalar(ScalarType {
+                kind: ScalarKind::SignedInt,
+                width: 32,
+            })
+        );
+    }
 }

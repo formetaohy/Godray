@@ -707,7 +707,11 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
             }
             Ok(Some(shaders_text(&data, dump.as_deref(), *force)?))
         }
-        Command::Reflection { capture, shader } => {
+        Command::Reflection {
+            capture,
+            shader,
+            debug: _,
+        } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }

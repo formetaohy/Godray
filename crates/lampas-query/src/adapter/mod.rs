@@ -1,4 +1,5 @@
 pub mod acceleration;
+pub(crate) mod debug;
 pub mod direct3d;
 pub mod direct3d11;
 pub mod error;

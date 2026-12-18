@@ -55,6 +55,7 @@ pub struct Capture {
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub faults: Vec<lampas_model::direct3d::D3dFaultReport>,
+    pub debug_files: BTreeMap<String, Vec<u8>>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -101,6 +102,7 @@ impl Capture {
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
             faults: Vec::new(),
+            debug_files: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -324,6 +326,15 @@ impl Capture {
                     }
                 }
                 md::Record::Fault(report) => capture.faults.push(report),
+                md::Record::DebugFile(file) => {
+                    if capture
+                        .debug_files
+                        .insert(file.path.clone(), file.data)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateDebugFile { path: file.path });
+                    }
+                }
                 md::Record::Blocker(reason) => capture.blockers.push(reason),
                 md::Record::Warning(message) => capture.warnings.push(message),
                 md::Record::CallStack { id, stack } => {

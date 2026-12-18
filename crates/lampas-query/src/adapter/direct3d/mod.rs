@@ -20,12 +20,12 @@ pub use report::*;
 pub(crate) fn reflect_bytecode(
     bytecode: &[u8],
     stage: lampas_shader::reflect::ShaderStage,
-    search_root: Option<&std::path::Path>,
+    search: &super::debug::DebugSearch,
 ) -> Result<Option<lampas_shader::dxbc::reflect::Reflection>, String> {
-    match lampas_shader::direct3d::reflection_with_search_path(bytecode, stage, search_root) {
+    match search.reflect(bytecode, stage) {
         Ok(Some(reflection)) => return Ok(Some(reflection)),
         Ok(None) => {}
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error),
     }
     if !lampas_shader::dxil::is_dxil_container(bytecode) {
         return Ok(None);
