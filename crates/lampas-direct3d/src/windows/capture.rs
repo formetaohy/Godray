@@ -416,6 +416,7 @@ struct State {
     settings: Settings,
     device_inner: usize,
     devices: BTreeMap<usize, u64>,
+    device_refs: BTreeMap<usize, ID3D12Device>,
     device_record_index: Option<usize>,
     device_record_luid: u64,
     presenting_device_inner: usize,
@@ -631,6 +632,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         settings,
         device_inner: 0,
         devices: BTreeMap::new(),
+        device_refs: BTreeMap::new(),
         device_record_index: None,
         device_record_luid: 0,
         presenting_device_inner: 0,
@@ -1213,6 +1215,14 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
     if guard.finished {
         return None;
     }
+    let device_key = inner as usize;
+    guard
+        .device_refs
+        .entry(device_key)
+        .or_insert_with(|| unsafe {
+            raw_add_ref(inner);
+            ID3D12Device::from_raw(inner)
+        });
     if guard.device_inner == 0 {
         guard.device_inner = inner as usize;
         guard.device_record_luid = adapter_luid;

@@ -241,6 +241,8 @@ impl Layer {
         }
         crate::dirty::note_writes_batch(&notes);
         let mut records = Vec::new();
+        let mut span_cache: std::collections::BTreeMap<ObjectId, Vec<(u64, u64)>> =
+            std::collections::BTreeMap::new();
         for write in attributed {
             if write.data.is_empty()
                 || !self.capturing()
@@ -250,18 +252,26 @@ impl Layer {
             {
                 continue;
             }
-            self.frame.insert_host(write.resource);
-            self.frame.insert_host(write.memory);
-            let sequence = self.next_sequence();
-            records.push(lampas_model::Record::HostWrite(HostWrite {
-                sequence,
-                frame_index: self.frame_index,
-                resource: write.resource,
-                offset: write.offset,
-                memory: write.memory,
-                memory_offset: write.memory_offset,
-                data: write.data,
-            }));
+            let spans = span_cache
+                .entry(write.memory)
+                .or_insert_with(|| state::host_descriptor_spans(write.memory));
+            for piece in without_descriptor_spans(write, spans) {
+                if piece.data.is_empty() {
+                    continue;
+                }
+                self.frame.insert_host(piece.resource);
+                self.frame.insert_host(piece.memory);
+                let sequence = self.next_sequence();
+                records.push(lampas_model::Record::HostWrite(HostWrite {
+                    sequence,
+                    frame_index: self.frame_index,
+                    resource: piece.resource,
+                    offset: piece.offset,
+                    memory: piece.memory,
+                    memory_offset: piece.memory_offset,
+                    data: piece.data,
+                }));
+            }
         }
         self.extend_frame_stream_batch(records);
         if !sweep.uncovered.is_empty() {
@@ -276,16 +286,87 @@ impl Layer {
     }
 }
 
+fn without_descriptor_spans(write: Attributed, spans: &[(u64, u64)]) -> Vec<Attributed> {
+    if spans.is_empty() || write.data.is_empty() {
+        return vec![write];
+    }
+    let start = write.memory_offset;
+    let end = start.saturating_add(write.data.len() as u64);
+    let mut cursor = start;
+    let mut pieces: Vec<(u64, u64)> = Vec::new();
+    for &(span_start, span_end) in spans {
+        if span_end <= cursor {
+            continue;
+        }
+        if span_start >= end {
+            break;
+        }
+        if span_start > cursor {
+            pieces.push((cursor, span_start.min(end)));
+        }
+        cursor = cursor.max(span_end);
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        pieces.push((cursor, end));
+    }
+    if pieces.len() == 1 && pieces[0] == (start, end) {
+        return vec![write];
+    }
+    pieces
+        .into_iter()
+        .filter(|(first, last)| last > first)
+        .filter_map(|(first, last)| {
+            let lower = usize::try_from(first - start).ok()?;
+            let upper = usize::try_from(last - start).ok()?;
+            Some(Attributed {
+                resource: write.resource,
+                offset: write.offset.saturating_add(first - start),
+                memory: write.memory,
+                memory_offset: first,
+                data: write.data[lower..upper].to_vec(),
+            })
+        })
+        .collect()
+}
+
 pub fn finish_memory(memory: ObjectId) -> crate::watch::Sweep {
     crate::watch::finish(memory)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::final_overlaps;
+    use super::{Attributed, final_overlaps, without_descriptor_spans};
     use crate::state::HostWriteRanges;
     use crate::writerproof::{self, OverlapWriter};
     use lampas_core::ObjectId;
+
+    #[test]
+    fn descriptor_heap_writes_are_removed_from_raw_host_writes() {
+        let memory = ObjectId::from_raw(0x7f00_3002);
+        let resource = ObjectId::from_raw(0x7f00_3003);
+        let write = |offset, data: Vec<u8>| Attributed {
+            resource,
+            offset,
+            memory,
+            memory_offset: offset,
+            data,
+        };
+        let spans = [(16, 32)];
+        let split = without_descriptor_spans(write(0, (0..64).collect()), &spans);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].memory_offset, 0);
+        assert_eq!(split[0].data, (0..16).collect::<Vec<u8>>());
+        assert_eq!(split[1].memory_offset, 32);
+        assert_eq!(split[1].data, (32..64).collect::<Vec<u8>>());
+        let covered = without_descriptor_spans(write(2, vec![1; 23]), &[(0, 16), (16, 32)]);
+        assert!(covered.is_empty());
+        let untouched = without_descriptor_spans(write(40, vec![7; 8]), &spans);
+        assert_eq!(untouched.len(), 1);
+        assert_eq!(untouched[0].memory_offset, 40);
+    }
 
     #[test]
     fn final_overlaps_track_current_queue_history_and_clear_at_frame_end() {

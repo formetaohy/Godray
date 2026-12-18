@@ -8845,6 +8845,7 @@ impl Replayer {
                 _ => None,
             })
             .collect();
+        crate::hostdescriptor::strip_host_writes(capture, frame, &mut pending_writes);
         pending_writes.sort_by_key(|write| write.sequence);
         let host_wait = capture.frame_ops_for(frame).any(|operation| {
             matches!(

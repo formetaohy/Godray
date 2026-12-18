@@ -1,5 +1,6 @@
 use ash::vk;
 use lampas_frame::Capture;
+use lampas_model::vulkan::HostWrite;
 
 use crate::context::{
     BORDER_COLOR_FLOAT_CUSTOM_EXT, BORDER_COLOR_INT_CUSTOM_EXT, DeviceAddressRange, Extent2D,
@@ -29,6 +30,87 @@ pub fn apply_before(
         apply_one(federation, capture, scene, write)?;
     }
     Ok(())
+}
+
+pub fn strip_host_writes(capture: &Capture, frame: u32, writes: &mut Vec<HostWrite>) {
+    let mut spans: std::collections::BTreeMap<lampas_core::ObjectId, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
+    for write in capture
+        .host_descriptor_writes
+        .iter()
+        .filter(|write| write.frame_index <= frame)
+    {
+        for range in &write.ranges {
+            let end = range.offset.saturating_add(range.size);
+            if end > range.offset {
+                spans
+                    .entry(range.memory)
+                    .or_default()
+                    .push((range.offset, end));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return;
+    }
+    for ranges in spans.values_mut() {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges.iter() {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *ranges = merged;
+    }
+    let mut kept = Vec::with_capacity(writes.len());
+    for write in writes.drain(..) {
+        let Some(ranges) = spans.get(&write.memory) else {
+            kept.push(write);
+            continue;
+        };
+        let write_end = write.memory_offset.saturating_add(write.data.len() as u64);
+        let mut cursor = write.memory_offset;
+        let mut pieces = Vec::new();
+        for &(start, end) in ranges {
+            if end <= cursor {
+                continue;
+            }
+            if start >= write_end {
+                break;
+            }
+            if start > cursor {
+                pieces.push((cursor, start.min(write_end)));
+            }
+            cursor = cursor.max(end);
+            if cursor >= write_end {
+                break;
+            }
+        }
+        if cursor < write_end {
+            pieces.push((cursor, write_end));
+        }
+        if pieces.len() == 1 && pieces[0].0 == write.memory_offset && pieces[0].1 == write_end {
+            kept.push(write);
+            continue;
+        }
+        for (start, end) in pieces {
+            if end <= start {
+                continue;
+            }
+            let shift = start - write.memory_offset;
+            let data_start = usize::try_from(shift).expect("host write shift fits usize");
+            let data_end =
+                usize::try_from(shift + (end - start)).expect("host write end fits usize");
+            let mut piece = write.clone();
+            piece.offset = piece.offset.saturating_add(shift);
+            piece.memory_offset = start;
+            piece.data = write.data[data_start..data_end].to_vec();
+            kept.push(piece);
+        }
+    }
+    *writes = kept;
 }
 
 pub fn frame_writes(
@@ -173,7 +255,11 @@ pub fn apply_one(
         .optional
         .write_resource_descriptors
         .ok_or(Error::MissingExtension("VK_EXT_descriptor_heap"))?;
-    let mut mapped = Vec::with_capacity(write.ranges.len());
+    let mut mapped: std::collections::BTreeMap<
+        lampas_core::ObjectId,
+        (*mut std::ffi::c_void, u64),
+    > = std::collections::BTreeMap::new();
+    let mut mapped_order = Vec::new();
     let result = (|| -> Result<(), Error> {
         let mut host_ranges = Vec::with_capacity(write.ranges.len());
         for range in &write.ranges {
@@ -189,16 +275,23 @@ pub fn apply_one(
                     "descriptor heap write range exceeds captured memory",
                 ));
             }
-            let pointer = unsafe {
-                context
-                    .device
-                    .map_memory(memory, 0, size.max(1), vk::MemoryMapFlags::empty())
-                    .map_err(|source| Error::Vulkan {
-                        call: "vkMapMemory",
-                        source,
-                    })?
+            let pointer = match mapped.get(&range.memory) {
+                Some((pointer, _)) => *pointer,
+                None => {
+                    let pointer = unsafe {
+                        context
+                            .device
+                            .map_memory(memory, 0, size.max(1), vk::MemoryMapFlags::empty())
+                            .map_err(|source| Error::Vulkan {
+                                call: "vkMapMemory",
+                                source,
+                            })?
+                    };
+                    mapped.insert(range.memory, (pointer, size));
+                    mapped_order.push(range.memory);
+                    pointer
+                }
             };
-            mapped.push(memory);
             host_ranges.push(HostAddressRangeMut {
                 address: unsafe { pointer.add(range.offset as usize) },
                 size: range.size as usize,
@@ -509,8 +602,82 @@ pub fn apply_one(
         }
         Ok(())
     })();
-    for memory in mapped {
-        unsafe { context.device.unmap_memory(memory) };
+    for memory in mapped_order {
+        if let Some((pointer, _)) = mapped.remove(&memory) {
+            let _ = pointer;
+            if let Ok(handle) = scene.memory(memory) {
+                unsafe { context.device.unmap_memory(handle) };
+            }
+        }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_core::{GraphicsApi, ObjectId};
+    use lampas_model::vulkan::{HostDescriptorRange, HostDescriptorWrite};
+
+    fn host_write(memory: ObjectId, offset: u64, data: Vec<u8>) -> HostWrite {
+        HostWrite {
+            sequence: 1,
+            frame_index: 1,
+            resource: memory,
+            offset,
+            memory,
+            memory_offset: offset,
+            data,
+        }
+    }
+
+    fn descriptor_write(
+        memory: ObjectId,
+        frame_index: u32,
+        spans: &[(u64, u64)],
+    ) -> HostDescriptorWrite {
+        HostDescriptorWrite {
+            sequence: u64::from(frame_index),
+            frame_index,
+            resources: Vec::new(),
+            samplers: Vec::new(),
+            ranges: spans
+                .iter()
+                .map(|&(offset, size)| HostDescriptorRange {
+                    memory,
+                    offset,
+                    size,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn descriptor_heap_writes_mask_raw_host_writes_up_to_the_frame() {
+        let memory = ObjectId::from_raw(17);
+        let mut capture = Capture::blank(GraphicsApi::Vulkan);
+        capture
+            .host_descriptor_writes
+            .push(descriptor_write(memory, 1, &[(0, 16), (16, 16)]));
+        capture
+            .host_descriptor_writes
+            .push(descriptor_write(memory, 2, &[(64, 16)]));
+        let mut writes = vec![
+            host_write(memory, 2, vec![1; 23]),
+            host_write(memory, 0, (0..64).collect()),
+            host_write(memory, 64, vec![9; 8]),
+        ];
+        strip_host_writes(&capture, 1, &mut writes);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].memory_offset, 32);
+        assert_eq!(writes[0].data, (32..64).collect::<Vec<u8>>());
+        assert_eq!(writes[1].memory_offset, 64);
+        assert_eq!(writes[1].data, vec![9; 8]);
+        let mut uncovered = vec![host_write(memory, 64, vec![9; 8])];
+        strip_host_writes(&capture, 1, &mut uncovered);
+        assert_eq!(uncovered.len(), 1);
+        let mut covered = vec![host_write(memory, 2, vec![1; 23])];
+        strip_host_writes(&capture, 1, &mut covered);
+        assert!(covered.is_empty());
+    }
 }

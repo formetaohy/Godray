@@ -1590,6 +1590,7 @@ pub struct HostDescriptorRecord {
 #[derive(Default)]
 pub struct HostDescriptorTable {
     records: BTreeMap<(ObjectId, u64), HostDescriptorRecord>,
+    spans: BTreeMap<ObjectId, Vec<(u64, u64)>>,
 }
 
 impl HostDescriptorTable {
@@ -1597,6 +1598,11 @@ impl HostDescriptorTable {
         for range in &write.ranges {
             let start = range.offset;
             let end = range.offset.saturating_add(range.size);
+            if end > start {
+                let spans = self.spans.entry(range.memory).or_default();
+                spans.push((start, end));
+                crate::sparse::merge_ranges(spans);
+            }
             let stale: Vec<(ObjectId, u64)> = self
                 .records
                 .range((range.memory, 0)..(range.memory, end))
@@ -1622,9 +1628,14 @@ impl HostDescriptorTable {
         }
     }
 
+    pub fn spans_of(&self, memory: ObjectId) -> Vec<(u64, u64)> {
+        self.spans.get(&memory).cloned().unwrap_or_default()
+    }
+
     pub fn remove_memory(&mut self, memory: ObjectId) {
         self.records
             .retain(|(candidate, _), _| *candidate != memory);
+        self.spans.remove(&memory);
     }
 
     pub fn collect_targets(
@@ -3344,6 +3355,14 @@ pub fn record_host_descriptor(mut write: HostDescriptorWrite) {
     tables().push_meta_record(Record::HostDescriptor(write));
 }
 
+pub fn host_descriptor_spans(memory: ObjectId) -> Vec<(u64, u64)> {
+    tables()
+        .host_descriptors
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .spans_of(memory)
+}
+
 pub fn record_custom_border_color(mut event: CustomBorderColorEvent) {
     let mut layer = layer();
     if !layer.capturing() {
@@ -4956,12 +4975,12 @@ pub fn clear_host_descriptor_resources() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
-    tables()
+    let mut descriptors = tables()
         .host_descriptors
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .records
-        .clear();
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    descriptors.records.clear();
+    descriptors.spans.clear();
 }
 
 static OPTICAL_FLOW_RESOURCES: std::sync::Mutex<BTreeSet<ObjectId>> =

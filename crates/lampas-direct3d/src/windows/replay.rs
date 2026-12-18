@@ -1785,6 +1785,23 @@ fn apply_standard_swizzle_fallback(desc: &mut md::ResourceDesc) -> bool {
     false
 }
 
+fn strip_cross_adapter_resource_flags(desc: &mut md::ResourceDesc) -> bool {
+    const SHARED_HEAP_FLAGS: u32 =
+        (D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0) as u32;
+    const ALLOW_CROSS_ADAPTER: u32 = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 as u32;
+    if desc.flags & ALLOW_CROSS_ADAPTER == 0 && desc.heap_flags & SHARED_HEAP_FLAGS == 0 {
+        return false;
+    }
+    desc.flags &= !ALLOW_CROSS_ADAPTER;
+    desc.heap_flags &= !SHARED_HEAP_FLAGS;
+    if let md::ResourceKind::Texture(texture) = &mut desc.kind
+        && texture.layout == 1
+    {
+        texture.layout = 0;
+    }
+    true
+}
+
 fn create_resource(
     state: &ReplayState,
     desc: &md::ResourceDesc,
@@ -1796,15 +1813,7 @@ fn create_resource(
         &desc.placement,
         md::ResourcePlacement::Placed { heap, .. } if heap_is_cross_adapter(state, *heap)
     );
-    let shared_heap_flags =
-        (D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0) as u32;
-    let allow_cross_adapter = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 as u32;
-    if !cross_adapter_placed
-        && (effective.flags & allow_cross_adapter != 0
-            || effective.heap_flags & shared_heap_flags != 0)
-    {
-        effective.flags &= !allow_cross_adapter;
-        effective.heap_flags &= !shared_heap_flags;
+    if !cross_adapter_placed && strip_cross_adapter_resource_flags(&mut effective) {
         push_warning(
             warnings,
             "shared or cross-adapter Direct3D 12 resources were recreated locally without cross-adapter sharing flags",
@@ -9954,11 +9963,13 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
 mod tests {
     use super::{
         Relocation, apply_standard_swizzle_fallback, lookup_address,
-        standard_swizzle_requires_fallback,
+        standard_swizzle_requires_fallback, strip_cross_adapter_resource_flags,
     };
     use lampas_model::direct3d as md;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
+        D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
         D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY,
     };
 
@@ -10027,6 +10038,38 @@ mod tests {
         };
         assert_eq!(texture.layout, 0);
         assert_eq!(plain.flags, 0);
+    }
+
+    #[test]
+    fn cross_adapter_resource_fallback_clears_flags_and_row_major_layout() {
+        let allow = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 as u32;
+        let shared = (D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0) as u32;
+        let deny = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32;
+        let mut row_major = swizzle_desc(1);
+        row_major.flags = allow | deny;
+        assert!(strip_cross_adapter_resource_flags(&mut row_major));
+        assert_eq!(row_major.flags, deny);
+        let md::ResourceKind::Texture(texture) = &row_major.kind else {
+            panic!("texture desc");
+        };
+        assert_eq!(texture.layout, 0);
+        assert!(!strip_cross_adapter_resource_flags(&mut row_major));
+
+        let mut shared_heap = swizzle_desc(1);
+        shared_heap.heap_flags = shared;
+        assert!(strip_cross_adapter_resource_flags(&mut shared_heap));
+        assert_eq!(shared_heap.heap_flags, 0);
+        let md::ResourceKind::Texture(texture) = &shared_heap.kind else {
+            panic!("texture desc");
+        };
+        assert_eq!(texture.layout, 0);
+
+        let mut plain = swizzle_desc(1);
+        assert!(!strip_cross_adapter_resource_flags(&mut plain));
+        let md::ResourceKind::Texture(texture) = &plain.kind else {
+            panic!("texture desc");
+        };
+        assert_eq!(texture.layout, 1);
     }
 
     #[test]
