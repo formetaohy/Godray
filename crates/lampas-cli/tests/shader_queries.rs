@@ -470,6 +470,7 @@ vertex float4 vs(uint vid [[vertex_id]],
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                tessellation: None,
             }),
         },
         md_metal::Record::FrameBegin(1),
@@ -820,15 +821,15 @@ fn direct3d12_stripped_dxil_reflection_and_constants_cli() {
     );
     assert_success(
         &reflection,
-        "layout pipeline:10:cs binding=0:0 path=member0 offset=0 size=64 type=floatx4[4] stride=16",
+        "layout pipeline:10:cs binding=0:0 path=member0 offset=0 size=64 type=floatx4x4 stride=16 rowMajor=0 inferred=1",
     );
     assert_success(
         &reflection,
-        "layout pipeline:10:cs binding=0:0 path=member3 offset=96 size=48 type=float[3] stride=16",
+        "layout pipeline:10:cs binding=0:0 path=member3 offset=96 size=48 type=float[3] stride=16 inferred=1",
     );
     assert_success(
         &reflection,
-        "layout pipeline:10:cs binding=0:0 path=member6 offset=256 size=8 type=floatx2",
+        "layout pipeline:10:cs binding=0:0 path=member6 offset=256 size=8 type=floatx2 inferred=1",
     );
 
     let constants = run_command(format!("constants {quoted_capture} 4"));
@@ -838,15 +839,15 @@ fn direct3d12_stripped_dxil_reflection_and_constants_cli() {
     );
     assert_success(
         &constants,
-        "value stage=compute kind=constantBuffer path=member1 offset=64 type=floatx4 value=(5.0,6.0,7.0,8.0)",
+        "value stage=compute kind=constantBuffer path=member1 offset=64 type=floatx4 value=(5.0,6.0,7.0,8.0) inferred=1",
     );
     assert_success(
         &constants,
-        "value stage=compute kind=constantBuffer path=member2 offset=80 type=float value=2.5",
+        "value stage=compute kind=constantBuffer path=member2 offset=80 type=float value=2.5 inferred=1",
     );
     assert_success(
         &constants,
-        "value stage=compute kind=constantBuffer path=member7 offset=264 type=uint value=7",
+        "value stage=compute kind=constantBuffer path=member7 offset=264 type=uint value=7 inferred=1",
     );
 }
 

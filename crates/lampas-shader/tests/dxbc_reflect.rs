@@ -1,6 +1,6 @@
 use lampas_shader::dxbc::reflect::{parse_rdef, reflection};
 use lampas_shader::reflect::ShaderStage;
-use lampas_shader::{BindingKind, LayoutType, ScalarKind, ScalarType};
+use lampas_shader::{BindingKind, LayoutOrigin, LayoutType, ScalarKind, ScalarType};
 
 struct Rdef {
     data: Vec<u8>,
@@ -254,9 +254,10 @@ fn stripped_dxbc_infers_scalar_vector_and_array_constant_layout() {
     assert_eq!(buffer.name, "cb2");
     assert_eq!(buffer.layout.size(), 9 * 16);
     let members = buffer.layout.members();
-    assert_eq!(members.len(), 7);
+    assert_eq!(members.len(), 4);
     assert_eq!(members[0].name, "cb2[0]");
     assert_eq!(members[0].offset, 0);
+    assert_eq!(members[0].origin, LayoutOrigin::Inferred);
     assert_eq!(
         members[0].ty,
         LayoutType::Vector {
@@ -267,12 +268,24 @@ fn stripped_dxbc_infers_scalar_vector_and_array_constant_layout() {
             count: 4,
         }
     );
-    for (index, member) in members[1..5].iter().enumerate() {
-        assert_eq!(member.name, format!("cb2[{}]", index + 1));
-        assert_eq!(member.offset, (index as u32 + 1) * 16);
-        assert!(matches!(member.ty, LayoutType::Vector { count: 4, .. }));
-    }
-    let array = &members[5];
+    let matrix = &members[1];
+    assert_eq!(matrix.name, "cb2[1]");
+    assert_eq!(matrix.offset, 16);
+    assert_eq!(matrix.origin, LayoutOrigin::Inferred);
+    assert_eq!(
+        matrix.ty,
+        LayoutType::Matrix {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            rows: 4,
+            columns: 4,
+            stride: 16,
+            row_major: false,
+        }
+    );
+    let array = &members[2];
     assert_eq!(array.name, "cb2[5]");
     assert_eq!(array.offset, 80);
     assert_eq!(
@@ -286,7 +299,7 @@ fn stripped_dxbc_infers_scalar_vector_and_array_constant_layout() {
             stride: 16,
         }
     );
-    let packed = &members[6];
+    let packed = &members[3];
     assert_eq!(packed.name, "cb2[8].z");
     assert_eq!(packed.offset, 8 * 16 + 8);
     assert_eq!(
@@ -295,6 +308,86 @@ fn stripped_dxbc_infers_scalar_vector_and_array_constant_layout() {
             kind: ScalarKind::Float,
             width: 32,
         })
+    );
+}
+
+#[test]
+fn stripped_dxbc_infers_integer_kinds_and_matrix_from_usage() {
+    let mut tokens = vec![0x0001_0040, 0, (4u32 << 24) | 89, 0x0020_8e46, 2, 9];
+    let mut emit = |opcode: u32, operands: &[u32]| {
+        tokens.push(((operands.len() as u32 + 1) << 24) | opcode);
+        tokens.extend_from_slice(operands);
+    };
+    let temp_dest = [0x0010_0012, 0];
+    let cb_scalar = |component: u32, slot: u32| [0x0020_800a | (component << 4), 2, slot];
+    emit(
+        30,
+        &[temp_dest.as_slice(), &cb_scalar(0, 0), &[0x0000_4001, 1]].concat(),
+    );
+    emit(
+        79,
+        &[temp_dest.as_slice(), &cb_scalar(1, 0), &[0x0000_4001, 0]].concat(),
+    );
+    emit(27, &[temp_dest.as_slice(), &cb_scalar(2, 0)].concat());
+    let vector_dest = [0x0010_00f2, 1];
+    for slot in 1..=4u32 {
+        let vector_cb = [0x0020_8e46, 2, slot];
+        emit(
+            0,
+            &[vector_dest.as_slice(), &vector_cb, &vector_cb].concat(),
+        );
+    }
+    emit(62, &[]);
+    tokens[1] = tokens.len() as u32;
+    let code = dxbc_with_shader_tokens(&tokens);
+    let reflection = reflection(&code)
+        .unwrap()
+        .expect("recovered reflection is present");
+    let buffer = &reflection.constant_buffers[0];
+    let members = buffer.layout.members();
+    assert_eq!(members.len(), 4);
+    assert_eq!(members[0].name, "cb2[0]");
+    assert_eq!(members[0].offset, 0);
+    assert_eq!(members[0].origin, LayoutOrigin::Inferred);
+    assert_eq!(
+        members[0].ty,
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::SignedInt,
+            width: 32,
+        })
+    );
+    assert_eq!(members[1].name, "cb2[0].y");
+    assert_eq!(members[1].offset, 4);
+    assert_eq!(
+        members[1].ty,
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32,
+        })
+    );
+    assert_eq!(members[2].name, "cb2[0].z");
+    assert_eq!(members[2].offset, 8);
+    assert_eq!(
+        members[2].ty,
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::Float,
+            width: 32,
+        })
+    );
+    assert_eq!(members[3].name, "cb2[1]");
+    assert_eq!(members[3].offset, 16);
+    assert_eq!(
+        members[3].ty,
+        LayoutType::Matrix {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            rows: 4,
+            columns: 4,
+            stride: 16,
+            row_major: false,
+        }
     );
 }
 

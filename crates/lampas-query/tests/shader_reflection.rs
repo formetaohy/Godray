@@ -4,7 +4,7 @@ use lampas_query::reflection::{
     BindingReflection, EntryReflection, PushConstantReflection, ShaderReflection, matches_filter,
     reflection_text,
 };
-use lampas_shader::{LayoutMember, LayoutType, ScalarKind, ScalarType};
+use lampas_shader::{LayoutMember, LayoutOrigin, LayoutType, ScalarKind, ScalarType};
 
 fn float() -> ScalarType {
     ScalarType {
@@ -21,6 +21,7 @@ fn struct_layout() -> LayoutType {
                 name: "factor".to_owned(),
                 offset: 0,
                 ty: LayoutType::Scalar(float()),
+                origin: LayoutOrigin::Declared,
             },
             LayoutMember {
                 name: "color".to_owned(),
@@ -29,6 +30,7 @@ fn struct_layout() -> LayoutType {
                     scalar: float(),
                     count: 3,
                 },
+                origin: LayoutOrigin::Declared,
             },
             LayoutMember {
                 name: "values".to_owned(),
@@ -38,6 +40,7 @@ fn struct_layout() -> LayoutType {
                     length: Some(3),
                     stride: 4,
                 },
+                origin: LayoutOrigin::Declared,
             },
             LayoutMember {
                 name: "enabled".to_owned(),
@@ -50,6 +53,7 @@ fn struct_layout() -> LayoutType {
                     size: 1,
                     align: 1,
                 },
+                origin: LayoutOrigin::Declared,
             },
         ],
         size: 48,
@@ -99,6 +103,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
                         scalar: float(),
                         count: 4,
                     },
+                    origin: LayoutOrigin::Declared,
                 }],
                 size: 16,
             }),

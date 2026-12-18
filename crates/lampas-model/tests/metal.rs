@@ -365,6 +365,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 1,
                 support_indirect_command_buffers: false,
+                tessellation: None,
             }),
         },
         md::Record::ComputePipeline {
@@ -1097,6 +1098,33 @@ fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
             offset: 16,
             index: 3,
         },
+        md::Command::DrawPatches(md::PatchDrawArguments {
+            control_points: 4,
+            patch_start: 1,
+            patch_count: 2,
+            patch_index_buffer: Some(id(30)),
+            patch_index_buffer_offset: 8,
+            instance_count: 1,
+            base_instance: 0,
+            tessellation_factor_buffer: id(31),
+            tessellation_factor_buffer_offset: 4,
+            tessellation_factor_buffer_instance_stride: 64,
+        }),
+        md::Command::DrawIndexedPatches(md::IndexedPatchDrawArguments {
+            control_points: 3,
+            patch_start: 0,
+            patch_count: 1,
+            patch_index_buffer: None,
+            patch_index_buffer_offset: 0,
+            control_point_index_buffer: id(32),
+            control_point_index_buffer_offset: 16,
+            instance_count: 2,
+            base_instance: 1,
+            tessellation_factor_buffer: id(31),
+            tessellation_factor_buffer_offset: 0,
+            tessellation_factor_buffer_instance_stride: 32,
+        }),
+        md::Command::SetTessellationFactorScale(0.5),
     ];
     for command in commands {
         let mut writer = lampas_core::binary::Writer::new();

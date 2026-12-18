@@ -577,6 +577,30 @@ fn install_render_encoder(encoder: *mut AnyObject) {
         sel!(setTriangleFillMode:),
         replacement_set_fill_mode as *const () as usize,
     );
+    let _ = install_optional(
+        encoder,
+        "setTessellationFactorBuffer:offset:instanceStride:",
+        sel!(setTessellationFactorBuffer:offset:instanceStride:),
+        replacement_set_tessellation_factor_buffer as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setTessellationFactorScale:",
+        sel!(setTessellationFactorScale:),
+        replacement_set_tessellation_factor_scale as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+        sel!(drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:),
+        replacement_draw_patches as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:",
+        sel!(drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:),
+        replacement_draw_indexed_patches as *const () as usize,
+    );
     let _ = install(
         encoder,
         "drawPrimitives:vertexStart:vertexCount:",
@@ -1184,6 +1208,25 @@ pub(super) fn collect_resource_ids(
         md::Command::DrawIndexedPrimitives(draw) => {
             if let Some(buffer) = draw.index_buffer {
                 out.insert(buffer);
+            }
+        }
+        md::Command::DrawPatches(draw) => {
+            if let Some(buffer) = draw.patch_index_buffer {
+                out.insert(buffer);
+            }
+            if draw.tessellation_factor_buffer != lampas_core::ObjectId::NONE {
+                out.insert(draw.tessellation_factor_buffer);
+            }
+        }
+        md::Command::DrawIndexedPatches(draw) => {
+            if let Some(buffer) = draw.patch_index_buffer {
+                out.insert(buffer);
+            }
+            if draw.control_point_index_buffer != lampas_core::ObjectId::NONE {
+                out.insert(draw.control_point_index_buffer);
+            }
+            if draw.tessellation_factor_buffer != lampas_core::ObjectId::NONE {
+                out.insert(draw.tessellation_factor_buffer);
             }
         }
         md::Command::CopyBufferToBuffer {
@@ -5457,7 +5500,212 @@ unsafe extern "C-unwind" fn replacement_end_encoding(this: *mut AnyObject, sel: 
     unsafe { call(this, sel) };
     state::observe(|capturer| {
         if let Some(owner) = capturer.encoder_owner.remove(&(this as usize)) {
+            capturer
+                .encoder_tessellation_factor
+                .remove(&(this as usize));
             push_encoder_command(capturer, owner, md::Command::EndEncoding);
         }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_tessellation_factor_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    offset: usize,
+    instance_stride: usize,
+) {
+    let call = original!(
+        "setTessellationFactorBuffer:offset:instanceStride:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize)
+    );
+    unsafe { call(this, sel, buffer, offset, instance_stride) };
+    with_encoder(this, |capturer, _owner| {
+        let resource = resource_option(
+            capturer,
+            buffer,
+            ObjectKind::Buffer,
+            "tessellation factor buffer",
+        );
+        capturer.encoder_tessellation_factor.insert(
+            this as usize,
+            (resource, offset as u64, instance_stride as u64),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_tessellation_factor_scale(
+    this: *mut AnyObject,
+    sel: Sel,
+    scale: f32,
+) {
+    let call = original!(
+        "setTessellationFactorScale:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32)
+    );
+    unsafe { call(this, sel, scale) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetTessellationFactorScale(scale),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_patches(
+    this: *mut AnyObject,
+    sel: Sel,
+    control_points: usize,
+    patch_start: usize,
+    patch_count: usize,
+    patch_index_buffer: *mut AnyObject,
+    patch_index_buffer_offset: usize,
+    instance_count: usize,
+    base_instance: usize,
+) {
+    let call = original!(
+        "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            control_points,
+            patch_start,
+            patch_count,
+            patch_index_buffer,
+            patch_index_buffer_offset,
+            instance_count,
+            base_instance,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let patch_buffer = resource_option(
+            capturer,
+            patch_index_buffer,
+            ObjectKind::Buffer,
+            "patch index buffer",
+        );
+        let (factor_buffer, factor_offset, factor_stride) = capturer
+            .encoder_tessellation_factor
+            .get(&(this as usize))
+            .copied()
+            .unwrap_or((None, 0, 0));
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawPatches(md::PatchDrawArguments {
+                control_points: control_points as u32,
+                patch_start: patch_start as u32,
+                patch_count: patch_count as u32,
+                patch_index_buffer: patch_buffer,
+                patch_index_buffer_offset: patch_index_buffer_offset as u64,
+                instance_count: instance_count as u32,
+                base_instance: base_instance as u32,
+                tessellation_factor_buffer: factor_buffer.unwrap_or(lampas_core::ObjectId::NONE),
+                tessellation_factor_buffer_offset: factor_offset,
+                tessellation_factor_buffer_instance_stride: factor_stride,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_draw_indexed_patches(
+    this: *mut AnyObject,
+    sel: Sel,
+    control_points: usize,
+    patch_start: usize,
+    patch_count: usize,
+    patch_index_buffer: *mut AnyObject,
+    patch_index_buffer_offset: usize,
+    control_point_index_buffer: *mut AnyObject,
+    control_point_index_buffer_offset: usize,
+    instance_count: usize,
+    base_instance: usize,
+) {
+    let call = original!(
+        "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            usize,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            control_points,
+            patch_start,
+            patch_count,
+            patch_index_buffer,
+            patch_index_buffer_offset,
+            control_point_index_buffer,
+            control_point_index_buffer_offset,
+            instance_count,
+            base_instance,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let patch_buffer = resource_option(
+            capturer,
+            patch_index_buffer,
+            ObjectKind::Buffer,
+            "patch index buffer",
+        );
+        let control_buffer = resource_option(
+            capturer,
+            control_point_index_buffer,
+            ObjectKind::Buffer,
+            "control point index buffer",
+        )
+        .unwrap_or(lampas_core::ObjectId::NONE);
+        let (factor_buffer, factor_offset, factor_stride) = capturer
+            .encoder_tessellation_factor
+            .get(&(this as usize))
+            .copied()
+            .unwrap_or((None, 0, 0));
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DrawIndexedPatches(md::IndexedPatchDrawArguments {
+                control_points: control_points as u32,
+                patch_start: patch_start as u32,
+                patch_count: patch_count as u32,
+                patch_index_buffer: patch_buffer,
+                patch_index_buffer_offset: patch_index_buffer_offset as u64,
+                control_point_index_buffer: control_buffer,
+                control_point_index_buffer_offset: control_point_index_buffer_offset as u64,
+                instance_count: instance_count as u32,
+                base_instance: base_instance as u32,
+                tessellation_factor_buffer: factor_buffer.unwrap_or(lampas_core::ObjectId::NONE),
+                tessellation_factor_buffer_offset: factor_offset,
+                tessellation_factor_buffer_instance_stride: factor_stride,
+            }),
+        );
     });
 }

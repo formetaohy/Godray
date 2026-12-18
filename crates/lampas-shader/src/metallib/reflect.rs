@@ -173,6 +173,7 @@ impl<'a> TypeBuilder<'a> {
                         name: member.text("name").unwrap_or_default().to_owned(),
                         offset,
                         ty,
+                        origin: crate::layout::LayoutOrigin::Declared,
                     });
                 }
                 let size = node
@@ -288,7 +289,12 @@ fn struct_type_info_layout(
         } else {
             ty
         };
-        members.push(LayoutMember { name, offset, ty });
+        members.push(LayoutMember {
+            name,
+            offset,
+            ty,
+            origin: crate::layout::LayoutOrigin::Declared,
+        });
     }
     let size = members
         .iter()

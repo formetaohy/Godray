@@ -657,13 +657,37 @@ pub fn export_mesh_geometry(
     stride: u32,
     slots: &[lampas_shader::vsout::VertexSlot],
 ) -> Result<ExportMesh, Error> {
+    export_mesh_rows(
+        stride,
+        slots,
+        &geometry.vertices,
+        geometry.primitives.clone(),
+    )
+}
+
+pub fn export_mesh_rows(
+    stride: u32,
+    slots: &[lampas_shader::vsout::VertexSlot],
+    rows: &[Vec<Vec<f64>>],
+    primitive: Vec<Primitive>,
+) -> Result<ExportMesh, Error> {
     let vertex_output = lampas_shader::vsout::VertexOutput {
         stride,
         slot: slots.to_vec(),
         spec_id: 0,
     };
-    let position_index =
-        crate::vsgeom::position_column(&vertex_output).ok_or(Error::MissingPosition)?;
+    let position_index = crate::vsgeom::position_column(&vertex_output)
+        .or_else(|| {
+            slots.iter().position(|slot| {
+                slot.leaf.first().is_some_and(|leaf| {
+                    matches!(
+                        leaf.kind,
+                        LeafKind::Vector { count, .. } if count >= 3
+                    )
+                })
+            })
+        })
+        .ok_or(Error::MissingPosition)?;
     let normal_index = slots
         .iter()
         .position(|slot| slot.name.to_lowercase().contains("normal"));
@@ -674,7 +698,7 @@ pub fn export_mesh_geometry(
     let mut position = Vec::new();
     let mut normal = Vec::new();
     let mut uv = Vec::new();
-    for row in &geometry.vertices {
+    for row in rows {
         let channel = |column: usize, component: usize| -> f64 {
             row.get(column)
                 .and_then(|leaf| leaf.get(component))
@@ -703,6 +727,80 @@ pub fn export_mesh_geometry(
         position,
         normal,
         uv,
-        primitive: geometry.primitives.clone(),
+        primitive,
     })
+}
+
+fn record_rows(values: &[[f64; 4]]) -> Vec<Vec<f64>> {
+    values.iter().map(|value| value.to_vec()).collect()
+}
+
+pub fn metal_post_tess_mesh(
+    output: &lampas_shader::msltess::TessOutput,
+    records: &[lampas_shader::msltess::TessRecord],
+) -> Result<ExportMesh, Error> {
+    let mut ordered: Vec<&lampas_shader::msltess::TessRecord> = records.iter().collect();
+    ordered.sort_by(|left, right| {
+        left.patch
+            .cmp(&right.patch)
+            .then_with(|| left.tesscoord[1].total_cmp(&right.tesscoord[1]))
+            .then_with(|| left.tesscoord[0].total_cmp(&right.tesscoord[0]))
+            .then_with(|| left.tesscoord[2].total_cmp(&right.tesscoord[2]))
+            .then_with(|| left.ordinal.cmp(&right.ordinal))
+    });
+    let rows: Vec<Vec<Vec<f64>>> = ordered
+        .iter()
+        .map(|record| record_rows(&record.values))
+        .collect();
+    let primitive = (0..rows.len() as u32)
+        .map(|vertex| Primitive {
+            kind: PrimitiveKind::Point,
+            vertex: vec![vertex],
+        })
+        .collect();
+    export_mesh_rows(output.stride, &output.slot, &rows, primitive)
+}
+
+pub fn metal_cage_mesh(
+    output: &lampas_shader::msltess::TessOutput,
+    cage: &lampas_shader::msltess::TessCageOutput,
+    records: &[lampas_shader::msltess::TessCageRecord],
+) -> Result<ExportMesh, Error> {
+    let mut ordered: Vec<&lampas_shader::msltess::TessCageRecord> = records.iter().collect();
+    ordered.sort_by_key(|record| record.patch);
+    let mut rows = Vec::new();
+    let mut primitive = Vec::new();
+    let control_points = cage.control_points;
+    for record in ordered {
+        if record.points.len() != control_points as usize {
+            return Err(Error::Truncated {
+                vertex: rows.len() as u64,
+            });
+        }
+        let base = rows.len() as u32;
+        for point in &record.points {
+            rows.push(record_rows(point));
+        }
+        let edges: &[(u32, u32)] = if output.tesscoord_components == 2 && control_points == 4 {
+            &[(0, 1), (1, 3), (3, 2), (2, 0)]
+        } else {
+            &[]
+        };
+        if !edges.is_empty() {
+            for (left, right) in edges {
+                primitive.push(Primitive {
+                    kind: PrimitiveKind::Line,
+                    vertex: vec![base + left, base + right],
+                });
+            }
+        } else if control_points >= 2 {
+            for corner in 0..control_points {
+                primitive.push(Primitive {
+                    kind: PrimitiveKind::Line,
+                    vertex: vec![base + corner, base + (corner + 1) % control_points],
+                });
+            }
+        }
+    }
+    export_mesh_rows(cage.control_point_stride, &cage.slot, &rows, primitive)
 }

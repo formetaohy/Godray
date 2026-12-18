@@ -203,6 +203,19 @@ impl VertexDescriptorDesc {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TessellationDesc {
+    pub patch_type: u32,
+    pub patch_control_point_count: Option<u32>,
+    pub partition_mode: u32,
+    pub max_factor: u32,
+    pub factor_scale_enabled: bool,
+    pub factor_format: u32,
+    pub control_point_index_type: u32,
+    pub factor_step_function: u32,
+    pub output_winding_order: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VertexPipelineDesc {
     pub vertex_function: ObjectId,
     pub fragment_function: Option<ObjectId>,
@@ -215,6 +228,7 @@ pub struct VertexPipelineDesc {
     pub rasterization_enabled: bool,
     pub input_primitive_topology: u32,
     pub support_indirect_command_buffers: bool,
+    pub tessellation: Option<TessellationDesc>,
 }
 
 impl VertexPipelineDesc {
@@ -236,6 +250,21 @@ impl VertexPipelineDesc {
         writer.bool(self.rasterization_enabled);
         writer.u32(self.input_primitive_topology);
         writer.bool(self.support_indirect_command_buffers);
+        match &self.tessellation {
+            Some(tessellation) => {
+                writer.bool(true);
+                writer.u32(tessellation.patch_type);
+                put_option_u32(writer, tessellation.patch_control_point_count);
+                writer.u32(tessellation.partition_mode);
+                writer.u32(tessellation.max_factor);
+                writer.bool(tessellation.factor_scale_enabled);
+                writer.u32(tessellation.factor_format);
+                writer.u32(tessellation.control_point_index_type);
+                writer.u32(tessellation.factor_step_function);
+                writer.u32(tessellation.output_winding_order);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -248,18 +277,41 @@ impl VertexPipelineDesc {
             None
         };
         let color_attachments = decode_color_attachments(reader)?;
+        let depth_attachment_format = get_option_u32(reader)?;
+        let stencil_attachment_format = get_option_u32(reader)?;
+        let sample_count = reader.u32()?;
+        let alpha_to_coverage_enabled = reader.bool()?;
+        let rasterization_enabled = reader.bool()?;
+        let input_primitive_topology = reader.u32()?;
+        let support_indirect_command_buffers = reader.bool()?;
+        let tessellation = if reader.bool()? {
+            Some(TessellationDesc {
+                patch_type: reader.u32()?,
+                patch_control_point_count: get_option_u32(reader)?,
+                partition_mode: reader.u32()?,
+                max_factor: reader.u32()?,
+                factor_scale_enabled: reader.bool()?,
+                factor_format: reader.u32()?,
+                control_point_index_type: reader.u32()?,
+                factor_step_function: reader.u32()?,
+                output_winding_order: reader.u32()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             vertex_function,
             fragment_function,
             vertex_descriptor,
             color_attachments,
-            depth_attachment_format: get_option_u32(reader)?,
-            stencil_attachment_format: get_option_u32(reader)?,
-            sample_count: reader.u32()?,
-            alpha_to_coverage_enabled: reader.bool()?,
-            rasterization_enabled: reader.bool()?,
-            input_primitive_topology: reader.u32()?,
-            support_indirect_command_buffers: reader.bool()?,
+            depth_attachment_format,
+            stencil_attachment_format,
+            sample_count,
+            alpha_to_coverage_enabled,
+            rasterization_enabled,
+            input_primitive_topology,
+            support_indirect_command_buffers,
+            tessellation,
         })
     }
 }

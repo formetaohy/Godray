@@ -2058,6 +2058,7 @@ pub(crate) fn msl_struct_layout(
             name: field.name.clone(),
             offset,
             ty,
+            origin: crate::layout::LayoutOrigin::Declared,
         });
     }
     visiting.remove(name);

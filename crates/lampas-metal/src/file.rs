@@ -784,6 +784,64 @@ impl Capture {
                     }
                 }
             }
+            md::Command::DrawPatches(draw) => {
+                if let Some(buffer) = draw.patch_index_buffer {
+                    let length = self.buffer_length(buffer)?;
+                    if draw.patch_index_buffer_offset > length {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} draws patches from buffer {} at offset {} beyond its {length}-byte length",
+                            buffer.raw(),
+                            draw.patch_index_buffer_offset
+                        )));
+                    }
+                }
+                if draw.tessellation_factor_buffer == ObjectId::NONE {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} draws patches without a tessellation factor buffer"
+                    )));
+                }
+                let length = self.buffer_length(draw.tessellation_factor_buffer)?;
+                if draw.tessellation_factor_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} draws patches with factor buffer {} at offset {} beyond its {length}-byte length",
+                        draw.tessellation_factor_buffer.raw(),
+                        draw.tessellation_factor_buffer_offset
+                    )));
+                }
+            }
+            md::Command::DrawIndexedPatches(draw) => {
+                if let Some(buffer) = draw.patch_index_buffer {
+                    let length = self.buffer_length(buffer)?;
+                    if draw.patch_index_buffer_offset > length {
+                        return Err(Error::Metal(format!(
+                            "metal frame {frame} draws indexed patches from buffer {} at offset {} beyond its {length}-byte length",
+                            buffer.raw(),
+                            draw.patch_index_buffer_offset
+                        )));
+                    }
+                }
+                let length = self.buffer_length(draw.control_point_index_buffer)?;
+                if draw.control_point_index_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} draws indexed patches from control point buffer {} at offset {} beyond its {length}-byte length",
+                        draw.control_point_index_buffer.raw(),
+                        draw.control_point_index_buffer_offset
+                    )));
+                }
+                if draw.tessellation_factor_buffer == ObjectId::NONE {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} draws indexed patches without a tessellation factor buffer"
+                    )));
+                }
+                let length = self.buffer_length(draw.tessellation_factor_buffer)?;
+                if draw.tessellation_factor_buffer_offset > length {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} draws indexed patches with factor buffer {} at offset {} beyond its {length}-byte length",
+                        draw.tessellation_factor_buffer.raw(),
+                        draw.tessellation_factor_buffer_offset
+                    )));
+                }
+            }
             md::Command::CopyBufferToBuffer {
                 source,
                 source_offset,
@@ -1128,6 +1186,7 @@ impl Capture {
             | md::Command::SetCullMode(_)
             | md::Command::SetFrontFacingWinding(_)
             | md::Command::SetTriangleFillMode(_)
+            | md::Command::SetTessellationFactorScale(_)
             | md::Command::DrawPrimitives(_)
             | md::Command::DispatchThreadgroups { .. }
             | md::Command::DispatchThreads { .. }

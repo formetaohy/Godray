@@ -32,7 +32,7 @@ pub use interface::{
     MeshBuiltIn, MeshInterface, OutputVariable, PayloadShape, ScalarKind, ScalarType, SpecOverride,
     StructMember, Topology, TypeShape,
 };
-pub use layout::{LayoutEntry, LayoutMember, LayoutType, LayoutValue};
+pub use layout::{LayoutEntry, LayoutMember, LayoutOrigin, LayoutType, LayoutValue};
 pub use meshout::{
     InstrumentConfig, Instrumented, LeafKind, MeshOutput, OutputLeaf, OutputSlot, TaskOutput,
     instrument,

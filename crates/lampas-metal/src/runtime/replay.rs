@@ -36,11 +36,13 @@ use objc2_metal::{
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
     MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
     MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor,
-    MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureType, MTLTextureUsage, MTLTileRenderPipelineColorAttachmentDescriptorArray,
-    MTLTileRenderPipelineDescriptor, MTLTransformType, MTLTriangleFillMode,
-    MTLVertexAttributeDescriptor, MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor,
-    MTLVertexFormat, MTLVertexStepFunction, MTLViewport, MTLVisibilityResultMode, MTLWinding,
+    MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTessellationControlPointIndexType,
+    MTLTessellationFactorFormat, MTLTessellationFactorStepFunction, MTLTessellationPartitionMode,
+    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
+    MTLTransformType, MTLTriangleFillMode, MTLVertexAttributeDescriptor,
+    MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
+    MTLViewport, MTLVisibilityResultMode, MTLWinding,
 };
 
 use lampas_model::profile::{ProfileCommand, ProfileSample};
@@ -829,6 +831,7 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetCullMode(_)
             | md::Command::SetFrontFacingWinding(_)
             | md::Command::SetTriangleFillMode(_)
+            | md::Command::SetTessellationFactorScale(_)
             | md::Command::SetRenderArgumentTable { .. }
             | md::Command::SetComputeArgumentTable(_)
             | md::Command::SetArgumentTableState { .. }
@@ -1286,6 +1289,29 @@ impl Replay {
         descriptor.setAlphaToCoverageEnabled(pipeline.alpha_to_coverage_enabled);
         descriptor.setRasterizationEnabled(pipeline.rasterization_enabled);
         descriptor.setSupportIndirectCommandBuffers(pipeline.support_indirect_command_buffers);
+        if let Some(tessellation) = &pipeline.tessellation {
+            unsafe {
+                descriptor.setTessellationPartitionMode(MTLTessellationPartitionMode(
+                    tessellation.partition_mode as usize,
+                ));
+                descriptor.setMaxTessellationFactor(tessellation.max_factor as usize);
+                descriptor.setTessellationFactorScaleEnabled(tessellation.factor_scale_enabled);
+                descriptor.setTessellationFactorFormat(MTLTessellationFactorFormat(
+                    tessellation.factor_format as usize,
+                ));
+                descriptor.setTessellationControlPointIndexType(
+                    MTLTessellationControlPointIndexType(
+                        tessellation.control_point_index_type as usize,
+                    ),
+                );
+                descriptor.setTessellationFactorStepFunction(MTLTessellationFactorStepFunction(
+                    tessellation.factor_step_function as usize,
+                ));
+                descriptor.setTessellationOutputWindingOrder(MTLWinding(
+                    tessellation.output_winding_order as usize,
+                ));
+            }
+        }
         Ok(descriptor)
     }
 
@@ -1821,7 +1847,7 @@ impl Replay {
             ));
         }
         unsafe {
-            std::ptr::write_bytes(pointer, 0xFF, length);
+            std::ptr::write_bytes(pointer, 0, length);
         }
         *self.mesh_mirror.borrow_mut() = Some(MeshMirrorState {
             event: plan.event,
@@ -3579,6 +3605,8 @@ impl Replay {
             command,
             md::Command::DrawPrimitives(_)
                 | md::Command::DrawIndexedPrimitives(_)
+                | md::Command::DrawPatches(_)
+                | md::Command::DrawIndexedPatches(_)
                 | md::Command::DrawPrimitivesIndirect { .. }
                 | md::Command::DrawIndexedPrimitivesIndirect { .. }
                 | md::Command::DrawMeshThreadgroups { .. }
@@ -3892,6 +3920,9 @@ impl Replay {
             (ReplayEncoder::Render(encoder), md::Command::SetTriangleFillMode(mode)) => {
                 encoder.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
             }
+            (ReplayEncoder::Render(encoder), md::Command::SetTessellationFactorScale(scale)) => {
+                encoder.setTessellationFactorScale(*scale);
+            }
             (
                 ReplayEncoder::Render(encoder),
                 md::Command::SetDepthBias {
@@ -4037,6 +4068,65 @@ impl Replay {
                                 draw.base_vertex as isize,
                                 draw.base_instance as usize,
                             );
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::DrawPatches(draw)) => {
+                if draw.tessellation_factor_buffer == ObjectId::NONE {
+                    return Err(metal(
+                        "Metal replay patch draw has no tessellation factor buffer",
+                    ));
+                }
+                let patch_index_buffer = match draw.patch_index_buffer {
+                    Some(id) => Some(self.buffer(id)?),
+                    None => None,
+                };
+                let factor_buffer = self.buffer(draw.tessellation_factor_buffer)?;
+                unsafe {
+                    encoder.setTessellationFactorBuffer_offset_instanceStride(
+                        Some(factor_buffer),
+                        draw.tessellation_factor_buffer_offset as usize,
+                        draw.tessellation_factor_buffer_instance_stride as usize,
+                    );
+                    encoder.drawPatches_patchStart_patchCount_patchIndexBuffer_patchIndexBufferOffset_instanceCount_baseInstance(
+                        draw.control_points as usize,
+                        draw.patch_start as usize,
+                        draw.patch_count as usize,
+                        patch_index_buffer,
+                        draw.patch_index_buffer_offset as usize,
+                        draw.instance_count as usize,
+                        draw.base_instance as usize,
+                    );
+                }
+            }
+            (ReplayEncoder::Render(encoder), md::Command::DrawIndexedPatches(draw)) => {
+                if draw.tessellation_factor_buffer == ObjectId::NONE {
+                    return Err(metal(
+                        "Metal replay indexed patch draw has no tessellation factor buffer",
+                    ));
+                }
+                let patch_index_buffer = match draw.patch_index_buffer {
+                    Some(id) => Some(self.buffer(id)?),
+                    None => None,
+                };
+                let control_point_index_buffer = self.buffer(draw.control_point_index_buffer)?;
+                let factor_buffer = self.buffer(draw.tessellation_factor_buffer)?;
+                unsafe {
+                    encoder.setTessellationFactorBuffer_offset_instanceStride(
+                        Some(factor_buffer),
+                        draw.tessellation_factor_buffer_offset as usize,
+                        draw.tessellation_factor_buffer_instance_stride as usize,
+                    );
+                    encoder.drawIndexedPatches_patchStart_patchCount_patchIndexBuffer_patchIndexBufferOffset_controlPointIndexBuffer_controlPointIndexBufferOffset_instanceCount_baseInstance(
+                        draw.control_points as usize,
+                        draw.patch_start as usize,
+                        draw.patch_count as usize,
+                        patch_index_buffer,
+                        draw.patch_index_buffer_offset as usize,
+                        control_point_index_buffer,
+                        draw.control_point_index_buffer_offset as usize,
+                        draw.instance_count as usize,
+                        draw.base_instance as usize,
+                    );
                 }
             }
             (

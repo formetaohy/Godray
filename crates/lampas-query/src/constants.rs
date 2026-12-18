@@ -88,7 +88,7 @@ pub fn constants_text(constants: &Constants) -> String {
         if let LayoutType::Struct { members, .. } = layout {
             for member in members {
                 let value = member.ty.decode_at(bytes, member.offset).render();
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     "value stage={} kind={} path={} offset={} type={} value={}",
                     quote(&binding.stage),
@@ -98,6 +98,10 @@ pub fn constants_text(constants: &Constants) -> String {
                     quote(&member.ty.type_name()),
                     value
                 );
+                if member.origin.is_inferred() {
+                    out.push_str(" inferred=1");
+                }
+                out.push('\n');
             }
         } else {
             let value = layout.decode(bytes).render();

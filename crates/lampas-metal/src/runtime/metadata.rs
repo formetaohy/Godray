@@ -23,7 +23,7 @@ use objc2_metal::{
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLDepthStencilDescriptor,
-    MTLDevice, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+    MTLDevice, MTLFunction, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
     MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
@@ -1616,6 +1616,17 @@ pub fn render_pipeline_desc(
     let color_attachments = color_attachments_desc(&descriptor.colorAttachments());
     let depth_pixel_format = descriptor.depthAttachmentPixelFormat().0 as u32;
     let stencil_pixel_format = descriptor.stencilAttachmentPixelFormat().0 as u32;
+    let tessellation = (vertex.patchType().0 != 0).then(|| md::TessellationDesc {
+        patch_type: vertex.patchType().0 as u32,
+        patch_control_point_count: u32::try_from(vertex.patchControlPointCount()).ok(),
+        partition_mode: descriptor.tessellationPartitionMode().0 as u32,
+        max_factor: descriptor.maxTessellationFactor() as u32,
+        factor_scale_enabled: descriptor.isTessellationFactorScaleEnabled(),
+        factor_format: descriptor.tessellationFactorFormat().0 as u32,
+        control_point_index_type: descriptor.tessellationControlPointIndexType().0 as u32,
+        factor_step_function: descriptor.tessellationFactorStepFunction().0 as u32,
+        output_winding_order: descriptor.tessellationOutputWindingOrder().0 as u32,
+    });
     Ok(md::RenderPipelineDesc::Vertex(md::VertexPipelineDesc {
         vertex_function,
         fragment_function,
@@ -1628,6 +1639,7 @@ pub fn render_pipeline_desc(
         rasterization_enabled: descriptor.isRasterizationEnabled(),
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
+        tessellation,
     }))
 }
 
@@ -2064,6 +2076,7 @@ pub fn mtl4_render_pipeline_desc(
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers()
             == MTL4IndirectCommandBufferSupportState::Enabled,
+        tessellation: None,
     }))
 }
 

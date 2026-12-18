@@ -141,6 +141,8 @@ fn is_draw_or_dispatch(command: &md::Command) -> bool {
         command,
         md::Command::DrawPrimitives(_)
             | md::Command::DrawIndexedPrimitives(_)
+            | md::Command::DrawPatches(_)
+            | md::Command::DrawIndexedPatches(_)
             | md::Command::DrawPrimitivesIndirect { .. }
             | md::Command::DrawIndexedPrimitivesIndirect { .. }
             | md::Command::DrawMeshThreadgroups { .. }

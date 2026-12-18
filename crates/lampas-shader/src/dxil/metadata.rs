@@ -1,7 +1,7 @@
 use crate::dxil::module::{IrType, MdOperand, Module};
 use crate::error::Result;
 use crate::interface::{ScalarKind, ScalarType};
-use crate::layout::{LayoutMember, LayoutType};
+use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
 
 const MAX_RECURSION: u32 = 32;
 
@@ -767,9 +767,30 @@ impl LayoutCtx<'_> {
                     LayoutType::Struct { size, .. } => align16(*size),
                     _ => align16(footprint(&inner).max(1)),
                 };
+                let length = u32::try_from(count).ok();
+                if annotation.is_none()
+                    && stride == 16
+                    && let LayoutType::Vector {
+                        scalar,
+                        count: rows,
+                    } = &inner
+                    && scalar.kind == ScalarKind::Float
+                    && scalar.width == 32
+                    && (2..=4).contains(rows)
+                    && let Some(columns) = length
+                    && (2..=4).contains(&columns)
+                {
+                    return Some(LayoutType::Matrix {
+                        scalar: *scalar,
+                        rows: *rows,
+                        columns,
+                        stride: 16,
+                        row_major: false,
+                    });
+                }
                 Some(LayoutType::Array {
                     stride,
-                    length: u32::try_from(count).ok(),
+                    length,
                     element: Box::new(inner),
                 })
             }
@@ -789,12 +810,18 @@ impl LayoutCtx<'_> {
                         place_member(cursor, &child)
                     };
                     cursor = cursor.max(offset.saturating_add(footprint(&child)));
+                    let declared_name = field
+                        .and_then(|f| f.name.clone())
+                        .filter(|name| !name.is_empty());
+                    let (name, origin) = match declared_name {
+                        Some(name) => (name, LayoutOrigin::Declared),
+                        None => (format!("member{index}"), LayoutOrigin::Inferred),
+                    };
                     members.push(LayoutMember {
-                        name: field
-                            .and_then(|f| f.name.clone())
-                            .unwrap_or_else(|| format!("member{index}")),
+                        name,
                         offset,
                         ty: child,
+                        origin,
                     });
                 }
                 Some(LayoutType::Struct {
@@ -842,6 +869,7 @@ pub fn cbuffer_layout(
             name: resource.name.clone(),
             offset: 0,
             ty: inner,
+            origin: LayoutOrigin::Declared,
         }],
         size: resource.size,
     })

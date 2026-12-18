@@ -1188,7 +1188,12 @@ impl<'a> LayoutBuilder<'a> {
                         .get(&(type_id, member_index))
                         .cloned()
                         .unwrap_or_else(|| format!("member{member_index}"));
-                    layout_members.push(LayoutMember { name, offset, ty });
+                    layout_members.push(LayoutMember {
+                        name,
+                        offset,
+                        ty,
+                        origin: crate::layout::LayoutOrigin::Declared,
+                    });
                 }
                 let size = if layout_members.is_empty() {
                     0

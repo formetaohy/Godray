@@ -155,6 +155,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                tessellation: None,
             }),
         },
         md::Record::Sampler {
@@ -549,6 +550,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                tessellation: None,
             }),
         },
         md::Record::FrameBegin(1),

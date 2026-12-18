@@ -150,6 +150,24 @@ fn direct_draw_parameters(command: &md::Command) -> Option<DrawParameters> {
             draw.base_vertex,
             draw.base_instance,
         )),
+        md::Command::DrawPatches(draw) => Some(DrawParameters::direct(
+            draw.patch_count.saturating_mul(draw.control_points),
+            0,
+            draw.instance_count,
+            draw.patch_start.saturating_mul(draw.control_points),
+            0,
+            0,
+            draw.base_instance,
+        )),
+        md::Command::DrawIndexedPatches(draw) => Some(DrawParameters::direct(
+            0,
+            draw.patch_count.saturating_mul(draw.control_points),
+            draw.instance_count,
+            0,
+            draw.patch_start.saturating_mul(draw.control_points),
+            0,
+            draw.base_instance,
+        )),
         _ => None,
     }
 }
@@ -158,6 +176,8 @@ fn event_kind(command: &md::Command) -> EventKind {
     match command {
         md::Command::DrawPrimitives(_)
         | md::Command::DrawIndexedPrimitives(_)
+        | md::Command::DrawPatches(_)
+        | md::Command::DrawIndexedPatches(_)
         | md::Command::DrawMeshThreadgroups { .. }
         | md::Command::DrawMeshThreads { .. }
         | md::Command::DrawMeshThreadgroupsIndirect { .. } => EventKind::Draw,
@@ -422,6 +442,23 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
         md::Command::DrawIndexedPrimitives(draw) => {
             if let Some(buffer) = draw.index_buffer {
                 push_access(&mut out, buffer, Access::Read);
+            }
+        }
+        md::Command::DrawPatches(draw) => {
+            if let Some(buffer) = draw.patch_index_buffer {
+                push_access(&mut out, buffer, Access::Read);
+            }
+            if draw.tessellation_factor_buffer != ObjectId::NONE {
+                push_access(&mut out, draw.tessellation_factor_buffer, Access::Read);
+            }
+        }
+        md::Command::DrawIndexedPatches(draw) => {
+            if let Some(buffer) = draw.patch_index_buffer {
+                push_access(&mut out, buffer, Access::Read);
+            }
+            push_access(&mut out, draw.control_point_index_buffer, Access::Read);
+            if draw.tessellation_factor_buffer != ObjectId::NONE {
+                push_access(&mut out, draw.tessellation_factor_buffer, Access::Read);
             }
         }
         md::Command::CopyBufferToBuffer {
@@ -927,6 +964,7 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     report.topology = match command {
         md::Command::DrawPrimitives(draw) => Some(draw.primitive_type),
         md::Command::DrawIndexedPrimitives(draw) => Some(draw.primitive_type),
+        md::Command::DrawPatches(_) | md::Command::DrawIndexedPatches(_) => None,
         md::Command::DrawPrimitivesIndirect { primitive_type, .. }
         | md::Command::DrawIndexedPrimitivesIndirect { primitive_type, .. } => {
             Some(*primitive_type)
@@ -950,6 +988,22 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             resource,
             offset: draw.index_buffer_offset,
             format: draw.index_type,
+        }),
+        md::Command::DrawIndexedPatches(draw) => Some(IndexStream {
+            resource: draw.control_point_index_buffer,
+            offset: draw.control_point_index_buffer_offset,
+            format: state
+                .render_pipeline
+                .and_then(|id| capture.render_pipelines.get(&id))
+                .and_then(|pipeline| match pipeline {
+                    md::RenderPipelineDesc::Vertex(pipeline) => {
+                        pipeline.tessellation.as_ref().map(|tessellation| {
+                            tessellation.control_point_index_type.saturating_sub(1)
+                        })
+                    }
+                    md::RenderPipelineDesc::Mesh(_) | md::RenderPipelineDesc::Tile(_) => None,
+                })
+                .unwrap_or(0),
         }),
         md::Command::DrawIndexedPrimitivesIndirect {
             index_type,
@@ -1268,102 +1322,75 @@ fn tessellation_event(capture: &Capture, frame: u32, event: u32) -> bool {
     };
     let commands: Vec<&lampas_model::metal::Command> = frame_entry.commands.iter().collect();
     let index = usize::try_from(event.max(1) - 1).ok().unwrap_or(usize::MAX);
-    let mut pipeline = None;
-    for command in &commands[..index.min(commands.len())] {
-        match command {
-            lampas_model::metal::Command::BeginRenderPass(_) => {
-                pipeline = None;
-            }
-            lampas_model::metal::Command::SetRenderPipelineState(value) => {
-                pipeline = *value;
-            }
-            _ => {}
-        }
-    }
-    let Some(pipeline) = pipeline else {
-        return false;
-    };
-    capture
-        .render_pipelines
-        .get(&pipeline)
-        .is_some_and(|description| match description {
-            lampas_model::metal::RenderPipelineDesc::Vertex(vertex) => {
-                vertex.input_primitive_topology != 0
-            }
-            _ => false,
-        })
+    matches!(
+        commands.get(index),
+        Some(lampas_model::metal::Command::DrawPatches(_))
+            | Some(lampas_model::metal::Command::DrawIndexedPatches(_))
+    )
 }
 
 fn export_tess_obj_text(
     capture: &Capture,
     frame: u32,
     event: u32,
+    instance: u32,
     out: &std::path::Path,
     force: bool,
+    cage: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
     let extraction = lampas_metal::tess_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("tessellation capture: {error}")))?;
-    let records = lampas_shader::msltess::decode_tess_records(
-        &extraction.plan.instrumented.output,
-        &extraction.bytes,
-    );
-    if records.is_empty() {
-        return Err(metal_error(format!(
-            "Metal tessellation capture of event {event} produced no vertex records"
-        )));
-    }
-    let position_index = extraction
-        .plan
-        .instrumented
-        .output
-        .slot
-        .iter()
-        .position(|slot| {
-            slot.built_in == Some(lampas_shader::interface::MeshBuiltIn::Position)
-                || slot.name.to_lowercase().contains("position")
-        })
-        .ok_or_else(|| {
-            metal_error("the post-tessellation vertex shader exposes no position output to export")
-        })?;
-    let barycentric = extraction.plan.instrumented.output.tesscoord_components == 3;
-    let mut seen: std::collections::BTreeMap<(u32, i64, i64, i64), u32> =
-        std::collections::BTreeMap::new();
-    let mut position = Vec::new();
-    for record in &records {
-        let quantize = |value: f32| -> i64 { (f64::from(value) * 65536.0).round() as i64 };
-        let key = (
-            record.patch,
-            quantize(record.tesscoord[0]),
-            quantize(record.tesscoord[1]),
-            quantize(if barycentric {
-                record.tesscoord[2]
-            } else {
-                0.0
-            }),
-        );
-        if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(key) {
-            entry.insert(position.len() as u32);
-            let values = record.values[position_index];
-            position.push([values[0], values[1], values[2]]);
+    let output = &extraction.plan.instrumented.output;
+    let record_count;
+    let export = if cage {
+        if instance != 0 {
+            return Err(metal_error(
+                "Metal tessellation control cage export captures only instance 0",
+            ));
         }
-    }
-    let export = lampas_frame::vsgeom::ExportMesh {
-        position,
-        normal: Vec::new(),
-        uv: Vec::new(),
-        primitive: Vec::new(),
+        let cage_output = output.cage.as_ref().ok_or_else(|| {
+            metal_error(
+                "the post-tessellation vertex shader exposes no patch control point data to export",
+            )
+        })?;
+        let records = lampas_shader::msltess::decode_tess_cage_records(output, &extraction.bytes);
+        if records.is_empty() {
+            return Err(metal_error(format!(
+                "Metal tessellation capture of event {event} produced no control point records"
+            )));
+        }
+        record_count = records.len();
+        lampas_frame::tessgeom::metal_cage_mesh(output, cage_output, &records)
+            .map_err(|error| metal_error(format!("control cage export: {error}")))?
+    } else {
+        let absolute_instance = extraction.plan.base_instance.saturating_add(instance);
+        let records: Vec<lampas_shader::msltess::TessRecord> =
+            lampas_shader::msltess::decode_tess_records(output, &extraction.bytes)
+                .into_iter()
+                .filter(|record| record.instance == absolute_instance)
+                .collect();
+        if records.is_empty() {
+            return Err(metal_error(format!(
+                "Metal tessellation capture of event {event} produced no vertex records for instance {instance}"
+            )));
+        }
+        record_count = records.len();
+        lampas_frame::tessgeom::metal_post_tess_mesh(output, &records)
+            .map_err(|error| metal_error(format!("tessellation export: {error}")))?
     };
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
     let mut text = String::new();
+    let mode = if cage { " cage" } else { "" };
     let _ = writeln!(
         text,
-        "wrote {} {} obj vertices={} records={}",
+        "wrote {} {} obj{mode} vertices={} primitives={} records={}",
         out.display(),
         crate::adapter::format::bytes(text_obj.len() as u64),
         export.position.len(),
-        records.len()
+        export.primitive.len(),
+        record_count
     );
     Ok(text)
 }
@@ -1375,15 +1402,21 @@ fn export_obj_text(
     instance: u32,
     out: &std::path::Path,
     force: bool,
+    cage: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
+    if tessellation_event(capture, frame, event) {
+        return export_tess_obj_text(capture, frame, event, instance, out, force, cage);
+    }
+    if cage {
+        return Err(metal_error(
+            "control cage export requires a tessellation patch draw",
+        ));
+    }
     if meshstage_event(capture, frame, event) {
         return crate::adapter::metal::meshgeom::meshstage_export_text(
             capture, frame, event, out, force,
         );
-    }
-    if tessellation_event(capture, frame, event) {
-        return export_tess_obj_text(capture, frame, event, out, force);
     }
     let extraction = lampas_metal::mesh_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("mesh capture: {error}")))?;
@@ -1442,10 +1475,46 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    cage: bool,
     force: bool,
 ) -> Result<String, Error> {
+    if cage && out.is_none() {
+        return Err(metal_error(
+            "control cage inspection requires --out; pass an OBJ export destination",
+        ));
+    }
     if let Some(out) = out {
-        return export_obj_text(capture, frame, event, instance, out, force);
+        return export_obj_text(capture, frame, event, instance, out, force, cage);
+    }
+    if tessellation_event(capture, frame, event) {
+        use std::fmt::Write as _;
+        let extraction = lampas_metal::tess_capture(capture, frame, event)
+            .map_err(|error| metal_error(format!("tessellation capture: {error}")))?;
+        let output = &extraction.plan.instrumented.output;
+        let records = lampas_shader::msltess::decode_tess_records(output, &extraction.bytes);
+        let patches: std::collections::BTreeSet<u32> =
+            records.iter().map(|record| record.patch).collect();
+        let vertex_output = lampas_shader::vsout::VertexOutput {
+            stride: output.stride,
+            slot: output.slot.clone(),
+            spec_id: 0,
+        };
+        let mut text = format!(
+            "event {event} patches={} records={} columns={}\n",
+            patches.len(),
+            records.len(),
+            output.slot.len()
+        );
+        for column in lampas_frame::vsgeom::columns_of(&vertex_output) {
+            let _ = writeln!(
+                text,
+                "column name={} builtin={} components={}",
+                crate::adapter::format::quote(&column.name),
+                column.built_in.unwrap_or_else(|| "-".to_owned()),
+                column.components
+            );
+        }
+        return Ok(text);
     }
     if meshstage_event(capture, frame, event) {
         return crate::adapter::metal::meshgeom::meshstage_meshlets_text(capture, frame, event);

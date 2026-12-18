@@ -1,12 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::binding::BindingKind;
 use crate::error::{Error, Result};
 use crate::interface::{ScalarKind, ScalarType};
-use crate::layout::{LayoutMember, LayoutType};
+use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
 use crate::reflect::ShaderStage;
 
+use super::mnemonics::mnemonic;
+use super::operand::parse_instruction;
 use super::reflect::{ConstantBuffer, Reflection, ResourceBinding};
+use super::trace::has_dest;
 
 const OPCODE_DCL_RESOURCE: u32 = 88;
 const OPCODE_DCL_CONSTANT_BUFFER: u32 = 89;
@@ -22,10 +25,16 @@ const OPCODE_DCL_TESSELLATOR_OUTPUT_PRIMITIVE: u32 = 151;
 const OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT: u32 = 94;
 const OPCODE_DCL_GS_INPUT_PRIMITIVE: u32 = 93;
 
+const OPERAND_TEMP: u32 = 1;
 const OPERAND_CONSTANT_BUFFER: u32 = 8;
 const OPERAND_SAMPLER: u32 = 6;
 const OPERAND_RESOURCE: u32 = 7;
 const OPERAND_UAV: u32 = 30;
+
+const HINT_FLOAT: u8 = 1;
+const HINT_SIGNED: u8 = 2;
+const HINT_UNSIGNED: u8 = 4;
+const HINT_INTEGER: u8 = 8;
 
 fn shader_chunk(code: &[u8]) -> Option<&[u8]> {
     if code.len() < 32 || &code[..4] != b"DXBC" {
@@ -79,18 +88,8 @@ fn sampled_kind(dimension: u32) -> BindingKind {
     }
 }
 
-#[derive(Default)]
-struct ConstantBufferUsage {
-    count: u32,
-    slots: BTreeMap<u32, u8>,
-    dynamic: BTreeMap<u32, u8>,
-}
-
-fn scalar() -> ScalarType {
-    ScalarType {
-        kind: ScalarKind::Float,
-        width: 32,
-    }
+fn is_declaration(opcode: u32) -> bool {
+    matches!(opcode, 88..=106 | 143..=162 | 206)
 }
 
 fn component_letter(component: u32) -> char {
@@ -106,27 +105,123 @@ fn component_name(start: u32, count: u32) -> String {
         .collect::<String>()
 }
 
-fn vector_type(count: u32) -> LayoutType {
-    if count == 1 {
-        LayoutType::Scalar(scalar())
+fn mask_bits(mask: u8) -> impl Iterator<Item = u32> {
+    (0..4u32).filter(move |component| mask & (1 << component) != 0)
+}
+
+fn float_scalar() -> ScalarType {
+    ScalarType {
+        kind: ScalarKind::Float,
+        width: 32,
+    }
+}
+
+fn resolve_hint(bits: u8) -> ScalarType {
+    if bits & HINT_SIGNED != 0 {
+        ScalarType {
+            kind: ScalarKind::SignedInt,
+            width: 32,
+        }
+    } else if bits & HINT_UNSIGNED != 0 {
+        ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32,
+        }
+    } else if bits & HINT_INTEGER != 0 {
+        ScalarType {
+            kind: ScalarKind::SignedInt,
+            width: 32,
+        }
     } else {
-        LayoutType::Vector {
-            scalar: scalar(),
-            count,
+        float_scalar()
+    }
+}
+
+fn source_hint(opcode: u32) -> Option<u8> {
+    Some(match mnemonic(opcode as u16) {
+        "add" | "div" | "dp2" | "dp3" | "dp4" | "eq" | "exp" | "frc" | "ftoi" | "ftou" | "ge"
+        | "log" | "lt" | "mad" | "max" | "min" | "mul" | "ne" | "rcp" | "round_ne" | "round_ni"
+        | "round_pi" | "round_z" | "rsq" | "sqrt" | "sincos" | "deriv_rtx" | "deriv_rty"
+        | "deriv_rtx_coarse" | "deriv_rtx_fine" | "deriv_rty_coarse" | "deriv_rty_fine" => {
+            HINT_FLOAT
+        }
+        "itof" | "itod" | "ilt" | "ige" | "ishr" | "imax" | "imin" | "ineg" | "ibfe"
+        | "firstbit_shi" => HINT_SIGNED,
+        "utof" | "utod" | "dtou" | "ult" | "uge" | "ushr" | "umax" | "umin" | "umul" | "umad"
+        | "countbits" | "ubfe" | "bfi" | "bfrev" | "swapc" | "and" | "or" | "xor" | "not"
+        | "uaddc" | "usubb" => HINT_UNSIGNED,
+        "iadd" | "imul" | "imad" | "ieq" | "ine" | "ishl" | "firstbit_hi" | "firstbit_lo" => {
+            HINT_INTEGER
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConstantRef {
+    register: u32,
+    slot: u32,
+    component: u32,
+}
+
+#[derive(Default)]
+struct SlotUsage {
+    mask: u8,
+    reads: BTreeSet<u8>,
+    hints: [u8; 4],
+}
+
+impl SlotUsage {
+    fn record(&mut self, mask: u8, hint: Option<u8>) {
+        self.mask |= mask;
+        self.reads.insert(mask);
+        if let Some(hint) = hint {
+            for component in mask_bits(mask) {
+                self.hints[component as usize] |= hint;
+            }
         }
     }
 }
 
-fn mask_width(mask: u8) -> u32 {
-    let mut width = 0;
-    let mut seen = false;
-    for component in 0..4u32 {
-        if mask & (1 << component) != 0 {
-            width = width.max(component + 1);
-            seen = true;
+#[derive(Default)]
+struct ConstantBufferUsage {
+    count: u32,
+    slots: BTreeMap<u32, SlotUsage>,
+    dynamic: BTreeMap<u32, SlotUsage>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TempValue {
+    components: [Option<ConstantRef>; 4],
+}
+
+fn vector_type(scalar: ScalarType, count: u32) -> LayoutType {
+    if count == 1 {
+        LayoutType::Scalar(scalar)
+    } else {
+        LayoutType::Vector { scalar, count }
+    }
+}
+
+fn scalar_for_hints(hints: &[u8; 4], mask: u8) -> ScalarType {
+    let mut bits = 0u8;
+    for component in mask_bits(mask) {
+        bits |= hints[component as usize];
+    }
+    resolve_hint(bits)
+}
+
+fn mask_scalar_consistent(hints: &[u8; 4], mask: u8) -> bool {
+    let mut resolved = None;
+    for component in mask_bits(mask) {
+        let scalar = resolve_hint(hints[component as usize]);
+        match resolved {
+            None => resolved = Some(scalar),
+            Some(previous) if previous != scalar => return false,
+            Some(_) => {}
         }
     }
-    if seen { width } else { 0 }
+    true
 }
 
 fn append_static_members(
@@ -134,58 +229,93 @@ fn append_static_members(
     name: &str,
     slot: u32,
     mask: u8,
-    covered: u8,
+    hints: &[u8; 4],
 ) {
-    let mut remaining = mask & !covered;
+    let mut remaining = mask;
+    let mut first = true;
     while remaining != 0 {
         let start = remaining.trailing_zeros();
+        let scalar = resolve_hint(hints[start as usize]);
         let mut count = 0;
-        while start + count < 4 && remaining & (1 << (start + count)) != 0 {
+        while start + count < 4
+            && remaining & (1 << (start + count)) != 0
+            && resolve_hint(hints[(start + count) as usize]) == scalar
+        {
             remaining &= !(1 << (start + count));
             count += 1;
         }
         let offset = slot
             .saturating_mul(16)
             .saturating_add(start.saturating_mul(4));
-        let member_name = if start == 0 {
+        let member_name = if first && start == 0 {
             format!("{name}[{slot}]")
         } else {
             format!("{name}[{slot}].{}", component_name(start, count))
         };
+        first = false;
         members.push(LayoutMember {
             name: member_name,
             offset,
-            ty: vector_type(count),
+            ty: vector_type(scalar, count),
+            origin: LayoutOrigin::Inferred,
         });
+    }
+}
+
+fn element_layout(mask: u8, hints: &[u8; 4]) -> LayoutType {
+    if mask_scalar_consistent(hints, mask) && mask.trailing_zeros() == 0 {
+        let count = mask_bits(mask)
+            .map(|component| component + 1)
+            .max()
+            .unwrap_or(0);
+        return vector_type(scalar_for_hints(hints, mask), count);
+    }
+    let mut members = Vec::new();
+    let mut remaining = mask;
+    while remaining != 0 {
+        let start = remaining.trailing_zeros();
+        let scalar = resolve_hint(hints[start as usize]);
+        let mut count = 0;
+        while start + count < 4
+            && remaining & (1 << (start + count)) != 0
+            && resolve_hint(hints[(start + count) as usize]) == scalar
+        {
+            remaining &= !(1 << (start + count));
+            count += 1;
+        }
+        members.push(LayoutMember {
+            name: component_name(start, count),
+            offset: start * 4,
+            ty: vector_type(scalar, count),
+            origin: LayoutOrigin::Inferred,
+        });
+    }
+    let size = members
+        .iter()
+        .map(|member| member.offset.saturating_add(member.ty.size()))
+        .max()
+        .unwrap_or(0);
+    LayoutType::Struct {
+        name: "element".to_owned(),
+        members,
+        size,
     }
 }
 
 fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
     let mut members = Vec::new();
+    let mut covered: BTreeMap<u32, u8> = BTreeMap::new();
     let mut arrays = Vec::new();
-    for (&base, &mask) in &entry.dynamic {
+    for (&base, usage) in &entry.dynamic {
         if base >= entry.count {
             continue;
         }
-        let element_count = mask_width(mask);
-        if element_count == 0 {
+        let mask = usage.mask;
+        if mask == 0 {
             continue;
         }
         let length = entry.count - base;
-        let element_start = mask.trailing_zeros();
-        let element = if element_start == 0 {
-            vector_type(element_count)
-        } else {
-            LayoutType::Struct {
-                name: "element".to_owned(),
-                members: vec![LayoutMember {
-                    name: component_name(element_start, element_count),
-                    offset: element_start * 4,
-                    ty: vector_type(element_count),
-                }],
-                size: element_start * 4 + element_count * 4,
-            }
-        };
+        let element = element_layout(mask, &usage.hints);
         let array = LayoutType::Array {
             element: Box::new(element),
             length: Some(length),
@@ -195,12 +325,12 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
         arrays.push((base, length, mask, offset, array));
     }
     arrays.sort_by_key(|entry| entry.0);
-    let mut covered: BTreeMap<u32, u8> = BTreeMap::new();
     for (base, length, mask, offset, array) in &arrays {
         members.push(LayoutMember {
             name: format!("{name}[{base}]"),
             offset: *offset,
             ty: array.clone(),
+            origin: LayoutOrigin::Inferred,
         });
         for slot in *base..base.saturating_add(*length) {
             covered
@@ -209,9 +339,84 @@ fn constant_layout(name: &str, entry: &ConstantBufferUsage) -> LayoutType {
                 .or_insert(*mask);
         }
     }
-    for (&slot, &mask) in &entry.slots {
+
+    let mut matrix_slots = BTreeSet::new();
+    let ordered: Vec<(u32, u8, ScalarType)> = entry
+        .slots
+        .iter()
+        .filter_map(|(&slot, usage)| {
+            let covered_mask = covered.get(&slot).copied().unwrap_or(0);
+            if covered_mask != 0 || usage.mask == 0 || usage.reads.len() != 1 {
+                return None;
+            }
+            let read_mask = *usage.reads.iter().next()?;
+            if read_mask != usage.mask {
+                return None;
+            }
+            let components = read_mask.count_ones();
+            if !(2..=4).contains(&components) || read_mask != ((1u8 << components) - 1) {
+                return None;
+            }
+            if !mask_scalar_consistent(&usage.hints, read_mask) {
+                return None;
+            }
+            Some((slot, (read_mask, scalar_for_hints(&usage.hints, read_mask))))
+        })
+        .map(|(slot, (mask, scalar))| (slot, mask, scalar))
+        .collect();
+    let mut cursor = 0usize;
+    while cursor < ordered.len() {
+        let (start_slot, mask, scalar) = ordered[cursor];
+        let rows = mask.count_ones();
+        let mut end = cursor + 1;
+        while end < ordered.len()
+            && ordered[end].0 == ordered[end - 1].0 + 1
+            && ordered[end].1 == mask
+            && ordered[end].2 == scalar
+        {
+            end += 1;
+        }
+        let run = (end - cursor) as u32;
+        let (chunk_columns, matrix_count) = if (2..=4).contains(&run) {
+            (run, 1)
+        } else if run > 4 && rows != 0 && run.is_multiple_of(rows) {
+            (rows, run / rows)
+        } else {
+            (0, 0)
+        };
+        if chunk_columns >= 2 {
+            for index in 0..matrix_count {
+                let slot = start_slot + index * chunk_columns;
+                members.push(LayoutMember {
+                    name: format!("{name}[{slot}]"),
+                    offset: slot.saturating_mul(16),
+                    ty: LayoutType::Matrix {
+                        scalar,
+                        rows,
+                        columns: chunk_columns,
+                        stride: 16,
+                        row_major: false,
+                    },
+                    origin: LayoutOrigin::Inferred,
+                });
+                for inner in 0..chunk_columns {
+                    matrix_slots.insert(slot + inner);
+                }
+            }
+        }
+        cursor = end;
+    }
+
+    for (&slot, usage) in &entry.slots {
+        if matrix_slots.contains(&slot) {
+            continue;
+        }
         let covered_mask = covered.get(&slot).copied().unwrap_or(0);
-        append_static_members(&mut members, name, slot, mask, covered_mask);
+        let mask = usage.mask & !covered_mask;
+        if mask == 0 {
+            continue;
+        }
+        append_static_members(&mut members, name, slot, mask, &usage.hints);
     }
     members.sort_by(|left, right| {
         left.offset
@@ -249,6 +454,7 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
     let five_one = major == 5 && minor >= 1;
     let mut constant_buffers: BTreeMap<(u32, u32), ConstantBufferUsage> = BTreeMap::new();
     let mut bindings: BTreeMap<(u32, u32, String), ResourceBinding> = BTreeMap::new();
+    let mut temps: BTreeMap<u32, TempValue> = BTreeMap::new();
     let mut cursor = 2usize;
     while cursor < tokens.len() {
         let token = tokens[cursor];
@@ -278,138 +484,186 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
         let mut operand_start = cursor + 1;
         if token & 0x8000_0000 != 0 && operand_start < end {
             operand_start += 1;
+            while operand_start < end && tokens[operand_start - 1] & 0x8000_0000 != 0 {
+                operand_start += 1;
+            }
         }
         let operand_start = operand_start.min(end);
         let operands = tokens.get(operand_start..end).unwrap_or(&[]);
-        if let Some(first) = operands.first().copied() {
-            match opcode {
-                OPCODE_DCL_CONSTANT_BUFFER => {
-                    if register_type(first) == OPERAND_CONSTANT_BUFFER
-                        && operand_dimension(first) == 2
-                        && operands.len() >= 3
-                    {
-                        let register = operands[1];
-                        let count = operands[2];
-                        let entry = constant_buffers.entry((0, register)).or_default();
-                        entry.count = entry.count.max(count);
-                        bindings.insert(
-                            (0, register, "cb".to_owned()),
-                            ResourceBinding {
-                                name: format!("cb{register}"),
-                                kind: BindingKind::UniformBuffer,
-                                register,
-                                space: 0,
-                                count: 1,
-                            },
-                        );
+        if is_declaration(opcode) {
+            if let Some(first) = operands.first().copied() {
+                match opcode {
+                    OPCODE_DCL_CONSTANT_BUFFER => {
+                        if register_type(first) == OPERAND_CONSTANT_BUFFER
+                            && operand_dimension(first) == 2
+                            && operands.len() >= 3
+                        {
+                            let register = operands[1];
+                            let count = operands[2];
+                            let entry = constant_buffers.entry((0, register)).or_default();
+                            entry.count = entry.count.max(count);
+                            bindings.insert(
+                                (0, register, "cb".to_owned()),
+                                ResourceBinding {
+                                    name: format!("cb{register}"),
+                                    kind: BindingKind::UniformBuffer,
+                                    register,
+                                    space: 0,
+                                    count: 1,
+                                },
+                            );
+                        }
                     }
-                }
-                OPCODE_DCL_RESOURCE => {
-                    let dimension = (token >> 11) & 0x1f;
-                    if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
-                        let register = operands[1];
-                        let space = if five_one && operands.len() >= 4 {
-                            operands[3]
+                    OPCODE_DCL_RESOURCE => {
+                        let dimension = (token >> 11) & 0x1f;
+                        if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
+                            let register = operands[1];
+                            let space = if five_one && operands.len() >= 4 {
+                                operands[3]
+                            } else {
+                                0
+                            };
+                            let kind = sampled_kind(dimension);
+                            bindings.insert(
+                                (space, register, format!("{kind:?}")),
+                                ResourceBinding {
+                                    name: format!("t{register}"),
+                                    kind,
+                                    register,
+                                    space,
+                                    count: 1,
+                                },
+                            );
+                        }
+                    }
+                    OPCODE_DCL_SAMPLER => {
+                        if register_type(first) == OPERAND_SAMPLER && operands.len() >= 2 {
+                            let register = operands[1];
+                            bindings.insert(
+                                (0, register, "sampler".to_owned()),
+                                ResourceBinding {
+                                    name: format!("s{register}"),
+                                    kind: BindingKind::Sampler { comparison: false },
+                                    register,
+                                    space: 0,
+                                    count: 1,
+                                },
+                            );
+                        }
+                    }
+                    OPCODE_DCL_RESOURCE_RAW | OPCODE_DCL_RESOURCE_STRUCTURED => {
+                        if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
+                            let register = operands[1];
+                            let kind = BindingKind::StorageBuffer { read_only: true };
+                            bindings.insert(
+                                (0, register, "structured".to_owned()),
+                                ResourceBinding {
+                                    name: format!("t{register}"),
+                                    kind,
+                                    register,
+                                    space: 0,
+                                    count: 1,
+                                },
+                            );
+                        }
+                    }
+                    OPCODE_DCL_UAV_TYPED | OPCODE_DCL_UAV_RAW | OPCODE_DCL_UAV_STRUCTURED => {
+                        let register = if five_one {
+                            operands.get(2).copied()
+                        } else if register_type(first) == OPERAND_UAV {
+                            operands.get(1).copied()
                         } else {
-                            0
+                            None
                         };
-                        let kind = sampled_kind(dimension);
-                        bindings.insert(
-                            (space, register, format!("{kind:?}")),
-                            ResourceBinding {
-                                name: format!("t{register}"),
-                                kind,
-                                register,
-                                space,
-                                count: 1,
-                            },
-                        );
+                        if let Some(register) = register {
+                            let kind = if opcode == OPCODE_DCL_UAV_TYPED {
+                                BindingKind::StorageImage { read_only: false }
+                            } else {
+                                BindingKind::StorageBuffer { read_only: false }
+                            };
+                            bindings.insert(
+                                (0, register, format!("{kind:?}")),
+                                ResourceBinding {
+                                    name: format!("u{register}"),
+                                    kind,
+                                    register,
+                                    space: 0,
+                                    count: 1,
+                                },
+                            );
+                        }
                     }
+                    _ => {}
                 }
-                OPCODE_DCL_SAMPLER => {
-                    if register_type(first) == OPERAND_SAMPLER && operands.len() >= 2 {
-                        let register = operands[1];
-                        bindings.insert(
-                            (0, register, "sampler".to_owned()),
-                            ResourceBinding {
-                                name: format!("s{register}"),
-                                kind: BindingKind::Sampler { comparison: false },
-                                register,
-                                space: 0,
-                                count: 1,
-                            },
-                        );
-                    }
-                }
-                OPCODE_DCL_RESOURCE_RAW | OPCODE_DCL_RESOURCE_STRUCTURED => {
-                    if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
-                        let register = operands[1];
-                        let kind = BindingKind::StorageBuffer { read_only: true };
-                        bindings.insert(
-                            (0, register, "structured".to_owned()),
-                            ResourceBinding {
-                                name: format!("t{register}"),
-                                kind,
-                                register,
-                                space: 0,
-                                count: 1,
-                            },
-                        );
-                    }
-                }
-                OPCODE_DCL_UAV_TYPED | OPCODE_DCL_UAV_RAW | OPCODE_DCL_UAV_STRUCTURED => {
-                    let register = if five_one {
-                        operands.get(2).copied()
-                    } else if register_type(first) == OPERAND_UAV {
-                        operands.get(1).copied()
-                    } else {
-                        None
-                    };
-                    if let Some(register) = register {
-                        let kind = if opcode == OPCODE_DCL_UAV_TYPED {
-                            BindingKind::StorageImage { read_only: false }
-                        } else {
-                            BindingKind::StorageBuffer { read_only: false }
-                        };
-                        bindings.insert(
-                            (0, register, format!("{kind:?}")),
-                            ResourceBinding {
-                                name: format!("u{register}"),
-                                kind,
-                                register,
-                                space: 0,
-                                count: 1,
-                            },
-                        );
-                    }
-                }
-                _ => {}
             }
+            cursor = end;
+            continue;
         }
-        if !matches!(
+        if matches!(
             opcode,
-            OPCODE_DCL_CONSTANT_BUFFER
-                | OPCODE_DCL_RESOURCE
-                | OPCODE_DCL_SAMPLER
-                | OPCODE_DCL_RESOURCE_RAW
-                | OPCODE_DCL_RESOURCE_STRUCTURED
-                | OPCODE_DCL_UAV_TYPED
-                | OPCODE_DCL_UAV_RAW
-                | OPCODE_DCL_UAV_STRUCTURED
-                | OPCODE_DCL_TESSELLATOR_DOMAIN
+            OPCODE_DCL_TESSELLATOR_DOMAIN
                 | OPCODE_DCL_TESSELLATOR_OUTPUT_PRIMITIVE
                 | OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT
                 | OPCODE_DCL_GS_INPUT_PRIMITIVE
-        ) && !matches!(opcode, 88..=106 | 143..=162 | 206)
-        {
-            let parsed = super::operand::parse_instruction(&tokens, cursor, length, operand_start)?;
-            for operand in parsed {
-                if operand.register_type != OPERAND_CONSTANT_BUFFER
-                    || operand.index_dimension != 2
-                    || operand.index.len() < 2
-                {
-                    continue;
+        ) {
+            cursor = end;
+            continue;
+        }
+        let parsed = parse_instruction(&tokens, cursor, length, operand_start)?;
+        let dest_index = has_dest(opcode as u16)
+            .then_some(0usize)
+            .filter(|_| !parsed.is_empty());
+        let hint = source_hint(opcode);
+        let op_name = mnemonic(opcode as u16);
+        if let Some(dest_index) = dest_index {
+            let dest = &parsed[dest_index];
+            if dest.register_type == OPERAND_TEMP
+                && let Some(register) = dest.index.first().copied().flatten()
+            {
+                let mask = dest.component_mask();
+                let mut value = TempValue::default();
+                if matches!(op_name, "mov" | "movc") {
+                    let dest_components: Vec<u32> = mask_bits(mask).collect();
+                    for source in parsed.iter().skip(dest_index + 1) {
+                        let source_mask = source.component_mask();
+                        let source_components: Vec<u32> = mask_bits(source_mask).collect();
+                        if source_components.is_empty() {
+                            continue;
+                        }
+                        let source_refs = source_refs(source, &temps);
+                        if source_refs.iter().all(Option::is_none) {
+                            continue;
+                        }
+                        for (lane, component) in dest_components.iter().enumerate() {
+                            if value.components[*component as usize].is_some() {
+                                continue;
+                            }
+                            let source_component = source_components
+                                .get(lane)
+                                .copied()
+                                .unwrap_or(*source_components.last().expect("non-empty"));
+                            let slot = (source_component as usize).min(3);
+                            if let Some(reference) = source_refs[slot] {
+                                value.components[*component as usize] = Some(reference);
+                            }
+                        }
+                    }
                 }
+                temps.insert(register, value);
+            }
+        }
+        for (index, operand) in parsed.iter().enumerate() {
+            if Some(index) == dest_index {
+                continue;
+            }
+            let mask = operand.component_mask();
+            if mask == 0 {
+                continue;
+            }
+            if operand.register_type == OPERAND_CONSTANT_BUFFER
+                && operand.index_dimension == 2
+                && operand.index.len() >= 2
+            {
                 let Some(register) = operand.index[0] else {
                     continue;
                 };
@@ -417,22 +671,21 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                     continue;
                 };
                 let base = operand.index[1].unwrap_or(0);
-                let mask = operand.component_mask();
-                if mask == 0 {
-                    continue;
-                }
-                if operand.relative {
-                    entry
-                        .dynamic
-                        .entry(base)
-                        .and_modify(|value| *value |= mask)
-                        .or_insert(mask);
+                let usage = if operand.relative {
+                    entry.dynamic.entry(base).or_default()
                 } else {
-                    entry
-                        .slots
-                        .entry(base)
-                        .and_modify(|value| *value |= mask)
-                        .or_insert(mask);
+                    entry.slots.entry(base).or_default()
+                };
+                usage.record(mask, hint);
+            } else if let Some(hint) = hint
+                && operand.register_type == OPERAND_TEMP
+            {
+                for reference in source_refs(operand, &temps).into_iter().flatten() {
+                    if let Some(entry) = constant_buffers.get_mut(&(0, reference.register))
+                        && let Some(usage) = entry.slots.get_mut(&reference.slot)
+                    {
+                        usage.hints[reference.component as usize] |= hint;
+                    }
                 }
             }
         }
@@ -460,4 +713,36 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
         constant_buffers,
         bindings: bindings.into_values().collect(),
     }))
+}
+
+fn source_refs(
+    operand: &super::operand::Operand,
+    temps: &BTreeMap<u32, TempValue>,
+) -> [Option<ConstantRef>; 4] {
+    let mut refs = [None; 4];
+    let mask = operand.component_mask();
+    if operand.register_type == OPERAND_CONSTANT_BUFFER
+        && !operand.relative
+        && operand.index_dimension == 2
+        && operand.index.len() >= 2
+    {
+        let (Some(register), Some(slot)) = (operand.index[0], operand.index[1]) else {
+            return refs;
+        };
+        for component in mask_bits(mask) {
+            refs[component as usize] = Some(ConstantRef {
+                register,
+                slot,
+                component,
+            });
+        }
+    } else if operand.register_type == OPERAND_TEMP
+        && let Some(register) = operand.index.first().copied().flatten()
+        && let Some(temp) = temps.get(&register)
+    {
+        for component in mask_bits(mask) {
+            refs[component as usize] = temp.components[component as usize];
+        }
+    }
+    refs
 }

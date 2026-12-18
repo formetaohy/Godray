@@ -72,6 +72,11 @@ fn convert_type(ty: &ID3D12ShaderReflectionType, depth: u32) -> Result<LayoutTyp
                     .map_err(|error| format!("Direct3D 12 member type query failed: {error}"))?;
                 let name = cstr(unsafe { ty.GetMemberTypeName(index) });
                 let ty = convert_type(&member, depth + 1)?;
+                let origin = if name.is_empty() {
+                    lampas_shader::layout::LayoutOrigin::Inferred
+                } else {
+                    lampas_shader::layout::LayoutOrigin::Declared
+                };
                 members.push(LayoutMember {
                     name: if name.is_empty() {
                         format!("member{index}")
@@ -80,6 +85,7 @@ fn convert_type(ty: &ID3D12ShaderReflectionType, depth: u32) -> Result<LayoutTyp
                     },
                     offset: member_desc.Offset,
                     ty,
+                    origin,
                 });
             }
             let size = members
@@ -159,6 +165,7 @@ fn convert_shader(
                 name: cstr(variable_desc.Name),
                 offset: variable_desc.StartOffset,
                 ty: layout,
+                origin: lampas_shader::layout::LayoutOrigin::Declared,
             });
         }
         let name = cstr(buffer_desc.Name);

@@ -1734,6 +1734,32 @@ fn build_relocation(capture: &Capture, state: &ReplayState) -> Result<Relocation
     Ok(relocation)
 }
 
+fn push_warning(warnings: &mut Vec<String>, message: &str) {
+    if !warnings.iter().any(|existing| existing == message) {
+        warnings.push(message.to_owned());
+    }
+}
+
+fn heap_is_cross_adapter(state: &ReplayState, heap: ObjectId) -> bool {
+    state.memory_heaps.get(&heap).is_some_and(|heap| {
+        let desc = unsafe { heap.GetDesc() };
+        desc.Flags.0 & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0 != 0
+    })
+}
+
+fn standard_swizzle_requires_fallback(
+    desc: &md::ResourceDesc,
+    device_supports_swizzle: bool,
+    cross_adapter_placed: bool,
+) -> bool {
+    let standard_swizzle = matches!(
+        &desc.kind,
+        md::ResourceKind::Texture(texture)
+            if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+    );
+    standard_swizzle && !device_supports_swizzle && !cross_adapter_placed
+}
+
 fn create_resource(
     state: &ReplayState,
     desc: &md::ResourceDesc,
@@ -1741,14 +1767,32 @@ fn create_resource(
     warnings: &mut Vec<String>,
 ) -> Result<ReplayResource, Error> {
     let mut effective = desc.clone();
-    let standard_swizzle = matches!(
-        &effective.kind,
-        md::ResourceKind::Texture(texture)
-            if texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
+    let cross_adapter_placed = matches!(
+        &desc.placement,
+        md::ResourcePlacement::Placed { heap, .. } if heap_is_cross_adapter(state, *heap)
     );
-    if standard_swizzle && !standard_swizzle_supported(&state.device) {
-        warnings.push(
-            "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly".to_owned(),
+    let shared_heap_flags =
+        (D3D12_HEAP_FLAG_SHARED.0 | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0) as u32;
+    let allow_cross_adapter = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 as u32;
+    if !cross_adapter_placed
+        && (effective.flags & allow_cross_adapter != 0
+            || effective.heap_flags & shared_heap_flags != 0)
+    {
+        effective.flags &= !allow_cross_adapter;
+        effective.heap_flags &= !shared_heap_flags;
+        push_warning(
+            warnings,
+            "shared or cross-adapter Direct3D 12 resources were recreated locally without cross-adapter sharing flags",
+        );
+    }
+    if standard_swizzle_requires_fallback(
+        &effective,
+        standard_swizzle_supported(&state.device),
+        cross_adapter_placed,
+    ) {
+        push_warning(
+            warnings,
+            "replay device does not support the Direct3D 12 64KB standard swizzle texture layout, so standard swizzle textures were recreated with layout UNKNOWN and their captured content uploaded linearly",
         );
         if let md::ResourceKind::Texture(texture) = &mut effective.kind {
             texture.layout = 0;
@@ -1762,8 +1806,9 @@ fn create_resource(
     let use_guid_device =
         guid_layout && unsafe { agility::supports_interface(raw_device, &agility::IID_DEVICE16) };
     if guid_layout && !use_guid_device {
-        warnings.push(
-            "replay device does not expose ID3D12Device16, so GUID texture layout resources were recreated with layout UNKNOWN and their captured content".to_owned(),
+        push_warning(
+            warnings,
+            "replay device does not expose ID3D12Device16, so GUID texture layout resources were recreated with layout UNKNOWN and their captured content",
         );
         if let md::ResourceKind::Texture(texture) = &mut effective.kind {
             texture.layout = 0;
@@ -9695,7 +9740,48 @@ pub fn profile(capture: &Capture, frame: u32, validate: bool) -> Result<Profile,
 
 #[cfg(test)]
 mod tests {
-    use super::{Relocation, lookup_address};
+    use super::{Relocation, lookup_address, standard_swizzle_requires_fallback};
+    use lampas_model::direct3d as md;
+
+    fn swizzle_desc(layout: u32) -> md::ResourceDesc {
+        md::ResourceDesc {
+            name: String::new(),
+            heap: md::HeapType::Default,
+            heap_flags: 0,
+            alignment: 0,
+            flags: 0,
+            initial_state: 0,
+            initial_layout: None,
+            castable_formats: Vec::new(),
+            clear: None,
+            kind: md::ResourceKind::Texture(md::TextureDesc {
+                dimension: md::TextureDimension::Texture2D,
+                width: 64,
+                height: 64,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: lampas_image::PixelFormat::R8G8B8A8Unorm
+                    .dxgi_code()
+                    .unwrap(),
+                sample_count: 1,
+                sample_quality: 0,
+                layout,
+                layout_guid: None,
+                sampler_feedback_mip_region: [0, 0, 0],
+            }),
+            placement: md::ResourcePlacement::Committed,
+        }
+    }
+
+    #[test]
+    fn standard_swizzle_fallback_skips_cross_adapter_placed_resources() {
+        let swizzle = swizzle_desc(md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
+        assert!(standard_swizzle_requires_fallback(&swizzle, false, false));
+        assert!(!standard_swizzle_requires_fallback(&swizzle, true, false));
+        assert!(!standard_swizzle_requires_fallback(&swizzle, false, true));
+        let unknown = swizzle_desc(0);
+        assert!(!standard_swizzle_requires_fallback(&unknown, false, false));
+    }
 
     #[test]
     fn relocation_accepts_identical_alias_mappings() {

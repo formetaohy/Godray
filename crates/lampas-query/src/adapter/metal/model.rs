@@ -109,6 +109,37 @@ pub fn command_description(command: &md::Command) -> String {
             draw.base_instance,
             offset = draw.index_buffer_offset
         ),
+        md::Command::DrawPatches(draw) => format!(
+            "draw-patches control {} patches {}..{} patch-buffer {}@{offset} instances {} base {} factor {}@{factor_offset} stride {factor_stride}",
+            draw.control_points,
+            draw.patch_start,
+            draw.patch_start.saturating_add(draw.patch_count),
+            option_id(draw.patch_index_buffer),
+            draw.instance_count,
+            draw.base_instance,
+            draw.tessellation_factor_buffer.raw(),
+            offset = draw.patch_index_buffer_offset,
+            factor_offset = draw.tessellation_factor_buffer_offset,
+            factor_stride = draw.tessellation_factor_buffer_instance_stride
+        ),
+        md::Command::DrawIndexedPatches(draw) => format!(
+            "draw-indexed-patches control {} patches {}..{} patch-buffer {}@{offset} control-points {}@{control_offset} instances {} base {} factor {}@{factor_offset} stride {factor_stride}",
+            draw.control_points,
+            draw.patch_start,
+            draw.patch_start.saturating_add(draw.patch_count),
+            option_id(draw.patch_index_buffer),
+            draw.control_point_index_buffer.raw(),
+            draw.instance_count,
+            draw.base_instance,
+            draw.tessellation_factor_buffer.raw(),
+            offset = draw.patch_index_buffer_offset,
+            control_offset = draw.control_point_index_buffer_offset,
+            factor_offset = draw.tessellation_factor_buffer_offset,
+            factor_stride = draw.tessellation_factor_buffer_instance_stride
+        ),
+        md::Command::SetTessellationFactorScale(scale) => {
+            format!("set-tessellation-factor-scale scale {scale}")
+        }
         md::Command::DispatchThreadgroups {
             groups,
             threads_per_threadgroup,

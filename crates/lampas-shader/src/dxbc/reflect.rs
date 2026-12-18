@@ -233,6 +233,7 @@ impl TypeParser<'_, '_> {
                         name: member_name,
                         offset: member_byte_offset,
                         ty: member_type,
+                        origin: crate::layout::LayoutOrigin::Declared,
                     });
                 }
                 let size = parsed_members
@@ -410,6 +411,7 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
                 name: variable_name,
                 offset: start_offset,
                 ty,
+                origin: crate::layout::LayoutOrigin::Declared,
             });
         }
         constant_buffers.push(ConstantBuffer {

@@ -96,6 +96,7 @@ fn write_capture(path: &Path, source: bool) {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
+        tessellation: None,
     });
     let data = if source {
         MSL.as_bytes().to_vec()
@@ -404,6 +405,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
+        tessellation: None,
     });
     let source = "vertex float4 vs() { float x = 1.0; return float4(x); }";
     let records = vec![
@@ -700,6 +702,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: true,
+                tessellation: None,
             }),
         },
         md::Record::RenderPipeline {

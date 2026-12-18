@@ -3,11 +3,33 @@ use crate::interface::{ScalarKind, ScalarType};
 const MAX_LAYOUT_DEPTH: u32 = 32;
 const MAX_DECODE_ARRAY: u32 = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LayoutOrigin {
+    #[default]
+    Declared,
+    Inferred,
+}
+
+impl LayoutOrigin {
+    pub fn is_inferred(self) -> bool {
+        self == Self::Inferred
+    }
+
+    pub fn combine(self, other: Self) -> Self {
+        if self.is_inferred() || other.is_inferred() {
+            Self::Inferred
+        } else {
+            Self::Declared
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutMember {
     pub name: String,
     pub offset: u32,
     pub ty: LayoutType,
+    pub origin: LayoutOrigin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +75,7 @@ pub struct LayoutEntry {
     pub type_name: String,
     pub stride: Option<u32>,
     pub row_major: Option<bool>,
+    pub origin: LayoutOrigin,
 }
 
 impl ScalarType {
@@ -156,12 +179,18 @@ impl LayoutType {
 
     pub fn entries(&self, path: &str, base: u32) -> Vec<LayoutEntry> {
         let mut entries = Vec::new();
-        self.collect_entries(path, base, &mut entries);
+        self.collect_entries(path, base, LayoutOrigin::Declared, &mut entries);
         entries
     }
 
-    fn collect_entries(&self, path: &str, base: u32, out: &mut Vec<LayoutEntry>) {
-        let mut push = |stride, row_major| {
+    fn collect_entries(
+        &self,
+        path: &str,
+        base: u32,
+        origin: LayoutOrigin,
+        out: &mut Vec<LayoutEntry>,
+    ) {
+        let mut push = |stride, row_major, origin| {
             out.push(LayoutEntry {
                 path: path.to_owned(),
                 offset: base,
@@ -169,29 +198,33 @@ impl LayoutType {
                 type_name: self.type_name(),
                 stride,
                 row_major,
+                origin,
             });
         };
         match self {
             Self::Struct { members, .. } => {
-                push(None, None);
+                push(None, None, origin);
                 for member in members {
                     let child = if path.is_empty() {
                         member.name.clone()
                     } else {
                         format!("{path}.{}", member.name)
                     };
-                    member
-                        .ty
-                        .collect_entries(&child, base.saturating_add(member.offset), out);
+                    member.ty.collect_entries(
+                        &child,
+                        base.saturating_add(member.offset),
+                        origin.combine(member.origin),
+                        out,
+                    );
                 }
             }
-            Self::Opaque { name: _, size: _ } => push(None, None),
-            Self::Padded { .. } => push(None, None),
-            Self::Array { stride, .. } => push(Some(*stride), None),
+            Self::Opaque { name: _, size: _ } => push(None, None, origin),
+            Self::Padded { .. } => push(None, None, origin),
+            Self::Array { stride, .. } => push(Some(*stride), None, origin),
             Self::Matrix {
                 stride, row_major, ..
-            } => push(Some(*stride), Some(*row_major)),
-            _ => push(None, None),
+            } => push(Some(*stride), Some(*row_major), origin),
+            _ => push(None, None, origin),
         }
     }
 

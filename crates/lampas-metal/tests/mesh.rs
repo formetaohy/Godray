@@ -93,6 +93,7 @@ fn write_capture(path: &Path, source: bool) {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
+        tessellation: None,
     });
     let data = if source {
         MSL.as_bytes().to_vec()

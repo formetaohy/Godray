@@ -29,8 +29,8 @@ pub use indirect::{
 };
 pub use pipeline::{
     ColorAttachmentDesc, ComputePipelineDesc, DepthStencilDesc, MeshPipelineDesc,
-    RenderPipelineDesc, SamplerDesc, StencilDesc, TilePipelineDesc, VertexAttributeDesc,
-    VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc,
+    RenderPipelineDesc, SamplerDesc, StencilDesc, TessellationDesc, TilePipelineDesc,
+    VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc,
 };
 pub use resource::{
     ArgumentTableDesc, BufferDesc, Function, INDIRECT_COMMAND_CONCURRENT_DISPATCH,

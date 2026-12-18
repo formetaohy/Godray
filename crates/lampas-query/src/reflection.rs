@@ -58,6 +58,9 @@ fn append_layout(out: &mut String, label: &str, selector: &str, layout: &LayoutT
         if let Some(row_major) = entry.row_major {
             let _ = write!(out, " rowMajor={}", u8::from(row_major));
         }
+        if entry.origin.is_inferred() {
+            out.push_str(" inferred=1");
+        }
         out.push('\n');
     }
 }

@@ -107,6 +107,8 @@ pub fn metal_command(command: &metal::Command) -> Option<ProfileCommand> {
     let kind = match command {
         metal::Command::DrawPrimitives(_)
         | metal::Command::DrawIndexedPrimitives(_)
+        | metal::Command::DrawPatches(_)
+        | metal::Command::DrawIndexedPatches(_)
         | metal::Command::DrawPrimitivesIndirect { .. }
         | metal::Command::DrawIndexedPrimitivesIndirect { .. }
         | metal::Command::DrawMeshThreadgroups { .. }

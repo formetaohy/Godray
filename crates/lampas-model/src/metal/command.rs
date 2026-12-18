@@ -8,6 +8,7 @@ use super::acceleration::{
     AccelerationStructureDescriptor, decode_optional_u64, encode_optional_u64,
 };
 use super::argument::ArgumentTableState;
+use super::indirect::{IndexedPatchDrawArguments, PatchDrawArguments};
 use super::pipeline::{decode_option_object, encode_option_object, unknown_tag};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -509,6 +510,9 @@ pub enum Command {
         offset: u64,
         index: u32,
     },
+    DrawPatches(PatchDrawArguments),
+    DrawIndexedPatches(IndexedPatchDrawArguments),
+    SetTessellationFactorScale(f32),
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -999,6 +1003,38 @@ impl Command {
                 writer.u64(*offset);
                 writer.u32(*index);
             }
+            Self::DrawPatches(draw) => {
+                writer.u8(69);
+                writer.u32(draw.control_points);
+                writer.u32(draw.patch_start);
+                writer.u32(draw.patch_count);
+                encode_option_object(writer, draw.patch_index_buffer);
+                writer.u64(draw.patch_index_buffer_offset);
+                writer.u32(draw.instance_count);
+                writer.u32(draw.base_instance);
+                writer.u32(draw.tessellation_factor_buffer.raw());
+                writer.u64(draw.tessellation_factor_buffer_offset);
+                writer.u64(draw.tessellation_factor_buffer_instance_stride);
+            }
+            Self::DrawIndexedPatches(draw) => {
+                writer.u8(70);
+                writer.u32(draw.control_points);
+                writer.u32(draw.patch_start);
+                writer.u32(draw.patch_count);
+                encode_option_object(writer, draw.patch_index_buffer);
+                writer.u64(draw.patch_index_buffer_offset);
+                writer.u32(draw.control_point_index_buffer.raw());
+                writer.u64(draw.control_point_index_buffer_offset);
+                writer.u32(draw.instance_count);
+                writer.u32(draw.base_instance);
+                writer.u32(draw.tessellation_factor_buffer.raw());
+                writer.u64(draw.tessellation_factor_buffer_offset);
+                writer.u64(draw.tessellation_factor_buffer_instance_stride);
+            }
+            Self::SetTessellationFactorScale(scale) => {
+                writer.u8(71);
+                writer.u32(scale.to_bits());
+            }
         }
         Ok(())
     }
@@ -1270,6 +1306,33 @@ impl Command {
                 offset: reader.u64()?,
                 index: reader.u32()?,
             },
+            69 => Self::DrawPatches(PatchDrawArguments {
+                control_points: reader.u32()?,
+                patch_start: reader.u32()?,
+                patch_count: reader.u32()?,
+                patch_index_buffer: decode_option_object(reader)?,
+                patch_index_buffer_offset: reader.u64()?,
+                instance_count: reader.u32()?,
+                base_instance: reader.u32()?,
+                tessellation_factor_buffer: ObjectId::from_raw(reader.u32()?),
+                tessellation_factor_buffer_offset: reader.u64()?,
+                tessellation_factor_buffer_instance_stride: reader.u64()?,
+            }),
+            70 => Self::DrawIndexedPatches(IndexedPatchDrawArguments {
+                control_points: reader.u32()?,
+                patch_start: reader.u32()?,
+                patch_count: reader.u32()?,
+                patch_index_buffer: decode_option_object(reader)?,
+                patch_index_buffer_offset: reader.u64()?,
+                control_point_index_buffer: ObjectId::from_raw(reader.u32()?),
+                control_point_index_buffer_offset: reader.u64()?,
+                instance_count: reader.u32()?,
+                base_instance: reader.u32()?,
+                tessellation_factor_buffer: ObjectId::from_raw(reader.u32()?),
+                tessellation_factor_buffer_offset: reader.u64()?,
+                tessellation_factor_buffer_instance_stride: reader.u64()?,
+            }),
+            71 => Self::SetTessellationFactorScale(f32::from_bits(reader.u32()?)),
             value => return Err(unknown_tag("metal command", value)),
         };
         Ok(command)

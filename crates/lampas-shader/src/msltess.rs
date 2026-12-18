@@ -6,12 +6,38 @@ use crate::interface::{MeshBuiltIn, ScalarKind, ScalarType};
 use crate::meshout::{LeafKind, OutputLeaf};
 use crate::msl::{
     StructDef, choose_buffer_index, collect_structs, find_function, lex, param_expression,
-    param_has,
+    param_has, try_attribute,
 };
 use crate::trace::TraceStage;
 use crate::vsout::VertexSlot;
 
 pub const POSTTES_COUNTER_BYTES: u32 = 8;
+pub const CAGE_HEADER_BYTES: u32 = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TessInstrumentSpec {
+    pub max_records: u64,
+    pub patch_start: u32,
+    pub patch_count: u32,
+    pub control_points: u32,
+    pub base_instance: u32,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct TessCageOutput {
+    pub patch_stride: u32,
+    pub control_point_stride: u32,
+    pub control_points: u32,
+    pub base_offset: u32,
+    pub capacity: u32,
+    pub slot: Vec<VertexSlot>,
+}
+
+impl TessCageOutput {
+    pub fn record_offset(&self, patch: u64) -> u64 {
+        u64::from(self.base_offset) + patch * u64::from(self.patch_stride)
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct TessOutput {
@@ -19,13 +45,116 @@ pub struct TessOutput {
     pub patch_id_offset: u32,
     pub tesscoord_offset: u32,
     pub tesscoord_components: u32,
+    pub instance_offset: u32,
+    pub record_capacity: u32,
     pub slot: Vec<VertexSlot>,
+    pub cage: Option<TessCageOutput>,
 }
 
 impl TessOutput {
     pub fn record_offset(&self, ordinal: u64) -> u64 {
         u64::from(POSTTES_COUNTER_BYTES) + ordinal * u64::from(self.stride)
     }
+}
+
+#[derive(Clone, Debug)]
+struct LeafWrite {
+    path: String,
+    offset: u32,
+    scalar: ScalarType,
+    count: u32,
+}
+
+fn field_layout(
+    fields: &[(String, TessShape, Option<MeshBuiltIn>)],
+    start_cursor: u32,
+    include_names: bool,
+) -> Result<(Vec<VertexSlot>, Vec<Vec<LeafWrite>>, u32)> {
+    let mut cursor = start_cursor;
+    let mut slots = Vec::new();
+    let mut writes = Vec::new();
+    for (name, shape, built_in) in fields {
+        let mut leaves = Vec::new();
+        collect_leaves(shape, &mut Vec::new(), 0, *built_in, &mut leaves)?;
+        if leaves.is_empty() {
+            return Err(Error::MslUnsupported(format!(
+                "shader output member {name} has no scalar leaves"
+            )));
+        }
+        let align = leaves
+            .iter()
+            .map(|(_, leaf)| leaf.kind.align().max(4))
+            .max()
+            .unwrap_or(4);
+        cursor = align_up(cursor, align)?;
+        let slot_offset = cursor;
+        let mut leaf_cursor = 0u32;
+        let mut slot_leaves = Vec::new();
+        let mut field_writes = Vec::new();
+        for (path, leaf) in &leaves {
+            let scalar = leaf.kind.scalar();
+            let count = match leaf.kind {
+                LeafKind::Scalar(_) => 1,
+                LeafKind::Vector { count, .. } => count,
+            };
+            let words_per = scalar_words(scalar);
+            let offset = leaf_cursor;
+            leaf_cursor += count * words_per * 4;
+            let mut path_text = String::new();
+            if include_names {
+                path_text.push('.');
+                path_text.push_str(name);
+            }
+            for suffix in path {
+                path_text.push_str(suffix);
+            }
+            field_writes.push(LeafWrite {
+                path: path_text,
+                offset,
+                scalar,
+                count,
+            });
+            slot_leaves.push(OutputLeaf {
+                path: Vec::new(),
+                offset,
+                kind: leaf.kind,
+                member_built_in: leaf.member_built_in,
+            });
+        }
+        cursor = slot_offset + leaf_cursor;
+        slots.push(VertexSlot {
+            variable: slots.len() as u32,
+            name: name.clone(),
+            location: None,
+            component: None,
+            built_in: *built_in,
+            flat: false,
+            offset: slot_offset,
+            leaf: slot_leaves,
+        });
+        writes.push(field_writes);
+    }
+    Ok((slots, writes, cursor))
+}
+
+fn write_leaf_words(root: &str, leaf: &LeafWrite, out: &mut Vec<(u32, String)>) -> Result<()> {
+    let expression = format!("{root}{}", leaf.path);
+    let words_per = scalar_words(leaf.scalar);
+    for (component, access) in component_expressions(&expression, leaf.count)
+        .into_iter()
+        .enumerate()
+    {
+        for (word, word_expression) in word_expressions(&access, leaf.scalar)?
+            .into_iter()
+            .enumerate()
+        {
+            out.push((
+                leaf.offset + component as u32 * words_per * 4 + word as u32 * 4,
+                word_expression,
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +264,20 @@ enum TessShape {
 
 fn leaf_scalar(name: &str) -> Option<TessShape> {
     let stripped = name.strip_prefix("packed_").unwrap_or(name);
+    for base in ["float", "half"] {
+        if let Some(rest) = name.strip_prefix(base)
+            && let Some((columns, rows)) = rest.split_once('x')
+            && let (Ok(columns), Ok(rows)) = (columns.parse::<u32>(), rows.parse::<u32>())
+            && (2..=4).contains(&columns)
+            && (2..=4).contains(&rows)
+        {
+            let scalar = scalar_type(base)?;
+            return Some(TessShape::Array(
+                Box::new(TessShape::Vector(scalar, rows)),
+                columns,
+            ));
+        }
+    }
     if let Some(first) = stripped.chars().next_back()
         && matches!(first, '2' | '3' | '4')
     {
@@ -144,6 +287,59 @@ fn leaf_scalar(name: &str) -> Option<TessShape> {
         }
     }
     scalar_type(stripped).map(TessShape::Scalar)
+}
+
+fn is_type_ident(token: &str) -> bool {
+    let mut chars = token.chars();
+    matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn patch_control_point_type(type_tokens: &[String]) -> Option<String> {
+    let index = type_tokens
+        .iter()
+        .position(|token| token == "patch_control_point")?;
+    type_tokens
+        .iter()
+        .skip(index + 1)
+        .find(|token| {
+            is_type_ident(token)
+                && !matches!(
+                    token.as_str(),
+                    "metal" | "const" | "device" | "thread" | "constant" | "threadgroup"
+                )
+        })
+        .cloned()
+}
+
+fn find_patch_control_point(
+    type_tokens: &[String],
+    structs: &BTreeMap<String, StructDef>,
+    path: &str,
+    depth: u32,
+) -> Option<(String, String)> {
+    if let Some(control_type) = patch_control_point_type(type_tokens) {
+        return Some((path.to_owned(), control_type));
+    }
+    if depth >= 8 {
+        return None;
+    }
+    let cleaned = clean_tokens(type_tokens);
+    if cleaned.len() != 1 {
+        return None;
+    }
+    let definition = structs.get(&cleaned[0])?;
+    for field in &definition.fields {
+        if !field.valid || field.array.is_some() {
+            continue;
+        }
+        let next = format!("{path}.{}", field.name);
+        if let Some(found) = find_patch_control_point(&field.type_tokens, structs, &next, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn shape_of(
@@ -331,7 +527,26 @@ pub fn instrument_tess_output(
     source: &str,
     function: &str,
     reserved_buffers: &[u32],
+    spec: &TessInstrumentSpec,
 ) -> Result<TessInstrumented> {
+    if spec.control_points == 0 || spec.control_points > 32 {
+        return Err(Error::MslUnsupported(format!(
+            "tessellation draw uses {} control points per patch",
+            spec.control_points
+        )));
+    }
+    if spec.patch_count == 0 {
+        return Err(Error::MslUnsupported(
+            "tessellation draw uses no patches".to_owned(),
+        ));
+    }
+    let patch_end = spec
+        .patch_start
+        .checked_add(spec.patch_count)
+        .ok_or(Error::LayoutOverflow)?;
+    let record_capacity = u32::try_from(spec.max_records).map_err(|_| {
+        Error::MslUnsupported("tessellation record capacity exceeds u32".to_owned())
+    })?;
     if source.contains("__lampas_tess_") {
         return Err(Error::MslUnsupported(
             "shader source already uses the lampas tessellation mirror prefix".to_owned(),
@@ -344,6 +559,61 @@ pub fn instrument_tess_output(
         return Err(Error::MslUnsupported(
             "post-tessellation vertex function has a void parameter list".to_owned(),
         ));
+    }
+    let param_open = {
+        let mut depth = 0i32;
+        let mut open = None;
+        for index in (0..=found.param_close).rev() {
+            match tokens[index].text(source) {
+                ")" => depth += 1,
+                "(" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        open.ok_or(Error::MslMalformed("unbalanced function parameter list"))?
+    };
+    let function_name_index = param_open
+        .checked_sub(1)
+        .filter(|index| tokens[*index].text(source) == function)
+        .ok_or(Error::MslMalformed(
+            "function name does not precede its parameter list",
+        ))?;
+    let declaration_start = (0..function_name_index)
+        .rev()
+        .find(|index| matches!(tokens[*index].text(source), "}" | ";"))
+        .map_or(0, |index| index + 1);
+    let declared_patch = {
+        let mut count = None;
+        let mut cursor = declaration_start;
+        while cursor < function_name_index {
+            if let Some((attributes, next)) = try_attribute(source, &tokens, cursor) {
+                for attribute in &attributes {
+                    if attribute.name == "patch" {
+                        count = Some(attribute.numbers.first().copied().unwrap_or(0));
+                    }
+                }
+                cursor = next;
+            } else {
+                cursor += 1;
+            }
+        }
+        count.ok_or_else(|| {
+            Error::MslUnsupported(
+                "post-tessellation vertex function has no [[patch]] attribute".to_owned(),
+            )
+        })?
+    };
+    if declared_patch != 0 && declared_patch != spec.control_points {
+        return Err(Error::MslUnsupported(format!(
+            "post-tessellation vertex function declares {declared_patch} patch control points but the draw uses {}",
+            spec.control_points
+        )));
     }
     let patch_param = found
         .params
@@ -367,6 +637,13 @@ pub fn instrument_tess_output(
             )
         })?;
     let position_expr = param_expression(position_param);
+    let instance_param = found
+        .params
+        .iter()
+        .find(|param| param_has(param, "instance_id").is_some());
+    let instance_expr = instance_param
+        .map(param_expression)
+        .unwrap_or_else(|| format!("{}u", spec.base_instance));
     let tesscoord_components = {
         let texts: Vec<String> = position_param
             .type_indices
@@ -399,6 +676,7 @@ pub fn instrument_tess_output(
         ));
     }
     let return_shape = shape_of(&return_tokens, None, &structs, 0)?;
+    let return_is_struct = matches!(return_shape, TessShape::Struct(_));
     let fields: Vec<(String, TessShape, Option<MeshBuiltIn>)> = match &return_shape {
         TessShape::Struct(members) => members.clone(),
         other => vec![("output".to_owned(), other.clone(), None)],
@@ -406,74 +684,88 @@ pub fn instrument_tess_output(
 
     let patch_id_offset = 0u32;
     let tesscoord_offset = 8u32;
-    let mut cursor = tesscoord_offset + tesscoord_components * 4;
-    let mut slots = Vec::new();
-    let mut field_writes: Vec<(String, Vec<(u32, String)>)> = Vec::new();
-    for (name, shape, built_in) in &fields {
-        let mut leaves = Vec::new();
-        collect_leaves(shape, &mut Vec::new(), 0, *built_in, &mut leaves)?;
-        if leaves.is_empty() {
-            return Err(Error::MslUnsupported(format!(
-                "post-tessellation output member {name} has no scalar leaves"
-            )));
-        }
-        let align = leaves
-            .iter()
-            .map(|(_, leaf)| leaf.kind.align().max(4))
-            .max()
-            .unwrap_or(4);
-        cursor = align_up(cursor, align)?;
-        let slot_offset = cursor;
-        let mut leaf_cursor = 0u32;
-        let mut slot_leaves = Vec::new();
-        let mut writes = Vec::new();
-        for (path, leaf) in &leaves {
-            let scalar = leaf.kind.scalar();
-            let count = match leaf.kind {
-                LeafKind::Scalar(_) => 1,
-                LeafKind::Vector { count, .. } => count,
-            };
-            let mut expression = "__lampas_tess_value".to_owned();
-            if matches!(return_shape, TessShape::Struct(_)) {
-                expression.push_str(&format!(".{name}"));
+    let instance_offset = tesscoord_offset + tesscoord_components * 4;
+    let start_cursor = instance_offset + 4;
+    let (slots, field_writes, cursor) = field_layout(&fields, start_cursor, return_is_struct)?;
+    let stride = align_up(cursor, 16)?.max(16);
+
+    let control_point_binding = {
+        let mut binding = None;
+        for param in &found.params {
+            if param_has(param, "stage_in").is_none()
+                && param_has(param, "patch_control_point").is_none()
+            {
+                continue;
             }
-            for suffix in path {
-                expression.push_str(suffix);
-            }
-            let words_per = scalar_words(scalar);
-            let offset = leaf_cursor;
-            leaf_cursor += count * words_per * 4;
-            let accesses = component_expressions(&expression, count);
-            for (component, access) in accesses.iter().enumerate() {
-                let expressions = word_expressions(access, scalar)?;
-                for (word, word_expression) in expressions.iter().enumerate() {
-                    writes.push((
-                        offset + component as u32 * words_per * 4 + word as u32 * 4,
-                        word_expression.clone(),
+            let type_tokens: Vec<String> = param
+                .type_indices
+                .iter()
+                .map(|index| tokens[*index].text(source).to_owned())
+                .collect();
+            if let Some((suffix, control_type)) =
+                find_patch_control_point(&type_tokens, &structs, "", 0)
+            {
+                if binding.is_some() {
+                    return Err(Error::MslUnsupported(
+                        "post-tessellation vertex function declares multiple patch control point inputs"
+                            .to_owned(),
                     ));
                 }
+                binding = Some((
+                    format!("{}{}", param_expression(param), suffix),
+                    control_type,
+                ));
             }
-            slot_leaves.push(OutputLeaf {
-                path: Vec::new(),
-                offset,
-                kind: leaf.kind,
-                member_built_in: leaf.member_built_in,
-            });
         }
-        cursor = slot_offset + leaf_cursor;
-        slots.push(VertexSlot {
-            variable: slots.len() as u32,
-            name: name.clone(),
-            location: None,
-            component: None,
-            built_in: *built_in,
-            flat: false,
-            offset: slot_offset,
-            leaf: slot_leaves,
-        });
-        field_writes.push((name.clone(), writes));
+        binding
+    };
+    let mut cage_spec = None;
+    if let Some((cage_param, control_type)) = control_point_binding {
+        let shape = shape_of(std::slice::from_ref(&control_type), None, &structs, 0)?;
+        let include_names = matches!(shape, TessShape::Struct(_));
+        let control_fields = match shape {
+            TessShape::Struct(members) => members,
+            other => vec![("point".to_owned(), other, None)],
+        };
+        let (cage_slots, cage_writes, control_cursor) =
+            field_layout(&control_fields, 0, include_names)?;
+        let control_point_stride = align_up(control_cursor, 16)?.max(16);
+        let controls_bytes = spec
+            .control_points
+            .checked_mul(control_point_stride)
+            .ok_or(Error::LayoutOverflow)?;
+        let patch_stride = align_up(
+            CAGE_HEADER_BYTES
+                .checked_add(controls_bytes)
+                .ok_or(Error::LayoutOverflow)?,
+            16,
+        )?;
+        let records_bytes = spec
+            .max_records
+            .checked_mul(u64::from(stride))
+            .ok_or(Error::LayoutOverflow)?;
+        let base_offset_u64 = (u64::from(POSTTES_COUNTER_BYTES)
+            .checked_add(records_bytes)
+            .ok_or(Error::LayoutOverflow)?)
+        .div_ceil(16)
+            * 16;
+        let base_offset = u32::try_from(base_offset_u64).map_err(|_| {
+            Error::MslUnsupported("tessellation cage offset exceeds u32".to_owned())
+        })?;
+        cage_spec = Some((
+            TessCageOutput {
+                patch_stride,
+                control_point_stride,
+                control_points: spec.control_points,
+                base_offset,
+                capacity: spec.patch_count,
+                slot: cage_slots,
+            },
+            cage_writes,
+            cage_param,
+        ));
     }
-    let stride = align_up(cursor, 16)?.max(16);
+    let cage_output = cage_spec.as_ref().map(|(cage, _, _)| cage.clone());
 
     let mut used = BTreeSet::new();
     for param in &found.params {
@@ -548,8 +840,17 @@ pub fn instrument_tess_output(
         let _ = writeln!(text, "auto __lampas_tess_value = {expression};");
         let _ = writeln!(
             text,
+            "metal::uint __lampas_tess_patch = metal::uint({patch_expr});"
+        );
+        let _ = writeln!(
+            text,
+            "metal::uint __lampas_tess_instance = metal::uint({instance_expr});"
+        );
+        let _ = writeln!(
+            text,
             "metal::uint __lampas_tess_slot = metal::atomic_fetch_add_explicit(reinterpret_cast<device metal::atomic_uint*>(__lampas_tess_buf), 1u, metal::memory_order_relaxed);"
         );
+        let _ = writeln!(text, "if (__lampas_tess_slot < {record_capacity}u) {{");
         let _ = writeln!(
             text,
             "device metal::uint* __lampas_tess_record = __lampas_tess_buf + {}ul + metal::ulong(__lampas_tess_slot) * {}ul;",
@@ -558,7 +859,7 @@ pub fn instrument_tess_output(
         );
         let _ = writeln!(
             text,
-            "__lampas_tess_record[{}u] = metal::uint({patch_expr});",
+            "__lampas_tess_record[{}u] = __lampas_tess_patch;",
             patch_id_offset / 4
         );
         for component in 0..tesscoord_components {
@@ -569,14 +870,85 @@ pub fn instrument_tess_output(
                 tesscoord_offset / 4 + component
             );
         }
-        for (slot_index, (_, writes)) in field_writes.iter().enumerate() {
+        let _ = writeln!(
+            text,
+            "__lampas_tess_record[{}u] = __lampas_tess_instance;",
+            instance_offset / 4
+        );
+        for (slot_index, leaves) in field_writes.iter().enumerate() {
             let slot = &slots[slot_index];
-            for (offset, word) in writes {
+            for leaf in leaves {
+                let mut words = Vec::new();
+                write_leaf_words("__lampas_tess_value", leaf, &mut words)?;
+                for (offset, word) in words {
+                    let _ = writeln!(
+                        text,
+                        "__lampas_tess_record[{}u] = {word};",
+                        (slot.offset + offset) / 4
+                    );
+                }
+            }
+        }
+        let _ = writeln!(text, "}}");
+        if let Some((cage, cage_writes, cage_param)) = &cage_spec {
+            if instance_param.is_some() {
                 let _ = writeln!(
                     text,
-                    "__lampas_tess_record[{}u] = {word};",
-                    (slot.offset + offset) / 4
+                    "if (__lampas_tess_instance == {}u) {{",
+                    spec.base_instance
                 );
+            }
+            if spec.patch_start == 0 {
+                let _ = writeln!(text, "if (__lampas_tess_patch < {patch_end}u) {{");
+            } else {
+                let _ = writeln!(
+                    text,
+                    "if (__lampas_tess_patch >= {}u && __lampas_tess_patch < {patch_end}u) {{",
+                    spec.patch_start
+                );
+            }
+            let slot_expr = if spec.patch_start == 0 {
+                "__lampas_tess_patch".to_owned()
+            } else {
+                format!("(__lampas_tess_patch - {}u)", spec.patch_start)
+            };
+            let _ = writeln!(
+                text,
+                "device metal::uint* __lampas_tess_cage = __lampas_tess_buf + {}ul + metal::ulong({slot_expr}) * {}ul;",
+                u64::from(cage.base_offset) / 4,
+                u64::from(cage.patch_stride) / 4
+            );
+            let _ = writeln!(
+                text,
+                "if (metal::atomic_exchange_explicit(reinterpret_cast<device metal::atomic_uint*>(__lampas_tess_cage), 1u, metal::memory_order_relaxed) == 0u) {{"
+            );
+            let _ = writeln!(text, "__lampas_tess_cage[1u] = __lampas_tess_patch;");
+            let _ = writeln!(text, "__lampas_tess_cage[2u] = __lampas_tess_instance;");
+            for control_point in 0..cage.control_points {
+                let root = format!("{cage_param}[{control_point}]");
+                for (slot_index, leaves) in cage_writes.iter().enumerate() {
+                    let slot = &cage.slot[slot_index];
+                    for leaf in leaves {
+                        let mut words = Vec::new();
+                        write_leaf_words(&root, leaf, &mut words)?;
+                        for (offset, word) in words {
+                            let _ = writeln!(
+                                text,
+                                "__lampas_tess_cage[{}u] = {word};",
+                                (CAGE_HEADER_BYTES
+                                    + control_point * cage.control_point_stride
+                                    + slot.offset
+                                    + offset)
+                                    / 4
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = writeln!(text, "}}");
+            let _ = writeln!(text, "}}");
+            if instance_param.is_some() {
+                let _ = writeln!(text, "}}");
             }
         }
         let _ = writeln!(text, "}}");
@@ -603,7 +975,10 @@ pub fn instrument_tess_output(
             patch_id_offset,
             tesscoord_offset,
             tesscoord_components,
+            instance_offset,
+            record_capacity,
             slot: slots,
+            cage: cage_output,
         },
         buffer_index,
     })
@@ -613,7 +988,8 @@ pub fn decode_tess_records(output: &TessOutput, bytes: &[u8]) -> Vec<TessRecord>
     if bytes.len() < POSTTES_COUNTER_BYTES as usize {
         return Vec::new();
     }
-    let count = u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")) as usize;
+    let count = (u32::from_le_bytes(bytes[0..4].try_into().expect("four bytes")) as usize)
+        .min(output.record_capacity as usize);
     let mut records = Vec::new();
     for ordinal in 0..count {
         let base = output.record_offset(ordinal as u64) as usize;
@@ -627,36 +1003,85 @@ pub fn decode_tess_records(output: &TessOutput, bytes: &[u8]) -> Vec<TessRecord>
                 .try_into()
                 .expect("four bytes"),
         );
+        let instance = u32::from_le_bytes(
+            record[output.instance_offset as usize..output.instance_offset as usize + 4]
+                .try_into()
+                .expect("four bytes"),
+        );
         let mut tesscoord = [0f32; 3];
         for component in 0..output.tesscoord_components {
             let start = output.tesscoord_offset as usize + component as usize * 4;
             tesscoord[component as usize] =
                 f32::from_le_bytes(record[start..start + 4].try_into().expect("four bytes"));
         }
-        let mut slots = Vec::new();
-        for slot in &output.slot {
-            let mut values = [0f64; 4];
-            if let Some(leaf) = slot.leaf.first() {
-                let scalar = leaf.kind.scalar();
-                let count = match leaf.kind {
-                    LeafKind::Scalar(_) => 1,
-                    LeafKind::Vector { count, .. } => count,
-                };
-                for component in 0..count.min(4) {
-                    let start = slot.offset as usize
-                        + leaf.offset as usize
-                        + component as usize * scalar.size() as usize;
-                    values[component as usize] =
-                        read_scalar(record, start, scalar.kind, scalar.width);
-                }
-            }
-            slots.push(values);
-        }
+        let slots = output
+            .slot
+            .iter()
+            .map(|slot| slot_values(slot, record))
+            .collect();
         records.push(TessRecord {
             ordinal: ordinal as u32,
             patch,
+            instance,
             tesscoord,
             values: slots,
+        });
+    }
+    records
+}
+
+fn slot_values(slot: &VertexSlot, record: &[u8]) -> [f64; 4] {
+    let mut values = [0f64; 4];
+    if let Some(leaf) = slot.leaf.first() {
+        let scalar = leaf.kind.scalar();
+        let count = match leaf.kind {
+            LeafKind::Scalar(_) => 1,
+            LeafKind::Vector { count, .. } => count,
+        };
+        let word_stride = scalar_words(scalar) as usize * 4;
+        for component in 0..count.min(4) {
+            let start =
+                slot.offset as usize + leaf.offset as usize + component as usize * word_stride;
+            values[component as usize] = read_scalar(record, start, scalar.kind, scalar.width);
+        }
+    }
+    values
+}
+
+pub fn decode_tess_cage_records(output: &TessOutput, bytes: &[u8]) -> Vec<TessCageRecord> {
+    let Some(cage) = &output.cage else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for patch in 0..cage.capacity {
+        let base = cage.record_offset(u64::from(patch)) as usize;
+        let end = base + cage.patch_stride as usize;
+        if end > bytes.len() {
+            break;
+        }
+        let record = &bytes[base..end];
+        let flag = u32::from_le_bytes(record[0..4].try_into().expect("four bytes"));
+        if flag != 1 {
+            continue;
+        }
+        let patch_value = u32::from_le_bytes(record[4..8].try_into().expect("four bytes"));
+        let instance = u32::from_le_bytes(record[8..12].try_into().expect("four bytes"));
+        let mut points = Vec::with_capacity(cage.control_points as usize);
+        for control_point in 0..cage.control_points as usize {
+            let start =
+                CAGE_HEADER_BYTES as usize + control_point * cage.control_point_stride as usize;
+            let point = &record[start..start + cage.control_point_stride as usize];
+            let values = cage
+                .slot
+                .iter()
+                .map(|slot| slot_values(slot, point))
+                .collect();
+            points.push(values);
+        }
+        records.push(TessCageRecord {
+            patch: patch_value,
+            instance,
+            points,
         });
     }
     records
@@ -666,8 +1091,16 @@ pub fn decode_tess_records(output: &TessOutput, bytes: &[u8]) -> Vec<TessRecord>
 pub struct TessRecord {
     pub ordinal: u32,
     pub patch: u32,
+    pub instance: u32,
     pub tesscoord: [f32; 3],
     pub values: Vec<[f64; 4]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TessCageRecord {
+    pub patch: u32,
+    pub instance: u32,
+    pub points: Vec<Vec<[f64; 4]>>,
 }
 
 fn read_scalar(data: &[u8], offset: usize, kind: ScalarKind, width: u32) -> f64 {
@@ -731,7 +1164,7 @@ mod tests {
 using namespace metal;
 
 struct ControlPoint {
-    float4 position [[position]];
+    float4 position [[attribute(0)]];
 };
 
 struct TessVertex {
@@ -740,7 +1173,7 @@ struct TessVertex {
 };
 
 [[patch(triangle, 3)]]
-vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[patch_control_point]],
+vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[stage_in]],
                             float3 position_in_patch [[position_in_patch]],
                             uint patch_id [[patch_id]]) {
     TessVertex out;
@@ -753,14 +1186,28 @@ vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[patch_cont
 }
 "#;
 
+    fn spec() -> TessInstrumentSpec {
+        TessInstrumentSpec {
+            max_records: 8,
+            patch_start: 0,
+            patch_count: 4,
+            control_points: 3,
+            base_instance: 0,
+        }
+    }
+
     #[test]
     fn instruments_post_tessellation_output() {
         let instrumented =
-            instrument_tess_output(TESS_SOURCE, "tess_main", &[]).expect("instrumented");
+            instrument_tess_output(TESS_SOURCE, "tess_main", &[], &spec()).expect("instrumented");
         let output = &instrumented.output;
         assert_eq!(output.tesscoord_components, 3);
         assert_eq!(output.patch_id_offset, 0);
         assert_eq!(output.tesscoord_offset, 8);
+        assert_eq!(output.instance_offset, 20);
+        assert_eq!(output.record_capacity, 8);
+        let cage_output = output.cage.as_ref().expect("cage instrumented");
+        assert_eq!(cage_output.capacity, 4);
         let position = output
             .slot
             .iter()
@@ -775,14 +1222,73 @@ vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[patch_cont
         assert!(source.contains("[[patch_id]]"));
         assert!(source.contains("atomic_fetch_add_explicit"));
         assert!(source.contains("__lampas_tess_value.position"));
+        assert!(source.contains("if (__lampas_tess_slot < 8u)"));
+        assert!(source.contains("if (__lampas_tess_patch < 4u)"));
+        assert!(source.contains("metal::ulong(__lampas_tess_patch) * 16ul"));
+        assert!(source.contains("patch[2].position"));
         assert!(source.contains("return out;"));
         assert!(source.contains("as_type<metal::uint>((position_in_patch).x)"));
     }
 
     #[test]
+    fn instruments_wrapped_patch_control_points() {
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct ControlPoint {
+    float3 position [[attribute(0)]];
+    float3 normal [[attribute(1)]];
+};
+
+struct PatchData {
+    patch_control_point<ControlPoint> control_points;
+};
+
+struct TessVertex {
+    float4 position [[position]];
+    float3 normal;
+};
+
+[[patch(quad, 4)]]
+vertex TessVertex tess_main(PatchData input [[stage_in]],
+                            float2 uv [[position_in_patch]],
+                            uint patch_id [[patch_id]],
+                            uint instance_id [[instance_id]]) {
+    TessVertex out;
+    ControlPoint point = input.control_points[0];
+    out.position = float4(point.position + input.control_points[3].position, 1.0);
+    out.normal = point.normal;
+    return out;
+}
+"#;
+        let spec = TessInstrumentSpec {
+            max_records: 16,
+            patch_start: 2,
+            patch_count: 3,
+            control_points: 4,
+            base_instance: 5,
+        };
+        let instrumented =
+            instrument_tess_output(source, "tess_main", &[], &spec).expect("instrumented");
+        let output = &instrumented.output;
+        assert_eq!(output.tesscoord_components, 2);
+        let cage = output.cage.as_ref().expect("cage instrumented");
+        assert_eq!(cage.control_points, 4);
+        assert_eq!(cage.capacity, 3);
+        assert!(cage.slot.iter().any(|slot| slot.name == "normal"));
+        let generated = &instrumented.source;
+        assert!(generated.contains("if (__lampas_tess_instance == 5u)"));
+        assert!(generated.contains("if (__lampas_tess_patch >= 2u && __lampas_tess_patch < 5u)"));
+        assert!(generated.contains("metal::ulong((__lampas_tess_patch - 2u))"));
+        assert!(generated.contains("input.control_points[0].position"));
+        assert!(generated.contains("input.control_points[3].normal"));
+    }
+
+    #[test]
     fn decodes_tessellation_records() {
         let instrumented =
-            instrument_tess_output(TESS_SOURCE, "tess_main", &[]).expect("instrumented");
+            instrument_tess_output(TESS_SOURCE, "tess_main", &[], &spec()).expect("instrumented");
         let output = &instrumented.output;
         let stride = output.stride as usize;
         let mut bytes = vec![0u8; POSTTES_COUNTER_BYTES as usize + stride * 2];
@@ -816,5 +1322,41 @@ vertex TessVertex tess_main(patch_control_point<ControlPoint> patch [[patch_cont
             .position(|slot| slot.name == "position")
             .expect("position slot");
         assert_eq!(records[1].values[position_index][0], 1.0);
+    }
+
+    #[test]
+    fn decodes_tessellation_cage_records() {
+        let instrumented =
+            instrument_tess_output(TESS_SOURCE, "tess_main", &[], &spec()).expect("instrumented");
+        let output = &instrumented.output;
+        let cage = output.cage.as_ref().expect("cage instrumented");
+        assert_eq!(cage.control_points, 3);
+        let position_index = cage
+            .slot
+            .iter()
+            .position(|slot| slot.name == "position")
+            .expect("cage position slot");
+        let total = cage.base_offset as usize + cage.patch_stride as usize * cage.capacity as usize;
+        let mut bytes = vec![0u8; total];
+        let patch = 2u32;
+        let base = cage.record_offset(u64::from(patch)) as usize;
+        bytes[base..base + 4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&patch.to_le_bytes());
+        for control_point in 0..3u32 {
+            let start = base
+                + CAGE_HEADER_BYTES as usize
+                + control_point as usize * cage.control_point_stride as usize
+                + cage.slot[position_index].offset as usize;
+            for (component, value) in [control_point as f32, 2.0, 3.0, 1.0].iter().enumerate() {
+                bytes[start + component * 4..start + component * 4 + 4]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let records = decode_tess_cage_records(output, &bytes);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].patch, patch);
+        assert_eq!(records[0].points.len(), 3);
+        assert_eq!(records[0].points[1][position_index][0], 1.0);
+        assert_eq!(records[0].points[2][position_index][1], 2.0);
     }
 }
