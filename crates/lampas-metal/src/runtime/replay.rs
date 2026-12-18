@@ -8,6 +8,9 @@ use std::time::Instant;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
+use lampas_shader::message::{
+    HEADER_BYTES as MESSAGE_HEADER_BYTES, RECORD_BYTES as MESSAGE_RECORD_BYTES,
+};
 use lampas_shader::trace::{RECORD_BYTES, TraceStage};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -1021,6 +1024,7 @@ struct ProbeSpec<'a> {
     event: u32,
     indirect: Option<crate::probe::IndirectTracePlan>,
     label: &'static str,
+    enable_logging: bool,
 }
 
 struct TracedIndirect {
@@ -1038,6 +1042,7 @@ struct Replay {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     frame: u32,
+    enable_logging: bool,
     buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLBuffer>>>,
     textures: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTexture>>>,
     indirect_buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
@@ -1062,6 +1067,14 @@ struct Replay {
 
 impl Replay {
     fn create(capture: &file::Capture, frame: u32) -> Result<Self, file::Error> {
+        Self::create_with_logging(capture, frame, false)
+    }
+
+    fn create_with_logging(
+        capture: &file::Capture,
+        frame: u32,
+        enable_logging: bool,
+    ) -> Result<Self, file::Error> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| metal("no Metal device is available for replay"))?;
         let queue = device
@@ -1071,6 +1084,7 @@ impl Replay {
             device,
             queue,
             frame,
+            enable_logging,
             buffers: BTreeMap::new(),
             textures: BTreeMap::new(),
             indirect_buffers: BTreeMap::new(),
@@ -1401,11 +1415,18 @@ impl Replay {
         })?;
         let device = self.device.clone();
         let created = if library.source {
+            let source_text = std::str::from_utf8(&library.data)
+                .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
+            let uses_logging = self.enable_logging
+                || source_text.contains("os_log")
+                || source_text.contains("metal_logging");
             let options = if library.library_type != md::LIBRARY_TYPE_EXECUTABLE
                 || library.install_name.is_some()
                 || !library.dynamic_libraries.is_empty()
+                || uses_logging
             {
                 let options = MTLCompileOptions::new();
+                options.setEnableLogging(uses_logging);
                 options.setLibraryType(MTLLibraryType(library.library_type as isize));
                 if let Some(name) = &library.install_name {
                     let name = NSString::from_str(name);
@@ -1434,9 +1455,7 @@ impl Replay {
             } else {
                 None
             };
-            let source = std::str::from_utf8(&library.data)
-                .map_err(|_| metal("Metal shader source is not valid UTF-8"))?;
-            let source = NSString::from_str(source);
+            let source = NSString::from_str(source_text);
             device
                 .newLibraryWithSource_options_error(&source, options.as_deref())
                 .map_err(|error| {
@@ -3165,9 +3184,17 @@ impl Replay {
     ) -> Result<(), file::Error> {
         let label = spec.label;
         let source = NSString::from_str(spec.source);
+        let enable_logging = spec.enable_logging
+            || spec.source.contains("os_log")
+            || spec.source.contains("metal_logging");
+        let options = enable_logging.then(|| {
+            let options = MTLCompileOptions::new();
+            options.setEnableLogging(true);
+            options
+        });
         let library = self
             .device
-            .newLibraryWithSource_options_error(&source, None)
+            .newLibraryWithSource_options_error(&source, options.as_deref())
             .map_err(|error| {
                 metal(format!(
                     "Metal {label} compilation failed: {}",
@@ -3296,6 +3323,7 @@ impl Replay {
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader trace",
+                enable_logging: false,
             },
         )
     }
@@ -3321,6 +3349,36 @@ impl Replay {
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader instrumentation",
+                enable_logging: false,
+            },
+        )
+    }
+
+    fn prepare_messages(
+        &self,
+        capture: &file::Capture,
+        plan: &crate::message::StagePlan,
+    ) -> Result<(), file::Error> {
+        let capacity = usize::try_from(plan.capacity)
+            .map_err(|_| metal("Metal shader messages capacity exceeds addressable memory"))?;
+        let length = capacity
+            .checked_mul(MESSAGE_RECORD_BYTES as usize)
+            .and_then(|bytes| bytes.checked_add(MESSAGE_HEADER_BYTES as usize))
+            .ok_or_else(|| metal("Metal shader messages buffer size overflows address space"))?;
+        self.prepare_probe(
+            capture,
+            ProbeSpec {
+                source: &plan.instrumented_source,
+                shader: plan.shader,
+                pipeline: plan.pipeline,
+                stage: plan.stage,
+                buffer_index: plan.buffer_index,
+                buffer_length: length,
+                buffer_fill: 0,
+                event: plan.event,
+                indirect: plan.indirect,
+                label: "shader messages",
+                enable_logging: true,
             },
         )
     }
@@ -6811,6 +6869,36 @@ pub fn shader_trace(
     if pointer.is_null() {
         return Err(metal(
             "Metal shader trace output buffer has no CPU contents",
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
+    Ok(bytes)
+}
+
+pub fn shader_messages(
+    capture: &file::Capture,
+    frame: u32,
+    plan: &crate::message::StagePlan,
+) -> Result<Vec<u8>, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let replay = Replay::create_with_logging(capture, frame, true)?;
+    replay.prepare_messages(capture, plan)?;
+    replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
+    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+    let probe = replay.probe.borrow();
+    let state = probe
+        .as_ref()
+        .ok_or_else(|| metal("Metal shader messages buffer was not prepared"))?;
+    let _keepalive = (&state.library, &state.function);
+    let pointer = state.buffer.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err(metal(
+            "Metal shader messages output buffer has no CPU contents",
         ));
     }
     let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();

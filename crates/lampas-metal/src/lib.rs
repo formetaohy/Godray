@@ -9,6 +9,7 @@ pub mod instrumentation;
 pub mod layout;
 pub mod mesh;
 pub mod meshstage;
+pub mod message;
 mod probe;
 pub mod tess;
 pub mod trace;

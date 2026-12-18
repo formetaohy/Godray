@@ -1,5 +1,6 @@
 pub mod counts;
 pub mod meshshading;
+pub mod message;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1025,7 +1026,9 @@ pub(crate) fn choose_buffer_index(used: &BTreeSet<u32>) -> Result<u32> {
     (0..=MAX_BUFFER_INDEX)
         .find(|candidate| !used.contains(candidate))
         .ok_or_else(|| {
-            Error::MslUnsupported("no free buffer binding index for shader trace".to_owned())
+            Error::MslUnsupported(
+                "no free buffer binding index for Metal shader instrumentation".to_owned(),
+            )
         })
 }
 
@@ -1040,7 +1043,7 @@ pub(crate) fn param_expression(param: &Param) -> String {
     param.name.clone()
 }
 
-fn parse_builtin_components(source: &str, tokens: &[Token], param: &Param) -> u32 {
+pub(crate) fn parse_builtin_components(source: &str, tokens: &[Token], param: &Param) -> u32 {
     let mut components = 3;
     for index in param.type_indices.iter().rev() {
         let token = tokens[*index];

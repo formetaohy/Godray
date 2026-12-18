@@ -1,4 +1,4 @@
-﻿use std::io::Cursor;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1092,6 +1092,43 @@ fn metal_shader_instrumentation_validates_selection_and_plans() {
 }
 
 #[test]
+fn metal_shader_messages_plan_and_report_empty_source_messages() {
+    let dir = TempDir::new("messages");
+    let capture = dir.path().join("metal.lcap");
+    write_trace_capture(&capture);
+    let quoted_capture = quoted(&capture);
+    let messages = run_command(format!("messages {quoted_capture} 3"));
+    assert_eq!(messages.code, 0, "{}", messages.text);
+    assert!(
+        messages
+            .text
+            .contains("messages event=3 pipeline=6 sites=0 count=0 capacity=1024 truncated 0"),
+        "{}",
+        messages.text
+    );
+    let limited = run_command(format!(
+        "messages {quoted_capture} 3 --stage fragment --limit 2"
+    ));
+    assert_eq!(limited.code, 0, "{}", limited.text);
+    assert!(
+        limited
+            .text
+            .contains("messages event=3 pipeline=6 sites=0 count=0 capacity=2 truncated 0"),
+        "{}",
+        limited.text
+    );
+    let not_draw = run_command(format!("messages {quoted_capture} 4"));
+    assert_eq!(not_draw.code, 1, "{}", not_draw.text);
+    assert!(
+        not_draw
+            .text
+            .contains("Metal shader messages require a draw, dispatch or tile event"),
+        "{}",
+        not_draw.text
+    );
+}
+
+#[test]
 fn metal_replay_and_unsupported_commands_report_clearly() {
     let dir = TempDir::new("replay");
     let capture = dir.path().join("metal.lcap");
@@ -1137,9 +1174,27 @@ fn metal_replay_and_unsupported_commands_report_clearly() {
     assert!(
         messages
             .text
-            .contains("Metal captures do not support messages"),
+            .contains("Metal shader messages require a draw, dispatch or tile event"),
         "{}",
         messages.text
+    );
+    let messages_limit = run_command(format!("messages {quoted_capture} 4 --limit 0"));
+    assert_eq!(messages_limit.code, 1, "{}", messages_limit.text);
+    assert!(
+        messages_limit.text.contains("shader message limit"),
+        "{}",
+        messages_limit.text
+    );
+    let messages_stage = run_command(format!(
+        "messages {quoted_capture} 4 --stage tessellation-control"
+    ));
+    assert_eq!(messages_stage.code, 1, "{}", messages_stage.text);
+    assert!(
+        messages_stage
+            .text
+            .contains("Metal shader messages supports only"),
+        "{}",
+        messages_stage.text
     );
     let missing_image = run_command(format!("replay {quoted_capture} --image 99"));
     assert_eq!(missing_image.code, 1);

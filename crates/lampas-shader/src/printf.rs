@@ -160,7 +160,9 @@ pub fn parse_specifier(input: &[u8], mut index: usize, max_field: usize) -> Pars
         };
     }
     let mut size = 4usize;
-    if input.get(index) == Some(&b'l') {
+    if input.get(index) == Some(&b'h') && input.get(index + 1) == Some(&b'l') {
+        index += 2;
+    } else if input.get(index) == Some(&b'l') {
         size = 8;
         index += 1;
         if input.get(index) == Some(&b'l') {

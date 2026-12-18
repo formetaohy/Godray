@@ -10,5 +10,5 @@ unsafe extern "C" {}
 
 pub use replay::{
     event_content, mesh_capture, meshstage_capture, profile, replay, shader_instrumentation,
-    shader_trace, tess_capture,
+    shader_messages, shader_trace, tess_capture,
 };

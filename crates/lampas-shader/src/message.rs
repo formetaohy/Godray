@@ -1170,13 +1170,16 @@ fn decode_invocation(stage: ShaderStage, words: [u32; 4]) -> Result<MessageInvoc
             x: f32::from_bits(words[0]),
             y: f32::from_bits(words[1]),
         },
-        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh | ShaderStage::Node => {
-            MessageInvocation::Global {
-                x: words[0],
-                y: words[1],
-                z: words[2],
-            }
-        }
+        ShaderStage::Compute
+        | ShaderStage::Task
+        | ShaderStage::Mesh
+        | ShaderStage::Object
+        | ShaderStage::Tile
+        | ShaderStage::Node => MessageInvocation::Global {
+            x: words[0],
+            y: words[1],
+            z: words[2],
+        },
         ShaderStage::RayGeneration
         | ShaderStage::Intersection
         | ShaderStage::AnyHit
@@ -1187,12 +1190,6 @@ fn decode_invocation(stage: ShaderStage, words: [u32; 4]) -> Result<MessageInvoc
             y: words[1],
             z: words[2],
         },
-        ShaderStage::Object | ShaderStage::Tile => {
-            return Err(Error::MessageUnsupported(format!(
-                "shader stage {} has no message invocation coordinates",
-                stage.name()
-            )));
-        }
     })
 }
 

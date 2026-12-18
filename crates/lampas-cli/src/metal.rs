@@ -876,11 +876,37 @@ pub(crate) fn dispatch(
                 *force,
             )?))
         }
-        Command::Messages { capture, .. } => {
+        Command::Messages {
+            capture,
+            event,
+            stage,
+            limit,
+            validate,
+            ..
+        } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
-            Err(metal_error("Metal captures do not support messages"))
+            let stage = stage
+                .map(|stage| metal_trace_stage(stage, "shader messages"))
+                .transpose()?;
+            if *limit == 0 || *limit > lampas_shader::message::MAX_CAPACITY {
+                return Err(Error::MessageLimit {
+                    max: lampas_shader::message::MAX_CAPACITY,
+                });
+            }
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            let messages =
+                lampas_metal::message::collect(&data, index, *event, stage, *validate, *limit)?;
+            Ok(Some(crate::report::messages_text(
+                messages.event,
+                messages.pipeline,
+                &messages.sites,
+                &messages.records,
+                messages.capacity,
+                messages.truncated,
+            )))
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Launch { .. }
