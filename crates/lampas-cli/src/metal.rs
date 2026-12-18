@@ -860,8 +860,10 @@ pub(crate) fn dispatch(command: &Command, frame: Option<u32>) -> Result<Option<S
                 return Ok(None);
             }
             let data = Capture::load(capture, Verification::Complete)?;
-            let _ = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::metal::timing_text()))
+            let index = data.select_frame(frame)?;
+            Ok(Some(lampas_query::adapter::metal::timing_text(
+                &data, index,
+            )))
         }
         Command::Profile {
             capture, validate, ..

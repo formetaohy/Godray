@@ -48,6 +48,7 @@ fn sample_command(index: usize) -> md::Command {
             render_target_height: 3,
             render_target_array_length: 0,
             default_raster_sample_count: 0,
+            visibility_result_buffer: Some(id(1)),
         }),
         1 => md::Command::BeginCompute,
         2 => md::Command::BeginBlit,
@@ -463,6 +464,15 @@ fn records() -> Vec<md::Record> {
         md::Record::Present {
             frame: 1,
             texture: id(2),
+        },
+        md::Record::GpuTiming {
+            frame: 1,
+            timing: md::GpuTiming {
+                first_event: 1,
+                last_event: 10,
+                start_nanoseconds: 1_000,
+                end_nanoseconds: 2_500,
+            },
         },
         md::Record::FrameEnd(1),
         md::Record::Content {

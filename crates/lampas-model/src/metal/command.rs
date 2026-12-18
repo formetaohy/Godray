@@ -130,6 +130,7 @@ pub struct RenderPassDesc {
     pub color_attachments: Vec<Option<RenderPassAttachment>>,
     pub depth_attachment: Option<RenderPassAttachment>,
     pub stencil_attachment: Option<RenderPassAttachment>,
+    pub visibility_result_buffer: Option<ObjectId>,
     pub render_target_width: u32,
     pub render_target_height: u32,
     pub render_target_array_length: u32,
@@ -162,6 +163,7 @@ impl RenderPassDesc {
             }
             None => writer.bool(false),
         }
+        encode_option_object(writer, self.visibility_result_buffer);
         writer.u32(self.render_target_width);
         writer.u32(self.render_target_height);
         writer.u32(self.render_target_array_length);
@@ -193,6 +195,7 @@ impl RenderPassDesc {
             color_attachments,
             depth_attachment,
             stencil_attachment,
+            visibility_result_buffer: decode_option_object(reader)?,
             render_target_width: reader.u32()?,
             render_target_height: reader.u32()?,
             render_target_array_length: reader.u32()?,

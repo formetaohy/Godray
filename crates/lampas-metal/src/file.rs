@@ -54,6 +54,7 @@ pub struct Resource {
 pub struct Frame {
     pub commands: Vec<md::Command>,
     pub indirect_commands: BTreeMap<ObjectId, Vec<Vec<md::IndirectCommand>>>,
+    pub gpu_timings: Vec<md::GpuTiming>,
     pub event_stacks: BTreeMap<u32, u32>,
     pub present: Option<ObjectId>,
     pub begun: bool,
@@ -271,6 +272,14 @@ impl Capture {
                     }
                     entry.present = Some(texture);
                 }
+                md::Record::GpuTiming { frame, timing } => {
+                    capture
+                        .frames
+                        .entry(frame)
+                        .or_default()
+                        .gpu_timings
+                        .push(timing);
+                }
                 md::Record::Content {
                     frame,
                     stage,
@@ -468,6 +477,25 @@ impl Capture {
             for command in &entry.commands {
                 self.validate_command(frame, command)?;
             }
+            let command_count = u32::try_from(entry.commands.len()).unwrap_or(u32::MAX);
+            for timing in &entry.gpu_timings {
+                if timing.first_event == 0
+                    || timing.last_event < timing.first_event
+                    || timing.last_event > command_count
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} gpu timing events {}..{} are outside {} commands",
+                        timing.first_event,
+                        timing.last_event,
+                        entry.commands.len()
+                    )));
+                }
+                if timing.end_nanoseconds < timing.start_nanoseconds {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} gpu timing ends before it starts"
+                    )));
+                }
+            }
             for (&buffer, slots) in &entry.indirect_commands {
                 self.validate_indirect_commands(frame, buffer, slots)?;
             }
@@ -650,6 +678,16 @@ impl Capture {
                     if let Some(resolve) = attachment.resolve_texture {
                         self.require_texture(resolve)?;
                     }
+                }
+                if let Some(buffer) = desc.visibility_result_buffer {
+                    let _ = self.require_buffer(buffer)?;
+                }
+            }
+            md::Command::SetVisibilityResultMode { offset, .. } => {
+                if !offset.is_multiple_of(8) {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} visibility result offset {offset} is not a multiple of 8"
+                    )));
                 }
             }
             md::Command::SetRenderPipelineState(Some(pipeline)) => {
@@ -1148,7 +1186,6 @@ impl Capture {
             | md::Command::SetDepthClipMode(_)
             | md::Command::SetStencilReferenceValue(_)
             | md::Command::SetStencilFrontBackReferenceValue { .. }
-            | md::Command::SetVisibilityResultMode { .. }
             | md::Command::DrawMeshThreadgroups { .. }
             | md::Command::DrawMeshThreads { .. }
             | md::Command::DispatchThreadsPerTile { .. }

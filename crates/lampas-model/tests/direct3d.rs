@@ -910,8 +910,10 @@ fn direct3d_records_round_trip() {
         result: md::QueryResult {
             heap: id(31),
             query_type: 2,
+            index: 1,
+            event: 4,
             counters: 1,
-            values: vec![100, 200],
+            values: vec![100],
         },
     });
     round_trip(md::Record::FenceValue {

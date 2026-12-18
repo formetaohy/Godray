@@ -1813,11 +1813,18 @@ fn stencil_attachment(
 
 pub fn render_pass_desc(capturer: &mut Capturer, pointer: *mut AnyObject) -> md::RenderPassDesc {
     let descriptor = unsafe { render_pass_descriptor(pointer) };
+    let visibility_result_buffer = descriptor.visibilityResultBuffer().map(|buffer| {
+        let raw = raw_pointer(&*buffer);
+        let length = buffer.length() as u64;
+        let options = buffer.resourceOptions().0 as u64;
+        register_buffer(capturer, raw, length, options)
+    });
     pass_attachments(
         capturer,
         &descriptor.colorAttachments(),
         &descriptor.depthAttachment(),
         &descriptor.stencilAttachment(),
+        visibility_result_buffer,
         descriptor.renderTargetWidth() as u32,
         descriptor.renderTargetHeight() as u32,
         0,
@@ -1825,11 +1832,13 @@ pub fn render_pass_desc(capturer: &mut Capturer, pointer: *mut AnyObject) -> md:
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pass_attachments(
     capturer: &mut Capturer,
     array: &objc2_metal::MTLRenderPassColorAttachmentDescriptorArray,
     depth: &MTLRenderPassDepthAttachmentDescriptor,
     stencil: &MTLRenderPassStencilAttachmentDescriptor,
+    visibility_result_buffer: Option<ObjectId>,
     render_target_width: u32,
     render_target_height: u32,
     render_target_array_length: u32,
@@ -1849,6 +1858,7 @@ fn pass_attachments(
         color_attachments,
         depth_attachment,
         stencil_attachment,
+        visibility_result_buffer,
         render_target_width,
         render_target_height,
         render_target_array_length,
@@ -1864,11 +1874,18 @@ pub fn mtl4_render_pass_desc(
     let array = descriptor.colorAttachments();
     let depth = descriptor.depthAttachment();
     let stencil = descriptor.stencilAttachment();
+    let visibility_result_buffer = descriptor.visibilityResultBuffer().map(|buffer| {
+        let raw = raw_pointer(&*buffer);
+        let length = buffer.length() as u64;
+        let options = buffer.resourceOptions().0 as u64;
+        register_buffer(capturer, raw, length, options)
+    });
     pass_attachments(
         capturer,
         &array,
         &depth,
         &stencil,
+        visibility_result_buffer,
         descriptor.renderTargetWidth() as u32,
         descriptor.renderTargetHeight() as u32,
         descriptor.renderTargetArrayLength() as u32,

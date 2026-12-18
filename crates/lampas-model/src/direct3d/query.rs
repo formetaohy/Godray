@@ -33,22 +33,18 @@ impl QueryHeapDesc {
 pub struct QueryResult {
     pub heap: ObjectId,
     pub query_type: u32,
+    pub index: u32,
+    pub event: u32,
     pub counters: u32,
     pub values: Vec<u64>,
 }
 
 impl QueryResult {
-    pub fn query_count(&self) -> u32 {
-        if self.counters == 0 {
-            0
-        } else {
-            (self.values.len() / self.counters as usize) as u32
-        }
-    }
-
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.heap.raw());
         writer.u32(self.query_type);
+        writer.u32(self.index);
+        writer.u32(self.event);
         writer.u32(self.counters);
         writer.count(self.values.len())?;
         for value in &self.values {
@@ -60,6 +56,8 @@ impl QueryResult {
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let heap = ObjectId::from_raw(reader.u32()?);
         let query_type = reader.u32()?;
+        let index = reader.u32()?;
+        let event = reader.u32()?;
         let counters = reader.u32()?;
         let count = reader.count()?;
         let mut values = Vec::with_capacity(count.min(1 << 20));
@@ -69,6 +67,8 @@ impl QueryResult {
         Ok(Self {
             heap,
             query_type,
+            index,
+            event,
             counters,
             values,
         })

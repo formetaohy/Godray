@@ -192,6 +192,7 @@ fn write_capture(path: &Path) {
                     render_target_height: 0,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetFragmentBuffer {
@@ -624,6 +625,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                     render_target_height: 2,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(7))),
                 md::Command::SetFragmentBuffer {
@@ -887,6 +889,7 @@ fragment float4 fs(float4 p [[position]]) {
                     render_target_height: 0,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::DrawPrimitives(md::DrawArguments {
@@ -1348,6 +1351,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                     render_target_height: 2,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::SetVertexBuffer {
@@ -1516,6 +1520,92 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
     );
     let timing = run_command(format!("timing {quoted_capture}"));
     assert!(timing.text.contains("timing 0"), "{}", timing.text);
+}
+
+#[test]
+fn metal_timing_decodes_gpu_spans_and_visibility_queries() {
+    let dir = TempDir::new("timing");
+    let capture = dir.path().join("metal.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Resource {
+            id: id(10),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "visibility".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 16,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(md::RenderPassDesc {
+                    color_attachments: Vec::new(),
+                    depth_attachment: None,
+                    stencil_attachment: None,
+                    visibility_result_buffer: Some(id(10)),
+                    render_target_width: 0,
+                    render_target_height: 0,
+                    render_target_array_length: 0,
+                    default_raster_sample_count: 0,
+                }),
+                md::Command::SetVisibilityResultMode { mode: 2, offset: 8 },
+                md::Command::DrawPrimitives(md::DrawArguments {
+                    primitive_type: 3,
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    instance_count: 1,
+                    base_instance: 0,
+                }),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::GpuTiming {
+            frame: 1,
+            timing: md::GpuTiming {
+                first_event: 1,
+                last_event: 4,
+                start_nanoseconds: 1_000_000,
+                end_nanoseconds: 3_500_000,
+            },
+        },
+        md::Record::GpuTiming {
+            frame: 1,
+            timing: md::GpuTiming {
+                first_event: 1,
+                last_event: 2,
+                start_nanoseconds: 500_000,
+                end_nanoseconds: 750_000,
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(10),
+            data: [0u8; 8].into_iter().chain(42u64.to_le_bytes()).collect(),
+        },
+    ];
+    metal_file::write(&capture, &records).unwrap();
+    let timing = run_command(format!("timing {}", quoted(&capture)));
+    assert_eq!(timing.code, 0, "{}", timing.text);
+    for expected in [
+        "timestamp-frequency 0",
+        "event pool begin..end start ns share label",
+        "1 0 1..4 500000 2500000",
+        "1 0 1..2 0 250000",
+        "2 10 1 0 visibility-counting value=42",
+    ] {
+        assert!(
+            timing.text.contains(expected),
+            "missing {expected:?} in {}",
+            timing.text
+        );
+    }
 }
 
 #[test]
@@ -2336,6 +2426,7 @@ fn write_mtl4_capture(path: &Path) {
                     render_target_height: 2,
                     render_target_array_length: 1,
                     default_raster_sample_count: 1,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetRenderArgumentTable {

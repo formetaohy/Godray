@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lampas_core::{GraphicsApi, ObjectId};
@@ -20,6 +20,7 @@ pub struct MetalPlan {
     structural: BTreeSet<ObjectId>,
     all_resources: BTreeSet<ObjectId>,
     action_positions: Vec<usize>,
+    command_count: usize,
 }
 
 fn split_accesses(
@@ -96,7 +97,31 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<MetalPlan, Error> {
         structural,
         all_resources,
         action_positions,
+        command_count: entry.commands.len(),
     })
+}
+
+fn event_map(plan: &MetalPlan, selection: &Selection) -> BTreeMap<u32, u32> {
+    if !selection.roots.contains(&0) {
+        return BTreeMap::new();
+    }
+    let deletable: BTreeSet<usize> = plan.action_positions.iter().copied().collect();
+    let kept: BTreeSet<usize> = plan
+        .action_positions
+        .iter()
+        .enumerate()
+        .filter(|(ordinal, _)| selection.actions.contains(&(0, *ordinal as u32)))
+        .map(|(_, position)| *position)
+        .collect();
+    let mut map = BTreeMap::new();
+    let mut next = 0u32;
+    for index in 0..plan.command_count {
+        if !deletable.contains(&index) || kept.contains(&index) {
+            next = next.saturating_add(1);
+            map.insert(index as u32 + 1, next);
+        }
+    }
+    map
 }
 
 fn filter_commands(
@@ -185,6 +210,7 @@ impl Plan for MetalPlan {
         max_bytes: Option<u64>,
     ) -> Result<Rewrite, Error> {
         let live = prune_dead.then(|| self.live_resources(selection));
+        let event_map = event_map(self, selection);
         let mut source = RawFile::open(input)?;
         if source.api != GraphicsApi::Metal {
             return Err(Error::UnexpectedApi {
@@ -199,11 +225,31 @@ impl Plan for MetalPlan {
             SectionKind::Objects,
             &mut spools.objects,
             |id, payload| {
-                let record = md::Record::decode(id, &payload)?;
+                let mut record = md::Record::decode(id, &payload)?;
                 if let md::Record::EventStacks { frame, .. } = &record
                     && *frame != self.frame
                 {
                     return Ok(None);
+                }
+                if let md::Record::GpuTiming { frame, timing } = &mut record {
+                    if *frame != self.frame {
+                        return Ok(None);
+                    }
+                    let mut first = None;
+                    let mut last = None;
+                    for old in timing.first_event..=timing.last_event {
+                        if let Some(new) = event_map.get(&old) {
+                            first.get_or_insert(*new);
+                            last = Some(*new);
+                        }
+                    }
+                    let (Some(first), Some(last)) = (first, last) else {
+                        return Ok(None);
+                    };
+                    timing.first_event = first;
+                    timing.last_event = last;
+                    let payload = record.encode()?;
+                    return Ok(Some((record.chunk_id(), record.category(), payload)));
                 }
                 let payload = record.encode()?;
                 Ok(Some((record.chunk_id(), record.category(), payload)))

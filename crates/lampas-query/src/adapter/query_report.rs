@@ -653,6 +653,30 @@ pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
         return "timing 0\n".to_owned();
     };
     let mut out = format!("timestamp-frequency {}\n", timing.timestamp_frequency);
+    if !timing.spans.is_empty() {
+        let total = timing.total_nanoseconds();
+        out.push_str("event pool begin..end start ns share label\n");
+        for span in &timing.spans {
+            let share = if total > 0.0 {
+                span.nanoseconds / total * 100.0
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                out,
+                "{} {} {}..{} {} {} {}% {}",
+                span.event,
+                span.pool.raw(),
+                span.begin,
+                span.end,
+                decimal(span.start_nanoseconds, 3),
+                decimal(span.nanoseconds, 3),
+                decimal(share, 1),
+                quote(&span.label)
+            );
+        }
+        let _ = writeln!(out, "total {}ns", decimal(total, 3));
+    }
     if !timing.samples.is_empty() {
         out.push_str("event heap query ticks ns\n");
         for sample in &timing.samples {
@@ -683,6 +707,27 @@ pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+    }
+    if !timing.counters.is_empty() {
+        out.push_str("event pool query depth label statistics\n");
+        for counter in &timing.counters {
+            let statistics = counter
+                .statistics
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = writeln!(
+                out,
+                "{} {} {} {} {} {}",
+                counter.event,
+                counter.pool.raw(),
+                counter.query,
+                counter.depth,
+                quote(&counter.label),
+                statistics
+            );
+        }
     }
     out
 }

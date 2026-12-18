@@ -121,6 +121,12 @@ pub enum Error {
         event: u32,
         commands: u32,
     },
+    #[error("direct3d capture frame {frame} query result for heap {heap} is invalid: {message}")]
+    InvalidQueryResult {
+        frame: u32,
+        heap: u32,
+        message: String,
+    },
     #[error("direct3d capture carries blocker: {0}")]
     Blocker(String),
     #[error("invalid direct3d override: {0}")]
@@ -369,7 +375,7 @@ pub struct Frame {
     pub fence_values: BTreeMap<ObjectId, u64>,
     pub resource_states: BTreeMap<ObjectId, Vec<u32>>,
     pub resource_layouts: BTreeMap<ObjectId, Vec<Option<u32>>>,
-    pub query_results: BTreeMap<ObjectId, md::QueryResult>,
+    pub query_results: Vec<md::QueryResult>,
     pub event_stacks: BTreeMap<u32, u32>,
     pub begun: bool,
     pub ended: bool,
@@ -758,14 +764,8 @@ impl Capture {
                     entry.present = Some(present);
                 }
                 md::Record::QueryResult { frame, result } => {
-                    let heap = result.heap;
                     let entry = capture.frames.entry(frame).or_default();
-                    if entry.query_results.insert(heap, result).is_some() {
-                        return Err(Error::DuplicateFramePart {
-                            frame,
-                            part: "query result",
-                        });
-                    }
+                    entry.query_results.push(result);
                 }
                 md::Record::FenceValue {
                     frame,
@@ -1037,8 +1037,38 @@ impl Capture {
                     )));
                 }
             }
-            for heap in entry.query_results.keys() {
-                capture.require_query_heap(*heap)?;
+            let commands = u32::try_from(entry.commands().count()).unwrap_or(u32::MAX);
+            for result in &entry.query_results {
+                capture.require_query_heap(result.heap)?;
+                let heap = &capture.query_heaps[&result.heap];
+                if result.event == 0 || result.event > commands {
+                    return Err(Error::InvalidQueryResultEvent {
+                        frame,
+                        event: result.event,
+                        commands,
+                    });
+                }
+                if result.index >= heap.count {
+                    return Err(Error::InvalidQueryResult {
+                        frame,
+                        heap: result.heap.raw(),
+                        message: format!(
+                            "query index {} is outside the {} heap slots",
+                            result.index, heap.count
+                        ),
+                    });
+                }
+                if result.counters == 0 || result.values.len() != result.counters as usize {
+                    return Err(Error::InvalidQueryResult {
+                        frame,
+                        heap: result.heap.raw(),
+                        message: format!(
+                            "{} values do not match {} counters",
+                            result.values.len(),
+                            result.counters
+                        ),
+                    });
+                }
             }
         }
         capture.environment = environment.ok_or(Error::MissingEnvironment)?;

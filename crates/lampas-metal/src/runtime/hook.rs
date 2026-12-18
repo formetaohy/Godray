@@ -579,6 +579,12 @@ fn install_render_encoder(encoder: *mut AnyObject) {
     );
     let _ = install_optional(
         encoder,
+        "setVisibilityResultMode:offset:",
+        sel!(setVisibilityResultMode:offset:),
+        replacement_set_visibility_result_mode as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
         "setTessellationFactorBuffer:offset:instanceStride:",
         sel!(setTessellationFactorBuffer:offset:instanceStride:),
         replacement_set_tessellation_factor_buffer as *const () as usize,
@@ -1151,6 +1157,9 @@ pub(super) fn collect_resource_ids(
                 if let Some(resolve) = attachment.resolve_texture {
                     out.insert(resolve);
                 }
+            }
+            if let Some(buffer) = desc.visibility_result_buffer {
+                out.insert(buffer);
             }
         }
         md::Command::SetVertexBuffer {
@@ -2658,6 +2667,18 @@ unsafe extern "C-unwind" fn replacement_present_drawable_duration(
     record_present(this, drawable);
 }
 
+fn gpu_command_buffer_timing(start: f64, end: f64) -> Option<(u64, u64)> {
+    if !start.is_finite() || !end.is_finite() || start <= 0.0 || end < start {
+        return None;
+    }
+    let start_nanoseconds = (start * 1_000_000_000.0).round();
+    let end_nanoseconds = (end * 1_000_000_000.0).round();
+    if start_nanoseconds > u64::MAX as f64 || end_nanoseconds > u64::MAX as f64 {
+        return None;
+    }
+    Some((start_nanoseconds as u64, end_nanoseconds as u64))
+}
+
 struct CommitPlan {
     frame: u32,
     queue: usize,
@@ -2790,6 +2811,11 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                 capturer.note_blocker(format!("Metal captured command buffer failed: {detail}"));
             });
         }
+        let gpu_timing = if command_buffer.status() == MTLCommandBufferStatus::Completed {
+            gpu_command_buffer_timing(command_buffer.GPUStartTime(), command_buffer.GPUEndTime())
+        } else {
+            None
+        };
         let snapshot = start_snapshot.take();
         let commands = plan_ref.commands.clone();
         let command_stacks = plan_ref.command_stacks.clone();
@@ -2797,6 +2823,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         let new_resources = plan_ref.new_resources.clone();
         let present_texture = plan_ref.present_texture;
         let frame = plan_ref.frame;
+        let command_count = u32::try_from(commands.len()).unwrap_or(u32::MAX);
         state::observe(|capturer| {
             let (blockers, contents) = match snapshot {
                 Some(snapshot) => (snapshot.blockers, snapshot.contents),
@@ -2821,6 +2848,19 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                     frame,
                     ..state::FrameCapture::default()
                 });
+            if let Some((start_nanoseconds, end_nanoseconds)) = gpu_timing
+                && command_count > 0
+                && let Ok(first_event) =
+                    u32::try_from(active.commands.len()).map(|count| count.saturating_add(1))
+                && let Some(last_event) = first_event.checked_add(command_count.saturating_sub(1))
+            {
+                active.gpu_timings.push(md::GpuTiming {
+                    first_event,
+                    last_event,
+                    start_nanoseconds,
+                    end_nanoseconds,
+                });
+            }
             active.commands.extend(commands);
             active.command_stacks.extend(command_stacks);
             active.start_contents.extend(contents);
@@ -2883,6 +2923,9 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             frame,
                             commands: active.commands,
                         });
+                        for timing in active.gpu_timings {
+                            capturer.record(md::Record::GpuTiming { frame, timing });
+                        }
                         if active.command_stacks.iter().any(|stack| *stack != 0) {
                             capturer.record(md::Record::EventStacks {
                                 frame,
@@ -3610,6 +3653,30 @@ resource_binding_replacement!(
     SetTileSampler,
     sampler
 );
+
+unsafe extern "C-unwind" fn replacement_set_visibility_result_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+    offset: usize,
+) {
+    let call = original!(
+        "setVisibilityResultMode:offset:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, mode, offset) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetVisibilityResultMode {
+                mode: mode as u32,
+                offset: offset as u64,
+            },
+        );
+    });
+}
 
 unsafe extern "C-unwind" fn replacement_set_viewport(
     this: *mut AnyObject,

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     Access, AttachmentReport, DrawParameters, Event, EventKind, Frame as QueryFrame,
     HistoryRequest, IndexStream, PipelineInfo, PixelInfo, QueryError, ResourceAccess, ResourceInfo,
-    SubmissionInfo, VertexStream,
+    SubmissionInfo, TimingCounter, TimingInfo, TimingSpan, VertexStream,
 };
 use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, ImageView, PixelFormat};
@@ -389,6 +389,9 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
                 if let Some(resolve) = attachment.resolve_texture {
                     push_access(&mut out, resolve, Access::Write);
                 }
+            }
+            if let Some(buffer) = desc.visibility_result_buffer {
+                push_access(&mut out, buffer, Access::Write);
             }
         }
         md::Command::SetVertexBuffer {
@@ -2260,8 +2263,87 @@ pub fn submissions_text(capture: &Capture, frame: u32) -> String {
     crate::adapter::query_report::submissions_text(&submissions(capture, frame))
 }
 
-pub fn timing_text() -> String {
-    crate::adapter::query_report::timing_text(None)
+pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
+    let entry = capture.frames.get(&frame)?;
+    let mut spans = Vec::new();
+    if let Some(base) = entry
+        .gpu_timings
+        .iter()
+        .map(|timing| timing.start_nanoseconds)
+        .min()
+    {
+        for timing in &entry.gpu_timings {
+            let start_nanoseconds = timing.start_nanoseconds.saturating_sub(base) as f64;
+            let nanoseconds = timing
+                .end_nanoseconds
+                .saturating_sub(timing.start_nanoseconds);
+            spans.push(TimingSpan {
+                event: timing.first_event,
+                label: "command-buffer".to_owned(),
+                pool: ObjectId::from_raw(0),
+                depth: 0,
+                begin: timing.first_event,
+                end: timing.last_event,
+                start_nanoseconds,
+                nanoseconds: nanoseconds as f64,
+            });
+        }
+        spans.sort_by_key(|span| (span.event, span.end));
+    }
+    let mut counters = Vec::new();
+    let mut visibility_buffer = None;
+    for (index, command) in entry.commands.iter().enumerate() {
+        let event = index as u32 + 1;
+        match command {
+            md::Command::BeginRenderPass(desc) => {
+                visibility_buffer = desc.visibility_result_buffer;
+            }
+            md::Command::EndEncoding => visibility_buffer = None,
+            md::Command::SetVisibilityResultMode { mode, offset } if *mode != 0 => {
+                let Some(buffer) = visibility_buffer else {
+                    continue;
+                };
+                let Some(data) = capture.content(frame, buffer, lampas_model::ContentStage::End)
+                else {
+                    continue;
+                };
+                let offset = usize::try_from(*offset).ok();
+                let Some(offset) = offset else {
+                    continue;
+                };
+                let Some(bytes) = data.get(offset..offset + 8) else {
+                    continue;
+                };
+                let value = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+                let label = match *mode {
+                    1 => "visibility-boolean",
+                    2 => "visibility-counting",
+                    _ => "visibility",
+                };
+                counters.push(TimingCounter {
+                    event,
+                    label: label.to_owned(),
+                    pool: buffer,
+                    query: (offset / 8) as u32,
+                    depth: 0,
+                    statistics: vec![("value".to_owned(), value)],
+                });
+            }
+            _ => {}
+        }
+    }
+    if spans.is_empty() && counters.is_empty() {
+        return None;
+    }
+    Some(TimingInfo {
+        spans,
+        counters,
+        ..TimingInfo::default()
+    })
+}
+
+pub fn timing_text(capture: &Capture, frame: u32) -> String {
+    crate::adapter::query_report::timing_text(timing(capture, frame).as_ref())
 }
 
 fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuProfile {

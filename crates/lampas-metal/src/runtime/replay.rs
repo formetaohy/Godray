@@ -866,7 +866,6 @@ struct ReplayMtl4 {
 
 struct MeshMirrorState {
     event: u32,
-    pipeline: ObjectId,
     buffer_index: usize,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
@@ -876,14 +875,12 @@ struct MeshMirrorState {
 
 struct MeshStageMirrorState {
     event: u32,
-    pipeline: ObjectId,
     mesh_buffer_index: usize,
     object_buffer_index: usize,
     mesh_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     object_buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     mesh_function: Retained<ProtocolObject<dyn MTLFunction>>,
-    object_function: Option<Retained<ProtocolObject<dyn MTLFunction>>>,
     render_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
@@ -1520,7 +1517,6 @@ impl Replay {
         }
         *self.mesh_mirror.borrow_mut() = Some(MeshMirrorState {
             event: plan.event,
-            pipeline: plan.pipeline,
             buffer_index: plan.instrumented.buffer_index as usize,
             buffer,
             library,
@@ -1555,7 +1551,7 @@ impl Replay {
         capture: &file::Capture,
         plan: &crate::meshstage::MeshStagePlan,
     ) -> Result<(), file::Error> {
-        let source = NSString::from_str(&plan.instrumented.source);
+        let source = NSString::from_str(&plan.source);
         let library = self
             .device
             .newLibraryWithSource_options_error(&source, None)
@@ -1725,14 +1721,12 @@ impl Replay {
         };
         *self.meshstage_mirror.borrow_mut() = Some(MeshStageMirrorState {
             event: plan.event,
-            pipeline: plan.pipeline,
-            mesh_buffer_index: plan.instrumented.mesh_buffer_index as usize,
-            object_buffer_index: plan.instrumented.object_buffer_index.unwrap_or(0) as usize,
+            mesh_buffer_index: plan.mesh_buffer_index as usize,
+            object_buffer_index: plan.object_buffer_index.unwrap_or(0) as usize,
             mesh_buffer,
             object_buffer,
             library,
             mesh_function,
-            object_function,
             render_pipeline,
         });
         Ok(())
@@ -1851,7 +1845,6 @@ impl Replay {
         }
         *self.mesh_mirror.borrow_mut() = Some(MeshMirrorState {
             event: plan.event,
-            pipeline: plan.pipeline,
             buffer_index: plan.instrumented.buffer_index as usize,
             buffer,
             library,
@@ -3434,6 +3427,9 @@ impl Replay {
             slot.setResolveLevel(attachment.resolve_level as usize);
             slot.setResolveSlice(attachment.resolve_slice as usize);
             slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if let Some(buffer) = pass.visibility_result_buffer {
+            descriptor.setVisibilityResultBuffer(Some(self.buffer(buffer)?));
         }
         if pass.render_target_width > 0 {
             descriptor.setRenderTargetWidth(pass.render_target_width as usize);

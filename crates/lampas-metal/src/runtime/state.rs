@@ -94,6 +94,7 @@ pub struct FrameCapture {
     pub commands: Vec<md::Command>,
     pub command_stacks: Vec<u32>,
     pub indirect_commands: BTreeMap<ObjectId, Vec<Vec<md::IndirectCommand>>>,
+    pub gpu_timings: Vec<md::GpuTiming>,
     pub present_texture: Option<ObjectId>,
     pub resources: Vec<(ObjectId, md::ResourceKind, usize)>,
     pub resource_ids: BTreeSet<ObjectId>,

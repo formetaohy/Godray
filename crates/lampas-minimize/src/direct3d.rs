@@ -20,6 +20,7 @@ pub struct Direct3DPlan {
     structural: BTreeSet<ObjectId>,
     all_resources: BTreeSet<ObjectId>,
     action_positions: BTreeMap<u32, Vec<usize>>,
+    group_sizes: BTreeMap<u32, usize>,
 }
 
 fn split_accesses(
@@ -67,6 +68,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
     let mut units = Vec::new();
     let mut structural = BTreeSet::new();
     let mut action_positions: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut group_sizes = BTreeMap::new();
     let mut event_index = 0usize;
     for (submission_index, submission) in entry.submissions.iter().enumerate() {
         let md::Submission::Execute { commands, .. } = submission else {
@@ -79,6 +81,7 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
             })
         })?;
         roots.push(group);
+        group_sizes.insert(group, commands.len());
         for command_index in 0..commands.len() {
             let event = query.events.get(event_index).ok_or(Error::Model(
                 lampas_model::Error::UnknownTag {
@@ -147,7 +150,37 @@ pub fn load(path: &Path, frame: Option<u32>) -> Result<Direct3DPlan, Error> {
         structural,
         all_resources,
         action_positions,
+        group_sizes,
     })
+}
+
+fn event_map(plan: &Direct3DPlan, selection: &Selection) -> BTreeMap<u32, u32> {
+    let mut map = BTreeMap::new();
+    let mut old = 0u32;
+    let mut next = 0u32;
+    for (&group, &size) in &plan.group_sizes {
+        let positions = plan
+            .action_positions
+            .get(&group)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let deletable: BTreeSet<usize> = positions.iter().copied().collect();
+        let kept: BTreeSet<usize> = positions
+            .iter()
+            .enumerate()
+            .filter(|(ordinal, _)| selection.actions.contains(&(group, *ordinal as u32)))
+            .map(|(_, position)| *position)
+            .collect();
+        let selected = plan.roots.contains(&group) && selection.roots.contains(&group);
+        for index in 0..size {
+            old = old.saturating_add(1);
+            if selected && (!deletable.contains(&index) || kept.contains(&index)) {
+                next = next.saturating_add(1);
+                map.insert(old, next);
+            }
+        }
+    }
+    map
 }
 
 fn filter_commands(
@@ -234,6 +267,7 @@ impl Plan for Direct3DPlan {
         max_bytes: Option<u64>,
     ) -> Result<Rewrite, Error> {
         let live = prune_dead.then(|| self.live_resources(selection));
+        let event_map = event_map(self, selection);
         let mut source = RawFile::open(input)?;
         if source.api != GraphicsApi::Direct3D12 {
             return Err(Error::UnexpectedApi {
@@ -248,10 +282,20 @@ impl Plan for Direct3DPlan {
             SectionKind::Objects,
             &mut spools.objects,
             |id, payload| {
-                let record = md::Record::decode(id, &payload)?;
+                let mut record = md::Record::decode(id, &payload)?;
+                if let md::Record::QueryResult { frame, result } = &mut record {
+                    if *frame != self.frame {
+                        return Ok(None);
+                    }
+                    let Some(event) = event_map.get(&result.event) else {
+                        return Ok(None);
+                    };
+                    result.event = *event;
+                    let payload = record.encode()?;
+                    return Ok(Some((record.chunk_id(), record.category(), payload)));
+                }
                 let keep = match &record {
                     md::Record::Descriptor { frame, .. }
-                    | md::Record::QueryResult { frame, .. }
                     | md::Record::FenceValue { frame, .. }
                     | md::Record::TileMapping { frame, .. }
                     | md::Record::ResourceState { frame, .. }

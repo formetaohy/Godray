@@ -190,13 +190,14 @@ pub mod ids {
     pub const METAL_CONTENT: ChunkId = chunk_id(b"MTCT");
     pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
     pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
+    pub const METAL_GPU_TIMING: ChunkId = chunk_id(b"MTGT");
     pub const CALL_STACK: ChunkId = chunk_id(b"LSTK");
     pub const RESOURCE_STACK: ChunkId = chunk_id(b"RSTK");
     pub const EVENT_STACKS: ChunkId = chunk_id(b"ESTK");
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 153] = [
+    pub const KNOWN: [ChunkId; 154] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -345,6 +346,7 @@ pub mod ids {
         METAL_CONTENT,
         METAL_BLOCKER,
         METAL_WARNING,
+        METAL_GPU_TIMING,
         CALL_STACK,
         RESOURCE_STACK,
         EVENT_STACKS,

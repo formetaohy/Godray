@@ -101,6 +101,7 @@ vertex float4 vs(uint vid [[vertex_id]],
                     render_target_height: 0,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(4))),
                 md::Command::SetVertexBuffer {

@@ -205,6 +205,7 @@ fn records() -> Vec<md::Record> {
                     render_target_height: 0,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetVertexBytes {
@@ -579,6 +580,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                     render_target_height: 2,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::ExecuteIndirect {
                     buffer: id(2),
@@ -1345,6 +1347,7 @@ fn mesh_tile_records() -> Vec<md::Record> {
                     render_target_height: 2,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(20))),
                 md::Command::SetObjectBuffer {

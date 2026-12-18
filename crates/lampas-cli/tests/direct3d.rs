@@ -881,8 +881,10 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
             result: md::QueryResult {
                 heap: query_heap,
                 query_type: 2,
+                index: 0,
+                event: 5,
                 counters: 1,
-                values: vec![1, 2],
+                values: vec![1],
             },
         },
     ];
@@ -917,12 +919,137 @@ fn direct3d_capture_reports_extended_commands_and_queries() {
     assert_success(&reply, "frame 1 present 13#0 image 2");
     let reply = run_command(format!("timing {quoted_capture}"));
     assert_success(&reply, "timestamp-frequency 1");
-    assert_success(&reply, "timestamps 2");
+    assert_success(&reply, "timestamps 1");
     assert_success(&reply, "queries 1");
-    assert_success(&reply, "query 10 type 2 counters 1 values 1,2");
+    assert_success(&reply, "query 10 type 2 counters 1 values 1");
+    assert_success(&reply, "5 10 0 1 1000000000");
     let reply = run_command(format!("events {quoted_capture}"));
     assert_success(&reply, "event 1 resolve-subresource 1:0 -> 2:0 format 0x1c");
     assert_success(&reply, "event 8 marker metadata 1 bytes 1");
+}
+
+#[test]
+fn direct3d_timing_decodes_intermediate_query_results_for_reused_slot() {
+    let dir = TempDir::new("query-reuse");
+    let capture = dir.path().join("reuse.lcap");
+    let query_heap = ObjectId::from_raw(10);
+    let queue = ObjectId::from_raw(12);
+    let readback = ObjectId::from_raw(1);
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Resource {
+            id: readback,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "readback".to_owned(),
+                heap: md::HeapType::Readback,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Buffer { size: 64 },
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::QueryHeap {
+            id: query_heap,
+            heap: md::QueryHeapDesc {
+                query_type: 1,
+                count: 1,
+                node_mask: 0,
+                flags: 0,
+            },
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1_000_000_000,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::EndQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                    md::Command::ResolveQueryData {
+                        heap: query_heap,
+                        query_type: 2,
+                        start_index: 0,
+                        query_count: 1,
+                        destination: readback,
+                        destination_offset: 0,
+                    },
+                    md::Command::EndQuery {
+                        heap: query_heap,
+                        query_type: 2,
+                        index: 0,
+                    },
+                    md::Command::ResolveQueryData {
+                        heap: query_heap,
+                        query_type: 2,
+                        start_index: 0,
+                        query_count: 1,
+                        destination: readback,
+                        destination_offset: 8,
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                heap: query_heap,
+                query_type: 2,
+                index: 0,
+                event: 1,
+                counters: 1,
+                values: vec![100],
+            },
+        },
+        md::Record::QueryResult {
+            frame: 1,
+            result: md::QueryResult {
+                heap: query_heap,
+                query_type: 2,
+                index: 0,
+                event: 3,
+                counters: 1,
+                values: vec![300],
+            },
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let timing = run_command(format!("timing {}", quoted(&capture)));
+    assert_eq!(timing.code, 0, "{}", timing.text);
+    for expected in [
+        "timestamp-frequency 1000000000",
+        "1 10 0 100 100",
+        "3 10 0 300 300",
+        "timestamps 2",
+        "queries 2",
+        "query 10 type 2 counters 1 values 100",
+        "query 10 type 2 counters 1 values 300",
+    ] {
+        assert!(
+            timing.text.contains(expected),
+            "missing {expected:?} in {}",
+            timing.text
+        );
+    }
 }
 
 #[test]
@@ -2130,6 +2257,8 @@ fn direct3d_inspection_lists_calls_submissions_timing_pipelines_and_screenshot()
             result: md::QueryResult {
                 heap: query_heap,
                 query_type: 2,
+                index: 0,
+                event: 13,
                 counters: 1,
                 values: vec![1_000_000],
             },

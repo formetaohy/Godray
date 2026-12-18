@@ -1,5 +1,6 @@
 mod database;
 mod dxgi;
+mod query;
 mod video;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -361,6 +362,7 @@ struct ActiveFrame {
     start: BTreeMap<u32, Vec<u8>>,
     states: BTreeMap<u32, Vec<u32>>,
     layouts: BTreeMap<u32, Vec<Option<u32>>>,
+    queries: query::QueryCapture,
 }
 
 struct PendingWrite {
@@ -6283,8 +6285,8 @@ unsafe extern "system" fn device15_resolve_query_data(
     data: *mut c_void,
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
-    let (_, heap_inner) = unsafe { resolve_query_heap(heap) };
-    unsafe {
+    let (heap_id, heap_inner) = unsafe { resolve_query_heap(heap) };
+    let result = unsafe {
         agility::device15_resolve_query_data(
             wrapper.inner,
             heap_inner,
@@ -6293,7 +6295,33 @@ unsafe extern "system" fn device15_resolve_query_data(
             query_count,
             data,
         )
+    };
+    if result.0 >= 0 && !data.is_null() {
+        let mut guard = state();
+        let fallback_event = guard.active_events;
+        if !guard.finished
+            && let Some(active) = guard.active.as_mut()
+        {
+            let query_type = query_type.0 as u32;
+            let counters = query::query_counters(query_type);
+            let length = usize::try_from(query_count)
+                .ok()
+                .and_then(|count| count.checked_mul(counters as usize))
+                .and_then(|counters| counters.checked_mul(8));
+            if let Some(length) = length {
+                let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
+                active.queries.capture_device_resolve(
+                    heap_id,
+                    query_type,
+                    start_index,
+                    query_count,
+                    bytes,
+                    fallback_event,
+                );
+            }
+        }
     }
+    result
 }
 
 unsafe extern "system" fn device_create_meta_command(
@@ -7470,6 +7498,11 @@ unsafe extern "system" fn resource_map(
         }
         let size = usize::try_from(desc.buffer_size().unwrap_or(0))
             .expect("captured Direct3D 12 buffer size fits the host");
+        if active && let Some(active_frame) = guard.active.as_mut() {
+            active_frame
+                .queries
+                .capture_map(wrapper.object_id, pointer as usize, size);
+        }
         let Some(resource) = guard.resources.get_mut(&wrapper.object_id) else {
             return result;
         };
@@ -13161,6 +13194,10 @@ unsafe extern "system" fn queue_execute_command_lists(
                 &commands,
             );
         }
+        let first_event = guard.active_events.saturating_add(1);
+        if let Some(active) = guard.active.as_mut() {
+            active.queries.track_commands(&commands, first_event);
+        }
         guard
             .records
             .push(md::Record::Submission { frame, submission });
@@ -13827,15 +13864,20 @@ fn record_present_submission(guard: &mut State, submission: md::Submission, stac
     if frame > guard.settings.last {
         return;
     }
-    if let md::Submission::Execute { commands, .. } = &submission
-        && let State {
+    let execute = matches!(submission, md::Submission::Execute { .. });
+    if let md::Submission::Execute { commands, .. } = &submission {
+        if let State {
             active, resources, ..
         } = &mut *guard
-        && let Some(active) = active.as_mut()
-    {
-        apply_barrier_states(&mut active.states, &mut active.layouts, resources, commands);
+            && let Some(active) = active.as_mut()
+        {
+            apply_barrier_states(&mut active.states, &mut active.layouts, resources, commands);
+        }
+        let first_event = guard.active_events.saturating_add(1);
+        if let Some(active) = guard.active.as_mut() {
+            active.queries.track_commands(commands, first_event);
+        }
     }
-    let execute = matches!(submission, md::Submission::Execute { .. });
     guard
         .records
         .push(md::Record::Submission { frame, submission });
@@ -14021,6 +14063,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         start,
         states,
         layouts,
+        queries: query::QueryCapture::default(),
     });
     for resource in guard.resources.values_mut() {
         if resource.mapped.is_empty() {
@@ -14063,9 +14106,13 @@ fn finish_frame(
         mut start,
         states,
         layouts,
+        mut queries,
         ..
     } = active;
     wait_all_queues_idle(guard)?;
+    queries.capture_mapped(&guard.resources);
+    query::capture_query_heaps(guard, &mut queries)?;
+    let query_results = queries.take_results();
     let end_requests: Vec<ReadRequest> = live
         .iter()
         .map(|resource| {
@@ -14080,7 +14127,6 @@ fn finish_frame(
         })
         .collect();
     let mut end = read_live(guard, &end_requests)?;
-    let query_results = capture_query_results(guard)?;
     if let Some(present) = present {
         guard.records.push(md::Record::Present { frame, present });
     }
@@ -14136,16 +14182,6 @@ fn finish_frame(
         records,
         capture_id,
     }))
-}
-
-fn query_counters(query_type: u32) -> u32 {
-    match query_type {
-        3 => 11,
-        10 => 14,
-        4..=7 => 2,
-        8 => 4,
-        _ => 1,
-    }
 }
 
 fn ensure_internal(guard: &mut State, device_inner: usize) -> Result<(), String> {
@@ -14247,121 +14283,6 @@ fn wait_all_queues_idle(guard: &mut State) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn capture_query_results(guard: &mut State) -> Result<Vec<md::QueryResult>, String> {
-    struct HeapJob {
-        heap_id: ObjectId,
-        query_type: u32,
-        counters: u32,
-        count: u32,
-        heap: ID3D12QueryHeap,
-        device_inner: usize,
-    }
-    struct Job {
-        heap_id: ObjectId,
-        query_type: u32,
-        counters: u32,
-        count: u32,
-        heap: ID3D12QueryHeap,
-        readback: ID3D12Resource,
-    }
-    let mut heap_jobs = Vec::new();
-    for live in guard.query_heaps.values() {
-        let Some(&query_type) = guard.query_types.get(&live.id.raw()) else {
-            continue;
-        };
-        let counters = query_counters(query_type);
-        if live.desc.count == 0 || counters == 0 {
-            continue;
-        }
-        unsafe { raw_add_ref(Interface::as_raw(&live.heap)) };
-        let heap = unsafe { ID3D12QueryHeap::from_raw(Interface::as_raw(&live.heap)) };
-        heap_jobs.push(HeapJob {
-            heap_id: live.id,
-            query_type,
-            counters,
-            count: live.desc.count,
-            heap,
-            device_inner: live.device_inner,
-        });
-    }
-    if heap_jobs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut results = Vec::with_capacity(heap_jobs.len());
-    let mut grouped: BTreeMap<usize, Vec<Job>> = BTreeMap::new();
-    for job in heap_jobs {
-        ensure_internal(guard, job.device_inner)?;
-        let device =
-            unsafe { ManuallyDrop::new(ID3D12Device::from_raw(job.device_inner as *mut c_void)) };
-        let total = u64::from(job.count) * u64::from(job.counters) * 8;
-        let readback = create_buffer(
-            &device,
-            md::HeapType::Readback,
-            total,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )?;
-        grouped.entry(job.device_inner).or_default().push(Job {
-            heap_id: job.heap_id,
-            query_type: job.query_type,
-            counters: job.counters,
-            count: job.count,
-            heap: job.heap,
-            readback,
-        });
-    }
-    for (device_inner, jobs) in grouped {
-        {
-            let internal = guard
-                .internal
-                .get_mut(&device_inner)
-                .ok_or_else(|| "internal capture state is missing".to_owned())?;
-            unsafe { internal.allocator.Reset() }
-                .map_err(|error| format!("Reset allocator failed: {error}"))?;
-            unsafe {
-                internal
-                    .list
-                    .Reset(&internal.allocator, None::<&ID3D12PipelineState>)
-            }
-            .map_err(|error| format!("Reset list failed: {error}"))?;
-            for job in &jobs {
-                unsafe {
-                    internal.list.ResolveQueryData(
-                        &job.heap,
-                        D3D12_QUERY_TYPE(job.query_type as i32),
-                        0,
-                        job.count,
-                        &job.readback,
-                        0,
-                    )
-                };
-            }
-            unsafe { internal.list.Close() }
-                .map_err(|error| format!("Close internal query list failed: {error}"))?;
-            let list_raw = Interface::as_raw(&internal.list);
-            let queue_raw = Interface::as_raw(&internal.queue);
-            unsafe { execute_queue(queue_raw, &[list_raw]) };
-            wait_internal_idle(internal)?;
-        }
-        for job in jobs {
-            let size = u64::from(job.count) * u64::from(job.counters) * 8;
-            let bytes = unsafe { map_read(Interface::as_raw(&job.readback), size)? };
-            let values = bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|chunk| u64::from_le_bytes(*chunk))
-                .collect();
-            results.push(md::QueryResult {
-                heap: job.heap_id,
-                query_type: job.query_type,
-                counters: job.counters,
-                values,
-            });
-        }
-    }
-    Ok(results)
 }
 
 fn transition_barrier(

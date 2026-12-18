@@ -2757,37 +2757,25 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
 
 pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
     let entry = capture.frames.get(&frame)?;
+    if entry.query_results.is_empty() {
+        return None;
+    }
     let mut query_queues: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
-    let mut events = Vec::new();
-    let mut event = 0usize;
     for submission in &entry.submissions {
         let md::Submission::Execute { queue, commands } = submission else {
             continue;
         };
         for command in commands {
-            event += 1;
             match command {
-                md::Command::BeginQuery {
-                    heap,
-                    query_type,
-                    index,
-                }
-                | md::Command::EndQuery {
-                    heap,
-                    query_type,
-                    index,
-                } => {
+                md::Command::BeginQuery { heap, .. }
+                | md::Command::EndQuery { heap, .. }
+                | md::Command::ResolveQueryData { heap, .. }
+                | md::Command::ResolveQueryDataAsync { heap, .. } => {
                     query_queues.insert(*heap, *queue);
-                    if *query_type == 2 {
-                        events.push((event, *heap, *query_type, *index));
-                    }
                 }
                 _ => {}
             }
         }
-    }
-    if entry.query_results.is_empty() {
-        return None;
     }
     let fallback_frequency = capture
         .queues
@@ -2795,17 +2783,25 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
         .map(|queue| queue.timestamp_frequency)
         .find(|frequency| *frequency != 0)
         .unwrap_or(1);
+    let mut results: Vec<&md::QueryResult> = entry.query_results.iter().collect();
+    results.sort_by_key(|result| {
+        (
+            result.heap.raw(),
+            result.event,
+            result.query_type,
+            result.index,
+        )
+    });
     let mut samples = Vec::new();
-    for (event, heap, _, index) in &events {
-        let Some(result) = entry.query_results.get(heap) else {
+    for result in &results {
+        if result.query_type != 2 {
             continue;
-        };
-        let counters = result.counters.max(1) as usize;
-        let Some(ticks) = result.values.get(*index as usize * counters).copied() else {
+        }
+        let Some(&ticks) = result.values.first() else {
             continue;
         };
         let frequency = query_queues
-            .get(heap)
+            .get(&result.heap)
             .and_then(|queue| capture.queues.get(queue))
             .map(|queue| queue.timestamp_frequency)
             .filter(|frequency| *frequency != 0)
@@ -2816,13 +2812,14 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
             ticks as f64 * 1_000_000_000.0 / frequency as f64
         };
         samples.push(TimestampSample {
-            event: *event as u32,
-            heap: *heap,
-            query: *index,
+            event: result.event,
+            heap: result.heap,
+            query: result.index,
             ticks,
             nanoseconds,
         });
     }
+    samples.sort_by_key(|sample| (sample.event, sample.heap.raw(), sample.query));
     let timestamp_frequency = query_queues
         .iter()
         .filter_map(|(heap, queue)| {
@@ -2834,11 +2831,10 @@ pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {
         })
         .find(|frequency| *frequency != 0)
         .unwrap_or(fallback_frequency);
-    let queries = entry
-        .query_results
-        .iter()
-        .map(|(heap, result)| QueryValues {
-            heap: *heap,
+    let queries = results
+        .into_iter()
+        .map(|result| QueryValues {
+            heap: result.heap,
             query_type: result.query_type,
             counters: result.counters,
             values: result.values.clone(),

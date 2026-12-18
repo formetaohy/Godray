@@ -86,6 +86,32 @@ impl DeviceInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuTiming {
+    pub first_event: u32,
+    pub last_event: u32,
+    pub start_nanoseconds: u64,
+    pub end_nanoseconds: u64,
+}
+
+impl GpuTiming {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.first_event);
+        writer.u32(self.last_event);
+        writer.u64(self.start_nanoseconds);
+        writer.u64(self.end_nanoseconds);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            first_event: reader.u32()?,
+            last_event: reader.u32()?,
+            start_nanoseconds: reader.u64()?,
+            end_nanoseconds: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     CaptureInfo(CaptureInfo),
@@ -142,6 +168,10 @@ pub enum Record {
         frame: u32,
         texture: ObjectId,
     },
+    GpuTiming {
+        frame: u32,
+        timing: GpuTiming,
+    },
     FrameEnd(u32),
     Content {
         frame: u32,
@@ -186,6 +216,7 @@ impl Record {
             Self::Commands { .. } => ids::METAL_COMMANDS,
             Self::IndirectCommands { .. } => ids::METAL_INDIRECT_COMMANDS,
             Self::Present { .. } => ids::METAL_PRESENT,
+            Self::GpuTiming { .. } => ids::METAL_GPU_TIMING,
             Self::Content { .. } => ids::METAL_CONTENT,
             Self::Blocker(_) => ids::METAL_BLOCKER,
             Self::Warning(_) => ids::METAL_WARNING,
@@ -269,6 +300,10 @@ impl Record {
             Self::Present { frame, texture } => {
                 writer.u32(*frame);
                 writer.u32(texture.raw());
+            }
+            Self::GpuTiming { frame, timing } => {
+                writer.u32(*frame);
+                timing.encode(&mut writer);
             }
             Self::Content {
                 frame,
@@ -382,6 +417,11 @@ impl Record {
             Self::Present {
                 frame: reader.u32()?,
                 texture: ObjectId::from_raw(reader.u32()?),
+            }
+        } else if id == ids::METAL_GPU_TIMING {
+            Self::GpuTiming {
+                frame: reader.u32()?,
+                timing: GpuTiming::decode(&mut reader)?,
             }
         } else if id == ids::METAL_CONTENT {
             let frame = reader.u32()?;

@@ -69,6 +69,7 @@ fn metal_event_image_tracks_the_active_render_pass_target() {
                     render_target_height: 2,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::DrawPrimitives(md::DrawArguments {
                     primitive_type: 3,
@@ -154,6 +155,7 @@ fn metal_profile_report_renders_gpu_timestamps_by_event() {
                     render_target_height: 0,
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
+                    visibility_result_buffer: None,
                 }),
                 md::Command::DrawPrimitives(md::DrawArguments {
                     primitive_type: 3,

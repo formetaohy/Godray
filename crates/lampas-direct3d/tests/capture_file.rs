@@ -979,8 +979,10 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
             result: md::QueryResult {
                 heap: query_heap,
                 query_type: 2,
+                index: 0,
+                event: 5,
                 counters: 1,
-                values: vec![10, 20],
+                values: vec![10],
             },
         },
     ];
@@ -998,10 +1000,9 @@ fn capture_file_round_trips_extended_feature_records_and_rejects_missing_referen
     assert_eq!(frame.submissions.len(), 6);
     assert_eq!(frame.commands().count(), 10);
     assert_eq!(frame.fence_values.get(&fence), Some(&4));
-    assert_eq!(
-        frame.query_results.get(&query_heap).unwrap().values,
-        vec![10, 20]
-    );
+    assert_eq!(frame.query_results[0].values, vec![10]);
+    assert_eq!(frame.query_results[0].event, 5);
+    assert_eq!(frame.query_results[0].index, 0);
     let validated = validate_text(&capture);
     for expected in [
         "queues 1",
