@@ -78,3 +78,44 @@ fn direct3d_reflection_loads_pdb_next_to_capture() {
     assert!(text.contains("color"), "{text}");
     assert!(text.contains("mode"), "{text}");
 }
+
+#[test]
+fn direct3d_reflection_restores_dxbc_spdb_layout() {
+    let scratch = Scratch::new("dxbc");
+    let bytecode = std::fs::read(fixture("dxbc_debug_embedded.cso")).unwrap();
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Pipeline {
+            id: ObjectId::from_raw(8),
+            pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+                root_signature: None,
+                cs: bytecode,
+                node_mask: 0,
+                cached_pso: Vec::new(),
+                flags: 0,
+            })),
+        },
+    ];
+    let path = scratch.dir.join("probe.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let text = lampas_query::adapter::direct3d::reflection_text(&capture, None);
+    assert!(text.contains("albedoTexture"), "{text}");
+    assert!(text.contains("linearSampler"), "{text}");
+    assert!(text.contains("world"), "{text}");
+    assert!(text.contains("packed"), "{text}");
+    assert!(text.contains("samples"), "{text}");
+    assert!(text.contains("tail"), "{text}");
+    assert!(text.contains("marker"), "{text}");
+}

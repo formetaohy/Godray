@@ -159,9 +159,66 @@ fn source_hint(opcode: u32) -> Option<u8> {
 
 #[derive(Clone, Copy, Debug)]
 struct ConstantRef {
+    space: u32,
     register: u32,
     slot: u32,
     component: u32,
+}
+
+struct DeclarationOperand {
+    register_type: u32,
+    indices: Vec<u32>,
+    next: usize,
+}
+
+fn declaration_operand(operands: &[u32]) -> Option<DeclarationOperand> {
+    let header = *operands.first()?;
+    let mut cursor = 1usize;
+    if header & 0x8000_0000 != 0 {
+        loop {
+            let extended = *operands.get(cursor)?;
+            cursor += 1;
+            if extended & 0x8000_0000 == 0 {
+                break;
+            }
+        }
+    }
+    let register_type = (header >> 12) & 0xff;
+    let dimension = (header >> 20) & 3;
+    let mut indices = Vec::with_capacity(dimension as usize);
+    for axis in 0..dimension {
+        let representation = (header >> (22 + 3 * axis)) & 7;
+        let words = match representation {
+            0 | 3 => 1usize,
+            1 | 4 => 2usize,
+            _ => return None,
+        };
+        indices.push(*operands.get(cursor)?);
+        cursor = cursor.checked_add(words)?;
+    }
+    Some(DeclarationOperand {
+        register_type,
+        indices,
+        next: cursor,
+    })
+}
+
+fn declaration_field(operands: &[u32], index: usize) -> u32 {
+    operands.get(index).copied().unwrap_or(0)
+}
+
+fn declaration_range_count(indices: &[u32]) -> u32 {
+    let Some(&start) = indices.get(1) else {
+        return 1;
+    };
+    let Some(&end) = indices.get(2) else {
+        return 1;
+    };
+    if end == u32::MAX {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1).max(1)
+    }
 }
 
 #[derive(Default)]
@@ -453,6 +510,7 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
     let minor = tokens[0] & 0xf;
     let five_one = major == 5 && minor >= 1;
     let mut constant_buffers: BTreeMap<(u32, u32), ConstantBufferUsage> = BTreeMap::new();
+    let mut cbuffer_identifiers: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut bindings: BTreeMap<(u32, u32, String), ResourceBinding> = BTreeMap::new();
     let mut temps: BTreeMap<u32, TempValue> = BTreeMap::new();
     let mut cursor = 2usize;
@@ -492,9 +550,33 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
         let operands = tokens.get(operand_start..end).unwrap_or(&[]);
         if is_declaration(opcode) {
             if let Some(first) = operands.first().copied() {
+                let declared = declaration_operand(operands);
                 match opcode {
                     OPCODE_DCL_CONSTANT_BUFFER => {
-                        if register_type(first) == OPERAND_CONSTANT_BUFFER
+                        if five_one {
+                            if let Some(declared) = declared
+                                && declared.register_type == OPERAND_CONSTANT_BUFFER
+                                && declared.indices.len() == 3
+                            {
+                                let logical = declared.indices[0];
+                                let register = declared.indices[1];
+                                let count = declaration_field(operands, declared.next);
+                                let space = declaration_field(operands, declared.next + 1);
+                                let entry = constant_buffers.entry((space, register)).or_default();
+                                entry.count = entry.count.max(count);
+                                cbuffer_identifiers.insert(logical, (space, register));
+                                bindings.insert(
+                                    (space, register, "cb".to_owned()),
+                                    ResourceBinding {
+                                        name: format!("cb{register}"),
+                                        kind: BindingKind::UniformBuffer,
+                                        register,
+                                        space,
+                                        count: 1,
+                                    },
+                                );
+                            }
+                        } else if register_type(first) == OPERAND_CONSTANT_BUFFER
                             && operand_dimension(first) == 2
                             && operands.len() >= 3
                         {
@@ -502,6 +584,7 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                             let count = operands[2];
                             let entry = constant_buffers.entry((0, register)).or_default();
                             entry.count = entry.count.max(count);
+                            cbuffer_identifiers.insert(register, (0, register));
                             bindings.insert(
                                 (0, register, "cb".to_owned()),
                                 ResourceBinding {
@@ -516,28 +599,61 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                     }
                     OPCODE_DCL_RESOURCE => {
                         let dimension = (token >> 11) & 0x1f;
-                        if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
+                        let kind = sampled_kind(dimension);
+                        if five_one {
+                            if let Some(declared) = declared
+                                && declared.register_type == OPERAND_RESOURCE
+                                && declared.indices.len() == 3
+                            {
+                                let register = declared.indices[1];
+                                let space = declaration_field(operands, declared.next + 1);
+                                let count = declaration_range_count(&declared.indices);
+                                bindings.insert(
+                                    (space, register, format!("{kind:?}")),
+                                    ResourceBinding {
+                                        name: format!("t{register}"),
+                                        kind,
+                                        register,
+                                        space,
+                                        count,
+                                    },
+                                );
+                            }
+                        } else if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
                             let register = operands[1];
-                            let space = if five_one && operands.len() >= 4 {
-                                operands[3]
-                            } else {
-                                0
-                            };
-                            let kind = sampled_kind(dimension);
                             bindings.insert(
-                                (space, register, format!("{kind:?}")),
+                                (0, register, format!("{kind:?}")),
                                 ResourceBinding {
                                     name: format!("t{register}"),
                                     kind,
                                     register,
-                                    space,
+                                    space: 0,
                                     count: 1,
                                 },
                             );
                         }
                     }
                     OPCODE_DCL_SAMPLER => {
-                        if register_type(first) == OPERAND_SAMPLER && operands.len() >= 2 {
+                        if five_one {
+                            if let Some(declared) = declared
+                                && declared.register_type == OPERAND_SAMPLER
+                                && declared.indices.len() == 3
+                            {
+                                let register = declared.indices[1];
+                                let space = declaration_field(operands, declared.next);
+                                let count = declaration_range_count(&declared.indices);
+                                bindings.insert(
+                                    (space, register, "sampler".to_owned()),
+                                    ResourceBinding {
+                                        name: format!("s{register}"),
+                                        kind: BindingKind::Sampler { comparison: false },
+                                        register,
+                                        space,
+                                        count,
+                                    },
+                                );
+                            }
+                        } else if register_type(first) == OPERAND_SAMPLER && operands.len() >= 2 {
                             let register = operands[1];
                             bindings.insert(
                                 (0, register, "sampler".to_owned()),
@@ -552,7 +668,32 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                         }
                     }
                     OPCODE_DCL_RESOURCE_RAW | OPCODE_DCL_RESOURCE_STRUCTURED => {
-                        if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
+                        if five_one {
+                            if let Some(declared) = declared
+                                && declared.register_type == OPERAND_RESOURCE
+                                && declared.indices.len() == 3
+                            {
+                                let register = declared.indices[1];
+                                let space_index = if opcode == OPCODE_DCL_RESOURCE_STRUCTURED {
+                                    declared.next + 1
+                                } else {
+                                    declared.next
+                                };
+                                let space = declaration_field(operands, space_index);
+                                let count = declaration_range_count(&declared.indices);
+                                let kind = BindingKind::StorageBuffer { read_only: true };
+                                bindings.insert(
+                                    (space, register, "structured".to_owned()),
+                                    ResourceBinding {
+                                        name: format!("t{register}"),
+                                        kind,
+                                        register,
+                                        space,
+                                        count,
+                                    },
+                                );
+                            }
+                        } else if register_type(first) == OPERAND_RESOURCE && operands.len() >= 2 {
                             let register = operands[1];
                             let kind = BindingKind::StorageBuffer { read_only: true };
                             bindings.insert(
@@ -568,14 +709,38 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                         }
                     }
                     OPCODE_DCL_UAV_TYPED | OPCODE_DCL_UAV_RAW | OPCODE_DCL_UAV_STRUCTURED => {
-                        let register = if five_one {
-                            operands.get(2).copied()
-                        } else if register_type(first) == OPERAND_UAV {
-                            operands.get(1).copied()
-                        } else {
-                            None
-                        };
-                        if let Some(register) = register {
+                        if five_one {
+                            if let Some(declared) = declared
+                                && declared.register_type == OPERAND_UAV
+                                && declared.indices.len() == 3
+                            {
+                                let register = declared.indices[1];
+                                let space_index = if opcode == OPCODE_DCL_UAV_RAW {
+                                    declared.next
+                                } else {
+                                    declared.next + 1
+                                };
+                                let space = declaration_field(operands, space_index);
+                                let count = declaration_range_count(&declared.indices);
+                                let kind = if opcode == OPCODE_DCL_UAV_TYPED {
+                                    BindingKind::StorageImage { read_only: false }
+                                } else {
+                                    BindingKind::StorageBuffer { read_only: false }
+                                };
+                                bindings.insert(
+                                    (space, register, format!("{kind:?}")),
+                                    ResourceBinding {
+                                        name: format!("u{register}"),
+                                        kind,
+                                        register,
+                                        space,
+                                        count,
+                                    },
+                                );
+                            }
+                        } else if register_type(first) == OPERAND_UAV
+                            && let Some(register) = operands.get(1).copied()
+                        {
                             let kind = if opcode == OPCODE_DCL_UAV_TYPED {
                                 BindingKind::StorageImage { read_only: false }
                             } else {
@@ -630,7 +795,8 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                         if source_components.is_empty() {
                             continue;
                         }
-                        let source_refs = source_refs(source, &temps);
+                        let source_refs =
+                            source_refs(source, &temps, five_one, &cbuffer_identifiers);
                         if source_refs.iter().all(Option::is_none) {
                             continue;
                         }
@@ -660,17 +826,12 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
             if mask == 0 {
                 continue;
             }
-            if operand.register_type == OPERAND_CONSTANT_BUFFER
-                && operand.index_dimension == 2
-                && operand.index.len() >= 2
+            if let Some(((space, register), base)) =
+                constant_buffer_access(operand, five_one, &cbuffer_identifiers)
             {
-                let Some(register) = operand.index[0] else {
+                let Some(entry) = constant_buffers.get_mut(&(space, register)) else {
                     continue;
                 };
-                let Some(entry) = constant_buffers.get_mut(&(0, register)) else {
-                    continue;
-                };
-                let base = operand.index[1].unwrap_or(0);
                 let usage = if operand.relative {
                     entry.dynamic.entry(base).or_default()
                 } else {
@@ -680,8 +841,12 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
             } else if let Some(hint) = hint
                 && operand.register_type == OPERAND_TEMP
             {
-                for reference in source_refs(operand, &temps).into_iter().flatten() {
-                    if let Some(entry) = constant_buffers.get_mut(&(0, reference.register))
+                for reference in source_refs(operand, &temps, five_one, &cbuffer_identifiers)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(entry) =
+                        constant_buffers.get_mut(&(reference.space, reference.register))
                         && let Some(usage) = entry.slots.get_mut(&reference.slot)
                     {
                         usage.hints[reference.component as usize] |= hint;
@@ -693,9 +858,11 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
     }
     let constant_buffers = constant_buffers
         .into_iter()
-        .filter(|((_, register), _)| {
+        .filter(|((space, register), _)| {
             bindings.values().any(|binding| {
-                binding.kind == BindingKind::UniformBuffer && binding.register == *register
+                binding.kind == BindingKind::UniformBuffer
+                    && binding.register == *register
+                    && binding.space == *space
             })
         })
         .map(|((space, register), entry)| {
@@ -715,22 +882,44 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
     }))
 }
 
+fn constant_buffer_access(
+    operand: &super::operand::Operand,
+    five_one: bool,
+    identifiers: &BTreeMap<u32, (u32, u32)>,
+) -> Option<((u32, u32), u32)> {
+    if operand.register_type != OPERAND_CONSTANT_BUFFER {
+        return None;
+    }
+    if five_one && operand.index_dimension == 3 && operand.index.len() >= 3 {
+        let logical = operand.index[0]?;
+        let slot = operand.index[2].unwrap_or(0);
+        let key = *identifiers.get(&logical)?;
+        return Some((key, slot));
+    }
+    if operand.index_dimension == 2 && operand.index.len() >= 2 {
+        let logical = operand.index[0]?;
+        let slot = operand.index[1].unwrap_or(0);
+        let key = identifiers.get(&logical).copied().unwrap_or((0, logical));
+        return Some((key, slot));
+    }
+    None
+}
+
 fn source_refs(
     operand: &super::operand::Operand,
     temps: &BTreeMap<u32, TempValue>,
+    five_one: bool,
+    identifiers: &BTreeMap<u32, (u32, u32)>,
 ) -> [Option<ConstantRef>; 4] {
     let mut refs = [None; 4];
     let mask = operand.component_mask();
-    if operand.register_type == OPERAND_CONSTANT_BUFFER
-        && !operand.relative
-        && operand.index_dimension == 2
-        && operand.index.len() >= 2
+    if !operand.relative
+        && let Some(((space, register), slot)) =
+            constant_buffer_access(operand, five_one, identifiers)
     {
-        let (Some(register), Some(slot)) = (operand.index[0], operand.index[1]) else {
-            return refs;
-        };
         for component in mask_bits(mask) {
             refs[component as usize] = Some(ConstantRef {
+                space,
                 register,
                 slot,
                 component,

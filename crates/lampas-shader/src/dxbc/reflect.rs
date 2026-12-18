@@ -287,7 +287,7 @@ pub fn binding_kind_from_input_type(input_type: u32) -> BindingKind {
     }
 }
 
-fn container_chunk<'a>(code: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn container_chunk<'a>(code: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     if code.len() < 32 || &code[..4] != b"DXBC" {
         return None;
     }
@@ -308,6 +308,10 @@ fn container_chunk<'a>(code: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
         return code.get(start..start.checked_add(size)?);
     }
     None
+}
+
+pub fn has_rdef(code: &[u8]) -> bool {
+    container_chunk(code, b"RDEF").is_some()
 }
 
 pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {

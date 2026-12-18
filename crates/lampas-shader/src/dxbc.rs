@@ -3,6 +3,7 @@ pub mod meshout;
 pub mod meshstage;
 pub mod reflect;
 pub mod signature;
+pub mod spdb;
 pub mod trace;
 
 mod checksum;
