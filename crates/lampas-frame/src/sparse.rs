@@ -447,7 +447,7 @@ pub fn unordered_memory_spans(
                     offset.saturating_add(*size),
                 );
             }
-            ResourceSpan::Subresource(range) => {
+            ResourceSpan::Subresource(range) | ResourceSpan::ImageRegion { range, .. } => {
                 if !image {
                     continue;
                 }

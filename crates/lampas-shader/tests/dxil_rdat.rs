@@ -477,6 +477,29 @@ fn parses_real_dxc_library_output() {
         .find(|function| function.unmangled_name == "myClosestHit")
         .expect("closest hit function");
     assert_eq!(hit.shader_kind, 10);
+    let runtime = lampas_shader::dxil::state::library_runtime(&code, library)
+        .expect("library runtime parses")
+        .expect("rdat present");
+    let export = runtime
+        .exports
+        .iter()
+        .find(|export| export.name == "myClosestHit")
+        .expect("closest hit export");
+    assert_eq!(export.stage, ShaderStage::ClosestHit);
+    assert!(
+        export
+            .reflection
+            .bindings
+            .iter()
+            .any(|binding| binding.name == "g_texture")
+    );
+    assert!(
+        export
+            .reflection
+            .bindings
+            .iter()
+            .any(|binding| binding.name == "g_sampler")
+    );
 }
 
 #[test]

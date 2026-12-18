@@ -7,6 +7,7 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub mod sampling;
+pub(crate) mod scope;
 pub mod state;
 pub mod stateobject;
 

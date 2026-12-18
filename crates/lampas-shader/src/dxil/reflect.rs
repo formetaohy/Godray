@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::binding::BindingKind;
 use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
 use crate::dxil::metadata::{self, DxilMetadata};
@@ -111,16 +113,44 @@ fn binding_kind(class: u32, kind: u32) -> BindingKind {
     BindingKind::StorageBuffer { read_only: true }
 }
 
+pub fn resource_binding(resource: &rdat::Resource) -> ResourceBinding {
+    ResourceBinding {
+        name: resource.name.clone(),
+        kind: binding_kind(resource.class, resource.kind),
+        register: resource.lower_bound,
+        space: resource.space,
+        count: resource.count(),
+    }
+}
+
 pub fn resource_bindings(data: &RuntimeData) -> Vec<ResourceBinding> {
-    let mut bindings = Vec::with_capacity(data.resources.len());
-    for resource in &data.resources {
-        bindings.push(ResourceBinding {
-            name: resource.name.clone(),
-            kind: binding_kind(resource.class, resource.kind),
-            register: resource.lower_bound,
-            space: resource.space,
-            count: resource.count(),
-        });
+    data.resources.iter().map(resource_binding).collect()
+}
+
+pub fn function_bindings(
+    resources: &[rdat::Resource],
+    reflection: &[ResourceBinding],
+    function: &rdat::Function,
+) -> Vec<ResourceBinding> {
+    let mut selected = BTreeSet::new();
+    let mut bindings = Vec::new();
+    for &index in &function.resources {
+        let Some(resource) = resources.get(index as usize) else {
+            continue;
+        };
+        if !selected.insert((resource.space, resource.lower_bound)) {
+            continue;
+        }
+        let mut binding = resource_binding(resource);
+        if let Some(debug) = reflection.iter().find(|candidate| {
+            candidate.space == binding.space
+                && candidate.register == binding.register
+                && candidate.kind == binding.kind
+        }) && !debug.name.is_empty()
+        {
+            binding.name = debug.name.clone();
+        }
+        bindings.push(binding);
     }
     bindings
 }

@@ -2,7 +2,8 @@ use crate::access;
 use crate::capture::{Capture, FrameOp};
 use crate::frame::{DeviceEvent, Event, Frame};
 use crate::order::{
-    Frontier, FrontierAccess, FrontierEvent, FrontierRelease, FrontierSignal, space_of,
+    Frontier, FrontierAccess, FrontierEvent, FrontierHistory, FrontierRelease, FrontierSignal,
+    space_of,
 };
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{HostEventKind, Object};
@@ -38,6 +39,9 @@ pub(crate) struct FrontierState {
     families: BTreeMap<u32, u32>,
     folds: BTreeMap<ObjectId, FoldResource>,
     accesses: Vec<FrontierAccess>,
+    history: FrontierHistory,
+    history_signals: BTreeMap<ObjectId, Vec<(u64, u64, Option<u32>)>>,
+    history_consumed: BTreeMap<ObjectId, BTreeSet<u64>>,
 }
 
 impl FrontierState {
@@ -62,6 +66,9 @@ impl FrontierState {
                 .collect(),
             folds: BTreeMap::new(),
             accesses: Vec::new(),
+            history: FrontierHistory::default(),
+            history_signals: BTreeMap::new(),
+            history_consumed: BTreeMap::new(),
         }
     }
 
@@ -96,9 +103,197 @@ impl FrontierState {
             for access in frame_accesses {
                 self.insert_access(capture, access);
             }
+            self.absorb_history(capture, &operations);
             self.advanced += 1;
         }
         Ok(())
+    }
+
+    fn absorb_history(&mut self, capture: &Capture, operations: &[&FrameOp]) {
+        let mut frame_submissions: Vec<(u64, u32)> = Vec::new();
+        let mut frame_signals: Vec<(u64, ObjectId, u64, Option<u32>)> = Vec::new();
+        let mut frame_waits: Vec<(u64, ObjectId, u64)> = Vec::new();
+        let mut signaled: Vec<(u64, u32)> = Vec::new();
+        for operation in operations {
+            match operation {
+                FrameOp::Submit(submission) => {
+                    frame_submissions.push((submission.sequence, submission.queue));
+                    for signal in &submission.signals {
+                        frame_signals.push((
+                            submission.sequence,
+                            signal.semaphore,
+                            signal.value,
+                            Some(submission.queue),
+                        ));
+                    }
+                    for wait in &submission.waits {
+                        frame_waits.push((submission.sequence, wait.semaphore, wait.value));
+                    }
+                    if !submission.signals.is_empty() || !submission.fence.is_none() {
+                        signaled.push((submission.sequence, submission.queue));
+                    }
+                }
+                FrameOp::SparseBind(bind) => {
+                    frame_submissions.push((bind.sequence, bind.queue));
+                    for signal in &bind.signals {
+                        frame_signals.push((
+                            bind.sequence,
+                            signal.semaphore,
+                            signal.value,
+                            Some(bind.queue),
+                        ));
+                    }
+                    for wait in &bind.waits {
+                        frame_waits.push((bind.sequence, wait.semaphore, wait.value));
+                    }
+                    if !bind.signals.is_empty() {
+                        signaled.push((bind.sequence, bind.queue));
+                    }
+                }
+                FrameOp::Acquire(acquire) => {
+                    if let Some(semaphore) = acquire.semaphore {
+                        frame_signals.push((acquire.sequence, semaphore, 0, Some(acquire.queue)));
+                    }
+                }
+                FrameOp::Present(present) => {
+                    for wait in &present.waits {
+                        frame_waits.push((present.sequence, wait.semaphore, wait.value));
+                    }
+                }
+                FrameOp::HostEvent(event) => match &event.kind {
+                    HostEventKind::SemaphoreSignal { semaphore, value } => {
+                        frame_signals.push((event.sequence, *semaphore, *value, None));
+                    }
+                    HostEventKind::SemaphoreWait { semaphores } => {
+                        for (semaphore, value) in semaphores {
+                            frame_waits.push((event.sequence, *semaphore, *value));
+                        }
+                    }
+                    _ => {}
+                },
+                FrameOp::EventStates(_)
+                | FrameOp::HostImage(_)
+                | FrameOp::HostWrite(_)
+                | FrameOp::QueryPoolReset(_) => {}
+            }
+        }
+        for &(sequence, queue) in &frame_submissions {
+            if !self.history.submissions.contains(&(sequence, queue)) {
+                self.history.submissions.push((sequence, queue));
+            }
+        }
+        for (sequence, semaphore, value, queue) in frame_signals {
+            self.history_signals
+                .entry(semaphore)
+                .or_default()
+                .push((sequence, value, queue));
+        }
+        frame_waits.sort_unstable();
+        let queues: BTreeMap<u64, u32> = self.history.submissions.iter().copied().collect();
+        for (consumer, semaphore, value) in frame_waits {
+            let Some(candidates) = self.history_signals.get(&semaphore).cloned() else {
+                continue;
+            };
+            let timeline = self.timeline.contains(&semaphore);
+            let mut eligible: Vec<(u64, Option<u32>)> = candidates
+                .into_iter()
+                .filter(|(sequence, signal_value, _)| {
+                    *sequence < consumer
+                        && (!timeline || *signal_value >= value)
+                        && (timeline
+                            || !self
+                                .history_consumed
+                                .get(&semaphore)
+                                .is_some_and(|used| used.contains(sequence)))
+                })
+                .map(|(sequence, _, queue)| (sequence, queue))
+                .collect();
+            eligible.sort_unstable_by_key(|(sequence, _)| *sequence);
+            if eligible.is_empty() {
+                continue;
+            }
+            let consumer_queue = queues.get(&consumer).copied();
+            let producer = if timeline {
+                if eligible.len() == 1 {
+                    eligible[0].0
+                } else {
+                    continue;
+                }
+            } else {
+                let first = eligible[0];
+                let same_queue = consumer_queue.is_some() && first.1 == consumer_queue;
+                if eligible.len() == 1 || same_queue {
+                    self.history_consumed
+                        .entry(semaphore)
+                        .or_default()
+                        .insert(first.0);
+                    first.0
+                } else {
+                    continue;
+                }
+            };
+            self.history.execution_edges.push((producer, consumer));
+            self.history.memory_edges.push((producer, consumer));
+        }
+        for &(sequence, queue) in &signaled {
+            for &(candidate, candidate_queue) in &self.history.submissions {
+                if candidate_queue == queue && candidate < sequence {
+                    self.history.memory_edges.push((candidate, sequence));
+                }
+            }
+        }
+        let mut fence_signals: BTreeMap<ObjectId, Vec<u64>> = BTreeMap::new();
+        for operation in &capture.frame_ops {
+            let FrameOp::Submit(submission) = operation else {
+                continue;
+            };
+            fence_signals
+                .entry(submission.fence)
+                .or_default()
+                .push(submission.sequence);
+        }
+        for sequences in fence_signals.values_mut() {
+            sequences.sort_unstable();
+            sequences.dedup();
+        }
+        let fence_armed = |fence: ObjectId, before: u64| -> Option<u64> {
+            let sequences = fence_signals.get(&fence)?;
+            let count = sequences.partition_point(|sequence| *sequence < before);
+            sequences.get(count.checked_sub(1)?).copied()
+        };
+        for operation in operations {
+            let FrameOp::HostEvent(event) = operation else {
+                continue;
+            };
+            match &event.kind {
+                HostEventKind::QueueIdle { queue } => {
+                    for &(sequence, submission_queue) in &self.history.submissions {
+                        if submission_queue == *queue && sequence < event.sequence {
+                            self.history.covered.insert(sequence);
+                        }
+                    }
+                }
+                HostEventKind::FenceWait { fences, .. } | HostEventKind::FenceReset { fences } => {
+                    for fence in fences {
+                        if let Some(armed) = fence_armed(*fence, event.sequence) {
+                            self.history.covered.insert(armed);
+                            if let Some(queue) = queues.get(&armed).copied() {
+                                for &(sequence, submission_queue) in &self.history.submissions {
+                                    if submission_queue == queue && sequence <= armed {
+                                        self.history.covered.insert(sequence);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.history.execution_edges.sort_unstable();
+        self.history.execution_edges.dedup();
+        self.history.memory_edges.sort_unstable();
+        self.history.memory_edges.dedup();
     }
 
     fn absorb_operation(&mut self, operation: &FrameOp) {
@@ -312,6 +507,7 @@ impl FrontierState {
         signals.sort_by_key(|signal| signal.sequence);
         frontier.signals = signals;
         frontier.events = self.latest_event.values().cloned().collect();
+        frontier.history = self.history.clone();
         frontier.releases = self
             .latest_release
             .values()

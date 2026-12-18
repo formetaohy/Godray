@@ -15,8 +15,14 @@ use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
+use super::scope::{
+    BindingScope, RootArgumentValue, gpu_address_buffer, gpu_handle_reference,
+    local_record_argument, local_record_offsets, root_argument_slot,
+};
 use super::state::{D3d12State, RootArgument};
-use super::stateobject::{ExportReflection, signature_desc, state_graph};
+use super::stateobject::{
+    generic_program, program_name, signature_desc, state_graph, work_graph_program,
+};
 
 fn is_draw_or_dispatch(command: &md::Command) -> bool {
     matches!(
@@ -653,18 +659,18 @@ fn resolve_bound_buffers(
     Ok(())
 }
 
-struct RayRecord {
-    export: String,
-    arguments: Vec<u8>,
+pub(super) struct RayRecord {
+    pub(super) export: String,
+    pub(super) arguments: Vec<u8>,
 }
 
-fn table_content(capture: &Capture, frame: u32, resource: ObjectId) -> Option<&[u8]> {
+pub(super) fn table_content(capture: &Capture, frame: u32, resource: ObjectId) -> Option<&[u8]> {
     capture
         .content(frame, resource, ContentStage::End)
         .or_else(|| capture.content(frame, resource, ContentStage::Start))
 }
 
-fn decode_ray_record(
+pub(super) fn decode_ray_record(
     capture: &Capture,
     frame: u32,
     range: Option<&md::BufferRange>,
@@ -683,7 +689,7 @@ fn decode_ray_record(
     })
 }
 
-fn decode_ray_table(
+pub(super) fn decode_ray_table(
     capture: &Capture,
     frame: u32,
     table: Option<&md::BufferRangeStride>,
@@ -723,54 +729,6 @@ fn decode_ray_table(
     records
 }
 
-fn gpu_handle_reference(capture: &Capture, ptr: u64) -> Option<md::DescriptorRef> {
-    for (heap, desc) in &capture.descriptor_heaps {
-        if desc.increment == 0 || ptr < desc.gpu_start {
-            continue;
-        }
-        let offset = ptr - desc.gpu_start;
-        if !offset.is_multiple_of(u64::from(desc.increment)) {
-            continue;
-        }
-        let index = offset / u64::from(desc.increment);
-        if index < u64::from(desc.num_descriptors) {
-            return Some(md::DescriptorRef {
-                heap: *heap,
-                index: index as u32,
-            });
-        }
-    }
-    None
-}
-
-fn gpu_address_buffer(capture: &Capture, address: u64) -> Option<(ObjectId, u64)> {
-    for (resource, base) in &capture.buffer_addresses {
-        if address < *base {
-            continue;
-        }
-        let size = match &capture.resources.get(resource)?.resource.kind {
-            md::ResourceKind::Buffer { size } => *size,
-            md::ResourceKind::Texture(_) => continue,
-        };
-        let offset = address - base;
-        if offset < size.max(1) {
-            return Some((*resource, offset));
-        }
-    }
-    None
-}
-
-enum RecordSlot {
-    Constants(Vec<u32>),
-    Table(md::DescriptorRef),
-    Buffer(ObjectId, u64),
-}
-
-struct BindingScope<'a> {
-    signature: &'a lampas_direct3d::windows::root_signature::RootSignatureDesc,
-    argument: &'a dyn Fn(usize) -> Option<RecordSlot>,
-}
-
 fn emit_state_bindings(
     capture: &Capture,
     descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
@@ -801,7 +759,7 @@ fn emit_state_bindings(
                     } if *space == cbuffer.space && *register == cbuffer.register => {
                         handled = true;
                         let bytes = root_argument(index).and_then(|slot| match slot {
-                            RecordSlot::Constants(values) => {
+                            RootArgumentValue::Constants(values) => {
                                 let mut words = values;
                                 words.resize(*count as usize, 0);
                                 let mut bytes = Vec::with_capacity(words.len() * 4);
@@ -839,7 +797,11 @@ fn emit_state_bindings(
                     } if *space == cbuffer.space && *register == cbuffer.register => {
                         handled = true;
                         let argument = root_argument(index).and_then(|slot| match slot {
-                            RecordSlot::Buffer(resource, offset) => Some((resource, offset)),
+                            RootArgumentValue::Buffer {
+                                kind: md::RootBufferViewKind::ConstantBuffer,
+                                resource,
+                                offset,
+                            } => Some((resource, offset)),
                             _ => None,
                         });
                         let Some((resource, offset)) = argument else {
@@ -902,7 +864,7 @@ fn emit_state_bindings(
                     RootParameterBody::DescriptorTable { ranges } => {
                         let slot = root_argument(index);
                         let argument = slot.as_ref().and_then(|slot| match slot {
-                            RecordSlot::Table(base) => Some(*base),
+                            RootArgumentValue::Table(base) => Some(*base),
                             _ => None,
                         });
                         match descriptor_table_binding(descriptors, ranges, argument, cbuffer) {
@@ -994,105 +956,6 @@ fn emit_state_bindings(
         }
     }
 }
-fn program_identifier_bytes(identifier: &md::ProgramIdentifier) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32);
-    for word in identifier.opaque_data {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bytes
-}
-
-const STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE: u32 = 0x40;
-
-fn root_argument_slot(
-    arguments: &BTreeMap<u32, RootArgument>,
-) -> impl Fn(usize) -> Option<RecordSlot> + '_ {
-    move |index| match arguments.get(&(index as u32)) {
-        Some(RootArgument::Constants { values }) => Some(RecordSlot::Constants(values.clone())),
-        Some(RootArgument::Table { base }) => Some(RecordSlot::Table(*base)),
-        Some(RootArgument::Buffer {
-            resource, offset, ..
-        }) => Some(RecordSlot::Buffer(*resource, *offset)),
-        None => None,
-    }
-}
-
-fn root_parameter_record_bytes(body: &RootParameterBody) -> u64 {
-    match body {
-        RootParameterBody::Constants { count, .. } => u64::from(*count) * 4,
-        _ => 8,
-    }
-}
-
-fn local_record_offsets(
-    desc: &lampas_direct3d::windows::root_signature::RootSignatureDesc,
-) -> Vec<u64> {
-    let mut offsets = Vec::with_capacity(desc.parameters.len());
-    let mut cursor = 0u64;
-    for parameter in &desc.parameters {
-        offsets.push(cursor);
-        cursor = cursor.saturating_add(root_parameter_record_bytes(&parameter.body));
-    }
-    offsets
-}
-
-fn local_record_footprint(
-    desc: &lampas_direct3d::windows::root_signature::RootSignatureDesc,
-) -> u64 {
-    desc.parameters
-        .iter()
-        .map(|parameter| root_parameter_record_bytes(&parameter.body))
-        .fold(0u64, u64::saturating_add)
-}
-
-fn local_record_argument(
-    capture: &Capture,
-    desc: &lampas_direct3d::windows::root_signature::RootSignatureDesc,
-    offsets: &[u64],
-    bytes: &[u8],
-    index: usize,
-) -> Option<RecordSlot> {
-    let body = &desc.parameters.get(index)?.body;
-    let cursor = usize::try_from(*offsets.get(index)?).ok()?;
-    match body {
-        RootParameterBody::Constants { count, .. } => {
-            let count = usize::try_from(*count).ok()?;
-            let end = cursor.checked_add(count.checked_mul(4)?)?;
-            let slice = bytes.get(cursor..end)?;
-            let mut words = Vec::with_capacity(count);
-            for chunk in slice.as_chunks::<4>().0 {
-                words.push(u32::from_le_bytes(*chunk));
-            }
-            Some(RecordSlot::Constants(words))
-        }
-        RootParameterBody::DescriptorTable { .. } => {
-            let end = cursor.checked_add(8)?;
-            let handle: [u8; 8] = bytes.get(cursor..end)?.try_into().ok()?;
-            let address = u64::from_le_bytes(handle);
-            gpu_handle_reference(capture, address).map(RecordSlot::Table)
-        }
-        RootParameterBody::Descriptor {
-            kind: RootDescriptorKind::Cbv,
-            ..
-        } => {
-            let end = cursor.checked_add(8)?;
-            let handle: [u8; 8] = bytes.get(cursor..end)?.try_into().ok()?;
-            let address = u64::from_le_bytes(handle);
-            gpu_address_buffer(capture, address)
-                .map(|(resource, offset)| RecordSlot::Buffer(resource, offset))
-        }
-        _ => None,
-    }
-}
-
-struct WorkGraphInstance {
-    label: String,
-    export: ExportReflection,
-    explicit_index: Option<u32>,
-    local_signature: Option<lampas_direct3d::windows::root_signature::RootSignatureDesc>,
-    local_index: Option<u32>,
-    local_record: Option<Vec<u8>>,
-}
 
 #[allow(clippy::too_many_arguments)]
 fn work_graph_constants_text(
@@ -1105,221 +968,16 @@ fn work_graph_constants_text(
     stage_filter: Option<ShaderStage>,
     search: &DebugSearch,
 ) -> Result<String, Error> {
-    let identifier = program_identifier_bytes(&program_identifier);
-    let (state_object, captured_name) = capture
-        .state_object_identifiers
-        .iter()
-        .find_map(|((object, kind, name), data)| {
-            (*kind == md::IdentifierKind::Program && data.as_slice() == identifier.as_slice())
-                .then(|| (*object, name.clone()))
-        })
-        .or_else(|| state.state_object.map(|object| (object, String::new())))
-        .ok_or_else(|| {
-            Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                "Direct3D 12 SetProgram used a program identifier that was not recorded by capture"
-                    .to_owned(),
-            ))
-        })?;
-    if !capture.state_objects.contains_key(&state_object) {
-        return Err(Error::Direct3D(
-            lampas_direct3d::file::Error::MissingStateObject {
-                state_object: state_object.raw(),
-            },
-        ));
-    }
-    let graph = state_graph(capture, state_object, search)?;
-    let program_name = if !captured_name.is_empty() {
-        if !graph.work_graphs.contains_key(&captured_name) {
-            return Err(Error::UnsupportedQuery(format!(
-                "Direct3D 12 state object {} has no work graph program {captured_name:?}",
-                state_object.raw()
-            )));
-        }
-        captured_name
-    } else if graph.work_graphs.len() == 1 {
-        graph
-            .work_graphs
-            .keys()
-            .next()
-            .expect("one work graph program")
-            .clone()
-    } else {
-        return Err(Error::UnsupportedQuery(format!(
-            "Direct3D 12 state object {} has no recorded work graph program identifier",
-            state_object.raw()
-        )));
-    };
-    let nodes = graph
-        .work_graphs
-        .get(&program_name)
-        .expect("work graph program was just checked");
-    let mut instances: Vec<WorkGraphInstance> = Vec::new();
-    let mut explicit_exports: BTreeSet<String> = BTreeSet::new();
-    for node in nodes {
-        let Some(export) = graph.exports.get(&node.shader).cloned() else {
-            return Err(Error::UnsupportedQuery(format!(
-                "Direct3D 12 work graph {program_name:?} node shader {:?} has no reflection export",
-                node.shader
-            )));
-        };
-        explicit_exports.insert(node.shader.clone());
-        let explicit_index = match node.overrides.local_root_arguments_table_index {
-            Some(index) if index != u32::MAX => Some(index),
-            Some(_) => None,
-            None => export.local_root_arguments_table_index,
-        };
-        let label = node
-            .overrides
-            .new_name
-            .as_ref()
-            .map(|id| format!("{}[{}]", id.name, id.array_index))
-            .unwrap_or_else(|| node.shader.clone());
-        instances.push(WorkGraphInstance {
-            label,
-            export,
-            explicit_index,
-            local_signature: None,
-            local_index: None,
-            local_record: None,
-        });
-    }
-    for (name, export) in &graph.exports {
-        if export.stage == ShaderStage::Node && !explicit_exports.contains(name) {
-            instances.push(WorkGraphInstance {
-                label: name.clone(),
-                export: export.clone(),
-                explicit_index: export.local_root_arguments_table_index,
-                local_signature: None,
-                local_index: None,
-                local_record: None,
-            });
-        }
-    }
-    let global_desc = graph
-        .global_blob
-        .as_deref()
-        .map(signature_desc)
-        .transpose()?;
-    let default_signature = graph
-        .export_default_signature
-        .first()
-        .map(|(_, blob)| blob.as_slice());
-    for instance in &mut instances {
-        let blob = graph
-            .export_signature
-            .get(&instance.export.name)
-            .map(Vec::as_slice)
-            .or(default_signature);
-        if let Some(blob) = blob {
-            instance.local_signature = Some(signature_desc(blob)?);
-        }
-    }
-    let mut used_indices = BTreeSet::new();
-    for instance in &instances {
-        if instance.local_signature.is_some()
-            && let Some(index) = instance.explicit_index
-        {
-            used_indices.insert(index);
-        }
-    }
-    let mut next_index = 0u32;
-    for instance in &mut instances {
-        if instance.local_signature.is_none() {
-            continue;
-        }
-        if let Some(index) = instance.explicit_index {
-            instance.local_index = Some(index);
-        } else {
-            while used_indices.contains(&next_index) {
-                next_index = next_index.checked_add(1).ok_or_else(|| {
-                    Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                        "Direct3D 12 work graph node local root arguments table index overflow"
-                            .to_owned(),
-                    ))
-                })?;
-            }
-            used_indices.insert(next_index);
-            instance.local_index = Some(next_index);
-            next_index = next_index.saturating_add(1);
-        }
-    }
     let written = written_before(capture, frame, event);
-    let mut table_resources = BTreeSet::new();
-    if let Some(range) = node_local_root_arguments_table
-        && instances
-            .iter()
-            .any(|instance| instance.local_signature.is_some())
-    {
-        table_resources.insert(range.address.resource);
-    }
-    let table_contents = load_resource_contents(capture, frame, event, &written, &table_resources)?;
-    for instance in &mut instances {
-        let (Some(range), Some(desc), Some(index)) = (
-            node_local_root_arguments_table,
-            &instance.local_signature,
-            instance.local_index,
-        ) else {
-            continue;
-        };
-        let footprint = local_record_footprint(desc);
-        if range.stride != 0 && range.stride < footprint {
-            return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                format!(
-                    "Direct3D 12 work graph node local root arguments table stride {} is smaller than local root signature footprint {footprint}",
-                    range.stride
-                ),
-            )));
-        }
-        let offset = range
-            .address
-            .offset
-            .checked_add(u64::from(index).checked_mul(range.stride).ok_or_else(|| {
-                Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                    "Direct3D 12 work graph node local root arguments row offset overflow"
-                        .to_owned(),
-                ))
-            })?)
-            .ok_or_else(|| {
-                Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                    "Direct3D 12 work graph node local root arguments row offset overflow"
-                        .to_owned(),
-                ))
-            })?;
-        let end = offset.checked_add(footprint).ok_or_else(|| {
-            Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                "Direct3D 12 work graph node local root arguments row size overflow".to_owned(),
-            ))
-        })?;
-        if range.size != 0
-            && end
-                > range
-                    .address
-                    .offset
-                    .checked_add(range.size)
-                    .ok_or_else(|| {
-                        Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                            "Direct3D 12 work graph node local root arguments table size overflow"
-                                .to_owned(),
-                        ))
-                    })?
-        {
-            return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
-                format!(
-                    "Direct3D 12 work graph node local root arguments table entry {index} lies outside the table"
-                ),
-            )));
-        }
-        if let Some(data) = table_contents.get(&range.address.resource) {
-            let start = usize::try_from(offset).ok();
-            let end = usize::try_from(end).ok();
-            if let (Some(start), Some(end)) = (start, end)
-                && let Some(bytes) = data.get(start..end)
-            {
-                instance.local_record = Some(bytes.to_vec());
-            }
-        }
-    }
-    let arguments = if graph.object_flags & STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE != 0 {
+    let program = work_graph_program(
+        capture,
+        state.state_object,
+        &program_identifier,
+        node_local_root_arguments_table,
+        search,
+        &|resources| load_resource_contents(capture, frame, event, &written, resources),
+    )?;
+    let arguments = if program.uses_graphics_state {
         &state.graphics_arguments
     } else {
         &state.compute_arguments
@@ -1328,8 +986,8 @@ fn work_graph_constants_text(
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();
     let mut resolved = Vec::new();
-    for instance in &instances {
-        if instance.export.constant_buffers.is_empty() {
+    for instance in &program.instances {
+        if instance.export.reflection.constant_buffers.is_empty() {
             continue;
         }
         let stage_matches = stage_filter.is_none_or(|requested| {
@@ -1339,16 +997,12 @@ fn work_graph_constants_text(
         if !stage_matches {
             continue;
         }
-        let reflection = Reflection {
-            stage: instance.export.stage,
-            constant_buffers: instance.export.constant_buffers.clone(),
-            bindings: Vec::new(),
-        };
         let mut scopes = Vec::with_capacity(2);
-        if let Some(desc) = &global_desc {
+        if let Some(desc) = &program.global_desc {
             scopes.push(BindingScope {
                 signature: desc,
                 argument: &global_argument,
+                label: "root",
             });
         }
         let local_offsets = instance.local_signature.as_ref().map(local_record_offsets);
@@ -1362,6 +1016,7 @@ fn work_graph_constants_text(
             scopes.push(BindingScope {
                 signature: desc,
                 argument: &local_closure,
+                label: "local-root",
             });
         }
         emit_state_bindings(
@@ -1370,7 +1025,7 @@ fn work_graph_constants_text(
             &mut bindings,
             instance.export.stage,
             Some(&instance.label),
-            &reflection,
+            &instance.export.reflection,
             &scopes,
             &mut needed,
             &mut resolved,
@@ -1415,9 +1070,96 @@ fn state_object_constants_text(
     let is_raytracing =
         object.desc.object_type == 1 || matches!(command, md::Command::DispatchRays { .. });
     if !is_raytracing {
-        return Err(Error::UnsupportedQuery(
-            "Direct3D 12 non-raytracing state object constants are not decoded yet".to_owned(),
-        ));
+        let Some(md::SetProgram::GenericPipeline { program_identifier }) = &state.program else {
+            return Err(Error::UnsupportedQuery(format!(
+                "Direct3D 12 state object {} constants need a generic or raytracing program",
+                state_object.raw()
+            )));
+        };
+        let name = program_name(capture, state_object, program_identifier)?;
+        let (declared, _) = generic_program(capture, state_object, &name)?;
+        let selected: Vec<_> = if declared.is_empty() {
+            graph.exports.values().cloned().collect()
+        } else {
+            declared
+                .iter()
+                .filter_map(|name| graph.exports.get(name).cloned())
+                .collect()
+        };
+        let graphics = selected.iter().any(|export| {
+            matches!(
+                export.stage,
+                ShaderStage::Vertex
+                    | ShaderStage::Fragment
+                    | ShaderStage::Geometry
+                    | ShaderStage::TessellationControl
+                    | ShaderStage::TessellationEvaluation
+                    | ShaderStage::Task
+                    | ShaderStage::Mesh
+            )
+        });
+        let arguments = if graphics {
+            &state.graphics_arguments
+        } else {
+            &state.compute_arguments
+        };
+        let global_argument = root_argument_slot(arguments);
+        let global_desc = match graph.global_blob.as_deref() {
+            Some(blob) => Some(signature_desc(blob)?),
+            None => state
+                .root_signature_blob(capture, graphics)
+                .map(signature_desc)
+                .transpose()?,
+        };
+        let mut bindings = Vec::new();
+        let mut needed = BTreeSet::new();
+        let mut resolved = Vec::new();
+        if let Some(desc) = &global_desc {
+            let global_scope = [BindingScope {
+                signature: desc,
+                argument: &global_argument,
+                label: "root",
+            }];
+            for export in &selected {
+                if export.constant_buffers().is_empty() {
+                    continue;
+                }
+                if stage_filter.is_some_and(|requested| requested != export.stage) {
+                    continue;
+                }
+                let reflection = Reflection {
+                    stage: export.stage,
+                    constant_buffers: export.constant_buffers().to_vec(),
+                    bindings: Vec::new(),
+                };
+                emit_state_bindings(
+                    capture,
+                    &state.descriptors,
+                    &mut bindings,
+                    export.stage,
+                    None,
+                    &reflection,
+                    &global_scope,
+                    &mut needed,
+                    &mut resolved,
+                );
+            }
+        }
+        let written = written_before(capture, frame, event);
+        resolve_bound_buffers(
+            capture,
+            frame,
+            event,
+            &written,
+            &needed,
+            &resolved,
+            &mut bindings,
+        )?;
+        return Ok(crate::constants::constants_text(&Constants {
+            frame,
+            event,
+            bindings,
+        }));
     }
     let mut bindings = Vec::new();
     let mut identifiers: BTreeMap<Vec<u8>, String> = BTreeMap::new();
@@ -1442,11 +1184,19 @@ fn state_object_constants_text(
         .transpose()?;
     let compute_arguments = state.compute_arguments.clone();
     let global_argument = |index: usize| match compute_arguments.get(&(index as u32)) {
-        Some(RootArgument::Constants { values }) => Some(RecordSlot::Constants(values.clone())),
-        Some(RootArgument::Table { base }) => Some(RecordSlot::Table(*base)),
+        Some(RootArgument::Constants { values }) => {
+            Some(RootArgumentValue::Constants(values.clone()))
+        }
+        Some(RootArgument::Table { base }) => Some(RootArgumentValue::Table(*base)),
         Some(RootArgument::Buffer {
-            resource, offset, ..
-        }) => Some(RecordSlot::Buffer(*resource, *offset)),
+            kind,
+            resource,
+            offset,
+        }) => Some(RootArgumentValue::Buffer {
+            kind: *kind,
+            resource: *resource,
+            offset: *offset,
+        }),
         None => None,
     };
     let mut needed = BTreeSet::new();
@@ -1455,9 +1205,10 @@ fn state_object_constants_text(
         let global_scope = [BindingScope {
             signature: desc,
             argument: &global_argument,
+            label: "root",
         }];
         for export in &exports {
-            if export.constant_buffers.is_empty() {
+            if export.constant_buffers().is_empty() {
                 continue;
             }
             if stage_filter.is_some_and(|requested| requested != export.stage) {
@@ -1465,7 +1216,7 @@ fn state_object_constants_text(
             }
             let reflection = Reflection {
                 stage: export.stage,
-                constant_buffers: export.constant_buffers.clone(),
+                constant_buffers: export.constant_buffers().to_vec(),
                 bindings: Vec::new(),
             };
             emit_state_bindings(
@@ -1537,11 +1288,11 @@ fn state_object_constants_text(
                         for chunk in bytes.as_chunks::<4>().0 {
                             out.push(u32::from_le_bytes(*chunk));
                         }
-                        Some(RecordSlot::Constants(out))
+                        Some(RootArgumentValue::Constants(out))
                     }
                     Some(RootParameterBody::DescriptorTable { .. }) => {
                         let bytes = arguments.get(cursor..cursor.checked_add(8)?)?;
-                        resolve_gpu_reference(bytes).map(RecordSlot::Table)
+                        resolve_gpu_reference(bytes).map(RootArgumentValue::Table)
                     }
                     Some(RootParameterBody::Descriptor {
                         kind: RootDescriptorKind::Cbv,
@@ -1550,8 +1301,13 @@ fn state_object_constants_text(
                         let bytes = arguments.get(cursor..cursor.checked_add(8)?)?;
                         let handle: [u8; 8] = bytes.try_into().ok()?;
                         let address = u64::from_le_bytes(handle);
-                        gpu_address_buffer(capture, address)
-                            .map(|(resource, offset)| RecordSlot::Buffer(resource, offset))
+                        gpu_address_buffer(capture, address).map(|(resource, offset)| {
+                            RootArgumentValue::Buffer {
+                                kind: md::RootBufferViewKind::ConstantBuffer,
+                                resource,
+                                offset,
+                            }
+                        })
                     }
                     _ => None,
                 }
@@ -1564,13 +1320,14 @@ fn state_object_constants_text(
                 let reflection = Reflection {
                     stage: export_stage,
                     constant_buffers: export_reflection
-                        .map(|entry| entry.constant_buffers.clone())
+                        .map(|entry| entry.constant_buffers().to_vec())
                         .unwrap_or_default(),
                     bindings: Vec::new(),
                 };
                 let local_scope = [BindingScope {
                     signature: &desc,
                     argument: &record_argument,
+                    label: "local-root",
                 }];
                 emit_state_bindings(
                     capture,

@@ -545,6 +545,53 @@ fn assert_exact_parity(name: &str, mode: &str, instances: u32) {
 }
 
 #[test]
+fn stack_symbols_hardware() {
+    let capture = match capture_api_format("stack-symbols", "vertex", 1, false, false) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 12 stack symbol hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 12 stack symbol setup failed: {reason}"),
+    };
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_lampas_d3d12_geometry_probe"));
+    if !probe.with_extension("pdb").is_file() {
+        eprintln!("skipping Direct3D 12 stack symbol hardware test: probe PDB is missing");
+        return;
+    }
+    let symbols = probe.parent().expect("probe directory");
+    let symbols_arg = symbols.to_string_lossy().into_owned();
+    let capture_arg = capture.capture.to_string_lossy().into_owned();
+    let event_arg = capture.event.to_string();
+    let output = lampas(
+        &capture.registry,
+        &[
+            "stack",
+            &capture_arg,
+            "--event",
+            &event_arg,
+            "--symbols",
+            &symbols_arg,
+        ],
+    );
+    let listing = text(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stack failed:\nstdout:{listing}\nstderr:{}",
+        text(&output.stderr)
+    );
+    assert!(
+        listing.contains("lampas_d3d12_geometry_probe.exe+"),
+        "stack listing lacks probe module:\n{listing}"
+    );
+    assert!(
+        listing.contains("symbol=") || listing.contains("source="),
+        "stack listing lacks symbols resolved from the real probe PDB:\n{listing}"
+    );
+    eprintln!("{listing}");
+}
+
+#[test]
 fn instrumentation_counts_and_values_hardware() {
     for dxbc in [true, false] {
         let capture = match capture_api_format(

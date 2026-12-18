@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_model::vulkan::{Object, Submission, SubresourceRange};
@@ -24,28 +24,60 @@ impl UnorderedSpan {
     }
 }
 
+pub(crate) const IMAGE_TILE: u32 = 16;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Space {
     Buffer {
         size: u64,
     },
     Image {
+        extent: [u32; 3],
         mips: u64,
         layers: u64,
         aspects: u32,
+        tile_prefix: [u64; 17],
     },
     Opaque,
 }
 
+fn mip_extent(extent: [u32; 3], mip: u32) -> [u32; 3] {
+    let shift = mip.min(31);
+    [
+        (extent[0] >> shift).max(1),
+        (extent[1] >> shift).max(1),
+        (extent[2] >> shift).max(1),
+    ]
+}
+
+fn tile_extent(extent: [u32; 3]) -> [u32; 3] {
+    [
+        extent[0].div_ceil(IMAGE_TILE),
+        extent[1].div_ceil(IMAGE_TILE),
+        extent[2].div_ceil(IMAGE_TILE),
+    ]
+}
+
 impl Space {
-    pub(crate) fn image(mips: u64, layers: u64, aspects: u32) -> Space {
+    pub(crate) fn image(extent: [u32; 3], mips: u64, layers: u64, aspects: u32) -> Space {
         let cells = mips.max(1).checked_mul(layers.max(1));
+        let mips = u64::from(mips.clamp(1, 16) as u32);
+        let mut tile_prefix = [0u64; 17];
+        for mip in 0..mips {
+            let tiles = tile_extent(mip_extent(extent, mip as u32));
+            let count = u64::from(tiles[0])
+                .saturating_mul(u64::from(tiles[1]))
+                .saturating_mul(u64::from(tiles[2]));
+            tile_prefix[mip as usize + 1] = tile_prefix[mip as usize].saturating_add(count);
+        }
         match cells {
             Some(cells) if cells <= lampas_model::vulkan::object::MAX_IMAGE_SUBRESOURCES => {
                 Space::Image {
-                    mips: mips.max(1),
+                    extent,
+                    mips,
                     layers: layers.max(1),
                     aspects,
+                    tile_prefix,
                 }
             }
             _ => Space::Opaque,
@@ -59,11 +91,15 @@ impl Space {
                 mips,
                 layers,
                 aspects,
+                tile_prefix,
+                ..
             } => {
                 let slots = u64::from(aspects.count_ones()).max(1);
-                mips.max(1)
+                let tiles = tile_prefix[mips.min(16) as usize];
+                slots
                     .saturating_mul(layers.max(1))
-                    .saturating_mul(slots)
+                    .saturating_mul(tiles)
+                    .max(1)
             }
             Self::Opaque => 1,
         }
@@ -96,15 +132,21 @@ impl Space {
             }
             (
                 Self::Image {
+                    extent,
                     mips,
                     layers,
                     aspects,
+                    tile_prefix,
                 },
-                ResourceSpan::Subresource(range),
+                ResourceSpan::ImageRegion {
+                    range,
+                    offset,
+                    extent: region_extent,
+                },
             ) => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
-                let cells = mips * layers;
+                let tiles_per_layer = tile_prefix[mips as usize];
                 let base_mip = u64::from(range.base_mip_level).min(mips - 1);
                 let last_mip =
                     (base_mip + u64::from(range.level_count.max(1))).clamp(base_mip + 1, mips);
@@ -122,15 +164,95 @@ impl Space {
                         continue;
                     }
                     for mip in base_mip..last_mip {
-                        let start = slot * cells + mip * layers + base_layer;
-                        intervals.push((start, start + (last_layer - base_layer)));
+                        let tile_dims = tile_extent(mip_extent(extent, mip as u32));
+                        let start_x = (offset[0] / IMAGE_TILE).min(tile_dims[0]);
+                        let end_x = (offset[0]
+                            .saturating_add(region_extent[0])
+                            .div_ceil(IMAGE_TILE))
+                        .min(tile_dims[0]);
+                        let start_y = (offset[1] / IMAGE_TILE).min(tile_dims[1]);
+                        let end_y = (offset[1]
+                            .saturating_add(region_extent[1])
+                            .div_ceil(IMAGE_TILE))
+                        .min(tile_dims[1]);
+                        let start_z = (offset[2] / IMAGE_TILE).min(tile_dims[2]);
+                        let end_z = (offset[2]
+                            .saturating_add(region_extent[2])
+                            .div_ceil(IMAGE_TILE))
+                        .min(tile_dims[2]);
+                        if start_x >= end_x || start_y >= end_y || start_z >= end_z {
+                            continue;
+                        }
+                        let base_tile = tile_prefix[mip as usize];
+                        for layer in base_layer..last_layer {
+                            let base = (slot * layers + layer) * tiles_per_layer + base_tile;
+                            if start_x == 0 && end_x == tile_dims[0] {
+                                let start_row = start_z * tile_dims[1] + start_y;
+                                let end_row = end_z * tile_dims[1] + end_y;
+                                intervals.push((
+                                    base + u64::from(start_row) * u64::from(tile_dims[0]),
+                                    base + u64::from(end_row) * u64::from(tile_dims[0]),
+                                ));
+                            } else {
+                                for z in start_z..end_z {
+                                    for y in start_y..end_y {
+                                        let row = (z * tile_dims[1] + y) * tile_dims[0];
+                                        intervals.push((
+                                            base + u64::from(row) + u64::from(start_x),
+                                            base + u64::from(row) + u64::from(end_x),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                intervals
+            }
+            (
+                Self::Image {
+                    mips,
+                    layers,
+                    aspects,
+                    tile_prefix,
+                    ..
+                },
+                ResourceSpan::Subresource(range),
+            ) => {
+                let mips = mips.max(1);
+                let layers = layers.max(1);
+                let tiles_per_layer = tile_prefix[mips as usize];
+                let base_mip = u64::from(range.base_mip_level).min(mips - 1);
+                let last_mip =
+                    (base_mip + u64::from(range.level_count.max(1))).clamp(base_mip + 1, mips);
+                let base_layer = u64::from(range.base_array_layer).min(layers - 1);
+                let last_layer = (base_layer + u64::from(range.layer_count.max(1)))
+                    .clamp(base_layer + 1, layers);
+                let slots = Self::image_slots(aspects);
+                let effective = match slots.is_empty() {
+                    true => vec![(0u64, 1u32)],
+                    false => slots,
+                };
+                let mut intervals = Vec::new();
+                for (slot, bit) in effective {
+                    if range.aspect & bit == 0 {
+                        continue;
+                    }
+                    for mip in base_mip..last_mip {
+                        let start_tile = tile_prefix[mip as usize];
+                        let end_tile = tile_prefix[mip as usize + 1];
+                        for layer in base_layer..last_layer {
+                            let base = (slot * layers + layer) * tiles_per_layer;
+                            intervals.push((base + start_tile, base + end_tile));
+                        }
                     }
                 }
                 intervals
             }
             (_, ResourceSpan::Whole) | (Self::Opaque, _) => vec![(0, self.len())],
-            (Self::Buffer { .. }, ResourceSpan::Subresource(_)) => vec![(0, self.len())],
-            (Self::Image { .. }, ResourceSpan::Bytes { .. }) => vec![(0, self.len())],
+            (Self::Buffer { .. }, ResourceSpan::Subresource(_))
+            | (Self::Buffer { .. }, ResourceSpan::ImageRegion { .. })
+            | (Self::Image { .. }, ResourceSpan::Bytes { .. }) => vec![(0, self.len())],
         }
     }
 
@@ -138,36 +260,87 @@ impl Space {
         match self {
             Self::Buffer { .. } => out.push(ResourceSpan::bytes(start, end - start)),
             Self::Image {
+                extent,
                 mips,
                 layers,
                 aspects,
+                tile_prefix,
             } => {
                 let mips = mips.max(1);
                 let layers = layers.max(1);
-                let cells = mips * layers;
+                let tiles_per_layer = tile_prefix[mips as usize];
                 let slots = match Self::image_slots(aspects).is_empty() {
                     true => vec![(0u64, 1u32)],
                     false => Self::image_slots(aspects),
                 };
                 let mut cursor = start;
                 while cursor < end {
-                    let slot_index = cursor / cells;
-                    let offset = cursor % cells;
-                    let mip = offset / layers;
-                    let layer = offset % layers;
-                    let run = (end - cursor).min(layers - layer).min(cells - offset);
-                    let aspect = slots
+                    let slot_index = cursor / (layers * tiles_per_layer);
+                    let slot = slots
                         .get(slot_index as usize)
-                        .map(|(_, bit)| *bit)
-                        .unwrap_or(0);
-                    out.push(ResourceSpan::subresource(SubresourceRange {
-                        aspect,
-                        base_mip_level: u32::try_from(mip).unwrap_or(u32::MAX),
-                        level_count: 1,
-                        base_array_layer: u32::try_from(layer).unwrap_or(u32::MAX),
-                        layer_count: u32::try_from(run).unwrap_or(u32::MAX),
-                    }));
-                    cursor += run;
+                        .copied()
+                        .unwrap_or((slot_index, 0));
+                    let within_slot = cursor % (layers * tiles_per_layer);
+                    let layer = within_slot / tiles_per_layer;
+                    let within_layer = within_slot % tiles_per_layer;
+                    let Some(mip) =
+                        (0..mips).find(|mip| within_layer < tile_prefix[*mip as usize + 1])
+                    else {
+                        break;
+                    };
+                    let tile_base = tile_prefix[mip as usize];
+                    let local = within_layer - tile_base;
+                    let tile_count = tile_prefix[mip as usize + 1] - tile_base;
+                    let stop = end.min(
+                        (slot_index * layers + layer) * tiles_per_layer + tile_base + tile_count,
+                    );
+                    let local_end = local + (stop - cursor);
+                    if local == 0 && local_end == tile_count {
+                        out.push(ResourceSpan::subresource(SubresourceRange {
+                            aspect: slot.1,
+                            base_mip_level: mip as u32,
+                            level_count: 1,
+                            base_array_layer: layer as u32,
+                            layer_count: 1,
+                        }));
+                    } else {
+                        let dims = mip_extent(extent, mip as u32);
+                        let tile_dims = tile_extent(dims);
+                        let mut tile = local;
+                        while tile < local_end {
+                            let row = tile / u64::from(tile_dims[0]);
+                            let x_start = tile % u64::from(tile_dims[0]);
+                            let row_limit = (row + 1) * u64::from(tile_dims[0]);
+                            let row_end = local_end.min(row_limit);
+                            let x_end = x_start + (row_end - tile);
+                            let y = (row % u64::from(tile_dims[1])) as u32;
+                            let z = (row / u64::from(tile_dims[1])) as u32;
+                            let offset = [
+                                (x_start as u32) * IMAGE_TILE,
+                                y * IMAGE_TILE,
+                                z * IMAGE_TILE,
+                            ];
+                            let region_extent = [
+                                ((x_end - x_start) as u32 * IMAGE_TILE)
+                                    .min(dims[0].saturating_sub(offset[0])),
+                                IMAGE_TILE.min(dims[1].saturating_sub(offset[1])),
+                                IMAGE_TILE.min(dims[2].saturating_sub(offset[2])),
+                            ];
+                            out.push(ResourceSpan::image_region(
+                                SubresourceRange {
+                                    aspect: slot.1,
+                                    base_mip_level: mip as u32,
+                                    level_count: 1,
+                                    base_array_layer: layer as u32,
+                                    layer_count: 1,
+                                },
+                                offset,
+                                region_extent,
+                            ));
+                            tile = row_end;
+                        }
+                    }
+                    cursor = stop;
                 }
             }
             Self::Opaque => out.push(ResourceSpan::Whole),
@@ -1674,11 +1847,20 @@ pub(crate) struct FrontierAccess {
 }
 
 #[derive(Clone, Debug, Default)]
+pub(crate) struct FrontierHistory {
+    pub(crate) submissions: Vec<(u64, u32)>,
+    pub(crate) execution_edges: Vec<(u64, u64)>,
+    pub(crate) memory_edges: Vec<(u64, u64)>,
+    pub(crate) covered: BTreeSet<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Frontier {
     pub(crate) signals: Vec<FrontierSignal>,
     pub(crate) events: Vec<FrontierEvent>,
     pub(crate) releases: Vec<FrontierRelease>,
     pub(crate) accesses: Vec<FrontierAccess>,
+    pub(crate) history: FrontierHistory,
 }
 
 impl Frontier {
@@ -1977,6 +2159,7 @@ pub(crate) fn space_of(capture: &Capture, resource: ObjectId) -> Space {
                 aspects = lampas_model::vulkan::layout::ASPECT_COLOR;
             }
             Space::image(
+                image.extent,
                 u64::from(image.mip_levels),
                 u64::from(image.array_layers),
                 aspects,
@@ -2176,6 +2359,13 @@ impl SubmissionOrder {
         }));
         nodes.extend(frontier.releases.iter().map(|release| release.submission));
         nodes.extend(frontier.accesses.iter().map(|access| access.sequence));
+        nodes.extend(
+            frontier
+                .history
+                .submissions
+                .iter()
+                .map(|(sequence, _)| *sequence),
+        );
         nodes.sort_unstable();
         nodes.dedup();
         let index_map: BTreeMap<u64, usize> = nodes
@@ -2185,6 +2375,12 @@ impl SubmissionOrder {
             .collect();
         let mut lattice = Lattice::new(index_map.clone());
         let mut memory = Lattice::new(index_map.clone());
+        for &(producer, consumer) in &frontier.history.execution_edges {
+            lattice.insert(producer, consumer);
+        }
+        for &(producer, consumer) in &frontier.history.memory_edges {
+            memory.insert(producer, consumer);
+        }
         let mut signals: BTreeMap<ObjectId, Vec<(u64, u64)>> = BTreeMap::new();
         let mut waits: Vec<(u64, ObjectId, u64)> = Vec::new();
         for operation in capture.frame_ops_for(frame) {
@@ -2256,6 +2452,9 @@ impl SubmissionOrder {
             if let FrameOp::SparseBind(bind) = operation {
                 submission_queue.insert(bind.sequence, bind.queue);
             }
+        }
+        for &(sequence, queue) in &frontier.history.submissions {
+            submission_queue.entry(sequence).or_insert(queue);
         }
         for signal in &frontier.signals {
             submission_queue
@@ -2711,6 +2910,9 @@ impl SubmissionOrder {
                     | lampas_model::vulkan::HostEventKind::GpaSessionResults { .. } => {}
                 }
             }
+        }
+        for &sequence in &frontier.history.covered {
+            host_coverage.entry(sequence).or_insert(0);
         }
         let (rank, acyclic) = match lattice.topological_order() {
             Some(order) => {

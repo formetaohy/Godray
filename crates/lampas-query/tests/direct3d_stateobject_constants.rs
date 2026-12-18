@@ -609,3 +609,208 @@ fn decodes_state_object_local_record_constants() {
         "{text}"
     );
 }
+
+#[test]
+fn decodes_generic_state_object_program_constants_and_draw_bindings() {
+    let scratch = Scratch::new("generic-program");
+    let program_identifier = md::ProgramIdentifier {
+        opaque_data: [0x44; 4],
+    };
+    let mut identifier = [0u8; 32];
+    for (chunk, word) in identifier
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(program_identifier.opaque_data)
+    {
+        *chunk = word.to_le_bytes();
+    }
+    let blob = root_signature_blob(0, 0, 8);
+    let subobjects = vec![
+        md::StateSubobject::DxilLibrary {
+            library: library_blob(),
+            exports: Vec::new(),
+        },
+        md::StateSubobject::GlobalSerializedRootSignature { blob: blob.clone() },
+        md::StateSubobject::GenericProgram {
+            program_name: "Graph".to_owned(),
+            exports: vec!["myClosestHit".to_owned()],
+            subobjects: Vec::new(),
+        },
+    ];
+    let commands = vec![
+        md::Command::SetStateObject {
+            state_object: Some(id(6)),
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::GenericPipeline { program_identifier },
+        },
+        md::Command::SetComputeRootSignature {
+            root_signature: Some(id(4)),
+        },
+        md::Command::SetComputeRoot32BitConstants {
+            root_parameter: 0,
+            values: vec![0x3f80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000],
+            offset: 0,
+        },
+        md::Command::DrawInstanced {
+            vertex_count_per_instance: 3,
+            instance_count: 1,
+            start_vertex_location: 0,
+            start_instance_location: 0,
+        },
+    ];
+    let mut records = work_graph_records(subobjects, commands, identifier, None);
+    records.push(md::Record::RootSignature {
+        id: id(4),
+        root_signature: md::RootSignature {
+            node_mask: 0,
+            blob,
+            library: None,
+        },
+    });
+    let path = scratch.dir.join("generic.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let text = lampas_query::adapter::direct3d::constants_text(&capture, 1, 5, None, &[]).unwrap();
+    assert!(text.contains("stage=\"closest hit\""), "{text}");
+    assert!(text.contains("kind=rootConstants"), "{text}");
+    assert!(text.contains("value=(1.0,2.0,3.0,4.0)"), "{text}");
+    let draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 5).unwrap();
+    assert!(draw.contains("state-object-program"), "{draw}");
+    assert!(
+        draw.contains("binding stage=closest hit kind=cbuffer set=0 binding=0"),
+        "{draw}"
+    );
+    assert!(draw.contains("root=0 constants="), "{draw}");
+}
+
+#[test]
+fn draws_work_graph_node_bindings_and_local_root_records() {
+    let scratch = Scratch::new("workgraph-draw");
+    let identifier = [0x62u8; 32];
+    let blob = root_signature_blob(0, 0, 6);
+    let subobjects = vec![
+        md::StateSubobject::DxilLibrary {
+            library: node_library(),
+            exports: Vec::new(),
+        },
+        md::StateSubobject::LocalSerializedRootSignature { blob: blob.clone() },
+        md::StateSubobject::SubobjectToExportsAssociation {
+            subobject: 1,
+            exports: vec!["main".to_owned()],
+        },
+        md::StateSubobject::WorkGraph {
+            program_name: "Graph".to_owned(),
+            flags: 0,
+            entrypoints: Vec::new(),
+            nodes: vec![
+                work_graph_node("main", node_overrides("First", None)),
+                work_graph_node("main", node_overrides("Second", Some(3))),
+            ],
+        },
+    ];
+    let mut content = vec![0u8; 160];
+    let words =
+        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
+    content[0..24].copy_from_slice(&words(&[
+        0x3f80_0000,
+        0x4000_0000,
+        0x4040_0000,
+        0x4080_0000,
+        0x40a0_0000,
+        0x40c0_0000,
+    ]));
+    content[96..120].copy_from_slice(&words(&[
+        0x4120_0000,
+        0x4140_0000,
+        0x4160_0000,
+        0x4180_0000,
+        0x41a0_0000,
+        0x41c0_0000,
+    ]));
+    let commands = vec![
+        md::Command::SetStateObject {
+            state_object: Some(id(6)),
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::WorkGraph {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [0x62; 4],
+                },
+                flags: 0,
+                backing_memory: None,
+                node_local_root_arguments_table: Some(md::BufferRangeStride {
+                    address: md::BufferAddress {
+                        resource: id(5),
+                        offset: 0,
+                    },
+                    size: 160,
+                    stride: 32,
+                }),
+            },
+        },
+        dispatch_graph(),
+    ];
+    let mut records = work_graph_records(subobjects, commands, identifier, Some((id(5), content)));
+    records.insert(4, resource_buffer(id(5), 160));
+    let path = scratch.dir.join("graph-draw.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 3).unwrap();
+    assert!(draw.contains("state-object-workgraph"), "{draw}");
+    assert!(
+        draw.contains("stage=node kind=cbuffer set=0 binding=0"),
+        "{draw}"
+    );
+    assert!(draw.contains("node=First[0]"), "{draw}");
+    assert!(draw.contains("node=Second[0]"), "{draw}");
+    assert!(
+        draw.contains("local-root-parameter node=First[0] index=0 visibility=all kind=constants"),
+        "{draw}"
+    );
+    assert!(draw.contains("local-root=0 constants="), "{draw}");
+}
+
+#[test]
+fn draws_raytracing_state_object_local_root_signature() {
+    let scratch = Scratch::new("ray-draw");
+    let (mut records, _) = sample_records();
+    for record in &mut records {
+        match record {
+            md::Record::StateObject { state_object, .. } => {
+                state_object.desc.subobjects.retain(|subobject| {
+                    !matches!(subobject, md::StateSubobject::GlobalRootSignature { .. })
+                });
+            }
+            md::Record::Submission {
+                submission: md::Submission::Execute { commands, .. },
+                ..
+            } => {
+                commands.retain(|command| {
+                    matches!(
+                        command,
+                        md::Command::SetStateObject { .. } | md::Command::DispatchRays { .. }
+                    )
+                });
+            }
+            _ => {}
+        }
+    }
+    let path = scratch.dir.join("ray-draw.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 2).unwrap();
+    assert!(draw.contains("state-object-raytracing"), "{draw}");
+    assert!(
+        draw.contains("binding stage=closest hit kind=cbuffer set=0 binding=0"),
+        "{draw}"
+    );
+    assert!(
+        draw.contains(
+            "local-root-parameter export=myClosestHit index=0 visibility=all kind=constants"
+        ),
+        "{draw}"
+    );
+    assert!(draw.contains("local-root=0 constants="), "{draw}");
+}

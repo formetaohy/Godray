@@ -300,7 +300,7 @@ impl HeapModel {
             let (offset, size) = match edge.span {
                 ResourceSpan::Whole => (0, buffer_size),
                 ResourceSpan::Bytes { offset, size } => (offset, size),
-                ResourceSpan::Subresource(_) => continue,
+                ResourceSpan::Subresource(_) | ResourceSpan::ImageRegion { .. } => continue,
             };
             let start = bind.saturating_add(offset);
             let end = start

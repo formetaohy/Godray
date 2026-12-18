@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::dxbc::reflect::ConstantBuffer;
+use crate::dxbc::reflect::{ConstantBuffer, Reflection};
 use crate::dxil::rdat::{self, FuncAttrib, StageExtension, SubobjectKind, SubobjectPayload};
 use crate::dxil::reflect::{self, LibraryReflection};
 use crate::error::Result;
@@ -22,7 +22,7 @@ pub struct SubobjectAssociation {
 pub struct LibraryExport {
     pub name: String,
     pub stage: ShaderStage,
-    pub constant_buffers: Vec<ConstantBuffer>,
+    pub reflection: Reflection,
     pub local_root_arguments_table_index: Option<u32>,
 }
 
@@ -36,6 +36,12 @@ pub struct LibraryRuntime {
 
 fn function_stage(shader_kind: u32) -> ShaderStage {
     match shader_kind {
+        0 => ShaderStage::Fragment,
+        1 => ShaderStage::Vertex,
+        2 => ShaderStage::Geometry,
+        3 => ShaderStage::TessellationControl,
+        4 => ShaderStage::TessellationEvaluation,
+        5 => ShaderStage::Compute,
         7 => ShaderStage::RayGeneration,
         8 => ShaderStage::Intersection,
         9 => ShaderStage::AnyHit,
@@ -45,7 +51,6 @@ fn function_stage(shader_kind: u32) -> ShaderStage {
         13 => ShaderStage::Mesh,
         14 => ShaderStage::Task,
         15 => ShaderStage::Node,
-        5 => ShaderStage::Compute,
         _ => ShaderStage::Compute,
     }
 }
@@ -135,14 +140,25 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
         } else {
             function.unmangled_name.clone()
         };
+        let stage = function_stage(function.shader_kind);
+        let constant_buffers = function_constant_buffers(
+            &library.resources,
+            &library.reflection.constant_buffers,
+            function,
+        );
+        let bindings = crate::dxil::reflect::function_bindings(
+            &library.resources,
+            &library.reflection.bindings,
+            function,
+        );
         runtime.exports.push(LibraryExport {
             name,
-            stage: function_stage(function.shader_kind),
-            constant_buffers: function_constant_buffers(
-                &library.resources,
-                &library.reflection.constant_buffers,
-                function,
-            ),
+            stage,
+            reflection: Reflection {
+                stage,
+                constant_buffers,
+                bindings,
+            },
             local_root_arguments_table_index: local_root_arguments_table_index(function),
         });
     }

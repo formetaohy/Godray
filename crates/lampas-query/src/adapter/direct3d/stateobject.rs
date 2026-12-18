@@ -4,9 +4,11 @@ use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
 use lampas_direct3d::windows::root_signature::{RootSignatureDesc, parse_root_signature};
 use lampas_model::direct3d as md;
+use lampas_shader::dxbc::reflect::{ConstantBuffer, Reflection};
 use lampas_shader::dxil::state::{LibraryExport, LibraryRuntime};
 use lampas_shader::reflect::ShaderStage;
 
+use super::scope::{local_record_footprint, program_identifier_bytes};
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
 
@@ -16,8 +18,14 @@ const MAX_DEPTH: u32 = 16;
 pub struct ExportReflection {
     pub name: String,
     pub stage: ShaderStage,
-    pub constant_buffers: Vec<lampas_shader::dxbc::reflect::ConstantBuffer>,
+    pub reflection: Reflection,
     pub local_root_arguments_table_index: Option<u32>,
+}
+
+impl ExportReflection {
+    pub fn constant_buffers(&self) -> &[ConstantBuffer] {
+        &self.reflection.constant_buffers
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -232,7 +240,7 @@ fn library_exports(
             ExportReflection {
                 name,
                 stage: entry.stage,
-                constant_buffers: entry.constant_buffers.clone(),
+                reflection: entry.reflection.clone(),
                 local_root_arguments_table_index: entry.local_root_arguments_table_index,
             },
         );
@@ -362,5 +370,334 @@ pub fn signature_desc(blob: &[u8]) -> Result<RootSignatureDesc, Error> {
         Error::Direct3D(lampas_direct3d::file::Error::Windows(format!(
             "Direct3D 12 root signature is malformed: {message}"
         )))
+    })
+}
+
+pub fn program_identifier_state(
+    capture: &Capture,
+    identifier: &md::ProgramIdentifier,
+    fallback: Option<ObjectId>,
+) -> Result<(ObjectId, String), Error> {
+    let bytes = program_identifier_bytes(identifier);
+    capture
+        .state_object_identifiers
+        .iter()
+        .find_map(|((object, kind, name), data)| {
+            (*kind == md::IdentifierKind::Program && data.as_slice() == bytes.as_slice())
+                .then(|| (*object, name.clone()))
+        })
+        .or_else(|| fallback.map(|object| (object, String::new())))
+        .ok_or_else(|| {
+            Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                "Direct3D 12 SetProgram used a program identifier that was not recorded by capture"
+                    .to_owned(),
+            ))
+        })
+}
+
+pub fn program_name(
+    capture: &Capture,
+    state_object: ObjectId,
+    identifier: &md::ProgramIdentifier,
+) -> Result<String, Error> {
+    let bytes = program_identifier_bytes(identifier);
+    capture
+        .state_object_identifiers
+        .iter()
+        .find_map(|((object, kind, name), data)| {
+            (*object == state_object
+                && *kind == md::IdentifierKind::Program
+                && data.as_slice() == bytes.as_slice())
+            .then(|| name.clone())
+        })
+        .ok_or_else(|| {
+            Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                "Direct3D 12 SetProgram used a program identifier that was not recorded by capture"
+                    .to_owned(),
+            ))
+        })
+}
+
+pub fn generic_program(
+    capture: &Capture,
+    state_object: ObjectId,
+    program_name: &str,
+) -> Result<(Vec<String>, Vec<u32>), Error> {
+    let mut current = Some(state_object);
+    for _ in 0..MAX_DEPTH {
+        let Some(id) = current else {
+            break;
+        };
+        let Some(object) = capture.state_objects.get(&id) else {
+            break;
+        };
+        for subobject in &object.desc.subobjects {
+            match subobject {
+                md::StateSubobject::GenericProgram {
+                    program_name: name,
+                    exports,
+                    subobjects,
+                }
+                | md::StateSubobject::PartialGraphicsProgram {
+                    program_name: name,
+                    exports,
+                    subobjects,
+                    ..
+                } if name == program_name => {
+                    return Ok((exports.clone(), subobjects.clone()));
+                }
+                _ => {}
+            }
+        }
+        current = object.base;
+    }
+    Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
+        format!(
+            "Direct3D 12 state object {} has no generic program {program_name:?}",
+            state_object.raw()
+        ),
+    )))
+}
+
+pub struct WorkGraphInstance {
+    pub label: String,
+    pub export: ExportReflection,
+    pub explicit_index: Option<u32>,
+    pub local_signature: Option<RootSignatureDesc>,
+    pub local_index: Option<u32>,
+    pub local_record: Option<Vec<u8>>,
+}
+
+pub struct WorkGraphProgram {
+    pub state_object: ObjectId,
+    pub program_name: String,
+    pub graph: StateGraph,
+    pub global_desc: Option<RootSignatureDesc>,
+    pub uses_graphics_state: bool,
+    pub instances: Vec<WorkGraphInstance>,
+}
+
+pub type WorkGraphTableLoader<'a> = dyn Fn(
+        &std::collections::BTreeSet<ObjectId>,
+    ) -> Result<std::collections::BTreeMap<ObjectId, Vec<u8>>, Error>
+    + 'a;
+
+pub fn work_graph_program(
+    capture: &Capture,
+    fallback_state_object: Option<ObjectId>,
+    identifier: &md::ProgramIdentifier,
+    node_local_root_arguments_table: Option<md::BufferRangeStride>,
+    search: &DebugSearch,
+    load_table: &WorkGraphTableLoader<'_>,
+) -> Result<WorkGraphProgram, Error> {
+    let (state_object, captured_name) =
+        program_identifier_state(capture, identifier, fallback_state_object)?;
+    if !capture.state_objects.contains_key(&state_object) {
+        return Err(Error::Direct3D(
+            lampas_direct3d::file::Error::MissingStateObject {
+                state_object: state_object.raw(),
+            },
+        ));
+    }
+    let graph = state_graph(capture, state_object, search)?;
+    let program_name = if !captured_name.is_empty() {
+        if !graph.work_graphs.contains_key(&captured_name) {
+            return Err(Error::UnsupportedQuery(format!(
+                "Direct3D 12 state object {} has no work graph program {captured_name:?}",
+                state_object.raw()
+            )));
+        }
+        captured_name
+    } else if graph.work_graphs.len() == 1 {
+        graph
+            .work_graphs
+            .keys()
+            .next()
+            .expect("one work graph program")
+            .clone()
+    } else {
+        return Err(Error::UnsupportedQuery(format!(
+            "Direct3D 12 state object {} has no recorded work graph program identifier",
+            state_object.raw()
+        )));
+    };
+    let nodes = graph
+        .work_graphs
+        .get(&program_name)
+        .expect("work graph program was just checked");
+    let mut instances: Vec<WorkGraphInstance> = Vec::new();
+    let mut explicit_exports: BTreeSet<String> = BTreeSet::new();
+    for node in nodes {
+        let Some(export) = graph.exports.get(&node.shader).cloned() else {
+            return Err(Error::UnsupportedQuery(format!(
+                "Direct3D 12 work graph {program_name:?} node shader {:?} has no reflection export",
+                node.shader
+            )));
+        };
+        explicit_exports.insert(node.shader.clone());
+        let explicit_index = match node.overrides.local_root_arguments_table_index {
+            Some(index) if index != u32::MAX => Some(index),
+            Some(_) => None,
+            None => export.local_root_arguments_table_index,
+        };
+        let label = node
+            .overrides
+            .new_name
+            .as_ref()
+            .map(|id| format!("{}[{}]", id.name, id.array_index))
+            .unwrap_or_else(|| node.shader.clone());
+        instances.push(WorkGraphInstance {
+            label,
+            export,
+            explicit_index,
+            local_signature: None,
+            local_index: None,
+            local_record: None,
+        });
+    }
+    for (name, export) in &graph.exports {
+        if export.stage == ShaderStage::Node && !explicit_exports.contains(name) {
+            instances.push(WorkGraphInstance {
+                label: name.clone(),
+                export: export.clone(),
+                explicit_index: export.local_root_arguments_table_index,
+                local_signature: None,
+                local_index: None,
+                local_record: None,
+            });
+        }
+    }
+    let global_desc = graph
+        .global_blob
+        .as_deref()
+        .map(signature_desc)
+        .transpose()?;
+    let default_signature = graph
+        .export_default_signature
+        .first()
+        .map(|(_, blob)| blob.as_slice());
+    for instance in &mut instances {
+        let blob = graph
+            .export_signature
+            .get(&instance.export.name)
+            .map(Vec::as_slice)
+            .or(default_signature);
+        if let Some(blob) = blob {
+            instance.local_signature = Some(signature_desc(blob)?);
+        }
+    }
+    let mut used_indices = BTreeSet::new();
+    for instance in &instances {
+        if instance.local_signature.is_some()
+            && let Some(index) = instance.explicit_index
+        {
+            used_indices.insert(index);
+        }
+    }
+    let mut next_index = 0u32;
+    for instance in &mut instances {
+        if instance.local_signature.is_none() {
+            continue;
+        }
+        if let Some(index) = instance.explicit_index {
+            instance.local_index = Some(index);
+        } else {
+            while used_indices.contains(&next_index) {
+                next_index = next_index.checked_add(1).ok_or_else(|| {
+                    Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                        "Direct3D 12 work graph node local root arguments table index overflow"
+                            .to_owned(),
+                    ))
+                })?;
+            }
+            used_indices.insert(next_index);
+            instance.local_index = Some(next_index);
+            next_index = next_index.saturating_add(1);
+        }
+    }
+    let mut table_resources = BTreeSet::new();
+    if let Some(range) = node_local_root_arguments_table
+        && instances
+            .iter()
+            .any(|instance| instance.local_signature.is_some())
+    {
+        table_resources.insert(range.address.resource);
+    }
+    let table_contents = load_table(&table_resources)?;
+    for instance in &mut instances {
+        let (Some(range), Some(desc), Some(index)) = (
+            node_local_root_arguments_table,
+            &instance.local_signature,
+            instance.local_index,
+        ) else {
+            continue;
+        };
+        let footprint = local_record_footprint(desc);
+        if range.stride != 0 && range.stride < footprint {
+            return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                format!(
+                    "Direct3D 12 work graph node local root arguments table stride {} is smaller than local root signature footprint {footprint}",
+                    range.stride
+                ),
+            )));
+        }
+        let offset = range
+            .address
+            .offset
+            .checked_add(u64::from(index).checked_mul(range.stride).ok_or_else(|| {
+                Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                    "Direct3D 12 work graph node local root arguments row offset overflow"
+                        .to_owned(),
+                ))
+            })?)
+            .ok_or_else(|| {
+                Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                    "Direct3D 12 work graph node local root arguments row offset overflow"
+                        .to_owned(),
+                ))
+            })?;
+        let end = offset.checked_add(footprint).ok_or_else(|| {
+            Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                "Direct3D 12 work graph node local root arguments row size overflow".to_owned(),
+            ))
+        })?;
+        if range.size != 0
+            && end
+                > range
+                    .address
+                    .offset
+                    .checked_add(range.size)
+                    .ok_or_else(|| {
+                        Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                            "Direct3D 12 work graph node local root arguments table size overflow"
+                                .to_owned(),
+                        ))
+                    })?
+        {
+            return Err(Error::Direct3D(lampas_direct3d::file::Error::Windows(
+                format!(
+                    "Direct3D 12 work graph node local root arguments table entry {index} lies outside the table"
+                ),
+            )));
+        }
+        if let Some(data) = table_contents.get(&range.address.resource) {
+            let start = usize::try_from(offset).ok();
+            let end = usize::try_from(end).ok();
+            if let (Some(start), Some(end)) = (start, end)
+                && let Some(bytes) = data.get(start..end)
+            {
+                instance.local_record = Some(bytes.to_vec());
+            }
+        }
+    }
+    Ok(WorkGraphProgram {
+        state_object,
+        program_name,
+        uses_graphics_state: graph.object_flags
+            & super::scope::STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE
+            != 0,
+        graph,
+        global_desc,
+        instances,
     })
 }

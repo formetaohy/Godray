@@ -153,7 +153,10 @@ impl Totals {
                     self.unordered_bytes = self.unordered_bytes.saturating_add(width);
                 }
                 Skip::Unproven => {
-                    self.unproven = self.unproven.saturating_add(width);
+                    self.conditional_bytes(
+                        &expected[start as usize..end as usize],
+                        &actual[start as usize..end as usize],
+                    );
                 }
             }
             index = end;
@@ -174,6 +177,22 @@ impl Totals {
         }
     }
 
+    fn conditional_bytes(&mut self, expected: &[u8], actual: &[u8]) {
+        let shared = expected.len().min(actual.len());
+        for (left, right) in expected[..shared].iter().zip(actual[..shared].iter()) {
+            if left == right {
+                self.compared = self.compared.saturating_add(1);
+            } else {
+                self.unproven = self.unproven.saturating_add(1);
+            }
+        }
+        if actual.len() < expected.len() {
+            self.unproven = self
+                .unproven
+                .saturating_add((expected.len() - actual.len()) as u64);
+        }
+    }
+
     fn unreadable(&mut self, bytes: u64) {
         self.unreadable = self.unreadable.saturating_add(bytes);
     }
@@ -186,10 +205,46 @@ pub struct SkipSpan {
     pub kind: Skip,
 }
 
+const VERIFY_TILE: u32 = 16;
+
+fn image_mip_extent(capture: &Capture, image: ObjectId, mip: u32) -> [u32; 3] {
+    let extent = match capture.objects.get(image).map(|entry| &entry.object) {
+        Some(lampas_model::vulkan::Object::Image(image)) => image.extent,
+        _ => return [1, 1, 1],
+    };
+    let shift = mip.min(31);
+    [
+        (extent[0] >> shift).max(1),
+        (extent[1] >> shift).max(1),
+        (extent[2] >> shift).max(1),
+    ]
+}
+
+fn mip_extents(extent: [u32; 3], mip: u32) -> [u32; 3] {
+    let shift = mip.min(31);
+    [
+        (extent[0] >> shift).max(1),
+        (extent[1] >> shift).max(1),
+        (extent[2] >> shift).max(1),
+    ]
+}
+
+fn verify_tile_extent(extent: [u32; 3]) -> [u32; 3] {
+    [
+        extent[0].div_ceil(VERIFY_TILE),
+        extent[1].div_ceil(VERIFY_TILE),
+        extent[2].div_ceil(VERIFY_TILE),
+    ]
+}
+
+type ImageTileCoverage =
+    std::collections::BTreeMap<(u32, u32, u32), std::collections::BTreeSet<(u32, u32, u32)>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct Coverage {
     pub bytes: Vec<(u64, u64)>,
     pub subresources: Vec<(u32, u32, u32)>,
+    image_tiles: ImageTileCoverage,
 }
 
 impl Coverage {
@@ -197,7 +252,7 @@ impl Coverage {
         self.bytes.push((offset, offset.saturating_add(size)));
     }
 
-    fn cover_span(&mut self, span: &ResourceSpan) {
+    fn cover_span(&mut self, capture: &Capture, resource: ObjectId, span: &ResourceSpan) {
         match span {
             ResourceSpan::Bytes { offset, size } => self.cover_bytes(*offset, *size),
             ResourceSpan::Subresource(range) => {
@@ -220,6 +275,51 @@ impl Coverage {
                     }
                 }
             }
+            ResourceSpan::ImageRegion {
+                range,
+                offset,
+                extent,
+            } => {
+                for mip in range.base_mip_level
+                    ..range
+                        .base_mip_level
+                        .saturating_add(range.level_count.max(1))
+                {
+                    let dims = image_mip_extent(capture, resource, mip);
+                    let tiles = verify_tile_extent(dims);
+                    let start_x = (offset[0] / VERIFY_TILE).min(tiles[0]);
+                    let end_x =
+                        (offset[0].saturating_add(extent[0]).div_ceil(VERIFY_TILE)).min(tiles[0]);
+                    let start_y = (offset[1] / VERIFY_TILE).min(tiles[1]);
+                    let end_y =
+                        (offset[1].saturating_add(extent[1]).div_ceil(VERIFY_TILE)).min(tiles[1]);
+                    let start_z = (offset[2] / VERIFY_TILE).min(tiles[2]);
+                    let end_z =
+                        (offset[2].saturating_add(extent[2]).div_ceil(VERIFY_TILE)).min(tiles[2]);
+                    if start_x >= end_x || start_y >= end_y || start_z >= end_z {
+                        continue;
+                    }
+                    for layer in range.base_array_layer
+                        ..range
+                            .base_array_layer
+                            .saturating_add(range.layer_count.max(1))
+                    {
+                        let mut aspect = range.aspect;
+                        while aspect != 0 {
+                            let flag = aspect.isolate_lowest_one();
+                            aspect &= aspect - 1;
+                            let tiles_set = self.image_tiles.entry((flag, mip, layer)).or_default();
+                            for z in start_z..end_z {
+                                for y in start_y..end_y {
+                                    for x in start_x..end_x {
+                                        tiles_set.insert((x, y, z));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ResourceSpan::Whole => {}
         }
     }
@@ -237,10 +337,29 @@ impl Coverage {
         spans
     }
 
-    fn covers_subresource(&self, aspect: u32, mip_level: u32, array_layer: u32) -> bool {
-        self.subresources
+    fn covers_subresource(
+        &self,
+        aspect: u32,
+        mip_level: u32,
+        array_layer: u32,
+        extent: [u32; 3],
+    ) -> bool {
+        if self
+            .subresources
             .iter()
             .any(|(flag, mip, layer)| *flag == aspect && *mip == mip_level && *layer == array_layer)
+        {
+            return true;
+        }
+        let Some(tiles) = self.image_tiles.get(&(aspect, mip_level, array_layer)) else {
+            return false;
+        };
+        let dims = mip_extents(extent, mip_level);
+        let tile_dims = verify_tile_extent(dims);
+        let expected = u64::from(tile_dims[0])
+            .saturating_mul(u64::from(tile_dims[1]))
+            .saturating_mul(u64::from(tile_dims[2]));
+        tiles.len() as u64 >= expected
     }
 }
 
@@ -319,10 +438,11 @@ pub fn write_coverage(
                     if !edge.access.writes() {
                         continue;
                     }
-                    coverage
-                        .entry(edge.resource)
-                        .or_default()
-                        .cover_span(&edge.span);
+                    coverage.entry(edge.resource).or_default().cover_span(
+                        capture,
+                        edge.resource,
+                        &edge.span,
+                    );
                 }
             }
             lampas_frame::EventKind::Dispatch
@@ -335,10 +455,11 @@ pub fn write_coverage(
                     if !edge.access.writes() {
                         continue;
                     }
-                    coverage
-                        .entry(edge.resource)
-                        .or_default()
-                        .cover_span(&edge.span);
+                    coverage.entry(edge.resource).or_default().cover_span(
+                        capture,
+                        edge.resource,
+                        &edge.span,
+                    );
                 }
             }
             lampas_frame::EventKind::Pass => {
@@ -456,7 +577,7 @@ fn buffer_exclusions(spans: &[ResourceSpan]) -> Vec<(u64, u64)> {
                 }
             }
             ResourceSpan::Whole => intervals.push((0, u64::MAX)),
-            ResourceSpan::Subresource(_) => {}
+            ResourceSpan::Subresource(_) | ResourceSpan::ImageRegion { .. } => {}
         }
     }
     intervals
@@ -465,7 +586,7 @@ fn buffer_exclusions(spans: &[ResourceSpan]) -> Vec<(u64, u64)> {
 fn unordered_layer(spans: &[ResourceSpan], layer: &ContentLayer) -> bool {
     spans.iter().any(|span| match span {
         ResourceSpan::Whole => true,
-        ResourceSpan::Subresource(range) => range.covers(
+        ResourceSpan::Subresource(range) | ResourceSpan::ImageRegion { range, .. } => range.covers(
             lampas_model::vulkan::layout::aspect_flag(layer.aspect),
             layer.mip_level,
             layer.array_layer,
@@ -1502,6 +1623,7 @@ fn plan_resource<'a>(
     skips: &[SkipSpan],
     spans: &[ResourceSpan],
     coverage: Option<&Coverage>,
+    no_start: bool,
     totals: &mut Totals,
     reads: &mut Vec<usize>,
 ) -> Result<(), Error> {
@@ -1513,9 +1635,19 @@ fn plan_resource<'a>(
                 totals.unreadable(after.len() as u64);
                 return Ok(());
             }
-            let combined = match coverage {
-                Some(coverage) => combine_skips(skips, unproven_gaps(coverage, after.len() as u64)),
-                None => skips.to_vec(),
+            let combined = match (coverage, no_start) {
+                (Some(coverage), _) => {
+                    combine_skips(skips, unproven_gaps(coverage, after.len() as u64))
+                }
+                (None, true) => combine_skips(
+                    skips,
+                    vec![SkipSpan {
+                        offset: 0,
+                        width: after.len() as u64,
+                        kind: Skip::Unproven,
+                    }],
+                ),
+                (None, false) => skips.to_vec(),
             };
             let base = planner.items.len();
             planner.buffer(id, after, combined)?;
@@ -1559,6 +1691,7 @@ fn plan_resource<'a>(
                     skips,
                     spans,
                     coverage,
+                    no_start,
                     totals,
                     reads,
                 );
@@ -1574,16 +1707,26 @@ fn plan_resource<'a>(
                     totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
                     continue;
                 }
-                if coverage.is_some_and(|coverage| {
-                    !coverage.covers_subresource(
-                        lampas_model::vulkan::layout::aspect_flag(layer.aspect),
-                        layer.mip_level,
-                        layer.array_layer,
+                let layer_skips = if no_start
+                    && coverage.is_none_or(|coverage| {
+                        !coverage.covers_subresource(
+                            lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                            layer.mip_level,
+                            layer.array_layer,
+                            *extent,
+                        )
+                    }) {
+                    combine_skips(
+                        skips,
+                        vec![SkipSpan {
+                            offset: 0,
+                            width: layer.data.len() as u64,
+                            kind: Skip::Unproven,
+                        }],
                     )
-                }) {
-                    totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
-                    continue;
-                }
+                } else {
+                    skips.to_vec()
+                };
                 let matching = before.is_none_or(|before| {
                     before.iter().any(|candidate| {
                         candidate.mip_level == layer.mip_level
@@ -1598,7 +1741,7 @@ fn plan_resource<'a>(
                     continue;
                 }
                 let base = planner.items.len();
-                planner.image(id, layer, *format, *extent, skips.to_vec())?;
+                planner.image(id, layer, *format, *extent, layer_skips)?;
                 reads.extend(base..planner.items.len());
             }
         }
@@ -1629,6 +1772,7 @@ fn plan_samples<'a>(
     skips: &[SkipSpan],
     spans: &[ResourceSpan],
     coverage: Option<&Coverage>,
+    no_start: bool,
     totals: &mut Totals,
     reads: &mut Vec<usize>,
 ) -> Result<(), Error> {
@@ -1659,16 +1803,26 @@ fn plan_samples<'a>(
             totals.discarded = totals.discarded.saturating_add(layer.data.len() as u64);
             continue;
         }
-        if coverage.is_some_and(|coverage| {
-            !coverage.covers_subresource(
-                lampas_model::vulkan::layout::aspect_flag(layer.aspect),
-                layer.mip_level,
-                layer.array_layer,
+        let layer_skips = if no_start
+            && coverage.is_none_or(|coverage| {
+                !coverage.covers_subresource(
+                    lampas_model::vulkan::layout::aspect_flag(layer.aspect),
+                    layer.mip_level,
+                    layer.array_layer,
+                    extent,
+                )
+            }) {
+            combine_skips(
+                skips,
+                vec![SkipSpan {
+                    offset: 0,
+                    width: layer.data.len() as u64,
+                    kind: Skip::Unproven,
+                }],
             )
-        }) {
-            totals.unproven = totals.unproven.saturating_add(layer.data.len() as u64);
-            continue;
-        }
+        } else {
+            skips.to_vec()
+        };
         let matching = before.is_none_or(|before| {
             before.iter().any(|candidate| {
                 candidate.mip_level == layer.mip_level
@@ -1683,7 +1837,7 @@ fn plan_samples<'a>(
             continue;
         }
         let base = planner.items.len();
-        planner.extraction(id, layer, format, extent, skips.to_vec())?;
+        planner.extraction(id, layer, format, extent, layer_skips)?;
         reads.extend(base..planner.items.len());
     }
     let missing = source_samples.saturating_sub(samples.stored_samples());
@@ -1979,17 +2133,9 @@ pub fn run(
             ));
             continue;
         }
-        let proven_coverage = if restored.is_none() && !memory_backed {
-            match coverages.get(&id) {
-                Some(coverage) => Some(coverage),
-                None => {
-                    totals.unproven = totals.unproven.saturating_add(expected.byte_len());
-                    crate::replay::trace(&format!(
-                        "resource #{id} holds no frame start content and no frame write replay can prove covers it, so replay left it out of the comparison"
-                    ));
-                    continue;
-                }
-            }
+        let restored_absent = restored.is_none() && !memory_backed;
+        let proven_coverage = if restored_absent {
+            coverages.get(&id)
         } else {
             None
         };
@@ -2013,6 +2159,7 @@ pub fn run(
             &skips,
             resource_spans,
             proven_coverage,
+            restored_absent,
             &mut resource,
             &mut read_indices,
         )?;
@@ -2386,5 +2533,45 @@ mod tests {
         let mut coverage = Coverage::default();
         cover_resolve(&capture, &mip, [0, 0, 32, 16], &mut coverage);
         assert_eq!(coverage.subresources, vec![(1, 1, 0)]);
+    }
+
+    #[test]
+    fn unproven_skips_compare_matching_bytes_and_count_mismatches() {
+        let mut totals = Totals::default();
+        let skips = [SkipSpan {
+            offset: 0,
+            width: 4,
+            kind: Skip::Unproven,
+        }];
+        totals.excluded_bytes(0, &[1, 2, 3, 4], &[1, 9, 3, 4], &skips);
+        assert_eq!(totals.compared, 3);
+        assert_eq!(totals.unproven, 1);
+        assert_eq!(totals.differing, 0);
+    }
+
+    #[test]
+    fn image_region_coverage_accumulates_disjoint_rectangles() {
+        let image = ObjectId::from_raw(62);
+        let capture = capture_with_image(image, [64, 32, 1]);
+        let range = SubresourceRange {
+            aspect: 1,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let mut coverage = Coverage::default();
+        coverage.cover_span(
+            &capture,
+            image,
+            &ResourceSpan::image_region(range, [0, 0, 0], [32, 32, 1]),
+        );
+        assert!(!coverage.covers_subresource(1, 0, 0, [64, 32, 1]));
+        coverage.cover_span(
+            &capture,
+            image,
+            &ResourceSpan::image_region(range, [32, 0, 0], [32, 32, 1]),
+        );
+        assert!(coverage.covers_subresource(1, 0, 0, [64, 32, 1]));
     }
 }

@@ -6,7 +6,7 @@ use lampas_model::vulkan::layout::aspect_flag;
 use lampas_model::vulkan::{
     Attachment, AttachmentReference, BufferSlice, BuildGeometry, Command, DescriptorBindingContent,
     DescriptorContent, DynamicKind, DynamicState, HostImageEvent, HostImageOp, Object, Rect,
-    RenderPassSubpass, SubresourceRange, Viewport, pipeline_state,
+    RenderPassSubpass, SubresourceLayers, SubresourceRange, Viewport, pipeline_state,
 };
 
 pub(crate) const GRAPHICS_BIND_POINT: u32 = 0;
@@ -1452,6 +1452,33 @@ fn read_le_u64(bytes: &[u8], offset: u64) -> Option<u64> {
     Some(u64::from_le_bytes(
         bytes.get(start..end)?.try_into().expect("eight bytes"),
     ))
+}
+
+fn image_region_span(
+    capture: &Capture,
+    image: ObjectId,
+    layers: SubresourceLayers,
+    offset: [i32; 3],
+    extent: [u32; 3],
+) -> ResourceSpan {
+    let Some((mip_levels, array_layers)) = capture.image_levels(image) else {
+        return ResourceSpan::Whole;
+    };
+    let range = SubresourceRange::of_layers(layers).normalized(mip_levels, array_layers);
+    let offset = offset.map(|value| u32::try_from(value).unwrap_or(0));
+    ResourceSpan::image_region(range, offset, extent)
+}
+
+fn blit_extent(offsets: [[i32; 3]; 2]) -> ([u32; 3], [u32; 3]) {
+    let mut offset = [0u32; 3];
+    let mut extent = [0u32; 3];
+    for axis in 0..3 {
+        let low = offsets[0][axis].min(offsets[1][axis]);
+        let high = offsets[0][axis].max(offsets[1][axis]);
+        offset[axis] = u32::try_from(low).unwrap_or(0);
+        extent[axis] = u32::try_from(high.saturating_sub(low)).unwrap_or(0);
+    }
+    (offset, extent)
 }
 
 pub(crate) fn image_span(
@@ -4608,10 +4635,12 @@ impl<'a> Walker<'a> {
                 let mut edges = Vec::new();
                 let mut flows = Vec::new();
                 for region in regions {
-                    let span = image_span(
+                    let span = image_region_span(
                         self.capture,
                         *image,
-                        Some(SubresourceRange::of_layers(region.image_subresource)),
+                        region.image_subresource,
+                        region.image_offset,
+                        region.image_extent,
                     );
                     let bytes = copy_buffer_region_span(self.capture, *buffer, *image, region)?;
                     match *to_image {
@@ -4652,15 +4681,19 @@ impl<'a> Walker<'a> {
                 let mut edges = Vec::new();
                 let mut flows = Vec::new();
                 for region in regions {
-                    let source_span = image_span(
+                    let source_span = image_region_span(
                         self.capture,
                         *source,
-                        Some(SubresourceRange::of_layers(region.source_subresource)),
+                        region.source_subresource,
+                        region.source_offset,
+                        region.extent,
                     );
-                    let destination_span = image_span(
+                    let destination_span = image_region_span(
                         self.capture,
                         *destination,
-                        Some(SubresourceRange::of_layers(region.destination_subresource)),
+                        region.destination_subresource,
+                        region.destination_offset,
+                        region.extent,
                     );
                     edges.push(
                         ResourceEdge::read_span(*source, source_span)
@@ -4690,15 +4723,22 @@ impl<'a> Walker<'a> {
                 let mut edges = Vec::new();
                 let mut flows = Vec::new();
                 for region in regions {
-                    let source_span = image_span(
+                    let (source_offset, source_extent) = blit_extent(region.source_offsets);
+                    let (destination_offset, destination_extent) =
+                        blit_extent(region.destination_offsets);
+                    let source_span = image_region_span(
                         self.capture,
                         *source,
-                        Some(SubresourceRange::of_layers(region.source_subresource)),
+                        region.source_subresource,
+                        source_offset.map(|value| value as i32),
+                        source_extent,
                     );
-                    let destination_span = image_span(
+                    let destination_span = image_region_span(
                         self.capture,
                         *destination,
-                        Some(SubresourceRange::of_layers(region.destination_subresource)),
+                        region.destination_subresource,
+                        destination_offset.map(|value| value as i32),
+                        destination_extent,
                     );
                     edges.push(
                         ResourceEdge::read_span(*source, source_span)
@@ -4728,15 +4768,19 @@ impl<'a> Walker<'a> {
                 let mut edges = Vec::new();
                 let mut flows = Vec::new();
                 for region in regions {
-                    let source_span = image_span(
+                    let source_span = image_region_span(
                         self.capture,
                         *source,
-                        Some(SubresourceRange::of_layers(region.source_subresource)),
+                        region.source_subresource,
+                        region.source_offset,
+                        region.extent,
                     );
-                    let destination_span = image_span(
+                    let destination_span = image_region_span(
                         self.capture,
                         *destination,
-                        Some(SubresourceRange::of_layers(region.destination_subresource)),
+                        region.destination_subresource,
+                        region.destination_offset,
+                        region.extent,
                     );
                     edges.push(
                         ResourceEdge::read_span(*source, source_span)

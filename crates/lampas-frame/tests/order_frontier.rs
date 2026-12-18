@@ -803,6 +803,119 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
 }
 
 #[test]
+fn previous_frame_synchronization_chain_orders_next_frame_access() {
+    let mut capture = base_capture();
+    let semaphore_two = id(33);
+    let semaphore_three = id(34);
+    for semaphore in [semaphore_two, semaphore_three] {
+        capture.objects.insert(
+            semaphore,
+            Some(0),
+            format!("semaphore-{}", semaphore.raw()),
+            Object::Semaphore(Semaphore {
+                timeline: false,
+                initial_value: 0,
+            }),
+        );
+    }
+    submit(
+        &mut capture,
+        1,
+        1,
+        0,
+        1,
+        vec![fill(buffer())],
+        Vec::new(),
+        vec![signal(semaphore())],
+    );
+    submit(
+        &mut capture,
+        2,
+        0,
+        0,
+        2,
+        vec![fill(second_buffer())],
+        vec![signal(semaphore())],
+        vec![signal(semaphore_two)],
+    );
+    submit(
+        &mut capture,
+        3,
+        0,
+        1,
+        3,
+        vec![copy_buffer(buffer(), second_buffer())],
+        Vec::new(),
+        vec![signal(semaphore_three)],
+    );
+    let built = Frame::build(&capture, 1).unwrap();
+    assert!(
+        !built.unordered.iter().any(|span| span.resource == buffer()),
+        "{:?}",
+        built.unordered
+    );
+}
+
+fn image_region_capture(overlap: bool) -> Capture {
+    let mut capture = base_capture();
+    let mut object = capture.objects.get(image()).unwrap().object.clone();
+    if let Object::Image(image) = &mut object {
+        image.extent = [32, 32, 1];
+    }
+    capture
+        .objects
+        .insert(image(), Some(0), "image".to_owned(), object);
+    let region = |x: i32, y: i32| BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: SubresourceLayers {
+            aspect: 1,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: [x, y, 0],
+        image_extent: [16, 16, 1],
+    };
+    let second = if overlap { (0, 0) } else { (16, 16) };
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![
+            Command::CopyBufferImage {
+                buffer: buffer(),
+                image: image(),
+                layout: 0,
+                to_image: true,
+                regions: vec![region(0, 0)],
+            },
+            Command::CopyBufferImage {
+                buffer: buffer(),
+                image: image(),
+                layout: 0,
+                to_image: true,
+                regions: vec![region(second.0, second.1)],
+            },
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    capture
+}
+
+#[test]
+fn image_regions_track_disjoint_and_overlapping_copies() {
+    let disjoint = image_region_capture(false);
+    assert!(!unordered_resources(&disjoint, 0).contains(&image()));
+    let overlap = image_region_capture(true);
+    assert!(unordered_resources(&overlap, 0).contains(&image()));
+}
+
+#[test]
 fn video_decode_and_encode_barriers_use_vulkan_stage_and_access_bits() {
     let destination = id(24);
     let mut capture = base_capture();
