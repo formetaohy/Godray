@@ -368,6 +368,7 @@ pub(crate) fn dispatch(
             event,
             image,
             shader,
+            shader_source,
             content,
             edit,
             state,
@@ -379,8 +380,10 @@ pub(crate) fn dispatch(
             let state_override = crate::parse_state_overrides(state)
                 .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
             let content_overrides = crate::parse_content_files(content)?;
-            let has_overrides =
-                !shader.is_empty() || !content_overrides.is_empty() || !edit.is_empty();
+            let has_overrides = !shader.is_empty()
+                || !shader_source.is_empty()
+                || !content_overrides.is_empty()
+                || !edit.is_empty();
             let mut loaded = if has_overrides {
                 Some(d3d11::Capture::load(capture, Verification::Complete)?)
             } else {
@@ -457,6 +460,10 @@ pub(crate) fn dispatch(
                     data.override_shader(id, bytes)?;
                     override_lines.push(format!("override shader {} bytes={length}\n", id.raw()));
                 }
+                override_lines.extend(crate::shader_source::apply_direct3d11_overrides(
+                    data,
+                    shader_source,
+                )?);
                 for (id, bytes) in content_overrides {
                     let length = bytes.len();
                     data.override_start_content(index, id, bytes)?;

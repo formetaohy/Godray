@@ -305,6 +305,7 @@ pub(crate) fn dispatch(
             event,
             image,
             shader,
+            shader_source,
             content,
             edit,
             state,
@@ -316,8 +317,10 @@ pub(crate) fn dispatch(
             let state_override =
                 crate::parse_state_overrides(state).map_err(FileError::InvalidOverride)?;
             let content_overrides = crate::parse_content_files(content)?;
-            let has_overrides =
-                !shader.is_empty() || !content_overrides.is_empty() || !edit.is_empty();
+            let has_overrides = !shader.is_empty()
+                || !shader_source.is_empty()
+                || !content_overrides.is_empty()
+                || !edit.is_empty();
             let mut loaded = if has_overrides {
                 Some(Capture::load(capture, Verification::Complete)?)
             } else {
@@ -403,6 +406,10 @@ pub(crate) fn dispatch(
                         id.raw()
                     ));
                 }
+                override_lines.extend(crate::shader_source::apply_metal_overrides(
+                    data,
+                    shader_source,
+                )?);
                 for (id, bytes) in content_overrides {
                     let length = bytes.len();
                     data.override_start_content(index, id, bytes)?;

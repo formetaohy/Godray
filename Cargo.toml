@@ -37,6 +37,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = "0.14"
 lampas-cli = { version = "0.1.0", path = "crates/lampas-cli" }
+lampas-compile = { version = "0.1.0", path = "crates/lampas-compile" }
 lampas-capture = { version = "0.1.0", path = "crates/lampas-capture" }
 lampas-core = { version = "0.1.0", path = "crates/lampas-core" }
 lampas-control = { version = "0.1.0", path = "crates/lampas-control" }

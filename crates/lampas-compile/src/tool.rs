@@ -1,0 +1,53 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::Error;
+
+static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    pub(crate) fn new(tag: &str) -> Result<Self, Error> {
+        let path = std::env::temp_dir().join(format!(
+            "lampas-compile-{tag}-{}-{}",
+            std::process::id(),
+            SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(crate) fn find_tool(name: &str) -> Option<PathBuf> {
+    if let Some(found) = lampas_environment::find_executable(name) {
+        return Some(found);
+    }
+    let file_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    for variable in ["VULKAN_SDK", "VK_SDK_PATH"] {
+        if let Ok(root) = std::env::var(variable) {
+            let candidate = PathBuf::from(root).join("Bin").join(&file_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}

@@ -1294,6 +1294,7 @@ dependencies = [
  "clap",
  "gimli",
  "lampas-capture",
+ "lampas-compile",
  "lampas-control",
  "lampas-core",
  "lampas-direct3d",
@@ -1318,6 +1319,17 @@ dependencies = [
  "time",
  "windows-sys 0.61.2",
  "xxhash-rust",
+]
+
+[[package]]
+name = "lampas-compile"
+version = "0.1.0"
+dependencies = [
+ "lampas-environment",
+ "lampas-shader",
+ "naga",
+ "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]

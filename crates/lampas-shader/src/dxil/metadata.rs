@@ -138,6 +138,8 @@ pub struct SamplerResource {
 pub struct DxilMetadata {
     pub validator: (i64, i64),
     pub shader_model: String,
+    pub shader_model_version: (u32, u32),
+    pub entry_points: Vec<String>,
     pub cbuffers: Vec<CBufferResource>,
     pub textures: Vec<TextureResource>,
     pub samplers: Vec<SamplerResource>,
@@ -378,6 +380,36 @@ fn shader_model(module: &Module) -> String {
     String::new()
 }
 
+fn shader_model_version(module: &Module) -> (u32, u32) {
+    for tuple in module.named("dx.shaderModel") {
+        if let Some(node) = module.md_node(u64::from(tuple))
+            && node.len() >= 3
+            && let (Some(major), Some(minor)) = (module.md_int(node[1]), module.md_int(node[2]))
+        {
+            return (major as u32, minor as u32);
+        }
+    }
+    (6, 0)
+}
+
+fn entry_points(module: &Module) -> Vec<String> {
+    let mut names = Vec::new();
+    for tuple in module.named("dx.entryPoints") {
+        let Some(entry) = module.md_node(u64::from(tuple)) else {
+            continue;
+        };
+        if entry.len() < 5 {
+            continue;
+        }
+        if let Some(name) = module.md_string(entry[1])
+            && !name.is_empty()
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn parse_record_type(module: &Module, index: u64, io: &mut NodeIo) {
     for (tag, value) in tags(module, index) {
         match tag {
@@ -546,6 +578,8 @@ pub fn decode(module: &Module) -> Result<DxilMetadata> {
     Ok(DxilMetadata {
         validator: validator_version(module),
         shader_model: shader_model(module),
+        shader_model_version: shader_model_version(module),
+        entry_points: entry_points(module),
         cbuffers: cbuffer_resources(module),
         textures: texture_resources(module),
         samplers: sampler_resources(module),

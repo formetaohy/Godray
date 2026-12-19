@@ -36,6 +36,12 @@ pub fn is_container(code: &[u8]) -> bool {
     code.len() >= 32 && &code[..4] == b"DXBC"
 }
 
+pub fn shader_model(code: &[u8]) -> Option<(u8, u8)> {
+    let chunk = shader_chunk(code)?;
+    let token = read_u32(chunk, 0)?;
+    Some((((token >> 4) & 0xf) as u8, (token & 0xf) as u8))
+}
+
 fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
     let bytes = data.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))

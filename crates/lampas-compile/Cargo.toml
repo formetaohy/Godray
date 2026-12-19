@@ -1,0 +1,22 @@
+[package]
+name = "lampas-compile"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lampas-environment = { workspace = true }
+lampas-shader = { workspace = true }
+naga = { version = "31", default-features = false, features = ["glsl-in", "spv-out"] }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+[lints]
+workspace = true

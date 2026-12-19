@@ -247,6 +247,7 @@ impl Plan {
                 event,
                 image,
                 shader,
+                shader_source,
                 content,
                 edit,
                 ..
@@ -271,6 +272,16 @@ impl Plan {
                     let remote = builder.input(&path);
                     builder.arg("--shader");
                     builder.arg(format!("{}={remote}", id.raw()));
+                }
+                for spec in shader_source {
+                    let parsed = crate::shader_source::parse_spec("--shader-source", spec)
+                        .map_err(|message| crate::Error::ShaderSource {
+                            target: spec.clone(),
+                            message,
+                        })?;
+                    let remote = builder.input(&parsed.path);
+                    builder.arg("--shader-source");
+                    builder.arg(format!("{}={remote}", parsed.target_spec()));
                 }
                 for spec in content {
                     let (id, path) = crate::parse_override_spec("--content", spec)?;

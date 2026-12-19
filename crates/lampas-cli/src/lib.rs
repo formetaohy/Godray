@@ -28,6 +28,7 @@ pub mod report;
 mod search;
 pub mod session;
 pub mod shader;
+mod shader_source;
 pub mod stack;
 mod target;
 mod views;
@@ -141,6 +142,8 @@ pub enum Error {
         id: u32,
         source: lampas_shader::Error,
     },
+    #[error("shader source {target}: {message}")]
+    ShaderSource { target: String, message: String },
     #[error("{path} has no event {event}")]
     MissingEvent { path: PathBuf, event: u32 },
     #[error("{path} has no frame {frame}")]
@@ -878,6 +881,12 @@ enum Command {
             help = "Replace a captured shader: Vulkan ID=SPIR-V, Direct3D 11 shader ID=FILE, Metal library ID=FILE, Direct3D 12 pipeline:ID:STAGE=FILE or state:ID:library:INDEX=FILE; may be repeated"
         )]
         shader: Vec<String>,
+        #[arg(
+            long,
+            value_name = "TARGET[@ENTRY]=FILE",
+            help = "Compile a replacement shader from source during replay: Vulkan ID=GLSL/HLSL, Direct3D 11 ID=HLSL, Direct3D 12 pipeline:ID:STAGE or state:ID:library:INDEX=HLSL, Metal library ID=MSL; @ENTRY names the entry point otherwise taken from the capture; validates stage, entry point and reflection contract; may be repeated"
+        )]
+        shader_source: Vec<String>,
         #[arg(
             long,
             value_name = "ID=FILE",
@@ -1897,18 +1906,20 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             event,
             image,
             shader,
+            shader_source,
             content,
             edit,
             state,
             ..
         } => {
-            let overrides = parse_overrides(&shader, &content, &edit)?;
+            let mut overrides = parse_overrides(&shader, &content, &edit)?;
             let state_override = parse_state_overrides(&state)
                 .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))?;
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let frame = session.frame(&capture, index)?;
             let mut data = entry.borrow_mut();
+            shader_source::apply_vulkan_overrides(&data, &shader_source, &mut overrides)?;
             let boundary = match event {
                 Some(event) => {
                     let entry = frame

@@ -4054,6 +4054,32 @@ impl Capture {
         Ok(())
     }
 
+    pub fn override_shader_library_metallib(
+        &mut self,
+        library: ObjectId,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        if self.shader_overrides.contains(&library) {
+            return Err(Error::InvalidOverride(format!(
+                "library {} is replaced more than once",
+                library.raw()
+            )));
+        }
+        let entry = self.libraries.get_mut(&library).ok_or_else(|| {
+            Error::InvalidOverride(format!("Metal library {} is missing", library.raw()))
+        })?;
+        if data.is_empty() {
+            return Err(Error::InvalidOverride(format!(
+                "library {} replacement is empty",
+                library.raw()
+            )));
+        }
+        entry.source = false;
+        entry.data = data;
+        self.shader_overrides.insert(library);
+        Ok(())
+    }
+
     pub fn override_event_content(
         &mut self,
         frame: u32,

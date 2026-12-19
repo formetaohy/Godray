@@ -14,6 +14,7 @@ use crate::object::Scene;
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
     shaders: BTreeMap<ObjectId, Vec<u32>>,
+    shader_labels: BTreeMap<ObjectId, String>,
     contents: BTreeMap<ObjectId, Vec<u8>>,
     edits: BTreeMap<(u32, ObjectId), Vec<u8>>,
 }
@@ -24,6 +25,29 @@ impl Overrides {
     }
 
     pub fn insert_shader(&mut self, id: ObjectId, words: Vec<u32>) -> Result<(), Error> {
+        self.insert_shader_module(id, words, None)
+    }
+
+    pub fn insert_compiled_shader(
+        &mut self,
+        id: ObjectId,
+        words: Vec<u32>,
+        language: &str,
+        entry_point: &str,
+    ) -> Result<(), Error> {
+        self.insert_shader_module(
+            id,
+            words,
+            Some(format!("source={language} entry={entry_point}")),
+        )
+    }
+
+    fn insert_shader_module(
+        &mut self,
+        id: ObjectId,
+        words: Vec<u32>,
+        label: Option<String>,
+    ) -> Result<(), Error> {
         if self.shaders.contains_key(&id) {
             return Err(Error::InvalidOverride(format!(
                 "shader {} is replaced more than once",
@@ -35,6 +59,9 @@ impl Overrides {
                 "shader {} replacement is not valid SPIR-V: {error}",
                 id.raw()
             )));
+        }
+        if let Some(label) = label {
+            self.shader_labels.insert(id, label);
         }
         self.shaders.insert(id, words);
         Ok(())
@@ -83,7 +110,10 @@ impl Overrides {
     pub fn summary(&self) -> Vec<String> {
         self.shaders
             .iter()
-            .map(|(id, words)| format!("shader {} words={}", id.raw(), words.len()))
+            .map(|(id, words)| match self.shader_labels.get(id) {
+                Some(label) => format!("shader {} {label} words={}", id.raw(), words.len()),
+                None => format!("shader {} words={}", id.raw(), words.len()),
+            })
             .chain(
                 self.contents
                     .iter()
@@ -291,9 +321,21 @@ mod tests {
         let header = vec![0x0723_0203, 0x0001_0000, 0, 4, 0];
         overrides.insert_shader(id, header.clone()).unwrap();
         assert!(matches!(
-            overrides.insert_shader(id, header),
+            overrides.insert_shader(id, header.clone()),
             Err(Error::InvalidOverride(_))
         ));
+        let compiled = ObjectId::from_raw(9);
+        overrides
+            .insert_compiled_shader(compiled, header.clone(), "glsl", "main")
+            .unwrap();
+        assert_eq!(
+            overrides.summary().first().map(String::as_str),
+            Some("shader 5 words=5")
+        );
+        assert_eq!(
+            overrides.summary().get(1).map(String::as_str),
+            Some("shader 9 source=glsl entry=main words=5")
+        );
         assert!(matches!(
             overrides.insert_shader(ObjectId::from_raw(6), vec![]),
             Err(Error::InvalidOverride(_))
@@ -319,6 +361,7 @@ mod tests {
             overrides.summary(),
             vec![
                 "shader 5 words=5",
+                "shader 9 source=glsl entry=main words=5",
                 "content 7 bytes=4",
                 "edit event 12 resource 8 bytes=2",
                 "edit event 13 resource 8 bytes=1",

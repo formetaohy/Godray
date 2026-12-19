@@ -3141,6 +3141,127 @@ impl Capture {
         Ok(())
     }
 
+    pub fn shader_bytecode(&self, target: ShaderTarget) -> Result<&[u8], Error> {
+        match target {
+            ShaderTarget::Pipeline { pipeline, stage } => {
+                let desc = self.pipelines.get(&pipeline).ok_or_else(|| {
+                    Error::InvalidOverride(format!(
+                        "Direct3D 12 pipeline {} is missing",
+                        pipeline.raw()
+                    ))
+                })?;
+                let bytes: &[u8] = match desc {
+                    md::PipelineDesc::Graphics(graphics) => match stage {
+                        ShaderStage::Vertex => &graphics.vs,
+                        ShaderStage::Pixel => &graphics.ps,
+                        ShaderStage::Domain => &graphics.ds,
+                        ShaderStage::Hull => &graphics.hs,
+                        ShaderStage::Geometry => &graphics.gs,
+                        _ => {
+                            return Err(Error::InvalidOverride(format!(
+                                "Direct3D 12 pipeline {} has no {} shader",
+                                pipeline.raw(),
+                                stage.name()
+                            )));
+                        }
+                    },
+                    md::PipelineDesc::Compute(compute) => {
+                        if stage != ShaderStage::Compute {
+                            return Err(Error::InvalidOverride(format!(
+                                "Direct3D 12 pipeline {} has no {} shader",
+                                pipeline.raw(),
+                                stage.name()
+                            )));
+                        }
+                        &compute.cs
+                    }
+                    md::PipelineDesc::Stream(stream) => {
+                        let mut found = None;
+                        for subobject in &stream.subobjects {
+                            let candidate = match (stage, subobject) {
+                                (
+                                    ShaderStage::Vertex,
+                                    md::PipelineSubobject::VertexShader(bytes),
+                                )
+                                | (ShaderStage::Pixel, md::PipelineSubobject::PixelShader(bytes))
+                                | (
+                                    ShaderStage::Domain,
+                                    md::PipelineSubobject::DomainShader(bytes),
+                                )
+                                | (ShaderStage::Hull, md::PipelineSubobject::HullShader(bytes))
+                                | (
+                                    ShaderStage::Geometry,
+                                    md::PipelineSubobject::GeometryShader(bytes),
+                                )
+                                | (
+                                    ShaderStage::Compute,
+                                    md::PipelineSubobject::ComputeShader(bytes),
+                                )
+                                | (
+                                    ShaderStage::Amplification,
+                                    md::PipelineSubobject::AmplificationShader(bytes),
+                                )
+                                | (ShaderStage::Mesh, md::PipelineSubobject::MeshShader(bytes)) => {
+                                    Some(bytes.as_slice())
+                                }
+                                _ => None,
+                            };
+                            if let Some(bytes) = candidate {
+                                found = Some(bytes);
+                                break;
+                            }
+                        }
+                        found.ok_or_else(|| {
+                            Error::InvalidOverride(format!(
+                                "Direct3D 12 pipeline {} has no {} shader",
+                                pipeline.raw(),
+                                stage.name()
+                            ))
+                        })?
+                    }
+                };
+                if bytes.is_empty() {
+                    return Err(Error::InvalidOverride(format!(
+                        "Direct3D 12 pipeline {} has an empty {} shader",
+                        pipeline.raw(),
+                        stage.name()
+                    )));
+                }
+                Ok(bytes)
+            }
+            ShaderTarget::StateLibrary {
+                state_object,
+                library,
+            } => {
+                let object = self.state_objects.get(&state_object).ok_or_else(|| {
+                    Error::InvalidOverride(format!(
+                        "Direct3D 12 state object {} is missing",
+                        state_object.raw()
+                    ))
+                })?;
+                let mut index = 0u32;
+                for subobject in &object.desc.subobjects {
+                    if let md::StateSubobject::DxilLibrary { library: bytes, .. } = subobject {
+                        if index == library {
+                            if bytes.is_empty() {
+                                return Err(Error::InvalidOverride(format!(
+                                    "Direct3D 12 state object {} DXIL library {library} is empty",
+                                    state_object.raw()
+                                )));
+                            }
+                            return Ok(bytes);
+                        }
+                        index += 1;
+                    }
+                }
+                Err(Error::InvalidOverride(format!(
+                    "shader {target}: state object {} has {index} DXIL libraries",
+                    state_object.raw()
+                )))
+            }
+        }
+    }
+
     pub fn override_shader(
         &mut self,
         target: ShaderTarget,
