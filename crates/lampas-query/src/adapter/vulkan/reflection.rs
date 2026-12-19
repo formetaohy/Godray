@@ -119,6 +119,8 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
                 .as_ref()
                 .map(|layout| layout.size())
                 .unwrap_or(0),
+            bank: block.bank,
+            member_offset: block.member_offset,
             layout: block.layout.clone(),
         })
         .collect();

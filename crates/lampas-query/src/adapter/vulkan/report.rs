@@ -787,7 +787,7 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 .map(|candidate| u64::from(candidate.stride))
         });
         out.push_str(&format!(
-            "vertex {} buffer={} offset={} stride={} size={}\n",
+            "vertex {} buffer={} offset={} stride={} size={}{}\n",
             binding.binding,
             label(capture, binding.buffer),
             binding.offset,
@@ -797,19 +797,27 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
             binding
                 .size
                 .map(|value| value.to_string())
-                .unwrap_or_else(|| "rest".to_owned())
+                .unwrap_or_else(|| "rest".to_owned()),
+            match binding.address_flags {
+                0 => String::new(),
+                flags => format!(" addressFlags={flags:#x}"),
+            }
         ));
     }
     if let Some(index) = &state.index_buffer {
         out.push_str(&format!(
-            "index buffer={} offset={} type={} size={}\n",
+            "index buffer={} offset={} type={} size={}{}\n",
             label(capture, index.buffer),
             index.offset,
             names::index_type(index.index_type).unwrap_or("?"),
             index
                 .size
                 .map(|value| value.to_string())
-                .unwrap_or_else(|| "rest".to_owned())
+                .unwrap_or_else(|| "rest".to_owned()),
+            match index.address_flags {
+                0 => String::new(),
+                flags => format!(" addressFlags={flags:#x}"),
+            }
         ));
     }
     if let Some(Object::GraphicsPipeline(pipeline)) = state
@@ -1458,6 +1466,32 @@ pub fn pipelines(capture: &Capture) -> String {
                     "{} rt {} {details}\n",
                     entry.id.raw(),
                     if stages.is_empty() { "-" } else { &stages }
+                ));
+                rows += 1;
+            }
+            Object::ShaderObject(shader) => {
+                let code_type = match shader.code_type {
+                    lampas_model::vulkan::SHADER_CODE_TYPE_SPIRV => "spirv".to_owned(),
+                    lampas_model::vulkan::SHADER_CODE_TYPE_BINARY => "binary".to_owned(),
+                    other => other.to_string(),
+                };
+                out.push_str(&format!(
+                    "{} shaderObject {} {} codeType={} bytes={} flags={:#x} linked={} descriptorHeap={} sets={} pushConstants={} nextStage={}\n",
+                    entry.id.raw(),
+                    names::shader_stage(shader.stage),
+                    quote(&shader.entry_point),
+                    code_type,
+                    shader.code.len(),
+                    shader.flags,
+                    flag(shader.linked()),
+                    flag(shader.descriptor_heap()),
+                    shader.set_layouts.len(),
+                    shader.push_constants.len(),
+                    if shader.next_stage == 0 {
+                        "-".to_owned()
+                    } else {
+                        names::shader_stage(shader.next_stage)
+                    }
                 ));
                 rows += 1;
             }

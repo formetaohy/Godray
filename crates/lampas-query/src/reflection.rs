@@ -37,6 +37,8 @@ pub struct PushConstantReflection {
     pub variable: u32,
     pub name: String,
     pub size: u32,
+    pub bank: u32,
+    pub member_offset: u32,
     pub layout: Option<LayoutType>,
 }
 
@@ -144,11 +146,13 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
         for block in &shader.push_constants {
             let _ = writeln!(
                 out,
-                "pushConstant {} variable={} name={} size={}",
+                "pushConstant {} variable={} name={} size={} bank={} memberOffset={}",
                 shader.label,
                 block.variable,
                 quote(&block.name),
-                block.size
+                block.size,
+                block.bank,
+                block.member_offset
             );
             if let Some(layout) = &block.layout {
                 let selector = format!("pushConstant={}", block.variable);

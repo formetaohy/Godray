@@ -354,7 +354,7 @@ fn expand_indirect(
     buffer: ObjectId,
     offset: u64,
     count: u32,
-    stride: u32,
+    stride: u64,
     indexed: bool,
     raw: &mut Vec<(u32, u32, u32, u32, u32, i32, u32)>,
 ) -> Result<(), Error> {
@@ -364,7 +364,7 @@ fn expand_indirect(
     let fields = if indexed { 5u64 } else { 4u64 };
     for sub in 0..count {
         let Some(base) = offset
-            .checked_add(u64::from(sub) * u64::from(stride.max((fields * 4) as u32)))
+            .checked_add(u64::from(sub) * stride.max(fields * 4))
             .and_then(|base| {
                 base.checked_add(fields * 4)
                     .filter(|end| *end <= data.len() as u64)

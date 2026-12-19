@@ -3587,45 +3587,79 @@ impl Replayer {
                 first_binding,
                 buffers: vertex_bindings,
             } => {
-                let handles = vertex_bindings
+                if vertex_bindings
                     .iter()
-                    .map(|binding| self.scene.buffer(binding.buffer))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let offsets: Vec<u64> = vertex_bindings
-                    .iter()
-                    .map(|binding| binding.offset)
-                    .collect();
-                let sizes = optional_column(vertex_bindings.iter().map(|binding| binding.size))?;
-                let strides =
-                    optional_column(vertex_bindings.iter().map(|binding| binding.stride))?;
-                if self.federation.device_api() >= vk::API_VERSION_1_3
-                    || (sizes.is_none() && strides.is_none())
+                    .any(|binding| binding.address_flags != 0)
                 {
-                    if self.federation.device_api() >= vk::API_VERSION_1_3 {
-                        unsafe {
-                            self.realm().device.cmd_bind_vertex_buffers2(
-                                buffer,
-                                *first_binding,
-                                &handles,
-                                &offsets,
-                                sizes.as_deref(),
-                                strides.as_deref(),
+                    let Some(call) = self.realm().optional.cmd_bind_vertex_buffers3 else {
+                        return Err(Error::MissingExtension(
+                            "vkCmdBindVertexBuffers3KHR, which replay needs to apply captured address flags",
+                        ));
+                    };
+                    let mut infos = Vec::with_capacity(vertex_bindings.len());
+                    for binding in vertex_bindings {
+                        let size = binding.size.ok_or_else(|| {
+                            Error::UnsupportedCapture(
+                                "a vertex binding carrying address flags has no captured range size"
+                                    .to_owned(),
                             )
-                        };
-                    } else {
-                        unsafe {
-                            self.realm().device.cmd_bind_vertex_buffers(
-                                buffer,
-                                *first_binding,
-                                &handles,
-                                &offsets,
-                            )
-                        };
+                        })?;
+                        infos.push(crate::address::BindVertexBuffer3Info {
+                            s_type: crate::address::STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR,
+                            p_next: std::ptr::null(),
+                            set_stride: u32::from(binding.stride.is_some()),
+                            address_range: crate::address::StridedDeviceAddressRange {
+                                address: self.scene.buffer_address(binding.buffer)?
+                                    + binding.offset,
+                                size,
+                                stride: binding.stride.unwrap_or(0),
+                            },
+                            address_flags: binding.address_flags,
+                        });
                     }
+                    unsafe { call(buffer, *first_binding, infos.len() as u32, infos.as_ptr()) };
                 } else {
-                    return Err(Error::MissingExtension(
-                        "vkCmdBindVertexBuffers2, which the capture binds explicit vertex buffer sizes or strides with",
-                    ));
+                    let handles = vertex_bindings
+                        .iter()
+                        .map(|binding| self.scene.buffer(binding.buffer))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let offsets: Vec<u64> = vertex_bindings
+                        .iter()
+                        .map(|binding| binding.offset)
+                        .collect();
+                    let sizes =
+                        optional_column(vertex_bindings.iter().map(|binding| binding.size))?;
+                    let strides =
+                        optional_column(vertex_bindings.iter().map(|binding| binding.stride))?;
+                    if self.federation.device_api() >= vk::API_VERSION_1_3
+                        || (sizes.is_none() && strides.is_none())
+                    {
+                        if self.federation.device_api() >= vk::API_VERSION_1_3 {
+                            unsafe {
+                                self.realm().device.cmd_bind_vertex_buffers2(
+                                    buffer,
+                                    *first_binding,
+                                    &handles,
+                                    &offsets,
+                                    sizes.as_deref(),
+                                    strides.as_deref(),
+                                )
+                            };
+                        } else {
+                            unsafe {
+                                self.realm().device.cmd_bind_vertex_buffers(
+                                    buffer,
+                                    *first_binding,
+                                    &handles,
+                                    &offsets,
+                                )
+                            };
+                        }
+                    } else {
+                        return Err(Error::MissingExtension(
+                            "vkCmdBindVertexBuffers2, which the capture binds explicit vertex buffer sizes or strides with",
+                        ));
+                    }
                 }
             }
             Command::BindIndexBuffer {
@@ -3633,32 +3667,58 @@ impl Replayer {
                 offset,
                 index_type,
                 size,
+                address_flags,
             } => {
-                let handle = self.scene.buffer(*index)?;
-                match (size, self.realm().optional.bind_index_buffer2) {
-                    (Some(size), Some(bind)) => unsafe {
-                        bind(
-                            buffer,
-                            handle,
-                            *offset,
-                            *size,
-                            vk::IndexType::from_raw(*index_type as i32),
-                        )
-                    },
-                    (Some(_), None) => {
+                if *address_flags != 0 {
+                    let Some(bind) = self.realm().optional.cmd_bind_index_buffer3 else {
                         return Err(Error::MissingExtension(
-                            "vkCmdBindIndexBuffer2, which the capture binds an explicit index range with",
+                            "vkCmdBindIndexBuffer3KHR, which replay needs to apply captured address flags",
                         ));
-                    }
-                    (None, _) => unsafe {
-                        self.realm().device.cmd_bind_index_buffer(
-                            buffer,
-                            handle,
-                            *offset,
-                            vk::IndexType::from_raw(*index_type as i32),
+                    };
+                    let size = (*size).ok_or_else(|| {
+                        Error::UnsupportedCapture(
+                            "an index binding carrying address flags has no captured range size"
+                                .to_owned(),
                         )
-                    },
-                };
+                    })?;
+                    let info = crate::address::BindIndexBuffer3Info {
+                        s_type: crate::address::STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::DeviceAddressRange {
+                            address: self.scene.buffer_address(*index)? + *offset,
+                            size,
+                        },
+                        address_flags: *address_flags,
+                        index_type: vk::IndexType::from_raw(*index_type as i32),
+                    };
+                    unsafe { bind(buffer, &info) };
+                } else {
+                    let handle = self.scene.buffer(*index)?;
+                    match (size, self.realm().optional.bind_index_buffer2) {
+                        (Some(size), Some(bind)) => unsafe {
+                            bind(
+                                buffer,
+                                handle,
+                                *offset,
+                                *size,
+                                vk::IndexType::from_raw(*index_type as i32),
+                            )
+                        },
+                        (Some(_), None) => {
+                            return Err(Error::MissingExtension(
+                                "vkCmdBindIndexBuffer2, which the capture binds an explicit index range with",
+                            ));
+                        }
+                        (None, _) => unsafe {
+                            self.realm().device.cmd_bind_index_buffer(
+                                buffer,
+                                handle,
+                                *offset,
+                                vk::IndexType::from_raw(*index_type as i32),
+                            )
+                        },
+                    };
+                }
             }
             Command::PushConstants {
                 layout,
@@ -3783,107 +3843,205 @@ impl Replayer {
                 draw_count,
                 stride,
                 indexed,
+                address_flags,
             } => {
-                let handle = self.scene.buffer(*args)?;
-                if *indexed {
-                    unsafe {
-                        self.realm().device.cmd_draw_indexed_indirect(
-                            buffer,
-                            handle,
-                            *offset,
-                            *draw_count,
-                            *stride,
-                        )
+                if *address_flags != 0 || u32::try_from(*stride).is_err() {
+                    let call = match *indexed {
+                        true => self.realm().optional.cmd_draw_indexed_indirect2,
+                        false => self.realm().optional.cmd_draw_indirect2,
                     };
+                    let Some(call) = call else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let element_bytes = if *indexed { 20 } else { 16 };
+                    let info = crate::address::DrawIndirect2Info {
+                        s_type: crate::address::STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::StridedDeviceAddressRange {
+                            address: self.scene.buffer_address(*args)? + *offset,
+                            size: buffer_range_size(
+                                &self.scene,
+                                *args,
+                                *offset,
+                                strided_command_span(*draw_count, *stride, element_bytes),
+                            ),
+                            stride: *stride,
+                        },
+                        address_flags: *address_flags,
+                        draw_count: *draw_count,
+                    };
+                    unsafe { call(buffer, &info) };
                 } else {
-                    unsafe {
-                        self.realm().device.cmd_draw_indirect(
-                            buffer,
-                            handle,
-                            *offset,
-                            *draw_count,
-                            *stride,
-                        )
-                    };
+                    let handle = self.scene.buffer(*args)?;
+                    let stride = legacy_stride(*stride)?;
+                    if *indexed {
+                        unsafe {
+                            self.realm().device.cmd_draw_indexed_indirect(
+                                buffer,
+                                handle,
+                                *offset,
+                                *draw_count,
+                                stride,
+                            )
+                        };
+                    } else {
+                        unsafe {
+                            self.realm().device.cmd_draw_indirect(
+                                buffer,
+                                handle,
+                                *offset,
+                                *draw_count,
+                                stride,
+                            )
+                        };
+                    }
                 }
             }
             Command::BindTransformFeedbackBuffers {
                 first_binding,
                 buffers,
             } => {
-                let Some(bind) = self.realm().optional.cmd_bind_transform_feedback_buffers else {
-                    return Err(Error::UnsupportedCommand("transform feedback binding"));
-                };
-                let mut handles = Vec::with_capacity(buffers.len());
-                let mut offsets = Vec::with_capacity(buffers.len());
-                let mut sizes = Vec::with_capacity(buffers.len());
-                for binding in buffers {
-                    handles.push(self.scene.buffer(binding.buffer)?);
-                    offsets.push(binding.offset);
-                    sizes.push(binding.size.unwrap_or(u64::MAX));
+                if buffers.iter().any(|binding| binding.address_flags != 0) {
+                    let Some(bind) = self.realm().optional.cmd_bind_transform_feedback_buffers2
+                    else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let mut infos = Vec::with_capacity(buffers.len());
+                    for binding in buffers {
+                        let size = binding.size.ok_or_else(|| {
+                            Error::UnsupportedCapture(
+                                "a transform feedback binding carrying address flags has no captured range size"
+                                    .to_owned(),
+                            )
+                        })?;
+                        infos.push(crate::address::BindTransformFeedbackBuffer2Info {
+                            s_type: crate::address::STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+                            p_next: std::ptr::null(),
+                            address_range: crate::address::DeviceAddressRange {
+                                address: self.scene.buffer_address(binding.buffer)?
+                                    + binding.offset,
+                                size,
+                            },
+                            address_flags: binding.address_flags,
+                        });
+                    }
+                    unsafe { bind(buffer, *first_binding, infos.len() as u32, infos.as_ptr()) };
+                } else {
+                    let Some(bind) = self.realm().optional.cmd_bind_transform_feedback_buffers
+                    else {
+                        return Err(Error::UnsupportedCommand("transform feedback binding"));
+                    };
+                    let mut handles = Vec::with_capacity(buffers.len());
+                    let mut offsets = Vec::with_capacity(buffers.len());
+                    let mut sizes = Vec::with_capacity(buffers.len());
+                    for binding in buffers {
+                        handles.push(self.scene.buffer(binding.buffer)?);
+                        offsets.push(binding.offset);
+                        sizes.push(binding.size.unwrap_or(u64::MAX));
+                    }
+                    unsafe {
+                        bind(
+                            buffer,
+                            *first_binding,
+                            buffers.len() as u32,
+                            handles.as_ptr(),
+                            offsets.as_ptr(),
+                            sizes.as_ptr(),
+                        )
+                    };
                 }
-                unsafe {
-                    bind(
-                        buffer,
-                        *first_binding,
-                        buffers.len() as u32,
-                        handles.as_ptr(),
-                        offsets.as_ptr(),
-                        sizes.as_ptr(),
-                    )
-                };
             }
             Command::BeginTransformFeedback {
                 first_counter,
                 counters,
             } => {
-                let Some(begin) = self.realm().optional.cmd_begin_transform_feedback else {
-                    return Err(Error::UnsupportedCommand("transform feedback begin"));
-                };
-                let (handles, offsets) = self.transform_feedback_counters(counters)?;
-                let handles_ptr = match counters.is_empty() {
-                    true => std::ptr::null(),
-                    false => handles.as_ptr(),
-                };
-                let offsets_ptr = match counters.is_empty() {
-                    true => std::ptr::null(),
-                    false => offsets.as_ptr(),
-                };
-                unsafe {
-                    begin(
-                        buffer,
-                        *first_counter,
-                        counters.len() as u32,
-                        handles_ptr,
-                        offsets_ptr,
-                    )
-                };
+                if counters.iter().any(|counter| counter.address_flags != 0) {
+                    let Some(begin) = self.realm().optional.cmd_begin_transform_feedback2 else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let mut infos = Vec::with_capacity(counters.len());
+                    for counter in counters {
+                        infos.push(crate::address::BindTransformFeedbackBuffer2Info {
+                            s_type: crate::address::STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+                            p_next: std::ptr::null(),
+                            address_range: crate::address::DeviceAddressRange {
+                                address: self.scene.buffer_address(counter.buffer)?
+                                    + counter.offset,
+                                size: 4,
+                            },
+                            address_flags: counter.address_flags,
+                        });
+                    }
+                    unsafe { begin(buffer, *first_counter, infos.len() as u32, infos.as_ptr()) };
+                } else {
+                    let Some(begin) = self.realm().optional.cmd_begin_transform_feedback else {
+                        return Err(Error::UnsupportedCommand("transform feedback begin"));
+                    };
+                    let (handles, offsets) = self.transform_feedback_counters(counters)?;
+                    let handles_ptr = match counters.is_empty() {
+                        true => std::ptr::null(),
+                        false => handles.as_ptr(),
+                    };
+                    let offsets_ptr = match counters.is_empty() {
+                        true => std::ptr::null(),
+                        false => offsets.as_ptr(),
+                    };
+                    unsafe {
+                        begin(
+                            buffer,
+                            *first_counter,
+                            counters.len() as u32,
+                            handles_ptr,
+                            offsets_ptr,
+                        )
+                    };
+                }
             }
             Command::EndTransformFeedback {
                 first_counter,
                 counters,
             } => {
-                let Some(end) = self.realm().optional.cmd_end_transform_feedback else {
-                    return Err(Error::UnsupportedCommand("transform feedback end"));
-                };
-                let (handles, offsets) = self.transform_feedback_counters(counters)?;
-                let handles_ptr = match counters.is_empty() {
-                    true => std::ptr::null(),
-                    false => handles.as_ptr(),
-                };
-                let offsets_ptr = match counters.is_empty() {
-                    true => std::ptr::null(),
-                    false => offsets.as_ptr(),
-                };
-                unsafe {
-                    end(
-                        buffer,
-                        *first_counter,
-                        counters.len() as u32,
-                        handles_ptr,
-                        offsets_ptr,
-                    )
-                };
+                if counters.iter().any(|counter| counter.address_flags != 0) {
+                    let Some(end) = self.realm().optional.cmd_end_transform_feedback2 else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let mut infos = Vec::with_capacity(counters.len());
+                    for counter in counters {
+                        infos.push(crate::address::BindTransformFeedbackBuffer2Info {
+                            s_type: crate::address::STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+                            p_next: std::ptr::null(),
+                            address_range: crate::address::DeviceAddressRange {
+                                address: self.scene.buffer_address(counter.buffer)?
+                                    + counter.offset,
+                                size: 4,
+                            },
+                            address_flags: counter.address_flags,
+                        });
+                    }
+                    unsafe { end(buffer, *first_counter, infos.len() as u32, infos.as_ptr()) };
+                } else {
+                    let Some(end) = self.realm().optional.cmd_end_transform_feedback else {
+                        return Err(Error::UnsupportedCommand("transform feedback end"));
+                    };
+                    let (handles, offsets) = self.transform_feedback_counters(counters)?;
+                    let handles_ptr = match counters.is_empty() {
+                        true => std::ptr::null(),
+                        false => handles.as_ptr(),
+                    };
+                    let offsets_ptr = match counters.is_empty() {
+                        true => std::ptr::null(),
+                        false => offsets.as_ptr(),
+                    };
+                    unsafe {
+                        end(
+                            buffer,
+                            *first_counter,
+                            counters.len() as u32,
+                            handles_ptr,
+                            offsets_ptr,
+                        )
+                    };
+                }
             }
             Command::DrawIndirectByteCount {
                 instance_count,
@@ -3892,24 +4050,51 @@ impl Replayer {
                 counter_offset,
                 counter_value_offset,
                 vertex_stride,
+                address_flags,
             } => {
-                let Some(draw) = self.realm().optional.cmd_draw_indirect_byte_count else {
-                    return Err(Error::UnsupportedCommand(
-                        "transform feedback byte count draw",
-                    ));
-                };
-                let handle = self.scene.buffer(*counter)?;
-                unsafe {
-                    draw(
-                        buffer,
-                        *instance_count,
-                        *first_instance,
-                        handle,
-                        *counter_offset,
-                        *counter_value_offset,
-                        *vertex_stride,
-                    )
-                };
+                if *address_flags != 0 {
+                    let Some(draw) = self.realm().optional.cmd_draw_indirect_byte_count2 else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let info = crate::address::BindTransformFeedbackBuffer2Info {
+                        s_type:
+                            crate::address::STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::DeviceAddressRange {
+                            address: self.scene.buffer_address(*counter)? + *counter_offset,
+                            size: buffer_range_size(&self.scene, *counter, *counter_offset, 4),
+                        },
+                        address_flags: *address_flags,
+                    };
+                    unsafe {
+                        draw(
+                            buffer,
+                            *instance_count,
+                            *first_instance,
+                            &info,
+                            *counter_value_offset,
+                            *vertex_stride,
+                        )
+                    };
+                } else {
+                    let Some(draw) = self.realm().optional.cmd_draw_indirect_byte_count else {
+                        return Err(Error::UnsupportedCommand(
+                            "transform feedback byte count draw",
+                        ));
+                    };
+                    let handle = self.scene.buffer(*counter)?;
+                    unsafe {
+                        draw(
+                            buffer,
+                            *instance_count,
+                            *first_instance,
+                            handle,
+                            *counter_offset,
+                            *counter_value_offset,
+                            *vertex_stride,
+                        )
+                    };
+                }
             }
             Command::DrawMulti {
                 draws,
@@ -4830,31 +5015,75 @@ impl Replayer {
                 destination,
                 size,
                 data,
+                flags,
             } => {
-                let handle = self.scene.buffer(destination.buffer)?;
-                unsafe {
-                    self.realm().device.cmd_fill_buffer(
-                        buffer,
-                        handle,
-                        destination.offset,
-                        *size,
-                        *data,
-                    )
-                };
+                if *flags != 0 {
+                    let Some(call) = self.realm().optional.cmd_fill_memory else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let address =
+                        self.scene.buffer_address(destination.buffer)? + destination.offset;
+                    let range = crate::address::DeviceAddressRange {
+                        address,
+                        size: *size,
+                    };
+                    unsafe { call(buffer, &range, *flags, *data) };
+                } else {
+                    let handle = self.scene.buffer(destination.buffer)?;
+                    unsafe {
+                        self.realm().device.cmd_fill_buffer(
+                            buffer,
+                            handle,
+                            destination.offset,
+                            *size,
+                            *data,
+                        )
+                    };
+                }
             }
-            Command::UpdateMemory { destination, data } => {
-                let handle = self.scene.buffer(destination.buffer)?;
+            Command::UpdateMemory {
+                destination,
+                data,
+                flags,
+            } => {
                 let mut patched = data.clone();
                 self.patcher
                     .patch_bytes(destination.buffer, destination.offset, &mut patched)?;
-                unsafe {
-                    self.realm().device.cmd_update_buffer(
-                        buffer,
-                        handle,
-                        destination.offset,
-                        &patched,
-                    )
-                };
+                if *flags != 0 {
+                    let Some(call) = self.realm().optional.cmd_update_memory else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let size = patched.len() as u64;
+                    let range = crate::address::DeviceAddressRange {
+                        address: self.scene.buffer_address(destination.buffer)?
+                            + destination.offset,
+                        size: buffer_range_size(
+                            &self.scene,
+                            destination.buffer,
+                            destination.offset,
+                            size,
+                        ),
+                    };
+                    unsafe {
+                        call(
+                            buffer,
+                            &range,
+                            *flags,
+                            size,
+                            patched.as_ptr().cast::<std::ffi::c_void>(),
+                        )
+                    };
+                } else {
+                    let handle = self.scene.buffer(destination.buffer)?;
+                    unsafe {
+                        self.realm().device.cmd_update_buffer(
+                            buffer,
+                            handle,
+                            destination.offset,
+                            &patched,
+                        )
+                    };
+                }
             }
             Command::CopyQueryPoolResultsMemory {
                 pool,
@@ -4863,6 +5092,7 @@ impl Replayer {
                 destination,
                 stride,
                 flags,
+                address_flags,
             } => {
                 self.note_query_result_spans(
                     capture,
@@ -4874,19 +5104,49 @@ impl Replayer {
                     *flags,
                 );
                 if let Some(handle) = self.scene.query_pool(*pool)? {
-                    let target = self.scene.buffer(destination.buffer)?;
-                    unsafe {
-                        self.realm().device.cmd_copy_query_pool_results(
-                            buffer,
-                            handle,
-                            *first,
-                            *count,
-                            target,
-                            destination.offset,
-                            *stride,
-                            vk::QueryResultFlags::from_raw(*flags),
-                        )
-                    };
+                    if *address_flags != 0 {
+                        let Some(call) =
+                            self.realm().optional.cmd_copy_query_pool_results_to_memory
+                        else {
+                            return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                        };
+                        let range = crate::address::StridedDeviceAddressRange {
+                            address: self.scene.buffer_address(destination.buffer)?
+                                + destination.offset,
+                            size: buffer_range_size(
+                                &self.scene,
+                                destination.buffer,
+                                destination.offset,
+                                query_result_transfer_size(capture, *pool, *count, *stride, *flags),
+                            ),
+                            stride: *stride,
+                        };
+                        unsafe {
+                            call(
+                                buffer,
+                                handle,
+                                *first,
+                                *count,
+                                &range,
+                                *address_flags,
+                                vk::QueryResultFlags::from_raw(*flags),
+                            )
+                        };
+                    } else {
+                        let target = self.scene.buffer(destination.buffer)?;
+                        unsafe {
+                            self.realm().device.cmd_copy_query_pool_results(
+                                buffer,
+                                handle,
+                                *first,
+                                *count,
+                                target,
+                                destination.offset,
+                                *stride,
+                                vk::QueryResultFlags::from_raw(*flags),
+                            )
+                        };
+                    }
                 } else {
                     self.skipped_query_commands += 1;
                 }
@@ -4895,19 +5155,24 @@ impl Replayer {
                 stage,
                 destination,
                 marker,
+                flags,
             } => {
-                let address = self.scene.buffer_address(destination.buffer)? + destination.offset;
-                let info = crate::address::MemoryMarkerInfoAmd {
-                    s_type: crate::address::STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
-                    p_next: std::ptr::null(),
-                    stage: vk::PipelineStageFlags2::from_raw(*stage),
-                    dst_range: crate::address::DeviceAddressRange { address, size: 4 },
-                    dst_flags: 0,
-                    marker: *marker,
-                };
                 if let Some(call) = self.realm().optional.cmd_write_marker_to_memory {
+                    let address =
+                        self.scene.buffer_address(destination.buffer)? + destination.offset;
+                    let info = crate::address::MemoryMarkerInfoAmd {
+                        s_type: crate::address::STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
+                        p_next: std::ptr::null(),
+                        stage: vk::PipelineStageFlags2::from_raw(*stage),
+                        dst_range: crate::address::DeviceAddressRange { address, size: 4 },
+                        dst_flags: *flags,
+                        marker: *marker,
+                    };
                     unsafe { call(buffer, &info) };
                 } else {
+                    if *flags != 0 {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    }
                     let Some(call) = self.realm().optional.write_buffer_marker else {
                         return Err(Error::UnsupportedCommand("memory marker"));
                     };
@@ -4933,33 +5198,72 @@ impl Replayer {
                 max_draw_count,
                 stride,
                 indexed,
+                address_flags,
+                count_address_flags,
             } => {
-                let args = self.scene.buffer(*args)?;
-                let count = self.scene.buffer(*count_buffer)?;
-                if *indexed {
-                    unsafe {
-                        self.realm().device.cmd_draw_indexed_indirect_count(
-                            buffer,
-                            args,
-                            *offset,
-                            count,
-                            *count_offset,
-                            *max_draw_count,
-                            *stride,
-                        )
+                if *address_flags != 0
+                    || *count_address_flags != 0
+                    || u32::try_from(*stride).is_err()
+                {
+                    let call = match *indexed {
+                        true => self.realm().optional.cmd_draw_indexed_indirect_count2,
+                        false => self.realm().optional.cmd_draw_indirect_count2,
                     };
+                    let Some(call) = call else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let element_bytes = if *indexed { 20 } else { 16 };
+                    let info = crate::address::DrawIndirectCount2Info {
+                        s_type: crate::address::STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::StridedDeviceAddressRange {
+                            address: self.scene.buffer_address(*args)? + *offset,
+                            size: buffer_range_size(
+                                &self.scene,
+                                *args,
+                                *offset,
+                                strided_command_span(*max_draw_count, *stride, element_bytes),
+                            ),
+                            stride: *stride,
+                        },
+                        address_flags: *address_flags,
+                        count_address_range: crate::address::DeviceAddressRange {
+                            address: self.scene.buffer_address(*count_buffer)? + *count_offset,
+                            size: buffer_range_size(&self.scene, *count_buffer, *count_offset, 4),
+                        },
+                        count_address_flags: *count_address_flags,
+                        max_draw_count: *max_draw_count,
+                    };
+                    unsafe { call(buffer, &info) };
                 } else {
-                    unsafe {
-                        self.realm().device.cmd_draw_indirect_count(
-                            buffer,
-                            args,
-                            *offset,
-                            count,
-                            *count_offset,
-                            *max_draw_count,
-                            *stride,
-                        )
-                    };
+                    let args = self.scene.buffer(*args)?;
+                    let count = self.scene.buffer(*count_buffer)?;
+                    let stride = legacy_stride(*stride)?;
+                    if *indexed {
+                        unsafe {
+                            self.realm().device.cmd_draw_indexed_indirect_count(
+                                buffer,
+                                args,
+                                *offset,
+                                count,
+                                *count_offset,
+                                *max_draw_count,
+                                stride,
+                            )
+                        };
+                    } else {
+                        unsafe {
+                            self.realm().device.cmd_draw_indirect_count(
+                                buffer,
+                                args,
+                                *offset,
+                                count,
+                                *count_offset,
+                                *max_draw_count,
+                                stride,
+                            )
+                        };
+                    }
                 }
             }
             Command::Dispatch { x, y, z } => unsafe {
@@ -4968,13 +5272,30 @@ impl Replayer {
             Command::DispatchIndirect {
                 buffer: args,
                 offset,
+                address_flags,
             } => {
-                let handle = self.scene.buffer(*args)?;
-                unsafe {
-                    self.realm()
-                        .device
-                        .cmd_dispatch_indirect(buffer, handle, *offset)
-                };
+                if *address_flags != 0 {
+                    let Some(call) = self.realm().optional.cmd_dispatch_indirect2 else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let info = crate::address::DispatchIndirect2Info {
+                        s_type: crate::address::STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::DeviceAddressRange {
+                            address: self.scene.buffer_address(*args)? + *offset,
+                            size: buffer_range_size(&self.scene, *args, *offset, 12),
+                        },
+                        address_flags: *address_flags,
+                    };
+                    unsafe { call(buffer, &info) };
+                } else {
+                    let handle = self.scene.buffer(*args)?;
+                    unsafe {
+                        self.realm()
+                            .device
+                            .cmd_dispatch_indirect(buffer, handle, *offset)
+                    };
+                }
             }
             Command::CopyBuffer {
                 source,
@@ -5627,17 +5948,40 @@ impl Replayer {
                 offset,
                 draw_count,
                 stride,
-            } => match self.realm().optional.draw_mesh_tasks_indirect {
-                Some(draw) => {
+                address_flags,
+            } => {
+                if *address_flags != 0 || u32::try_from(*stride).is_err() {
+                    let Some(draw) = self.realm().optional.cmd_draw_mesh_tasks_indirect2 else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let info = crate::address::DrawIndirect2Info {
+                        s_type: crate::address::STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::StridedDeviceAddressRange {
+                            address: self.scene.buffer_address(*indirect)? + *offset,
+                            size: buffer_range_size(
+                                &self.scene,
+                                *indirect,
+                                *offset,
+                                strided_command_span(*draw_count, *stride, 12),
+                            ),
+                            stride: *stride,
+                        },
+                        address_flags: *address_flags,
+                        draw_count: *draw_count,
+                    };
+                    unsafe { draw(buffer, &info) };
+                } else {
+                    let Some(draw) = self.realm().optional.draw_mesh_tasks_indirect else {
+                        return Err(Error::UnsupportedCommand(
+                            "mesh shader indirect draw without VK_EXT_mesh_shader",
+                        ));
+                    };
                     let handle = self.scene.buffer(*indirect)?;
-                    unsafe { draw(buffer, handle, *offset, *draw_count, *stride) };
+                    let stride = legacy_stride(*stride)?;
+                    unsafe { draw(buffer, handle, *offset, *draw_count, stride) };
                 }
-                None => {
-                    return Err(Error::UnsupportedCommand(
-                        "mesh shader indirect draw without VK_EXT_mesh_shader",
-                    ));
-                }
-            },
+            }
             Command::DrawMeshTasksIndirectCount {
                 buffer: indirect,
                 offset,
@@ -5645,10 +5989,48 @@ impl Replayer {
                 count_offset,
                 max_draw_count,
                 stride,
-            } => match self.realm().optional.draw_mesh_tasks_indirect_count {
-                Some(draw) => {
+                address_flags,
+                count_address_flags,
+            } => {
+                if *address_flags != 0
+                    || *count_address_flags != 0
+                    || u32::try_from(*stride).is_err()
+                {
+                    let Some(draw) = self.realm().optional.cmd_draw_mesh_tasks_indirect_count2
+                    else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let info = crate::address::DrawIndirectCount2Info {
+                        s_type: crate::address::STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::StridedDeviceAddressRange {
+                            address: self.scene.buffer_address(*indirect)? + *offset,
+                            size: buffer_range_size(
+                                &self.scene,
+                                *indirect,
+                                *offset,
+                                strided_command_span(*max_draw_count, *stride, 12),
+                            ),
+                            stride: *stride,
+                        },
+                        address_flags: *address_flags,
+                        count_address_range: crate::address::DeviceAddressRange {
+                            address: self.scene.buffer_address(*count_buffer)? + *count_offset,
+                            size: buffer_range_size(&self.scene, *count_buffer, *count_offset, 4),
+                        },
+                        count_address_flags: *count_address_flags,
+                        max_draw_count: *max_draw_count,
+                    };
+                    unsafe { draw(buffer, &info) };
+                } else {
+                    let Some(draw) = self.realm().optional.draw_mesh_tasks_indirect_count else {
+                        return Err(Error::UnsupportedCommand(
+                            "mesh shader indirect count draw without VK_EXT_mesh_shader",
+                        ));
+                    };
                     let handle = self.scene.buffer(*indirect)?;
                     let count = self.scene.buffer(*count_buffer)?;
+                    let stride = legacy_stride(*stride)?;
                     unsafe {
                         draw(
                             buffer,
@@ -5657,16 +6039,11 @@ impl Replayer {
                             count,
                             *count_offset,
                             *max_draw_count,
-                            *stride,
+                            stride,
                         );
                     }
                 }
-                None => {
-                    return Err(Error::UnsupportedCommand(
-                        "mesh shader indirect count draw without VK_EXT_mesh_shader",
-                    ));
-                }
-            },
+            }
             Command::DispatchBase {
                 base_x,
                 base_y,
@@ -6505,16 +6882,35 @@ impl Replayer {
                 buffer: condition,
                 offset,
                 flags,
+                address_flags,
             } => {
-                let Some(begin) = self.realm().optional.begin_conditional_rendering else {
-                    return Err(Error::UnsupportedCommand("conditional rendering"));
-                };
-                let handle = self.scene.buffer(*condition)?;
-                let info = vk::ConditionalRenderingBeginInfoEXT::default()
-                    .buffer(handle)
-                    .offset(*offset)
-                    .flags(vk::ConditionalRenderingFlagsEXT::from_raw(*flags));
-                unsafe { begin(buffer, &info) };
+                if *address_flags != 0 {
+                    let Some(begin) = self.realm().optional.cmd_begin_conditional_rendering2 else {
+                        return Err(Error::MissingExtension("VK_KHR_device_address_commands"));
+                    };
+                    let info = crate::address::ConditionalRenderingBeginInfo2 {
+                        s_type:
+                            crate::address::STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT,
+                        p_next: std::ptr::null(),
+                        address_range: crate::address::DeviceAddressRange {
+                            address: self.scene.buffer_address(*condition)? + *offset,
+                            size: buffer_range_size(&self.scene, *condition, *offset, 4),
+                        },
+                        address_flags: *address_flags,
+                        flags: vk::ConditionalRenderingFlagsEXT::from_raw(*flags),
+                    };
+                    unsafe { begin(buffer, &info) };
+                } else {
+                    let Some(begin) = self.realm().optional.begin_conditional_rendering else {
+                        return Err(Error::UnsupportedCommand("conditional rendering"));
+                    };
+                    let handle = self.scene.buffer(*condition)?;
+                    let info = vk::ConditionalRenderingBeginInfoEXT::default()
+                        .buffer(handle)
+                        .offset(*offset)
+                        .flags(vk::ConditionalRenderingFlagsEXT::from_raw(*flags));
+                    unsafe { begin(buffer, &info) };
+                }
             }
             Command::ConditionalRenderingEnd => {
                 let Some(end) = self.realm().optional.end_conditional_rendering else {
@@ -12699,6 +13095,70 @@ fn route_semaphores(
         }
     }
     route
+}
+
+fn buffer_range_size(scene: &Scene, buffer: ObjectId, offset: u64, minimum: u64) -> u64 {
+    scene
+        .buffer_sizes
+        .get(&buffer)
+        .copied()
+        .map_or(minimum, |size| size.saturating_sub(offset).max(minimum))
+}
+
+fn strided_command_span(count: u32, stride: u64, element_bytes: u64) -> u64 {
+    match count {
+        0 => 0,
+        _ => {
+            let step = match stride {
+                0 => element_bytes,
+                value => value,
+            };
+            u64::from(count - 1)
+                .saturating_mul(step)
+                .saturating_add(element_bytes)
+        }
+    }
+}
+
+fn query_result_transfer_size(
+    capture: &Capture,
+    pool: ObjectId,
+    count: u32,
+    stride: u64,
+    flags: u32,
+) -> u64 {
+    let result_flags = vk::QueryResultFlags::from_raw(flags);
+    let packed = match capture.objects.get(pool).map(|entry| &entry.object) {
+        Some(Object::QueryPool(query_pool)) if query_pool.result_counters() != 0 => {
+            let availability = result_flags.contains(vk::QueryResultFlags::WITH_AVAILABILITY)
+                || result_flags.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
+            query_pool
+                .result_layout(
+                    result_flags.contains(vk::QueryResultFlags::TYPE_64),
+                    availability,
+                )
+                .slot()
+        }
+        _ => 8,
+    };
+    let step = match stride {
+        0 => packed,
+        value => value,
+    };
+    match count {
+        0 => 0,
+        _ => u64::from(count - 1)
+            .saturating_mul(step)
+            .saturating_add(packed),
+    }
+}
+
+fn legacy_stride(stride: u64) -> Result<u32, Error> {
+    u32::try_from(stride).map_err(|_| {
+        Error::UnsupportedCapture(format!(
+            "indirect stride {stride} exceeds the legacy 32-bit command stride"
+        ))
+    })
 }
 
 #[cfg(test)]

@@ -134,6 +134,8 @@ pub struct EntryPoint {
 pub struct PushConstantBlock {
     pub variable: u32,
     pub name: String,
+    pub bank: u32,
+    pub member_offset: u32,
     pub layout: Option<LayoutType>,
 }
 
@@ -1078,6 +1080,10 @@ fn collect_push_constant_blocks(
         blocks.push(PushConstantBlock {
             variable,
             name,
+            bank: decorations.lit(variable, Decoration::BankNV).unwrap_or(0),
+            member_offset: decorations
+                .lit(variable, Decoration::MemberOffsetNV)
+                .unwrap_or(0),
             layout,
         });
     }
@@ -1322,7 +1328,7 @@ fn collect_push_constant_bytes(
 ) -> Result<u32> {
     let mut solver = LayoutSolver::new(types, decorations, constants);
     let mut end_offset = 0;
-    for (_, storage, pointer) in sorted_variables(types) {
+    for (variable, storage, pointer) in sorted_variables(types) {
         if storage != StorageClass::PushConstant {
             continue;
         }
@@ -1332,7 +1338,10 @@ fn collect_push_constant_bytes(
         let size = solver
             .size(pointee)
             .ok_or(Error::UnsupportedLayout { type_id: pointee })?;
-        end_offset = end_offset.max(size);
+        let base = decorations
+            .lit(variable, Decoration::MemberOffsetNV)
+            .unwrap_or(0);
+        end_offset = end_offset.max(base.saturating_add(size));
     }
     let _ = module;
     Ok(end_offset)

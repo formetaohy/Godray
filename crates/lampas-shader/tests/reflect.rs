@@ -681,11 +681,69 @@ fn reflection_decodes_buffer_and_push_constant_layouts_and_values() {
     assert_eq!(reflection.push_constant_blocks.len(), 1);
     let push = &reflection.push_constant_blocks[0];
     assert_eq!(push.name, "");
+    assert_eq!(push.bank, 0);
+    assert_eq!(push.member_offset, 0);
     let push_layout = push.layout.as_ref().unwrap();
     assert_eq!(push_layout.members().len(), 2);
     assert_eq!(push_layout.members()[0].name, "near");
     assert_eq!(push_layout.members()[1].name, "far");
     assert_eq!(push_layout.members()[1].offset, 16);
+}
+
+#[test]
+fn reflection_reads_push_constant_bank_and_member_offset_decorations() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(
+        Op::Capability,
+        &[Capability::PushConstantBanksNV as u32],
+    ));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![1, 5];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[5, ExecutionMode::OriginUpperLeft as u32],
+    ));
+    words.extend(inst(Op::Decorate, &[3, Decoration::Block as u32]));
+    words.extend(inst(Op::Decorate, &[9, Decoration::BankNV as u32, 3]));
+    words.extend(inst(
+        Op::Decorate,
+        &[9, Decoration::MemberOffsetNV as u32, 64],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[3, 0, Decoration::Offset as u32, 0],
+    ));
+    words.extend(inst(
+        Op::MemberDecorate,
+        &[3, 1, Decoration::Offset as u32, 16],
+    ));
+    words.extend(inst(Op::TypeVoid, &[1]));
+    words.extend(inst(Op::TypeFunction, &[2, 1]));
+    words.extend(inst(Op::TypeFloat, &[6, 32]));
+    words.extend(inst(Op::TypeVector, &[7, 6, 4]));
+    words.extend(inst(Op::TypeStruct, &[3, 7, 7]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[8, StorageClass::PushConstant as u32, 3],
+    ));
+    words.extend(inst(
+        Op::Variable,
+        &[8, 9, StorageClass::PushConstant as u32],
+    ));
+    words.extend(inst(Op::Function, &[5, 1, 0, 2]));
+    words.extend(inst(Op::Label, &[4]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    let reflection = Reflection::parse(&words).unwrap();
+    assert_eq!(reflection.push_constant_bytes, 96);
+    let block = &reflection.push_constant_blocks[0];
+    assert_eq!(block.bank, 3);
+    assert_eq!(block.member_offset, 64);
+    let layout = block.layout.as_ref().unwrap();
+    assert_eq!(layout.size(), 32);
 }
 
 #[test]

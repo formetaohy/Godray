@@ -1074,6 +1074,7 @@ pub fn fill_memory(
     destination: BufferSlice,
     size: u64,
     data: u32,
+    flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -1083,6 +1084,7 @@ pub fn fill_memory(
         put_buffer_slice(writer, &destination);
         writer.u64(size);
         writer.u32(data);
+        writer.u32(flags);
         if !destination.buffer.is_none() {
             state.transfer_writes.push(crate::state::WriteNote::bytes(
                 destination.buffer,
@@ -1098,6 +1100,7 @@ pub fn update_memory(
     entry: &crate::state::RecordingEntry,
     destination: BufferSlice,
     contents: &[u8],
+    flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -1109,6 +1112,7 @@ pub fn update_memory(
             .count(contents.len())
             .expect("lampas data size fits the capture format");
         writer.bytes(contents);
+        writer.u32(flags);
         if !destination.buffer.is_none() {
             state.transfer_writes.push(crate::state::WriteNote::bytes(
                 destination.buffer,
@@ -1153,6 +1157,7 @@ pub fn write_memory_marker(
     stage: u64,
     destination: BufferSlice,
     marker: u32,
+    flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -1162,6 +1167,7 @@ pub fn write_memory_marker(
         writer.u64(stage);
         put_buffer_slice(writer, &destination);
         writer.u32(marker);
+        writer.u32(flags);
         if !destination.buffer.is_none() {
             state.transfer_writes.push(crate::state::WriteNote::bytes(
                 destination.buffer,

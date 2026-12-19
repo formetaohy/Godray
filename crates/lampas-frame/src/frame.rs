@@ -145,7 +145,7 @@ pub enum DrawCall {
         buffer: ObjectId,
         offset: u64,
         draw_count: u32,
-        stride: u32,
+        stride: u64,
         indexed: bool,
     },
     IndirectCount {
@@ -154,7 +154,7 @@ pub enum DrawCall {
         count_buffer: ObjectId,
         count_offset: u64,
         max_draw_count: u32,
-        stride: u32,
+        stride: u64,
         indexed: bool,
     },
     Bytes {
@@ -182,7 +182,7 @@ pub enum DrawCall {
         buffer: ObjectId,
         offset: u64,
         draw_count: u32,
-        stride: u32,
+        stride: u64,
     },
     MeshTasksIndirectCount {
         buffer: ObjectId,
@@ -190,7 +190,7 @@ pub enum DrawCall {
         count_buffer: ObjectId,
         count_offset: u64,
         max_draw_count: u32,
-        stride: u32,
+        stride: u64,
     },
     Cluster {
         group_count: [u32; 3],
@@ -300,6 +300,7 @@ pub struct VertexBindingState {
     pub offset: u64,
     pub size: Option<u64>,
     pub stride: Option<u64>,
+    pub address_flags: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -308,6 +309,7 @@ pub struct IndexBindingState {
     pub offset: u64,
     pub index_type: u32,
     pub size: Option<u64>,
+    pub address_flags: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1504,6 +1506,13 @@ fn view_span(capture: &Capture, view: ObjectId) -> ResourceSpan {
         return ResourceSpan::Whole;
     };
     image_span(capture, image, view_subresource(capture, view))
+}
+
+fn address_flags_suffix(flags: u32) -> String {
+    match flags {
+        0 => String::new(),
+        _ => format!(", addressFlags={flags:#x}"),
+    }
 }
 
 const fn mutates_state(command: &Command) -> bool {
@@ -3706,6 +3715,7 @@ impl<'a> Walker<'a> {
                             offset: binding.offset,
                             size: binding.size,
                             stride: binding.stride,
+                            address_flags: binding.address_flags,
                         },
                     );
                 }
@@ -3715,12 +3725,14 @@ impl<'a> Walker<'a> {
                 offset,
                 index_type,
                 size,
+                address_flags,
             } => {
                 self.state.index_buffer = Some(IndexBindingState {
                     buffer: *buffer,
                     offset: *offset,
                     index_type: *index_type,
                     size: *size,
+                    address_flags: *address_flags,
                 });
                 self.state
                     .dynamic
@@ -3955,9 +3967,11 @@ impl<'a> Walker<'a> {
                 counter_offset,
                 counter_value_offset,
                 vertex_stride,
+                address_flags,
             } => {
                 let label = format!(
-                    "DrawIndirectByteCount({instance_count} instances, base {first_instance})"
+                    "DrawIndirectByteCount({instance_count} instances, base {first_instance}{})",
+                    address_flags_suffix(*address_flags)
                 );
                 self.push_draw_with(
                     label,
@@ -3985,14 +3999,18 @@ impl<'a> Walker<'a> {
                 draw_count,
                 stride,
                 indexed,
+                address_flags,
             } => {
                 let kind = if *indexed {
                     "DrawIndexedIndirect"
                 } else {
                     "DrawIndirect"
                 };
-                let label = format!("{kind}({draw_count} draws)");
-                let commands = u64::from(*draw_count).saturating_mul(u64::from(*stride));
+                let label = format!(
+                    "{kind}({draw_count} draws{})",
+                    address_flags_suffix(*address_flags)
+                );
+                let commands = u64::from(*draw_count).saturating_mul(*stride);
                 self.push_draw_with(
                     label,
                     *indexed,
@@ -4020,14 +4038,20 @@ impl<'a> Walker<'a> {
                 max_draw_count,
                 stride,
                 indexed,
+                address_flags,
+                count_address_flags,
             } => {
                 let kind = if *indexed {
                     "DrawIndexedIndirectCount"
                 } else {
                     "DrawIndirectCount"
                 };
-                let label = format!("{kind}(up to {max_draw_count} draws)");
-                let commands = u64::from(*max_draw_count).saturating_mul(u64::from(*stride));
+                let label = format!(
+                    "{kind}(up to {max_draw_count} draws{}{})",
+                    address_flags_suffix(*address_flags),
+                    address_flags_suffix(*count_address_flags)
+                );
+                let commands = u64::from(*max_draw_count).saturating_mul(*stride);
                 self.push_draw_with(
                     label,
                     *indexed,
@@ -4194,9 +4218,13 @@ impl<'a> Walker<'a> {
                 offset,
                 draw_count,
                 stride,
+                address_flags,
             } => {
-                let label = format!("DrawMeshTasksIndirect({draw_count} draws)");
-                let commands = u64::from(*draw_count).saturating_mul(u64::from(*stride));
+                let label = format!(
+                    "DrawMeshTasksIndirect({draw_count} draws{})",
+                    address_flags_suffix(*address_flags)
+                );
+                let commands = u64::from(*draw_count).saturating_mul(*stride);
                 self.push_draw_with(
                     label,
                     false,
@@ -4222,9 +4250,15 @@ impl<'a> Walker<'a> {
                 count_offset,
                 max_draw_count,
                 stride,
+                address_flags,
+                count_address_flags,
             } => {
-                let label = format!("DrawMeshTasksIndirectCount(up to {max_draw_count} draws)");
-                let commands = u64::from(*max_draw_count).saturating_mul(u64::from(*stride));
+                let label = format!(
+                    "DrawMeshTasksIndirectCount(up to {max_draw_count} draws{}{})",
+                    address_flags_suffix(*address_flags),
+                    address_flags_suffix(*count_address_flags)
+                );
+                let commands = u64::from(*max_draw_count).saturating_mul(*stride);
                 self.push_draw_with(
                     label,
                     false,
@@ -4267,7 +4301,11 @@ impl<'a> Walker<'a> {
                 );
                 self.push_dispatch(label)?;
             }
-            Command::DispatchIndirect { buffer, offset } => {
+            Command::DispatchIndirect {
+                buffer,
+                offset,
+                address_flags,
+            } => {
                 let mut edges = self.dispatch_edges(COMPUTE_BIND_POINT)?;
                 edges.push(
                     ResourceEdge::read_span(
@@ -4278,7 +4316,7 @@ impl<'a> Walker<'a> {
                 );
                 let index = self.push_leaf_at(
                     EventKind::Dispatch,
-                    "DispatchIndirect".to_owned(),
+                    format!("DispatchIndirect{}", address_flags_suffix(*address_flags)),
                     COMPUTE_BIND_POINT,
                 );
                 self.events[index].edges = edges;
@@ -5445,10 +5483,12 @@ impl<'a> Walker<'a> {
                 buffer,
                 offset,
                 flags,
+                address_flags,
             } => {
                 let label = format!(
-                    "ConditionalRendering({}, offset {offset}, flags {flags})",
-                    self.capture.object_label(*buffer)
+                    "ConditionalRendering({}, offset {offset}, flags {flags}{})",
+                    self.capture.object_label(*buffer),
+                    address_flags_suffix(*address_flags)
                 );
                 self.open_with(
                     EventKind::Condition,
@@ -6057,12 +6097,14 @@ impl<'a> Walker<'a> {
                 destination,
                 size,
                 data,
+                flags,
             } => {
                 let buffer = destination.buffer;
                 let label = format!(
-                    "FillMemory({}, +{}, {size} bytes, {data:#x})",
+                    "FillMemory({}, +{}, {size} bytes, {data:#x}{})",
                     self.capture.object_label(buffer),
-                    destination.offset
+                    destination.offset,
+                    address_flags_suffix(*flags)
                 );
                 self.push_leaf_with(
                     EventKind::Copy,
@@ -6077,14 +6119,17 @@ impl<'a> Walker<'a> {
                 );
             }
             Command::UpdateMemory {
-                destination, data, ..
+                destination,
+                data,
+                flags,
             } => {
                 let buffer = destination.buffer;
                 let label = format!(
-                    "UpdateMemory({}, +{}, {} bytes)",
+                    "UpdateMemory({}, +{}, {} bytes{})",
                     self.capture.object_label(buffer),
                     destination.offset,
-                    data.len()
+                    data.len(),
+                    address_flags_suffix(*flags)
                 );
                 self.push_leaf_with(
                     EventKind::Copy,
@@ -6109,12 +6154,14 @@ impl<'a> Walker<'a> {
                 count,
                 destination,
                 stride,
+                address_flags,
                 ..
             } => {
                 let label = format!(
-                    "CopyQueryPoolResultsMemory({}, {count} from {first} to {})",
+                    "CopyQueryPoolResultsMemory({}, {count} from {first} to {}{})",
                     self.capture.object_label(*pool),
-                    self.capture.object_label(destination.buffer)
+                    self.capture.object_label(destination.buffer),
+                    address_flags_suffix(*address_flags)
                 );
                 let size = u64::from(*count).saturating_mul(*stride);
                 self.push_leaf_with(
@@ -6138,12 +6185,14 @@ impl<'a> Walker<'a> {
                 stage,
                 destination,
                 marker,
+                flags,
             } => {
                 let buffer = destination.buffer;
                 let label = format!(
-                    "WriteMemoryMarker({}, +{}, marker {marker}, stage {stage:#x})",
+                    "WriteMemoryMarker({}, +{}, marker {marker}, stage {stage:#x}{})",
                     self.capture.object_label(buffer),
-                    destination.offset
+                    destination.offset,
+                    address_flags_suffix(*flags)
                 );
                 self.push_leaf_with(
                     EventKind::Marker,

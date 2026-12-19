@@ -479,6 +479,14 @@ fn vulkan_shader_objects_list_dump_and_disassemble_cli() {
     let listed = run_command(format!("shaders {quoted_capture}"));
     assert_success(&listed, "9 ");
     assert_success(&listed, "fragment:main");
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert_success(
+        &pipelines,
+        &format!(
+            "9 shaderObject FRAGMENT main codeType=spirv bytes={} flags=0x0 linked=0 descriptorHeap=0 sets=0 pushConstants=0 nextStage=-",
+            words.len() * 4
+        ),
+    );
     let dump = dir.path().join("dump");
     let dumped = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
     assert_success(&dumped, "spirv ");

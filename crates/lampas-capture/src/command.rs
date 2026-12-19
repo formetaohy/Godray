@@ -719,6 +719,7 @@ pub unsafe extern "system" fn bind_transform_feedback_buffers(
                 buffers,
                 offsets,
                 sizes,
+                &[],
             );
         },
         || {},
@@ -756,6 +757,7 @@ pub unsafe extern "system" fn begin_transform_feedback(
                 counter_buffer_count,
                 buffers,
                 offsets,
+                &[],
             );
         },
         || {},
@@ -793,6 +795,7 @@ pub unsafe extern "system" fn end_transform_feedback(
                 counter_buffer_count,
                 buffers,
                 offsets,
+                &[],
             );
         },
         || {},
@@ -803,7 +806,7 @@ fn transform_feedback2_ranges(
     infos: *const BindTransformFeedbackBuffer2Info,
     count: u32,
     subject: &str,
-) -> Option<Vec<(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize)>> {
+) -> Option<Vec<(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize, u32)>> {
     if count == 0 {
         return Some(Vec::new());
     }
@@ -829,18 +832,23 @@ fn transform_feedback2_ranges(
         if slice.buffer.is_none() {
             return None;
         }
-        ranges.push((slice.buffer, slice.offset, info.address_range.size));
+        ranges.push((
+            slice.buffer,
+            slice.offset,
+            info.address_range.size,
+            info.address_flags,
+        ));
     }
     Some(ranges)
 }
 
 fn transform_feedback2_handles(
-    ranges: &[(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize)],
+    ranges: &[(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize, u32)],
 ) -> (Vec<vk::Buffer>, Vec<vk::DeviceSize>, Vec<vk::DeviceSize>) {
     let mut buffers = Vec::with_capacity(ranges.len());
     let mut offsets = Vec::with_capacity(ranges.len());
     let mut sizes = Vec::with_capacity(ranges.len());
-    for (buffer, offset, size) in ranges {
+    for (buffer, offset, size, _) in ranges {
         buffers.push(vk::Buffer::from_raw(
             crate::state::tables()
                 .handles()
@@ -851,6 +859,12 @@ fn transform_feedback2_handles(
         sizes.push(*size);
     }
     (buffers, offsets, sizes)
+}
+
+fn transform_feedback2_flags(
+    ranges: &[(lampas_core::ObjectId, vk::DeviceSize, vk::DeviceSize, u32)],
+) -> Vec<u32> {
+    ranges.iter().map(|(_, _, _, flags)| *flags).collect()
 }
 
 pub unsafe extern "system" fn bind_transform_feedback_buffers2(
@@ -880,6 +894,7 @@ pub unsafe extern "system" fn bind_transform_feedback_buffers2(
                 return;
             };
             let (buffers, offsets, sizes) = transform_feedback2_handles(&ranges);
+            let flags = transform_feedback2_flags(&ranges);
             crate::emit::transform::bind_transform_feedback_buffers(
                 entry,
                 first_binding,
@@ -887,6 +902,7 @@ pub unsafe extern "system" fn bind_transform_feedback_buffers2(
                 buffers.as_ptr(),
                 offsets.as_ptr(),
                 sizes.as_ptr(),
+                &flags,
             );
         },
         || {},
@@ -918,12 +934,14 @@ pub unsafe extern "system" fn begin_transform_feedback2(
                 return;
             };
             let (buffers, offsets, _) = transform_feedback2_handles(&ranges);
+            let flags = transform_feedback2_flags(&ranges);
             crate::emit::transform::begin_transform_feedback(
                 entry,
                 first_counter,
                 counter_count,
                 buffers.as_ptr(),
                 offsets.as_ptr(),
+                &flags,
             );
         },
         || {},
@@ -955,12 +973,14 @@ pub unsafe extern "system" fn end_transform_feedback2(
                 return;
             };
             let (buffers, offsets, _) = transform_feedback2_handles(&ranges);
+            let flags = transform_feedback2_flags(&ranges);
             crate::emit::transform::end_transform_feedback(
                 entry,
                 first_counter,
                 counter_count,
                 buffers.as_ptr(),
                 offsets.as_ptr(),
+                &flags,
             );
         },
         || {},
@@ -1034,6 +1054,7 @@ pub unsafe extern "system" fn draw_indirect_byte_count2(
                 slice.offset,
                 counter_offset,
                 vertex_stride,
+                counter_info.address_flags,
             );
         },
         || {},
@@ -1077,6 +1098,7 @@ pub unsafe extern "system" fn draw_indirect_byte_count(
                 counter_buffer_offset,
                 counter_offset,
                 vertex_stride,
+                0,
             );
         },
         || {},
@@ -1432,6 +1454,7 @@ pub unsafe extern "system" fn bind_vertex_buffers2(
                 offsets,
                 sizes,
                 strides,
+                &[],
             );
         },
         || {},
@@ -1448,7 +1471,7 @@ pub unsafe extern "system" fn bind_index_buffer(
         command_buffer,
         |next, entry| {
             unsafe { (next.cmd_bind_index_buffer)(command_buffer, buffer, offset, index_type) };
-            crate::emit::draw::bind_index_buffer(entry, buffer, offset, index_type, None);
+            crate::emit::draw::bind_index_buffer(entry, buffer, offset, index_type, None, 0);
         },
         || {},
     );
@@ -1470,7 +1493,7 @@ pub unsafe extern "system" fn bind_index_buffer2(
                 return;
             };
             unsafe { bind(command_buffer, buffer, offset, size, index_type) };
-            crate::emit::draw::bind_index_buffer(entry, buffer, offset, index_type, Some(size));
+            crate::emit::draw::bind_index_buffer(entry, buffer, offset, index_type, Some(size), 0);
         },
         || {},
     );
@@ -1510,6 +1533,7 @@ pub unsafe extern "system" fn bind_index_buffer3(
                 slice.offset,
                 info.index_type,
                 Some(info.address_range.size),
+                info.address_flags,
             );
         },
         || {},
@@ -1539,6 +1563,7 @@ pub unsafe extern "system" fn bind_vertex_buffers3(
             let mut offsets = Vec::with_capacity(infos.len());
             let mut sizes = Vec::with_capacity(infos.len());
             let mut strides = Vec::with_capacity(infos.len());
+            let mut flags = Vec::with_capacity(infos.len());
             for info in infos {
                 let Some(slice) = crate::emit::transfer::resolve_slice(
                     info.address_range.address,
@@ -1557,6 +1582,7 @@ pub unsafe extern "system" fn bind_vertex_buffers3(
                 buffers.push(vk::Buffer::from_raw(handle as u64));
                 offsets.push(slice.offset);
                 sizes.push(info.address_range.size);
+                flags.push(info.address_flags);
                 strides.push(if info.set_stride != 0 {
                     Some(info.address_range.stride)
                 } else {
@@ -1586,6 +1612,7 @@ pub unsafe extern "system" fn bind_vertex_buffers3(
                 } else {
                     std::ptr::null()
                 },
+                &flags,
             );
         },
         || {},
@@ -1876,7 +1903,15 @@ pub unsafe extern "system" fn draw_indirect(
         command_buffer,
         |next, entry| {
             unsafe { (next.cmd_draw_indirect)(command_buffer, buffer, offset, draw_count, stride) };
-            crate::emit::draw::draw_indirect(entry, buffer, offset, draw_count, stride, false);
+            crate::emit::draw::draw_indirect(
+                entry,
+                buffer,
+                offset,
+                draw_count,
+                u64::from(stride),
+                false,
+                0,
+            );
         },
         || {},
     );
@@ -1895,7 +1930,15 @@ pub unsafe extern "system" fn draw_indexed_indirect(
             unsafe {
                 (next.cmd_draw_indexed_indirect)(command_buffer, buffer, offset, draw_count, stride)
             };
-            crate::emit::draw::draw_indirect(entry, buffer, offset, draw_count, stride, true);
+            crate::emit::draw::draw_indirect(
+                entry,
+                buffer,
+                offset,
+                draw_count,
+                u64::from(stride),
+                true,
+                0,
+            );
         },
         || {},
     );
@@ -1936,8 +1979,10 @@ pub unsafe extern "system" fn draw_indirect_count(
                 count_buffer,
                 count_offset,
                 max_draw_count,
-                stride,
+                u64::from(stride),
                 false,
+                0,
+                0,
             );
         },
         || {},
@@ -1980,8 +2025,10 @@ pub unsafe extern "system" fn draw_indexed_indirect_count(
                 count_buffer,
                 count_offset,
                 max_draw_count,
-                stride,
+                u64::from(stride),
                 true,
+                0,
+                0,
             );
         },
         || {},
@@ -2019,8 +2066,9 @@ pub unsafe extern "system" fn draw_indirect2(
                 vk::Buffer::from_raw(handle as u64),
                 slice.offset,
                 info.draw_count,
-                info.address_range.stride as u32,
+                info.address_range.stride,
                 false,
+                info.address_flags,
             );
         },
         || {},
@@ -2060,8 +2108,9 @@ pub unsafe extern "system" fn draw_indexed_indirect2(
                 vk::Buffer::from_raw(handle as u64),
                 slice.offset,
                 info.draw_count,
-                info.address_range.stride as u32,
+                info.address_range.stride,
                 true,
+                info.address_flags,
             );
         },
         || {},
@@ -2135,8 +2184,10 @@ fn address_draw_indirect_count(
                 vk::Buffer::from_raw(count_handle as u64),
                 count.offset,
                 info.max_draw_count,
-                info.address_range.stride as u32,
+                info.address_range.stride,
                 indexed,
+                info.address_flags,
+                info.count_address_flags,
             );
         },
         || {},
@@ -2170,7 +2221,7 @@ pub unsafe extern "system" fn dispatch_indirect(
         command_buffer,
         |next, entry| {
             unsafe { (next.cmd_dispatch_indirect)(command_buffer, buffer, offset) };
-            crate::emit::draw::dispatch_indirect(entry, buffer, offset);
+            crate::emit::draw::dispatch_indirect(entry, buffer, offset, 0);
         },
         || {},
     );
@@ -2207,6 +2258,7 @@ pub unsafe extern "system" fn dispatch_indirect2(
                 entry,
                 vk::Buffer::from_raw(handle as u64),
                 slice.offset,
+                info.address_flags,
             );
         },
         || {},
@@ -2726,7 +2778,7 @@ pub unsafe extern "system" fn fill_memory(
             ) else {
                 return;
             };
-            crate::emit::transfer::fill_memory(entry, slice, destination_range.size, data);
+            crate::emit::transfer::fill_memory(entry, slice, destination_range.size, data, flags);
         },
         || {},
     );
@@ -2759,7 +2811,7 @@ pub unsafe extern "system" fn update_memory(
             };
             let contents =
                 unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size as usize) };
-            crate::emit::transfer::update_memory(entry, slice, contents);
+            crate::emit::transfer::update_memory(entry, slice, contents, flags);
         },
         || {},
     );
@@ -3996,7 +4048,14 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect(
                 return;
             };
             unsafe { draw(command_buffer, buffer, offset, draw_count, stride) };
-            crate::emit::draw::draw_mesh_tasks_indirect(entry, buffer, offset, draw_count, stride);
+            crate::emit::draw::draw_mesh_tasks_indirect(
+                entry,
+                buffer,
+                offset,
+                draw_count,
+                u64::from(stride),
+                0,
+            );
         },
         || {},
     );
@@ -4038,7 +4097,9 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect_count(
                 count_buffer,
                 count_offset,
                 max_draw_count,
-                stride,
+                u64::from(stride),
+                0,
+                0,
             );
         },
         || {},
@@ -4078,7 +4139,8 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect2(
                 vk::Buffer::from_raw(handle as u64),
                 slice.offset,
                 info.draw_count,
-                info.address_range.stride as u32,
+                info.address_range.stride,
+                info.address_flags,
             );
         },
         || {},
@@ -4125,7 +4187,9 @@ pub unsafe extern "system" fn draw_mesh_tasks_indirect_count2(
                 vk::Buffer::from_raw(count_handle as u64),
                 count.offset,
                 info.max_draw_count,
-                info.address_range.stride as u32,
+                info.address_range.stride,
+                info.address_flags,
+                info.count_address_flags,
             );
         },
         || {},
@@ -5175,6 +5239,7 @@ pub unsafe extern "system" fn copy_query_pool_results_to_memory(
                 slice,
                 destination_range.stride,
                 query_flags,
+                flags,
             );
         },
         || {},
@@ -5572,6 +5637,7 @@ pub unsafe extern "system" fn begin_conditional_rendering(
                 begin.buffer,
                 begin.offset,
                 begin.flags,
+                0,
             );
         },
         || {},
@@ -5611,6 +5677,7 @@ pub unsafe extern "system" fn begin_conditional_rendering2(
                 vk::Buffer::from_raw(handle as u64),
                 slice.offset,
                 begin.flags,
+                begin.address_flags,
             );
         },
         || {},
@@ -6239,6 +6306,7 @@ pub unsafe extern "system" fn write_marker_to_memory(
                 info.stage.as_raw(),
                 slice,
                 info.marker,
+                info.dst_flags,
             );
         },
         || {},

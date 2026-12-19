@@ -100,6 +100,8 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
             variable: 9,
             name: "Push".to_owned(),
             size: 32,
+            bank: 2,
+            member_offset: 16,
             layout: Some(LayoutType::Struct {
                 name: "Push".to_owned(),
                 members: vec![LayoutMember {
@@ -161,7 +163,9 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
         "{text}"
     );
     assert!(
-        text.contains("pushConstant shader:7 variable=9 name=Push size=32\n"),
+        text.contains(
+            "pushConstant shader:7 variable=9 name=Push size=32 bank=2 memberOffset=16\n"
+        ),
         "{text}"
     );
     assert!(

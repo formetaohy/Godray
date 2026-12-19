@@ -1118,6 +1118,23 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_copy_memory: None,
         cmd_copy_memory_to_image: None,
         cmd_copy_image_to_memory: None,
+        cmd_bind_index_buffer3: None,
+        cmd_bind_vertex_buffers3: None,
+        cmd_bind_transform_feedback_buffers2: None,
+        cmd_begin_transform_feedback2: None,
+        cmd_end_transform_feedback2: None,
+        cmd_draw_indirect_byte_count2: None,
+        cmd_copy_query_pool_results_to_memory: None,
+        cmd_dispatch_indirect2: None,
+        cmd_draw_indirect2: None,
+        cmd_draw_indexed_indirect2: None,
+        cmd_draw_indirect_count2: None,
+        cmd_draw_indexed_indirect_count2: None,
+        cmd_draw_mesh_tasks_indirect2: None,
+        cmd_draw_mesh_tasks_indirect_count2: None,
+        cmd_fill_memory: None,
+        cmd_update_memory: None,
+        cmd_begin_conditional_rendering2: None,
         cmd_convert_cooperative_vector_matrix: None,
         cmd_write_marker_to_memory: None,
         cmd_resolve_image2: None,
@@ -1398,6 +1415,50 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(cmd_copy_memory, c"vkCmdCopyMemoryKHR");
     extended!(cmd_copy_memory_to_image, c"vkCmdCopyMemoryToImageKHR");
     extended!(cmd_copy_image_to_memory, c"vkCmdCopyImageToMemoryKHR");
+    extended!(cmd_bind_index_buffer3, c"vkCmdBindIndexBuffer3KHR");
+    extended!(cmd_bind_vertex_buffers3, c"vkCmdBindVertexBuffers3KHR");
+    extended!(
+        cmd_bind_transform_feedback_buffers2,
+        c"vkCmdBindTransformFeedbackBuffers2EXT"
+    );
+    extended!(
+        cmd_begin_transform_feedback2,
+        c"vkCmdBeginTransformFeedback2EXT"
+    );
+    extended!(
+        cmd_end_transform_feedback2,
+        c"vkCmdEndTransformFeedback2EXT"
+    );
+    extended!(
+        cmd_draw_indirect_byte_count2,
+        c"vkCmdDrawIndirectByteCount2EXT"
+    );
+    extended!(
+        cmd_copy_query_pool_results_to_memory,
+        c"vkCmdCopyQueryPoolResultsToMemoryKHR"
+    );
+    extended!(cmd_dispatch_indirect2, c"vkCmdDispatchIndirect2KHR");
+    extended!(cmd_draw_indirect2, c"vkCmdDrawIndirect2KHR");
+    extended!(cmd_draw_indexed_indirect2, c"vkCmdDrawIndexedIndirect2KHR");
+    extended!(cmd_draw_indirect_count2, c"vkCmdDrawIndirectCount2KHR");
+    extended!(
+        cmd_draw_indexed_indirect_count2,
+        c"vkCmdDrawIndexedIndirectCount2KHR"
+    );
+    extended!(
+        cmd_draw_mesh_tasks_indirect2,
+        c"vkCmdDrawMeshTasksIndirect2EXT"
+    );
+    extended!(
+        cmd_draw_mesh_tasks_indirect_count2,
+        c"vkCmdDrawMeshTasksIndirectCount2EXT"
+    );
+    extended!(cmd_fill_memory, c"vkCmdFillMemoryKHR");
+    extended!(cmd_update_memory, c"vkCmdUpdateMemoryKHR");
+    extended!(
+        cmd_begin_conditional_rendering2,
+        c"vkCmdBeginConditionalRendering2EXT"
+    );
     optional.cmd_convert_cooperative_vector_matrix =
         command_pointer(instance, handle, c"vkCmdConvertCooperativeVectorMatrixEXT")
             .or_else(|| command_pointer(instance, handle, c"vkCmdConvertCooperativeVectorMatrixNV"))

@@ -54,8 +54,9 @@ pub fn draw_indirect(
     buffer: vk::Buffer,
     offset: vk::DeviceSize,
     draw_count: u32,
-    stride: u32,
+    stride: u64,
     indexed: bool,
+    address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -66,8 +67,9 @@ pub fn draw_indirect(
         put_object(writer, buffer);
         writer.u64(offset);
         writer.u32(draw_count);
-        writer.u32(stride);
+        writer.u64(stride);
         writer.bool(indexed);
+        writer.u32(address_flags);
         state.use_resource(buffer);
         state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
@@ -80,8 +82,10 @@ pub fn draw_indirect_count(
     count_buffer: vk::Buffer,
     count_offset: vk::DeviceSize,
     max_draw_count: u32,
-    stride: u32,
+    stride: u64,
     indexed: bool,
+    address_flags: u32,
+    count_address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -95,8 +99,10 @@ pub fn draw_indirect_count(
         put_object(writer, count_buffer);
         writer.u64(count_offset);
         writer.u32(max_draw_count);
-        writer.u32(stride);
+        writer.u64(stride);
         writer.bool(indexed);
+        writer.u32(address_flags);
+        writer.u32(count_address_flags);
         state.use_resource(buffer);
         state.use_resource(count_buffer);
         state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
@@ -196,6 +202,7 @@ pub fn dispatch_indirect(
     entry: &crate::state::RecordingEntry,
     buffer: vk::Buffer,
     offset: vk::DeviceSize,
+    address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -205,6 +212,7 @@ pub fn dispatch_indirect(
         writer.u8(tag::DISPATCH_INDIRECT);
         put_object(writer, buffer);
         writer.u64(offset);
+        writer.u32(address_flags);
         state.use_resource(buffer);
         state.note_shader_writes(vk::PipelineBindPoint::COMPUTE.as_raw() as u32);
     });
@@ -264,7 +272,8 @@ pub fn draw_mesh_tasks_indirect(
     buffer: vk::Buffer,
     offset: vk::DeviceSize,
     draw_count: u32,
-    stride: u32,
+    stride: u64,
+    address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -275,7 +284,8 @@ pub fn draw_mesh_tasks_indirect(
         put_object(writer, buffer);
         writer.u64(offset);
         writer.u32(draw_count);
-        writer.u32(stride);
+        writer.u64(stride);
+        writer.u32(address_flags);
         state.use_resource(buffer);
         state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
     });
@@ -288,7 +298,9 @@ pub fn draw_mesh_tasks_indirect_count(
     count_buffer: vk::Buffer,
     count_offset: vk::DeviceSize,
     max_draw_count: u32,
-    stride: u32,
+    stride: u64,
+    address_flags: u32,
+    count_address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -302,7 +314,9 @@ pub fn draw_mesh_tasks_indirect_count(
         put_object(writer, count_buffer);
         writer.u64(count_offset);
         writer.u32(max_draw_count);
-        writer.u32(stride);
+        writer.u64(stride);
+        writer.u32(address_flags);
+        writer.u32(count_address_flags);
         state.use_resource(buffer);
         state.use_resource(count_buffer);
         state.note_shader_writes(vk::PipelineBindPoint::GRAPHICS.as_raw() as u32);
@@ -421,6 +435,7 @@ pub fn bind_vertex_buffers(
                 offset: offsets.get(index).copied().unwrap_or(0),
                 size: None,
                 stride: None,
+                address_flags: 0,
             };
             put_vertex_binding(writer, &binding);
             state.use_resource(binding.buffer);
@@ -436,6 +451,7 @@ pub fn bind_vertex_buffers2(
     offsets: *const vk::DeviceSize,
     sizes: *const vk::DeviceSize,
     strides: *const vk::DeviceSize,
+    address_flags: &[u32],
 ) {
     if !tables().capturing() || binding_count == 0 || buffers.is_null() {
         return;
@@ -467,6 +483,7 @@ pub fn bind_vertex_buffers2(
                     .unwrap_or(0),
                 size: sizes.and_then(|slice| slice.get(index)).copied(),
                 stride: strides.and_then(|slice| slice.get(index)).copied(),
+                address_flags: address_flags.get(index).copied().unwrap_or(0),
             };
             put_vertex_binding(writer, &binding);
             state.use_resource(binding.buffer);
@@ -480,6 +497,7 @@ pub fn bind_index_buffer(
     offset: vk::DeviceSize,
     index_type: vk::IndexType,
     size: Option<vk::DeviceSize>,
+    address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -491,6 +509,7 @@ pub fn bind_index_buffer(
         writer.u64(offset);
         writer.u32(index_type.as_raw() as u32);
         put_option_u64(writer, size);
+        writer.u32(address_flags);
         state.use_resource(buffer);
     });
 }
@@ -609,6 +628,7 @@ pub fn conditional_rendering_begin(
     buffer: vk::Buffer,
     offset: vk::DeviceSize,
     flags: vk::ConditionalRenderingFlagsEXT,
+    address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -619,6 +639,7 @@ pub fn conditional_rendering_begin(
         put_object(writer, buffer);
         writer.u64(offset);
         writer.u32(flags.as_raw());
+        writer.u32(address_flags);
         state.use_resource(buffer);
     });
 }

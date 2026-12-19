@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lampas_core::ObjectId;
-use lampas_frame::{Capture, Event, EventKind, Frame, FrameOp, ResolvedBinding};
+use lampas_frame::{Capture, Event, EventKind, Frame, FrameOp, PushConstantRange, ResolvedBinding};
 use lampas_model::vulkan::{Object, PipelineStage};
 use lampas_shader::{Binding, BindingKind, ShaderStage};
 
@@ -141,27 +141,48 @@ fn effective_size(offset: u64, requested: u64, limit: u64) -> u64 {
         .saturating_sub(offset)
 }
 
-fn push_constant_bytes(event: &Event, flags: u32, size: u32) -> Option<Vec<u8>> {
+fn push_constant_bytes(
+    event: &Event,
+    flags: u32,
+    bank: u32,
+    base: u32,
+    size: u32,
+) -> Option<Vec<u8>> {
+    let state = event.state.as_ref()?;
+    push_constant_bytes_from_ranges(&state.push_constants, flags, bank, base, size)
+}
+
+fn push_constant_bytes_from_ranges(
+    ranges: &[PushConstantRange],
+    flags: u32,
+    bank: u32,
+    base: u32,
+    size: u32,
+) -> Option<Vec<u8>> {
     let size = usize::try_from(size).ok()?;
     if size == 0 {
         return Some(Vec::new());
     }
-    let state = event.state.as_ref()?;
+    let base = u64::from(base);
+    let end = base.checked_add(size as u64)?;
     let mut bytes = vec![0u8; size];
     let mut covered = vec![false; size];
-    for range in &state.push_constants {
-        if range.bank != 0 || range.stages & flags == 0 {
+    for range in ranges {
+        if range.bank != bank || range.stages & flags == 0 {
             continue;
         }
-        let start = range.offset as usize;
-        let end = start.checked_add(range.data.len())?;
-        if start >= size {
+        let start = u64::from(range.offset);
+        let range_end = start.checked_add(range.data.len() as u64)?;
+        if range_end <= base || start >= end {
             continue;
         }
-        let end = end.min(size);
-        let len = end - start;
-        bytes[start..end].copy_from_slice(&range.data[..len]);
-        covered[start..end].fill(true);
+        let copy_start = start.max(base);
+        let copy_end = range_end.min(end);
+        let destination = usize::try_from(copy_start - base).ok()?;
+        let source = usize::try_from(copy_start - start).ok()?;
+        let len = usize::try_from(copy_end - copy_start).ok()?;
+        bytes[destination..destination + len].copy_from_slice(&range.data[source..source + len]);
+        covered[destination..destination + len].fill(true);
     }
     covered.iter().all(|value| *value).then_some(bytes)
 }
@@ -337,11 +358,11 @@ pub fn constants_text(
                     kind: ConstantKind::PushConstant,
                     set: None,
                     binding: None,
-                    bank: Some(0),
+                    bank: Some(block.bank),
                     node: None,
                     name,
                     resource: None,
-                    offset: 0,
+                    offset: u64::from(block.member_offset),
                     size: 0,
                     layout: None,
                     bytes: None,
@@ -350,20 +371,28 @@ pub fn constants_text(
                 continue;
             };
             let size = layout.size();
-            let bytes = push_constant_bytes(event, stage.flags, size);
-            let issue = bytes
-                .is_none()
-                .then(|| "push constants are not bound for this stage".to_owned());
+            let bytes =
+                push_constant_bytes(event, stage.flags, block.bank, block.member_offset, size);
+            let issue = bytes.is_none().then(|| {
+                if block.bank == 0 && block.member_offset == 0 {
+                    "push constants are not bound for this stage".to_owned()
+                } else {
+                    format!(
+                        "push constants are not bound for stage bank {} at offset {}",
+                        block.bank, block.member_offset
+                    )
+                }
+            });
             bindings.push(ConstantBinding {
                 stage: stage.stage.name().to_owned(),
                 kind: ConstantKind::PushConstant,
                 set: None,
                 binding: None,
-                bank: Some(0),
+                bank: Some(block.bank),
                 node: None,
                 name,
                 resource: None,
-                offset: 0,
+                offset: u64::from(block.member_offset),
                 size: u64::from(size),
                 layout: Some(layout.clone()),
                 bytes,
@@ -449,4 +478,45 @@ pub fn constants_text(
         bindings,
     };
     Ok(crate::constants::constants_text(&constants))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_constant_bytes_from_ranges;
+    use lampas_frame::PushConstantRange;
+
+    #[test]
+    fn push_constant_ranges_match_bank_stage_and_member_offset() {
+        let ranges = vec![
+            PushConstantRange {
+                stages: 0x10,
+                offset: 64,
+                bank: 2,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            PushConstantRange {
+                stages: 0x10,
+                offset: 72,
+                bank: 2,
+                data: vec![9, 10, 11, 12, 13, 14, 15, 16],
+            },
+            PushConstantRange {
+                stages: 0x10,
+                offset: 64,
+                bank: 0,
+                data: vec![0; 16],
+            },
+        ];
+        let bytes = push_constant_bytes_from_ranges(&ranges, 0x10, 2, 64, 16)
+            .expect("bank 2 range covers the requested block");
+        assert_eq!(bytes, (1..=16).collect::<Vec<u8>>());
+        assert!(
+            push_constant_bytes_from_ranges(&ranges, 0x20, 2, 64, 16).is_none(),
+            "stage must match"
+        );
+        assert!(
+            push_constant_bytes_from_ranges(&ranges, 0x10, 1, 64, 16).is_none(),
+            "bank must match"
+        );
+    }
 }

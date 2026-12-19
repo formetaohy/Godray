@@ -14,6 +14,7 @@ pub fn bind_transform_feedback_buffers(
     buffers: *const vk::Buffer,
     offsets: *const vk::DeviceSize,
     sizes: *const vk::DeviceSize,
+    address_flags: &[u32],
 ) {
     if !tables().capturing() || binding_count == 0 || buffers.is_null() {
         return;
@@ -46,10 +47,12 @@ pub fn bind_transform_feedback_buffers(
                     .and_then(|slice| slice.get(index))
                     .copied()
                     .filter(|size| *size != u64::MAX),
+                address_flags: address_flags.get(index).copied().unwrap_or(0),
             };
             put_object(writer, binding.buffer);
             writer.u64(binding.offset);
             put_option_u64(writer, binding.size);
+            writer.u32(binding.address_flags);
             state.use_resource(binding.buffer);
             state.transfer_writes.push(crate::state::WriteNote::bytes(
                 binding.buffer,
@@ -78,6 +81,7 @@ fn counters(
     counter_buffer_count: u32,
     buffers: *const vk::Buffer,
     offsets: *const vk::DeviceSize,
+    address_flags: &[u32],
 ) -> Vec<TransformFeedbackCounter> {
     if counter_buffer_count == 0 || buffers.is_null() {
         return Vec::new();
@@ -97,6 +101,7 @@ fn counters(
                 .and_then(|slice| slice.get(index))
                 .copied()
                 .unwrap_or(0),
+            address_flags: address_flags.get(index).copied().unwrap_or(0),
         })
         .collect()
 }
@@ -117,6 +122,7 @@ fn emit_counters(
         for counter in &counters {
             put_object(writer, counter.buffer);
             writer.u64(counter.offset);
+            writer.u32(counter.address_flags);
             if !counter.buffer.is_none() {
                 state.use_resource(counter.buffer);
                 if write {
@@ -137,11 +143,12 @@ pub fn begin_transform_feedback(
     counter_buffer_count: u32,
     buffers: *const vk::Buffer,
     offsets: *const vk::DeviceSize,
+    address_flags: &[u32],
 ) {
     if !tables().capturing() {
         return;
     }
-    let counters = counters(counter_buffer_count, buffers, offsets);
+    let counters = counters(counter_buffer_count, buffers, offsets, address_flags);
     emit_counters(
         entry,
         tag::BEGIN_TRANSFORM_FEEDBACK,
@@ -157,11 +164,12 @@ pub fn end_transform_feedback(
     counter_buffer_count: u32,
     buffers: *const vk::Buffer,
     offsets: *const vk::DeviceSize,
+    address_flags: &[u32],
 ) {
     if !tables().capturing() {
         return;
     }
-    let counters = counters(counter_buffer_count, buffers, offsets);
+    let counters = counters(counter_buffer_count, buffers, offsets, address_flags);
     emit_counters(
         entry,
         tag::END_TRANSFORM_FEEDBACK,
@@ -179,6 +187,7 @@ pub fn draw_indirect_byte_count(
     counter_buffer_offset: vk::DeviceSize,
     counter_offset: u32,
     vertex_stride: u32,
+    address_flags: u32,
 ) {
     if !tables().capturing() {
         return;
@@ -192,6 +201,7 @@ pub fn draw_indirect_byte_count(
         writer.u64(counter_buffer_offset);
         writer.u32(counter_offset);
         writer.u32(vertex_stride);
+        writer.u32(address_flags);
         state.use_resource(counter);
         state.note_conservative_shader_writes();
     });

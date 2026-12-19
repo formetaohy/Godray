@@ -452,7 +452,7 @@ fn expand_indirect(
     offset: u64,
     count: u32,
     _limit: u32,
-    stride: u32,
+    stride: u64,
 ) -> Result<Vec<MeshDraw>, Error> {
     let data = contents
         .get(&buffer)
@@ -460,7 +460,7 @@ fn expand_indirect(
     let mut draws = Vec::new();
     for sub in 0..count {
         let Some(base) = offset
-            .checked_add(u64::from(sub) * u64::from(stride.max(12)))
+            .checked_add(u64::from(sub) * stride.max(12))
             .and_then(|base| {
                 base.checked_add(12)
                     .filter(|end| *end <= data.len() as u64)

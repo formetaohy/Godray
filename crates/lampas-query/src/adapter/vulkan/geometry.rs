@@ -406,7 +406,7 @@ impl Plan {
                     Sequence::Indirect(IndirectPlan {
                         buffer,
                         offset,
-                        stride: u64::from(stride),
+                        stride,
                         count: draw_count,
                         count_buffer: None,
                         indexed,
@@ -429,7 +429,7 @@ impl Plan {
                     Sequence::Indirect(IndirectPlan {
                         buffer,
                         offset,
-                        stride: u64::from(stride),
+                        stride,
                         count: max_draw_count,
                         count_buffer: Some((count_buffer, count_offset)),
                         indexed,
@@ -1101,7 +1101,7 @@ fn mesh_indirect_patch(
     let mut writes = Vec::new();
     if let Some(data) = content
         && let Some(base) = offset
-            .checked_add(u64::from(sub) * u64::from(stride.max(12)))
+            .checked_add(u64::from(sub) * stride.max(12))
             .and_then(|base| {
                 base.checked_add(12)
                     .filter(|end| *end <= data.len() as u64)

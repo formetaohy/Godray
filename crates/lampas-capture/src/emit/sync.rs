@@ -558,15 +558,16 @@ pub fn copy_query_pool_results_memory(
     count: u32,
     destination: lampas_model::vulkan::BufferSlice,
     stride: u64,
-    flags: vk::QueryResultFlags,
+    query_flags: vk::QueryResultFlags,
+    address_flags: u32,
 ) {
     if !tables().capturing() || destination.buffer.is_none() {
         return;
     }
     let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
     let buffer = destination.buffer;
-    let bytes = execute_query_transfer_writes(pool, count, stride, flags);
-    let flags = flags.as_raw();
+    let bytes = execute_query_transfer_writes(pool, count, stride, query_flags);
+    let query_flags = query_flags.as_raw();
     emit_command(entry, |state, writer| {
         writer.u8(tag::COPY_QUERY_POOL_RESULTS_MEMORY);
         put_object(writer, pool);
@@ -574,7 +575,8 @@ pub fn copy_query_pool_results_memory(
         writer.u32(count);
         lampas_model::vulkan::command::put_buffer_slice(writer, &destination);
         writer.u64(stride);
-        writer.u32(flags);
+        writer.u32(query_flags);
+        writer.u32(address_flags);
         state.transfer_writes.push(crate::state::WriteNote::bytes(
             buffer,
             destination.offset,

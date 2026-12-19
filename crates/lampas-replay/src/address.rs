@@ -8,6 +8,13 @@ pub const STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT: i32 = 1_000_628_002;
 pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO: i32 = 1_000_318_001;
 pub const STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY: i32 = 1_000_318_002;
 pub const STRUCTURE_TYPE_COPY_DEVICE_MEMORY_IMAGE_INFO: i32 = 1_000_318_003;
+pub const STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR: i32 = 1_000_318_007;
+pub const STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR: i32 = 1_000_318_008;
+pub const STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR: i32 = 1_000_318_009;
+pub const STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR: i32 = 1_000_318_010;
+pub const STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR: i32 = 1_000_318_011;
+pub const STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT: i32 = 1_000_318_012;
+pub const STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT: i32 = 1_000_318_013;
 pub const STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD: i32 = 1_000_318_014;
 pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
 pub const STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO: i32 = 1_000_491_004;
@@ -152,6 +159,112 @@ pub type FnCmdWriteMarkerToMemoryAmd =
     unsafe extern "system" fn(vk::CommandBuffer, *const MemoryMarkerInfoAmd);
 pub type FnCmdSetDepthClampRange =
     unsafe extern "system" fn(vk::CommandBuffer, i32, *const DepthClampRange);
+
+#[repr(C)]
+pub struct BindIndexBuffer3Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: DeviceAddressRange,
+    pub address_flags: u32,
+    pub index_type: vk::IndexType,
+}
+
+#[repr(C)]
+pub struct BindVertexBuffer3Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub set_stride: vk::Bool32,
+    pub address_range: StridedDeviceAddressRange,
+    pub address_flags: u32,
+}
+
+#[repr(C)]
+pub struct BindTransformFeedbackBuffer2Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: DeviceAddressRange,
+    pub address_flags: u32,
+}
+
+#[repr(C)]
+pub struct DrawIndirect2Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: StridedDeviceAddressRange,
+    pub address_flags: u32,
+    pub draw_count: u32,
+}
+
+#[repr(C)]
+pub struct DrawIndirectCount2Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: StridedDeviceAddressRange,
+    pub address_flags: u32,
+    pub count_address_range: DeviceAddressRange,
+    pub count_address_flags: u32,
+    pub max_draw_count: u32,
+}
+
+#[repr(C)]
+pub struct DispatchIndirect2Info {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: DeviceAddressRange,
+    pub address_flags: u32,
+}
+
+#[repr(C)]
+pub struct ConditionalRenderingBeginInfo2 {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub address_range: DeviceAddressRange,
+    pub address_flags: u32,
+    pub flags: vk::ConditionalRenderingFlagsEXT,
+}
+
+pub type FnCmdBindIndexBuffer3 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const BindIndexBuffer3Info);
+pub type FnCmdBindVertexBuffers3 =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const BindVertexBuffer3Info);
+pub type FnCmdBindTransformFeedbackBuffers2 =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const BindTransformFeedbackBuffer2Info);
+pub type FnCmdTransformFeedback2 =
+    unsafe extern "system" fn(vk::CommandBuffer, u32, u32, *const BindTransformFeedbackBuffer2Info);
+pub type FnCmdDrawIndirectByteCount2 = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    u32,
+    u32,
+    *const BindTransformFeedbackBuffer2Info,
+    u32,
+    u32,
+);
+pub type FnCmdCopyQueryPoolResultsToMemory = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    vk::QueryPool,
+    u32,
+    u32,
+    *const StridedDeviceAddressRange,
+    u32,
+    vk::QueryResultFlags,
+);
+pub type FnCmdDispatchIndirect2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DispatchIndirect2Info);
+pub type FnCmdDrawIndirect2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DrawIndirect2Info);
+pub type FnCmdDrawIndirectCount2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DrawIndirectCount2Info);
+pub type FnCmdFillMemory =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DeviceAddressRange, u32, u32);
+pub type FnCmdUpdateMemory = unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const DeviceAddressRange,
+    u32,
+    vk::DeviceSize,
+    *const c_void,
+);
+pub type FnCmdBeginConditionalRendering2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const ConditionalRenderingBeginInfo2);
 
 #[repr(C)]
 pub struct BeginCustomResolveInfoExt {
@@ -373,6 +486,13 @@ pub type FnCmdSetPerformanceStreamMarkerIntel = unsafe extern "system" fn(
 ) -> vk::Result;
 
 const _: () = {
+    assert!(std::mem::size_of::<BindIndexBuffer3Info>() == 40);
+    assert!(std::mem::size_of::<BindVertexBuffer3Info>() == 56);
+    assert!(std::mem::size_of::<BindTransformFeedbackBuffer2Info>() == 40);
+    assert!(std::mem::size_of::<DrawIndirect2Info>() == 48);
+    assert!(std::mem::size_of::<DrawIndirectCount2Info>() == 72);
+    assert!(std::mem::size_of::<DispatchIndirect2Info>() == 40);
+    assert!(std::mem::size_of::<ConditionalRenderingBeginInfo2>() == 40);
     assert!(std::mem::size_of::<CopyMemoryIndirectInfoKhr>() == 56);
     assert!(std::mem::size_of::<CopyMemoryToImageIndirectInfoKhr>() == 72);
     assert!(std::mem::size_of::<DecompressMemoryRegionExt>() == 32);

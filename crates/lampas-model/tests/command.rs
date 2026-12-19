@@ -299,14 +299,17 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
     writer.u64(16);
     writer.bool(true);
     writer.u64(64);
+    writer.u32(1);
     writer.u32(5);
     writer.u64(0);
     writer.bool(false);
+    writer.u32(2);
     writer.u8(tag::BEGIN_TRANSFORM_FEEDBACK);
     writer.u32(0);
     writer.count(1).unwrap();
     writer.u32(6);
     writer.u64(32);
+    writer.u32(3);
     writer.u8(tag::END_TRANSFORM_FEEDBACK);
     writer.u32(0);
     writer.count(0).unwrap();
@@ -317,6 +320,7 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
     writer.u64(8);
     writer.u32(16);
     writer.u32(12);
+    writer.u32(4);
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
 
@@ -408,7 +412,9 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
             assert_eq!(buffers[0].buffer, ObjectId::from_raw(4));
             assert_eq!(buffers[0].offset, 16);
             assert_eq!(buffers[0].size, Some(64));
+            assert_eq!(buffers[0].address_flags, 1);
             assert_eq!(buffers[1].size, None);
+            assert_eq!(buffers[1].address_flags, 2);
         }
         command => panic!("unexpected command {command:?}"),
     }
@@ -421,6 +427,7 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
             assert_eq!(counters.len(), 1);
             assert_eq!(counters[0].buffer, ObjectId::from_raw(6));
             assert_eq!(counters[0].offset, 32);
+            assert_eq!(counters[0].address_flags, 3);
         }
         command => panic!("unexpected command {command:?}"),
     }
@@ -436,6 +443,7 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
             counter_offset,
             counter_value_offset,
             vertex_stride,
+            address_flags,
         } => {
             assert_eq!(instance_count, 2);
             assert_eq!(first_instance, 3);
@@ -443,6 +451,7 @@ fn heap_transform_feedback_and_bind_commands_decode_operands() {
             assert_eq!(counter_offset, 8);
             assert_eq!(counter_value_offset, 16);
             assert_eq!(vertex_stride, 12);
+            assert_eq!(address_flags, 4);
         }
         command => panic!("unexpected command {command:?}"),
     }
@@ -2194,5 +2203,232 @@ fn render_pass_end_commands_decode_fragment_density_offsets() {
         end_rendering.to_string(),
         "EndRendering offsets=-8,4;12,-16"
     );
+    reader.finish().unwrap();
+}
+
+#[test]
+fn address_command_flags_and_strides_decode_and_label() {
+    let mut writer = Writer::new();
+    let slice = |writer: &mut Writer, buffer: u32, offset: u64| {
+        writer.u32(buffer);
+        writer.u64(offset);
+    };
+
+    writer.u8(tag::BIND_VERTEX_BUFFERS);
+    writer.u32(1);
+    writer.count(1).unwrap();
+    writer.u32(4);
+    writer.u64(64);
+    writer.bool(false);
+    writer.bool(true);
+    writer.u64(24);
+    writer.u32(0x4);
+
+    writer.u8(tag::BIND_INDEX_BUFFER);
+    writer.u32(5);
+    writer.u64(8);
+    writer.u32(1);
+    writer.bool(true);
+    writer.u64(256);
+    writer.u32(0x2);
+
+    writer.u8(tag::DRAW_INDIRECT);
+    writer.u32(6);
+    writer.u64(16);
+    writer.u32(3);
+    writer.u64(0x1_0000_0000);
+    writer.bool(true);
+    writer.u32(0x1);
+
+    writer.u8(tag::DRAW_INDIRECT_COUNT);
+    writer.u32(7);
+    writer.u64(32);
+    writer.u32(8);
+    writer.u64(40);
+    writer.u32(5);
+    writer.u64(0x2_0000_0000);
+    writer.bool(false);
+    writer.u32(0x1);
+    writer.u32(0x2);
+
+    writer.u8(tag::DISPATCH_INDIRECT);
+    writer.u32(9);
+    writer.u64(48);
+    writer.u32(0x4);
+
+    writer.u8(tag::DRAW_MESH_TASKS_INDIRECT);
+    writer.u32(10);
+    writer.u64(56);
+    writer.u32(2);
+    writer.u64(0x3_0000_0000);
+    writer.u32(0x8);
+
+    writer.u8(tag::DRAW_MESH_TASKS_INDIRECT_COUNT);
+    writer.u32(11);
+    writer.u64(64);
+    writer.u32(12);
+    writer.u64(72);
+    writer.u32(4);
+    writer.u64(0x4_0000_0000);
+    writer.u32(0x8);
+    writer.u32(0x10);
+
+    writer.u8(tag::CONDITIONAL_RENDERING_BEGIN);
+    writer.u32(13);
+    writer.u64(80);
+    writer.u32(1);
+    writer.u32(0x4);
+
+    writer.u8(tag::FILL_MEMORY);
+    slice(&mut writer, 14, 96);
+    writer.u64(128);
+    writer.u32(0xdead_beef);
+    writer.u32(0x1);
+
+    writer.u8(tag::UPDATE_MEMORY);
+    slice(&mut writer, 15, 112);
+    writer.count(2).unwrap();
+    writer.bytes(&[9, 8]);
+    writer.u32(0x2);
+
+    writer.u8(tag::COPY_QUERY_POOL_RESULTS_MEMORY);
+    writer.u32(16);
+    writer.u32(2);
+    writer.u32(3);
+    slice(&mut writer, 17, 128);
+    writer.u64(16);
+    writer.u32(0x4);
+    writer.u32(0x8);
+
+    writer.u8(tag::WRITE_MEMORY_MARKER);
+    writer.u64(0x100);
+    slice(&mut writer, 18, 144);
+    writer.u32(0x55);
+    writer.u32(0x10);
+
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+
+    let command = Command::decode(&mut reader).unwrap();
+    match command {
+        Command::BindVertexBuffers { buffers, .. } => {
+            assert_eq!(buffers[0].stride, Some(24));
+            assert_eq!(buffers[0].address_flags, 0x4);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::BindIndexBuffer {
+            size,
+            address_flags,
+            ..
+        } => {
+            assert_eq!(size, Some(256));
+            assert_eq!(address_flags, 0x2);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    let command = Command::decode(&mut reader).unwrap();
+    assert!(command.to_string().contains("stride 4294967296"));
+    assert!(command.to_string().contains("addressFlags=0x1"));
+    match command {
+        Command::DrawIndirect {
+            stride,
+            address_flags,
+            ..
+        } => {
+            assert_eq!(stride, 0x1_0000_0000);
+            assert_eq!(address_flags, 0x1);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::DrawIndirectCount {
+            stride,
+            address_flags,
+            count_address_flags,
+            ..
+        } => {
+            assert_eq!(stride, 0x2_0000_0000);
+            assert_eq!(address_flags, 0x1);
+            assert_eq!(count_address_flags, 0x2);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::DispatchIndirect { address_flags, .. } => assert_eq!(address_flags, 0x4),
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::DrawMeshTasksIndirect {
+            stride,
+            address_flags,
+            ..
+        } => {
+            assert_eq!(stride, 0x3_0000_0000);
+            assert_eq!(address_flags, 0x8);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::DrawMeshTasksIndirectCount {
+            stride,
+            address_flags,
+            count_address_flags,
+            ..
+        } => {
+            assert_eq!(stride, 0x4_0000_0000);
+            assert_eq!(address_flags, 0x8);
+            assert_eq!(count_address_flags, 0x10);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::ConditionalRenderingBegin { address_flags, .. } => {
+            assert_eq!(address_flags, 0x4);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    let command = Command::decode(&mut reader).unwrap();
+    assert!(command.to_string().contains("addressFlags=0x1"));
+    match command {
+        Command::FillMemory {
+            size, data, flags, ..
+        } => {
+            assert_eq!(size, 128);
+            assert_eq!(data, 0xdead_beef);
+            assert_eq!(flags, 0x1);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::UpdateMemory { data, flags, .. } => {
+            assert_eq!(data, vec![9, 8]);
+            assert_eq!(flags, 0x2);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    match Command::decode(&mut reader).unwrap() {
+        Command::CopyQueryPoolResultsMemory {
+            stride,
+            flags,
+            address_flags,
+            ..
+        } => {
+            assert_eq!(stride, 16);
+            assert_eq!(flags, 0x4);
+            assert_eq!(address_flags, 0x8);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
+    let command = Command::decode(&mut reader).unwrap();
+    assert!(command.to_string().contains("addressFlags=0x10"));
+    match command {
+        Command::WriteMemoryMarker { marker, flags, .. } => {
+            assert_eq!(marker, 0x55);
+            assert_eq!(flags, 0x10);
+        }
+        command => panic!("unexpected command {command:?}"),
+    }
     reader.finish().unwrap();
 }

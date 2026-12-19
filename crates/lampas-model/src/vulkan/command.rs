@@ -359,6 +359,7 @@ pub struct VertexBufferBinding {
     pub offset: u64,
     pub size: Option<u64>,
     pub stride: Option<u64>,
+    pub address_flags: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,12 +373,14 @@ pub struct TransformFeedbackBuffer {
     pub buffer: ObjectId,
     pub offset: u64,
     pub size: Option<u64>,
+    pub address_flags: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct TransformFeedbackCounter {
     pub buffer: ObjectId,
     pub offset: u64,
+    pub address_flags: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -690,6 +693,7 @@ pub enum Command {
         offset: u64,
         index_type: u32,
         size: Option<u64>,
+        address_flags: u32,
     },
     PushConstants {
         layout: ObjectId,
@@ -725,8 +729,9 @@ pub enum Command {
         buffer: ObjectId,
         offset: u64,
         draw_count: u32,
-        stride: u32,
+        stride: u64,
         indexed: bool,
+        address_flags: u32,
     },
     DrawIndirectCount {
         buffer: ObjectId,
@@ -734,8 +739,10 @@ pub enum Command {
         count_buffer: ObjectId,
         count_offset: u64,
         max_draw_count: u32,
-        stride: u32,
+        stride: u64,
         indexed: bool,
+        address_flags: u32,
+        count_address_flags: u32,
     },
     DrawIndirectByteCount {
         instance_count: u32,
@@ -744,6 +751,7 @@ pub enum Command {
         counter_offset: u64,
         counter_value_offset: u32,
         vertex_stride: u32,
+        address_flags: u32,
     },
     BindTransformFeedbackBuffers {
         first_binding: u32,
@@ -765,6 +773,7 @@ pub enum Command {
     DispatchIndirect {
         buffer: ObjectId,
         offset: u64,
+        address_flags: u32,
     },
     CopyBuffer {
         source: ObjectId,
@@ -863,7 +872,8 @@ pub enum Command {
         buffer: ObjectId,
         offset: u64,
         draw_count: u32,
-        stride: u32,
+        stride: u64,
+        address_flags: u32,
     },
     DrawMeshTasksIndirectCount {
         buffer: ObjectId,
@@ -871,7 +881,9 @@ pub enum Command {
         count_buffer: ObjectId,
         count_offset: u64,
         max_draw_count: u32,
-        stride: u32,
+        stride: u64,
+        address_flags: u32,
+        count_address_flags: u32,
     },
     DispatchBase {
         base_x: u32,
@@ -1016,6 +1028,7 @@ pub enum Command {
         buffer: ObjectId,
         offset: u64,
         flags: u32,
+        address_flags: u32,
     },
     ConditionalRenderingEnd,
     DrawMulti {
@@ -1085,10 +1098,12 @@ pub enum Command {
         destination: BufferSlice,
         size: u64,
         data: u32,
+        flags: u32,
     },
     UpdateMemory {
         destination: BufferSlice,
         data: Vec<u8>,
+        flags: u32,
     },
     CopyQueryPoolResultsMemory {
         pool: ObjectId,
@@ -1097,11 +1112,13 @@ pub enum Command {
         destination: BufferSlice,
         stride: u64,
         flags: u32,
+        address_flags: u32,
     },
     WriteMemoryMarker {
         stage: u64,
         destination: BufferSlice,
         marker: u32,
+        flags: u32,
     },
     BindShadingRateImage {
         view: ObjectId,
@@ -1916,6 +1933,7 @@ pub fn put_vertex_binding(writer: &mut Writer, binding: &VertexBufferBinding) {
     writer.u64(binding.offset);
     put_option_u64(writer, binding.size);
     put_option_u64(writer, binding.stride);
+    writer.u32(binding.address_flags);
 }
 
 fn get_vertex_binding(reader: &mut Reader<'_>) -> Result<VertexBufferBinding> {
@@ -1924,6 +1942,7 @@ fn get_vertex_binding(reader: &mut Reader<'_>) -> Result<VertexBufferBinding> {
         offset: reader.u64()?,
         size: get_option_u64(reader)?,
         stride: get_option_u64(reader)?,
+        address_flags: reader.u32()?,
     })
 }
 
@@ -1934,8 +1953,16 @@ fn get_transform_feedback_counters(
         Ok(TransformFeedbackCounter {
             buffer: get_object(reader)?,
             offset: reader.u64()?,
+            address_flags: reader.u32()?,
         })
     })
+}
+
+fn address_flags_suffix(flags: u32) -> String {
+    match flags {
+        0 => String::new(),
+        _ => format!(" addressFlags={flags:#x}"),
+    }
 }
 
 fn transform_feedback_counters(counters: &[TransformFeedbackCounter]) -> String {
@@ -1946,7 +1973,12 @@ fn transform_feedback_counters(counters: &[TransformFeedbackCounter]) -> String 
         .iter()
         .map(|counter| match counter.buffer.is_none() {
             true => "-".to_owned(),
-            false => format!("#{}@{}", counter.buffer, counter.offset),
+            false => format!(
+                "#{}@{}{}",
+                counter.buffer,
+                counter.offset,
+                address_flags_suffix(counter.address_flags)
+            ),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -2996,6 +3028,7 @@ impl Command {
                 offset: reader.u64()?,
                 index_type: reader.u32()?,
                 size: get_option_u64(reader)?,
+                address_flags: reader.u32()?,
             },
             tag::PUSH_CONSTANTS => Self::PushConstants {
                 layout: get_object(reader)?,
@@ -3031,8 +3064,9 @@ impl Command {
                 buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 draw_count: reader.u32()?,
-                stride: reader.u32()?,
+                stride: reader.u64()?,
                 indexed: reader.bool()?,
+                address_flags: reader.u32()?,
             },
             tag::DISPATCH => Self::Dispatch {
                 x: reader.u32()?,
@@ -3042,6 +3076,7 @@ impl Command {
             tag::DISPATCH_INDIRECT => Self::DispatchIndirect {
                 buffer: get_object(reader)?,
                 offset: reader.u64()?,
+                address_flags: reader.u32()?,
             },
             tag::COPY_BUFFER => Self::CopyBuffer {
                 source: get_object(reader)?,
@@ -3144,8 +3179,10 @@ impl Command {
                 count_buffer: get_object(reader)?,
                 count_offset: reader.u64()?,
                 max_draw_count: reader.u32()?,
-                stride: reader.u32()?,
+                stride: reader.u64()?,
                 indexed: reader.bool()?,
+                address_flags: reader.u32()?,
+                count_address_flags: reader.u32()?,
             },
             tag::SET_DYNAMIC => Self::SetDynamic(DynamicState::decode(reader)?),
             tag::CLEAR_ATTACHMENTS => Self::ClearAttachments {
@@ -3161,7 +3198,8 @@ impl Command {
                 buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 draw_count: reader.u32()?,
-                stride: reader.u32()?,
+                stride: reader.u64()?,
+                address_flags: reader.u32()?,
             },
             tag::DRAW_MESH_TASKS_NV => Self::DrawMeshTasksNv {
                 task_count: reader.u32()?,
@@ -3173,7 +3211,9 @@ impl Command {
                 count_buffer: get_object(reader)?,
                 count_offset: reader.u64()?,
                 max_draw_count: reader.u32()?,
-                stride: reader.u32()?,
+                stride: reader.u64()?,
+                address_flags: reader.u32()?,
+                count_address_flags: reader.u32()?,
             },
             tag::DRAW_INDIRECT_BYTE_COUNT => Self::DrawIndirectByteCount {
                 instance_count: reader.u32()?,
@@ -3182,6 +3222,7 @@ impl Command {
                 counter_offset: reader.u64()?,
                 counter_value_offset: reader.u32()?,
                 vertex_stride: reader.u32()?,
+                address_flags: reader.u32()?,
             },
             tag::BIND_TRANSFORM_FEEDBACK_BUFFERS => Self::BindTransformFeedbackBuffers {
                 first_binding: reader.u32()?,
@@ -3190,6 +3231,7 @@ impl Command {
                         buffer: get_object(reader)?,
                         offset: reader.u64()?,
                         size: get_option_u64(reader)?,
+                        address_flags: reader.u32()?,
                     })
                 })?,
             },
@@ -3319,6 +3361,7 @@ impl Command {
                 buffer: get_object(reader)?,
                 offset: reader.u64()?,
                 flags: reader.u32()?,
+                address_flags: reader.u32()?,
             },
             tag::CONDITIONAL_RENDERING_END => Self::ConditionalRenderingEnd,
             51 => {
@@ -3472,10 +3515,12 @@ impl Command {
                 destination: get_buffer_slice(reader)?,
                 size: reader.u64()?,
                 data: reader.u32()?,
+                flags: reader.u32()?,
             },
             tag::UPDATE_MEMORY => Self::UpdateMemory {
                 destination: get_buffer_slice(reader)?,
                 data: get_bytes(reader)?,
+                flags: reader.u32()?,
             },
             tag::COPY_QUERY_POOL_RESULTS_MEMORY => Self::CopyQueryPoolResultsMemory {
                 pool: get_object(reader)?,
@@ -3484,11 +3529,13 @@ impl Command {
                 destination: get_buffer_slice(reader)?,
                 stride: reader.u64()?,
                 flags: reader.u32()?,
+                address_flags: reader.u32()?,
             },
             tag::WRITE_MEMORY_MARKER => Self::WriteMemoryMarker {
                 stage: reader.u64()?,
                 destination: get_buffer_slice(reader)?,
                 marker: reader.u32()?,
+                flags: reader.u32()?,
             },
             tag::COPY_ACCELERATION_STRUCTURE_TO_MEMORY => Self::CopyAccelerationStructureToMemory {
                 source: get_object(reader)?,
@@ -3793,7 +3840,7 @@ impl std::fmt::Display for Command {
                     .iter()
                     .enumerate()
                     .map(|(index, binding)| format!(
-                        "{}:#{}@{}{}{}",
+                        "{}:#{}@{}{}{}{}",
                         first_binding + index as u32,
                         binding.buffer,
                         binding.offset,
@@ -3804,7 +3851,8 @@ impl std::fmt::Display for Command {
                         binding
                             .stride
                             .map(|stride| format!(" stride={stride}"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        address_flags_suffix(binding.address_flags)
                     ))
                     .collect::<Vec<_>>()
                     .join(" ")
@@ -3814,9 +3862,11 @@ impl std::fmt::Display for Command {
                 offset,
                 index_type,
                 size,
+                address_flags,
             } => write!(
                 formatter,
-                "BindIndexBuffer(#{buffer}, {offset}, {index_type}, {size:?})"
+                "BindIndexBuffer(#{buffer}, {offset}, {index_type}, {size:?}{})",
+                address_flags_suffix(*address_flags)
             ),
             Self::PushConstants {
                 layout,
@@ -3872,9 +3922,11 @@ impl std::fmt::Display for Command {
                 draw_count,
                 stride,
                 indexed,
+                address_flags,
             } => write!(
                 formatter,
-                "DrawIndirect(#{buffer}, {offset}, {draw_count} draws, stride {stride}, indexed {indexed})"
+                "DrawIndirect(#{buffer}, {offset}, {draw_count} draws, stride {stride}, indexed {indexed}{})",
+                address_flags_suffix(*address_flags)
             ),
             Self::DrawIndirectCount {
                 buffer,
@@ -3884,13 +3936,25 @@ impl std::fmt::Display for Command {
                 max_draw_count,
                 stride,
                 indexed,
+                address_flags,
+                count_address_flags,
             } => write!(
                 formatter,
-                "DrawIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride}, indexed {indexed})"
+                "DrawIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride}, indexed {indexed}{}{})",
+                address_flags_suffix(*address_flags),
+                address_flags_suffix(*count_address_flags)
             ),
             Self::Dispatch { x, y, z } => write!(formatter, "Dispatch({x}, {y}, {z})"),
-            Self::DispatchIndirect { buffer, offset } => {
-                write!(formatter, "DispatchIndirect(#{buffer}, {offset})")
+            Self::DispatchIndirect {
+                buffer,
+                offset,
+                address_flags,
+            } => {
+                write!(
+                    formatter,
+                    "DispatchIndirect(#{buffer}, {offset}{})",
+                    address_flags_suffix(*address_flags)
+                )
             }
             Self::DispatchBase {
                 base_x,
@@ -3910,9 +3974,11 @@ impl std::fmt::Display for Command {
                 counter_offset,
                 counter_value_offset,
                 vertex_stride,
+                address_flags,
             } => write!(
                 formatter,
-                "DrawIndirectByteCount({instance_count} instances from {first_instance}, #{counter} + {counter_offset} - {counter_value_offset}, stride {vertex_stride})"
+                "DrawIndirectByteCount({instance_count} instances from {first_instance}, #{counter} + {counter_offset} - {counter_value_offset}, stride {vertex_stride}{})",
+                address_flags_suffix(*address_flags)
             ),
             Self::BindTransformFeedbackBuffers {
                 first_binding,
@@ -3924,14 +3990,15 @@ impl std::fmt::Display for Command {
                     .iter()
                     .enumerate()
                     .map(|(index, binding)| format!(
-                        "{}:#{}@{}{}",
+                        "{}:#{}@{}{}{}",
                         first_binding.saturating_add(index as u32),
                         binding.buffer,
                         binding.offset,
                         match binding.size {
                             Some(size) => format!("+{size}"),
                             None => String::new(),
-                        }
+                        },
+                        address_flags_suffix(binding.address_flags)
                     ))
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -4091,9 +4158,11 @@ impl std::fmt::Display for Command {
                 offset,
                 draw_count,
                 stride,
+                address_flags,
             } => write!(
                 formatter,
-                "DrawMeshTasksIndirect(#{buffer}, {offset}, {draw_count}, stride {stride})"
+                "DrawMeshTasksIndirect(#{buffer}, {offset}, {draw_count}, stride {stride}{})",
+                address_flags_suffix(*address_flags)
             ),
             Self::DrawMeshTasksIndirectCount {
                 buffer,
@@ -4102,9 +4171,13 @@ impl std::fmt::Display for Command {
                 count_offset,
                 max_draw_count,
                 stride,
+                address_flags,
+                count_address_flags,
             } => write!(
                 formatter,
-                "DrawMeshTasksIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride})"
+                "DrawMeshTasksIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride}{}{})",
+                address_flags_suffix(*address_flags),
+                address_flags_suffix(*count_address_flags)
             ),
             Self::TraceRays {
                 width,
@@ -4307,9 +4380,11 @@ impl std::fmt::Display for Command {
                 buffer,
                 offset,
                 flags,
+                address_flags,
             } => write!(
                 formatter,
-                "BeginConditionalRendering(#{buffer}, {offset}, {flags:#x})"
+                "BeginConditionalRendering(#{buffer}, {offset}, {flags:#x}{})",
+                address_flags_suffix(*address_flags)
             ),
             Self::ConditionalRenderingEnd => formatter.write_str("EndConditionalRendering"),
             Self::DrawMulti {
@@ -4442,19 +4517,25 @@ impl std::fmt::Display for Command {
                 destination,
                 size,
                 data,
+                flags,
             } => write!(
                 formatter,
-                "FillMemory(#{}, +{}, {size} bytes, {data:#x})",
-                destination.buffer, destination.offset
-            ),
-            Self::UpdateMemory {
-                destination, data, ..
-            } => write!(
-                formatter,
-                "UpdateMemory(#{}, +{}, {} bytes)",
+                "FillMemory(#{}, +{}, {size} bytes, {data:#x}{})",
                 destination.buffer,
                 destination.offset,
-                data.len()
+                address_flags_suffix(*flags)
+            ),
+            Self::UpdateMemory {
+                destination,
+                data,
+                flags,
+            } => write!(
+                formatter,
+                "UpdateMemory(#{}, +{}, {} bytes{})",
+                destination.buffer,
+                destination.offset,
+                data.len(),
+                address_flags_suffix(*flags)
             ),
             Self::CopyQueryPoolResultsMemory {
                 pool,
@@ -4463,19 +4544,25 @@ impl std::fmt::Display for Command {
                 destination,
                 stride,
                 flags,
+                address_flags,
             } => write!(
                 formatter,
-                "CopyQueryPoolResultsMemory(#{pool}, {first}, {count}, #{}, +{}, stride {stride}, {flags:#x})",
-                destination.buffer, destination.offset
+                "CopyQueryPoolResultsMemory(#{pool}, {first}, {count}, #{}, +{}, stride {stride}, {flags:#x}{})",
+                destination.buffer,
+                destination.offset,
+                address_flags_suffix(*address_flags)
             ),
             Self::WriteMemoryMarker {
                 stage,
                 destination,
                 marker,
+                flags,
             } => write!(
                 formatter,
-                "WriteMemoryMarker({stage:#x}, #{}, +{}, {marker:#x})",
-                destination.buffer, destination.offset
+                "WriteMemoryMarker({stage:#x}, #{}, +{}, {marker:#x}{})",
+                destination.buffer,
+                destination.offset,
+                address_flags_suffix(*flags)
             ),
             Self::BindShadingRateImage { view, layout } => {
                 write!(
