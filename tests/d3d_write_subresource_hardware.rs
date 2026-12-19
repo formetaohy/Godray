@@ -210,6 +210,13 @@ fn write_to_subresource_capture_and_replay_hardware() {
     let swizzle_id = find_texture(&capture, |_, texture| {
         texture.layout == md::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
     });
+    let partial_id = find_texture(&capture, |_, texture| {
+        texture.format == 28
+            && texture.width == 16
+            && texture.height == 16
+            && texture.mip_levels == 3
+    })
+    .expect("capture holds the mipmapped partial texture");
     let frames: Vec<u32> = capture.frame_indices().into_iter().take(2).collect();
     assert_eq!(frames.len(), 2, "capture must hold two frames");
 
@@ -237,6 +244,7 @@ fn write_to_subresource_capture_and_replay_hardware() {
     assert_eq!(depth_size, 320);
 
     let mut previous_depth_end: Option<Vec<u8>> = None;
+    let mut previous_partial_end: Option<Vec<u8>> = None;
     for &frame in &frames {
         let frame_entry = capture.frames.get(&frame).expect("captured frame exists");
         let writes = |resource| -> Vec<&md::Submission> {
@@ -418,6 +426,52 @@ fn write_to_subresource_capture_and_replay_hardware() {
             assert_eq!(
                 end, expected,
                 "frame {frame} standard swizzle end content must include WriteToSubresource"
+            );
+        }
+
+        let partial_writes = writes(partial_id);
+        assert_eq!(
+            partial_writes.len(),
+            1,
+            "frame {frame} partial texture subresource write count"
+        );
+        let md::Submission::HostTextureWrite {
+            subresource,
+            destination_box,
+            row_pitch,
+            depth_pitch,
+            data,
+            ..
+        } = partial_writes[0]
+        else {
+            unreachable!();
+        };
+        assert_eq!(*subresource, 0);
+        assert!(destination_box.is_none());
+        assert_eq!((*row_pitch, *depth_pitch, data.len()), (64, 1024, 1024));
+        let partial_start = capture
+            .content(frame, partial_id, ContentStage::Start)
+            .unwrap();
+        let partial_end = capture
+            .content(frame, partial_id, ContentStage::End)
+            .unwrap();
+        assert_eq!(partial_start.len(), 1344);
+        assert_eq!(partial_end.len(), 1344);
+        assert_eq!(&partial_end[..1024], data.as_slice());
+        assert_eq!(&partial_end[1024..], &partial_start[1024..]);
+        if let Some(previous) = &previous_partial_end {
+            assert_eq!(
+                partial_start, previous,
+                "frame {frame} partial texture start content must follow the previous frame"
+            );
+        }
+        previous_partial_end = Some(partial_end.to_vec());
+        if frame == frames[1] {
+            assert!(
+                capture
+                    .content_part_reuses
+                    .contains_key(&(frame, partial_id, ContentStage::End)),
+                "frame {frame} partial texture end must reuse unchanged subresources"
             );
         }
     }

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lampas_core::{CallStack, ObjectAllocator, ObjectId};
+use lampas_model::ContentStage;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -10,6 +11,15 @@ use objc2::runtime::AnyObject;
 use crate::file;
 
 pub const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
+
+fn texture_content_spans(
+    kind: &md::ResourceKind,
+    baseline: &[u8],
+    current: &[u8],
+) -> Option<Vec<lampas_model::ContentSpan>> {
+    let ranges = crate::layout::content_ranges(kind)?;
+    lampas_model::diff_content_spans(baseline, current, &ranges)
+}
 
 pub struct RetainedObject(pub *mut AnyObject);
 
@@ -108,11 +118,12 @@ pub struct Pending {
     pub present_texture: Option<ObjectId>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ContentBaseline {
     pub source: lampas_model::ContentSource,
     pub generation: u64,
     pub bytes: u64,
+    pub data: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -316,6 +327,59 @@ impl Capturer {
         .then(|| baseline.clone())
     }
 
+    fn push_content_reuse(
+        &mut self,
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        source: lampas_model::ContentSource,
+    ) {
+        self.record(md::Record::ContentReuse(lampas_model::ContentReuse {
+            frame,
+            stage,
+            resource,
+            source,
+        }));
+    }
+
+    fn emit_content_parts(
+        &mut self,
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        source: lampas_model::ContentSource,
+        spans: &[lampas_model::ContentSpan],
+        data: &[u8],
+    ) {
+        let total = u64::try_from(data.len()).expect("captured content length fits in u64");
+        for span in spans {
+            if span.reused {
+                self.record(md::Record::ContentPartReuse(
+                    lampas_model::ContentPartReuse {
+                        frame,
+                        stage,
+                        resource,
+                        offset: span.offset,
+                        len: span.len,
+                        total,
+                        source,
+                    },
+                ));
+            } else {
+                let start = usize::try_from(span.offset).expect("content offset fits host");
+                let len = usize::try_from(span.len).expect("content length fits host");
+                self.record(md::Record::ContentPart {
+                    frame,
+                    stage,
+                    resource,
+                    offset: span.offset,
+                    total,
+                    data: data[start..start + len].to_vec(),
+                });
+            }
+        }
+    }
+
     pub fn emit_frame_content(
         &mut self,
         active: &mut FrameCapture,
@@ -328,23 +392,55 @@ impl Capturer {
             .iter()
             .map(|(resource, baseline)| (*resource, baseline.clone()))
             .collect();
-        for (resource, data) in &active.start_contents {
-            if !data.is_empty() {
+        let mut start_reused_map: BTreeMap<ObjectId, ContentBaseline> =
+            start_reused.iter().cloned().collect();
+        let start_keys: Vec<ObjectId> = active.start_contents.keys().copied().collect();
+        let mut start_full: BTreeMap<ObjectId, Arc<Vec<u8>>> = BTreeMap::new();
+        for (resource, baseline) in &start_reused {
+            self.push_content_reuse(frame, ContentStage::Start, *resource, baseline.source);
+            start_full.insert(*resource, baseline.data.clone());
+        }
+        for resource in start_keys {
+            let Some(data) = active.start_contents.get(&resource).cloned() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let previous = self.content_baselines.get(&resource).cloned();
+            let kind = self.resource_kinds.get(&resource).cloned();
+            let mut emitted = false;
+            if let Some(baseline) = previous
+                && let Some(kind) = kind.as_ref()
+                && let Some(spans) = texture_content_spans(kind, &baseline.data, &data)
+            {
+                if spans.iter().all(|span| span.reused) {
+                    self.push_content_reuse(frame, ContentStage::Start, resource, baseline.source);
+                    start_full.insert(resource, baseline.data.clone());
+                    start_reused_map.insert(resource, baseline);
+                } else {
+                    self.emit_content_parts(
+                        frame,
+                        ContentStage::Start,
+                        resource,
+                        baseline.source,
+                        &spans,
+                        &data,
+                    );
+                    start_full.insert(resource, Arc::new(data.clone()));
+                }
+                emitted = true;
+            }
+            if !emitted {
+                let snapshot = Arc::new(data.clone());
                 self.record(md::Record::Content {
                     frame,
                     stage: ContentStage::Start,
-                    resource: *resource,
-                    data: data.clone(),
+                    resource,
+                    data,
                 });
+                start_full.insert(resource, snapshot);
             }
-        }
-        for (resource, baseline) in &start_reused {
-            self.record(md::Record::ContentReuse(lampas_model::ContentReuse {
-                frame,
-                stage: ContentStage::Start,
-                resource: *resource,
-                source: baseline.source,
-            }));
         }
         let reuses_start: Vec<ObjectId> = active
             .resources
@@ -352,32 +448,88 @@ impl Capturer {
             .map(|(resource, _, _)| *resource)
             .filter(|resource| active.reuses_start(*resource))
             .collect();
-        for resource in reuses_start {
-            self.record(md::Record::ContentReuse(lampas_model::ContentReuse {
+        for resource in &reuses_start {
+            self.push_content_reuse(
                 frame,
-                stage: ContentStage::End,
-                resource,
-                source: lampas_model::ContentSource::new(frame, ContentStage::Start),
-            }));
+                ContentStage::End,
+                *resource,
+                lampas_model::ContentSource::new(frame, ContentStage::Start),
+            );
         }
-        for (resource, data) in end_contents {
-            if !data.is_empty() {
-                self.record(md::Record::Content {
-                    frame,
-                    stage: ContentStage::End,
-                    resource: *resource,
-                    data: data.clone(),
-                });
+        let mut end_reused_start: BTreeSet<ObjectId> = reuses_start.into_iter().collect();
+        let end_keys: Vec<ObjectId> = end_contents.keys().copied().collect();
+        for resource in end_keys {
+            let Some(data) = end_contents.get(&resource).cloned() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
             }
-        }
-        let resources: Vec<ObjectId> = active
-            .resources
-            .iter()
-            .map(|(resource, _, _)| *resource)
-            .collect();
-        for resource in resources {
-            if let Some(data) = end_contents.get(&resource).filter(|data| !data.is_empty()) {
-                let bytes = data.len() as u64;
+            let mut emitted = false;
+            let mut reuses_start = false;
+            let kind = self.resource_kinds.get(&resource).cloned();
+            if let Some(start_bytes) = start_full.get(&resource)
+                && let Some(kind) = kind.as_ref()
+                && let Some(spans) = texture_content_spans(kind, start_bytes, &data)
+            {
+                if spans.iter().all(|span| span.reused) {
+                    self.push_content_reuse(
+                        frame,
+                        ContentStage::End,
+                        resource,
+                        lampas_model::ContentSource::new(frame, ContentStage::Start),
+                    );
+                    reuses_start = true;
+                } else {
+                    self.emit_content_parts(
+                        frame,
+                        ContentStage::End,
+                        resource,
+                        lampas_model::ContentSource::new(frame, ContentStage::Start),
+                        &spans,
+                        &data,
+                    );
+                }
+                emitted = true;
+            }
+            if reuses_start {
+                end_reused_start.insert(resource);
+                let generation = self
+                    .content_generations
+                    .get(&resource)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(start_bytes) = start_full.get(&resource).cloned() {
+                    self.content_baselines.insert(
+                        resource,
+                        ContentBaseline {
+                            source: lampas_model::ContentSource::new(frame, ContentStage::Start),
+                            generation,
+                            bytes: u64::try_from(start_bytes.len()).unwrap_or(u64::MAX),
+                            data: start_bytes,
+                        },
+                    );
+                } else if let Some(baseline) = start_reused_map.get(&resource) {
+                    self.content_baselines.insert(
+                        resource,
+                        ContentBaseline {
+                            source: baseline.source,
+                            generation,
+                            bytes: baseline.bytes,
+                            data: baseline.data.clone(),
+                        },
+                    );
+                }
+            } else {
+                if !emitted {
+                    self.record(md::Record::Content {
+                        frame,
+                        stage: ContentStage::End,
+                        resource,
+                        data: data.clone(),
+                    });
+                }
+                let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
                 self.content_baselines.insert(
                     resource,
                     ContentBaseline {
@@ -388,29 +540,66 @@ impl Capturer {
                             .copied()
                             .unwrap_or(0),
                         bytes,
+                        data: Arc::new(data),
                     },
                 );
-            } else if active.reuses_start(resource) {
+            }
+        }
+        let resources: Vec<(ObjectId, md::ResourceKind)> = active
+            .resources
+            .iter()
+            .map(|(resource, kind, _)| (*resource, kind.clone()))
+            .collect();
+        for (resource, _) in resources {
+            let end_present = end_contents
+                .get(&resource)
+                .is_some_and(|data| !data.is_empty());
+            let generation = self
+                .content_generations
+                .get(&resource)
+                .copied()
+                .unwrap_or(0);
+            if end_reused_start.contains(&resource) && !end_present {
                 if let Some(data) = active
                     .start_contents
                     .get(&resource)
                     .filter(|data| !data.is_empty())
                 {
-                    let bytes = data.len() as u64;
+                    let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    let snapshot = Arc::new(data.clone());
                     self.content_baselines.insert(
                         resource,
                         ContentBaseline {
                             source: lampas_model::ContentSource::new(frame, ContentStage::Start),
-                            generation: self
-                                .content_generations
-                                .get(&resource)
-                                .copied()
-                                .unwrap_or(0),
+                            generation,
                             bytes,
+                            data: snapshot,
                         },
                     );
-                } else if let Some(baseline) = active.start_reused.get(&resource) {
-                    self.content_baselines.insert(resource, baseline.clone());
+                } else if let Some(baseline) = start_reused_map.get(&resource) {
+                    self.content_baselines.insert(
+                        resource,
+                        ContentBaseline {
+                            source: baseline.source,
+                            generation,
+                            bytes: baseline.bytes,
+                            data: baseline.data.clone(),
+                        },
+                    );
+                }
+            } else if end_present {
+                if end_reused_start.contains(&resource)
+                    && let Some(start_bytes) = start_full.get(&resource).cloned()
+                {
+                    self.content_baselines.insert(
+                        resource,
+                        ContentBaseline {
+                            source: lampas_model::ContentSource::new(frame, ContentStage::Start),
+                            generation,
+                            bytes: u64::try_from(start_bytes.len()).unwrap_or(u64::MAX),
+                            data: start_bytes,
+                        },
+                    );
                 }
             } else if active.writes.contains(&resource) {
                 self.content_baselines.remove(&resource);

@@ -432,6 +432,7 @@ pub struct Capture {
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
     pub content_reuses: lampas_model::ContentReuseMap,
+    pub content_part_reuses: lampas_model::ContentPartReuseMap,
     pub content_stats: BTreeMap<u32, ContentCaptureStats>,
     pub shader_overrides: BTreeSet<ShaderTarget>,
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
@@ -494,6 +495,7 @@ impl Capture {
             contents: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
             content_reuses: lampas_model::ContentReuseMap::new(),
+            content_part_reuses: BTreeMap::new(),
             content_stats: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
             event_edits: BTreeMap::new(),
@@ -521,10 +523,24 @@ impl Capture {
             data_len: u64,
             keys: Vec<[u8; 16]>,
         }
+        struct PendingPartBlock {
+            frame: u32,
+            stage: ContentStage,
+            resource: ObjectId,
+            offset: u64,
+            total: u64,
+            data_len: u64,
+            keys: Vec<[u8; 16]>,
+        }
         let mut current_frame: u32 = 0;
         let mut environment = None;
         let mut database_transactions: BTreeMap<ObjectId, bool> = BTreeMap::new();
         let mut pending_blocks: Vec<PendingBlock> = Vec::new();
+        let mut pending_part_blocks: Vec<PendingPartBlock> = Vec::new();
+        let mut pending_parts: BTreeMap<
+            (u32, ObjectId, ContentStage),
+            Vec<lampas_model::ContentFragment>,
+        > = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             if chunk.id == lampas_format::ids::ANNOTATION {
                 capture
@@ -878,6 +894,38 @@ impl Capture {
                         keys,
                     });
                 }
+                md::Record::ContentPart {
+                    frame,
+                    stage,
+                    resource,
+                    offset,
+                    total,
+                    data,
+                } => {
+                    pending_parts
+                        .entry((frame, resource, stage))
+                        .or_default()
+                        .push(lampas_model::ContentFragment::data(offset, total, data));
+                }
+                md::Record::ContentPartBlocks {
+                    frame,
+                    stage,
+                    resource,
+                    offset,
+                    total,
+                    data_len,
+                    keys,
+                } => {
+                    pending_part_blocks.push(PendingPartBlock {
+                        frame,
+                        stage,
+                        resource,
+                        offset,
+                        total,
+                        data_len,
+                        keys,
+                    });
+                }
                 md::Record::ContentReuse(reuse) => {
                     if !capture.resources.contains_key(&reuse.resource) {
                         return Err(Error::MissingResource {
@@ -902,6 +950,17 @@ impl Capture {
                             .content_reuses_start
                             .insert((reuse.frame, reuse.resource));
                     }
+                }
+                md::Record::ContentPartReuse(reuse) => {
+                    if !capture.resources.contains_key(&reuse.resource) {
+                        return Err(Error::MissingResource {
+                            resource: reuse.resource.raw(),
+                        });
+                    }
+                    pending_parts
+                        .entry((reuse.frame, reuse.resource, reuse.stage))
+                        .or_default()
+                        .push(lampas_model::ContentFragment::reuse(reuse));
                 }
                 md::Record::ContentStats { frame, stats } => {
                     if !stats.is_consistent() {
@@ -957,6 +1016,28 @@ impl Capture {
             let data = lampas_format::content::resolve_dedup_content(&mut reader, data_len, &keys)?;
             capture.contents.insert((frame, resource, stage), data);
         }
+        for PendingPartBlock {
+            frame,
+            stage,
+            resource,
+            offset,
+            total,
+            data_len,
+            keys,
+        } in pending_part_blocks
+        {
+            let data = lampas_format::content::resolve_dedup_content(&mut reader, data_len, &keys)?;
+            pending_parts
+                .entry((frame, resource, stage))
+                .or_default()
+                .push(lampas_model::ContentFragment::data(offset, total, data));
+        }
+        capture.content_part_reuses = lampas_model::resolve_content_fragments(
+            pending_parts,
+            &mut capture.contents,
+            &capture.content_reuses,
+        )
+        .map_err(|error| Error::Windows(format!("Direct3D 12 {error}")))?;
         for (&(frame, resource, stage), &source) in &capture.content_reuses {
             if !capture.resources.contains_key(&resource) {
                 return Err(Error::MissingResource {
@@ -3261,14 +3342,38 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
             contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
             continue;
         }
-        if let md::Record::ContentBlocks { .. } = record {
+        if let md::Record::ContentPart {
+            frame,
+            stage,
+            resource,
+            offset,
+            total,
+            data,
+        } = record
+        {
+            let keys =
+                lampas_format::content::push_dedup_content(&mut contents, record.category(), data)?;
+            let blocks = md::Record::ContentPartBlocks {
+                frame: *frame,
+                stage: *stage,
+                resource: *resource,
+                offset: *offset,
+                total: *total,
+                data_len: data.len() as u64,
+                keys,
+            };
+            let payload = blocks.encode()?;
+            contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
+            continue;
+        }
+        if let md::Record::ContentBlocks { .. } | md::Record::ContentPartBlocks { .. } = record {
             return Err(Error::Windows(
                 "Direct3D 12 content blocks are generated from content records".to_owned(),
             ));
         }
         let payload = record.encode()?;
         let spool = match record {
-            md::Record::ContentReuse(_) => &mut contents,
+            md::Record::ContentReuse(_) | md::Record::ContentPartReuse(_) => &mut contents,
             md::Record::Submission { .. } | md::Record::Present { .. } => &mut recordings,
             md::Record::FrameBegin(_) | md::Record::FrameEnd(_) => &mut frames,
             _ => &mut objects,

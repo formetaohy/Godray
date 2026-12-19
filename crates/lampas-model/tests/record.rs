@@ -1063,6 +1063,149 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
 }
 
 #[test]
+fn content_fragments_diff_resolve_and_validate() {
+    use std::collections::BTreeMap;
+
+    use lampas_model::{
+        ContentFragment, ContentFragmentSource, ContentRange, ContentReuseMap, ContentSource,
+        ContentStage, diff_content_spans, resolve_content_fragments,
+    };
+    let baseline = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let current = [1u8, 2, 9, 9, 5, 6, 7, 8];
+    let ranges = [
+        ContentRange::new(0, 2),
+        ContentRange::new(2, 2),
+        ContentRange::new(4, 4),
+    ];
+    let spans = diff_content_spans(&baseline, &current, &ranges).unwrap();
+    assert_eq!(spans.len(), 3);
+    assert!(spans[0].reused && !spans[1].reused && spans[2].reused);
+    assert_eq!((spans[0].offset, spans[0].len), (0, 2));
+    assert_eq!((spans[1].offset, spans[1].len), (2, 2));
+    assert_eq!((spans[2].offset, spans[2].len), (4, 4));
+    assert!(diff_content_spans(&baseline, &current, &[ContentRange::new(0, 4)]).is_none());
+
+    let resource = ObjectId::from_raw(7);
+    let mut contents = BTreeMap::new();
+    contents.insert((1, resource, ContentStage::Start), vec![0u8; 8]);
+    let reuses = ContentReuseMap::new();
+    let mut fragments = BTreeMap::new();
+    fragments.insert(
+        (2, resource, ContentStage::Start),
+        vec![
+            ContentFragment {
+                offset: 0,
+                len: 4,
+                total: 8,
+                source: ContentFragmentSource::Reuse(ContentSource::new(1, ContentStage::Start)),
+            },
+            ContentFragment::data(4, 8, vec![7u8; 4]),
+        ],
+    );
+    fragments.insert(
+        (2, resource, ContentStage::End),
+        vec![
+            ContentFragment {
+                offset: 0,
+                len: 2,
+                total: 8,
+                source: ContentFragmentSource::Reuse(ContentSource::new(2, ContentStage::Start)),
+            },
+            ContentFragment::data(2, 8, vec![9u8; 2]),
+            ContentFragment {
+                offset: 4,
+                len: 4,
+                total: 8,
+                source: ContentFragmentSource::Reuse(ContentSource::new(2, ContentStage::Start)),
+            },
+        ],
+    );
+    fragments.insert(
+        (3, resource, ContentStage::Start),
+        vec![ContentFragment {
+            offset: 0,
+            len: 8,
+            total: 8,
+            source: ContentFragmentSource::Reuse(ContentSource::new(2, ContentStage::End)),
+        }],
+    );
+    let part_reuses = resolve_content_fragments(fragments.clone(), &mut contents, &reuses).unwrap();
+    assert_eq!(
+        contents.get(&(2, resource, ContentStage::Start)).unwrap(),
+        &vec![0, 0, 0, 0, 7, 7, 7, 7]
+    );
+    assert_eq!(
+        contents.get(&(2, resource, ContentStage::End)).unwrap(),
+        &vec![0, 0, 9, 9, 7, 7, 7, 7]
+    );
+    assert_eq!(
+        contents.get(&(3, resource, ContentStage::Start)).unwrap(),
+        &vec![0, 0, 9, 9, 7, 7, 7, 7]
+    );
+    assert_eq!(part_reuses.len(), 3);
+
+    let mut gap = BTreeMap::new();
+    gap.insert(
+        (4, resource, ContentStage::Start),
+        vec![
+            ContentFragment::data(0, 8, vec![1u8; 2]),
+            ContentFragment::data(4, 8, vec![1u8; 4]),
+        ],
+    );
+    assert!(resolve_content_fragments(gap, &mut contents, &reuses).is_err());
+
+    let mut missing = BTreeMap::new();
+    missing.insert(
+        (4, resource, ContentStage::Start),
+        vec![ContentFragment {
+            offset: 0,
+            len: 8,
+            total: 8,
+            source: ContentFragmentSource::Reuse(ContentSource::new(1, ContentStage::End)),
+        }],
+    );
+    assert!(
+        resolve_content_fragments(missing, &mut contents, &reuses)
+            .unwrap_err()
+            .message
+            .contains("missing")
+    );
+
+    let mut same_frame = BTreeMap::new();
+    same_frame.insert(
+        (4, resource, ContentStage::Start),
+        vec![ContentFragment {
+            offset: 0,
+            len: 8,
+            total: 8,
+            source: ContentFragmentSource::Reuse(ContentSource::new(4, ContentStage::End)),
+        }],
+    );
+    assert!(resolve_content_fragments(same_frame, &mut contents, &reuses).is_err());
+
+    let mut cycle = BTreeMap::new();
+    cycle.insert(
+        (5, resource, ContentStage::End),
+        vec![ContentFragment {
+            offset: 0,
+            len: 8,
+            total: 8,
+            source: ContentFragmentSource::Reuse(ContentSource::new(5, ContentStage::Start)),
+        }],
+    );
+    cycle.insert(
+        (5, resource, ContentStage::Start),
+        vec![ContentFragment {
+            offset: 0,
+            len: 8,
+            total: 8,
+            source: ContentFragmentSource::Reuse(ContentSource::new(5, ContentStage::End)),
+        }],
+    );
+    assert!(resolve_content_fragments(cycle, &mut contents, &reuses).is_err());
+}
+
+#[test]
 fn content_reuse_resolves_cross_frame_chains_and_validates_sources() {
     use lampas_model::{
         ContentContents, ContentReuseMap, ContentSource, ContentStage, resolve_content,

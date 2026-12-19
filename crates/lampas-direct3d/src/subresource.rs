@@ -1,4 +1,5 @@
 use lampas_image::{ImageAspect, PixelFormat};
+use lampas_model::ContentRange;
 use lampas_model::direct3d::{Box3D, ResourceDesc, ResourceKind, TextureDimension};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +164,39 @@ pub fn layout(desc: &ResourceDesc, subresource: u32) -> Result<SubresourceWriteL
         rows: geometry.rows,
         depth: geometry.slices,
     })
+}
+
+pub fn content_ranges(desc: &ResourceDesc) -> Option<Vec<ContentRange>> {
+    if !matches!(desc.kind, ResourceKind::Texture(_)) {
+        return None;
+    }
+    if desc.sample_count() > 1 {
+        let layout = crate::layout::msaa_layout(desc).ok()?;
+        let ranges: Vec<ContentRange> = layout
+            .slices
+            .iter()
+            .map(|slice| ContentRange::new(slice.offset, slice.padded_len))
+            .collect();
+        return (ranges.len() > 1).then_some(ranges);
+    }
+    let count = desc.subresource_count();
+    if count <= 1 {
+        return None;
+    }
+    let mut offset = 0u64;
+    let mut ranges = Vec::with_capacity(count as usize);
+    for subresource in 0..count {
+        let layout = layout(desc, subresource).ok()?;
+        let len = u64::from(layout.row_bytes)
+            .checked_mul(u64::from(layout.rows))?
+            .checked_mul(u64::from(layout.depth))?;
+        if len == 0 {
+            return None;
+        }
+        ranges.push(ContentRange::new(offset, len));
+        offset = offset.checked_add(len)?;
+    }
+    Some(ranges)
 }
 
 impl SubresourceWriteLayout {
@@ -475,6 +509,21 @@ mod tests {
             }),
             placement: ResourcePlacement::Committed,
         }
+    }
+
+    #[test]
+    fn content_ranges_cover_texture_subresources() {
+        let ranges = content_ranges(&desc(28, 16, 16, 1, 3)).unwrap();
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(
+            ranges.iter().map(|range| range.len).collect::<Vec<_>>(),
+            vec![1024, 256, 64]
+        );
+        assert_eq!(
+            ranges.iter().map(|range| range.offset).collect::<Vec<_>>(),
+            vec![0, 1024, 1280]
+        );
+        assert!(content_ranges(&desc(28, 16, 16, 1, 1)).is_none());
     }
 
     #[test]

@@ -453,6 +453,15 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
+    let mut partial_desc = texture_desc(
+        16,
+        16,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    partial_desc.MipLevels = 3;
+    let partial = create_texture(&device, &partial_desc, None)?;
 
     let bc_initial = frame_bytes(0, 32, 11);
     if let Err(error) = write_mapped(&bc, "bc", 0, None, &bc_initial, 16, 32) {
@@ -463,6 +472,18 @@ fn run() -> Result<(), String> {
     write_mapped(&nv12, "nv12", 0, None, &nv12_plane0_initial, 8, 64)?;
     let nv12_plane1_initial = frame_bytes(0, 32, 37);
     write_mapped(&nv12, "nv12", 1, None, &nv12_plane1_initial, 8, 32)?;
+    for (subresource, len, row_pitch) in [(0u32, 1024usize, 64u32), (1, 256, 32), (2, 64, 16)] {
+        let initial = frame_bytes(0, len, 151 + subresource as u8);
+        write_mapped(
+            &partial,
+            "partial",
+            subresource,
+            None,
+            &initial,
+            row_pitch,
+            len as u32,
+        )?;
+    }
     if let Some(swizzle) = &swizzle {
         let initial = swizzle_pattern(0);
         let mut pointer: *mut c_void = std::ptr::null_mut();
@@ -603,6 +624,8 @@ fn run() -> Result<(), String> {
             )?;
             unsafe { swizzle.Unmap(0, None) };
         }
+        let partial_region = frame_bytes(frame, 1024, 137);
+        write_mapped(&partial, "partial", 0, None, &partial_region, 64, 1024)?;
         unsafe {
             let result = swapchain3.Present(1, DXGI_PRESENT(0));
             if result.is_err() {

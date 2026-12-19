@@ -253,6 +253,7 @@ impl Plan for Direct3D11Plan {
                     md::Record::Commands { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }
+                    | md::Record::ContentPart { .. }
                     | md::Record::FrameBegin(_)
                     | md::Record::FrameEnd(_) => false,
                     _ => true,
@@ -280,8 +281,23 @@ impl Plan for Direct3D11Plan {
                     stage,
                     resource,
                     ..
+                }
+                | md::Record::ContentPart {
+                    frame,
+                    stage,
+                    resource,
+                    ..
+                }
+                | md::Record::ContentPartBlocks {
+                    frame,
+                    stage,
+                    resource,
+                    ..
                 } => kept_content.contains(&(*frame, *resource, *stage)),
                 md::Record::ContentReuse(reuse) => {
+                    kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
+                }
+                md::Record::ContentPartReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
                 md::Record::ContentStats { frame, .. } => *frame == self.frame,

@@ -141,8 +141,359 @@ impl ContentReuse {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentRange {
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl ContentRange {
+    pub const fn new(offset: u64, len: u64) -> Self {
+        Self { offset, len }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentSpan {
+    pub offset: u64,
+    pub len: u64,
+    pub reused: bool,
+}
+
+pub fn content_ranges_cover(ranges: &[ContentRange], total: u64) -> bool {
+    let mut cursor = 0u64;
+    for range in ranges {
+        if range.len == 0 || range.offset != cursor {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(range.len) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == total
+}
+
+pub fn diff_content_spans(
+    baseline: &[u8],
+    current: &[u8],
+    ranges: &[ContentRange],
+) -> Option<Vec<ContentSpan>> {
+    if baseline.len() != current.len() {
+        return None;
+    }
+    let total = u64::try_from(current.len()).ok()?;
+    if !content_ranges_cover(ranges, total) {
+        return None;
+    }
+    let mut spans: Vec<ContentSpan> = Vec::new();
+    for range in ranges {
+        let start = usize::try_from(range.offset).ok()?;
+        let end = start.checked_add(usize::try_from(range.len).ok()?)?;
+        let reused = baseline.get(start..end)? == current.get(start..end)?;
+        if let Some(last) = spans.last_mut()
+            && last.reused == reused
+            && last.offset.checked_add(last.len) == Some(range.offset)
+        {
+            last.len = last.len.checked_add(range.len)?;
+            continue;
+        }
+        spans.push(ContentSpan {
+            offset: range.offset,
+            len: range.len,
+            reused,
+        });
+    }
+    Some(spans)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentPartReuse {
+    pub frame: u32,
+    pub stage: ContentStage,
+    pub resource: ObjectId,
+    pub offset: u64,
+    pub len: u64,
+    pub total: u64,
+    pub source: ContentSource,
+}
+
+impl ContentPartReuse {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.frame);
+        self.stage.encode(writer);
+        writer.u32(self.resource.raw());
+        writer.u64(self.offset);
+        writer.u64(self.len);
+        writer.u64(self.total);
+        self.source.encode(writer);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            frame: reader.u32()?,
+            stage: ContentStage::decode(reader)?,
+            resource: ObjectId::from_raw(reader.u32()?),
+            offset: reader.u64()?,
+            len: reader.u64()?,
+            total: reader.u64()?,
+            source: ContentSource::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentFragmentSource {
+    Data(Vec<u8>),
+    Reuse(ContentSource),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentFragment {
+    pub offset: u64,
+    pub len: u64,
+    pub total: u64,
+    pub source: ContentFragmentSource,
+}
+
+impl ContentFragment {
+    pub fn data(offset: u64, total: u64, data: Vec<u8>) -> Self {
+        Self {
+            offset,
+            len: data.len() as u64,
+            total,
+            source: ContentFragmentSource::Data(data),
+        }
+    }
+
+    pub fn reuse(reuse: ContentPartReuse) -> Self {
+        Self {
+            offset: reuse.offset,
+            len: reuse.len,
+            total: reuse.total,
+            source: ContentFragmentSource::Reuse(reuse.source),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentFragmentError {
+    pub frame: u32,
+    pub resource: ObjectId,
+    pub stage: ContentStage,
+    pub message: &'static str,
+}
+
+impl std::fmt::Display for ContentFragmentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "frame {} content fragments for resource {} at {} are invalid: {}",
+            self.frame,
+            self.resource.raw(),
+            self.stage,
+            self.message
+        )
+    }
+}
+
+pub fn resolve_content_fragments(
+    fragments: BTreeMap<(u32, ObjectId, ContentStage), Vec<ContentFragment>>,
+    contents: &mut ContentContents,
+    reuses: &ContentReuseMap,
+) -> std::result::Result<ContentPartReuseMap, ContentFragmentError> {
+    let mut pending = fragments;
+    let mut resolved_reuses = BTreeMap::new();
+    for (&(frame, resource, stage), pieces) in &pending {
+        let error = |message| ContentFragmentError {
+            frame,
+            resource,
+            stage,
+            message,
+        };
+        if contents.contains_key(&(frame, resource, stage))
+            || reuses.contains_key(&(frame, resource, stage))
+        {
+            return Err(error("whole content and content fragments both exist"));
+        }
+        let Some(first) = pieces.first() else {
+            return Err(error("content fragments are empty"));
+        };
+        let total = first.total;
+        if total == 0 {
+            return Err(error("content fragments have an empty total length"));
+        }
+        let mut sorted: Vec<&ContentFragment> = pieces.iter().collect();
+        sorted.sort_by_key(|piece| piece.offset);
+        let mut cursor = 0u64;
+        for piece in &sorted {
+            if piece.total != total {
+                return Err(error("content fragments disagree on total length"));
+            }
+            if piece.len == 0 || piece.offset != cursor {
+                return Err(error(
+                    "content fragments do not cover the content contiguously",
+                ));
+            }
+            if let ContentFragmentSource::Data(data) = &piece.source
+                && data.len() as u64 != piece.len
+            {
+                return Err(error(
+                    "content fragment data length does not match its length",
+                ));
+            }
+            if let ContentFragmentSource::Reuse(source) = &piece.source {
+                if source.frame > frame {
+                    return Err(error(
+                        "content fragment reuse source frame follows its target",
+                    ));
+                }
+                if source.frame == frame
+                    && !(stage == ContentStage::End && source.stage == ContentStage::Start)
+                {
+                    return Err(error(
+                        "same-frame content fragment reuse must point from end to start",
+                    ));
+                }
+            }
+            cursor = cursor
+                .checked_add(piece.len)
+                .ok_or_else(|| error("content fragment range overflow"))?;
+            if cursor > total {
+                return Err(error("content fragments exceed their total length"));
+            }
+        }
+        if cursor != total {
+            return Err(error(
+                "content fragments do not cover the content contiguously",
+            ));
+        }
+    }
+    loop {
+        if pending.is_empty() {
+            return Ok(resolved_reuses);
+        }
+        let mut progress = false;
+        let keys: Vec<(u32, ObjectId, ContentStage)> = pending.keys().copied().collect();
+        for key in keys {
+            let (frame, resource, stage) = key;
+            let pieces = pending.get(&key).expect("pending content fragments exist");
+            let mut sorted: Vec<&ContentFragment> = pieces.iter().collect();
+            sorted.sort_by_key(|piece| piece.offset);
+            let total = usize::try_from(sorted[0].total).map_err(|_| ContentFragmentError {
+                frame,
+                resource,
+                stage,
+                message: "content fragment total length does not fit this host",
+            })?;
+            let mut data = vec![0u8; total];
+            let mut ready = true;
+            let mut part_reuses = Vec::new();
+            for piece in sorted {
+                let start = usize::try_from(piece.offset).map_err(|_| ContentFragmentError {
+                    frame,
+                    resource,
+                    stage,
+                    message: "content fragment offset does not fit this host",
+                })?;
+                let len = usize::try_from(piece.len).map_err(|_| ContentFragmentError {
+                    frame,
+                    resource,
+                    stage,
+                    message: "content fragment length does not fit this host",
+                })?;
+                match &piece.source {
+                    ContentFragmentSource::Data(piece_data) => {
+                        data[start..start + len].copy_from_slice(piece_data);
+                    }
+                    ContentFragmentSource::Reuse(source) => {
+                        let source_key = (source.frame, resource, source.stage);
+                        let source_data = if let Some(data) = contents.get(&source_key) {
+                            Some(data.as_slice())
+                        } else if reuses.contains_key(&source_key) {
+                            resolve_content(contents, reuses, source.frame, resource, source.stage)
+                        } else {
+                            if pending.contains_key(&source_key) {
+                                ready = false;
+                                break;
+                            }
+                            return Err(ContentFragmentError {
+                                frame,
+                                resource,
+                                stage,
+                                message: "content fragment reuse source is missing",
+                            });
+                        };
+                        let Some(source_data) = source_data else {
+                            return Err(ContentFragmentError {
+                                frame,
+                                resource,
+                                stage,
+                                message: "content fragment reuse source is missing",
+                            });
+                        };
+                        let Some(source_slice) = source_data.get(start..start + len) else {
+                            return Err(ContentFragmentError {
+                                frame,
+                                resource,
+                                stage,
+                                message: "content fragment reuse range exceeds its source content",
+                            });
+                        };
+                        data[start..start + len].copy_from_slice(source_slice);
+                        part_reuses.push(ContentPartReuse {
+                            frame,
+                            stage,
+                            resource,
+                            offset: piece.offset,
+                            len: piece.len,
+                            total: piece.total,
+                            source: *source,
+                        });
+                    }
+                }
+            }
+            if !ready {
+                continue;
+            }
+            pending.remove(&key);
+            contents.insert(key, data);
+            if !part_reuses.is_empty() {
+                resolved_reuses.insert(key, part_reuses);
+            }
+            progress = true;
+        }
+        if !progress {
+            let (&(frame, resource, stage), pieces) = pending
+                .iter()
+                .next()
+                .expect("unresolved content fragments exist");
+            let missing = pieces.iter().any(|piece| {
+                let ContentFragmentSource::Reuse(source) = &piece.source else {
+                    return false;
+                };
+                let source_key = (source.frame, resource, source.stage);
+                !pending.contains_key(&source_key)
+                    && !contents.contains_key(&source_key)
+                    && !reuses.contains_key(&source_key)
+            });
+            return Err(ContentFragmentError {
+                frame,
+                resource,
+                stage,
+                message: if missing {
+                    "content fragment reuse source is missing"
+                } else {
+                    "content fragment reuse forms a cycle"
+                },
+            });
+        }
+    }
+}
+
 pub type ContentContents = BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>;
 pub type ContentReuseMap = BTreeMap<(u32, ObjectId, ContentStage), ContentSource>;
+pub type ContentPartReuseMap = BTreeMap<(u32, ObjectId, ContentStage), Vec<ContentPartReuse>>;
 
 pub fn resolve_content<'a>(
     contents: &'a ContentContents,

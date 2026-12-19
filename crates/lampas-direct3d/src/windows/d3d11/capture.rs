@@ -3,7 +3,7 @@ use std::ffi::{OsStr, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lampas_core::{CallStack, ObjectId};
 use lampas_model::direct3d::{Box3D, Rect, Viewport};
@@ -291,6 +291,7 @@ struct ContentBaseline {
     source: lampas_model::ContentSource,
     generation: u64,
     bytes: u64,
+    data: Arc<Vec<u8>>,
 }
 
 struct ActiveFrame {
@@ -426,6 +427,79 @@ fn bump_content_generation(guard: &mut State, resource: u32) {
     }
     let entry = guard.content_generations.entry(resource).or_insert(0);
     *entry = entry.saturating_add(1);
+}
+
+fn push_content_reuse(
+    records: &mut Vec<md::Record>,
+    frame: u32,
+    stage: ContentStage,
+    resource: ObjectId,
+    source: lampas_model::ContentSource,
+) {
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame,
+        stage,
+        resource,
+        source,
+    }));
+}
+
+fn emit_content_parts(
+    records: &mut Vec<md::Record>,
+    frame: u32,
+    stage: ContentStage,
+    resource: ObjectId,
+    source: lampas_model::ContentSource,
+    spans: &[lampas_model::ContentSpan],
+    data: &[u8],
+) -> Result<(), String> {
+    let total = u64::try_from(data.len())
+        .map_err(|_| "Direct3D 11 content length does not fit in u64".to_owned())?;
+    for span in spans {
+        if span.reused {
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame,
+                    stage,
+                    resource,
+                    offset: span.offset,
+                    len: span.len,
+                    total,
+                    source,
+                },
+            ));
+        } else {
+            let start = usize::try_from(span.offset)
+                .map_err(|_| "Direct3D 11 content offset does not fit this host".to_owned())?;
+            let end =
+                start
+                    .checked_add(usize::try_from(span.len).map_err(|_| {
+                        "Direct3D 11 content length does not fit this host".to_owned()
+                    })?)
+                    .ok_or_else(|| "Direct3D 11 content span overflow".to_owned())?;
+            let bytes = data
+                .get(start..end)
+                .ok_or_else(|| "Direct3D 11 content span exceeds content".to_owned())?;
+            records.push(md::Record::ContentPart {
+                frame,
+                stage,
+                resource,
+                offset: span.offset,
+                total,
+                data: bytes.to_vec(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn texture_content_spans(
+    desc: &md::ResourceDesc,
+    baseline: &[u8],
+    current: &[u8],
+) -> Option<Vec<lampas_model::ContentSpan>> {
+    let ranges = crate::d3d11::content_ranges(desc)?;
+    lampas_model::diff_content_spans(baseline, current, &ranges)
 }
 
 fn capture_start_resources(guard: &mut State, resources: &[u32]) -> Result<(), String> {
@@ -6409,64 +6483,169 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     } = active;
     for id in start_ids {
         let resource = ObjectId::from_raw(id);
-        let had_actual = start_data.contains_key(&id);
-        let mut actual_bytes = None;
+        let desc = guard.resources.get(&id).map(|entry| entry.desc.clone());
+        let previous_baseline = guard.content_baselines.get(&id).cloned();
+        let generation = guard.content_generations.get(&id).copied().unwrap_or(0);
+        let mut had_start = false;
+        let mut start_actual = false;
+        let mut start_full: Option<Arc<Vec<u8>>> = None;
+        let mut reused = start_reused.remove(&id);
         if let Some(data) = start_data.remove(&id) {
-            actual_bytes = Some(data.len() as u64);
-            guard.records.push(md::Record::Content {
-                frame,
-                stage: ContentStage::Start,
-                resource,
-                data,
-            });
-        }
-        let reused = start_reused.remove(&id);
-        if let Some(baseline) = &reused {
-            guard
-                .records
-                .push(md::Record::ContentReuse(lampas_model::ContentReuse {
+            had_start = true;
+            let mut emitted = false;
+            if let (Some(baseline), Some(desc)) = (&previous_baseline, &desc)
+                && let Some(spans) = texture_content_spans(desc, &baseline.data, &data)
+            {
+                if spans.iter().all(|span| span.reused) {
+                    push_content_reuse(
+                        &mut guard.records,
+                        frame,
+                        ContentStage::Start,
+                        resource,
+                        baseline.source,
+                    );
+                    reused = Some(baseline.clone());
+                    start_full = Some(baseline.data.clone());
+                } else {
+                    emit_content_parts(
+                        &mut guard.records,
+                        frame,
+                        ContentStage::Start,
+                        resource,
+                        baseline.source,
+                        &spans,
+                        &data,
+                    )?;
+                    start_full = Some(Arc::new(data.clone()));
+                    start_actual = true;
+                }
+                emitted = true;
+            }
+            if !emitted {
+                let snapshot = Arc::new(data.clone());
+                guard.records.push(md::Record::Content {
                     frame,
                     stage: ContentStage::Start,
                     resource,
-                    source: baseline.source,
-                }));
+                    data,
+                });
+                start_full = Some(snapshot);
+                start_actual = true;
+            }
+        } else if let Some(baseline) = &reused {
+            had_start = true;
+            push_content_reuse(
+                &mut guard.records,
+                frame,
+                ContentStage::Start,
+                resource,
+                baseline.source,
+            );
+            start_full = Some(baseline.data.clone());
         }
         if let Some(data) = end.remove(&id) {
-            let bytes = data.len() as u64;
-            guard.records.push(md::Record::Content {
+            let bytes = u64::try_from(data.len())
+                .map_err(|_| "Direct3D 11 content length does not fit in u64".to_owned())?;
+            let mut emitted = false;
+            let mut reuses_start = false;
+            if let (Some(start_bytes), Some(desc)) = (start_full.as_ref(), &desc)
+                && let Some(spans) = texture_content_spans(desc, start_bytes, &data)
+            {
+                if spans.iter().all(|span| span.reused) {
+                    push_content_reuse(
+                        &mut guard.records,
+                        frame,
+                        ContentStage::End,
+                        resource,
+                        lampas_model::ContentSource::new(frame, ContentStage::Start),
+                    );
+                    reuses_start = true;
+                } else {
+                    emit_content_parts(
+                        &mut guard.records,
+                        frame,
+                        ContentStage::End,
+                        resource,
+                        lampas_model::ContentSource::new(frame, ContentStage::Start),
+                        &spans,
+                        &data,
+                    )?;
+                }
+                emitted = true;
+            }
+            if reuses_start {
+                if start_actual && let Some(start_bytes) = start_full {
+                    guard.content_baselines.insert(
+                        id,
+                        ContentBaseline {
+                            source: lampas_model::ContentSource::new(frame, ContentStage::Start),
+                            generation,
+                            bytes: u64::try_from(start_bytes.len()).unwrap_or(u64::MAX),
+                            data: start_bytes,
+                        },
+                    );
+                } else if let Some(baseline) = reused {
+                    guard.content_baselines.insert(
+                        id,
+                        ContentBaseline {
+                            source: baseline.source,
+                            generation,
+                            bytes: baseline.bytes,
+                            data: baseline.data,
+                        },
+                    );
+                }
+            } else {
+                let baseline_data = if emitted {
+                    Arc::new(data)
+                } else {
+                    let snapshot = Arc::new(data.clone());
+                    guard.records.push(md::Record::Content {
+                        frame,
+                        stage: ContentStage::End,
+                        resource,
+                        data,
+                    });
+                    snapshot
+                };
+                guard.content_baselines.insert(
+                    id,
+                    ContentBaseline {
+                        source: lampas_model::ContentSource::new(frame, ContentStage::End),
+                        generation,
+                        bytes,
+                        data: baseline_data,
+                    },
+                );
+            }
+        } else if had_start && !writes.contains(&id) {
+            push_content_reuse(
+                &mut guard.records,
                 frame,
-                stage: ContentStage::End,
+                ContentStage::End,
                 resource,
-                data,
-            });
-            guard.content_baselines.insert(
-                id,
-                ContentBaseline {
-                    source: lampas_model::ContentSource::new(frame, ContentStage::End),
-                    generation: guard.content_generations.get(&id).copied().unwrap_or(0),
-                    bytes,
-                },
+                lampas_model::ContentSource::new(frame, ContentStage::Start),
             );
-        } else if (had_actual || reused.is_some()) && !writes.contains(&id) {
-            guard
-                .records
-                .push(md::Record::ContentReuse(lampas_model::ContentReuse {
-                    frame,
-                    stage: ContentStage::End,
-                    resource,
-                    source: lampas_model::ContentSource::new(frame, ContentStage::Start),
-                }));
-            if let Some(bytes) = actual_bytes {
+            if start_actual && let Some(start_bytes) = start_full {
                 guard.content_baselines.insert(
                     id,
                     ContentBaseline {
                         source: lampas_model::ContentSource::new(frame, ContentStage::Start),
-                        generation: guard.content_generations.get(&id).copied().unwrap_or(0),
-                        bytes,
+                        generation,
+                        bytes: u64::try_from(start_bytes.len()).unwrap_or(u64::MAX),
+                        data: start_bytes,
                     },
                 );
             } else if let Some(baseline) = reused {
-                guard.content_baselines.insert(id, baseline);
+                guard.content_baselines.insert(
+                    id,
+                    ContentBaseline {
+                        source: baseline.source,
+                        generation,
+                        bytes: baseline.bytes,
+                        data: baseline.data,
+                    },
+                );
             }
         } else if writes.contains(&id) {
             guard.content_baselines.remove(&id);

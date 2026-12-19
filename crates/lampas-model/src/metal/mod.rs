@@ -239,7 +239,25 @@ pub enum Record {
         data_len: u64,
         keys: Vec<[u8; 16]>,
     },
+    ContentPart {
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        offset: u64,
+        total: u64,
+        data: Vec<u8>,
+    },
+    ContentPartBlocks {
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        offset: u64,
+        total: u64,
+        data_len: u64,
+        keys: Vec<[u8; 16]>,
+    },
     ContentReuse(crate::ContentReuse),
+    ContentPartReuse(crate::ContentPartReuse),
     ContentStats {
         frame: u32,
         stats: crate::ContentCaptureStats,
@@ -327,7 +345,10 @@ impl Record {
             Self::GpuTiming { .. } => ids::METAL_GPU_TIMING,
             Self::Content { .. } => ids::METAL_CONTENT,
             Self::ContentBlocks { .. } => ids::METAL_CONTENT_BLOCKS,
+            Self::ContentPart { .. } => ids::METAL_CONTENT_PART,
+            Self::ContentPartBlocks { .. } => ids::METAL_CONTENT_PART_BLOCKS,
             Self::ContentReuse(_) => ids::CONTENT_REUSE,
+            Self::ContentPartReuse(_) => ids::CONTENT_PART_REUSE,
             Self::ContentStats { .. } => ids::CONTENT_STATS,
             Self::Blocker(_) => ids::METAL_BLOCKER,
             Self::Warning(_) => ids::METAL_WARNING,
@@ -351,7 +372,10 @@ impl Record {
             Self::Commands { .. } | Self::IndirectCommands { .. } => {
                 lampas_format::Category::Command
             }
-            Self::Content { .. } | Self::ContentBlocks { .. } => lampas_format::Category::Texture,
+            Self::Content { .. }
+            | Self::ContentBlocks { .. }
+            | Self::ContentPart { .. }
+            | Self::ContentPartBlocks { .. } => lampas_format::Category::Texture,
             _ => lampas_format::Category::Metadata,
         }
     }
@@ -473,7 +497,41 @@ impl Record {
                 writer.u64(*data_len);
                 lampas_format::content::encode_keys(&mut writer, *data_len, keys)?;
             }
+            Self::ContentPart {
+                frame,
+                stage,
+                resource,
+                offset,
+                total,
+                data,
+            } => {
+                writer.u32(*frame);
+                stage.encode(&mut writer);
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+                writer.u64(*total);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
+            Self::ContentPartBlocks {
+                frame,
+                stage,
+                resource,
+                offset,
+                total,
+                data_len,
+                keys,
+            } => {
+                writer.u32(*frame);
+                stage.encode(&mut writer);
+                writer.u32(resource.raw());
+                writer.u64(*offset);
+                writer.u64(*total);
+                writer.u64(*data_len);
+                lampas_format::content::encode_keys(&mut writer, *data_len, keys)?;
+            }
             Self::ContentReuse(reuse) => reuse.encode(&mut writer),
+            Self::ContentPartReuse(reuse) => reuse.encode(&mut writer),
             Self::ContentStats { frame, stats } => {
                 writer.u32(*frame);
                 stats.encode(&mut writer);
@@ -685,8 +743,41 @@ impl Record {
                 data_len,
                 keys,
             }
+        } else if id == ids::METAL_CONTENT_PART {
+            let frame = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let offset = reader.u64()?;
+            let total = reader.u64()?;
+            Self::ContentPart {
+                frame,
+                stage,
+                resource,
+                offset,
+                total,
+                data: reader.bytes()?,
+            }
+        } else if id == ids::METAL_CONTENT_PART_BLOCKS {
+            let frame = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let offset = reader.u64()?;
+            let total = reader.u64()?;
+            let data_len = reader.u64()?;
+            let keys = lampas_format::content::decode_keys(&mut reader, data_len)?;
+            Self::ContentPartBlocks {
+                frame,
+                stage,
+                resource,
+                offset,
+                total,
+                data_len,
+                keys,
+            }
         } else if id == ids::CONTENT_REUSE {
             Self::ContentReuse(crate::ContentReuse::decode(&mut reader)?)
+        } else if id == ids::CONTENT_PART_REUSE {
+            Self::ContentPartReuse(crate::ContentPartReuse::decode(&mut reader)?)
         } else if id == ids::CONTENT_STATS {
             Self::ContentStats {
                 frame: reader.u32()?,

@@ -1,4 +1,5 @@
 use lampas_image::{ImageAspect, PixelFormat};
+use lampas_model::ContentRange;
 use lampas_model::metal as md;
 
 pub const TEXTURE_TYPE_1D: u32 = 0;
@@ -274,6 +275,18 @@ pub fn content_size(resource: &md::ResourceDesc) -> Result<u64, String> {
         md::ResourceKind::IntersectionFunctionTable(_) => Ok(0),
         md::ResourceKind::Heap(_) => Ok(0),
     }
+}
+
+pub fn content_ranges(kind: &md::ResourceKind) -> Option<Vec<ContentRange>> {
+    let md::ResourceKind::Texture(desc) = kind else {
+        return None;
+    };
+    let slices = texture_layout(desc).ok()?;
+    let ranges: Vec<ContentRange> = slices
+        .iter()
+        .map(|slice| ContentRange::new(slice.offset, slice.len))
+        .collect();
+    (ranges.len() > 1).then_some(ranges)
 }
 
 pub fn expected_dimensions(desc: &md::TextureDesc) -> [u32; 3] {

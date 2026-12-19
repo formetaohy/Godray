@@ -1084,6 +1084,146 @@ fn direct3d11_capture_file_validates_tile_pool_resizes() {
 }
 
 #[test]
+fn direct3d11_capture_file_resolves_subresource_fragments_and_saves_storage() {
+    let scratch = Scratch::new("subresource-fragments");
+    let baseline = vec![7u8; 160];
+    let changed_start = vec![9u8; 96];
+    let changed_end = vec![8u8; 96];
+    let resource = id(2);
+    let prepare = |fragmented: bool| {
+        let mut records = records();
+        records.retain(|record| {
+            !matches!(
+                record,
+                md::Record::Content {
+                    frame: 2,
+                    stage: ContentStage::Start | ContentStage::End,
+                    resource: candidate,
+                    ..
+                } if *candidate == resource
+            )
+        });
+        records.push(md::Record::FrameBegin(1));
+        records.push(md::Record::FrameEnd(1));
+        records.push(md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource,
+            data: baseline.clone(),
+        });
+        if fragmented {
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 2,
+                    stage: ContentStage::Start,
+                    resource,
+                    offset: 0,
+                    len: 64,
+                    total: 160,
+                    source: lampas_model::ContentSource::new(1, ContentStage::Start),
+                },
+            ));
+            records.push(md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource,
+                offset: 64,
+                total: 160,
+                data: changed_start.clone(),
+            });
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 2,
+                    stage: ContentStage::End,
+                    resource,
+                    offset: 0,
+                    len: 64,
+                    total: 160,
+                    source: lampas_model::ContentSource::new(2, ContentStage::Start),
+                },
+            ));
+            records.push(md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                offset: 64,
+                total: 160,
+                data: changed_end.clone(),
+            });
+        } else {
+            let mut start = baseline[..64].to_vec();
+            start.extend_from_slice(&changed_start);
+            let mut end = baseline[..64].to_vec();
+            end.extend_from_slice(&changed_end);
+            records.push(md::Record::Content {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource,
+                data: start,
+            });
+            records.push(md::Record::Content {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                data: end,
+            });
+        }
+        records
+    };
+    let fragment_path = scratch.file("subresource-fragments");
+    let fragment_written = d3d11::write(&fragment_path, &prepare(true)).unwrap();
+    let capture = Capture::load(&fragment_path, Verification::Complete).unwrap();
+    let start = capture.content(2, resource, ContentStage::Start).unwrap();
+    assert_eq!(&start[..64], &baseline[..64]);
+    assert_eq!(&start[64..], changed_start.as_slice());
+    let end = capture.content(2, resource, ContentStage::End).unwrap();
+    assert_eq!(&end[..64], &baseline[..64]);
+    assert_eq!(&end[64..], changed_end.as_slice());
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, resource, ContentStage::Start))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, resource, ContentStage::End))
+    );
+    let ranges = d3d11::content_ranges(&capture.resource(resource).unwrap().resource).unwrap();
+    assert_eq!(ranges.len(), 4);
+    assert_eq!(ranges.iter().map(|range| range.len).sum::<u64>(), 160);
+    let whole_path = scratch.file("whole-fragments");
+    let whole_written = d3d11::write(&whole_path, &prepare(false)).unwrap();
+    assert!(
+        fragment_written.stats.stored_bytes < whole_written.stats.stored_bytes,
+        "fragmented {} bytes, whole {} bytes",
+        fragment_written.stats.stored_bytes,
+        whole_written.stats.stored_bytes
+    );
+    let mut missing = prepare(true);
+    missing.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource: candidate,
+                ..
+            } if *candidate == resource
+        )
+    });
+    let missing_path = scratch.file("missing-fragment");
+    d3d11::write(&missing_path, &missing).unwrap();
+    let error = Capture::load(&missing_path, Verification::Complete).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content fragment reuse source is missing"),
+        "{error}"
+    );
+}
+
+#[test]
 fn direct3d11_capture_file_resolves_cross_frame_content_reuse_chains() {
     let scratch = Scratch::new("cross-frame-reuse");
     let mut records = records();

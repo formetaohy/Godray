@@ -809,6 +809,34 @@ fn direct3d11_content_records_round_trip() {
         resource: id(4),
         source: lampas_model::ContentSource::new(2, ContentStage::Start),
     }));
+    round_trip(md::Record::ContentPart {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(4),
+        offset: 8,
+        total: 40,
+        data: vec![5; 8],
+    });
+    round_trip(md::Record::ContentPartBlocks {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(4),
+        offset: 8,
+        total: 130,
+        data_len: 65 << 10,
+        keys: vec![[7; 16], [8; 16]],
+    });
+    round_trip(md::Record::ContentPartReuse(
+        lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: id(4),
+            offset: 0,
+            len: 8,
+            total: 40,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
+        },
+    ));
     round_trip(md::Record::ContentStats {
         frame: 2,
         stats: lampas_model::ContentCaptureStats {

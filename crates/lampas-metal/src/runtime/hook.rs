@@ -3,7 +3,6 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 use block2::{DynBlock, RcBlock};
-use lampas_model::ContentStage;
 use lampas_model::metal as md;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, ProtocolObject, Sel};
@@ -4125,19 +4124,19 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                         }
                         capturer.record(md::Record::Commands {
                             frame,
-                            commands: active.commands,
+                            commands: std::mem::take(&mut active.commands),
                         });
-                        for timing in active.gpu_timings {
+                        for timing in std::mem::take(&mut active.gpu_timings) {
                             capturer.record(md::Record::GpuTiming { frame, timing });
                         }
                         if active.command_stacks.iter().any(|stack| *stack != 0) {
                             capturer.record(md::Record::EventStacks {
                                 frame,
                                 first: 1,
-                                stacks: active.command_stacks,
+                                stacks: std::mem::take(&mut active.command_stacks),
                             });
                         }
-                        for (buffer, slots) in active.indirect_commands {
+                        for (buffer, slots) in std::mem::take(&mut active.indirect_commands) {
                             capturer.record(md::Record::IndirectCommands {
                                 frame,
                                 buffer,

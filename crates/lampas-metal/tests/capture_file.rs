@@ -3247,6 +3247,157 @@ fn metal_capture_validates_texture_copy_commands_and_residency_lifecycle() {
 }
 
 #[test]
+fn metal_capture_file_resolves_subresource_fragments_and_saves_storage() {
+    let dir = TempDir::new("subresource-fragments");
+    let texture = md::TextureDesc {
+        width: 16,
+        height: 16,
+        mipmap_level_count: 2,
+        ..texture_desc()
+    };
+    let size = layout::content_size(&md::ResourceDesc {
+        name: "partial".to_owned(),
+        kind: md::ResourceKind::Texture(texture),
+    })
+    .unwrap() as usize;
+    let first_mip = 1024usize;
+    let tail = size - first_mip;
+    let baseline = vec![7u8; size];
+    let changed_start = vec![9u8; tail];
+    let changed_end = vec![8u8; tail];
+    let resource = id(30);
+    let prepare = |fragmented: bool| {
+        let mut records = records();
+        records.push(md::Record::Resource {
+            id: resource,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "partial".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        });
+        records.push(md::Record::FrameBegin(2));
+        records.push(md::Record::FrameEnd(2));
+        records.push(md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource,
+            data: baseline.clone(),
+        });
+        if fragmented {
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 2,
+                    stage: ContentStage::Start,
+                    resource,
+                    offset: 0,
+                    len: first_mip as u64,
+                    total: size as u64,
+                    source: lampas_model::ContentSource::new(1, ContentStage::Start),
+                },
+            ));
+            records.push(md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource,
+                offset: first_mip as u64,
+                total: size as u64,
+                data: changed_start.clone(),
+            });
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 2,
+                    stage: ContentStage::End,
+                    resource,
+                    offset: 0,
+                    len: first_mip as u64,
+                    total: size as u64,
+                    source: lampas_model::ContentSource::new(2, ContentStage::Start),
+                },
+            ));
+            records.push(md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                offset: first_mip as u64,
+                total: size as u64,
+                data: changed_end.clone(),
+            });
+        } else {
+            let mut start = baseline[..first_mip].to_vec();
+            start.extend_from_slice(&changed_start);
+            let mut end = baseline[..first_mip].to_vec();
+            end.extend_from_slice(&changed_end);
+            records.push(md::Record::Content {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource,
+                data: start,
+            });
+            records.push(md::Record::Content {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                data: end,
+            });
+        }
+        records
+    };
+    let fragment_path = dir.path().join("subresource-fragments.lcap");
+    let fragment_written = file::write(&fragment_path, &prepare(true)).unwrap();
+    let capture = Capture::load(&fragment_path, Verification::Complete).unwrap();
+    let start = capture.content(2, resource, ContentStage::Start).unwrap();
+    assert_eq!(&start[..first_mip], &baseline[..first_mip]);
+    assert_eq!(&start[first_mip..], changed_start.as_slice());
+    let end = capture.content(2, resource, ContentStage::End).unwrap();
+    assert_eq!(&end[..first_mip], &baseline[..first_mip]);
+    assert_eq!(&end[first_mip..], changed_end.as_slice());
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, resource, ContentStage::Start))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, resource, ContentStage::End))
+    );
+    let ranges = layout::content_ranges(&md::ResourceKind::Texture(texture)).unwrap();
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges[0].len as usize, first_mip);
+    assert_eq!(ranges[1].len as usize, tail);
+    let whole_path = dir.path().join("whole-fragments.lcap");
+    let whole_written = file::write(&whole_path, &prepare(false)).unwrap();
+    assert!(
+        fragment_written.stats.stored_bytes < whole_written.stats.stored_bytes,
+        "fragmented {} bytes, whole {} bytes",
+        fragment_written.stats.stored_bytes,
+        whole_written.stats.stored_bytes
+    );
+    let mut missing = prepare(true);
+    missing.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource: candidate,
+                ..
+            } if *candidate == resource
+        )
+    });
+    let missing_path = dir.path().join("missing-fragment.lcap");
+    file::write(&missing_path, &missing).unwrap();
+    let error = Capture::load(&missing_path, Verification::Complete).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content fragment reuse source is missing"),
+        "{error}"
+    );
+}
+
+#[test]
 fn metal_capture_file_resolves_cross_frame_content_reuse_chains() {
     let dir = TempDir::new("cross-frame-reuse");
     let mut records = records();

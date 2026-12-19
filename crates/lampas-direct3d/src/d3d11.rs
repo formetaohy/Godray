@@ -7,6 +7,7 @@ use lampas_format::{
 };
 use lampas_image::{ImageAspect, PixelFormat};
 use lampas_model::ContentCaptureStats;
+use lampas_model::ContentRange;
 use lampas_model::ContentStage;
 use lampas_model::annotation::Annotations;
 use lampas_model::direct3d::{Present, SwapchainDesc};
@@ -55,6 +56,7 @@ pub struct Capture {
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
     pub content_reuses: lampas_model::ContentReuseMap,
+    pub content_part_reuses: lampas_model::ContentPartReuseMap,
     pub content_stats: BTreeMap<u32, ContentCaptureStats>,
     pub shader_overrides: BTreeSet<ObjectId>,
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
@@ -107,6 +109,7 @@ impl Capture {
             contents: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
             content_reuses: lampas_model::ContentReuseMap::new(),
+            content_part_reuses: BTreeMap::new(),
             content_stats: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
             event_edits: BTreeMap::new(),
@@ -135,8 +138,22 @@ impl Capture {
             data_len: u64,
             keys: Vec<[u8; 16]>,
         }
+        struct PendingPartBlock {
+            frame: u32,
+            stage: ContentStage,
+            resource: ObjectId,
+            offset: u64,
+            total: u64,
+            data_len: u64,
+            keys: Vec<[u8; 16]>,
+        }
         let mut environment = None;
         let mut pending_blocks: Vec<PendingBlock> = Vec::new();
+        let mut pending_part_blocks: Vec<PendingPartBlock> = Vec::new();
+        let mut pending_parts: BTreeMap<
+            (u32, ObjectId, ContentStage),
+            Vec<lampas_model::ContentFragment>,
+        > = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             capture.chunks += 1;
             if chunk.id == lampas_format::ids::ANNOTATION {
@@ -394,6 +411,50 @@ impl Capture {
                         keys,
                     });
                 }
+                md::Record::ContentPart {
+                    frame,
+                    stage,
+                    resource,
+                    offset,
+                    total,
+                    data,
+                } => {
+                    if !capture.resources.contains_key(&resource) {
+                        return Err(Error::MissingObject {
+                            kind: "resource",
+                            id: resource.raw(),
+                        });
+                    }
+                    pending_parts
+                        .entry((frame, resource, stage))
+                        .or_default()
+                        .push(lampas_model::ContentFragment::data(offset, total, data));
+                }
+                md::Record::ContentPartBlocks {
+                    frame,
+                    stage,
+                    resource,
+                    offset,
+                    total,
+                    data_len,
+                    keys,
+                } => {
+                    if !capture.resources.contains_key(&resource) {
+                        return Err(Error::MissingObject {
+                            kind: "resource",
+                            id: resource.raw(),
+                        });
+                    }
+                    pending_part_blocks.push(PendingPartBlock {
+                        frame,
+                        stage,
+                        resource,
+                        offset,
+                        total,
+                        data_len,
+                        keys,
+                    });
+                }
                 md::Record::ContentReuse(reuse) => {
                     if !capture.resources.contains_key(&reuse.resource) {
                         return Err(Error::MissingObject {
@@ -419,6 +480,18 @@ impl Capture {
                             .content_reuses_start
                             .insert((reuse.frame, reuse.resource));
                     }
+                }
+                md::Record::ContentPartReuse(reuse) => {
+                    if !capture.resources.contains_key(&reuse.resource) {
+                        return Err(Error::MissingObject {
+                            kind: "resource",
+                            id: reuse.resource.raw(),
+                        });
+                    }
+                    pending_parts
+                        .entry((reuse.frame, reuse.resource, reuse.stage))
+                        .or_default()
+                        .push(lampas_model::ContentFragment::reuse(reuse));
                 }
                 md::Record::ContentStats { frame, stats } => {
                     if !stats.is_consistent() {
@@ -484,6 +557,28 @@ impl Capture {
                 });
             }
         }
+        for PendingPartBlock {
+            frame,
+            stage,
+            resource,
+            offset,
+            total,
+            data_len,
+            keys,
+        } in pending_part_blocks
+        {
+            let data = lampas_format::content::resolve_dedup_content(&mut reader, data_len, &keys)?;
+            pending_parts
+                .entry((frame, resource, stage))
+                .or_default()
+                .push(lampas_model::ContentFragment::data(offset, total, data));
+        }
+        capture.content_part_reuses = lampas_model::resolve_content_fragments(
+            pending_parts,
+            &mut capture.contents,
+            &capture.content_reuses,
+        )
+        .map_err(|error| Error::Windows(format!("Direct3D 11 {error}")))?;
         for (&(frame, resource, stage), &source) in &capture.content_reuses {
             if let Err(message) = lampas_model::validate_content_reuse(
                 &capture.contents,
@@ -897,14 +992,38 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
             contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
             continue;
         }
-        if let md::Record::ContentBlocks { .. } = record {
+        if let md::Record::ContentPart {
+            frame,
+            stage,
+            resource,
+            offset,
+            total,
+            data,
+        } = record
+        {
+            let keys =
+                lampas_format::content::push_dedup_content(&mut contents, record.category(), data)?;
+            let blocks = md::Record::ContentPartBlocks {
+                frame: *frame,
+                stage: *stage,
+                resource: *resource,
+                offset: *offset,
+                total: *total,
+                data_len: data.len() as u64,
+                keys,
+            };
+            let payload = blocks.encode()?;
+            contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
+            continue;
+        }
+        if let md::Record::ContentBlocks { .. } | md::Record::ContentPartBlocks { .. } = record {
             return Err(Error::Windows(
                 "Direct3D 11 content blocks are generated from content records".to_owned(),
             ));
         }
         let payload = record.encode()?;
         let spool = match record {
-            md::Record::ContentReuse(_) => &mut contents,
+            md::Record::ContentReuse(_) | md::Record::ContentPartReuse(_) => &mut contents,
             md::Record::Commands { .. } | md::Record::Present { .. } => &mut recordings,
             md::Record::FrameBegin(_)
             | md::Record::FrameEnd(_)
@@ -1557,6 +1676,37 @@ pub fn canonical_size(resource: &md::ResourceDesc) -> Result<u64, String> {
             Ok(slices.last().map_or(0, |slice| slice.offset + slice.len))
         }
     }
+}
+
+pub fn content_ranges(desc: &md::ResourceDesc) -> Option<Vec<ContentRange>> {
+    if matches!(desc.kind, md::ResourceKind::Buffer(_)) {
+        return None;
+    }
+    if let md::ResourceKind::Texture2D(texture) = &desc.kind
+        && texture.sample_count > 1
+    {
+        let layout = crate::layout::msaa_layout11(texture).ok()?;
+        let ranges: Vec<ContentRange> = layout
+            .slices
+            .iter()
+            .map(|slice| ContentRange::new(slice.offset, slice.padded_len))
+            .collect();
+        return (ranges.len() > 1).then_some(ranges);
+    }
+    if let Ok(Some(layout)) = planar_layout(&desc.kind) {
+        let ranges: Vec<ContentRange> = layout
+            .slices
+            .iter()
+            .map(|slice| ContentRange::new(slice.offset, slice.len))
+            .collect();
+        return (ranges.len() > 1).then_some(ranges);
+    }
+    let slices = resource_layout(&desc.kind).ok()?;
+    let ranges: Vec<ContentRange> = slices
+        .iter()
+        .map(|slice| ContentRange::new(slice.offset, slice.len))
+        .collect();
+    (ranges.len() > 1).then_some(ranges)
 }
 
 pub fn resource_slices<'a>(

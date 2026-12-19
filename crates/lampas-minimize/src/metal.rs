@@ -291,8 +291,23 @@ impl Plan for MetalPlan {
                     stage,
                     resource,
                     ..
+                }
+                | md::Record::ContentPart {
+                    frame,
+                    stage,
+                    resource,
+                    ..
+                }
+                | md::Record::ContentPartBlocks {
+                    frame,
+                    stage,
+                    resource,
+                    ..
                 } => kept_content.contains(&(*frame, *resource, *stage)),
                 md::Record::ContentReuse(reuse) => {
+                    kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
+                }
+                md::Record::ContentPartReuse(reuse) => {
                     kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
                 md::Record::ContentStats { frame, .. } => *frame == self.frame,

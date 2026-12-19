@@ -6,7 +6,7 @@ use lampas_format::{
     Category, ChunkId, ChunkSpool, OwnedSection, RawFile, SectionKind, SpoolTarget, ids,
     write_owned_limited,
 };
-use lampas_model::{ContentReuse, ContentSource, ContentStage};
+use lampas_model::{ContentPartReuse, ContentReuse, ContentSource, ContentStage};
 
 use crate::oracle::Error;
 use crate::transform::Rewrite;
@@ -118,18 +118,32 @@ where
 }
 
 fn content_block_keys(id: ChunkId, payload: &[u8]) -> Result<Vec<[u8; 16]>, Error> {
-    if !matches!(
+    let mut reader = lampas_core::binary::Reader::new(payload);
+    if matches!(
         id,
         ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS | ids::METAL_CONTENT_BLOCKS
     ) {
-        return Ok(Vec::new());
+        reader.u32()?;
+        reader.u8()?;
+        reader.u32()?;
+        let data_len = reader.u64()?;
+        return Ok(lampas_format::content::decode_keys(&mut reader, data_len)?);
     }
-    let mut reader = lampas_core::binary::Reader::new(payload);
-    reader.u32()?;
-    reader.u8()?;
-    reader.u32()?;
-    let data_len = reader.u64()?;
-    Ok(lampas_format::content::decode_keys(&mut reader, data_len)?)
+    if matches!(
+        id,
+        ids::D3D_CONTENT_PART_BLOCKS
+            | ids::D3D11_CONTENT_PART_BLOCKS
+            | ids::METAL_CONTENT_PART_BLOCKS
+    ) {
+        reader.u32()?;
+        reader.u8()?;
+        reader.u32()?;
+        reader.u64()?;
+        reader.u64()?;
+        let data_len = reader.u64()?;
+        return Ok(lampas_format::content::decode_keys(&mut reader, data_len)?);
+    }
+    Ok(Vec::new())
 }
 
 pub(super) fn kept_content_keys(
@@ -138,7 +152,7 @@ pub(super) fn kept_content_keys(
     live: Option<&BTreeSet<ObjectId>>,
 ) -> Result<BTreeSet<(u32, ObjectId, ContentStage)>, Error> {
     let mut kept = BTreeSet::new();
-    let mut reuses: BTreeMap<(u32, ObjectId, ContentStage), ContentSource> = BTreeMap::new();
+    let mut reuses: BTreeMap<(u32, ObjectId, ContentStage), Vec<ContentSource>> = BTreeMap::new();
     let Some(section) = source.directory.find(SectionKind::Contents) else {
         return Ok(kept);
     };
@@ -157,13 +171,26 @@ pub(super) fn kept_content_keys(
         let (payload, consumed) = source.assembled_payload(&chunks, index)?;
         if chunk.id == ids::CONTENT_REUSE {
             let reuse = ContentReuse::decode(&mut lampas_core::binary::Reader::new(&payload))?;
+            let key = (reuse.frame, reuse.resource, reuse.stage);
             if reuse.frame == frame && live.is_none_or(|live| live.contains(&reuse.resource)) {
-                kept.insert((reuse.frame, reuse.resource, reuse.stage));
+                kept.insert(key);
             }
-            reuses.insert((reuse.frame, reuse.resource, reuse.stage), reuse.source);
+            reuses.entry(key).or_default().push(reuse.source);
+        } else if chunk.id == ids::CONTENT_PART_REUSE {
+            let reuse = ContentPartReuse::decode(&mut lampas_core::binary::Reader::new(&payload))?;
+            let key = (reuse.frame, reuse.resource, reuse.stage);
+            if reuse.frame == frame && live.is_none_or(|live| live.contains(&reuse.resource)) {
+                kept.insert(key);
+            }
+            reuses.entry(key).or_default().push(reuse.source);
         } else if matches!(
             chunk.id,
-            ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS | ids::METAL_CONTENT_BLOCKS
+            ids::D3D_CONTENT_BLOCKS
+                | ids::D3D11_CONTENT_BLOCKS
+                | ids::METAL_CONTENT_BLOCKS
+                | ids::D3D_CONTENT_PART_BLOCKS
+                | ids::D3D11_CONTENT_PART_BLOCKS
+                | ids::METAL_CONTENT_PART_BLOCKS
         ) {
             let mut reader = lampas_core::binary::Reader::new(&payload);
             let candidate = reader.u32()?;
@@ -177,10 +204,12 @@ pub(super) fn kept_content_keys(
     }
     let mut pending: Vec<(u32, ObjectId, ContentStage)> = kept.iter().copied().collect();
     while let Some(key) = pending.pop() {
-        if let Some(source) = reuses.get(&key) {
-            let next = (source.frame, key.1, source.stage);
-            if kept.insert(next) {
-                pending.push(next);
+        if let Some(sources) = reuses.get(&key) {
+            for source in sources {
+                let next = (source.frame, key.1, source.stage);
+                if kept.insert(next) {
+                    pending.push(next);
+                }
             }
         }
     }

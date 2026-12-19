@@ -3161,6 +3161,217 @@ fn direct3d12_capture_file_reuses_start_content_and_reports_stats() {
 }
 
 #[test]
+fn direct3d12_capture_file_resolves_subresource_fragments_and_saves_storage() {
+    let scratch = Scratch::new("subresource-fragments");
+    let pattern = |len: usize, seed: u32| -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect()
+    };
+    let baseline = pattern(4096, 1);
+    let changed_start = pattern(3072, 2);
+    let changed_end = pattern(3072, 3);
+    let resource = id(30);
+    let prepare = |fragmented: bool| {
+        let mut records = sample_records();
+        records.push(md::Record::Resource {
+            id: resource,
+            created: 1,
+            resource: buffer_resource("partial", 4096, md::HeapType::Default),
+        });
+        records.push(md::Record::FrameBegin(2));
+        records.push(md::Record::Submission {
+            frame: 2,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands: Vec::new(),
+            },
+        });
+        records.push(md::Record::FrameEnd(2));
+        records.push(md::Record::FrameBegin(3));
+        records.push(md::Record::Submission {
+            frame: 3,
+            submission: md::Submission::Execute {
+                queue: id(20),
+                commands: Vec::new(),
+            },
+        });
+        records.push(md::Record::FrameEnd(3));
+        records.push(md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource,
+            data: baseline.clone(),
+        });
+        if fragmented {
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 2,
+                    stage: ContentStage::Start,
+                    resource,
+                    offset: 0,
+                    len: 1024,
+                    total: 4096,
+                    source: lampas_model::ContentSource::new(1, ContentStage::Start),
+                },
+            ));
+            records.push(md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource,
+                offset: 1024,
+                total: 4096,
+                data: changed_start.clone(),
+            });
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 2,
+                    stage: ContentStage::End,
+                    resource,
+                    offset: 0,
+                    len: 1024,
+                    total: 4096,
+                    source: lampas_model::ContentSource::new(2, ContentStage::Start),
+                },
+            ));
+            records.push(md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                offset: 1024,
+                total: 4096,
+                data: changed_end.clone(),
+            });
+            records.push(md::Record::ContentPartReuse(
+                lampas_model::ContentPartReuse {
+                    frame: 3,
+                    stage: ContentStage::Start,
+                    resource,
+                    offset: 0,
+                    len: 4096,
+                    total: 4096,
+                    source: lampas_model::ContentSource::new(2, ContentStage::End),
+                },
+            ));
+        } else {
+            let mut start = baseline[..1024].to_vec();
+            start.extend_from_slice(&changed_start);
+            let mut end = baseline[..1024].to_vec();
+            end.extend_from_slice(&changed_end);
+            records.push(md::Record::Content {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource,
+                data: start,
+            });
+            records.push(md::Record::Content {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                data: end.clone(),
+            });
+            records.push(md::Record::Content {
+                frame: 3,
+                stage: ContentStage::Start,
+                resource,
+                data: end,
+            });
+        }
+        records
+    };
+    let with_environment = |mut records: Vec<md::Record>| {
+        let mut prepared = vec![md::Record::CaptureEnvironment(
+            lampas_core::CaptureEnvironment::current(),
+        )];
+        prepared.append(&mut records);
+        prepared
+    };
+    let fragment_path = scratch.file("subresource-fragments");
+    let fragment_written = write(&fragment_path, &with_environment(prepare(true))).unwrap();
+    let capture = Capture::load(&fragment_path, Verification::Complete).unwrap();
+    let start = capture.content(2, resource, ContentStage::Start).unwrap();
+    assert_eq!(&start[..1024], &baseline[..1024]);
+    assert_eq!(&start[1024..], changed_start.as_slice());
+    let end = capture.content(2, resource, ContentStage::End).unwrap();
+    assert_eq!(&end[..1024], &baseline[..1024]);
+    assert_eq!(&end[1024..], changed_end.as_slice());
+    assert_eq!(
+        capture.content(3, resource, ContentStage::Start).unwrap(),
+        end
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, resource, ContentStage::Start))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, resource, ContentStage::End))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(3, resource, ContentStage::Start))
+    );
+
+    let whole_path = scratch.file("whole-fragments");
+    let whole_written = write(&whole_path, &with_environment(prepare(false))).unwrap();
+    assert!(
+        fragment_written.stats.stored_bytes < whole_written.stats.stored_bytes,
+        "fragmented {} bytes, whole {} bytes",
+        fragment_written.stats.stored_bytes,
+        whole_written.stats.stored_bytes
+    );
+
+    let mut missing = prepare(true);
+    missing.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource: candidate,
+                ..
+            } if *candidate == resource
+        )
+    });
+    let error = load_records(&scratch.dir, "missing-fragment", &missing).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content fragment reuse source is missing"),
+        "{error}"
+    );
+
+    let mut gap = prepare(true);
+    gap.retain(|record| {
+        !matches!(
+            record,
+            md::Record::ContentPart {
+                frame: 2,
+                stage: ContentStage::Start,
+                resource: candidate,
+                ..
+            } if *candidate == resource
+        )
+    });
+    let error = load_records(&scratch.dir, "gap-fragment", &gap).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content fragments do not cover the content contiguously"),
+        "{error}"
+    );
+}
+
+#[test]
 fn direct3d12_capture_file_resolves_cross_frame_content_reuse_chains() {
     let scratch = Scratch::new("cross-frame-reuse");
     let mut records = sample_records();

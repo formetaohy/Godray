@@ -822,3 +822,390 @@ fn direct3d12_minimize_keeps_cross_frame_content_reuse_sources() {
         Some(&[3u8; 32][..])
     );
 }
+
+#[test]
+fn direct3d11_minimize_keeps_subresource_fragment_reuse_sources() {
+    let dir = TempDir::new("d3d11-fragments");
+    let input = dir.path().join("input.lcap");
+    let source = id(1);
+    let second = id(2);
+    let records = vec![
+        d3d11_model::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        d3d11_model::Record::Device(d3d11_model::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        d3d11_model::Record::Resource {
+            id: source,
+            resource: d3d11_buffer(32),
+        },
+        d3d11_model::Record::Resource {
+            id: second,
+            resource: d3d11_buffer(32),
+        },
+        d3d11_model::Record::FrameBegin(1),
+        d3d11_model::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        d3d11_model::Record::FrameEnd(1),
+        d3d11_model::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: source,
+            data: vec![1; 32],
+        },
+        d3d11_model::Record::FrameBegin(2),
+        d3d11_model::Record::Commands {
+            frame: 2,
+            commands: vec![d3d11_model::Command::CopyResource {
+                destination: second,
+                source,
+            }],
+        },
+        d3d11_model::Record::FrameEnd(2),
+        d3d11_model::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            offset: 0,
+            len: 16,
+            total: 32,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
+        }),
+        d3d11_model::Record::ContentPart {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            offset: 16,
+            total: 32,
+            data: vec![2; 16],
+        },
+        d3d11_model::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            offset: 0,
+            len: 16,
+            total: 32,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
+        }),
+        d3d11_model::Record::ContentPart {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            offset: 16,
+            total: 32,
+            data: vec![3; 16],
+        },
+        d3d11_model::Record::Content {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: second,
+            data: vec![4; 32],
+        },
+    ];
+    d3d11::write(&input, &records).unwrap();
+    let plan = load_plan(&input, Some(2)).unwrap();
+    let output = dir.path().join("minimal.lcap");
+    lampas_minimize::rewrite(
+        &input,
+        &output,
+        plan.as_ref(),
+        &Selection {
+            roots: BTreeSet::from([0]),
+            actions: BTreeSet::from([(0, 0)]),
+        },
+        true,
+        None,
+    )
+    .unwrap();
+    let capture = d3d11::Capture::load(&output, Verification::Complete).expect("minimized capture");
+    assert_eq!(capture.frames.keys().copied().collect::<Vec<_>>(), vec![2]);
+    let mut expected = vec![1u8; 16];
+    expected.extend_from_slice(&[3u8; 16]);
+    assert_eq!(
+        capture.content(2, source, ContentStage::End),
+        Some(expected.as_slice())
+    );
+    assert!(
+        capture
+            .contents
+            .contains_key(&(1, source, ContentStage::Start))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, source, ContentStage::End))
+    );
+    assert_eq!(
+        capture.content(2, second, ContentStage::End),
+        Some(&[4u8; 32][..])
+    );
+}
+
+#[test]
+fn metal_minimize_keeps_subresource_fragment_reuse_sources() {
+    let dir = TempDir::new("metal-fragments");
+    let input = dir.path().join("input.lcap");
+    let source = id(1);
+    let second = id(2);
+    let records = vec![
+        metal::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        metal::Record::Device(metal::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 1,
+        }),
+        metal::Record::Resource {
+            id: source,
+            created: 1,
+            resource: metal_buffer("source", 8),
+        },
+        metal::Record::Resource {
+            id: second,
+            created: 1,
+            resource: metal_buffer("second", 8),
+        },
+        metal::Record::FrameBegin(1),
+        metal::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        metal::Record::FrameEnd(1),
+        metal::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: source,
+            data: vec![1; 8],
+        },
+        metal::Record::FrameBegin(2),
+        metal::Record::Commands {
+            frame: 2,
+            commands: vec![metal::Command::CopyBufferToBuffer {
+                source,
+                source_offset: 0,
+                destination: second,
+                destination_offset: 0,
+                size: 8,
+            }],
+        },
+        metal::Record::FrameEnd(2),
+        metal::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            offset: 0,
+            len: 4,
+            total: 8,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
+        }),
+        metal::Record::ContentPart {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            offset: 4,
+            total: 8,
+            data: vec![2; 4],
+        },
+        metal::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            offset: 0,
+            len: 4,
+            total: 8,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
+        }),
+        metal::Record::ContentPart {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            offset: 4,
+            total: 8,
+            data: vec![3; 4],
+        },
+        metal::Record::Content {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: second,
+            data: vec![4; 8],
+        },
+    ];
+    metal_file::write(&input, &records).unwrap();
+    let plan = load_plan(&input, Some(2)).unwrap();
+    let output = dir.path().join("minimal.lcap");
+    lampas_minimize::rewrite(
+        &input,
+        &output,
+        plan.as_ref(),
+        &Selection {
+            roots: BTreeSet::from([0]),
+            actions: BTreeSet::from([(0, 0)]),
+        },
+        true,
+        None,
+    )
+    .unwrap();
+    let capture =
+        metal_file::Capture::load(&output, Verification::Complete).expect("minimized capture");
+    assert_eq!(capture.frames.keys().copied().collect::<Vec<_>>(), vec![2]);
+    let mut expected = vec![1u8; 4];
+    expected.extend_from_slice(&[3u8; 4]);
+    assert_eq!(
+        capture.content(2, source, ContentStage::End),
+        Some(expected.as_slice())
+    );
+    assert!(
+        capture
+            .contents
+            .contains_key(&(1, source, ContentStage::Start))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, source, ContentStage::End))
+    );
+    assert_eq!(
+        capture.content(2, second, ContentStage::End),
+        Some(&[4u8; 8][..])
+    );
+}
+
+#[test]
+fn direct3d12_minimize_keeps_subresource_fragment_reuse_sources() {
+    let dir = TempDir::new("d3d12-fragments");
+    let input = dir.path().join("input.lcap");
+    let source = id(1);
+    let second = id(2);
+    let queue = id(10);
+    let records = vec![
+        d3d12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        d3d12::Record::Device(d3d12::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+        }),
+        d3d12::Record::Resource {
+            id: source,
+            created: 1,
+            resource: d3d12_buffer("source", 32),
+        },
+        d3d12::Record::Resource {
+            id: second,
+            created: 1,
+            resource: d3d12_buffer("second", 32),
+        },
+        d3d12::Record::Queue {
+            id: queue,
+            queue: d3d12::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        d3d12::Record::FrameBegin(1),
+        d3d12::Record::Submission {
+            frame: 1,
+            submission: d3d12::Submission::Execute {
+                queue,
+                commands: Vec::new(),
+            },
+        },
+        d3d12::Record::FrameEnd(1),
+        d3d12::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: source,
+            data: vec![1; 32],
+        },
+        d3d12::Record::FrameBegin(2),
+        d3d12::Record::Submission {
+            frame: 2,
+            submission: d3d12::Submission::Execute {
+                queue,
+                commands: vec![copy12(second, source)],
+            },
+        },
+        d3d12::Record::FrameEnd(2),
+        d3d12::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            offset: 0,
+            len: 16,
+            total: 32,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
+        }),
+        d3d12::Record::ContentPart {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            offset: 16,
+            total: 32,
+            data: vec![2; 16],
+        },
+        d3d12::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            offset: 0,
+            len: 16,
+            total: 32,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
+        }),
+        d3d12::Record::ContentPart {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            offset: 16,
+            total: 32,
+            data: vec![3; 16],
+        },
+        d3d12::Record::Content {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: second,
+            data: vec![4; 32],
+        },
+    ];
+    direct3d_file::write(&input, &records).unwrap();
+    let plan = load_plan(&input, Some(2)).unwrap();
+    let output = dir.path().join("minimal.lcap");
+    lampas_minimize::rewrite(
+        &input,
+        &output,
+        plan.as_ref(),
+        &Selection {
+            roots: BTreeSet::from([0]),
+            actions: BTreeSet::from([(0, 0)]),
+        },
+        true,
+        None,
+    )
+    .unwrap();
+    let capture =
+        direct3d_file::Capture::load(&output, Verification::Complete).expect("minimized capture");
+    assert_eq!(capture.frames.keys().copied().collect::<Vec<_>>(), vec![2]);
+    let mut expected = vec![1u8; 16];
+    expected.extend_from_slice(&[3u8; 16]);
+    assert_eq!(
+        capture.content(2, source, ContentStage::End),
+        Some(expected.as_slice())
+    );
+    assert!(
+        capture
+            .contents
+            .contains_key(&(1, source, ContentStage::Start))
+    );
+    assert!(
+        capture
+            .content_part_reuses
+            .contains_key(&(2, source, ContentStage::Start))
+    );
+    assert_eq!(
+        capture.content(2, second, ContentStage::End),
+        Some(&[4u8; 32][..])
+    );
+}

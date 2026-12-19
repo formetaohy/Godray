@@ -1847,6 +1847,32 @@ fn metal_content_records_round_trip() {
             resource: id(5),
             source: lampas_model::ContentSource::new(1, ContentStage::Start),
         }),
+        md::Record::ContentPart {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(5),
+            offset: 4,
+            total: 12,
+            data: vec![5; 4],
+        },
+        md::Record::ContentPartBlocks {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(5),
+            offset: 4,
+            total: 130,
+            data_len: 65 << 10,
+            keys: vec![[3; 16], [4; 16]],
+        },
+        md::Record::ContentPartReuse(lampas_model::ContentPartReuse {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(5),
+            offset: 0,
+            len: 4,
+            total: 12,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
+        }),
         md::Record::ContentStats {
             frame: 1,
             stats: lampas_model::ContentCaptureStats {
@@ -1860,10 +1886,15 @@ fn metal_content_records_round_trip() {
         },
     ] {
         let payload = record.encode().unwrap();
-        assert_eq!(
-            md::Record::decode(record.chunk_id(), &payload).unwrap(),
-            record
-        );
+        let decoded = md::Record::decode(record.chunk_id(), &payload).unwrap_or_else(|error| {
+            panic!(
+                "{} {:?} {}: {error}",
+                record.chunk_id(),
+                record,
+                payload.len()
+            )
+        });
+        assert_eq!(decoded, record, "{}", record.chunk_id());
         assert!(ids::KNOWN.contains(&record.chunk_id()));
     }
 }

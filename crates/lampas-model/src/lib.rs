@@ -11,8 +11,11 @@ pub mod state_override;
 pub mod vulkan;
 
 pub use crate::stage::{
-    ContentCaptureStats, ContentContents, ContentReuse, ContentReuseMap, ContentSource,
-    ContentStage, ResourceAccess, resolve_content, validate_content_reuse,
+    ContentCaptureStats, ContentContents, ContentFragment, ContentFragmentError,
+    ContentFragmentSource, ContentPartReuse, ContentPartReuseMap, ContentRange, ContentReuse,
+    ContentReuseMap, ContentSource, ContentSpan, ContentStage, ResourceAccess,
+    content_ranges_cover, diff_content_spans, resolve_content, resolve_content_fragments,
+    validate_content_reuse,
 };
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
 pub use error::{Error, Result};
