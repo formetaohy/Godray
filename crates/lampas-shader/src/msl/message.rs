@@ -815,6 +815,7 @@ pub fn instrument(
         _ => unreachable!("stage validated above"),
     };
 
+    let line_index = crate::debug::LineIndex::new(source);
     let mut sites = Vec::with_capacity(calls.len());
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     edits.push((0, 0, "#include <metal_stdlib>\n".to_owned()));
@@ -860,6 +861,7 @@ pub fn instrument(
                 .iter()
                 .map(|argument| argument.argument)
                 .collect(),
+            source: Some(line_index.locate(call.statement_start)),
         });
         let original = &source[call.statement_start..call.statement_end];
         let mut replacement = String::new();

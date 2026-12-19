@@ -1267,6 +1267,7 @@ pub fn instrument_reserved(
             instruction: point_text(instruction.opcode, dest),
             kind,
             components,
+            source: None,
         });
         emit(&mut output, OP_IF, 0, &[src_temp_component(match_temp, 0)]);
         emit_point(

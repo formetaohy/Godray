@@ -25,6 +25,7 @@ pub struct LaunchArgs {
 pub struct CaptureArgs {
     pub target: Option<String>,
     pub out: Option<PathBuf>,
+    pub skip: u32,
     pub frames: u32,
     pub timeout: u64,
     pub max_bytes: Option<u64>,
@@ -271,6 +272,9 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
             "capture frame count must be positive".to_owned(),
         ));
     }
+    if args.skip.checked_add(args.frames).is_none() {
+        return Err(Error::Target("capture frame range overflows".to_owned()));
+    }
     if args.max_bytes == Some(0) {
         return Err(Error::Target(
             "capture size limit must be positive".to_owned(),
@@ -309,6 +313,7 @@ pub fn capture(args: CaptureArgs) -> Result<String, Error> {
     let trigger = Trigger {
         id,
         path: out.clone(),
+        skip: args.skip,
         frames: args.frames,
         max_bytes: args.max_bytes,
     };

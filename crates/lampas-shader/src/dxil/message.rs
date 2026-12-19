@@ -114,6 +114,8 @@ struct WaveCall {
 
 fn parse_wave_call(line: &str) -> Result<Option<WaveCall>> {
     let code = line.split(';').next().unwrap_or(line).trim_end();
+    let code = crate::debug::strip_debug_attachment(code);
+    let code = code.trim_end();
     let call = if let Some((_, rhs)) = code.split_once(" = ") {
         rhs.trim_start()
     } else {
@@ -189,7 +191,12 @@ struct RawSite {
     insert_after: usize,
 }
 
-fn collect_sites(body: &[String], stage: TraceStage, site_base: u32) -> Result<Vec<RawSite>> {
+fn collect_sites(
+    body: &[String],
+    stage: TraceStage,
+    site_base: u32,
+    debug: &super::text::DxilDebug,
+) -> Result<Vec<RawSite>> {
     let mut sites = Vec::new();
     let mut index = 0usize;
     while index < body.len() {
@@ -296,6 +303,9 @@ fn collect_sites(body: &[String], stage: TraceStage, site_base: u32) -> Result<V
             .ok_or(Error::MessageFormat(
                 "shader message site id overflow".to_owned(),
             ))?;
+        let source = std::iter::once(&body[index])
+            .chain(format_indices.iter().map(|marker| &body[*marker]))
+            .find_map(|line| debug.location(line));
         let mut removed: BTreeSet<usize> = format_indices.into_iter().collect();
         removed.extend(value_indices.iter().map(|(index, _)| *index));
         let insert_after = removed
@@ -309,6 +319,7 @@ fn collect_sites(body: &[String], stage: TraceStage, site_base: u32) -> Result<V
                 stage: stage.shader_stage(),
                 format,
                 arguments,
+                source,
             },
             args,
             removed,
@@ -634,7 +645,8 @@ fn instrument_module(
         .map(|offset| start + 1 + offset)
         .ok_or(Error::DxilMalformed("unterminated function definition"))?;
     let original = module.body[start + 1..end].to_vec();
-    let raw_sites = collect_sites(&original, stage, site_base)?;
+    let debug = module.debug_resolver();
+    let raw_sites = collect_sites(&original, stage, site_base, &debug)?;
     if raw_sites.is_empty() {
         return Ok(None);
     }

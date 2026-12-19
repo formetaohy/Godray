@@ -316,6 +316,56 @@ fn splits_multiple_debug_printf_calls_in_one_block() {
 }
 
 #[test]
+fn debug_printf_sites_carry_spirv_source_locations() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Extension, &pack_name("SPV_KHR_non_semantic_info")));
+    words.extend(with_result(
+        Op::ExtInstImport,
+        7,
+        &pack_name("NonSemantic.DebugPrintf"),
+    ));
+    words.extend(inst(
+        Op::MemoryModel,
+        &[AddressingModel::Logical as u32, MemoryModel::GLSL450 as u32],
+    ));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    let mut file = vec![40];
+    file.extend(pack_name("shader.comp"));
+    words.extend(inst(Op::String, &file));
+    let mut format = vec![30];
+    format.extend(pack_name("value=%d"));
+    words.extend(inst(Op::String, &format));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFunction, &[5, 2]));
+    words.extend(inst(Op::Constant, &[3, 6, 42]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 5]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Line, &[40, 17, 4]));
+    words.extend(inst(Op::ExtInst, &[2, 21, 7, 1, 30, 6]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    let instrumented = instrument(&words, ShaderStage::Compute, 0, None, 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        instrumented.sites[0].source,
+        Some(lampas_shader::debug::SourceLocation::new(
+            Some("shader.comp".to_owned()),
+            17,
+            4
+        ))
+    );
+}
+
+#[test]
 fn fragment_messages_reuse_frag_coord_and_decode_vector_arguments() {
     let instrumented = instrument(&fragment_module(), ShaderStage::Fragment, 0, Some(1), 2)
         .unwrap()

@@ -577,6 +577,8 @@ fn accepts_each_command_with_key_option_combinations() {
             "app",
             "--out",
             "capture.lcap",
+            "--skip",
+            "1",
             "--frames",
             "3",
             "--timeout",
@@ -731,6 +733,7 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
         &["lampas", "events", "capture.lcap", "--limit", "many"],
         &["lampas", "content", "capture.lcap", "--mip", "many"],
         &["lampas", "capture", "--frames", "many"],
+        &["lampas", "capture", "--skip", "many"],
         &["lampas", "capture", "--timeout", "many"],
         &[
             "lampas",

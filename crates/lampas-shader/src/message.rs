@@ -172,6 +172,7 @@ pub struct MessageSite {
     pub stage: ShaderStage,
     pub format: String,
     pub arguments: Vec<MessageArgument>,
+    pub source: Option<crate::debug::SourceLocation>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,22 +343,14 @@ fn collect_sites(
     if printf_sets.is_empty() {
         return Ok(Vec::new());
     }
-    let mut strings = HashMap::new();
-    for instruction in &module.debug_string_source {
-        if instruction.class.opcode != Op::String {
-            continue;
-        }
-        if let (Some(result_id), [Operand::LiteralString(text)]) =
-            (instruction.result_id, instruction.operands.as_slice())
-        {
-            strings.insert(result_id, text.clone());
-        }
-    }
+    let files = crate::debug::spirv_files(module);
     let values = value_types(module);
     let mut sites = Vec::new();
     for (function_index, function) in module.functions.iter().enumerate() {
+        let mut current = None;
         for (block_index, block) in function.blocks.iter().enumerate() {
             for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                crate::debug::update_spirv_location(instruction, &files, &mut current);
                 if instruction.class.opcode != Op::ExtInst {
                     continue;
                 }
@@ -373,7 +366,7 @@ fn collect_sites(
                 if !printf_sets.contains(set) || *op != DEBUG_PRINTF_INSTRUCTION {
                     continue;
                 }
-                let format = strings.get(format_id).ok_or_else(|| {
+                let format = files.get(format_id).ok_or_else(|| {
                     Error::MessageFormat(format!(
                         "debug printf format id %{format_id} is not an OpString"
                     ))
@@ -417,6 +410,7 @@ fn collect_sites(
                         stage,
                         format: format.clone(),
                         arguments,
+                        source: current.clone(),
                     },
                     args,
                     encodings,

@@ -1180,8 +1180,10 @@ fn return_shape(
 struct Instrumenter<'a> {
     source: &'a str,
     tokens: &'a [Token],
+    line_index: &'a crate::debug::LineIndex,
     current_instruction: String,
     current_offset: usize,
+    current_statement: usize,
     return_shape: ReturnShape,
     scopes: Vec<BTreeMap<String, Option<ValueType>>>,
     points: Vec<TracePoint>,
@@ -1215,6 +1217,7 @@ impl<'a> Instrumenter<'a> {
             self.current_offset,
             None,
             self.current_instruction.clone(),
+            self.current_statement,
         );
     }
 
@@ -1225,6 +1228,7 @@ impl<'a> Instrumenter<'a> {
         offset: usize,
         prelude: Option<String>,
         instruction: String,
+        location: usize,
     ) {
         let point_index = self.points.len() as u32;
         self.points.push(TracePoint {
@@ -1232,6 +1236,7 @@ impl<'a> Instrumenter<'a> {
             instruction,
             kind: variable_type.kind(),
             components: variable_type.components,
+            source: Some(self.line_index.locate(location)),
         });
         self.pending.push(PendingPoint {
             offset,
@@ -1452,7 +1457,7 @@ impl<'a> Instrumenter<'a> {
                 let point = self.points.len() as u32;
                 let variable = format!("__lampas_trace_return{point}");
                 let prelude = format!("auto {variable} = ({expression});");
-                self.push_point(variable, value, offset, Some(prelude), instruction);
+                self.push_point(variable, value, offset, Some(prelude), instruction, offset);
             }
             ReturnShape::Struct(fields) => {
                 let point = self.points.len() as u32;
@@ -1471,6 +1476,7 @@ impl<'a> Instrumenter<'a> {
                         offset,
                         prelude,
                         instruction.clone(),
+                        offset,
                     );
                 }
             }
@@ -1492,6 +1498,7 @@ impl<'a> Instrumenter<'a> {
             self.tokens[semicolon].end,
         );
         self.current_offset = self.tokens[semicolon].end;
+        self.current_statement = self.tokens[indices[0]].start;
         let declaration = self.analyze_declaration(indices, trace_insert)?;
         if declaration {
             return Ok(());
@@ -2033,11 +2040,14 @@ pub fn instrument(
     ));
 
     let return_type = return_shape(source, &tokens, &found, &structs);
+    let line_index = crate::debug::LineIndex::new(source);
     let mut instrumenter = Instrumenter {
         source,
         tokens: &tokens,
+        line_index: &line_index,
         current_instruction: String::new(),
         current_offset: 0,
+        current_statement: 0,
         return_shape: return_type,
         scopes: vec![BTreeMap::new()],
         points: Vec::new(),

@@ -490,6 +490,7 @@ pub fn instrument_trace(
                 instruction: lines.get(index).cloned().unwrap_or_default(),
                 kind,
                 components,
+                source: None,
             },
         ));
     }

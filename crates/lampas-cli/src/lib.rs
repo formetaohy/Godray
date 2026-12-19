@@ -518,6 +518,12 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(
             long,
+            default_value_t = 0,
+            help = "Number of presented frames to skip before capturing"
+        )]
+        skip: u32,
+        #[arg(
+            long,
             default_value_t = 1,
             help = "Number of consecutive presented frames to capture"
         )]
@@ -1665,6 +1671,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Capture {
             target,
             out,
+            skip,
             frames,
             timeout,
             max_bytes,
@@ -1672,6 +1679,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         } => target::capture(target::CaptureArgs {
             target,
             out,
+            skip,
             frames,
             timeout,
             max_bytes,

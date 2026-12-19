@@ -1,7 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{Error, Result};
 use crate::trace::TraceStage;
+
+pub(crate) struct DxilDebug {
+    locations: HashMap<u32, crate::debug::SourceLocation>,
+}
+
+impl DxilDebug {
+    pub(crate) fn location(&self, line: &str) -> Option<crate::debug::SourceLocation> {
+        let id = crate::debug::debug_attachment_id(line)?;
+        self.locations.get(&id).cloned()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum IrType {
@@ -137,6 +148,26 @@ impl ModuleText {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    pub(crate) fn debug_resolver(&self) -> DxilDebug {
+        let entries: HashMap<u32, String> = self
+            .numbered
+            .iter()
+            .map(|(id, value)| (*id, value.clone()))
+            .collect();
+        let mut locations = HashMap::new();
+        for (&id, value) in &self.numbered {
+            if !value.starts_with("!DILocation(") {
+                continue;
+            }
+            let Some((line, column, scope)) = crate::debug::metadata_location_fields(value) else {
+                continue;
+            };
+            let file = scope.and_then(|scope| crate::debug::resolve_metadata_file(&entries, scope));
+            locations.insert(id, crate::debug::SourceLocation::new(file, line, column));
+        }
+        DxilDebug { locations }
     }
 
     pub(crate) fn set_named(&mut self, name: &str, value: String) {

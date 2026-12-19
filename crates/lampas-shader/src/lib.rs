@@ -4,6 +4,7 @@ pub mod access_trace;
 pub mod bda;
 pub mod binding;
 pub mod counts;
+pub mod debug;
 pub mod direct3d;
 pub mod dxbc;
 pub mod dxil;

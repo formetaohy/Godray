@@ -437,6 +437,7 @@ mod tests {
         let trigger = Trigger {
             id: 7,
             path: dir.path().join("frame.lcap"),
+            skip: 0,
             frames: 2,
             max_bytes: Some(1024),
         };
@@ -470,6 +471,7 @@ mod tests {
         let trigger = Trigger {
             id: 2,
             path: dir.path().join("b.lcap"),
+            skip: 0,
             frames: 1,
             max_bytes: None,
         };

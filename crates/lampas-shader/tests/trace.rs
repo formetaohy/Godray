@@ -280,6 +280,66 @@ fn fragment_output_module() -> Vec<u32> {
 }
 
 #[test]
+fn instrument_attaches_spirv_source_locations_and_extracts_sources() {
+    let mut source = HEADER.to_vec();
+    source.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    source.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    source.extend(inst(Op::EntryPoint, &entry));
+    source.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    let mut file = vec![30];
+    file.extend(pack_name("shader.comp"));
+    source.extend(inst(Op::String, &file));
+    let mut text = vec![3, 450, 30];
+    text.extend(pack_name("void main() {}"));
+    source.extend(inst(Op::Source, &text));
+    source.extend(inst(Op::TypeVoid, &[2]));
+    source.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    source.extend(inst(Op::TypeFunction, &[4, 2]));
+    source.extend(inst(Op::TypePointer, &[5, 7, 3]));
+    source.extend(inst(Op::Constant, &[3, 6, 7]));
+    source.extend(inst(Op::Function, &[2, 1, 0, 4]));
+    source.extend(inst(Op::Label, &[20]));
+    source.extend(inst(Op::Line, &[30, 12, 3]));
+    source.extend(inst(Op::IAdd, &[3, 22, 6, 6]));
+    source.extend(inst(Op::NoLine, &[]));
+    source.extend(inst(Op::Return, &[]));
+    source.extend(inst(Op::FunctionEnd, &[]));
+
+    let original = load_module(&source).unwrap();
+    let sources = lampas_shader::debug::spirv_sources(&original);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].language, 3);
+    assert_eq!(sources[0].version, 450);
+    assert_eq!(sources[0].file.as_deref(), Some("shader.comp"));
+    assert_eq!(sources[0].text.as_deref(), Some("void main() {}"));
+
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            capacity: 8,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(instrumented.points.len(), 1);
+    assert_eq!(
+        instrumented.points[0].source,
+        Some(lampas_shader::debug::SourceLocation::new(
+            Some("shader.comp".to_owned()),
+            12,
+            3
+        ))
+    );
+    assert!(!instrumented.points[0].instruction.contains("OpLine"));
+}
+
+#[test]
 fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
     let source = fragment_module();
     let instrumented = instrument(
@@ -415,36 +475,42 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%1 = OpConstant %uint 42".to_owned(),
             kind: ScalarKind::Uint32,
             components: 1,
+            source: None,
         },
         TracePoint {
             result_id: 2,
             instruction: "%2 = OpCompositeConstruct %v3float".to_owned(),
             kind: ScalarKind::Float32,
             components: 3,
+            source: None,
         },
         TracePoint {
             result_id: 3,
             instruction: "%3 = OpFOrdLessThan %bool".to_owned(),
             kind: ScalarKind::Bool,
             components: 1,
+            source: None,
         },
         TracePoint {
             result_id: 4,
             instruction: "%4 = OpISub %int".to_owned(),
             kind: ScalarKind::Int32,
             components: 1,
+            source: None,
         },
         TracePoint {
             result_id: 5,
             instruction: "%5 = OpConvertSToF %double".to_owned(),
             kind: ScalarKind::Float64,
             components: 1,
+            source: None,
         },
         TracePoint {
             result_id: 6,
             instruction: "%6 = OpSNegate %long".to_owned(),
             kind: ScalarKind::Int64,
             components: 1,
+            source: None,
         },
     ];
     let capacity = 8u32;

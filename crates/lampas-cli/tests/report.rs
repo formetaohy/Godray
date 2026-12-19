@@ -570,12 +570,14 @@ fn shader_trace_reports_typed_invocation_records() {
                 instruction: "%7 = OpFAdd %float %5 %5".to_owned(),
                 kind: lampas_shader::trace::ScalarKind::Float32,
                 components: 1,
+                source: None,
             },
             lampas_shader::trace::TracePoint {
                 result_id: 8,
                 instruction: "%8 = OpCompositeConstruct %uint".to_owned(),
                 kind: lampas_shader::trace::ScalarKind::Uint32,
                 components: 2,
+                source: None,
             },
         ],
         records: vec![
@@ -654,6 +656,7 @@ fn shader_messages_report_invocation_site_and_text() {
                 kind: lampas_shader::trace::ScalarKind::Int32,
                 components: 1,
             }],
+            source: None,
         }],
         records: vec![lampas_shader::message::Message {
             site: 0,
@@ -695,6 +698,88 @@ message 1 site=0 stage=fragment pixel 3,4 text=\"line one\\nx=7\"
     assert_eq!(json["records"][0]["invocation"]["kind"], "fragment");
     assert_eq!(json["records"][0]["invocation"]["x"], 3.5);
     assert_eq!(json["records"][0]["text"], "line one\nx=7");
+}
+
+#[test]
+fn shader_trace_and_messages_report_source_locations() {
+    let source = lampas_shader::debug::SourceLocation::new(Some("shader.hlsl".to_owned()), 12, 3);
+    let trace = lampas_replay::trace::Trace {
+        pipeline: ObjectId::from_raw(16),
+        shader: ObjectId::from_raw(15),
+        shader_object: false,
+        stage: lampas_shader::trace::TraceStage::Fragment,
+        group: None,
+        invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        points: vec![lampas_shader::trace::TracePoint {
+            result_id: 7,
+            instruction: "%7 = OpFAdd %float %5 %5".to_owned(),
+            kind: lampas_shader::trace::ScalarKind::Float32,
+            components: 1,
+            source: Some(source.clone()),
+        }],
+        records: vec![lampas_shader::trace::TraceRecord {
+            point: 0,
+            values: vec![lampas_shader::trace::ScalarValue::Float32(1.5)],
+        }],
+        capacity: 64,
+        truncated: false,
+    };
+    let text = lampas_cli::report::shader_trace(&trace);
+    assert!(
+        text.contains("1 shader.hlsl:12:3 %7 = OpFAdd %float %5 %5 => 1.5"),
+        "{text}"
+    );
+    let json =
+        serde_json::to_value(lampas_query::view::ShaderTraceView::from_trace(&trace)).unwrap();
+    assert_eq!(json["points"][0]["source"]["file"], "shader.hlsl");
+    assert_eq!(json["points"][0]["source"]["line"], 12);
+    assert_eq!(json["points"][0]["source"]["column"], 3);
+    assert_eq!(json["records"][0]["source"]["line"], 12);
+
+    let messages = lampas_replay::message::Messages {
+        event: 8,
+        pipeline: ObjectId::from_raw(16),
+        shader_object: false,
+        group: None,
+        sites: vec![lampas_shader::message::MessageSite {
+            site: 0,
+            stage: lampas_shader::reflect::ShaderStage::Fragment,
+            format: "x=%d".to_owned(),
+            arguments: vec![lampas_shader::message::MessageArgument {
+                kind: lampas_shader::trace::ScalarKind::Int32,
+                components: 1,
+            }],
+            source: Some(source),
+        }],
+        records: vec![lampas_shader::message::Message {
+            site: 0,
+            stage: lampas_shader::reflect::ShaderStage::Fragment,
+            invocation: lampas_shader::message::MessageInvocation::Fragment { x: 3.5, y: 4.0 },
+            text: "x=7".to_owned(),
+        }],
+        capacity: 1024,
+        truncated: false,
+        validation: None,
+    };
+    let text = lampas_cli::report::messages(&messages);
+    assert!(
+        text.contains("message 1 site=0 stage=fragment pixel 3,4 source=shader.hlsl:12:3 text=x=7"),
+        "{text}"
+    );
+    let json = serde_json::to_value(lampas_query::view::MessagesView::new(
+        messages.event,
+        messages.pipeline.raw(),
+        messages.shader_object,
+        messages.group,
+        &messages.sites,
+        &messages.records,
+        messages.capacity,
+        messages.truncated,
+        messages.validation.as_ref(),
+    ))
+    .unwrap();
+    assert_eq!(json["sites"][0]["source"]["file"], "shader.hlsl");
+    assert_eq!(json["sites"][0]["source"]["column"], 3);
 }
 
 #[test]

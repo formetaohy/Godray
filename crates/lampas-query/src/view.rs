@@ -38,8 +38,8 @@ pub use shader::{
 pub use stack::{StackFrameView, StackView};
 pub use trace::{
     InvocationView, MessageArgumentView, MessageInvocationView, MessageRecordView, MessageSiteView,
-    MessagesView, ScalarValueView, ShaderTraceRecordView, ShaderTraceView, TracePointView,
-    validation_view,
+    MessagesView, ScalarValueView, ShaderTraceRecordView, ShaderTraceView, SourceLocationView,
+    TracePointView, validation_view,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

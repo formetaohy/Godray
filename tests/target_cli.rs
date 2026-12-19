@@ -135,6 +135,8 @@ fn capture_trigger_claims_request_writes_result_and_rejects_second_capture() {
             "app",
             "--out",
             out.to_str().unwrap(),
+            "--skip",
+            "2",
             "--frames",
             "2",
             "--timeout",
@@ -148,6 +150,7 @@ fn capture_trigger_claims_request_writes_result_and_rejects_second_capture() {
     wait_until(|| controller.has_pending());
     let trigger = controller.try_claim().expect("trigger must claim");
     assert_eq!(trigger.path, out);
+    assert_eq!(trigger.skip, 2);
     assert_eq!(trigger.frames, 2);
     assert_eq!(trigger.max_bytes, None);
     assert_eq!(lampas_control::read_status(&target), TargetState::Capturing);
@@ -365,6 +368,7 @@ fn launch_requires_program_and_control_rejects_invalid_trigger() {
     let mut bytes = Trigger {
         id: 9,
         path: directory.path().join("x.lcap"),
+        skip: 0,
         frames: 0,
         max_bytes: None,
     }

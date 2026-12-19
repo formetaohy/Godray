@@ -56,6 +56,34 @@ fn instruments_dxil_message_probe_sites() {
 }
 
 #[test]
+fn dxil_message_sites_carry_debug_locations() {
+    let located = PROBE_IR
+        .replace(
+            "  %4 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 1280136007)  ; WaveReadLaneFirst(value)",
+            "  %4 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 1280136007), !dbg !20  ; WaveReadLaneFirst(value)",
+        )
+        .replace(
+            "!6 = !{i32 4, i32 1, i32 1}",
+            "!6 = !{i32 4, i32 1, i32 1}\n\
+             !8 = !DIFile(filename: \"probe.hlsl\", directory: \"shaders\")\n\
+             !9 = !DISubprogram(name: \"cs_main\", file: !8, line: 1)\n\
+             !20 = !DILocation(line: 9, column: 2, scope: !9)",
+        );
+    let instrumented = message::instrument(&located, TraceStage::Compute, 0, 4, 0)
+        .expect("instrumented")
+        .expect("probe carries messages");
+    assert_eq!(
+        instrumented.sites[0].source,
+        Some(lampas_shader::debug::SourceLocation::new(
+            Some("shaders/probe.hlsl".to_owned()),
+            9,
+            2
+        ))
+    );
+    assert_eq!(instrumented.sites[1].source, None);
+}
+
+#[test]
 fn reserved_slots_and_empty_markers() {
     let instrumented = message::instrument(PROBE_IR, TraceStage::Compute, 0, 4, 1 << 7)
         .expect("instrumented")

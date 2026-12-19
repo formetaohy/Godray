@@ -674,8 +674,12 @@ impl Capturer {
         let Some(trigger) = control.try_claim() else {
             return;
         };
-        let first = self.frames_presented.saturating_add(1);
-        let Some(last) = first.checked_add(trigger.frames.saturating_sub(1)) else {
+        let first = self
+            .frames_presented
+            .saturating_add(1)
+            .checked_add(trigger.skip);
+        let last = first.and_then(|first| first.checked_add(trigger.frames.saturating_sub(1)));
+        let (Some(first), Some(last)) = (first, last) else {
             control.finish(trigger.id, Err("capture frame range overflowed".to_owned()));
             return;
         };

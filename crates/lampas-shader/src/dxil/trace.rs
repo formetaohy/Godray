@@ -123,12 +123,14 @@ fn instrument_module(
     let binding = major > 6 || (major == 6 && minor >= 6);
     let handle_lines = module.handle_access(&trace_resource, binding, library)?;
     let guard = module.build_guard(entry_node, invocation)?;
+    let debug = module.debug_resolver();
     let type_defs = parse_type_defs(&module.body);
     let mut emitter = Emitter {
         points: Vec::new(),
         capacity,
         counter_address: (capacity + 1) * RECORD_BYTES,
         type_defs: &type_defs,
+        debug,
     };
     module.transform_function(&entry_symbol, &handle_lines, &guard, &mut emitter)?;
     let points = emitter.points;
@@ -420,6 +422,7 @@ pub(crate) struct Emitter<'a> {
     capacity: u32,
     counter_address: u32,
     type_defs: &'a BTreeMap<String, TypeDef>,
+    debug: super::text::DxilDebug,
 }
 
 impl Emitter<'_> {
@@ -440,6 +443,8 @@ impl Emitter<'_> {
             return None;
         }
         let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+        let code = crate::debug::strip_debug_attachment(code);
+        let code = code.trim_end();
         let (result, rhs) = parse_assignment(code)?;
         let (opcode, rest) = rhs.trim_start().split_once(' ')?;
         let (ty, signedness) = classify_instruction(opcode, rest, self.type_defs)?;
@@ -454,6 +459,7 @@ impl Emitter<'_> {
             instruction: code.to_owned(),
             kind,
             components,
+            source: self.debug.location(line),
         });
         Some(lines)
     }
@@ -461,6 +467,8 @@ impl Emitter<'_> {
     fn store_output(&mut self, line: &str) -> Option<Vec<String>> {
         let trimmed = line.trim_start();
         let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+        let code = crate::debug::strip_debug_attachment(code);
+        let code = code.trim_end();
         let rest = code.strip_prefix("call void @")?;
         let (callee, args) = rest.split_once('(')?;
         callee.strip_prefix("dx.op.storeOutput.")?;
@@ -482,6 +490,7 @@ impl Emitter<'_> {
             instruction: code.to_owned(),
             kind,
             components,
+            source: self.debug.location(line),
         });
         Some(lines)
     }
@@ -1043,6 +1052,35 @@ attributes #2 = { nounwind }
 !6 = !{i32 0, i64 16, i32 4}
 !7 = !{void ()* @main, !"main", null, !3, !6}
 "#;
+
+    #[test]
+    fn trace_points_carry_dxil_debug_locations_without_metadata_suffix() {
+        let ir = COMPUTE_IR
+            .replace(
+                "  %3 = mul i32 %2, 3",
+                "  %3 = mul i32 %2, 3, !dbg !20  ; mul",
+            )
+            .replace(
+                "!7 = !{void ()* @main, !\"main\", null, !3, !6}",
+                "!7 = !{void ()* @main, !\"main\", null, !3, !6}\n\
+                 !8 = !DIFile(filename: \"shader.hlsl\", directory: \"shaders\")\n\
+                 !9 = !DISubprogram(name: \"main\", file: !8, line: 1)\n\
+                 !20 = !DILocation(line: 22, column: 5, scope: !9)",
+            );
+        let result = instrument(&ir, Invocation::Compute { x: 1, y: 2, z: 0 }, 8, 1 << 7)
+            .expect("instrumented");
+        assert_eq!(result.points.len(), 3);
+        assert_eq!(result.points[1].instruction, "%3 = mul i32 %2, 3");
+        assert_eq!(
+            result.points[1].source,
+            Some(crate::debug::SourceLocation::new(
+                Some("shaders/shader.hlsl".to_owned()),
+                22,
+                5
+            ))
+        );
+        assert_eq!(result.points[0].source, None);
+    }
 
     #[test]
     fn instruments_dxil_compute_values_and_reserves_uav() {

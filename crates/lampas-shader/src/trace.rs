@@ -257,6 +257,7 @@ pub struct TracePoint {
     pub instruction: String,
     pub kind: ScalarKind,
     pub components: u32,
+    pub source: Option<crate::debug::SourceLocation>,
 }
 
 impl TracePoint {
@@ -380,16 +381,19 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     let base = emit_address_spec_constant(&mut edit, spec_id);
     let value_types = collect_value_types(&edit.module);
     let pointer_bases = collect_pointer_bases(&edit.module);
+    let files = crate::debug::spirv_files(&edit.module);
 
     let mut points = Vec::new();
     let mut pending = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
+        let mut current = None;
         for (block_index, block) in function.blocks.iter().enumerate() {
             let last_phi = block
                 .instructions
                 .iter()
                 .rposition(|instruction| instruction.class.opcode == Op::Phi);
             for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                crate::debug::update_spirv_location(instruction, &files, &mut current);
                 if instruction.class.opcode == Op::Store {
                     if let Some((pointer, value)) = store_operands(instruction)
                         && is_output_pointer(&types, &pointer_bases, pointer)
@@ -403,6 +407,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                             instruction: instruction.disassemble(),
                             kind: info.kind,
                             components: info.components,
+                            source: current.clone(),
                         });
                         pending.push((
                             (function_index, block_index, instruction_index),
@@ -430,6 +435,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                     instruction: instruction.disassemble(),
                     kind: info.kind,
                     components: info.components,
+                    source: current.clone(),
                 });
                 let target = if instruction.class.opcode == Op::Phi {
                     (

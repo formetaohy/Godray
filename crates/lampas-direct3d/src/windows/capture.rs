@@ -1908,14 +1908,16 @@ fn failure_journal(destination: &Path) -> PathBuf {
 }
 
 fn accept_live_trigger(guard: &mut State, trigger: lampas_control::Trigger, start: u32) -> bool {
-    let Some(last) = start.checked_add(trigger.frames.saturating_sub(1)) else {
+    let first = start.checked_add(trigger.skip);
+    let last = first.and_then(|first| first.checked_add(trigger.frames.saturating_sub(1)));
+    let (Some(first), Some(last)) = (first, last) else {
         if let Some(control) = lampas_control::global() {
             control.finish(trigger.id, Err("capture frame range overflowed".to_owned()));
         }
         return false;
     };
     guard.settings.path = Some(trigger.path.clone());
-    guard.settings.first = start;
+    guard.settings.first = first;
     guard.settings.last = last;
     guard.settings.capture_id = Some(trigger.id);
     set_failure_path(failure_journal(&trigger.path));

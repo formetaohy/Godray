@@ -2254,8 +2254,13 @@ fn messages_text_kind(
         )
     };
     for (index, message) in records.iter().enumerate() {
+        let source = sites
+            .get(message.site as usize)
+            .and_then(|site| site.source.as_ref())
+            .map(|location| format!(" source={}", location.text()))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "message {} site={} stage={} {} text={}\n",
+            "message {} site={} stage={} {}{source} text={}\n",
             index + 1,
             message.site,
             message.stage.name(),
@@ -2301,9 +2306,15 @@ pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
             .map(trace_value)
             .collect::<Vec<_>>()
             .join(",");
+        let location = point
+            .source
+            .as_ref()
+            .map(|location| format!("{} ", location.text()))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{} {} => {}\n",
+            "{} {}{} => {}\n",
             ordinal + 1,
+            location,
             point.instruction,
             values
         ));

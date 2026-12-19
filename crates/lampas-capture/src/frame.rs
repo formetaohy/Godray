@@ -268,12 +268,19 @@ impl Layer {
         let Some(trigger) = control.try_claim() else {
             return;
         };
-        let first_frame = if self.frame_submitted {
+        let natural = if self.frame_submitted {
             self.present_count.saturating_add(2)
         } else {
             self.present_count.saturating_add(1)
         };
-        let last_frame = first_frame.saturating_add(trigger.frames.saturating_sub(1));
+        let Some(first_frame) = natural.checked_add(trigger.skip) else {
+            control.finish(trigger.id, Err("capture frame range overflowed".to_owned()));
+            return;
+        };
+        let Some(last_frame) = first_frame.checked_add(trigger.frames.saturating_sub(1)) else {
+            control.finish(trigger.id, Err("capture frame range overflowed".to_owned()));
+            return;
+        };
         let request = match crate::host::CaptureRequest::new(
             trigger.path.clone(),
             first_frame,

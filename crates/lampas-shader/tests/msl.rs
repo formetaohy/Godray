@@ -126,6 +126,10 @@ fragment float4 shade(VertexOut in [[stage_in]], constant float4 &params [[buffe
     for (index, point) in result.points.iter().enumerate() {
         assert_eq!(point.result_id as usize, index);
     }
+    assert_eq!(
+        result.points[0].source,
+        Some(lampas_shader::debug::SourceLocation::new(None, 9, 5))
+    );
 }
 
 #[test]

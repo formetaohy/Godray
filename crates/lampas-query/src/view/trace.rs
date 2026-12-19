@@ -1,9 +1,28 @@
 use serde::Serialize;
 
+use lampas_shader::debug::SourceLocation;
 use lampas_shader::message::{Message, MessageInvocation, MessageSite};
 use lampas_shader::trace::{Invocation, ScalarValue, Trace};
 
 use crate::view::ValidationView;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceLocationView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl From<&SourceLocation> for SourceLocationView {
+    fn from(location: &SourceLocation) -> Self {
+        Self {
+            file: location.file.clone(),
+            line: location.line,
+            column: location.column,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -123,6 +142,8 @@ pub struct TracePointView {
     pub instruction: String,
     pub kind: String,
     pub components: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLocationView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -132,6 +153,8 @@ pub struct ShaderTraceRecordView {
     pub instruction: String,
     pub values: Vec<ScalarValueView>,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLocationView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -162,6 +185,7 @@ impl ShaderTraceView {
                 instruction: point.instruction.clone(),
                 kind: point.kind.name().to_owned(),
                 components: point.components,
+                source: point.source.as_ref().map(Into::into),
             })
             .collect();
         let records = trace
@@ -183,6 +207,7 @@ impl ShaderTraceView {
                     instruction: point.instruction.clone(),
                     values,
                     description,
+                    source: point.source.as_ref().map(Into::into),
                 }
             })
             .collect();
@@ -242,6 +267,8 @@ pub struct MessageSiteView {
     pub stage: String,
     pub format: String,
     pub arguments: Vec<MessageArgumentView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLocationView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -349,6 +376,7 @@ fn site_view(site: &MessageSite) -> MessageSiteView {
                 components: argument.components,
             })
             .collect(),
+        source: site.source.as_ref().map(Into::into),
     }
 }
 

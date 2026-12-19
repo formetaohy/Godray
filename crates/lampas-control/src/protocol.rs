@@ -20,6 +20,7 @@ pub enum Error {
 pub struct Trigger {
     pub id: u64,
     pub path: PathBuf,
+    pub skip: u32,
     pub frames: u32,
     pub max_bytes: Option<u64>,
 }
@@ -145,6 +146,7 @@ impl Trigger {
         let mut out = Encoder::new(TRIGGER_MAGIC);
         out.u64(self.id);
         out.u32(self.frames);
+        out.u32(self.skip);
         match self.max_bytes {
             Some(limit) => {
                 out.u8(1);
@@ -163,6 +165,7 @@ impl Trigger {
         let mut input = Decoder::new(bytes, TRIGGER_MAGIC)?;
         let id = input.u64()?;
         let frames = input.u32()?;
+        let skip = input.u32()?;
         let has_limit = input.u8()?;
         let limit = input.u64()?;
         let path = path::decode(input.bytes()?).map_err(Error::Format)?;
@@ -189,6 +192,7 @@ impl Trigger {
         Ok(Self {
             id,
             path,
+            skip,
             frames,
             max_bytes,
         })
@@ -300,6 +304,7 @@ mod tests {
         let trigger = Trigger {
             id: 42,
             path: PathBuf::from("captures/frame one.lcap"),
+            skip: 4,
             frames: 3,
             max_bytes: Some(4096),
         };
@@ -332,6 +337,7 @@ mod tests {
         let trigger = Trigger {
             id: 1,
             path: PathBuf::from("x"),
+            skip: 0,
             frames: 0,
             max_bytes: None,
         };
