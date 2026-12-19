@@ -544,6 +544,38 @@ impl Plan {
                     builder.flag(*force, "--force");
                 }
             }
+            crate::Command::Buffer(arguments) => {
+                builder.arg("buffer");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.arg("--resource");
+                builder.arg(arguments.resource.to_string());
+                builder.arg("--stage");
+                builder.arg(content_stage_arg_name(arguments.stage));
+                builder.value("--event", arguments.event);
+                builder.flag(arguments.validate, "--validate");
+                builder.value("--shader", arguments.shader.as_deref());
+                builder.value("--binding", arguments.binding.as_deref());
+                builder.value("--format", arguments.format.as_deref());
+                builder.flag(arguments.row_major, "--row-major");
+                builder.arg("--offset");
+                builder.arg(arguments.offset.to_string());
+                builder.value("--stride", arguments.stride);
+                builder.value("--count", arguments.count);
+                builder.value("--first", arguments.first);
+                builder.value("--limit", arguments.limit);
+                builder.value("--page", arguments.page);
+                builder.value("--page-size", arguments.page_size);
+                if let Some(out) = &arguments.out {
+                    let remote = builder.output(out, arguments.force);
+                    builder.arg("--out");
+                    builder.arg(remote);
+                    builder.flag(arguments.force, "--force");
+                } else {
+                    builder.flag(arguments.force, "--force");
+                }
+                builder.flag(arguments.json, "--json");
+            }
             crate::Command::Stats {
                 resource,
                 stage,
@@ -2296,6 +2328,37 @@ mod tests {
                 ],
                 "minimize",
             ),
+            (
+                vec![
+                    "lampas",
+                    "buffer",
+                    &capture_text,
+                    "--resource",
+                    "4",
+                    "--shader",
+                    "shader:7",
+                    "--binding",
+                    "Params",
+                    "--stage",
+                    "start",
+                    "--event",
+                    "3",
+                    "--offset",
+                    "16",
+                    "--stride",
+                    "32",
+                    "--count",
+                    "2",
+                    "--page",
+                    "1",
+                    "--page-size",
+                    "1",
+                    "--out",
+                    "rows.csv",
+                    "--force",
+                ],
+                "buffer",
+            ),
         ];
         for (arguments, name) in cases {
             let parsed = command(&arguments);
@@ -2310,6 +2373,7 @@ mod tests {
                 | crate::Command::Instrumentation { frame, .. }
                 | crate::Command::Acceleration { frame, .. }
                 | crate::Command::Minimize { frame, .. } => frame.frame,
+                crate::Command::Buffer(arguments) => arguments.frame.frame,
                 _ => None,
             };
             let plan = Plan::of(&parsed, frame, "r123-1").expect("plan builds");

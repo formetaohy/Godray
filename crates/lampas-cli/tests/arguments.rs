@@ -77,6 +77,110 @@ fn accepts_view_commands_and_json_output() {
     accepted(&["lampas", "frames", "capture.lcap", "--json"]);
     accepted(&["lampas", "passes", "capture.lcap", "--frame", "2"]);
     accepted(&["lampas", "passes", "capture.lcap", "--json"]);
+    accepted(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "4",
+        "--format",
+        "f32x4",
+        "--offset",
+        "16",
+        "--stride",
+        "32",
+        "--count",
+        "8",
+        "--first",
+        "2",
+        "--limit",
+        "1",
+    ]);
+    accepted(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "4",
+        "--shader",
+        "shader:12",
+        "--binding",
+        "Globals",
+        "--stage",
+        "start",
+        "--event",
+        "3",
+        "--validate",
+        "--json",
+    ]);
+    accepted(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "4",
+        "--format",
+        "mat4x4",
+        "--row-major",
+        "--page",
+        "2",
+        "--page-size",
+        "32",
+        "--out",
+        "rows.csv",
+        "--force",
+    ]);
+}
+
+#[test]
+fn rejects_buffer_view_conflicting_or_incomplete_options() {
+    rejected(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "1",
+        "--format",
+        "f32",
+        "--shader",
+        "shader:1",
+    ]);
+    rejected(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "1",
+        "--format",
+        "f32",
+        "--page",
+        "1",
+        "--first",
+        "2",
+    ]);
+    rejected(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "1",
+        "--format",
+        "f32",
+        "--page-size",
+        "8",
+    ]);
+    rejected(&[
+        "lampas",
+        "buffer",
+        "capture.lcap",
+        "--resource",
+        "1",
+        "--format",
+        "f32",
+        "--json",
+        "--out",
+        "rows.json",
+    ]);
 }
 
 fn rejected(argument: &[&str]) -> clap::Error {

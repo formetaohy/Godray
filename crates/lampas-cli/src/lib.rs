@@ -11,6 +11,7 @@ mod adb;
 pub mod android;
 mod android_replay;
 mod annotations;
+mod buffer;
 pub mod calls;
 pub mod content;
 mod diff;
@@ -131,6 +132,12 @@ pub enum Error {
     },
     #[error("resource {id} has no {aspect} aspect")]
     MissingAspect { id: u32, aspect: &'static str },
+    #[error("resource {id} is {kind}, not a buffer")]
+    NotBuffer { id: u32, kind: String },
+    #[error("{0}")]
+    BufferQuery(#[from] lampas_query::buffer::Error),
+    #[error("{path}: unsupported buffer export; use .csv or .json")]
+    BufferOutput { path: PathBuf },
     #[error("{path}: resource {id} has {slices} depth slices; use --dir, --slice or .raw")]
     MultiSlice { id: u32, slices: u32, path: PathBuf },
     #[error("a depth slice was requested but the content is not an image")]
@@ -636,6 +643,97 @@ impl From<InitComponent> for lampas_environment::Component {
     }
 }
 
+#[derive(Args)]
+pub(crate) struct BufferArgs {
+    #[command(flatten)]
+    pub(crate) frame: FrameArg,
+    pub(crate) capture: PathBuf,
+    #[arg(long, help = "Buffer resource id from the resources listing")]
+    pub(crate) resource: u32,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "end",
+        help = "Capture stage to decode; with --event, start decodes right before the event and end right after"
+    )]
+    pub(crate) stage: ContentStageArg,
+    #[arg(
+        long,
+        help = "Decode content right after this event executes, or right before it with --stage start, by replaying the frame"
+    )]
+    pub(crate) event: Option<u32>,
+    #[arg(long, help = "Enable the validation layer during event replay")]
+    pub(crate) validate: bool,
+    #[arg(
+        long,
+        conflicts_with = "format",
+        help = "Shader label, id or entry filter whose reflection supplies the row layout"
+    )]
+    pub(crate) shader: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "format",
+        help = "Shader buffer binding by name, set:binding or slot for --shader"
+    )]
+    pub(crate) binding: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["shader", "binding"],
+        help = "Explicit row format: f16/f32/f64, i8..i64, u8..u64 or bool, with xN vectors and matRxC or xRxC matrices such as f32x4, float4 or mat4x3"
+    )]
+    pub(crate) format: Option<String>,
+    #[arg(long, help = "Interpret explicit matrices as row-major")]
+    pub(crate) row_major: bool,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Byte offset of the selection within buffer content"
+    )]
+    pub(crate) offset: u64,
+    #[arg(long, help = "Byte stride between rows; defaults to the layout size")]
+    pub(crate) stride: Option<u32>,
+    #[arg(
+        long,
+        help = "Number of rows in the selection; defaults to every whole row"
+    )]
+    pub(crate) count: Option<u32>,
+    #[arg(long, conflicts_with = "page", help = "First selected row to show")]
+    pub(crate) first: Option<u32>,
+    #[arg(
+        long,
+        conflicts_with = "page",
+        help = "Maximum rows to show; defaults to every selected row"
+    )]
+    pub(crate) limit: Option<u32>,
+    #[arg(
+        long,
+        conflicts_with_all = ["first", "limit"],
+        help = "Zero-based page of rows to show"
+    )]
+    pub(crate) page: Option<u32>,
+    #[arg(
+        long,
+        requires = "page",
+        help = "Rows per page for --page; defaults to 64"
+    )]
+    pub(crate) page_size: Option<u32>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "json",
+        help = "Write selected rows to a .csv or .json file"
+    )]
+    pub(crate) out: Option<PathBuf>,
+    #[arg(long, help = "Overwrite an existing export file")]
+    pub(crate) force: bool,
+    #[arg(long, help = "Emit machine readable json")]
+    pub(crate) json: bool,
+    #[command(flatten)]
+    pub(crate) target: ReplayTargetArgs,
+    #[command(flatten)]
+    pub(crate) debug: ShaderDebugArgs,
+}
+
 #[derive(Parser)]
 #[command(
     name = "lampas",
@@ -976,6 +1074,8 @@ enum Command {
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
+    #[command(about = "Decode buffer content as structured rows")]
+    Buffer(Box<BufferArgs>),
     #[command(about = "Summarize captured buffer or image content values")]
     Stats {
         #[command(flatten)]
@@ -1652,6 +1752,7 @@ impl Command {
             | Self::Timing { frame, .. }
             | Self::Minimize { frame, .. }
             | Self::Diff { frame, .. } => frame.frame,
+            Self::Buffer(arguments) => arguments.frame.frame,
             _ => None,
         }
     }
@@ -1873,6 +1974,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         return Ok(output);
     }
     if let Some(output) = views::dispatch(&command, frame, session)? {
+        return Ok(output);
+    }
+    if let Some(output) = buffer::dispatch(&command, frame, session)? {
         return Ok(output);
     }
     if let Some(output) = direct3d::dispatch(&command, frame, session)? {
@@ -2342,6 +2446,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             out
         }
         Command::Draw { .. }
+        | Command::Buffer(_)
         | Command::Usage { .. }
         | Command::Flow { .. }
         | Command::Sync { .. }

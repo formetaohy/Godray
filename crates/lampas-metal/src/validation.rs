@@ -136,7 +136,7 @@ impl Validator<'_> {
         };
         let limit = match boundary {
             Some(event) => {
-                if event == 0 || event as usize > frame_data.commands.len() {
+                if event as usize > frame_data.commands.len() {
                     self.error(
                         0,
                         format!(

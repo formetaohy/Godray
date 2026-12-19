@@ -24,8 +24,9 @@ pub(crate) fn capture_path(command: &Command) -> Option<&Path> {
             capture,
             event: Some(_),
             ..
-        }
-        | Command::Instrumentation {
+        } => Some(capture),
+        Command::Buffer(arguments) if arguments.event.is_some() => Some(&arguments.capture),
+        Command::Instrumentation {
             capture,
             event: Some(_),
             ..
@@ -48,6 +49,7 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
         | Command::Content { target, .. }
         | Command::Stats { target, .. }
         | Command::Instrumentation { target, .. } => Some(target),
+        Command::Buffer(arguments) => Some(&arguments.target),
         _ => None,
     }
 }
@@ -292,6 +294,15 @@ mod tests {
         for arguments in [
             vec!["lampas", "content", &capture_text, "--out", "out.raw"],
             vec!["lampas", "stats", &capture_text],
+            vec![
+                "lampas",
+                "buffer",
+                &capture_text,
+                "--resource",
+                "1",
+                "--format",
+                "f32",
+            ],
         ] {
             let parsed = command(&arguments);
             assert!(dispatch(&parsed, None).unwrap().is_none());
@@ -310,6 +321,19 @@ mod tests {
                 "lampas",
                 "stats",
                 &capture_text,
+                "--event",
+                "4",
+                "--device",
+                "serial",
+            ],
+            vec![
+                "lampas",
+                "buffer",
+                &capture_text,
+                "--resource",
+                "1",
+                "--format",
+                "f32",
                 "--event",
                 "4",
                 "--device",

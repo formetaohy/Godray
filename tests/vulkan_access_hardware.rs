@@ -656,4 +656,121 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
             && static_flow.contains("upstream 5"),
         "static flow retains conservative descriptor array edges:\n{static_flow}"
     );
+
+    let target_ssbo = ssbo[2].raw().to_string();
+    let read_ssbo = ssbo[0].raw().to_string();
+    let decode_word = |label: &str, resource: &str, extra: &[&str]| -> u64 {
+        let mut arguments = vec![
+            "buffer",
+            &capture_arg,
+            "--resource",
+            resource,
+            "--frame",
+            &frame_arg,
+            "--format",
+            "u32",
+            "--json",
+        ];
+        arguments.extend_from_slice(extra);
+        let text = run_ok(&registry, &arguments, label);
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        parsed["rows"][0]["values"].as_u64().unwrap()
+    };
+    assert_eq!(
+        decode_word("buffer frame start", &target_ssbo, &["--stage", "start"]),
+        0
+    );
+    assert_eq!(
+        decode_word("buffer frame end", &target_ssbo, &["--stage", "end"]),
+        101
+    );
+    assert_eq!(
+        decode_word(
+            "buffer after event a",
+            &target_ssbo,
+            &["--event", &event_a_arg, "--stage", "end"],
+        ),
+        31
+    );
+    assert_eq!(
+        decode_word(
+            "buffer before event b",
+            &target_ssbo,
+            &["--event", &event_b_arg, "--stage", "start"],
+        ),
+        31
+    );
+    for (label, event) in [
+        ("before event a", &event_a_arg),
+        ("after event a", &event_a_arg),
+        ("before event b", &event_b_arg),
+        ("after event b", &event_b_arg),
+    ] {
+        let stage = if label.starts_with("before") {
+            "start"
+        } else {
+            "end"
+        };
+        assert_eq!(
+            decode_word(
+                &format!("read-only buffer {label}"),
+                &read_ssbo,
+                &["--event", event, "--stage", stage],
+            ),
+            10
+        );
+    }
+
+    let reflection = run_ok(
+        &registry,
+        &["reflection", &capture_arg, "--json"],
+        "reflection",
+    );
+    let reflection: serde_json::Value = serde_json::from_str(&reflection).unwrap();
+    let (shader_label, binding_name) = reflection["shaders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|shader| {
+            let label = shader["label"].as_str()?;
+            shader["bindings"].as_array()?.iter().find_map(|binding| {
+                let layout = binding["layout"].as_array()?;
+                (binding["set"] == 0
+                    && binding["binding"] == 0
+                    && layout.iter().any(|entry| entry["path"] == "value"))
+                .then(|| {
+                    (
+                        label.to_owned(),
+                        binding["name"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+            })
+        })
+        .expect("access shader exposes the storage buffer reflection layout");
+    let reflected = run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &ssbo[0].raw().to_string(),
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "start",
+            "--shader",
+            &shader_label,
+            "--binding",
+            &binding_name,
+            "--json",
+        ],
+        "reflected buffer",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&reflected).unwrap();
+    assert_eq!(parsed["stride"], 4);
+    assert_eq!(parsed["columns"], serde_json::json!(["value"]));
+    assert_eq!(
+        parsed["rows"][0]["values"],
+        serde_json::json!({"value": 10})
+    );
 }

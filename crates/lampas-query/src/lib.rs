@@ -1,5 +1,6 @@
 pub mod acceleration;
 pub mod adapter;
+pub mod buffer;
 pub mod constants;
 pub mod event;
 pub mod flow;
