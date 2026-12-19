@@ -977,6 +977,7 @@ pub(crate) fn dispatch(
             tess_coord,
             export,
             records,
+            source,
             validate,
             json,
             ..
@@ -994,6 +995,7 @@ pub(crate) fn dispatch(
                     "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
+            let filters = crate::parse_source_filters(source)?;
             if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
                 return Err(Error::ShaderTraceRecords {
                     max: lampas_shader::trace::MAX_CAPACITY,
@@ -1031,17 +1033,17 @@ pub(crate) fn dispatch(
             let trace =
                 lampas_metal::trace::trace(&data, index, *event, invocation, *validate, *records)?;
             if *json {
-                let view = lampas_query::view::ShaderTraceView::from_trace(&trace).with_validation(
-                    validation
-                        .as_ref()
-                        .map(|validation| lampas_query::view::ValidationView {
+                let view = lampas_query::view::ShaderTraceView::from_trace(&trace)
+                    .with_validation(validation.as_ref().map(|validation| {
+                        lampas_query::view::ValidationView {
                             errors: validation.errors,
                             messages: validation.messages.clone(),
-                        }),
-                );
+                        }
+                    }))
+                    .with_source_filter(&filters);
                 return Ok(Some(crate::views::json(&view)?));
             }
-            let mut text = crate::report::shader_trace(&trace);
+            let mut text = crate::report::shader_trace_filtered(&trace, &filters);
             if let Some(validation) = validation {
                 text.push_str(&lampas_metal::validation::validation_text(&validation));
             }

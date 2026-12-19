@@ -888,8 +888,16 @@ pub fn instrument_counts(
         if block_end < instructions.len() {
             block_end += 1;
         }
-        let block_lines: Vec<String> = lines[block_start..block_end].to_vec();
-        let block_index = plan.append_block(block_lines);
+        let block_lines: Vec<(String, Option<crate::debug::SourceLocation>)> = (block_start
+            ..block_end)
+            .map(|index| {
+                (
+                    lines[index].clone(),
+                    snapshot.instruction_sources.get(index).cloned().flatten(),
+                )
+            })
+            .collect();
+        let block_index = plan.append_located_block(block_lines);
         let mut insert_at = block_start;
         while insert_at < block_end && matches!(instructions[insert_at], Instruction::Phi { .. }) {
             insert_at += 1;

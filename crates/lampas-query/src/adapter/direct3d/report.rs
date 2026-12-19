@@ -4530,27 +4530,7 @@ pub fn shader_counters_text(
     layout: &lampas_shader::counts::Plan,
     counters: &lampas_shader::counts::Counters,
 ) {
-    use std::fmt::Write as _;
-    for block in &layout.blocks {
-        let _ = writeln!(
-            out,
-            "block index={} count={} firstInstruction={} instructions={}",
-            block.index,
-            counters.blocks[block.index as usize],
-            block.first_instruction,
-            block.instruction_count
-        );
-    }
-    for instruction in &layout.instructions {
-        let _ = writeln!(
-            out,
-            "instruction index={} block={} count={} text={}",
-            instruction.index,
-            instruction.block,
-            counters.instructions[instruction.index as usize],
-            crate::adapter::format::quote(&instruction.text)
-        );
-    }
+    crate::adapter::query_report::shader_counters_text(out, layout, counters);
 }
 
 pub fn shader_instrumentation_text(

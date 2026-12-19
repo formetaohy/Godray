@@ -1892,8 +1892,8 @@ fn instrument_pipeline_shader(
                 })
             }
             PlanMode::Counts => {
-                let instrumented = lampas_shader::dxbc::counts::instrument_reserved(
-                    bytecode, occupied,
+                let instrumented = lampas_shader::dxbc::counts::instrument_reserved_with_lines(
+                    bytecode, occupied, lines,
                 )
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 let buffer_bytes = instrumented.plan.buffer_bytes();

@@ -64,16 +64,19 @@ fn shader_instrumentation_text_lists_blocks_and_instruction_counts() {
                     index: 0,
                     block: 0,
                     text: "if @4".to_owned(),
+                    source: None,
                 },
                 Instruction {
                     index: 1,
                     block: 1,
                     text: "mov r0.x".to_owned(),
+                    source: None,
                 },
                 Instruction {
                     index: 2,
                     block: 1,
                     text: "ret @12".to_owned(),
+                    source: None,
                 },
             ],
         },
@@ -101,4 +104,79 @@ fn shader_instrumentation_text_lists_blocks_and_instruction_counts() {
     assert_eq!(view["blocks"][1]["count"], 9);
     assert_eq!(view["instructions"][2]["text"], "ret @12");
     assert!(view["validation"].is_null());
+    assert!(view.get("source_lines").is_none());
+}
+
+#[test]
+fn shader_instrumentation_aggregates_source_line_executions() {
+    let file = "shaders/probe.hlsl";
+    let report = ShaderInstrumentationReport {
+        pipeline: ObjectId::from_raw(7),
+        stage: TraceStage::Fragment,
+        layout: Plan {
+            blocks: vec![
+                Block {
+                    index: 0,
+                    first_instruction: 0,
+                    instruction_count: 2,
+                },
+                Block {
+                    index: 1,
+                    first_instruction: 2,
+                    instruction_count: 1,
+                },
+            ],
+            instructions: vec![
+                Instruction {
+                    index: 0,
+                    block: 0,
+                    text: "mul r0.x".to_owned(),
+                    source: Some(lampas_shader::debug::SourceLocation::new(
+                        Some(file.to_owned()),
+                        12,
+                        3,
+                    )),
+                },
+                Instruction {
+                    index: 1,
+                    block: 0,
+                    text: "add r0.x".to_owned(),
+                    source: Some(lampas_shader::debug::SourceLocation::new(
+                        Some(file.to_owned()),
+                        12,
+                        9,
+                    )),
+                },
+                Instruction {
+                    index: 2,
+                    block: 1,
+                    text: "mov r0.y".to_owned(),
+                    source: Some(lampas_shader::debug::SourceLocation::new(
+                        Some(file.to_owned()),
+                        14,
+                        2,
+                    )),
+                },
+            ],
+        },
+        counters: Counters {
+            blocks: vec![8, 3],
+            instructions: vec![8, 8, 3],
+        },
+    };
+    let text = shader_instrumentation_text(1, 9, &report);
+    assert!(text.contains(
+        "instruction index=0 block=0 count=8 text=\"mul r0.x\" source=shaders/probe.hlsl:12:3"
+    ));
+    assert!(text.contains("source file=shaders/probe.hlsl line=12 executions=8 instructions=16"));
+    assert!(text.contains("source file=shaders/probe.hlsl line=14 executions=3 instructions=3"));
+    let view = serde_json::to_value(shader_instrumentation_view(1, 9, &report)).unwrap();
+    assert_eq!(view["instructions"][0]["source"]["file"], file);
+    assert_eq!(view["instructions"][0]["source"]["line"], 12);
+    assert_eq!(view["source_lines"][0]["file"], file);
+    assert_eq!(view["source_lines"][0]["line"], 12);
+    assert_eq!(view["source_lines"][0]["executions"], 8);
+    assert_eq!(view["source_lines"][0]["instructions"], 16);
+    assert_eq!(view["source_lines"][1]["line"], 14);
+    assert_eq!(view["source_lines"][1]["executions"], 3);
 }

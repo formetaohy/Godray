@@ -27,6 +27,61 @@ impl SourceLocation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceFilter {
+    file: Option<String>,
+    line: u32,
+}
+
+impl SourceFilter {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let text = spec.trim();
+        if text.is_empty() {
+            return Err("source filter is empty".to_owned());
+        }
+        let (file, line) = match text.rsplit_once(':') {
+            Some((file, line))
+                if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                ((!file.is_empty()).then(|| file.replace('\\', "/")), line)
+            }
+            _ if text.bytes().all(|byte| byte.is_ascii_digit()) => (None, text),
+            _ => return Err("source filter expects FILE:LINE or LINE".to_owned()),
+        };
+        let line: u32 = line
+            .parse()
+            .map_err(|_| "source filter line is outside u32".to_owned())?;
+        if line == 0 {
+            return Err("source filter line must be at least 1".to_owned());
+        }
+        Ok(Self { file, line })
+    }
+
+    pub fn matches(&self, location: &SourceLocation) -> bool {
+        self.matches_parts(location.file.as_deref(), location.line)
+    }
+
+    pub fn matches_parts(&self, file: Option<&str>, line: u32) -> bool {
+        if self.line != line {
+            return false;
+        }
+        let Some(filter) = &self.file else {
+            return true;
+        };
+        let Some(file) = file else {
+            return false;
+        };
+        let file = file.replace('\\', "/").to_ascii_lowercase();
+        let filter = filter.to_ascii_lowercase();
+        file == filter
+            || (file.ends_with(&filter)
+                && file
+                    .as_bytes()
+                    .get(file.len().saturating_sub(filter.len() + 1))
+                    .is_some_and(|byte| *byte == b'/'))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderLine {
     pub offset: u32,
     pub file: Option<String>,
@@ -499,5 +554,32 @@ mod tests {
             "a.hlsl:7"
         );
         assert_eq!(SourceLocation::new(None, 7, 2).text(), "line 7:2");
+    }
+
+    #[test]
+    fn source_filters_match_lines_basenames_and_windows_paths() {
+        let line = SourceFilter::parse("12").unwrap();
+        assert!(line.matches(&SourceLocation::new(None, 12, 3)));
+        assert!(!line.matches(&SourceLocation::new(None, 13, 3)));
+        let file = SourceFilter::parse("shaders/probe.hlsl:9").unwrap();
+        assert!(file.matches(&SourceLocation::new(
+            Some("work\\shaders\\probe.hlsl".to_owned()),
+            9,
+            1
+        )));
+        assert!(!file.matches(&SourceLocation::new(
+            Some("work\\other\\probe.hlsl".to_owned()),
+            9,
+            1
+        )));
+        let windows = SourceFilter::parse("work\\probe.hlsl:4").unwrap();
+        assert!(windows.matches(&SourceLocation::new(
+            Some("work/probe.hlsl".to_owned()),
+            4,
+            0
+        )));
+        assert!(SourceFilter::parse("").is_err());
+        assert!(SourceFilter::parse("0").is_err());
+        assert!(SourceFilter::parse("probe.hlsl").is_err());
     }
 }

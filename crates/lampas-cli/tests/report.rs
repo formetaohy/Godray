@@ -701,6 +701,69 @@ message 1 site=0 stage=fragment pixel 3,4 text=\"line one\\nx=7\"
 }
 
 #[test]
+fn shader_trace_source_filter_keeps_matching_records() {
+    let point = |instruction: &str, file: &str, line: u32| lampas_shader::trace::TracePoint {
+        result_id: 7,
+        instruction: instruction.to_owned(),
+        kind: lampas_shader::trace::ScalarKind::Float32,
+        components: 1,
+        source: Some(lampas_shader::debug::SourceLocation::new(
+            Some(file.to_owned()),
+            line,
+            3,
+        )),
+    };
+    let trace = lampas_replay::trace::Trace {
+        pipeline: ObjectId::from_raw(16),
+        shader: ObjectId::from_raw(15),
+        shader_object: false,
+        stage: lampas_shader::trace::TraceStage::Fragment,
+        group: None,
+        invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        points: vec![
+            point("a", "shaders/probe.hlsl", 10),
+            point("b", "shaders/probe.hlsl", 12),
+            point("c", "shaders/other.hlsl", 12),
+        ],
+        records: vec![
+            lampas_shader::trace::TraceRecord {
+                point: 0,
+                values: vec![lampas_shader::trace::ScalarValue::Float32(1.0)],
+            },
+            lampas_shader::trace::TraceRecord {
+                point: 1,
+                values: vec![lampas_shader::trace::ScalarValue::Float32(2.0)],
+            },
+            lampas_shader::trace::TraceRecord {
+                point: 2,
+                values: vec![lampas_shader::trace::ScalarValue::Float32(3.0)],
+            },
+        ],
+        capacity: 64,
+        truncated: false,
+    };
+    let filters = vec![lampas_shader::debug::SourceFilter::parse("probe.hlsl:12").unwrap()];
+    let text = lampas_cli::report::shader_trace_filtered(&trace, &filters);
+    assert!(text.contains("records 1 "), "{text}");
+    assert!(text.contains("1 shaders/probe.hlsl:12:3 b => 2"), "{text}");
+    assert!(!text.contains(" => 1"), "{text}");
+    assert!(!text.contains(" => 3"), "{text}");
+    let view = lampas_query::view::ShaderTraceView::from_trace(&trace).with_source_filter(&filters);
+    assert_eq!(view.records.len(), 1);
+    assert_eq!(view.records[0].index, 1);
+    assert_eq!(view.records[0].instruction, "b");
+    assert_eq!(view.records[0].description, "2");
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["records"][0]["index"], 1);
+    assert_eq!(json["records"][0]["source"]["line"], 12);
+    assert!(
+        lampas_shader::debug::SourceFilter::parse("probe.hlsl")
+            .unwrap_err()
+            .contains("FILE:LINE")
+    );
+}
+
+#[test]
 fn shader_trace_and_messages_report_source_locations() {
     let source = lampas_shader::debug::SourceLocation::new(Some("shader.hlsl".to_owned()), 12, 3);
     let trace = lampas_replay::trace::Trace {

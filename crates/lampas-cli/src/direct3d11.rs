@@ -1104,6 +1104,7 @@ pub(crate) fn dispatch(
             tess_coord,
             export,
             records,
+            source,
             validate,
             json,
             ..
@@ -1121,6 +1122,7 @@ pub(crate) fn dispatch(
                     "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
+            let filters = crate::parse_source_filters(source)?;
             let shader_stage = direct3d11_stage(*stage, "Direct3D 11 shader trace")?;
             if *records == 0 || *records > lampas_shader::trace::MAX_CAPACITY {
                 return Err(Error::ShaderTraceRecords {
@@ -1149,9 +1151,12 @@ pub(crate) fn dispatch(
                 *records,
             )?;
             Ok(Some(if *json {
-                crate::views::json(&lampas_query::view::ShaderTraceView::from_trace(&trace))?
+                crate::views::json(
+                    &lampas_query::view::ShaderTraceView::from_trace(&trace)
+                        .with_source_filter(&filters),
+                )?
             } else {
-                crate::report::shader_trace(&trace)
+                crate::report::shader_trace_filtered(&trace, &filters)
             }))
         }
         Command::Diff { .. } => Ok(None),

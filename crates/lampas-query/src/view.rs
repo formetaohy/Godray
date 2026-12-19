@@ -344,6 +344,17 @@ pub struct CounterInstructionView {
     pub block: u32,
     pub count: u64,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLocationView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CounterSourceView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub line: u32,
+    pub executions: u64,
+    pub instructions: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -357,6 +368,8 @@ pub struct ShaderInstrumentationView {
     pub group: Option<u32>,
     pub blocks: Vec<CounterBlockView>,
     pub instructions: Vec<CounterInstructionView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_lines: Vec<CounterSourceView>,
     pub validation: Option<ValidationView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<crate::view::ShaderTraceView>,
@@ -400,6 +413,16 @@ impl ShaderInstrumentationView {
                     .copied()
                     .unwrap_or_default(),
                 text: instruction.text.clone(),
+                source: instruction.source.as_ref().map(Into::into),
+            })
+            .collect();
+        let source_lines = lampas_shader::counts::source_executions(layout, counters)
+            .into_iter()
+            .map(|source| CounterSourceView {
+                file: source.file,
+                line: source.line,
+                executions: source.executions,
+                instructions: source.instructions,
             })
             .collect();
         Self {
@@ -412,6 +435,7 @@ impl ShaderInstrumentationView {
             group,
             blocks,
             instructions,
+            source_lines,
             validation: None,
             trace: None,
         }

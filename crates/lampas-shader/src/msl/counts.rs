@@ -335,8 +335,22 @@ pub fn instrument(
         "\n  device metal::atomic_uint* __lampas_count_atomic = reinterpret_cast<device metal::atomic_uint*>(__lampas_count_buffer);\n"
             .to_owned(),
     ));
+    let line_index = crate::debug::LineIndex::new(source);
     for block in &parsed.blocks {
-        let index = plan.append_block(block.instructions.iter().cloned());
+        let instructions = block
+            .instructions
+            .iter()
+            .enumerate()
+            .map(|(ordinal, text)| {
+                let offset = block
+                    .spans
+                    .get(ordinal)
+                    .and_then(|(start, _)| tokens.get(*start).map(|token| token.start))
+                    .unwrap_or(block.start);
+                (text.clone(), Some(line_index.locate(offset)))
+            })
+            .collect::<Vec<_>>();
+        let index = plan.append_located_block(instructions);
         edits.push((
             block.start,
             1,

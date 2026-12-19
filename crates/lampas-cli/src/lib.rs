@@ -194,6 +194,8 @@ pub enum Error {
     ShaderTraceRecords { max: u32 },
     #[error("shader trace selection: {0}")]
     ShaderTraceSelection(&'static str),
+    #[error("source filter: {0}")]
+    SourceFilter(String),
     #[error("shader instrumentation selection: {0}")]
     ShaderInstrumentationSelection(&'static str),
     #[error("shader message limit must be between 1 and {max}")]
@@ -1064,6 +1066,12 @@ enum Command {
             help = "Maximum number of trace records to keep"
         )]
         records: u32,
+        #[arg(
+            long,
+            value_name = "FILE:LINE",
+            help = "Only keep trace records at this source location (FILE:LINE or LINE); may be repeated"
+        )]
+        source: Vec<String>,
         #[arg(long, help = "Enable the validation layer during tracing")]
         validate: bool,
         #[arg(long, help = "Emit machine readable json")]
@@ -2122,6 +2130,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             tess_coord,
             export,
             records,
+            source,
             validate,
             json,
             ..
@@ -2131,6 +2140,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     "--export is only supported for Direct3D 12 ray tracing and state object shader traces",
                 ));
             }
+            let filters = parse_source_filters(&source)?;
             let invocation = trace_invocation(
                 stage,
                 pixel.as_deref(),
@@ -2157,12 +2167,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let view = lampas_query::view::ShaderTraceView::new(
                     &trace.value,
                     trace.validation.as_ref(),
-                );
+                )
+                .with_source_filter(&filters);
                 let text = crate::views::json(&view)?;
                 return crate::finish_probe_json(text, trace.validation.as_ref());
             }
             crate::finish_probe(
-                report::shader_trace(&trace.value),
+                report::shader_trace_filtered(&trace.value, &filters),
                 trace.validation.as_ref(),
             )?
         }
@@ -2455,6 +2466,18 @@ fn parse_overrides(
         overrides.insert_edit(event, id, bytes)?;
     }
     Ok(overrides)
+}
+
+pub(crate) fn parse_source_filters(
+    specs: &[String],
+) -> Result<Vec<lampas_shader::debug::SourceFilter>, Error> {
+    specs
+        .iter()
+        .map(|spec| {
+            lampas_shader::debug::SourceFilter::parse(spec)
+                .map_err(|message| Error::SourceFilter(format!("{spec}: {message}")))
+        })
+        .collect()
 }
 
 fn trace_invocation(
@@ -2828,6 +2851,23 @@ mod tests {
         let error = parse_content_files(&[spec.clone(), spec]).unwrap_err();
         assert!(error.to_string().contains("more than once"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn source_filters_parse_and_reject_invalid_specs() {
+        let filters = parse_source_filters(&["probe.hlsl:12".to_owned(), "7".to_owned()])
+            .expect("valid filters");
+        assert_eq!(filters.len(), 2);
+        assert!(
+            filters[0].matches(&lampas_shader::debug::SourceLocation::new(
+                Some("work\\shaders\\probe.hlsl".to_owned()),
+                12,
+                1,
+            ))
+        );
+        assert!(filters[1].matches(&lampas_shader::debug::SourceLocation::new(None, 7, 1)));
+        let error = parse_source_filters(&["probe.hlsl".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("FILE:LINE"));
     }
 
     #[test]

@@ -972,6 +972,7 @@ pub(crate) fn dispatch(
             tess_coord,
             export,
             records,
+            source,
             validate,
             json,
             ..
@@ -984,6 +985,7 @@ pub(crate) fn dispatch(
                     "--group is only supported for Vulkan ray tracing pipelines",
                 ));
             }
+            let filters = crate::parse_source_filters(source)?;
             let trace_stage = match stage {
                 crate::ShaderTraceArg::Vertex => lampas_shader::trace::TraceStage::Vertex,
                 crate::ShaderTraceArg::TessellationControl => {
@@ -1041,9 +1043,12 @@ pub(crate) fn dispatch(
                 *records,
             )?;
             Ok(Some(if *json {
-                crate::views::json(&lampas_query::view::ShaderTraceView::from_trace(&trace))?
+                crate::views::json(
+                    &lampas_query::view::ShaderTraceView::from_trace(&trace)
+                        .with_source_filter(&filters),
+                )?
             } else {
-                crate::report::shader_trace(&trace)
+                crate::report::shader_trace_filtered(&trace, &filters)
             }))
         }
         Command::Acceleration {

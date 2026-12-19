@@ -219,6 +219,30 @@ fn counts_rejects_stage_mismatch_and_unsupported_stages() {
 }
 
 #[test]
+fn counts_plan_records_source_lines() {
+    let result = instrument(
+        SOURCE,
+        &Config {
+            function: "shade".to_owned(),
+            stage: TraceStage::Fragment,
+            reserved_buffers: vec![0],
+        },
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap();
+    let instruction = result
+        .plan
+        .instructions
+        .iter()
+        .find(|instruction| instruction.text == "d = d + params.x;")
+        .expect("conditional assignment");
+    let source = instruction.source.as_ref().expect("source line");
+    assert_eq!(source.file, None);
+    assert_eq!(source.line, 7);
+    assert!(source.column > 0);
+}
+
+#[test]
 fn counts_plan_records_all_statements_including_loop_header_condition() {
     let result = instrument(
         r#"

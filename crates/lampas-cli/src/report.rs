@@ -2298,17 +2298,38 @@ fn messages_text_kind(
 }
 
 pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
+    shader_trace_filtered(trace, &[])
+}
+
+pub fn shader_trace_filtered(
+    trace: &lampas_replay::trace::Trace,
+    filters: &[lampas_shader::debug::SourceFilter],
+) -> String {
     let group = trace
         .group
         .map(|index| format!(" group {index}"))
         .unwrap_or_default();
+    let records: Vec<&lampas_shader::trace::TraceRecord> = trace
+        .records
+        .iter()
+        .filter(|record| {
+            if filters.is_empty() {
+                return true;
+            }
+            trace
+                .points
+                .get(record.point as usize)
+                .and_then(|point| point.source.as_ref())
+                .is_some_and(|source| filters.iter().any(|filter| filter.matches(source)))
+        })
+        .collect();
     let mut out = if trace.shader_object {
         format!(
             "trace shaderObject {} stage {}{group} invocation {} records {} capacity {} truncated {}\n",
             trace.pipeline,
             trace.stage.name(),
             trace.invocation.describe(),
-            trace.records.len(),
+            records.len(),
             trace.capacity,
             flag(trace.truncated),
         )
@@ -2319,12 +2340,12 @@ pub fn shader_trace(trace: &lampas_replay::trace::Trace) -> String {
             trace.shader,
             trace.stage.name(),
             trace.invocation.describe(),
-            trace.records.len(),
+            records.len(),
             trace.capacity,
             flag(trace.truncated),
         )
     };
-    for (ordinal, record) in trace.records.iter().enumerate() {
+    for (ordinal, record) in records.iter().enumerate() {
         let point = &trace.points[record.point as usize];
         let values = record
             .values

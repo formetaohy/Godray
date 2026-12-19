@@ -84,6 +84,36 @@ fn dxil_message_sites_carry_debug_locations() {
 }
 
 #[test]
+fn dxil_counts_plan_carries_debug_locations() {
+    let located = PROBE_IR
+        .replace(
+            "  %4 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 1280136007)  ; WaveReadLaneFirst(value)",
+            "  %4 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 1280136007), !dbg !20  ; WaveReadLaneFirst(value)",
+        )
+        .replace(
+            "!6 = !{i32 4, i32 1, i32 1}",
+            "!6 = !{i32 4, i32 1, i32 1}\n\
+             !8 = !DIFile(filename: \"probe.hlsl\", directory: \"shaders\")\n\
+             !9 = !DISubprogram(name: \"cs_main\", file: !8, line: 1)\n\
+             !20 = !DILocation(line: 9, column: 2, scope: !9)",
+        );
+    let instrumented =
+        lampas_shader::dxil::counts::instrument(&located, 0).expect("count instrumentation");
+    let located: Vec<_> = instrumented
+        .plan
+        .instructions
+        .iter()
+        .filter_map(|instruction| instruction.source.as_ref())
+        .collect();
+    assert!(!located.is_empty());
+    assert!(located.iter().any(|source| {
+        source.file.as_deref() == Some("shaders/probe.hlsl")
+            && source.line == 9
+            && source.column == 2
+    }));
+}
+
+#[test]
 fn dxil_debug_info_exposes_source_language_and_line_table() {
     let located = PROBE_IR
         .replace(

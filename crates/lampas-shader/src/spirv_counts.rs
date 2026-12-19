@@ -105,18 +105,22 @@ pub fn instrument(words: &[Word], spec_id: Option<u32>) -> Result<Instrumented> 
     let spec_id = resolve_instrument_spec_id(&edit, spec_id)?;
     prepare_physical_module(&mut edit);
     let base = emit_address_spec_constant(&mut edit, spec_id);
+    let files = crate::debug::spirv_files(&edit.module);
     let mut plan = Plan::default();
     let mut block_count = 0u32;
     for function in &edit.module.functions {
+        let mut location = None;
         for block in &function.blocks {
             let block_index = plan.blocks.len() as u32;
             let first_instruction = plan.instructions.len() as u32;
             let mut instruction_count = 0u32;
             for instruction in &block.instructions {
+                crate::debug::update_spirv_location(instruction, &files, &mut location);
                 plan.instructions.push(PlanInstruction {
                     index: first_instruction + instruction_count,
                     block: block_index,
                     text: instruction.disassemble(),
+                    source: location.clone(),
                 });
                 instruction_count += 1;
             }

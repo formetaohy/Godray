@@ -897,7 +897,7 @@ pub(crate) fn submissions_text(submissions: &[SubmissionInfo]) -> String {
     out
 }
 
-pub(crate) fn shader_counters_text(
+pub fn shader_counters_text(
     out: &mut String,
     layout: &lampas_shader::counts::Plan,
     counters: &lampas_shader::counts::Counters,
@@ -913,13 +913,29 @@ pub(crate) fn shader_counters_text(
         );
     }
     for instruction in &layout.instructions {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "instruction index={} block={} count={} text={}",
             instruction.index,
             instruction.block,
             counters.instructions[instruction.index as usize],
-            crate::adapter::format::quote(&instruction.text)
+            quote(&instruction.text)
+        );
+        if let Some(source) = &instruction.source {
+            let _ = write!(out, " source={}", source.text());
+        }
+        out.push('\n');
+    }
+    for source in lampas_shader::counts::source_executions(layout, counters) {
+        let file = source
+            .file
+            .as_deref()
+            .map(quote)
+            .unwrap_or_else(|| "-".to_owned());
+        let _ = writeln!(
+            out,
+            "source file={} line={} executions={} instructions={}",
+            file, source.line, source.executions, source.instructions
         );
     }
 }

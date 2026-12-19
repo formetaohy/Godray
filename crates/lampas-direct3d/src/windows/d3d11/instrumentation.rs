@@ -123,8 +123,13 @@ pub fn shader_instrumentation(
         "Direct3D 11 shader instrumentation",
     )?;
     let expected = trace_stage(stage);
-    let instrumented = lampas_shader::dxbc::counts::instrument_reserved(&shader.bytecode, 0)
-        .map_err(|error| windows_error(format!("Direct3D 11 shader instrumentation: {error}")))?;
+    let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, &shader.bytecode);
+    let instrumented = lampas_shader::dxbc::counts::instrument_reserved_with_lines(
+        &shader.bytecode,
+        0,
+        lines.as_ref(),
+    )
+    .map_err(|error| windows_error(format!("Direct3D 11 shader instrumentation: {error}")))?;
     let buffer_bytes = usize::try_from(instrumented.plan.buffer_bytes())
         .map_err(|_| windows_error("Direct3D 11 instrumentation buffer size exceeds this host"))?;
     let mut scene = Scene::new(capture, validate)?;

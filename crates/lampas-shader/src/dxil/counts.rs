@@ -89,6 +89,7 @@ fn instrument_module(
     let library = module.is_library();
     let entry_node = entry.node;
     let entry_symbol = entry.symbol;
+    let debug = module.debug_resolver();
     let resource_node = module
         .entry_node_ids()?
         .into_iter()
@@ -157,15 +158,15 @@ fn instrument_module(
         while position < end && is_phi(&code[position]) {
             position += 1;
         }
-        let instructions: Vec<String> = code[*start..end]
+        let instructions: Vec<(String, Option<crate::debug::SourceLocation>)> = code[*start..end]
             .iter()
             .filter(|line| instruction_line(line))
-            .map(|line| line.trim().to_owned())
+            .map(|line| (line.trim().to_owned(), debug.location(line)))
             .collect();
         if instructions.is_empty() {
             continue;
         }
-        let block = plan.append_block(instructions);
+        let block = plan.append_located_block(instructions);
         insertions.insert(position, block);
     }
     if !plan.blocks.is_empty() {

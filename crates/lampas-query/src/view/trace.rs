@@ -234,6 +234,23 @@ impl ShaderTraceView {
         self.validation = validation;
         self
     }
+
+    pub fn with_source_filter(mut self, filters: &[lampas_shader::debug::SourceFilter]) -> Self {
+        if filters.is_empty() {
+            return self;
+        }
+        self.records.retain(|record| {
+            record.source.as_ref().is_some_and(|source| {
+                filters
+                    .iter()
+                    .any(|filter| filter.matches_parts(source.file.as_deref(), source.line))
+            })
+        });
+        for (index, record) in self.records.iter_mut().enumerate() {
+            record.index = index + 1;
+        }
+        self
+    }
 }
 
 pub fn validation_view(report: &lampas_replay::ValidationReport) -> ValidationView {

@@ -332,6 +332,36 @@ fn dxbc_trace_points_use_external_pdb_source_lines() {
 }
 
 #[test]
+fn dxbc_counts_plan_uses_external_pdb_source_lines() {
+    let table = LineTable::parse(FLOW_PDB).expect("flow line table");
+    let instrumented =
+        lampas_shader::dxbc::counts::instrument_reserved_with_lines(FLOW, 0, Some(&table))
+            .expect("count instrumentation");
+    let lines: Vec<u32> = instrumented
+        .plan
+        .instructions
+        .iter()
+        .filter_map(|instruction| instruction.source.as_ref().map(|source| source.line))
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().all(|line| (8..=27).contains(line)),
+        "{lines:?}"
+    );
+    for instruction in &instrumented.plan.instructions {
+        if let Some(source) = &instruction.source {
+            assert!(
+                source
+                    .file
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with("dxbc_flow_probe.hlsl")),
+                "{source:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn stripped_dxbc_without_pdb_keeps_inferred_reflection() {
     let base = reflection(STRIPPED, ShaderStage::Fragment)
         .expect("base reflection parses")

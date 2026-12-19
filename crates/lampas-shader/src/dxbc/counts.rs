@@ -98,6 +98,14 @@ pub fn instrument(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> 
 }
 
 pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> {
+    instrument_reserved_with_lines(code, reserved_uav_slots, None)
+}
+
+pub fn instrument_reserved_with_lines(
+    code: &[u8],
+    reserved_uav_slots: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
+) -> Result<Instrumented> {
     let mut container = Container::parse(code)?;
     let chunk_index = container
         .chunks
@@ -185,11 +193,16 @@ pub fn instrument_reserved(code: &[u8], reserved_uav_slots: u32) -> Result<Instr
     let mut plan = Plan::default();
     let mut block_at_start = std::collections::BTreeMap::new();
     for block in &blocks {
-        let block_index = plan.append_block(
-            block
-                .iter()
-                .map(|index| instruction_text(&instructions[*index])),
-        );
+        let block_index = plan.append_located_block(block.iter().map(|index| {
+            let instruction = &instructions[*index];
+            let source = lines.and_then(|table| {
+                u32::try_from(instruction.start)
+                    .ok()
+                    .and_then(|offset| offset.checked_mul(4))
+                    .and_then(|offset| table.lookup(offset))
+            });
+            (instruction_text(instruction), source)
+        }));
         let first = instructions[block[0]].start;
         block_at_start.insert(first, block_index);
     }

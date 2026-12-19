@@ -2,6 +2,7 @@ use lampas_shader::debug::SourceLocation;
 use lampas_shader::dxil::bitcode::{Block, Entry};
 use lampas_shader::metallib::air;
 use lampas_shader::metallib::air::bitwrite::Writer;
+use lampas_shader::trace::TraceStage;
 
 fn chars(text: &[u8]) -> Vec<u64> {
     text.iter().map(|byte| u64::from(*byte)).collect()
@@ -196,6 +197,29 @@ fn with_debug_locations(encoded: &[u8], debug: &[&[u8]]) -> Vec<u8> {
     }
     let _ = debug;
     writer.finish()
+}
+
+#[test]
+fn air_counts_plan_carries_instruction_sources() {
+    let (mut module, _) = build_kernel_with_sources();
+    module.functions[0].instruction_sources.clear();
+    let encoded = air::encode(&module).expect("encode");
+    let bitcode = with_debug_locations(&encoded, &[]);
+    let instrumented =
+        air::instrument::instrument_counts(&bitcode, "main", TraceStage::Compute, &[1])
+            .expect("instrument counts");
+    let sources: Vec<_> = instrumented
+        .layout
+        .instructions
+        .iter()
+        .filter_map(|instruction| instruction.source.as_ref())
+        .collect();
+    assert!(!sources.is_empty());
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.file.as_deref() == Some("src/shader.metal") && source.line == 9)
+    );
 }
 
 #[test]

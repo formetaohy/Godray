@@ -58,6 +58,40 @@ fn branched_compute_module() -> Vec<u32> {
 }
 
 #[test]
+fn counts_plan_carries_spirv_source_lines() {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    let mut string = vec![10];
+    string.extend(pack_name("shader.hlsl"));
+    words.extend(inst(Op::String, &string));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFunction, &[5, 2]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 5]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Line, &[10, 15, 6]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    let instrumented = instrument(&words, None).unwrap();
+    assert_eq!(instrumented.plan.instructions.len(), 2);
+    assert_eq!(
+        instrumented.plan.instructions[1].source,
+        Some(lampas_shader::debug::SourceLocation::new(
+            Some("shader.hlsl".to_owned()),
+            15,
+            6
+        ))
+    );
+}
+
+#[test]
 fn instruments_every_basic_block_with_an_atomic_counter() {
     let instrumented = instrument(&branched_compute_module(), None).unwrap();
     assert_eq!(instrumented.spec_id, 64);

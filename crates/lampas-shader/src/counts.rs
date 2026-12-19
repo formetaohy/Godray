@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::debug::SourceLocation;
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +15,15 @@ pub struct Instruction {
     pub index: u32,
     pub block: u32,
     pub text: String,
+    pub source: Option<SourceLocation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceExecution {
+    pub file: Option<String>,
+    pub line: u32,
+    pub executions: u64,
+    pub instructions: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,14 +79,22 @@ fn blocks_from_bytes(bytes: &[u8], count: usize) -> Vec<u64> {
 
 impl Plan {
     pub fn append_block(&mut self, block_instructions: impl IntoIterator<Item = String>) -> u32 {
+        self.append_located_block(block_instructions.into_iter().map(|text| (text, None)))
+    }
+
+    pub fn append_located_block(
+        &mut self,
+        block_instructions: impl IntoIterator<Item = (String, Option<SourceLocation>)>,
+    ) -> u32 {
         let index = self.blocks.len() as u32;
         let first_instruction = self.instructions.len() as u32;
         let mut count = 0u32;
-        for text in block_instructions {
+        for (text, source) in block_instructions {
             self.instructions.push(Instruction {
                 index: first_instruction + count,
                 block: index,
                 text,
+                source,
             });
             count += 1;
         }
@@ -84,5 +104,86 @@ impl Plan {
             instruction_count: count,
         });
         index
+    }
+}
+
+pub fn source_executions(plan: &Plan, counters: &Counters) -> Vec<SourceExecution> {
+    let mut entries: BTreeMap<(Option<String>, u32), (u64, u64)> = BTreeMap::new();
+    let mut block_lines: BTreeMap<u32, BTreeSet<(Option<String>, u32)>> = BTreeMap::new();
+    for instruction in &plan.instructions {
+        let Some(source) = &instruction.source else {
+            continue;
+        };
+        let key = (source.file.clone(), source.line);
+        let entry = entries.entry(key.clone()).or_default();
+        let count = counters
+            .instructions
+            .get(instruction.index as usize)
+            .copied()
+            .unwrap_or(0);
+        entry.1 = entry.1.saturating_add(count);
+        if block_lines
+            .entry(instruction.block)
+            .or_default()
+            .insert(key)
+        {
+            let block_count = counters
+                .blocks
+                .get(instruction.block as usize)
+                .copied()
+                .unwrap_or(0);
+            entry.0 = entry.0.saturating_add(block_count);
+        }
+    }
+    entries
+        .into_iter()
+        .map(
+            |((file, line), (executions, instructions))| SourceExecution {
+                file,
+                line,
+                executions,
+                instructions,
+            },
+        )
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_executions_count_each_line_once_per_block() {
+        let source = |line| Some(SourceLocation::new(Some("shader.hlsl".to_owned()), line, 0));
+        let mut plan = Plan::default();
+        plan.append_located_block([
+            ("a".to_owned(), source(4)),
+            ("b".to_owned(), source(4)),
+            ("c".to_owned(), source(5)),
+            ("d".to_owned(), None),
+        ]);
+        plan.append_located_block([("e".to_owned(), source(4))]);
+        let counters = Counters {
+            blocks: vec![10, 3],
+            instructions: vec![10, 10, 10, 10, 3],
+        };
+        let rows = source_executions(&plan, &counters);
+        assert_eq!(
+            rows,
+            vec![
+                SourceExecution {
+                    file: Some("shader.hlsl".to_owned()),
+                    line: 4,
+                    executions: 13,
+                    instructions: 23,
+                },
+                SourceExecution {
+                    file: Some("shader.hlsl".to_owned()),
+                    line: 5,
+                    executions: 10,
+                    instructions: 10,
+                },
+            ]
+        );
     }
 }
