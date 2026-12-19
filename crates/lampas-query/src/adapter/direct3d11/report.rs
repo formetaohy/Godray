@@ -127,6 +127,14 @@ fn pixel_info(kind: &md::ResourceKind) -> (Option<PixelInfo>, Option<String>) {
 }
 
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
+    query_frame_with_access(capture, frame, &BTreeMap::new())
+}
+
+pub fn query_frame_with_access(
+    capture: &Capture,
+    frame: u32,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
         events: Vec::new(),
@@ -152,13 +160,24 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut state = D3d11DrawState::default();
     let mut access_cache = BTreeMap::new();
     for (index, command) in entry.commands.iter().enumerate() {
-        let accesses = command_accesses(capture, command, &mut state, 0, &mut access_cache);
+        let event_id = index as u32 + 1;
+        let mut dynamic = Vec::new();
+        let accesses = command_accesses(
+            capture,
+            command,
+            &mut state,
+            0,
+            &mut access_cache,
+            traces.get(&event_id),
+            &mut dynamic,
+        );
         let mut event = Event::new(
-            index as u32 + 1,
+            event_id,
             event_kind(command),
             crate::adapter::direct3d11::command_description(command),
         )
         .with_accesses(accesses);
+        event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
         }
@@ -318,7 +337,7 @@ fn event_kind(command: &md::Command) -> EventKind {
     }
 }
 
-fn view_target(capture: &Capture, id: ObjectId) -> (Option<ObjectId>, md::ViewKind) {
+pub(crate) fn view_target(capture: &Capture, id: ObjectId) -> (Option<ObjectId>, md::ViewKind) {
     match capture.views.get(&id) {
         Some(view) => (Some(view.resource), view.kind),
         None => (Some(id), md::ViewKind::ShaderResource),
@@ -386,9 +405,13 @@ fn push_shader_access(
     state: &D3d11DrawState,
     stages: &[md::ShaderStage],
     cache: &mut ShaderAccessCache,
+    skip: &[lampas_shader::reflect::ShaderStage],
     out: &mut Vec<ResourceAccess>,
 ) {
     for &stage in stages {
+        if skip.contains(&super::access::shader_stage(stage)) {
+            continue;
+        }
         let index = stage_index(stage);
         let Some(shader) = state.shaders[index] else {
             continue;
@@ -478,6 +501,8 @@ fn command_accesses(
     state: &mut D3d11DrawState,
     depth: u32,
     cache: &mut ShaderAccessCache,
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
+    dynamic_out: &mut Vec<crate::ResourceDynamicAccess>,
 ) -> Vec<ResourceAccess> {
     let mut out: Vec<ResourceAccess> = Vec::new();
     if let md::Command::ExecuteCommandList {
@@ -489,9 +514,17 @@ fn command_accesses(
             && let Some(command_list) = capture.command_lists.get(list)
         {
             let mut inner = state.clone();
+            let mut discarded = Vec::new();
             for inner_command in &command_list.commands {
-                for access in command_accesses(capture, inner_command, &mut inner, depth + 1, cache)
-                {
+                for access in command_accesses(
+                    capture,
+                    inner_command,
+                    &mut inner,
+                    depth + 1,
+                    cache,
+                    None,
+                    &mut discarded,
+                ) {
                     if let Some(existing) = out
                         .iter_mut()
                         .find(|candidate| candidate.resource == access.resource)
@@ -716,6 +749,12 @@ fn command_accesses(
         if let Some(depth) = state.depth_stencil {
             push_view(capture, &mut out, depth, Access::Write);
         }
+        let mapped =
+            dynamic.map(|dynamic| super::access::map_event_access(capture, state, dynamic));
+        let skip = mapped
+            .as_ref()
+            .map(|mapped| mapped.stages.as_slice())
+            .unwrap_or(&[]);
         push_shader_access(
             capture,
             state,
@@ -727,10 +766,36 @@ fn command_accesses(
                 md::ShaderStage::Pixel,
             ],
             cache,
+            skip,
             &mut out,
         );
+        if let Some(mapped) = mapped {
+            for detail in mapped.resources.into_values() {
+                push_access(&mut out, detail.resource, detail.access);
+                dynamic_out.push(detail);
+            }
+        }
     } else if is_dispatch_command(command) {
-        push_shader_access(capture, state, &[md::ShaderStage::Compute], cache, &mut out);
+        let mapped =
+            dynamic.map(|dynamic| super::access::map_event_access(capture, state, dynamic));
+        let skip = mapped
+            .as_ref()
+            .map(|mapped| mapped.stages.as_slice())
+            .unwrap_or(&[]);
+        push_shader_access(
+            capture,
+            state,
+            &[md::ShaderStage::Compute],
+            cache,
+            skip,
+            &mut out,
+        );
+        if let Some(mapped) = mapped {
+            for detail in mapped.resources.into_values() {
+                push_access(&mut out, detail.resource, detail.access);
+                dynamic_out.push(detail);
+            }
+        }
     }
     apply_state_command(capture, state, command, depth);
     out
@@ -1004,14 +1069,14 @@ pub fn passes_view(capture: &Capture, frame: u32) -> PassesView {
 }
 
 #[derive(Clone, Copy)]
-struct D3d11ConstantBuffer {
-    buffer: ObjectId,
+pub(crate) struct D3d11ConstantBuffer {
+    pub(crate) buffer: ObjectId,
     first_constant: u32,
     num_constants: Option<u32>,
 }
 
 #[derive(Clone)]
-struct D3d11DrawState {
+pub(crate) struct D3d11DrawState {
     context_state: Option<ObjectId>,
     saved_states: BTreeMap<Option<ObjectId>, D3d11DrawState>,
     input_layout: Option<ObjectId>,
@@ -1022,13 +1087,13 @@ struct D3d11DrawState {
     topology: Option<u32>,
     shaders: [Option<ObjectId>; 6],
     class_instances: [Vec<Option<ObjectId>>; 6],
-    constant_buffers: [BTreeMap<u32, D3d11ConstantBuffer>; 6],
-    shader_resources: [BTreeMap<u32, ObjectId>; 6],
+    pub(crate) constant_buffers: [BTreeMap<u32, D3d11ConstantBuffer>; 6],
+    pub(crate) shader_resources: [BTreeMap<u32, ObjectId>; 6],
     samplers: [BTreeMap<u32, Option<ObjectId>>; 6],
     render_targets: Vec<Option<ObjectId>>,
     depth_stencil: Option<ObjectId>,
-    cs_uavs: BTreeMap<u32, ObjectId>,
-    om_uavs: BTreeMap<u32, ObjectId>,
+    pub(crate) cs_uavs: BTreeMap<u32, ObjectId>,
+    pub(crate) om_uavs: BTreeMap<u32, ObjectId>,
     blend_state: Option<ObjectId>,
     blend_factor: Option<[f32; 4]>,
     sample_mask: u32,
@@ -1129,7 +1194,7 @@ fn apply_slot_values<T: Clone>(
     }
 }
 
-fn stage_index(stage: md::ShaderStage) -> usize {
+pub(crate) fn stage_index(stage: md::ShaderStage) -> usize {
     stage.code() as usize
 }
 
@@ -1992,7 +2057,16 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         });
     }
     let mut access_state = state.clone();
-    let accesses = command_accesses(capture, command, &mut access_state, 0, &mut BTreeMap::new());
+    let mut dynamic = Vec::new();
+    let accesses = command_accesses(
+        capture,
+        command,
+        &mut access_state,
+        0,
+        &mut BTreeMap::new(),
+        None,
+        &mut dynamic,
+    );
     let unique: BTreeSet<u32> = accesses
         .iter()
         .map(|access| access.resource.raw())

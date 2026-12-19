@@ -622,12 +622,14 @@ fn resources_view(
 enum DynamicApi {
     Vulkan,
     Direct3D12,
+    Direct3D11,
 }
 
 fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
     match capture_api(capture)? {
         GraphicsApi::Vulkan => Ok(DynamicApi::Vulkan),
         GraphicsApi::Direct3D12 => Ok(DynamicApi::Direct3D12),
+        GraphicsApi::Direct3D11 => Ok(DynamicApi::Direct3D11),
         api => Err(Error::DynamicAccessUnsupported { api: api.name() }),
     }
 }
@@ -642,6 +644,24 @@ fn direct3d12_usage(
     let index = data.select_frame(frame)?;
     let traces = lampas_query::adapter::direct3d::access::probe_frame(&data, index)?;
     let query = lampas_query::adapter::direct3d::query_frame_with_access(&data, index, &traces);
+    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
+        Error::MissingResource {
+            path: capture.to_path_buf(),
+            resource,
+        }
+    })
+}
+
+fn direct3d11_usage(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::Usage, Error> {
+    let data = session.direct3d11(capture)?;
+    let index = data.select_frame(frame)?;
+    let traces = lampas_query::adapter::direct3d11::access::probe_frame(&data, index)?;
+    let query = lampas_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces);
     lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
         Error::MissingResource {
             path: capture.to_path_buf(),
@@ -676,6 +696,10 @@ fn dynamic_usage_text(
             let usage = direct3d12_usage(capture, frame, resource, session)?;
             Ok(lampas_query::adapter::query_report::usage_text(&usage))
         }
+        DynamicApi::Direct3D11 => {
+            let usage = direct3d11_usage(capture, frame, resource, session)?;
+            Ok(lampas_query::adapter::query_report::usage_text(&usage))
+        }
     }
 }
 
@@ -706,6 +730,10 @@ fn dynamic_usage_json(
             let usage = direct3d12_usage(capture, frame, resource, session)?;
             json(&usage)
         }
+        DynamicApi::Direct3D11 => {
+            let usage = direct3d11_usage(capture, frame, resource, session)?;
+            json(&usage)
+        }
     }
 }
 
@@ -714,6 +742,7 @@ fn dynamic_constants(
     frame: Option<u32>,
     event: u32,
     stage: Option<lampas_shader::reflect::ShaderStage>,
+    pdb_dirs: &[std::path::PathBuf],
     emit_json: bool,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
@@ -750,7 +779,26 @@ fn dynamic_constants(
                 index,
                 event,
                 stage,
-                &[],
+                pdb_dirs,
+                Some(&dynamic),
+            )?;
+            if emit_json {
+                json(&report)
+            } else {
+                Ok(lampas_query::constants::constants_text(&report))
+            }
+        }
+        DynamicApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            let dynamic =
+                lampas_query::adapter::direct3d11::access::probe_event(&data, index, event)?;
+            let report = lampas_query::adapter::direct3d11::constants_report_with_dynamic(
+                &data,
+                index,
+                event,
+                stage,
+                pdb_dirs,
                 Some(&dynamic),
             )?;
             if emit_json {
@@ -851,6 +899,37 @@ fn dynamic_history(
                 )?)
             }
         }
+        DynamicApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            if emit_json {
+                Ok(lampas_query::adapter::direct3d11::history_json_dynamic(
+                    &data,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                )?)
+            } else {
+                Ok(lampas_query::adapter::direct3d11::history_text_dynamic(
+                    &data,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                )?)
+            }
+        }
     }
 }
 
@@ -894,6 +973,12 @@ fn flow_view(
                 let index = data.select_frame(frame)?;
                 let traces = lampas_query::adapter::direct3d::access::probe_frame(&data, index)?;
                 lampas_query::adapter::direct3d::query_frame_with_access(&data, index, &traces)
+            }
+            DynamicApi::Direct3D11 => {
+                let data = session.direct3d11(capture)?;
+                let index = data.select_frame(frame)?;
+                let traces = lampas_query::adapter::direct3d11::access::probe_frame(&data, index)?;
+                lampas_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces)
             }
         }
     } else {
@@ -1134,6 +1219,7 @@ pub(crate) fn dispatch(
             event,
             stage,
             dynamic: true,
+            debug,
             json: emit_json,
             ..
         } => Ok(Some(dynamic_constants(
@@ -1141,6 +1227,7 @@ pub(crate) fn dispatch(
             frame,
             *event,
             stage.map(crate::search::trace_stage),
+            &debug.pdb_dir,
             *emit_json,
             session,
         )?)),

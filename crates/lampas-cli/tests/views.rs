@@ -567,16 +567,15 @@ fn direct3d11_flow_traces_producers_and_consumers() {
         unknown.text
     );
     let dynamic_flow = run_command(format!("flow {path} 3 --dynamic"));
-    assert_eq!(dynamic_flow.code, 1);
-    assert!(
-        dynamic_flow.text.contains("only supported for Vulkan"),
-        "{}",
-        dynamic_flow.text
-    );
+    assert_eq!(dynamic_flow.code, 0, "{}", dynamic_flow.text);
+    assert_eq!(dynamic_flow.text, text.text);
     let dynamic_usage = run_command(format!("usage {path} 1 --dynamic"));
-    assert_eq!(dynamic_usage.code, 1);
+    assert_eq!(dynamic_usage.code, 0, "{}", dynamic_usage.text);
     assert!(
-        dynamic_usage.text.contains("only supported for Vulkan"),
+        dynamic_usage
+            .text
+            .lines()
+            .any(|line| line.starts_with("3 write")),
         "{}",
         dynamic_usage.text
     );

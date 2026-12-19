@@ -44,6 +44,7 @@ pub use capture::lampas_direct3d_attach;
 #[cfg(windows)]
 pub use d3d11::{
     capture_mesh as capture_mesh_d3d11, capture_meshes as capture_meshes_d3d11,
+    dynamic_access as dynamic_access_d3d11, dynamic_access_frame as dynamic_access_frame_d3d11,
     instrumentation as instrumentation_d3d11, mesh as mesh_d3d11, messages as messages_d3d11,
     profile as profile_d3d11, read_stream_output_vertices as read_stream_output_vertices_d3d11,
     replay as replay_d3d11, shader_instrumentation as shader_instrumentation_d3d11,
@@ -316,6 +317,32 @@ pub fn shader_trace_d3d11(
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 11 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn dynamic_access_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _event: u32,
+    _validate: bool,
+) -> Result<lampas_shader::access_trace::DynamicAccess, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 dynamic shader access tracing is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn dynamic_access_frame_d3d11(
+    _capture: &crate::d3d11::Capture,
+    _frame: u32,
+    _validate: bool,
+) -> Result<
+    std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    crate::file::Error,
+> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 11 dynamic shader access tracing is only available on Windows".to_owned(),
     ))
 }
 

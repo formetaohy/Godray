@@ -118,6 +118,8 @@ pub enum Error {
     TraceInput { variable: u32 },
     #[error("dxbc bytecode is malformed: {0}")]
     DxbcMalformed(&'static str),
+    #[error("dxbc access trace counter buffer holds {bytes} bytes, but {needed} are required")]
+    DxbcAccessBuffer { bytes: usize, needed: usize },
     #[error("dxbc instrumentation cannot handle {0}")]
     DxbcUnsupported(String),
     #[error("dxil runtime data is malformed: {0}")]

@@ -1,3 +1,4 @@
+mod access;
 mod capture;
 mod content;
 mod instrumentation;
@@ -13,6 +14,7 @@ mod snapshot;
 mod trace;
 mod translate;
 
+pub use access::{dynamic_access, dynamic_access_frame};
 pub(crate) use capture::{
     DeviceOwner, ORIGINAL_CREATE_DEVICE, ORIGINAL_CREATE_DEVICE_AND_SWAP_CHAIN, attach,
     create_device_and_swap_chain_hook, create_device_hook, device_owner, is_foreign_device,

@@ -26,7 +26,7 @@ const OP_DCL_INPUT_PS_SIV: u16 = 100;
 const OP_DCL_UAV_RAW: u16 = 157;
 const OP_DCL_UAV_TYPED: u16 = 156;
 const OP_DCL_UAV_STRUCTURED: u16 = 158;
-const OP_CUSTOMDATA: u16 = 53;
+pub(super) const OP_CUSTOMDATA: u16 = 53;
 const OP_SYNC: u16 = 190;
 const OP_HS_DECLS: u16 = 113;
 const OP_HS_CONTROL_POINT_PHASE: u16 = 114;
@@ -401,6 +401,53 @@ pub(super) fn uav_operand(slot: u32, mask: u8, model: ResourceModel) -> Vec<u32>
         ResourceModel::Legacy => vec![descriptor | (1 << 20), slot],
         ResourceModel::FiveOne => vec![descriptor | (1 << 21), 0, slot],
     }
+}
+
+pub(super) fn uav_pointer_operand(slot: u32, model: ResourceModel) -> Vec<u32> {
+    match model {
+        ResourceModel::Legacy => vec![0x0011_e000, slot],
+        ResourceModel::FiveOne => vec![0x0021_e000, 0, slot],
+    }
+}
+
+pub(super) fn used_uav_slots(
+    tokens: &[u32],
+    instructions: &[Instruction],
+    model: ResourceModel,
+) -> Result<[bool; MAX_UAV_SLOTS as usize]> {
+    let mut used = [false; MAX_UAV_SLOTS as usize];
+    for instruction in instructions {
+        if !matches!(instruction.opcode, 156..=158) {
+            continue;
+        }
+        let end = instruction.start + instruction.len;
+        let mut position = instruction.start + 1;
+        if tokens[instruction.start] & 0x8000_0000 != 0 {
+            position = skip_extended(tokens, position, end)?;
+        }
+        if model == ResourceModel::FiveOne {
+            if position + 3 < end {
+                let lower = tokens[position + 2];
+                let upper = tokens[position + 3];
+                if lower <= upper && lower < MAX_UAV_SLOTS {
+                    for slot in lower..=upper.min(MAX_UAV_SLOTS - 1) {
+                        used[slot as usize] = true;
+                    }
+                }
+            }
+        } else if position + 1 < end {
+            let operand = tokens[position];
+            let register_type = (operand >> 12) & 0xff;
+            let dimension = (operand >> 20) & 3;
+            if register_type == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && dimension == 1 {
+                let slot = tokens[position + 1];
+                if slot < MAX_UAV_SLOTS {
+                    used[slot as usize] = true;
+                }
+            }
+        }
+    }
+    Ok(used)
 }
 
 pub(super) fn uav_declaration(slot: u32, model: ResourceModel) -> Vec<u32> {

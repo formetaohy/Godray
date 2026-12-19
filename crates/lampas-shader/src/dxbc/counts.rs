@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use super::mnemonics::mnemonic;
 use super::trace::{
     Container, Instruction, ResourceModel, dest_temp, emit, immediate, is_declaration,
-    parse_instructions, skip_extended, uav_declaration,
+    parse_instructions, uav_declaration, uav_pointer_operand, used_uav_slots,
 };
 
 const OP_DCL_TEMPS: u16 = 104;
@@ -19,8 +19,6 @@ const OP_HS_DECLS: u16 = 113;
 const OP_HS_CONTROL_POINT_PHASE: u16 = 114;
 const OP_HS_FORK_PHASE: u16 = 115;
 const OP_HS_JOIN_PHASE: u16 = 116;
-
-const OPERAND_TYPE_UNORDERED_ACCESS_VIEW: u32 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instrumented {
@@ -81,13 +79,6 @@ fn instruction_text(instruction: &Instruction) -> String {
     }
 }
 
-fn uav_pointer_operand(slot: u32, model: ResourceModel) -> Vec<u32> {
-    match model {
-        ResourceModel::Legacy => vec![0x0011_e000, slot],
-        ResourceModel::FiveOne => vec![0x0021_e000, 0, slot],
-    }
-}
-
 fn emit_increment(out: &mut Vec<u32>, slot: u32, model: ResourceModel, scratch: u32, block: u32) {
     emit(
         out,
@@ -100,46 +91,6 @@ fn emit_increment(out: &mut Vec<u32>, slot: u32, model: ResourceModel, scratch: 
             immediate(1),
         ],
     );
-}
-
-fn used_uav_slots(
-    tokens: &[u32],
-    instructions: &[Instruction],
-    model: ResourceModel,
-) -> Result<[bool; MAX_UAV_SLOTS as usize]> {
-    let mut used = [false; MAX_UAV_SLOTS as usize];
-    for instruction in instructions {
-        if !matches!(instruction.opcode, 156..=158) {
-            continue;
-        }
-        let end = instruction.start + instruction.len;
-        let mut position = instruction.start + 1;
-        if tokens[instruction.start] & 0x8000_0000 != 0 {
-            position = skip_extended(tokens, position, end)?;
-        }
-        if model == ResourceModel::FiveOne {
-            if position + 3 < end {
-                let lower = tokens[position + 2];
-                let upper = tokens[position + 3];
-                if lower <= upper && lower < MAX_UAV_SLOTS {
-                    for slot in lower..=upper.min(MAX_UAV_SLOTS - 1) {
-                        used[slot as usize] = true;
-                    }
-                }
-            }
-        } else if position + 1 < end {
-            let operand = tokens[position];
-            let register_type = (operand >> 12) & 0xff;
-            let dimension = (operand >> 20) & 3;
-            if register_type == OPERAND_TYPE_UNORDERED_ACCESS_VIEW && dimension == 1 {
-                let slot = tokens[position + 1];
-                if slot < MAX_UAV_SLOTS {
-                    used[slot as usize] = true;
-                }
-            }
-        }
-    }
-    Ok(used)
 }
 
 pub fn instrument(code: &[u8], reserved_uav_slots: u32) -> Result<Instrumented> {

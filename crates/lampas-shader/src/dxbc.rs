@@ -1,3 +1,4 @@
+pub mod access_trace;
 pub mod counts;
 pub mod meshout;
 pub mod meshstage;
