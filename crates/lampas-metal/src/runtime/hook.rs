@@ -3833,6 +3833,12 @@ struct CommitPlan {
     indirect_commands: Vec<(lampas_core::ObjectId, Vec<Vec<md::IndirectCommand>>)>,
     present_texture: Option<lampas_core::ObjectId>,
     new_resources: Vec<(lampas_core::ObjectId, md::ResourceKind, usize)>,
+    reused_resources: Vec<(
+        lampas_core::ObjectId,
+        md::ResourceKind,
+        usize,
+        state::ContentBaseline,
+    )>,
 }
 
 type CapturedResource = (lampas_core::ObjectId, md::ResourceKind, usize);
@@ -3893,6 +3899,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             ids.insert(present);
         }
         let mut new_resources = Vec::new();
+        let mut reused_resources = Vec::new();
         for id in ids {
             let (Some(kind), Some(pointer)) = (
                 capturer.resource_kinds.get(&id).cloned(),
@@ -3904,7 +3911,12 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                 .frame_capture
                 .as_ref()
                 .is_some_and(|active| active.resource_ids.contains(&id));
-            if !already {
+            if already {
+                continue;
+            }
+            if let Some(baseline) = capturer.reusable_baseline(id) {
+                reused_resources.push((id, kind, pointer, baseline));
+            } else {
                 new_resources.push((id, kind, pointer));
             }
         }
@@ -3917,6 +3929,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             indirect_commands,
             present_texture: pending.present_texture,
             new_resources,
+            reused_resources,
         });
     });
     let mut start_snapshot: Option<snapshot::Snapshot> = None;
@@ -3966,6 +3979,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         let command_stacks = plan_ref.command_stacks.clone();
         let indirect_commands = plan_ref.indirect_commands.clone();
         let new_resources = plan_ref.new_resources.clone();
+        let reused_resources = plan_ref.reused_resources.clone();
         let present_texture = plan_ref.present_texture;
         let frame = plan_ref.frame;
         let command_count = u32::try_from(commands.len()).unwrap_or(u32::MAX);
@@ -3994,6 +4008,9 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             if let Some(present) = present_texture {
                 writes.insert(present);
             }
+            for resource in &writes {
+                capturer.bump_content_generation(*resource);
+            }
             let active = capturer
                 .frame_capture
                 .get_or_insert_with(|| state::FrameCapture {
@@ -4020,6 +4037,11 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             for entry in new_resources {
                 active.resource_ids.insert(entry.0);
                 active.resources.push(entry);
+            }
+            for (resource, kind, pointer, baseline) in reused_resources {
+                active.resource_ids.insert(resource);
+                active.resources.push((resource, kind, pointer));
+                active.start_reused.insert(resource, baseline);
             }
             if present_texture.is_some() {
                 active.present_texture = present_texture;
@@ -4078,7 +4100,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                         for blocker in &end_snapshot.blockers {
                             capturer.note_blocker(blocker.clone());
                         }
-                        let Some(active) = capturer.frame_capture.take() else {
+                        let Some(mut active) = capturer.frame_capture.take() else {
                             capturer.fail("Metal capture lost the active frame while emitting it");
                             return;
                         };
@@ -4087,13 +4109,6 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             capturer.fail("Metal capture frame has no presented texture");
                             return;
                         };
-                        let stats = active.content_capture_stats();
-                        let reused: Vec<lampas_core::ObjectId> = active
-                            .start_contents
-                            .keys()
-                            .copied()
-                            .filter(|resource| active.reuses_start(*resource))
-                            .collect();
                         capturer.record(md::Record::FrameBegin(frame));
                         let table_states: Vec<(lampas_core::ObjectId, md::FunctionTableState)> =
                             capturer
@@ -4133,35 +4148,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             frame,
                             texture: present,
                         });
-                        for (resource, data) in &active.start_contents {
-                            if !data.is_empty() {
-                                capturer.record(md::Record::Content {
-                                    frame,
-                                    stage: ContentStage::Start,
-                                    resource: *resource,
-                                    data: data.clone(),
-                                });
-                            }
-                        }
-                        for resource in reused {
-                            capturer.record(md::Record::ContentReuse(lampas_model::ContentReuse {
-                                frame,
-                                stage: ContentStage::End,
-                                resource,
-                                source: ContentStage::Start,
-                            }));
-                        }
-                        for (resource, data) in &end_snapshot.contents {
-                            if !data.is_empty() {
-                                capturer.record(md::Record::Content {
-                                    frame,
-                                    stage: ContentStage::End,
-                                    resource: *resource,
-                                    data: data.clone(),
-                                });
-                            }
-                        }
-                        capturer.record(md::Record::ContentStats { frame, stats });
+                        capturer.emit_frame_content(&mut active, frame, &end_snapshot.contents);
                         capturer.record(md::Record::FrameEnd(frame));
                         capturer.frames_presented = frame;
                         if frame == capturer.last_frame {

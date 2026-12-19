@@ -3064,6 +3064,7 @@ struct CommitPlan {
     command_stacks: Vec<u32>,
     indirect_commands: Vec<(ObjectId, Vec<Vec<md::IndirectCommand>>)>,
     new_resources: Vec<(ObjectId, md::ResourceKind, usize)>,
+    reused_resources: Vec<(ObjectId, md::ResourceKind, usize, state::ContentBaseline)>,
 }
 
 fn mtl4_commit(
@@ -3141,6 +3142,7 @@ fn mtl4_commit(
             indirect_commands.push((*buffer, slots));
         }
         let mut new_resources = Vec::new();
+        let mut reused_resources = Vec::new();
         for id in ids {
             let (Some(kind), Some(pointer)) = (
                 capturer.resource_kinds.get(&id).cloned(),
@@ -3152,7 +3154,12 @@ fn mtl4_commit(
                 .frame_capture
                 .as_ref()
                 .is_some_and(|active| active.resource_ids.contains(&id));
-            if !already {
+            if already {
+                continue;
+            }
+            if let Some(baseline) = capturer.reusable_baseline(id) {
+                reused_resources.push((id, kind, pointer, baseline));
+            } else {
                 new_resources.push((id, kind, pointer));
             }
         }
@@ -3163,6 +3170,7 @@ fn mtl4_commit(
             command_stacks,
             indirect_commands,
             new_resources,
+            reused_resources,
         });
     });
     let mut start_snapshot: Option<snapshot::Snapshot> = None;
@@ -3262,6 +3270,7 @@ fn mtl4_commit(
         let command_stacks = plan_ref.command_stacks.clone();
         let indirect_commands = plan_ref.indirect_commands.clone();
         let new_resources = plan_ref.new_resources.clone();
+        let reused_resources = plan_ref.reused_resources.clone();
         let frame = plan_ref.frame;
         state::observe(|capturer| {
             let (blockers, contents) = match snapshot {
@@ -3285,6 +3294,9 @@ fn mtl4_commit(
             let mut changed = Vec::new();
             let mut writes = BTreeSet::new();
             metadata::collect_command_writes(capturer, &contents, &commands, &mut writes);
+            for resource in &writes {
+                capturer.bump_content_generation(*resource);
+            }
             let active = capturer.frame_capture.get_or_insert_with(|| FrameCapture {
                 frame,
                 ..FrameCapture::default()
@@ -3310,6 +3322,11 @@ fn mtl4_commit(
             for entry in new_resources {
                 active.resource_ids.insert(entry.0);
                 active.resources.push(entry);
+            }
+            for (resource, kind, pointer, baseline) in reused_resources {
+                active.resource_ids.insert(resource);
+                active.resources.push((resource, kind, pointer));
+                active.start_reused.insert(resource, baseline);
             }
             for (buffer, slots) in indirect_commands {
                 if active
@@ -3438,6 +3455,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
         });
         active.present_texture = Some(texture_id);
         active.writes.insert(texture_id);
+        capturer.bump_content_generation(texture_id);
         needs_finish = true;
     });
     if !needs_finish {
@@ -3466,7 +3484,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                 for blocker in &end_snapshot.blockers {
                     capturer.note_blocker(blocker.clone());
                 }
-                let Some(active) = capturer.frame_capture.take() else {
+                let Some(mut active) = capturer.frame_capture.take() else {
                     capturer.fail("Metal 4 capture lost the active frame while emitting it");
                     return;
                 };
@@ -3474,13 +3492,6 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                     capturer.fail("Metal 4 capture frame has no presented texture");
                     return;
                 };
-                let stats = active.content_capture_stats();
-                let reused: Vec<ObjectId> = active
-                    .start_contents
-                    .keys()
-                    .copied()
-                    .filter(|resource| active.reuses_start(*resource))
-                    .collect();
                 capturer.record(md::Record::FrameBegin(frame));
                 let table_states: Vec<(ObjectId, md::FunctionTableState)> = capturer
                     .function_table_states
@@ -3519,35 +3530,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                     frame,
                     texture: present,
                 });
-                for (resource, data) in &active.start_contents {
-                    if !data.is_empty() {
-                        capturer.record(md::Record::Content {
-                            frame,
-                            stage: ContentStage::Start,
-                            resource: *resource,
-                            data: data.clone(),
-                        });
-                    }
-                }
-                for resource in reused {
-                    capturer.record(md::Record::ContentReuse(lampas_model::ContentReuse {
-                        frame,
-                        stage: ContentStage::End,
-                        resource,
-                        source: ContentStage::Start,
-                    }));
-                }
-                for (resource, data) in &end_snapshot.contents {
-                    if !data.is_empty() {
-                        capturer.record(md::Record::Content {
-                            frame,
-                            stage: ContentStage::End,
-                            resource: *resource,
-                            data: data.clone(),
-                        });
-                    }
-                }
-                capturer.record(md::Record::ContentStats { frame, stats });
+                capturer.emit_frame_content(&mut active, frame, &end_snapshot.contents);
                 capturer.record(md::Record::FrameEnd(frame));
                 capturer.frames_presented = frame;
                 if frame == capturer.last_frame {

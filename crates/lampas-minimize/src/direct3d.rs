@@ -335,22 +335,25 @@ impl Plan for Direct3DPlan {
                 Ok(Some((record.chunk_id(), record.category(), payload)))
             },
         )?;
+        let kept_content =
+            crate::records::kept_content_keys(&mut source, self.frame, live.as_ref())?;
         transform_contents_section(&mut source, &mut spools.contents, |id, payload| {
             let record = md::Record::decode(id, &payload)?;
             let keep = match &record {
                 md::Record::Content {
-                    frame, resource, ..
+                    frame,
+                    stage,
+                    resource,
+                    ..
                 }
                 | md::Record::ContentBlocks {
-                    frame, resource, ..
-                } => {
-                    *frame == self.frame && live.as_ref().is_none_or(|live| live.contains(resource))
-                }
+                    frame,
+                    stage,
+                    resource,
+                    ..
+                } => kept_content.contains(&(*frame, *resource, *stage)),
                 md::Record::ContentReuse(reuse) => {
-                    reuse.frame == self.frame
-                        && live
-                            .as_ref()
-                            .is_none_or(|live| live.contains(&reuse.resource))
+                    kept_content.contains(&(reuse.frame, reuse.resource, reuse.stage))
                 }
                 md::Record::ContentStats { frame, .. } => *frame == self.frame,
                 _ => true,

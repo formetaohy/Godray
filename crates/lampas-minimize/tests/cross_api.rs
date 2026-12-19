@@ -149,7 +149,7 @@ fn write_d3d12_capture(path: &Path) {
             frame: 1,
             stage: ContentStage::End,
             resource: source,
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
         }),
         d3d12::Record::ContentStats {
             frame: 1,
@@ -187,7 +187,7 @@ fn write_d3d12_capture(path: &Path) {
             frame: 2,
             stage: ContentStage::End,
             resource: source,
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
         }),
         d3d12::Record::ContentStats {
             frame: 2,
@@ -387,7 +387,7 @@ fn write_d3d11_capture(path: &Path) {
             frame: 1,
             stage: ContentStage::End,
             resource: id(1),
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
         }),
         d3d11_model::Record::ContentStats {
             frame: 1,
@@ -425,7 +425,7 @@ fn write_d3d11_capture(path: &Path) {
             frame: 2,
             stage: ContentStage::End,
             resource: id(1),
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
         }),
         d3d11_model::Record::ContentStats {
             frame: 2,
@@ -580,7 +580,7 @@ fn write_metal_capture(path: &Path) {
             frame: 1,
             stage: ContentStage::End,
             resource: id(1),
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
         }),
         metal::Record::ContentStats {
             frame: 1,
@@ -615,7 +615,7 @@ fn write_metal_capture(path: &Path) {
             frame: 2,
             stage: ContentStage::End,
             resource: id(1),
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
         }),
         metal::Record::ContentStats {
             frame: 2,
@@ -704,4 +704,121 @@ fn metal_plan_prunes_frames_actions_and_dead_content() {
     let outcome = minimize(plan.as_ref(), &input, &output2, &mut oracle).unwrap();
     assert_eq!(outcome.progress.units_kept, 1);
     assert_eq!(outcome.progress.units_total, 2);
+}
+
+#[test]
+fn direct3d12_minimize_keeps_cross_frame_content_reuse_sources() {
+    let dir = TempDir::new("d3d12-cross");
+    let input = dir.path().join("input.lcap");
+    let source = id(1);
+    let second = id(2);
+    let queue = id(10);
+    let records = vec![
+        d3d12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        d3d12::Record::Device(d3d12::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+        }),
+        d3d12::Record::Resource {
+            id: source,
+            created: 1,
+            resource: d3d12_buffer("source", 32),
+        },
+        d3d12::Record::Resource {
+            id: second,
+            created: 1,
+            resource: d3d12_buffer("second", 32),
+        },
+        d3d12::Record::Queue {
+            id: queue,
+            queue: d3d12::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        d3d12::Record::FrameBegin(1),
+        d3d12::Record::Submission {
+            frame: 1,
+            submission: d3d12::Submission::Execute {
+                queue,
+                commands: vec![copy12(second, source)],
+            },
+        },
+        d3d12::Record::FrameEnd(1),
+        d3d12::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: source,
+            data: vec![1; 32],
+        },
+        d3d12::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: second,
+            data: vec![2; 32],
+        },
+        d3d12::Record::FrameBegin(2),
+        d3d12::Record::Submission {
+            frame: 2,
+            submission: d3d12::Submission::Execute {
+                queue,
+                commands: vec![copy12(second, source)],
+            },
+        },
+        d3d12::Record::FrameEnd(2),
+        d3d12::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 2,
+            stage: ContentStage::Start,
+            resource: source,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
+        }),
+        d3d12::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            source: lampas_model::ContentSource::new(2, ContentStage::Start),
+        }),
+        d3d12::Record::Content {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: second,
+            data: vec![3; 32],
+        },
+    ];
+    direct3d_file::write(&input, &records).unwrap();
+    let plan = load_plan(&input, Some(2)).unwrap();
+    assert_eq!(plan.frame(), 2);
+    let output = dir.path().join("minimal.lcap");
+    lampas_minimize::rewrite(
+        &input,
+        &output,
+        plan.as_ref(),
+        &Selection {
+            roots: BTreeSet::from([0]),
+            actions: BTreeSet::from([(0, 0)]),
+        },
+        true,
+        None,
+    )
+    .unwrap();
+    let capture =
+        direct3d_file::Capture::load(&output, Verification::Complete).expect("minimized capture");
+    assert_eq!(capture.frames.keys().copied().collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        capture.content(2, source, ContentStage::End),
+        Some(&[1u8; 32][..])
+    );
+    assert!(
+        capture
+            .contents
+            .contains_key(&(1, source, ContentStage::Start))
+    );
+    assert!(capture.content_reuses_start.contains(&(2, source)));
+    assert_eq!(
+        capture.content(2, second, ContentStage::End),
+        Some(&[3u8; 32][..])
+    );
 }

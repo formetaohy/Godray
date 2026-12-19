@@ -365,6 +365,8 @@ pub struct SubmissionInfo {
     pub sequence: u64,
     pub kind: String,
     pub queue: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
     pub detail: String,
 }
 

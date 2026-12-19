@@ -3,8 +3,11 @@ use std::path::Path;
 
 use lampas_core::GraphicsApi;
 use lampas_format::RawFile;
+use lampas_model::ContentStage;
 use lampas_query::view::{EventsView, FramesView, PassesView, ResourcesView, TimingView};
-use lampas_query::{DrawReport, Frame as QueryFrame, ResourceInfo, Usage};
+use lampas_query::{
+    DrawReport, Frame as QueryFrame, PipelineInfo, ResourceInfo, SubmissionInfo, Usage,
+};
 use serde::Serialize;
 
 use crate::{Command, Error, select_frame};
@@ -167,6 +170,7 @@ struct ContentReuseView {
     resource: u32,
     stage: &'static str,
     source: &'static str,
+    source_frame: u32,
 }
 
 impl ContentReuseView {
@@ -176,8 +180,33 @@ impl ContentReuseView {
             resource: resource.raw(),
             stage: "end",
             source: "start",
+            source_frame: frame,
         }
     }
+
+    fn reused(
+        frame: u32,
+        resource: lampas_core::ObjectId,
+        stage: ContentStage,
+        source: lampas_model::ContentSource,
+    ) -> Self {
+        Self {
+            frame,
+            resource: resource.raw(),
+            stage: stage.name(),
+            source: source.stage.name(),
+            source_frame: source.frame,
+        }
+    }
+}
+
+fn embedded_content_reuse(reuses: &lampas_model::ContentReuseMap) -> Vec<ContentReuseView> {
+    reuses
+        .iter()
+        .map(|(&(frame, resource, stage), &source)| {
+            ContentReuseView::reused(frame, resource, stage, source)
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -277,11 +306,7 @@ fn summary_view(
                 content_bytes,
                 content_capture: lampas_direct3d::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
-                content_reuse: data
-                    .content_reuses_start
-                    .iter()
-                    .map(|&(frame, resource)| ContentReuseView::reused_start(frame, resource))
-                    .collect(),
+                content_reuse: embedded_content_reuse(&data.content_reuses),
             }
         }
         GraphicsApi::Direct3D11 => {
@@ -308,11 +333,7 @@ fn summary_view(
                 content_bytes,
                 content_capture: lampas_direct3d::d3d11::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
-                content_reuse: data
-                    .content_reuses_start
-                    .iter()
-                    .map(|&(frame, resource)| ContentReuseView::reused_start(frame, resource))
-                    .collect(),
+                content_reuse: embedded_content_reuse(&data.content_reuses),
             }
         }
         GraphicsApi::Metal => {
@@ -339,11 +360,7 @@ fn summary_view(
                 content_bytes,
                 content_capture: lampas_metal::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
-                content_reuse: data
-                    .content_reuses_start
-                    .iter()
-                    .map(|&(frame, resource)| ContentReuseView::reused_start(frame, resource))
-                    .collect(),
+                content_reuse: embedded_content_reuse(&data.content_reuses),
             }
         }
     })
@@ -404,11 +421,7 @@ fn validate_view(
                 content_bytes,
                 content_capture: lampas_direct3d::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
-                content_reuse: data
-                    .content_reuses_start
-                    .iter()
-                    .map(|&(frame, resource)| ContentReuseView::reused_start(frame, resource))
-                    .collect(),
+                content_reuse: embedded_content_reuse(&data.content_reuses),
                 warnings: data.warnings.len(),
                 blockers: data.blockers.len(),
             }
@@ -435,11 +448,7 @@ fn validate_view(
                 content_bytes,
                 content_capture: lampas_direct3d::d3d11::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
-                content_reuse: data
-                    .content_reuses_start
-                    .iter()
-                    .map(|&(frame, resource)| ContentReuseView::reused_start(frame, resource))
-                    .collect(),
+                content_reuse: embedded_content_reuse(&data.content_reuses),
                 warnings: data.warnings.len(),
                 blockers: data.blockers.len(),
             }
@@ -466,11 +475,7 @@ fn validate_view(
                 content_bytes,
                 content_capture: lampas_metal::file::content_capture_stats(&data).into(),
                 content_dedup: ContentDedupView::new(data.stats.stream, content_bytes),
-                content_reuse: data
-                    .content_reuses_start
-                    .iter()
-                    .map(|&(frame, resource)| ContentReuseView::reused_start(frame, resource))
-                    .collect(),
+                content_reuse: embedded_content_reuse(&data.content_reuses),
                 warnings: data.warnings.len(),
                 blockers: data.blockers.len(),
             }
@@ -680,6 +685,28 @@ fn draw_view(
             )?)
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PipelinesView {
+    pipelines: Vec<PipelineInfo>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SubmissionsView {
+    frame: u32,
+    submissions: Vec<SubmissionInfo>,
+}
+
+pub(crate) fn pipelines_json(pipelines: Vec<PipelineInfo>) -> Result<String, Error> {
+    json(&PipelinesView { pipelines })
+}
+
+pub(crate) fn submissions_json(
+    frame: u32,
+    submissions: Vec<SubmissionInfo>,
+) -> Result<String, Error> {
+    json(&SubmissionsView { frame, submissions })
 }
 
 pub(crate) fn json<T: serde::Serialize>(value: &T) -> Result<String, Error> {

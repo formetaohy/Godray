@@ -296,6 +296,7 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -366,9 +367,14 @@ pub(crate) fn dispatch(
             } else {
                 crate::direct3d_content::statistics(&data, resource, stage, index, selection)?
             };
-            Ok(Some(lampas_query::adapter::query_report::statistics_text(
-                &statistics,
-            )))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::statistics::StatisticsView::new(
+                    index,
+                    &statistics,
+                ))?
+            } else {
+                lampas_query::adapter::query_report::statistics_text(&statistics)
+            }))
         }
         Command::Replay {
             capture,
@@ -648,15 +654,20 @@ pub(crate) fn dispatch(
                 )?))
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, json, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d::submissions_text(
-                &data, index,
-            )))
+            Ok(Some(if *json {
+                crate::views::submissions_json(
+                    index,
+                    lampas_query::adapter::direct3d::submissions(&data, index),
+                )?
+            } else {
+                lampas_query::adapter::direct3d::submissions_text(&data, index)
+            }))
         }
         Command::Instrumentation {
             capture,
@@ -789,14 +800,16 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Fault { capture } => {
+        Command::Fault { capture, json } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d::fault_report_text(
-                &data.faults,
-            )))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::adapter::direct3d::fault_view(&data.faults))?
+            } else {
+                lampas_query::adapter::direct3d::fault_report_text(&data.faults)
+            }))
         }
         Command::Timing { capture, .. } => {
             if !is_direct3d(capture)? {
@@ -808,12 +821,16 @@ pub(crate) fn dispatch(
                 &data, index,
             )))
         }
-        Command::Pipelines { capture } => {
+        Command::Pipelines { capture, json } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d::pipelines_text(&data)))
+            Ok(Some(if *json {
+                crate::views::pipelines_json(lampas_query::adapter::direct3d::pipelines(&data))?
+            } else {
+                lampas_query::adapter::direct3d::pipelines_text(&data)
+            }))
         }
         Command::Databases { capture } => {
             if !is_direct3d(capture)? {

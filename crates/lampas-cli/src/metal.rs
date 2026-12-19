@@ -242,6 +242,7 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -284,9 +285,14 @@ pub(crate) fn dispatch(
                 }
             };
             let statistics = statistics_data(&data, resource, content, stage, *event, selection)?;
-            Ok(Some(lampas_query::adapter::query_report::statistics_text(
-                &statistics,
-            )))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::statistics::StatisticsView::new(
+                    index,
+                    &statistics,
+                ))?
+            } else {
+                lampas_query::adapter::query_report::statistics_text(&statistics)
+            }))
         }
         Command::Replay {
             capture,
@@ -693,12 +699,16 @@ pub(crate) fn dispatch(
             };
             Ok(Some(output))
         }
-        Command::Pipelines { capture } => {
+        Command::Pipelines { capture, json } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(lampas_query::adapter::metal::pipelines_text(&data)))
+            Ok(Some(if *json {
+                crate::views::pipelines_json(lampas_query::adapter::metal::pipelines(&data))?
+            } else {
+                lampas_query::adapter::metal::pipelines_text(&data)
+            }))
         }
         Command::Instrumentation {
             capture,
@@ -839,22 +849,31 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, json, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::metal::submissions_text(
-                &data, index,
-            )))
+            Ok(Some(if *json {
+                crate::views::submissions_json(
+                    index,
+                    lampas_query::adapter::metal::submissions(&data, index),
+                )?
+            } else {
+                lampas_query::adapter::metal::submissions_text(&data, index)
+            }))
         }
-        Command::Fault { capture } => {
+        Command::Fault { capture, json } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let _ = session.metal(capture)?;
-            Ok(Some("faults 0\n".to_owned()))
+            Ok(Some(if *json {
+                crate::views::json(&serde_json::json!({ "faults": [] }))?
+            } else {
+                "faults 0\n".to_owned()
+            }))
         }
         Command::Timing { capture, .. } => {
             if !is_metal(capture)? {

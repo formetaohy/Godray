@@ -285,6 +285,7 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -347,9 +348,14 @@ pub(crate) fn dispatch(
             } else {
                 statistics(&data, resource, stage, index, selection)?
             };
-            Ok(Some(lampas_query::adapter::query_report::statistics_text(
-                &statistics,
-            )))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::statistics::StatisticsView::new(
+                    index,
+                    &statistics,
+                ))?
+            } else {
+                lampas_query::adapter::query_report::statistics_text(&statistics)
+            }))
         }
         Command::Replay {
             capture,
@@ -816,14 +822,16 @@ pub(crate) fn dispatch(
                 *force,
             )?))
         }
-        Command::Pipelines { capture } => {
+        Command::Pipelines { capture, json } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d11::pipelines_text(
-                &data,
-            )))
+            Ok(Some(if *json {
+                crate::views::pipelines_json(lampas_query::adapter::direct3d11::pipelines(&data))?
+            } else {
+                lampas_query::adapter::direct3d11::pipelines_text(&data)
+            }))
         }
         Command::Instrumentation {
             capture,
@@ -962,22 +970,31 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, json, .. } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d11::submissions_text(
-                &data, index,
-            )))
+            Ok(Some(if *json {
+                crate::views::submissions_json(
+                    index,
+                    lampas_query::adapter::direct3d11::submissions(&data, index),
+                )?
+            } else {
+                lampas_query::adapter::direct3d11::submissions_text(&data, index)
+            }))
         }
-        Command::Fault { capture } => {
+        Command::Fault { capture, json } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d11::fault_text(&data)))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::adapter::direct3d11::fault_view(&data))?
+            } else {
+                lampas_query::adapter::direct3d11::fault_text(&data)
+            }))
         }
         Command::Timing { capture, .. } => {
             if !is_direct3d11(capture)? {

@@ -1573,6 +1573,28 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
         "{}",
         submissions.text
     );
+    let pipelines_json = run_command(format!("pipelines {quoted_capture} --json"));
+    assert_eq!(pipelines_json.code, 0, "{}", pipelines_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&pipelines_json.text).unwrap();
+    assert_eq!(parsed["pipelines"][0]["id"], 6);
+    assert_eq!(parsed["pipelines"][0]["kind"], "shader");
+    assert_eq!(parsed["pipelines"][0]["fields"]["stage"], "vs");
+    assert_eq!(parsed["pipelines"][0]["fields"]["bytes"], "2");
+    assert_eq!(parsed["pipelines"][1]["id"], 7);
+    let submissions_json = run_command(format!("submissions {quoted_capture} --json"));
+    assert_eq!(submissions_json.code, 0, "{}", submissions_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&submissions_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["submissions"][0]["sequence"], 1);
+    assert_eq!(parsed["submissions"][0]["kind"], "execute");
+    assert_eq!(parsed["submissions"][0]["detail"], "commands 10");
+    assert_eq!(parsed["submissions"][1]["kind"], "present");
+    assert!(
+        parsed["submissions"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("swapchain 9")
+    );
     let timing = run_command(format!("timing {quoted_capture}"));
     assert!(timing.text.contains("timing 0"), "{}", timing.text);
 

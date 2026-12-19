@@ -1228,9 +1228,15 @@ pub fn stage_summary(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> Strin
     }
 }
 
-pub fn pipelines(capture: &Capture) -> String {
-    let mut out = String::from("id kind stages detail\n");
-    let mut rows = 0usize;
+struct PipelineRow {
+    id: ObjectId,
+    kind: String,
+    stages: String,
+    detail: String,
+}
+
+fn pipeline_rows(capture: &Capture) -> Vec<PipelineRow> {
+    let mut rows: Vec<PipelineRow> = Vec::new();
     for entry in capture.objects.iter() {
         match &entry.object {
             Object::GraphicsPipeline(pipeline) => {
@@ -1307,12 +1313,12 @@ pub fn pipelines(capture: &Capture) -> String {
                         index.stencil_input_attachment_index
                     ));
                 }
-                out.push_str(&format!(
-                    "{} graphics {} {details}\n",
-                    entry.id.raw(),
-                    stage_summary(pipeline)
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "graphics".to_owned(),
+                    stages: stage_summary(pipeline),
+                    detail: details,
+                });
             }
             Object::ExecutionGraphPipeline(pipeline) => {
                 let stages = pipeline
@@ -1346,12 +1352,16 @@ pub fn pipelines(capture: &Capture) -> String {
                             .join(",")
                     ));
                 }
-                out.push_str(&format!(
-                    "{} executionGraph {} {details}\n",
-                    entry.id.raw(),
-                    if stages.is_empty() { "-" } else { &stages }
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "executionGraph".to_owned(),
+                    stages: if stages.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        stages
+                    },
+                    detail: details,
+                });
             }
             Object::DataGraphPipeline(pipeline) => {
                 let source = match &pipeline.source {
@@ -1367,14 +1377,16 @@ pub fn pipelines(capture: &Capture) -> String {
                         node.connections.len()
                     ),
                 };
-                out.push_str(&format!(
-                    "{} dataGraph {} layout={} resources={}\n",
-                    entry.id.raw(),
-                    source,
-                    label(capture, pipeline.layout),
-                    pipeline.resources.len(),
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "dataGraph".to_owned(),
+                    stages: source,
+                    detail: format!(
+                        "layout={} resources={}",
+                        label(capture, pipeline.layout),
+                        pipeline.resources.len()
+                    ),
+                });
             }
             Object::ComputePipeline(pipeline) => {
                 let mut details = format!("layout={}", label(capture, pipeline.layout));
@@ -1389,14 +1401,17 @@ pub fn pipelines(capture: &Capture) -> String {
                             .join(",")
                     ));
                 }
-                out.push_str(&format!(
-                    "{} compute {}:{}@{} {details}\n",
-                    entry.id.raw(),
-                    names::shader_stage(pipeline.stage.stage),
-                    pipeline.stage.entry_point,
-                    pipeline.stage.module.raw()
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "compute".to_owned(),
+                    stages: format!(
+                        "{}:{}@{}",
+                        names::shader_stage(pipeline.stage.stage),
+                        pipeline.stage.entry_point,
+                        pipeline.stage.module.raw()
+                    ),
+                    detail: details,
+                });
             }
             Object::RayTracingPipeline(pipeline) => {
                 let layout =
@@ -1462,12 +1477,16 @@ pub fn pipelines(capture: &Capture) -> String {
                             .join(",")
                     ));
                 }
-                out.push_str(&format!(
-                    "{} rt {} {details}\n",
-                    entry.id.raw(),
-                    if stages.is_empty() { "-" } else { &stages }
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "rt".to_owned(),
+                    stages: if stages.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        stages
+                    },
+                    detail: details,
+                });
             }
             Object::ShaderObject(shader) => {
                 let code_type = match shader.code_type {
@@ -1475,47 +1494,91 @@ pub fn pipelines(capture: &Capture) -> String {
                     lampas_model::vulkan::SHADER_CODE_TYPE_BINARY => "binary".to_owned(),
                     other => other.to_string(),
                 };
-                out.push_str(&format!(
-                    "{} shaderObject {} {} codeType={} bytes={} flags={:#x} linked={} descriptorHeap={} sets={} pushConstants={} nextStage={}\n",
-                    entry.id.raw(),
-                    names::shader_stage(shader.stage),
-                    quote(&shader.entry_point),
-                    code_type,
-                    shader.code.len(),
-                    shader.flags,
-                    flag(shader.linked()),
-                    flag(shader.descriptor_heap()),
-                    shader.set_layouts.len(),
-                    shader.push_constants.len(),
-                    if shader.next_stage == 0 {
-                        "-".to_owned()
-                    } else {
-                        names::shader_stage(shader.next_stage)
-                    }
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "shaderObject".to_owned(),
+                    stages: format!(
+                        "{} {}",
+                        names::shader_stage(shader.stage),
+                        quote(&shader.entry_point)
+                    ),
+                    detail: format!(
+                        "codeType={} bytes={} flags={:#x} linked={} descriptorHeap={} sets={} pushConstants={} nextStage={}",
+                        code_type,
+                        shader.code.len(),
+                        shader.flags,
+                        flag(shader.linked()),
+                        flag(shader.descriptor_heap()),
+                        shader.set_layouts.len(),
+                        shader.push_constants.len(),
+                        if shader.next_stage == 0 {
+                            "-".to_owned()
+                        } else {
+                            names::shader_stage(shader.next_stage)
+                        }
+                    ),
+                });
             }
             Object::PipelineBinary(binary) => {
-                out.push_str(&format!(
-                    "{} pipelineBinary key={} data={}\n",
-                    entry.id.raw(),
-                    binary.key.len(),
-                    binary.data.len()
-                ));
-                rows += 1;
+                rows.push(PipelineRow {
+                    id: entry.id,
+                    kind: "pipelineBinary".to_owned(),
+                    stages: String::new(),
+                    detail: format!("key={} data={}", binary.key.len(), binary.data.len()),
+                });
             }
             _ => {}
         }
     }
-    if rows == 0 {
-        out.push_str("pipelines 0\n");
+    rows
+}
+
+pub fn pipelines(capture: &Capture) -> String {
+    let rows = pipeline_rows(capture);
+    if rows.is_empty() {
+        return "pipelines 0\n".to_owned();
+    }
+    let mut out = String::from("id kind stages detail\n");
+    for row in &rows {
+        if row.stages.is_empty() {
+            out.push_str(&format!("{} {} {}\n", row.id.raw(), row.kind, row.detail));
+        } else {
+            out.push_str(&format!(
+                "{} {} {} {}\n",
+                row.id.raw(),
+                row.kind,
+                row.stages,
+                row.detail
+            ));
+        }
     }
     out
 }
 
-pub fn submissions(capture: &Capture, frame: u32) -> String {
-    let mut out = String::from("seq kind queue family detail\n");
-    let mut rows = 0usize;
+pub fn pipelines_info(capture: &Capture) -> Vec<crate::PipelineInfo> {
+    pipeline_rows(capture)
+        .into_iter()
+        .map(|row| crate::PipelineInfo {
+            id: row.id,
+            kind: row.kind,
+            fields: vec![
+                ("stages".to_owned(), row.stages),
+                ("detail".to_owned(), row.detail),
+            ],
+        })
+        .collect()
+}
+
+struct SubmissionRow {
+    sequence: u64,
+    kind: &'static str,
+    queue: String,
+    family: Option<String>,
+    detail: String,
+}
+
+fn submission_rows(capture: &Capture, frame: u32) -> Vec<SubmissionRow> {
+    let mut rows: Vec<SubmissionRow> = Vec::new();
     for operation in capture.frame_ops_for(frame) {
         match operation {
             FrameOp::Submit(submission) => {
@@ -1559,13 +1622,13 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                             .join(",")
                     ));
                 }
-                out.push_str(&format!(
-                    "{} submit {} {} {detail}\n",
-                    submission.sequence,
-                    queue_text(capture, submission.queue),
-                    queue_family(capture, submission.queue)
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: submission.sequence,
+                    kind: "submit",
+                    queue: queue_text(capture, submission.queue),
+                    family: Some(queue_family(capture, submission.queue)),
+                    detail,
+                });
             }
             FrameOp::Present(present) => {
                 let mut detail = format!("frame={}", present.frame_index);
@@ -1602,13 +1665,13 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         present.device_group_mode
                     ));
                 }
-                out.push_str(&format!(
-                    "{} present {} {} {detail}\n",
-                    present.sequence,
-                    queue_text(capture, present.queue),
-                    queue_family(capture, present.queue)
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: present.sequence,
+                    kind: "present",
+                    queue: queue_text(capture, present.queue),
+                    family: Some(queue_family(capture, present.queue)),
+                    detail,
+                });
             }
             FrameOp::HostEvent(event) => {
                 let detail = match &event.kind {
@@ -1833,8 +1896,13 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         label(capture, *operation)
                     ),
                 };
-                out.push_str(&format!("{} host {detail}\n", event.sequence));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: event.sequence,
+                    kind: "host",
+                    queue: "host".to_owned(),
+                    family: None,
+                    detail,
+                });
             }
             FrameOp::EventStates(states) => {
                 let signaled = states
@@ -1843,12 +1911,13 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                     .filter(|(_, set)| *set)
                     .map(|(event, _)| format!("#{}", event.raw()))
                     .collect::<Vec<_>>();
-                out.push_str(&format!(
-                    "{} host event-states signaled={}\n",
-                    states.sequence,
-                    list(&signaled)
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: states.sequence,
+                    kind: "host",
+                    queue: "host".to_owned(),
+                    family: None,
+                    detail: format!("event-states signaled={}", list(&signaled)),
+                });
             }
             FrameOp::HostImage(event) => {
                 let detail = match &event.op {
@@ -1865,44 +1934,56 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         format!("regions={}", regions.len())
                     }
                 };
-                out.push_str(&format!(
-                    "{} host image {} images={} {detail}\n",
-                    event.sequence,
-                    match &event.op {
-                        lampas_model::vulkan::HostImageOp::Transition(_) => "transition",
-                        lampas_model::vulkan::HostImageOp::Upload(_) => "upload",
-                        lampas_model::vulkan::HostImageOp::Download(_) => "download",
-                        lampas_model::vulkan::HostImageOp::Copy(_) => "copy",
-                    },
-                    list(
-                        &event
-                            .images()
-                            .iter()
-                            .map(|image| label(capture, *image))
-                            .collect::<Vec<_>>()
-                    )
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: event.sequence,
+                    kind: "host",
+                    queue: "host".to_owned(),
+                    family: None,
+                    detail: format!(
+                        "image {} images={} {detail}",
+                        match &event.op {
+                            lampas_model::vulkan::HostImageOp::Transition(_) => "transition",
+                            lampas_model::vulkan::HostImageOp::Upload(_) => "upload",
+                            lampas_model::vulkan::HostImageOp::Download(_) => "download",
+                            lampas_model::vulkan::HostImageOp::Copy(_) => "copy",
+                        },
+                        list(
+                            &event
+                                .images()
+                                .iter()
+                                .map(|image| label(capture, *image))
+                                .collect::<Vec<_>>()
+                        )
+                    ),
+                });
             }
             FrameOp::HostWrite(write) => {
-                out.push_str(&format!(
-                    "{} host write {} offset={} bytes={}\n",
-                    write.sequence,
-                    label(capture, write.resource),
-                    write.offset,
-                    write.data.len()
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: write.sequence,
+                    kind: "host",
+                    queue: "host".to_owned(),
+                    family: None,
+                    detail: format!(
+                        "write {} offset={} bytes={}",
+                        label(capture, write.resource),
+                        write.offset,
+                        write.data.len()
+                    ),
+                });
             }
             FrameOp::QueryPoolReset(reset) => {
-                out.push_str(&format!(
-                    "{} host reset-queries {} first={} count={}\n",
-                    reset.sequence,
-                    label(capture, reset.pool),
-                    reset.first,
-                    reset.count
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: reset.sequence,
+                    kind: "host",
+                    queue: "host".to_owned(),
+                    family: None,
+                    detail: format!(
+                        "reset-queries {} first={} count={}",
+                        label(capture, reset.pool),
+                        reset.first,
+                        reset.count
+                    ),
+                });
             }
             FrameOp::Acquire(acquire) => {
                 let mask = if acquire.device_mask != 1 {
@@ -1910,19 +1991,22 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 } else {
                     String::new()
                 };
-                out.push_str(&format!(
-                    "{} acquire {} {} {} image={} sem={}{mask}\n",
-                    acquire.sequence,
-                    queue_text(capture, acquire.queue),
-                    queue_family(capture, acquire.queue),
-                    label(capture, acquire.swapchain),
-                    acquire.image_index,
-                    match acquire.semaphore {
-                        Some(semaphore) => label(capture, semaphore),
-                        None => "-".to_owned(),
-                    }
-                ));
-                rows += 1;
+                let semaphore = match acquire.semaphore {
+                    Some(semaphore) => label(capture, semaphore),
+                    None => "-".to_owned(),
+                };
+                rows.push(SubmissionRow {
+                    sequence: acquire.sequence,
+                    kind: "acquire",
+                    queue: queue_text(capture, acquire.queue),
+                    family: Some(queue_family(capture, acquire.queue)),
+                    detail: format!(
+                        "{} image={} sem={}{mask}",
+                        label(capture, acquire.swapchain),
+                        acquire.image_index,
+                        semaphore
+                    ),
+                });
             }
             FrameOp::SparseBind(bind) => {
                 let mut detail = format!(
@@ -1943,20 +2027,48 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         bind.resource_device_index, bind.memory_device_index
                     ));
                 }
-                out.push_str(&format!(
-                    "{} sparse {} {} {detail}\n",
-                    bind.sequence,
-                    queue_text(capture, bind.queue),
-                    queue_family(capture, bind.queue)
-                ));
-                rows += 1;
+                rows.push(SubmissionRow {
+                    sequence: bind.sequence,
+                    kind: "sparse",
+                    queue: queue_text(capture, bind.queue),
+                    family: Some(queue_family(capture, bind.queue)),
+                    detail,
+                });
             }
         }
     }
-    if rows == 0 {
-        out.push_str("submissions 0\n");
+    rows
+}
+
+pub fn submissions(capture: &Capture, frame: u32) -> String {
+    let rows = submission_rows(capture, frame);
+    if rows.is_empty() {
+        return "submissions 0\n".to_owned();
+    }
+    let mut out = String::from("seq kind queue family detail\n");
+    for row in &rows {
+        match &row.family {
+            Some(family) => out.push_str(&format!(
+                "{} {} {} {} {}\n",
+                row.sequence, row.kind, row.queue, family, row.detail
+            )),
+            None => out.push_str(&format!("{} {} {}\n", row.sequence, row.kind, row.detail)),
+        }
     }
     out
+}
+
+pub fn submissions_info(capture: &Capture, frame: u32) -> Vec<crate::SubmissionInfo> {
+    submission_rows(capture, frame)
+        .into_iter()
+        .map(|row| crate::SubmissionInfo {
+            sequence: row.sequence,
+            kind: row.kind.to_owned(),
+            queue: row.queue,
+            family: row.family,
+            detail: row.detail,
+        })
+        .collect()
 }
 
 fn queue_family(capture: &Capture, queue: u32) -> String {

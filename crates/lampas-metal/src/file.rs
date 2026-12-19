@@ -96,6 +96,7 @@ pub struct Capture {
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
+    pub content_reuses: lampas_model::ContentReuseMap,
     pub content_stats: BTreeMap<u32, ContentCaptureStats>,
     pub shader_overrides: BTreeSet<ObjectId>,
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
@@ -147,6 +148,7 @@ impl Capture {
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
+            content_reuses: lampas_model::ContentReuseMap::new(),
             content_stats: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
             event_edits: BTreeMap::new(),
@@ -443,22 +445,29 @@ impl Capture {
                     });
                 }
                 md::Record::ContentReuse(reuse) => {
-                    if reuse.stage != ContentStage::End || reuse.source != ContentStage::Start {
-                        return Err(Error::Metal(format!(
-                            "metal content reuse for resource {} names unsupported stages {} <- {}",
-                            reuse.resource.raw(),
-                            reuse.stage,
-                            reuse.source
-                        )));
+                    if !capture.resources.contains_key(&reuse.resource) {
+                        return Err(Error::MissingObject {
+                            kind: "resource",
+                            id: reuse.resource.raw(),
+                        });
                     }
-                    if !capture
-                        .content_reuses_start
-                        .insert((reuse.frame, reuse.resource))
+                    if capture
+                        .content_reuses
+                        .insert((reuse.frame, reuse.resource, reuse.stage), reuse.source)
+                        .is_some()
                     {
                         return Err(Error::DuplicateFramePart {
                             frame: reuse.frame,
                             part: "content reuse",
                         });
+                    }
+                    if reuse.stage == ContentStage::End
+                        && reuse.source
+                            == lampas_model::ContentSource::new(reuse.frame, ContentStage::Start)
+                    {
+                        capture
+                            .content_reuses_start
+                            .insert((reuse.frame, reuse.resource));
                     }
                 }
                 md::Record::ContentStats { frame, stats } => {
@@ -1453,10 +1462,7 @@ impl Capture {
                 });
             }
         }
-        for &(frame, resource) in &self.content_reuses_start {
-            if !self.frames.contains_key(&frame) {
-                return Err(Error::MissingFrame { frame });
-            }
+        for (&(frame, resource, stage), &source) in &self.content_reuses {
             let entry = self.require_resource(resource)?;
             if matches!(
                 entry.resource.kind,
@@ -1471,12 +1477,24 @@ impl Capture {
                     resource.raw()
                 )));
             }
-            if !self
-                .contents
-                .contains_key(&(frame, resource, ContentStage::Start))
-            {
+            if let Err(message) = lampas_model::validate_content_reuse(
+                &self.contents,
+                &self.content_reuses,
+                resource,
+                frame,
+                stage,
+                source,
+            ) {
+                if stage == ContentStage::End
+                    && source == lampas_model::ContentSource::new(frame, ContentStage::Start)
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} reuses missing start content for resource {}",
+                        resource.raw()
+                    )));
+                }
                 return Err(Error::Metal(format!(
-                    "metal frame {frame} reuses missing start content for resource {}",
+                    "metal frame {frame} content reuse for resource {} at {stage} is invalid: {message}",
                     resource.raw()
                 )));
             }
@@ -1512,7 +1530,12 @@ impl Capture {
                     data.len()
                 )));
             }
-            if !self.frames.contains_key(frame) {
+            if !self.frames.contains_key(frame)
+                && !self
+                    .content_reuses
+                    .values()
+                    .any(|source| source.frame == *frame)
+            {
                 return Err(Error::MissingFrame { frame: *frame });
             }
         }
@@ -3866,16 +3889,7 @@ impl Capture {
     }
 
     pub fn content(&self, frame: u32, resource: ObjectId, stage: ContentStage) -> Option<&[u8]> {
-        if let Some(data) = self.contents.get(&(frame, resource, stage)) {
-            return Some(data.as_slice());
-        }
-        if stage == ContentStage::End && self.content_reuses_start.contains(&(frame, resource)) {
-            return self
-                .contents
-                .get(&(frame, resource, ContentStage::Start))
-                .map(Vec::as_slice);
-        }
-        None
+        lampas_model::resolve_content(&self.contents, &self.content_reuses, frame, resource, stage)
     }
 
     pub fn override_start_content(
@@ -4029,9 +4043,11 @@ impl Capture {
             })
             .collect();
         ids.extend(
-            self.content_reuses_start
+            self.content_reuses
                 .iter()
-                .filter_map(|&(candidate, resource)| (candidate == frame).then_some(resource)),
+                .filter_map(|(&(candidate, resource, stage), _)| {
+                    (candidate == frame && stage == ContentStage::End).then_some(resource)
+                }),
         );
         ids
     }
@@ -4231,23 +4247,31 @@ pub fn content_capture_stats(capture: &Capture) -> ContentCaptureStats {
         .keys()
         .map(|&(frame, resource, _)| (frame, resource))
         .collect();
-    resources.extend(capture.content_reuses_start.iter().copied());
+    resources.extend(
+        capture
+            .content_reuses
+            .keys()
+            .map(|&(frame, resource, _)| (frame, resource)),
+    );
     let mut stats = ContentCaptureStats {
         captured: u32::try_from(resources.len()).unwrap_or(u32::MAX),
-        captured_bytes: capture
-            .contents
-            .values()
-            .map(|data| data.len() as u64)
-            .sum(),
         ..ContentCaptureStats::default()
     };
-    for &(frame, resource) in &capture.content_reuses_start {
-        if let Some(start) = capture
-            .contents
-            .get(&(frame, resource, ContentStage::Start))
-        {
+    for (frame, resource) in resources {
+        let bytes = capture
+            .content(frame, resource, ContentStage::End)
+            .or_else(|| capture.content(frame, resource, ContentStage::Start))
+            .map_or(0, |data| data.len() as u64);
+        stats.captured_bytes = stats.captured_bytes.saturating_add(bytes);
+        let reused = capture
+            .content_reuses
+            .contains_key(&(frame, resource, ContentStage::Start))
+            || capture
+                .content_reuses
+                .contains_key(&(frame, resource, ContentStage::End));
+        if reused {
             stats.reused = stats.reused.saturating_add(1);
-            stats.reused_bytes = stats.reused_bytes.saturating_add(start.len() as u64);
+            stats.reused_bytes = stats.reused_bytes.saturating_add(bytes);
         }
     }
     stats

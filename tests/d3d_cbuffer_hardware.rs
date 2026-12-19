@@ -205,21 +205,33 @@ fn readonly_uav_capture_reuses_content_and_replays_hardware() {
         stats.reused >= 2 && stats.reused_bytes > 0,
         "readonly UAV capture must report reused content statistics: {stats:?}"
     );
-    let replay = run_ok(
-        &registry,
-        &[
-            "replay",
-            &capture_arg,
-            "--frame",
-            &frames[0].to_string(),
-            "--validate",
-        ],
-        "readonly UAV replay",
+    assert_eq!(
+        capture
+            .content_reuses
+            .get(&(frames[1], input, ContentStage::Start)),
+        Some(&lampas_model::ContentSource::new(
+            frames[0],
+            ContentStage::Start
+        )),
+        "second captured frame must reuse the earlier frame baseline for the read-only UAV input"
     );
-    assert!(
-        replay.contains("compare identical") && replay.contains("validation errors 0"),
-        "readonly UAV replay is not clean:\n{replay}"
-    );
+    for &frame in &frames {
+        let replay = run_ok(
+            &registry,
+            &[
+                "replay",
+                &capture_arg,
+                "--frame",
+                &frame.to_string(),
+                "--validate",
+            ],
+            "readonly UAV replay",
+        );
+        assert!(
+            replay.contains("compare identical") && replay.contains("validation errors 0"),
+            "readonly UAV replay of frame {frame} is not clean:\n{replay}"
+        );
+    }
 }
 
 #[test]

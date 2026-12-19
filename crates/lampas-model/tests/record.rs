@@ -1061,3 +1061,122 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
     assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);
     assert_eq!(format!("{decoded:?}"), format!("{physical:?}"));
 }
+
+#[test]
+fn content_reuse_resolves_cross_frame_chains_and_validates_sources() {
+    use lampas_model::{
+        ContentContents, ContentReuseMap, ContentSource, ContentStage, resolve_content,
+        validate_content_reuse,
+    };
+    let resource = ObjectId::from_raw(4);
+    let mut contents = ContentContents::new();
+    contents.insert((1, resource, ContentStage::Start), vec![1, 2, 3]);
+    let mut reuses = ContentReuseMap::new();
+    let start_source = ContentSource::new(1, ContentStage::Start);
+    reuses.insert((2, resource, ContentStage::Start), start_source);
+    validate_content_reuse(
+        &contents,
+        &reuses,
+        resource,
+        2,
+        ContentStage::Start,
+        start_source,
+    )
+    .unwrap();
+    reuses.insert(
+        (2, resource, ContentStage::End),
+        ContentSource::new(2, ContentStage::Start),
+    );
+    validate_content_reuse(
+        &contents,
+        &reuses,
+        resource,
+        2,
+        ContentStage::End,
+        ContentSource::new(2, ContentStage::Start),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_content(&contents, &reuses, 2, resource, ContentStage::End),
+        Some(&[1u8, 2, 3][..])
+    );
+    assert_eq!(
+        resolve_content(&contents, &reuses, 2, resource, ContentStage::Start),
+        Some(&[1u8, 2, 3][..])
+    );
+    reuses.insert(
+        (3, resource, ContentStage::Start),
+        ContentSource::new(2, ContentStage::End),
+    );
+    validate_content_reuse(
+        &contents,
+        &reuses,
+        resource,
+        3,
+        ContentStage::Start,
+        ContentSource::new(2, ContentStage::End),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_content(&contents, &reuses, 3, resource, ContentStage::Start),
+        Some(&[1u8, 2, 3][..])
+    );
+    reuses.insert(
+        (4, resource, ContentStage::Start),
+        ContentSource::new(9, ContentStage::End),
+    );
+    assert!(
+        validate_content_reuse(
+            &contents,
+            &reuses,
+            resource,
+            4,
+            ContentStage::Start,
+            ContentSource::new(9, ContentStage::End),
+        )
+        .is_err()
+    );
+    reuses.insert(
+        (5, resource, ContentStage::Start),
+        ContentSource::new(5, ContentStage::End),
+    );
+    assert!(
+        validate_content_reuse(
+            &contents,
+            &reuses,
+            resource,
+            5,
+            ContentStage::Start,
+            ContentSource::new(5, ContentStage::End),
+        )
+        .is_err()
+    );
+    reuses.insert(
+        (6, resource, ContentStage::Start),
+        ContentSource::new(7, ContentStage::End),
+    );
+    assert!(
+        validate_content_reuse(
+            &contents,
+            &reuses,
+            resource,
+            6,
+            ContentStage::Start,
+            ContentSource::new(7, ContentStage::End),
+        )
+        .is_err()
+    );
+    contents.insert((6, resource, ContentStage::Start), vec![9]);
+    reuses.remove(&(6, resource, ContentStage::Start));
+    assert!(
+        validate_content_reuse(
+            &contents,
+            &reuses,
+            resource,
+            6,
+            ContentStage::Start,
+            ContentSource::new(1, ContentStage::Start),
+        )
+        .is_err()
+    );
+}

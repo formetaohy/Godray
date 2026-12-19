@@ -519,6 +519,7 @@ impl Plan {
                 sample,
                 aspect,
                 slice,
+                json,
                 ..
             } => {
                 builder.arg("stats");
@@ -537,6 +538,7 @@ impl Plan {
                 builder.arg(sample.to_string());
                 builder.value("--aspect", aspect.map(image_aspect_arg_name));
                 builder.value("--slice", *slice);
+                builder.flag(*json, "--json");
             }
             crate::Command::Instrumentation {
                 event: Some(event),

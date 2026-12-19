@@ -1,6 +1,7 @@
 use lampas_model::direct3d::{
-    D3dAutoBreadcrumb, D3dDebugMessage, D3dDredAllocation, D3dFaultReport,
+    D3dAutoBreadcrumb, D3dDebugMessage, D3dDredAllocation, D3dFaultReport, D3dPageFault,
 };
+use serde::Serialize;
 
 use crate::adapter::format::quote;
 
@@ -193,6 +194,167 @@ pub fn fault_report_text(reports: &[D3dFaultReport]) -> String {
         }
     }
     out
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FaultsView {
+    pub faults: Vec<FaultReportView>,
+    pub debug_messages: Vec<DebugMessageView>,
+    pub contexts: Vec<FaultContextView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FaultReportView {
+    pub index: usize,
+    pub frame: Option<u32>,
+    pub event: Option<u32>,
+    pub operation: String,
+    pub reason: u32,
+    pub reason_name: &'static str,
+    pub device_state: u32,
+    pub device_state_name: &'static str,
+    pub breadcrumbs: Vec<BreadcrumbView>,
+    pub call_stack: Vec<StackFrameView>,
+    pub page_fault: Option<PageFaultView>,
+    pub debug_messages: Vec<DebugMessageView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BreadcrumbView {
+    pub command_list: String,
+    pub command_queue: String,
+    pub breadcrumb_count: u32,
+    pub last_breadcrumb: Option<u32>,
+    pub operations: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StackFrameView {
+    pub module: String,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PageFaultView {
+    pub address: u64,
+    pub flags: u32,
+    pub existing_allocations: Vec<AllocationView>,
+    pub recent_freed_allocations: Vec<AllocationView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AllocationView {
+    pub index: usize,
+    pub allocation_type: i32,
+    pub allocation_type_name: &'static str,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DebugMessageView {
+    pub index: usize,
+    pub frame: Option<u32>,
+    pub event: Option<u32>,
+    pub severity: u32,
+    pub severity_name: &'static str,
+    pub category: u32,
+    pub id: u32,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FaultContextView {
+    pub fault: usize,
+    pub frame: u32,
+    pub event: u32,
+    pub command: String,
+    pub render_targets: Vec<u32>,
+    pub depth: Option<u32>,
+}
+
+fn stack_frames(frames: &[lampas_core::StackFrame]) -> Vec<StackFrameView> {
+    frames
+        .iter()
+        .map(|frame| StackFrameView {
+            module: frame.module.clone(),
+            offset: frame.offset,
+        })
+        .collect()
+}
+
+fn allocation_views(allocations: &[D3dDredAllocation]) -> Vec<AllocationView> {
+    allocations
+        .iter()
+        .enumerate()
+        .map(|(index, allocation)| AllocationView {
+            index,
+            allocation_type: allocation.allocation_type,
+            allocation_type_name: allocation_type_name(allocation.allocation_type),
+            name: allocation.name.clone(),
+        })
+        .collect()
+}
+
+fn page_fault_view(page_fault: &D3dPageFault) -> PageFaultView {
+    PageFaultView {
+        address: page_fault.address,
+        flags: page_fault.flags,
+        existing_allocations: allocation_views(&page_fault.existing_allocations),
+        recent_freed_allocations: allocation_views(&page_fault.recent_freed_allocations),
+    }
+}
+
+pub fn debug_message_views(messages: &[D3dDebugMessage]) -> Vec<DebugMessageView> {
+    messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| DebugMessageView {
+            index,
+            frame: message.frame,
+            event: message.event,
+            severity: message.severity,
+            severity_name: debug_message_severity(message.severity),
+            category: message.category,
+            id: message.id,
+            message: message.description.clone(),
+        })
+        .collect()
+}
+
+pub fn fault_view(reports: &[D3dFaultReport]) -> FaultsView {
+    let faults = reports
+        .iter()
+        .enumerate()
+        .map(|(index, report)| FaultReportView {
+            index,
+            frame: report.frame,
+            event: report.event,
+            operation: report.operation.clone(),
+            reason: report.reason as u32,
+            reason_name: reason_name(report.reason),
+            device_state: report.device_state,
+            device_state_name: device_state_name(report.device_state),
+            breadcrumbs: report
+                .breadcrumbs
+                .iter()
+                .map(|breadcrumb| BreadcrumbView {
+                    command_list: breadcrumb.command_list.clone(),
+                    command_queue: breadcrumb.command_queue.clone(),
+                    breadcrumb_count: breadcrumb.breadcrumb_count,
+                    last_breadcrumb: breadcrumb.last_breadcrumb,
+                    operations: breadcrumb.operations.clone(),
+                })
+                .collect(),
+            call_stack: stack_frames(&report.call_stack.frames),
+            page_fault: report.page_fault.as_ref().map(page_fault_view),
+            debug_messages: debug_message_views(&report.debug_messages),
+        })
+        .collect();
+    FaultsView {
+        faults,
+        debug_messages: Vec::new(),
+        contexts: Vec::new(),
+    }
 }
 
 #[cfg(test)]

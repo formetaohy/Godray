@@ -362,11 +362,19 @@ struct SharedHandleTarget {
     object_id: u32,
 }
 
+#[derive(Clone)]
+struct ContentBaseline {
+    source: lampas_model::ContentSource,
+    generation: u64,
+    bytes: u64,
+}
+
 struct ActiveFrame {
     frame: u32,
     record_start: usize,
     live: Vec<LiveSnapshot>,
     start: BTreeMap<u32, Vec<u8>>,
+    start_reused: BTreeMap<u32, ContentBaseline>,
     writes: BTreeSet<u32>,
     states: BTreeMap<u32, Vec<u32>>,
     layouts: BTreeMap<u32, Vec<Option<u32>>>,
@@ -462,6 +470,8 @@ struct State {
     active_events: u32,
     stacks: BTreeMap<CallStack, u32>,
     fault_keys: BTreeSet<(String, i32)>,
+    content_generations: BTreeMap<u32, u64>,
+    content_baselines: BTreeMap<u32, ContentBaseline>,
     dxgi: dxgi::DxgiState,
 }
 
@@ -684,6 +694,8 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         active_events: 0,
         stacks: BTreeMap::new(),
         fault_keys: BTreeSet::new(),
+        content_generations: BTreeMap::new(),
+        content_baselines: BTreeMap::new(),
         dxgi: dxgi::DxgiState::default(),
     };
     if STATE.set(Mutex::new(initial)).is_err() {
@@ -1990,6 +2002,8 @@ fn clear_capture_state(guard: &mut State) {
     guard.query_heaps.clear();
     guard.query_types.clear();
     guard.heaps.clear();
+    guard.content_generations.clear();
+    guard.content_baselines.clear();
     guard.dxgi.swapchains.clear();
     guard.internal.clear();
 }
@@ -7587,6 +7601,9 @@ unsafe extern "system" fn resource_unmap(
                     })
                 });
             if let Some((swizzle, shadow_len, buffer_size)) = mapped {
+                if frame.is_none() {
+                    bump_content_generation(&mut guard, wrapper.object_id);
+                }
                 if let Some(frame) = frame {
                     if swizzle.is_some() {
                         record_mapped_texture_changes(
@@ -7674,6 +7691,7 @@ unsafe extern "system" fn resource_write_to_subresource(
     if guard.finished {
         return result;
     }
+    bump_content_generation(&mut guard, wrapper.object_id);
     let Some(frame) = guard.active.as_ref().map(|active| active.frame) else {
         return result;
     };
@@ -14119,6 +14137,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         record_start,
         live,
         start: BTreeMap::new(),
+        start_reused: BTreeMap::new(),
         writes: BTreeSet::new(),
         states,
         layouts,
@@ -14195,14 +14214,26 @@ fn submission_references(
     .collect()
 }
 
-fn mark_active_writes(guard: &mut State, resources: impl IntoIterator<Item = ObjectId>) {
-    let Some(active) = guard.active.as_mut() else {
+fn bump_content_generation(guard: &mut State, resource: u32) {
+    if resource == 0 {
         return;
-    };
+    }
+    let entry = guard.content_generations.entry(resource).or_insert(0);
+    *entry = entry.saturating_add(1);
+}
+
+fn mark_active_writes(guard: &mut State, resources: impl IntoIterator<Item = ObjectId>) {
+    let mut written = Vec::new();
     for resource in resources {
         if !resource.is_none() {
-            active.writes.insert(resource.raw());
+            written.push(resource.raw());
         }
+    }
+    if let Some(active) = guard.active.as_mut() {
+        active.writes.extend(written.iter().copied());
+    }
+    for resource in written {
+        bump_content_generation(guard, resource);
     }
 }
 
@@ -14210,6 +14241,7 @@ fn mark_active_write(guard: &mut State, resource: u32) {
     if let Some(active) = guard.active.as_mut() {
         active.writes.insert(resource);
     }
+    bump_content_generation(guard, resource);
 }
 
 fn estimated_resource_size(desc: &md::ResourceDesc) -> u64 {
@@ -14238,29 +14270,38 @@ fn ensure_start_resources(guard: &mut State, resources: &BTreeSet<ObjectId>) -> 
     let Some(active) = guard.active.as_ref() else {
         return Ok(());
     };
-    let requests: Vec<ReadRequest> = resources
-        .iter()
-        .filter_map(|resource| {
-            let id = resource.raw();
-            if active.start.contains_key(&id) {
-                return None;
-            }
-            let snapshot = active.live.iter().find(|candidate| candidate.id == id)?;
-            let mut request = ReadRequest::new(snapshot);
-            if let Some(states) = active.states.get(&id) {
-                request.states = states.clone();
-            }
-            if let Some(layouts) = active.layouts.get(&id) {
-                request.layouts = layouts.clone();
-            }
-            Some(request)
-        })
-        .collect();
-    if requests.is_empty() {
-        return Ok(());
+    let mut requests: Vec<ReadRequest> = Vec::new();
+    let mut reused: Vec<(u32, ContentBaseline)> = Vec::new();
+    for resource in resources {
+        let id = resource.raw();
+        if active.start.contains_key(&id) || active.start_reused.contains_key(&id) {
+            continue;
+        }
+        if let Some(baseline) = guard.content_baselines.get(&id)
+            && baseline.generation == guard.content_generations.get(&id).copied().unwrap_or(0)
+        {
+            reused.push((id, baseline.clone()));
+            continue;
+        }
+        let Some(snapshot) = active.live.iter().find(|candidate| candidate.id == id) else {
+            continue;
+        };
+        let mut request = ReadRequest::new(snapshot);
+        if let Some(states) = active.states.get(&id) {
+            request.states = states.clone();
+        }
+        if let Some(layouts) = active.layouts.get(&id) {
+            request.layouts = layouts.clone();
+        }
+        requests.push(request);
     }
-    let read = read_live(guard, &requests)?;
+    let read = if requests.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_live(guard, &requests)?
+    };
     if let Some(active) = guard.active.as_mut() {
+        active.start_reused.extend(reused);
         active.start.extend(read);
     }
     Ok(())
@@ -14285,6 +14326,7 @@ fn finish_frame(
         frame,
         live,
         mut start,
+        mut start_reused,
         writes,
         states,
         layouts,
@@ -14297,7 +14339,10 @@ fn finish_frame(
     let query_results = queries.take_results();
     let end_requests: Vec<ReadRequest> = live
         .iter()
-        .filter(|resource| start.contains_key(&resource.id) && writes.contains(&resource.id))
+        .filter(|resource| {
+            (start.contains_key(&resource.id) || start_reused.contains_key(&resource.id))
+                && writes.contains(&resource.id)
+        })
         .map(|resource| {
             let mut request = ReadRequest::new(resource);
             if let Some(current) = states.get(&resource.id) {
@@ -14312,15 +14357,20 @@ fn finish_frame(
     let mut end = read_live(guard, &end_requests)?;
     let mut capture_stats = lampas_model::ContentCaptureStats::default();
     for resource in &live {
-        if let Some(data) = start.get(&resource.id) {
+        let bytes = start
+            .get(&resource.id)
+            .map(|data| data.len() as u64)
+            .or_else(|| {
+                start_reused
+                    .get(&resource.id)
+                    .map(|baseline| baseline.bytes)
+            });
+        if let Some(bytes) = bytes {
             capture_stats.captured = capture_stats.captured.saturating_add(1);
-            capture_stats.captured_bytes = capture_stats
-                .captured_bytes
-                .saturating_add(data.len() as u64);
-            if !writes.contains(&resource.id) {
+            capture_stats.captured_bytes = capture_stats.captured_bytes.saturating_add(bytes);
+            if start_reused.contains_key(&resource.id) || !writes.contains(&resource.id) {
                 capture_stats.reused = capture_stats.reused.saturating_add(1);
-                capture_stats.reused_bytes =
-                    capture_stats.reused_bytes.saturating_add(data.len() as u64);
+                capture_stats.reused_bytes = capture_stats.reused_bytes.saturating_add(bytes);
             }
         } else {
             capture_stats.skipped = capture_stats.skipped.saturating_add(1);
@@ -14338,9 +14388,11 @@ fn finish_frame(
         stats: capture_stats,
     });
     for resource in &live {
-        let id = ObjectId::from_raw(resource.id);
-        let had_start = start.contains_key(&resource.id);
-        if let Some(data) = start.remove(&resource.id) {
+        let raw = resource.id;
+        let id = ObjectId::from_raw(raw);
+        let had_start = start.contains_key(&raw) || start_reused.contains_key(&raw);
+        let start_bytes = start.get(&raw).map(|data| data.len() as u64);
+        if let Some(data) = start.remove(&raw) {
             guard.records.push(md::Record::Content {
                 frame,
                 stage: ContentStage::Start,
@@ -14348,22 +14400,56 @@ fn finish_frame(
                 data,
             });
         }
-        if let Some(data) = end.remove(&resource.id) {
+        let reused_start = start_reused.remove(&raw);
+        if let Some(baseline) = &reused_start {
+            guard
+                .records
+                .push(md::Record::ContentReuse(lampas_model::ContentReuse {
+                    frame,
+                    stage: ContentStage::Start,
+                    resource: id,
+                    source: baseline.source,
+                }));
+        }
+        if let Some(data) = end.remove(&raw) {
+            let bytes = data.len() as u64;
             guard.records.push(md::Record::Content {
                 frame,
                 stage: ContentStage::End,
                 resource: id,
                 data,
             });
-        } else if had_start && !writes.contains(&resource.id) {
+            guard.content_baselines.insert(
+                raw,
+                ContentBaseline {
+                    source: lampas_model::ContentSource::new(frame, ContentStage::End),
+                    generation: guard.content_generations.get(&raw).copied().unwrap_or(0),
+                    bytes,
+                },
+            );
+        } else if had_start && !writes.contains(&raw) {
             guard
                 .records
                 .push(md::Record::ContentReuse(lampas_model::ContentReuse {
                     frame,
                     stage: ContentStage::End,
                     resource: id,
-                    source: ContentStage::Start,
+                    source: lampas_model::ContentSource::new(frame, ContentStage::Start),
                 }));
+            if let Some(bytes) = start_bytes {
+                guard.content_baselines.insert(
+                    raw,
+                    ContentBaseline {
+                        source: lampas_model::ContentSource::new(frame, ContentStage::Start),
+                        generation: guard.content_generations.get(&raw).copied().unwrap_or(0),
+                        bytes,
+                    },
+                );
+            } else if let Some(baseline) = reused_start {
+                guard.content_baselines.insert(raw, baseline);
+            }
+        } else if writes.contains(&raw) {
+            guard.content_baselines.remove(&raw);
         }
     }
     for result in query_results {

@@ -1,6 +1,7 @@
 use lampas_frame::Capture;
 use lampas_model::vulkan::fault::{QUERY_EXT_INFO, QUERY_KHR_DEBUG_INFO, QUERY_KHR_REPORTS};
-use lampas_model::vulkan::{DeviceFaultEvent, FaultAddress};
+use lampas_model::vulkan::{DeviceFaultEvent, FaultAddress, FaultReport, FaultVendorInfo};
+use serde::Serialize;
 
 use crate::adapter::format::quote;
 
@@ -161,6 +162,168 @@ pub fn fault_text(capture: &Capture) -> String {
         event_text(&mut out, index, event);
     }
     out
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FaultsView {
+    pub faults: Vec<FaultEventView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FaultEventView {
+    pub index: usize,
+    pub query: u32,
+    pub query_name: &'static str,
+    pub result: i32,
+    pub result_name: &'static str,
+    pub timeout: u64,
+    pub description: String,
+    pub addresses: Vec<AddressView>,
+    pub vendors: Vec<VendorView>,
+    pub reports: Vec<FaultReportView>,
+    pub vendor_binary_bytes: usize,
+    pub abort_messages: Vec<AbortMessageView>,
+    pub call_stack: Vec<StackFrameView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AddressView {
+    pub index: usize,
+    pub address_type: u32,
+    pub address_type_name: &'static str,
+    pub reported_address: u64,
+    pub precision: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VendorView {
+    pub index: usize,
+    pub code: u64,
+    pub data: u64,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FaultReportView {
+    pub index: usize,
+    pub group_id: u64,
+    pub flags: u32,
+    pub description: String,
+    pub fault_address: Option<AddressView>,
+    pub instruction_address: Option<AddressView>,
+    pub vendor: Option<VendorView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AbortMessageView {
+    pub index: usize,
+    pub bytes: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StackFrameView {
+    pub index: usize,
+    pub module: String,
+    pub offset: u64,
+}
+
+fn address_view(index: usize, address: &FaultAddress) -> AddressView {
+    AddressView {
+        index,
+        address_type: address.address_type,
+        address_type_name: address_type_name(address.address_type),
+        reported_address: address.reported_address,
+        precision: address.address_precision,
+    }
+}
+
+fn vendor_view(index: usize, vendor: &FaultVendorInfo) -> VendorView {
+    VendorView {
+        index,
+        code: vendor.vendor_fault_code,
+        data: vendor.vendor_fault_data,
+        description: vendor.description.clone(),
+    }
+}
+
+fn nonzero_address(address: &FaultAddress) -> bool {
+    address.address_type != 0 || address.reported_address != 0
+}
+
+fn nonzero_vendor(vendor: &FaultVendorInfo) -> bool {
+    !vendor.description.is_empty() || vendor.vendor_fault_code != 0 || vendor.vendor_fault_data != 0
+}
+
+fn fault_report_view(index: usize, report: &FaultReport) -> FaultReportView {
+    FaultReportView {
+        index,
+        group_id: report.group_id,
+        flags: report.flags,
+        description: report.description.clone(),
+        fault_address: nonzero_address(&report.fault_address)
+            .then(|| address_view(0, &report.fault_address)),
+        instruction_address: nonzero_address(&report.instruction_address)
+            .then(|| address_view(1, &report.instruction_address)),
+        vendor: nonzero_vendor(&report.vendor_info).then(|| vendor_view(0, &report.vendor_info)),
+    }
+}
+
+pub fn fault_view(capture: &Capture) -> FaultsView {
+    let faults = capture
+        .device_faults
+        .iter()
+        .enumerate()
+        .map(|(index, event)| FaultEventView {
+            index,
+            query: event.query,
+            query_name: query_name(event.query),
+            result: event.result,
+            result_name: result_name(event.result),
+            timeout: event.timeout,
+            description: event.description.clone(),
+            addresses: event
+                .address_infos
+                .iter()
+                .enumerate()
+                .map(|(index, address)| address_view(index, address))
+                .collect(),
+            vendors: event
+                .vendor_infos
+                .iter()
+                .enumerate()
+                .map(|(index, vendor)| vendor_view(index, vendor))
+                .collect(),
+            reports: event
+                .reports
+                .iter()
+                .enumerate()
+                .map(|(index, report)| fault_report_view(index, report))
+                .collect(),
+            vendor_binary_bytes: event.vendor_binary.len(),
+            abort_messages: abort_messages(&event.abort_message)
+                .iter()
+                .enumerate()
+                .map(|(index, message)| AbortMessageView {
+                    index,
+                    bytes: message.len(),
+                    text: lampas_shader::abort::format(message),
+                })
+                .collect(),
+            call_stack: event
+                .call_stack
+                .frames
+                .iter()
+                .enumerate()
+                .map(|(index, frame)| StackFrameView {
+                    index,
+                    module: frame.module.clone(),
+                    offset: frame.offset,
+                })
+                .collect(),
+        })
+        .collect();
+    FaultsView { faults }
 }
 
 #[cfg(test)]

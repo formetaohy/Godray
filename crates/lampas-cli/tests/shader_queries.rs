@@ -487,6 +487,18 @@ fn vulkan_shader_objects_list_dump_and_disassemble_cli() {
             words.len() * 4
         ),
     );
+    let pipelines_json = run_command(format!("pipelines {quoted_capture} --json"));
+    assert_eq!(pipelines_json.code, 0, "{}", pipelines_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&pipelines_json.text).unwrap();
+    assert_eq!(parsed["pipelines"][0]["id"], 9);
+    assert_eq!(parsed["pipelines"][0]["kind"], "shaderObject");
+    assert_eq!(parsed["pipelines"][0]["fields"]["stages"], "FRAGMENT main");
+    assert!(
+        parsed["pipelines"][0]["fields"]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("codeType=spirv")
+    );
     let dump = dir.path().join("dump");
     let dumped = run_command(format!("shaders {quoted_capture} --dump {}", quoted(&dump)));
     assert_success(&dumped, "spirv ");

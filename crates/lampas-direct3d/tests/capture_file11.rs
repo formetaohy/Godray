@@ -246,7 +246,7 @@ fn direct3d11_capture_file_reuses_start_content_and_reports_stats() {
         frame: 2,
         stage: ContentStage::End,
         resource: id(2),
-        source: ContentStage::Start,
+        source: lampas_model::ContentSource::new(2, ContentStage::Start),
     }));
     records.push(md::Record::ContentStats { frame: 2, stats });
     let path = scratch.file("reuse");
@@ -1079,6 +1079,72 @@ fn direct3d11_capture_file_validates_tile_pool_resizes() {
     let error = Capture::load(&path, Verification::Complete).unwrap_err();
     assert!(
         error.to_string().contains("not a multiple of 65536"),
+        "{error}"
+    );
+}
+
+#[test]
+fn direct3d11_capture_file_resolves_cross_frame_content_reuse_chains() {
+    let scratch = Scratch::new("cross-frame-reuse");
+    let mut records = records();
+    records.push(md::Record::FrameBegin(1));
+    records.push(md::Record::FrameEnd(1));
+    records.push(md::Record::Content {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: id(1),
+        data: vec![4; 16],
+    });
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::Start,
+        resource: id(1),
+        source: lampas_model::ContentSource::new(1, ContentStage::End),
+    }));
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(1),
+        source: lampas_model::ContentSource::new(2, ContentStage::Start),
+    }));
+    let path = scratch.file("cross-frame-reuse");
+    d3d11::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::Start),
+        Some(&[4u8; 16][..])
+    );
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::End),
+        Some(&[4u8; 16][..])
+    );
+    assert_eq!(
+        capture.content_reuses_start,
+        std::collections::BTreeSet::from([(2, id(1))])
+    );
+    assert!(d3d11::content_end_resources(&capture, 2).contains(&id(1)));
+    let stats = d3d11::content_capture_stats(&capture);
+    assert!(stats.reused >= 1 && stats.reused_bytes >= 16);
+
+    let mut invalid = records.clone();
+    invalid.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource,
+                ..
+            } if *resource == id(1)
+        )
+    });
+    let path = scratch.file("cross-frame-invalid");
+    d3d11::write(&path, &invalid).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content reuse source is missing"),
         "{error}"
     );
 }

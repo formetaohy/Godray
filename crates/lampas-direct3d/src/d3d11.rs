@@ -54,6 +54,7 @@ pub struct Capture {
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
+    pub content_reuses: lampas_model::ContentReuseMap,
     pub content_stats: BTreeMap<u32, ContentCaptureStats>,
     pub shader_overrides: BTreeSet<ObjectId>,
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
@@ -105,6 +106,7 @@ impl Capture {
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             content_reuses_start: BTreeSet::new(),
+            content_reuses: lampas_model::ContentReuseMap::new(),
             content_stats: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
             event_edits: BTreeMap::new(),
@@ -393,28 +395,29 @@ impl Capture {
                     });
                 }
                 md::Record::ContentReuse(reuse) => {
-                    if reuse.stage != ContentStage::End || reuse.source != ContentStage::Start {
-                        return Err(Error::Windows(format!(
-                            "Direct3D 11 content reuse for resource {} names unsupported stages {} <- {}",
-                            reuse.resource.raw(),
-                            reuse.stage,
-                            reuse.source
-                        )));
-                    }
                     if !capture.resources.contains_key(&reuse.resource) {
                         return Err(Error::MissingObject {
                             kind: "resource",
                             id: reuse.resource.raw(),
                         });
                     }
-                    if !capture
-                        .content_reuses_start
-                        .insert((reuse.frame, reuse.resource))
+                    if capture
+                        .content_reuses
+                        .insert((reuse.frame, reuse.resource, reuse.stage), reuse.source)
+                        .is_some()
                     {
                         return Err(Error::DuplicateObject {
                             kind: "content reuse",
                             id: reuse.resource.raw(),
                         });
+                    }
+                    if reuse.stage == ContentStage::End
+                        && reuse.source
+                            == lampas_model::ContentSource::new(reuse.frame, ContentStage::Start)
+                    {
+                        capture
+                            .content_reuses_start
+                            .insert((reuse.frame, reuse.resource));
                     }
                 }
                 md::Record::ContentStats { frame, stats } => {
@@ -481,13 +484,17 @@ impl Capture {
                 });
             }
         }
-        for &(frame, resource) in &capture.content_reuses_start {
-            if !capture
-                .contents
-                .contains_key(&(frame, resource, ContentStage::Start))
-            {
+        for (&(frame, resource, stage), &source) in &capture.content_reuses {
+            if let Err(message) = lampas_model::validate_content_reuse(
+                &capture.contents,
+                &capture.content_reuses,
+                resource,
+                frame,
+                stage,
+                source,
+            ) {
                 return Err(Error::Windows(format!(
-                    "Direct3D 11 frame {frame} reuses missing start content for resource {}",
+                    "Direct3D 11 frame {frame} content reuse for resource {} at {stage} is invalid: {message}",
                     resource.raw()
                 )));
             }
@@ -701,16 +708,7 @@ impl Capture {
     }
 
     pub fn content(&self, frame: u32, resource: ObjectId, stage: ContentStage) -> Option<&[u8]> {
-        if let Some(data) = self.contents.get(&(frame, resource, stage)) {
-            return Some(data.as_slice());
-        }
-        if stage == ContentStage::End && self.content_reuses_start.contains(&(frame, resource)) {
-            return self
-                .contents
-                .get(&(frame, resource, ContentStage::Start))
-                .map(Vec::as_slice);
-        }
-        None
+        lampas_model::resolve_content(&self.contents, &self.content_reuses, frame, resource, stage)
     }
 
     pub fn override_start_content(
@@ -1597,18 +1595,19 @@ pub fn resource_slices<'a>(
 }
 
 pub fn frame_resource_ids(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
-    let mut ids: BTreeSet<ObjectId> = capture
+    capture
         .contents
         .keys()
         .filter_map(|&(candidate, resource, _)| (candidate == frame).then_some(resource))
-        .collect();
-    ids.extend(
-        capture
-            .content_reuses_start
-            .iter()
-            .filter_map(|&(candidate, resource)| (candidate == frame).then_some(resource)),
-    );
-    ids
+        .chain(
+            capture
+                .content_reuses
+                .iter()
+                .filter_map(|(&(candidate, resource, _), _)| {
+                    (candidate == frame).then_some(resource)
+                }),
+        )
+        .collect()
 }
 
 pub fn content_end_resources(capture: &Capture, frame: u32) -> BTreeSet<ObjectId> {
@@ -1621,9 +1620,11 @@ pub fn content_end_resources(capture: &Capture, frame: u32) -> BTreeSet<ObjectId
         .collect();
     ids.extend(
         capture
-            .content_reuses_start
+            .content_reuses
             .iter()
-            .filter_map(|&(candidate, resource)| (candidate == frame).then_some(resource)),
+            .filter_map(|(&(candidate, resource, stage), _)| {
+                (candidate == frame && stage == ContentStage::End).then_some(resource)
+            }),
     );
     ids
 }
@@ -1641,23 +1642,31 @@ pub fn content_capture_stats(capture: &Capture) -> ContentCaptureStats {
         .keys()
         .map(|&(frame, resource, _)| (frame, resource))
         .collect();
-    resources.extend(capture.content_reuses_start.iter().copied());
+    resources.extend(
+        capture
+            .content_reuses
+            .keys()
+            .map(|&(frame, resource, _)| (frame, resource)),
+    );
     let mut stats = ContentCaptureStats {
         captured: u32::try_from(resources.len()).unwrap_or(u32::MAX),
-        captured_bytes: capture
-            .contents
-            .values()
-            .map(|data| data.len() as u64)
-            .sum(),
         ..ContentCaptureStats::default()
     };
-    for &(frame, resource) in &capture.content_reuses_start {
-        if let Some(start) = capture
-            .contents
-            .get(&(frame, resource, ContentStage::Start))
-        {
+    for (frame, resource) in resources {
+        let bytes = capture
+            .content(frame, resource, ContentStage::End)
+            .or_else(|| capture.content(frame, resource, ContentStage::Start))
+            .map_or(0, |data| data.len() as u64);
+        stats.captured_bytes = stats.captured_bytes.saturating_add(bytes);
+        let reused = capture
+            .content_reuses
+            .contains_key(&(frame, resource, ContentStage::Start))
+            || capture
+                .content_reuses
+                .contains_key(&(frame, resource, ContentStage::End));
+        if reused {
             stats.reused = stats.reused.saturating_add(1);
-            stats.reused_bytes = stats.reused_bytes.saturating_add(start.len() as u64);
+            stats.reused_bytes = stats.reused_bytes.saturating_add(bytes);
         }
     }
     stats

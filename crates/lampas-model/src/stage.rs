@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
@@ -89,12 +91,36 @@ impl ContentCaptureStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContentSource {
+    pub frame: u32,
+    pub stage: ContentStage,
+}
+
+impl ContentSource {
+    pub const fn new(frame: u32, stage: ContentStage) -> Self {
+        Self { frame, stage }
+    }
+
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.frame);
+        self.stage.encode(writer);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            frame: reader.u32()?,
+            stage: ContentStage::decode(reader)?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentReuse {
     pub frame: u32,
     pub stage: ContentStage,
     pub resource: ObjectId,
-    pub source: ContentStage,
+    pub source: ContentSource,
 }
 
 impl ContentReuse {
@@ -110,8 +136,75 @@ impl ContentReuse {
             frame: reader.u32()?,
             stage: ContentStage::decode(reader)?,
             resource: ObjectId::from_raw(reader.u32()?),
-            source: ContentStage::decode(reader)?,
+            source: ContentSource::decode(reader)?,
         })
+    }
+}
+
+pub type ContentContents = BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>;
+pub type ContentReuseMap = BTreeMap<(u32, ObjectId, ContentStage), ContentSource>;
+
+pub fn resolve_content<'a>(
+    contents: &'a ContentContents,
+    reuses: &ContentReuseMap,
+    frame: u32,
+    resource: ObjectId,
+    stage: ContentStage,
+) -> Option<&'a [u8]> {
+    let mut target = (frame, resource, stage);
+    for _ in 0..128 {
+        if let Some(data) = contents.get(&target) {
+            return Some(data.as_slice());
+        }
+        let source = reuses.get(&target)?;
+        if source.frame > target.0
+            || (source.frame == target.0
+                && !(target.2 == ContentStage::End && source.stage == ContentStage::Start))
+        {
+            return None;
+        }
+        target = (source.frame, target.1, source.stage);
+    }
+    None
+}
+
+pub fn validate_content_reuse(
+    contents: &ContentContents,
+    reuses: &ContentReuseMap,
+    target_resource: ObjectId,
+    frame: u32,
+    stage: ContentStage,
+    source: ContentSource,
+) -> std::result::Result<(), &'static str> {
+    if contents.contains_key(&(frame, target_resource, stage)) {
+        return Err("target content and content reuse both exist");
+    }
+    if source.frame > frame {
+        return Err("content reuse source frame follows its target frame");
+    }
+    if source.frame == frame && !(stage == ContentStage::End && source.stage == ContentStage::Start)
+    {
+        return Err("same-frame content reuse must point from end to start");
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut current = (frame, target_resource, stage);
+    loop {
+        if !visited.insert(current) {
+            return Err("content reuse forms a cycle");
+        }
+        if contents.contains_key(&current) {
+            return Ok(());
+        }
+        let Some(next) = reuses.get(&current) else {
+            return Err("content reuse source is missing");
+        };
+        if next.frame > current.0
+            || (next.frame == current.0
+                && !(current.2 == ContentStage::End && next.stage == ContentStage::Start))
+        {
+            return Err("content reuse source ordering is invalid");
+        }
+        current = (next.frame, target_resource, next.stage);
     }
 }
 

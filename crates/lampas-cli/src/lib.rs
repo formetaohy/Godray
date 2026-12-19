@@ -630,7 +630,11 @@ enum Command {
         json: bool,
     },
     #[command(about = "Show captured GPU device fault reports and shader abort messages")]
-    Fault { capture: PathBuf },
+    Fault {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Show the call stack recorded for an event or resource")]
     Stack {
         #[command(flatten)]
@@ -790,6 +794,8 @@ enum Command {
             help = "Zero based depth slice of a 3D image to inspect instead of the whole volume"
         )]
         slice: Option<u32>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1096,7 +1102,11 @@ enum Command {
         debug: ShaderDebugArgs,
     },
     #[command(about = "List pipelines")]
-    Pipelines { capture: PathBuf },
+    Pipelines {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Show Direct3D 12 state object database capture state and operations")]
     Databases { capture: PathBuf },
     #[command(about = "Report shader instrumentation metrics and captured values")]
@@ -1176,6 +1186,8 @@ enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Verify a capture file")]
     Validate {
@@ -1271,7 +1283,11 @@ enum Command {
         clear: bool,
     },
     #[command(about = "List persisted capture annotations, bookmarks, notes and renames")]
-    Annotations { capture: PathBuf },
+    Annotations {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Compare two captures")]
     Diff {
         #[command(flatten)]
@@ -1754,6 +1770,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             sample,
             aspect,
             slice,
+            json,
             ..
         } => {
             let entry = session.load(&capture)?;
@@ -1778,7 +1795,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     depth_slice: slice,
                 },
             )?;
-            lampas_query::adapter::query_report::statistics_text(&statistics)
+            if json {
+                crate::views::json(&lampas_query::statistics::StatisticsView::new(
+                    index,
+                    &statistics,
+                ))?
+            } else {
+                lampas_query::adapter::query_report::statistics_text(&statistics)
+            }
         }
         Command::Replay {
             capture,

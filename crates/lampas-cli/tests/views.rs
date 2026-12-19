@@ -123,7 +123,7 @@ fn write_capture(path: &Path) {
             frame: 1,
             stage: ContentStage::End,
             resource: id(1),
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
         }),
         md::Record::ContentStats {
             frame: 1,
@@ -241,6 +241,7 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(parsed["content_reuse"][0]["frame"], 1);
     assert_eq!(parsed["content_reuse"][0]["resource"], 1);
     assert_eq!(parsed["content_reuse"][0]["source"], "start");
+    assert_eq!(parsed["content_reuse"][0]["source_frame"], 1);
 
     let validate = run_command(format!("validate {path} --json"));
     assert_eq!(validate.code, 0, "{}", validate.text);
@@ -310,6 +311,43 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(parsed["timestamp_frequency"], 0);
     assert_eq!(parsed["total_nanoseconds"], 0.0);
     assert!(parsed["spans"].as_array().unwrap().is_empty());
+
+    let stats = run_command(format!("stats {path} --resource 1 --json"));
+    assert_eq!(stats.code, 0, "{}", stats.text);
+    let parsed: serde_json::Value = serde_json::from_str(&stats.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["resource"], 1);
+    assert_eq!(parsed["kind"], "buffer");
+    assert_eq!(parsed["name"], "");
+    assert_eq!(parsed["stage"], "end");
+    assert!(parsed["event"].is_null());
+    assert_eq!(parsed["selection"]["mip_level"], 0);
+    assert_eq!(parsed["selection"]["array_layer"], 0);
+    assert_eq!(parsed["selection"]["sample"], 0);
+    assert!(parsed["selection"]["aspect"].is_null());
+    assert!(parsed["selection"]["depth_slice"].is_null());
+    assert_eq!(parsed["buffer"]["bytes"], 64);
+    assert_eq!(parsed["buffer"]["nonzero"], 64);
+    assert_eq!(parsed["buffer"]["min"], 7);
+    assert_eq!(parsed["buffer"]["max"], 7);
+    assert_eq!(parsed["buffer"]["mean"], 7.0);
+    assert_eq!(parsed["buffer"]["distinct"], 1);
+    assert!(parsed["image"].is_null());
+
+    let pipelines = run_command(format!("pipelines {path} --json"));
+    assert_eq!(pipelines.code, 0, "{}", pipelines.text);
+    let parsed: serde_json::Value = serde_json::from_str(&pipelines.text).unwrap();
+    assert!(parsed["pipelines"].as_array().unwrap().is_empty());
+
+    let submissions = run_command(format!("submissions {path} --json"));
+    assert_eq!(submissions.code, 0, "{}", submissions.text);
+    let parsed: serde_json::Value = serde_json::from_str(&submissions.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["submissions"][0]["sequence"], 1);
+    assert_eq!(parsed["submissions"][0]["kind"], "execute");
+    assert_eq!(parsed["submissions"][0]["queue"], "0");
+    assert!(parsed["submissions"][0]["family"].is_null());
+    assert_eq!(parsed["submissions"][0]["detail"], "commands 2");
 }
 
 #[test]
@@ -348,4 +386,32 @@ fn direct3d11_fault_output_includes_debug_messages_and_context() {
         "{}",
         reply.text
     );
+    let json = run_command(format!("fault {} --json", quoted(&capture)));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["faults"][0]["index"], 0);
+    assert_eq!(parsed["faults"][0]["frame"], 1);
+    assert_eq!(parsed["faults"][0]["event"], 2);
+    assert_eq!(parsed["faults"][0]["operation"], "DeviceRemovedEvent");
+    assert_eq!(parsed["faults"][0]["reason"], 0x887a0005_u32);
+    assert_eq!(
+        parsed["faults"][0]["reason_name"],
+        "dxgi-error-device-removed"
+    );
+    assert_eq!(parsed["faults"][0]["device_state"], 0);
+    assert_eq!(parsed["faults"][0]["device_state_name"], "unknown");
+    assert!(parsed["faults"][0]["page_fault"].is_null());
+    assert_eq!(parsed["faults"][0]["debug_messages"][0]["id"], 43);
+    assert_eq!(
+        parsed["faults"][0]["debug_messages"][0]["message"],
+        "fault probe warning"
+    );
+    assert_eq!(parsed["debug_messages"][0]["id"], 42);
+    assert_eq!(parsed["debug_messages"][0]["severity_name"], "warning");
+    assert_eq!(parsed["contexts"][0]["fault"], 0);
+    assert_eq!(
+        parsed["contexts"][0]["render_targets"],
+        serde_json::json!([1])
+    );
+    assert!(parsed["contexts"][0]["depth"].is_null());
 }

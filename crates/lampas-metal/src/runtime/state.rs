@@ -108,6 +108,13 @@ pub struct Pending {
     pub present_texture: Option<ObjectId>,
 }
 
+#[derive(Clone)]
+pub struct ContentBaseline {
+    pub source: lampas_model::ContentSource,
+    pub generation: u64,
+    pub bytes: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FrameCapture {
     pub frame: u32,
@@ -120,15 +127,20 @@ pub struct FrameCapture {
     pub resource_ids: BTreeSet<ObjectId>,
     pub function_tables: BTreeMap<ObjectId, md::FunctionTableState>,
     pub start_contents: BTreeMap<ObjectId, Vec<u8>>,
+    pub start_reused: BTreeMap<ObjectId, ContentBaseline>,
     pub writes: BTreeSet<ObjectId>,
 }
 
 impl FrameCapture {
-    pub fn reuses_start(&self, resource: ObjectId) -> bool {
+    pub fn has_start(&self, resource: ObjectId) -> bool {
         self.start_contents
             .get(&resource)
             .is_some_and(|data| !data.is_empty())
-            && !self.writes.contains(&resource)
+            || self.start_reused.contains_key(&resource)
+    }
+
+    pub fn reuses_start(&self, resource: ObjectId) -> bool {
+        self.has_start(resource) && !self.writes.contains(&resource)
     }
 
     pub fn end_resources(&self) -> Vec<(ObjectId, md::ResourceKind, usize)> {
@@ -142,15 +154,16 @@ impl FrameCapture {
     pub fn content_capture_stats(&self) -> lampas_model::ContentCaptureStats {
         let mut stats = lampas_model::ContentCaptureStats::default();
         for (resource, kind, _) in &self.resources {
-            if let Some(data) = self
+            let bytes = self
                 .start_contents
                 .get(resource)
                 .filter(|data| !data.is_empty())
-            {
+                .map(|data| data.len() as u64)
+                .or_else(|| self.start_reused.get(resource).map(|base| base.bytes));
+            if let Some(bytes) = bytes {
                 stats.captured = stats.captured.saturating_add(1);
-                let bytes = data.len() as u64;
                 stats.captured_bytes = stats.captured_bytes.saturating_add(bytes);
-                if !self.writes.contains(resource) {
+                if self.start_reused.contains_key(resource) || !self.writes.contains(resource) {
                     stats.reused = stats.reused.saturating_add(1);
                     stats.reused_bytes = stats.reused_bytes.saturating_add(bytes);
                 }
@@ -205,6 +218,8 @@ pub struct Capturer {
     pub texture_view_descs: BTreeMap<ObjectId, md::TextureViewDesc>,
     pub texture_view_ids: BTreeMap<u64, ObjectId>,
     pub residency_sets: BTreeMap<ObjectId, ResidencySetRuntime>,
+    pub content_generations: BTreeMap<ObjectId, u64>,
+    pub content_baselines: BTreeMap<ObjectId, ContentBaseline>,
 }
 
 fn failure_path(destination: &Path) -> PathBuf {
@@ -277,7 +292,132 @@ impl Capturer {
             texture_view_descs: BTreeMap::new(),
             texture_view_ids: BTreeMap::new(),
             residency_sets: BTreeMap::new(),
+            content_generations: BTreeMap::new(),
+            content_baselines: BTreeMap::new(),
         }))
+    }
+
+    pub fn bump_content_generation(&mut self, resource: ObjectId) {
+        if resource.is_none() {
+            return;
+        }
+        let entry = self.content_generations.entry(resource).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub fn reusable_baseline(&self, resource: ObjectId) -> Option<ContentBaseline> {
+        let baseline = self.content_baselines.get(&resource)?;
+        (baseline.generation
+            == self
+                .content_generations
+                .get(&resource)
+                .copied()
+                .unwrap_or(0))
+        .then(|| baseline.clone())
+    }
+
+    pub fn emit_frame_content(
+        &mut self,
+        active: &mut FrameCapture,
+        frame: u32,
+        end_contents: &BTreeMap<ObjectId, Vec<u8>>,
+    ) {
+        let stats = active.content_capture_stats();
+        let start_reused: Vec<(ObjectId, ContentBaseline)> = active
+            .start_reused
+            .iter()
+            .map(|(resource, baseline)| (*resource, baseline.clone()))
+            .collect();
+        for (resource, data) in &active.start_contents {
+            if !data.is_empty() {
+                self.record(md::Record::Content {
+                    frame,
+                    stage: ContentStage::Start,
+                    resource: *resource,
+                    data: data.clone(),
+                });
+            }
+        }
+        for (resource, baseline) in &start_reused {
+            self.record(md::Record::ContentReuse(lampas_model::ContentReuse {
+                frame,
+                stage: ContentStage::Start,
+                resource: *resource,
+                source: baseline.source,
+            }));
+        }
+        let reuses_start: Vec<ObjectId> = active
+            .resources
+            .iter()
+            .map(|(resource, _, _)| *resource)
+            .filter(|resource| active.reuses_start(*resource))
+            .collect();
+        for resource in reuses_start {
+            self.record(md::Record::ContentReuse(lampas_model::ContentReuse {
+                frame,
+                stage: ContentStage::End,
+                resource,
+                source: lampas_model::ContentSource::new(frame, ContentStage::Start),
+            }));
+        }
+        for (resource, data) in end_contents {
+            if !data.is_empty() {
+                self.record(md::Record::Content {
+                    frame,
+                    stage: ContentStage::End,
+                    resource: *resource,
+                    data: data.clone(),
+                });
+            }
+        }
+        let resources: Vec<ObjectId> = active
+            .resources
+            .iter()
+            .map(|(resource, _, _)| *resource)
+            .collect();
+        for resource in resources {
+            if let Some(data) = end_contents.get(&resource).filter(|data| !data.is_empty()) {
+                let bytes = data.len() as u64;
+                self.content_baselines.insert(
+                    resource,
+                    ContentBaseline {
+                        source: lampas_model::ContentSource::new(frame, ContentStage::End),
+                        generation: self
+                            .content_generations
+                            .get(&resource)
+                            .copied()
+                            .unwrap_or(0),
+                        bytes,
+                    },
+                );
+            } else if active.reuses_start(resource) {
+                if let Some(data) = active
+                    .start_contents
+                    .get(&resource)
+                    .filter(|data| !data.is_empty())
+                {
+                    let bytes = data.len() as u64;
+                    self.content_baselines.insert(
+                        resource,
+                        ContentBaseline {
+                            source: lampas_model::ContentSource::new(frame, ContentStage::Start),
+                            generation: self
+                                .content_generations
+                                .get(&resource)
+                                .copied()
+                                .unwrap_or(0),
+                            bytes,
+                        },
+                    );
+                } else if let Some(baseline) = active.start_reused.get(&resource) {
+                    self.content_baselines.insert(resource, baseline.clone());
+                }
+            } else if active.writes.contains(&resource) {
+                self.content_baselines.remove(&resource);
+            }
+        }
+        self.record(md::Record::ContentStats { frame, stats });
+        active.resource_ids.clear();
     }
 
     pub fn allocate(&mut self) -> ObjectId {

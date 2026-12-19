@@ -423,7 +423,7 @@ fn metal_capture_file_reuses_start_content_and_reports_stats() {
         frame: 1,
         stage: ContentStage::End,
         resource: id(1),
-        source: ContentStage::Start,
+        source: lampas_model::ContentSource::new(1, ContentStage::Start),
     }));
     records.push(md::Record::ContentStats { frame: 1, stats });
     let path = dir.path().join("reuse.lcap");
@@ -3244,4 +3244,80 @@ fn metal_capture_validates_texture_copy_commands_and_residency_lifecycle() {
     }
     let error = write_and_load("bad-level.lcap", bad_level);
     assert!(error.to_string().contains("levels 1+2 exceed 2"), "{error}");
+}
+
+#[test]
+fn metal_capture_file_resolves_cross_frame_content_reuse_chains() {
+    let dir = TempDir::new("cross-frame-reuse");
+    let mut records = records();
+    records.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource,
+                ..
+            } if *resource == id(1)
+        )
+    });
+    records.push(md::Record::FrameBegin(2));
+    records.push(md::Record::Present {
+        frame: 2,
+        texture: id(2),
+    });
+    records.push(md::Record::FrameEnd(2));
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::Start,
+        resource: id(1),
+        source: lampas_model::ContentSource::new(1, ContentStage::End),
+    }));
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(1),
+        source: lampas_model::ContentSource::new(2, ContentStage::Start),
+    }));
+    let path = dir.path().join("cross-frame-reuse.lcap");
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::Start),
+        Some(&[1u8; 8][..])
+    );
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::End),
+        Some(&[1u8; 8][..])
+    );
+    assert_eq!(
+        capture.content_reuses_start,
+        std::collections::BTreeSet::from([(2, id(1))])
+    );
+    assert!(capture.content_end_resources(2).contains(&id(1)));
+    let stats = file::content_capture_stats(&capture);
+    assert_eq!(stats.reused, 1);
+    assert_eq!(stats.reused_bytes, 8);
+
+    let mut invalid = records.clone();
+    invalid.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource,
+                ..
+            } if *resource == id(1)
+        )
+    });
+    let path = dir.path().join("cross-frame-invalid.lcap");
+    file::write(&path, &invalid).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content reuse source is missing"),
+        "{error}"
+    );
 }

@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use serde::Serialize;
+
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::{Category, SectionKind, ids};
 use lampas_model::{AnnotationRecord, AnnotationTarget, Annotations};
@@ -109,6 +111,27 @@ fn annotations_of(
         GraphicsApi::Direct3D11 => session.direct3d11(path)?.annotations.clone(),
         GraphicsApi::Metal => session.metal(path)?.annotations.clone(),
     })
+}
+
+#[derive(Serialize)]
+struct AnnotationEntryView {
+    target: String,
+    bookmark: bool,
+    note: String,
+}
+
+#[derive(Serialize)]
+struct AnnotationRenameView {
+    object: u32,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct AnnotationsView {
+    entries: Vec<AnnotationEntryView>,
+    renames: Vec<AnnotationRenameView>,
+    count: usize,
+    rename_count: usize,
 }
 
 fn target_text(target: AnnotationTarget) -> String {
@@ -263,9 +286,33 @@ pub(crate) fn dispatch(command: &Command, session: &mut Session) -> Result<Optio
                 target_text(target)
             )))
         }
-        Command::Annotations { capture } => {
+        Command::Annotations { capture, json } => {
             let api = capture_api(capture)?;
             let annotations = annotations_of(api, capture, session)?;
+            if *json {
+                let view = AnnotationsView {
+                    entries: annotations
+                        .entries()
+                        .iter()
+                        .map(|(target, entry)| AnnotationEntryView {
+                            target: target_text(*target),
+                            bookmark: entry.bookmark,
+                            note: entry.note.clone(),
+                        })
+                        .collect(),
+                    renames: annotations
+                        .renames()
+                        .iter()
+                        .map(|(object, name)| AnnotationRenameView {
+                            object: object.raw(),
+                            name: name.clone(),
+                        })
+                        .collect(),
+                    count: annotations.entries().len(),
+                    rename_count: annotations.renames().len(),
+                };
+                return Ok(Some(crate::views::json(&view)?));
+            }
             let mut out = String::from("target bookmark note\n");
             for (target, entry) in annotations.entries() {
                 let note = if entry.note.is_empty() {

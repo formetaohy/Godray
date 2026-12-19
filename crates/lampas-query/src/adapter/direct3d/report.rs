@@ -3949,6 +3949,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
         let sequence = index as u64 + 1;
         let row = match submission {
             md::Submission::Execute { queue, commands } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "execute".to_owned(),
                 queue: queue.raw().to_string(),
@@ -3959,6 +3960,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 fence,
                 value,
             } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "signal".to_owned(),
                 queue: queue.raw().to_string(),
@@ -3969,12 +3971,14 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 fence,
                 value,
             } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "wait".to_owned(),
                 queue: queue.raw().to_string(),
                 detail: format!("fence {} value {value}", fence.raw()),
             },
             md::Submission::Marker { queue, marker } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: match marker.kind {
                     md::MarkerKind::Set => "marker",
@@ -3986,6 +3990,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 detail: crate::adapter::direct3d::marker_detail(marker),
             },
             md::Submission::UpdateTileMappings { queue, update } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "update-tile-mappings".to_owned(),
                 queue: queue.raw().to_string(),
@@ -3997,6 +4002,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 ),
             },
             md::Submission::CopyTileMappings { queue, copy } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "copy-tile-mappings".to_owned(),
                 queue: queue.raw().to_string(),
@@ -4012,6 +4018,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 offset,
                 data,
             } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "host-write".to_owned(),
                 queue: "host".to_owned(),
@@ -4024,6 +4031,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 data,
                 ..
             } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "host-texture-write".to_owned(),
                 queue: "host".to_owned(),
@@ -4048,6 +4056,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 input,
                 output,
             } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "video-encoder-cpu-resolve".to_owned(),
                 queue: "host".to_owned(),
@@ -4073,6 +4082,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
                 parameters,
                 output,
             } => SubmissionInfo {
+                family: None,
                 sequence,
                 kind: "video-device-extension".to_owned(),
                 queue: "host".to_owned(),
@@ -4090,6 +4100,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     }
     if let Some(present) = entry.present {
         rows.push(SubmissionInfo {
+            family: None,
             sequence: entry.submissions.len() as u64 + 1,
             kind: "present".to_owned(),
             queue: "-".to_owned(),

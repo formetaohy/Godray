@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3138,7 +3139,7 @@ fn direct3d12_capture_file_reuses_start_content_and_reports_stats() {
         frame: 1,
         stage: ContentStage::End,
         resource: id(1),
-        source: ContentStage::Start,
+        source: lampas_model::ContentSource::new(1, ContentStage::Start),
     }));
     records.push(md::Record::ContentStats { frame: 1, stats });
     let capture = load_records(&scratch.dir, "reuse", &records).unwrap();
@@ -3156,5 +3157,83 @@ fn direct3d12_capture_file_reuses_start_content_and_reports_stats() {
             "contentCapture captured=2 capturedBytes=128 skipped=1 skippedBytes=64 reused=1 reusedBytes=64"
         ),
         "{text}"
+    );
+}
+
+#[test]
+fn direct3d12_capture_file_resolves_cross_frame_content_reuse_chains() {
+    let scratch = Scratch::new("cross-frame-reuse");
+    let mut records = sample_records();
+    records.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource,
+                ..
+            } if *resource == id(2)
+        )
+    });
+    records.push(md::Record::FrameBegin(2));
+    records.push(md::Record::Submission {
+        frame: 2,
+        submission: md::Submission::Execute {
+            queue: id(20),
+            commands: Vec::new(),
+        },
+    });
+    records.push(md::Record::FrameEnd(2));
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::Start,
+        resource: id(1),
+        source: lampas_model::ContentSource::new(1, ContentStage::Start),
+    }));
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(1),
+        source: lampas_model::ContentSource::new(2, ContentStage::Start),
+    }));
+    let capture = load_records(&scratch.dir, "cross-frame-reuse", &records).unwrap();
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::Start),
+        Some(&[7u8; 64][..])
+    );
+    assert_eq!(
+        capture.content(2, id(1), ContentStage::End),
+        Some(&[7u8; 64][..])
+    );
+    assert_eq!(capture.content_reuses_start, BTreeSet::from([(2, id(1))]));
+    assert_eq!(
+        capture.content_reuses.get(&(2, id(1), ContentStage::Start)),
+        Some(&lampas_model::ContentSource::new(1, ContentStage::Start))
+    );
+    assert!(lampas_direct3d::file::content_end_resources(&capture, 2).contains(&id(1)));
+    let stats = lampas_direct3d::file::content_capture_stats(&capture);
+    assert_eq!(stats.captured, 2);
+    assert_eq!(stats.captured_bytes, 128);
+    assert_eq!(stats.reused, 1);
+    assert_eq!(stats.reused_bytes, 64);
+
+    let mut invalid = records.clone();
+    invalid.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource,
+                ..
+            } if *resource == id(1)
+        )
+    });
+    let error = load_records(&scratch.dir, "cross-frame-invalid", &invalid).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("content reuse source is missing"),
+        "{error}"
     );
 }

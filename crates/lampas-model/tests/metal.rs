@@ -1845,7 +1845,7 @@ fn metal_content_records_round_trip() {
             frame: 1,
             stage: ContentStage::End,
             resource: id(5),
-            source: ContentStage::Start,
+            source: lampas_model::ContentSource::new(1, ContentStage::Start),
         }),
         md::Record::ContentStats {
             frame: 1,

@@ -3106,6 +3106,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     let mut rows = Vec::new();
     if !entry.commands.is_empty() {
         rows.push(SubmissionInfo {
+            family: None,
             sequence: 1,
             kind: "execute".to_owned(),
             queue: "0".to_owned(),
@@ -3114,6 +3115,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     }
     if let Some(texture) = entry.present {
         rows.push(SubmissionInfo {
+            family: None,
             sequence: rows.len() as u64 + 1,
             kind: "present".to_owned(),
             queue: "-".to_owned(),

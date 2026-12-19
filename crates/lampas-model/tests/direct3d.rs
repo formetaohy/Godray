@@ -542,7 +542,7 @@ fn direct3d_content_records_round_trip() {
         frame: 3,
         stage: ContentStage::End,
         resource: id(4),
-        source: ContentStage::Start,
+        source: lampas_model::ContentSource::new(3, ContentStage::Start),
     }));
     round_trip(md::Record::ContentStats {
         frame: 3,

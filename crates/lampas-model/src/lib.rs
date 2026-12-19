@@ -10,7 +10,10 @@ pub mod stage;
 pub mod state_override;
 pub mod vulkan;
 
-pub use crate::stage::{ContentCaptureStats, ContentReuse, ContentStage, ResourceAccess};
+pub use crate::stage::{
+    ContentCaptureStats, ContentContents, ContentReuse, ContentReuseMap, ContentSource,
+    ContentStage, ResourceAccess, resolve_content, validate_content_reuse,
+};
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
 pub use error::{Error, Result};
 pub use record::{

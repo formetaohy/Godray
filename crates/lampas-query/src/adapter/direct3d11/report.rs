@@ -644,6 +644,45 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
     Ok(crate::adapter::query_report::usage_text(&usage))
 }
 
+struct FaultContext {
+    fault: usize,
+    frame: u32,
+    event: u32,
+    command: String,
+    render_targets: Vec<u32>,
+    depth: Option<u32>,
+}
+
+fn fault_contexts(capture: &Capture) -> Vec<FaultContext> {
+    let mut contexts = Vec::new();
+    for (index, fault) in capture.faults.iter().enumerate() {
+        let (Some(frame), Some(event)) = (fault.frame, fault.event) else {
+            continue;
+        };
+        let Ok((state, command)) = d3d11_state(capture, frame, event) else {
+            continue;
+        };
+        let render_targets = state
+            .render_targets
+            .iter()
+            .flatten()
+            .filter_map(|view| view_target(capture, *view).0.map(ObjectId::raw))
+            .collect();
+        let depth = state
+            .depth_stencil
+            .and_then(|view| view_target(capture, view).0.map(ObjectId::raw));
+        contexts.push(FaultContext {
+            fault: index,
+            frame,
+            event,
+            command: command_description(command),
+            render_targets,
+            depth,
+        });
+    }
+    contexts
+}
+
 pub fn fault_text(capture: &Capture) -> String {
     use std::fmt::Write as _;
 
@@ -653,35 +692,50 @@ pub fn fault_text(capture: &Capture) -> String {
             &capture.debug_messages,
         ));
     }
-    for (index, fault) in capture.faults.iter().enumerate() {
-        let (Some(frame), Some(event)) = (fault.frame, fault.event) else {
-            continue;
+    for context in fault_contexts(capture) {
+        let targets = if context.render_targets.is_empty() {
+            "-".to_owned()
+        } else {
+            context
+                .render_targets
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
         };
-        let Ok((state, command)) = d3d11_state(capture, frame, event) else {
-            continue;
-        };
-        let targets: Vec<String> = state
-            .render_targets
-            .iter()
-            .flatten()
-            .filter_map(|view| view_target(capture, *view).0.map(|id| id.raw().to_string()))
-            .collect();
-        let depth = state
-            .depth_stencil
-            .and_then(|view| view_target(capture, view).0.map(|id| id.raw().to_string()))
-            .unwrap_or_else(|| "-".to_owned());
+        let depth = context
+            .depth
+            .map_or_else(|| "-".to_owned(), |depth| depth.to_string());
         let _ = writeln!(
             out,
-            "fault-context fault={index} frame={frame} event={event} command={} renderTargets={} depth={depth}",
-            crate::adapter::format::quote(&command_description(command)),
-            if targets.is_empty() {
-                "-".to_owned()
-            } else {
-                targets.join(",")
-            }
+            "fault-context fault={} frame={} event={} command={} renderTargets={targets} depth={depth}",
+            context.fault,
+            context.frame,
+            context.event,
+            crate::adapter::format::quote(&context.command),
         );
     }
     out
+}
+
+pub fn fault_view(capture: &Capture) -> crate::adapter::direct3d::fault::FaultsView {
+    let mut view = crate::adapter::direct3d::fault::fault_view(&capture.faults);
+    view.debug_messages =
+        crate::adapter::direct3d::fault::debug_message_views(&capture.debug_messages);
+    view.contexts = fault_contexts(capture)
+        .into_iter()
+        .map(
+            |context| crate::adapter::direct3d::fault::FaultContextView {
+                fault: context.fault,
+                frame: context.frame,
+                event: context.event,
+                command: context.command,
+                render_targets: context.render_targets,
+                depth: context.depth,
+            },
+        )
+        .collect();
+    view
 }
 
 fn resource_format_name(capture: &Capture, resource: ObjectId) -> Option<String> {
@@ -2448,6 +2502,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
         return Vec::new();
     };
     let mut rows = vec![SubmissionInfo {
+        family: None,
         sequence: 1,
         kind: "execute".to_owned(),
         queue: "0".to_owned(),
@@ -2455,6 +2510,7 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
     }];
     if let Some(present) = entry.present {
         rows.push(SubmissionInfo {
+            family: None,
             sequence: 2,
             kind: "present".to_owned(),
             queue: "-".to_owned(),

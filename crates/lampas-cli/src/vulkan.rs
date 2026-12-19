@@ -150,6 +150,7 @@ pub(crate) fn dispatch(
             slice,
             event,
             validate,
+            json,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -209,6 +210,16 @@ pub(crate) fn dispatch(
                 &result.value,
                 selection,
             )?;
+            if *json {
+                let text = crate::views::json(&lampas_query::statistics::StatisticsView::new(
+                    index,
+                    &statistics,
+                ))?;
+                return Ok(Some(crate::finish_probe_json(
+                    text,
+                    result.validation.as_ref(),
+                )?));
+            }
             let text = lampas_query::adapter::query_report::statistics_text(&statistics);
             Ok(Some(crate::finish_probe(text, result.validation.as_ref())?))
         }
@@ -532,13 +543,17 @@ pub(crate) fn dispatch(
                 messages.validation.as_ref(),
             )?))
         }
-        Command::Fault { capture } => {
+        Command::Fault { capture, json } => {
             if !is_vulkan(capture)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(Some(lampas_query::adapter::vulkan::fault_text(&data)))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::adapter::vulkan::fault_view(&data))?
+            } else {
+                lampas_query::adapter::vulkan::fault_text(&data)
+            }))
         }
         Command::Timing { capture, .. } => {
             if !is_vulkan(capture)? {
@@ -553,13 +568,17 @@ pub(crate) fn dispatch(
                 &data, &model,
             )))
         }
-        Command::Pipelines { capture } => {
+        Command::Pipelines { capture, json } => {
             if !is_vulkan(capture)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
             let data = entry.borrow();
-            Ok(Some(lampas_query::adapter::vulkan::pipelines_text(&data)))
+            Ok(Some(if *json {
+                crate::views::pipelines_json(lampas_query::adapter::vulkan::pipelines_info(&data))?
+            } else {
+                lampas_query::adapter::vulkan::pipelines_text(&data)
+            }))
         }
         Command::Instrumentation {
             capture,
@@ -709,16 +728,21 @@ pub(crate) fn dispatch(
                 )),
             }
         }
-        Command::Submissions { capture, .. } => {
+        Command::Submissions { capture, json, .. } => {
             if !is_vulkan(capture)? {
                 return Ok(None);
             }
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let data = entry.borrow();
-            Ok(Some(lampas_query::adapter::vulkan::submissions_text(
-                &data, index,
-            )))
+            Ok(Some(if *json {
+                crate::views::submissions_json(
+                    index,
+                    lampas_query::adapter::vulkan::submissions_info(&data, index),
+                )?
+            } else {
+                lampas_query::adapter::vulkan::submissions_text(&data, index)
+            }))
         }
         _ => Ok(None),
     }

@@ -3693,24 +3693,43 @@ impl Scene {
     }
 
     pub(super) fn upload_start(&self, capture: &Capture, frame: u32) -> Result<(), Error> {
-        for (&(candidate, resource, stage), data) in &capture.contents {
-            if candidate != frame
-                || stage != lampas_model::ContentStage::Start
-                || !content::content_readable(self.descriptor(resource)?)
-            {
+        let resources: BTreeSet<ObjectId> = capture
+            .contents
+            .keys()
+            .filter_map(|&(candidate, resource, stage)| {
+                (candidate == frame && stage == lampas_model::ContentStage::Start)
+                    .then_some(resource)
+            })
+            .chain(
+                capture
+                    .content_reuses
+                    .keys()
+                    .filter_map(|&(candidate, resource, stage)| {
+                        (candidate == frame && stage == lampas_model::ContentStage::Start)
+                            .then_some(resource)
+                    }),
+            )
+            .collect();
+        for &resource in &resources {
+            let Some(data) = capture.content(frame, resource, lampas_model::ContentStage::Start)
+            else {
+                continue;
+            };
+            let desc = self.descriptor(resource)?;
+            if !content::content_readable(desc) {
                 continue;
             }
-            let desc = self.descriptor(resource)?;
             let raw = self.resource_raw(resource)?;
             unsafe { content::write_contents(&self.device, &self.context, raw, desc, data) }
                 .map_err(|message| {
                     windows_error(format!("Direct3D 11 start content failed: {message}"))
                 })?;
         }
-        for (&(candidate, resource, stage), data) in &capture.contents {
-            if candidate != frame || stage != lampas_model::ContentStage::Start {
+        for &resource in &resources {
+            let Some(data) = capture.content(frame, resource, lampas_model::ContentStage::Start)
+            else {
                 continue;
-            }
+            };
             let desc = self.descriptor(resource)?;
             if !content::is_tile_pool(desc) {
                 continue;
