@@ -5918,7 +5918,7 @@ pub fn mesh_capture(
     frame: u32,
     event: u32,
     validate: bool,
-    cage: bool,
+    stage: Option<lampas_shader::reflect::ShaderStage>,
 ) -> Result<crate::windows::mesh::MeshExtraction, Error> {
     let frame_ref = capture.check_replayable(frame)?;
     let mut index_bytes = Vec::new();
@@ -6015,7 +6015,7 @@ pub fn mesh_capture(
         frame,
         event,
         validate,
-        cage,
+        stage,
         &resolved,
         &index_bytes,
         index_format,

@@ -156,6 +156,7 @@ pub fn meshstage_export_text(
             bytes,
             vertices: export.position.len(),
             primitives: export.primitive.len(),
+            stage: Some("mesh".to_owned()),
             meshlets: Some(extraction.meshlets as usize),
             ..Default::default()
         },

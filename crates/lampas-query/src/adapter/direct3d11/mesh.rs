@@ -28,6 +28,7 @@ pub fn export_obj_text(
     _validate: bool,
     _instance: u32,
     _out: &Path,
+    _stage: crate::geometry::ExportStage,
     _cage: bool,
     _force: bool,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
@@ -45,11 +46,18 @@ pub fn export_obj_text(
     validate: bool,
     instance: u32,
     out: &Path,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
+    let requested = if cage {
+        Some(lampas_shader::reflect::ShaderStage::TessellationControl)
+    } else {
+        stage.shader_stage()
+    };
+    let cage = cage || requested == Some(lampas_shader::reflect::ShaderStage::TessellationControl);
     let extractions =
-        lampas_direct3d::windows::capture_meshes_d3d11(capture, frame, event, validate, cage)
+        lampas_direct3d::windows::capture_meshes_d3d11(capture, frame, event, validate, requested)
             .map_err(|error| Error::UnsupportedQuery(format!("post-transform capture: {error}")))?;
     if extractions.is_empty() {
         return Err(Error::UnsupportedQuery(format!(
@@ -61,6 +69,8 @@ pub fn export_obj_text(
     let mut kind: Option<lampas_direct3d::windows::mesh_d3d11::StreamPrimitiveKind> = None;
     let mut mixed = false;
     let mut instances = 0u32;
+    let mut export_stage: Option<&'static str> = None;
+    let mut mixed_stage = false;
     for extraction in &extractions {
         if instance >= extraction.instances {
             return Err(Error::UnsupportedQuery(format!(
@@ -69,6 +79,11 @@ pub fn export_obj_text(
             )));
         }
         instances = instances.saturating_add(extraction.instances);
+        match export_stage {
+            None => export_stage = Some(extraction.stage),
+            Some(existing) if existing != extraction.stage => mixed_stage = true,
+            Some(_) => {}
+        }
         match kind {
             None => kind = Some(extraction.primitive.kind),
             Some(existing) if existing != extraction.primitive.kind => mixed = true,
@@ -125,6 +140,11 @@ pub fn export_obj_text(
         }
     };
     let mode = if cage { "cage" } else { "mesh" };
+    let stage_name = if mixed_stage {
+        "mixed"
+    } else {
+        export_stage.unwrap_or("vertex")
+    };
     let draws = if draw_count > 1 {
         format!(" draws={draw_count}")
     } else {
@@ -132,7 +152,7 @@ pub fn export_obj_text(
     };
     let _ = writeln!(
         text,
-        "wrote {} {} obj vertices={} primitives={} stream={} instances={} instance={instance} {mode}{draws}",
+        "wrote {} {} obj vertices={} primitives={} stream={} instances={} instance={instance} {mode}{draws} stage={stage_name}",
         out.display(),
         crate::adapter::format::bytes(bytes),
         export.position.len(),
@@ -148,6 +168,7 @@ pub fn export_obj_text(
             vertices: export.position.len(),
             primitives: export.primitive.len(),
             mode: Some(mode.to_owned()),
+            stage: Some(stage_name.to_owned()),
             instance: Some(instance),
             instances: Some(instances),
             draws: (draw_count > 1).then_some(draw_count),

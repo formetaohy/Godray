@@ -169,7 +169,44 @@ pub struct Selection {
     pub count: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportStage {
+    #[default]
+    PreRasterization,
+    Vertex,
+    TessellationControl,
+    TessellationEvaluation,
+    Geometry,
+    Mesh,
+}
+
+impl ExportStage {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PreRasterization => "pre-rasterization",
+            Self::Vertex => "vertex",
+            Self::TessellationControl => "tessellation-control",
+            Self::TessellationEvaluation => "tessellation-evaluation",
+            Self::Geometry => "geometry",
+            Self::Mesh => "mesh",
+        }
+    }
+
+    pub const fn shader_stage(self) -> Option<lampas_shader::reflect::ShaderStage> {
+        Some(match self {
+            Self::PreRasterization => return None,
+            Self::Vertex => lampas_shader::reflect::ShaderStage::Vertex,
+            Self::TessellationControl => lampas_shader::reflect::ShaderStage::TessellationControl,
+            Self::TessellationEvaluation => {
+                lampas_shader::reflect::ShaderStage::TessellationEvaluation
+            }
+            Self::Geometry => lampas_shader::reflect::ShaderStage::Geometry,
+            Self::Mesh => lampas_shader::reflect::ShaderStage::Mesh,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
     pub location: u32,
     pub binding: u32,

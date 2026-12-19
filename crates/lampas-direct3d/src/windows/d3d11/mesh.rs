@@ -51,6 +51,7 @@ pub struct MeshCapture {
     pub instances: u32,
     pub topology: u32,
     pub tessellated: bool,
+    pub stage: &'static str,
     pub cage_control_points: Option<u32>,
 }
 
@@ -637,6 +638,7 @@ fn run_pass(
     stride: u32,
     capacity: u64,
     vertices_per_primitive: u32,
+    clear_tessellation: bool,
 ) -> Result<CapturePass, Error> {
     let shader = create_stream_object(scene, bytecode, entries, strides)?;
     let buffer_bytes = capacity * u64::from(stride);
@@ -685,6 +687,12 @@ fn run_pass(
     let statistics_query = statistics_query
         .ok_or_else(|| windows_error("Direct3D 11 created no stream output statistics query"))?;
     bind_stream_object(vtable, context_raw, &shader);
+    if clear_tessellation {
+        unsafe {
+            (vtable.HSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
+            (vtable.DSSetShader)(context_raw, std::ptr::null_mut(), std::ptr::null(), 0);
+        }
+    }
     unsafe {
         (vtable.SOSetTargets)(context_raw, 1, &so_raw, &0u32);
         (vtable.Begin)(context_raw, Interface::as_raw(&statistics_query));
@@ -999,6 +1007,7 @@ fn capture_hull_cage(
         instances: draw.instances,
         topology,
         tessellated: true,
+        stage: "tessellation-control",
         cage_control_points: Some(output_control_points),
     })
 }
@@ -1050,7 +1059,7 @@ fn capture_draw_mesh(
     frame: u32,
     event: u32,
     validate: bool,
-    cage: bool,
+    requested_stage: Option<lampas_shader::reflect::ShaderStage>,
     prefix: &[md::Command],
     target: &md::Command,
 ) -> Result<MeshCapture, Error> {
@@ -1072,11 +1081,48 @@ fn capture_draw_mesh(
     let topology = state
         .topology
         .ok_or_else(|| windows_error("Direct3D 11 draw has no primitive topology bound"))?;
-    let tessellated = ds.is_some() && gs.is_none() && hs.is_some();
-    let source_shader = match (gs, ds) {
-        (Some(gs), _) => gs,
-        (None, Some(ds)) => ds,
-        (None, None) => vs,
+    let target_stage = match requested_stage {
+        Some(
+            stage @ (lampas_shader::reflect::ShaderStage::Vertex
+            | lampas_shader::reflect::ShaderStage::TessellationControl
+            | lampas_shader::reflect::ShaderStage::TessellationEvaluation
+            | lampas_shader::reflect::ShaderStage::Geometry),
+        ) => stage,
+        Some(other) => {
+            return Err(windows_error(format!(
+                "Direct3D 11 mesh capture cannot export the {} shader stage",
+                other.name()
+            )));
+        }
+        None => {
+            if gs.is_some() {
+                lampas_shader::reflect::ShaderStage::Geometry
+            } else if ds.is_some() {
+                lampas_shader::reflect::ShaderStage::TessellationEvaluation
+            } else {
+                lampas_shader::reflect::ShaderStage::Vertex
+            }
+        }
+    };
+    let tessellated =
+        target_stage == lampas_shader::reflect::ShaderStage::TessellationEvaluation && hs.is_some();
+    let capture_topology = if target_stage == lampas_shader::reflect::ShaderStage::Vertex
+        && topology >= TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE
+    {
+        1
+    } else {
+        topology
+    };
+    let source_shader = match target_stage {
+        lampas_shader::reflect::ShaderStage::Geometry => gs.ok_or_else(|| {
+            windows_error("Direct3D 11 geometry export requires a geometry shader bound")
+        })?,
+        lampas_shader::reflect::ShaderStage::TessellationEvaluation => ds.ok_or_else(|| {
+            windows_error(
+                "Direct3D 11 tessellation evaluation export requires a domain shader bound",
+            )
+        })?,
+        _ => vs,
     };
     let shader = capture.shaders.get(&source_shader).ok_or_else(|| {
         windows_error(format!(
@@ -1118,32 +1164,47 @@ fn capture_draw_mesh(
             source_shader.raw()
         ))
     })?;
-    let gs_shader = gs.and_then(|gs| capture.shaders.get(&gs));
     let hull = hs
         .and_then(|hs| capture.shaders.get(&hs))
         .and_then(|shader| lampas_shader::dxbc::hull_declarations(&shader.bytecode));
-    let primitive = if let Some(gs_id) = gs {
-        if let Some(shader) = gs_shader
-            && let Some(declaration) = &shader.stream_output
-            && declaration
-                .elements
-                .iter()
-                .any(|element| element.stream != 0)
-        {
-            return Err(windows_error(
-                "Direct3D 11 geometry shaders with multiple output streams cannot be exported",
-            ));
+    let primitive = match target_stage {
+        lampas_shader::reflect::ShaderStage::Geometry => {
+            if let Some(shader) = gs.and_then(|gs| capture.shaders.get(&gs))
+                && let Some(declaration) = &shader.stream_output
+                && declaration
+                    .elements
+                    .iter()
+                    .any(|element| element.stream != 0)
+            {
+                return Err(windows_error(
+                    "Direct3D 11 geometry shaders with multiple output streams cannot be exported",
+                ));
+            }
+            gs_stream_primitive(
+                capture,
+                gs.ok_or_else(|| {
+                    windows_error("Direct3D 11 geometry export requires a geometry shader bound")
+                })?,
+            )?
         }
-        gs_stream_primitive(capture, gs_id)?
-    } else if tessellated {
-        if topology < TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE {
-            return Err(windows_error(
-                "Direct3D 11 tessellated draw does not use a patch list topology",
-            ));
+        lampas_shader::reflect::ShaderStage::TessellationEvaluation => {
+            if topology < TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE {
+                return Err(windows_error(
+                    "Direct3D 11 tessellated draw does not use a patch list topology",
+                ));
+            }
+            if hs.is_none() {
+                return Err(windows_error(
+                    "Direct3D 11 tessellation evaluation export requires a hull shader bound",
+                ));
+            }
+            tessellation_primitive(hull.as_ref())?
         }
-        tessellation_primitive(hull.as_ref())?
-    } else {
-        input_primitive(topology)?
+        _ if capture_topology >= TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE => StreamPrimitive {
+            kind: StreamPrimitiveKind::Point,
+            strip: false,
+        },
+        _ => input_primitive(capture_topology)?,
     };
     let mut scene = Scene::new(capture, validate)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
@@ -1186,13 +1247,13 @@ fn capture_draw_mesh(
     if input_vertices == 0 {
         return Err(windows_error("Direct3D 11 draw has zero vertices"));
     }
-    if cage {
+    if target_stage == lampas_shader::reflect::ShaderStage::TessellationControl {
         let hs = hs.ok_or_else(|| {
-            windows_error("Direct3D 11 control cage export requires a hull shader")
+            windows_error("Direct3D 11 tessellation control export requires a hull shader")
         })?;
         if topology < TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE {
             return Err(windows_error(
-                "Direct3D 11 control cage export requires patch list topology",
+                "Direct3D 11 tessellation control export requires patch list topology",
             ));
         }
         let input_control_points = topology - TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE + 1;
@@ -1217,20 +1278,35 @@ fn capture_draw_mesh(
         0
     };
     let cage_control_points = None;
-    let budget = if gs.is_some() {
-        let input_per_primitive = input_width(topology)?.max(1);
-        let gs_bytecode = &gs_shader.expect("geometry shader checked").bytecode;
-        let max_out = lampas_shader::dxbc::geometry_max_output_vertices(gs_bytecode).unwrap_or(64);
-        let input_primitives = u64::from(input_vertices).div_ceil(input_per_primitive);
-        input_primitives.saturating_mul(u64::from(max_out.max(1)))
-    } else if tessellated {
-        let patches = u64::from(input_vertices) / u64::from(input_control_points.max(1));
-        let budget = hull.map(|hull| hull.vertex_budget()).unwrap_or(4096);
-        patches.saturating_mul(budget.max(1)).max(16)
-    } else {
-        let shape = input_shape(topology)?;
-        let expanded = input_streamed_vertices(u64::from(input_vertices), shape);
-        expanded.saturating_mul(u64::from(instances)).max(16)
+    let budget = match target_stage {
+        lampas_shader::reflect::ShaderStage::Geometry => {
+            let input_per_primitive = input_width(topology)?.max(1);
+            let gs_bytecode = &gs
+                .and_then(|gs| capture.shaders.get(&gs))
+                .ok_or_else(|| {
+                    windows_error("Direct3D 11 geometry export requires a geometry shader bound")
+                })?
+                .bytecode;
+            let max_out =
+                lampas_shader::dxbc::geometry_max_output_vertices(gs_bytecode).unwrap_or(64);
+            let input_primitives = u64::from(input_vertices).div_ceil(input_per_primitive);
+            input_primitives.saturating_mul(u64::from(max_out.max(1)))
+        }
+        lampas_shader::reflect::ShaderStage::TessellationEvaluation if tessellated => {
+            let patches = u64::from(input_vertices) / u64::from(input_control_points.max(1));
+            let budget = hull.map(|hull| hull.vertex_budget()).unwrap_or(4096);
+            patches.saturating_mul(budget.max(1)).max(16)
+        }
+        _ if capture_topology >= TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE => {
+            u64::from(input_vertices)
+                .saturating_mul(u64::from(instances))
+                .max(16)
+        }
+        _ => {
+            let shape = input_shape(capture_topology)?;
+            let expanded = input_streamed_vertices(u64::from(input_vertices), shape);
+            expanded.saturating_mul(u64::from(instances)).max(16)
+        }
     };
     let capacity = budget.clamp(16, VERTEX_CAPACITY_LIMIT);
     let names: Vec<CString> = layout
@@ -1265,13 +1341,14 @@ fn capture_draw_mesh(
         let pass = run_pass(
             &mut scene,
             &resolved_target,
-            topology,
+            capture_topology,
             &entries,
             &strides,
             &shader.bytecode,
             layout.stride,
             capacity,
             primitive.kind.vertices().max(1),
+            target_stage == lampas_shader::reflect::ShaderStage::Vertex,
         )?;
         if !pass.overflowed {
             break pass;
@@ -1288,8 +1365,11 @@ fn capture_draw_mesh(
             "Direct3D 11 stream output captured no vertices",
         ));
     }
-    let stream_vertices_per_instance = if gs.is_none() && !tessellated && !cage {
-        let shape = input_shape(topology)?;
+    let stream_vertices_per_instance = if target_stage
+        == lampas_shader::reflect::ShaderStage::Vertex
+        && capture_topology < TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE
+    {
+        let shape = input_shape(capture_topology)?;
         let expected = if shape.strip_vertices != 0 && is_indexed_draw(&resolved_target) {
             strip_cut_streamed_vertices(
                 &scene,
@@ -1316,6 +1396,11 @@ fn capture_draw_mesh(
         }
         u64::from(pass.vertices) / u64::from(instances)
     };
+    let stage = match target_stage {
+        lampas_shader::reflect::ShaderStage::Geometry => "geometry",
+        lampas_shader::reflect::ShaderStage::TessellationEvaluation => "tessellation-evaluation",
+        _ => "vertex",
+    };
     let bytes = pass.bytes;
     Ok(MeshCapture {
         stride: layout.stride,
@@ -1328,6 +1413,7 @@ fn capture_draw_mesh(
         instances,
         topology,
         tessellated,
+        stage,
         cage_control_points,
     })
 }
@@ -1337,7 +1423,7 @@ pub fn capture_meshes(
     frame: u32,
     event: u32,
     validate: bool,
-    cage: bool,
+    stage: Option<lampas_shader::reflect::ShaderStage>,
 ) -> Result<Vec<MeshCapture>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     if event == 0 || event as usize > frame_entry.commands.len() {
@@ -1376,7 +1462,7 @@ pub fn capture_meshes(
             frame,
             event,
             validate,
-            cage,
+            stage,
             &plan.prefix,
             &plan.target,
         )?);
@@ -1389,9 +1475,9 @@ pub fn capture_mesh(
     frame: u32,
     event: u32,
     validate: bool,
-    cage: bool,
+    stage: Option<lampas_shader::reflect::ShaderStage>,
 ) -> Result<MeshCapture, Error> {
-    let mut captures = capture_meshes(capture, frame, event, validate, cage)?;
+    let mut captures = capture_meshes(capture, frame, event, validate, stage)?;
     if captures.len() == 1 {
         Ok(captures.remove(0))
     } else {

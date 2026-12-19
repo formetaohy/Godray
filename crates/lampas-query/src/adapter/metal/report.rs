@@ -2324,6 +2324,75 @@ fn tessellation_event(capture: &Capture, frame: u32, event: u32) -> bool {
     lampas_metal::tess::is_tess_event(capture, frame, event)
 }
 
+fn function_stage_io(
+    capture: &Capture,
+    function_id: ObjectId,
+    stage: lampas_shader::reflect::ShaderStage,
+) -> Option<crate::view::GeometryStageView> {
+    let function = capture.functions.get(&function_id)?;
+    let library = capture.libraries.get(&function.library)?;
+    let io = if library.source {
+        let source = std::str::from_utf8(&library.data).ok()?;
+        let options = lampas_metal::msl_compile_options(library);
+        lampas_shader::stageio::msl(source, &function.name, &options)
+            .ok()
+            .flatten()?
+    } else {
+        lampas_shader::stageio::metallib(&library.data, &function.name)
+            .ok()
+            .flatten()?
+    };
+    Some(crate::view::GeometryStageView::of(
+        stage,
+        Some(function.name.clone()),
+        io,
+    ))
+}
+
+fn geometry_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let Ok((state, _)) = metal_state(capture, frame, event) else {
+        return Vec::new();
+    };
+    let Some(pipeline_id) = state.render_pipeline else {
+        return Vec::new();
+    };
+    let Some(pipeline) = capture.render_pipelines.get(&pipeline_id) else {
+        return Vec::new();
+    };
+    let mut stages = Vec::new();
+    match pipeline {
+        md::RenderPipelineDesc::Vertex(desc) => {
+            if let Some(view) = function_stage_io(
+                capture,
+                desc.vertex_function,
+                lampas_shader::reflect::ShaderStage::Vertex,
+            ) {
+                stages.push(view);
+            }
+        }
+        md::RenderPipelineDesc::Mesh(desc) => {
+            if let Some(object) = desc.object_function
+                && let Some(view) =
+                    function_stage_io(capture, object, lampas_shader::reflect::ShaderStage::Object)
+            {
+                stages.push(view);
+            }
+            if let Some(mesh) = desc.mesh_function
+                && let Some(view) =
+                    function_stage_io(capture, mesh, lampas_shader::reflect::ShaderStage::Mesh)
+            {
+                stages.push(view);
+            }
+        }
+        md::RenderPipelineDesc::Tile(_) => {}
+    }
+    stages
+}
+
 fn export_tess_obj_text(
     capture: &Capture,
     frame: u32,
@@ -2331,9 +2400,15 @@ fn export_tess_obj_text(
     instance: u32,
     out: &std::path::Path,
     force: bool,
-    cage: bool,
+    stage: crate::geometry::ExportStage,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
+    let cage = stage == crate::geometry::ExportStage::TessellationControl;
+    let stage_name = match stage {
+        crate::geometry::ExportStage::Vertex => "vertex",
+        crate::geometry::ExportStage::TessellationControl => "tessellation-control",
+        _ => "tessellation-evaluation",
+    };
     let extraction = lampas_metal::tess_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("tessellation capture: {error}")))?;
     let output = &extraction.plan.output;
@@ -2396,11 +2471,18 @@ fn export_tess_obj_text(
             vertices: export.position.len(),
             primitives: export.primitive.len(),
             mode: cage.then(|| "cage".to_owned()),
-            stage: Some("tessellation".to_owned()),
+            stage: Some(stage_name.to_owned()),
             instance: Some(instance),
             records: Some(record_count),
             ..Default::default()
         },
+    ))
+}
+
+fn metal_stage_missing(event: u32, stage: lampas_shader::reflect::ShaderStage) -> Error {
+    metal_error(format!(
+        "event {event} has no {} shader stage",
+        stage.name()
     ))
 }
 
@@ -2412,20 +2494,60 @@ fn export_obj_text(
     out: &std::path::Path,
     force: bool,
     cage: bool,
+    stage: crate::geometry::ExportStage,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
+    let effective_stage = if cage {
+        crate::geometry::ExportStage::TessellationControl
+    } else {
+        stage
+    };
+    let requested = effective_stage.shader_stage();
+    if requested == Some(lampas_shader::reflect::ShaderStage::Geometry) {
+        return Err(metal_stage_missing(
+            event,
+            lampas_shader::reflect::ShaderStage::Geometry,
+        ));
+    }
     if tessellation_event(capture, frame, event) {
-        return export_tess_obj_text(capture, frame, event, instance, out, force, cage);
+        if let Some(requested) = requested
+            && !matches!(
+                requested,
+                lampas_shader::reflect::ShaderStage::Vertex
+                    | lampas_shader::reflect::ShaderStage::TessellationControl
+                    | lampas_shader::reflect::ShaderStage::TessellationEvaluation
+            )
+        {
+            return Err(metal_stage_missing(event, requested));
+        }
+        return export_tess_obj_text(capture, frame, event, instance, out, force, effective_stage);
     }
     if cage {
         return Err(metal_error(
             "control cage export requires a tessellation patch draw",
         ));
     }
+    if let Some(
+        requested @ (lampas_shader::reflect::ShaderStage::TessellationControl
+        | lampas_shader::reflect::ShaderStage::TessellationEvaluation),
+    ) = requested
+    {
+        return Err(metal_stage_missing(event, requested));
+    }
     if meshstage_event(capture, frame, event) {
+        if let Some(requested) = requested
+            && requested != lampas_shader::reflect::ShaderStage::Mesh
+        {
+            return Err(metal_stage_missing(event, requested));
+        }
         return crate::adapter::metal::meshgeom::meshstage_export_text(
             capture, frame, event, out, force,
         );
+    }
+    if let Some(requested) = requested
+        && requested != lampas_shader::reflect::ShaderStage::Vertex
+    {
+        return Err(metal_stage_missing(event, requested));
     }
     let extraction = lampas_metal::mesh_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("mesh capture: {error}")))?;
@@ -2480,7 +2602,7 @@ fn export_obj_text(
             bytes,
             vertices: export.position.len(),
             primitives: export.primitive.len(),
-            stage: Some("mesh".to_owned()),
+            stage: Some("vertex".to_owned()),
             instance: Some(instance),
             instances: Some(plan.instance_count),
             ..Default::default()
@@ -2498,6 +2620,7 @@ fn geometry_output(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
     validate: bool,
@@ -2508,13 +2631,18 @@ fn geometry_output(
             "control cage inspection requires --out; pass an OBJ export destination",
         ));
     }
+    let stages = geometry_stages(capture, frame, event);
     if let Some(out) = out {
-        let (text, export) = export_obj_text(capture, frame, event, instance, out, force, cage)?;
+        let (text, export) =
+            export_obj_text(capture, frame, event, instance, out, force, cage, stage)?;
         if json {
-            let view = crate::view::GeometryView::export(event, export);
+            let view = crate::view::GeometryView::export(event, export).with_stages(stages);
             return Ok(crate::serde_support::pretty_json(&view)?);
         }
-        return Ok(text);
+        return Ok(format!(
+            "{text}{}",
+            crate::adapter::query_report::geometry_stages_text(&stages)
+        ));
     }
     if tessellation_event(capture, frame, event) {
         use std::fmt::Write as _;
@@ -2545,6 +2673,7 @@ fn geometry_output(
                 column.components
             );
         }
+        text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
         if json {
             let columns = vertex_columns
                 .iter()
@@ -2555,14 +2684,17 @@ fn geometry_output(
                 patches.len(),
                 records.len(),
                 columns,
-            );
+            )
+            .with_stages(stages);
             return Ok(crate::serde_support::pretty_json(&view)?);
         }
         return Ok(text);
     }
     if meshstage_event(capture, frame, event) {
-        let (text, view) =
+        let (mut text, view) =
             crate::adapter::metal::meshgeom::meshstage_meshlets_report(capture, frame, event)?;
+        text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
+        let view = view.with_stages(stages);
         if json {
             return Ok(crate::serde_support::pretty_json(&view)?);
         }
@@ -2576,7 +2708,7 @@ fn geometry_output(
         first,
         count,
     };
-    let (mut text, view) = match sub {
+    let (mut text, mut view) = match sub {
         Some(_) => {
             let geometry = input.decode(&contents, selection)?;
             (
@@ -2616,6 +2748,8 @@ fn geometry_output(
             )
         }
     };
+    text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
+    view = view.with_stages(stages);
     let mut metal_validation = None;
     if validate {
         let output = lampas_metal::replay(
@@ -2677,12 +2811,13 @@ pub fn geometry_json(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
     validate: bool,
 ) -> Result<String, Error> {
     geometry_output(
-        capture, frame, event, instance, sub, first, count, out, cage, force, validate, true,
+        capture, frame, event, instance, sub, first, count, out, stage, cage, force, validate, true,
     )
 }
 
@@ -2696,12 +2831,14 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
     validate: bool,
 ) -> Result<String, Error> {
     geometry_output(
-        capture, frame, event, instance, sub, first, count, out, cage, force, validate, false,
+        capture, frame, event, instance, sub, first, count, out, stage, cage, force, validate,
+        false,
     )
 }
 

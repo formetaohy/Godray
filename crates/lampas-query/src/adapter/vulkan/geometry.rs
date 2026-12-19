@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::geometry::{Attribute, Binding, DrawState, IndexBinding, IndexFormat, Input, Selection};
+use crate::geometry::{
+    Attribute, Binding, DrawState, ExportStage, IndexBinding, IndexFormat, Input, Selection,
+};
 use lampas_core::ObjectId;
 use lampas_frame::dgc::{GeneratedDraw, GeneratedIndexFormat, GeneratedInvocation};
 use lampas_frame::geometry::Error as GeometryError;
@@ -1271,15 +1273,44 @@ fn mesh_geometry_text(
     let mut geometry =
         lampas_frame::meshgeom::decode_mesh(mesh_output, &extraction.bytes, extraction.meshlets)?;
     geometry.event = event;
+    let stages = super::stageio::event_stages(data, model, event);
+    let mut text = mesh_geometry_output(&geometry);
+    text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
     Ok(Some(lampas_replay::ProbeResult {
         value: (
-            mesh_geometry_output(&geometry),
-            crate::view::GeometryView::mesh(event, &geometry),
+            text,
+            crate::view::GeometryView::mesh(event, &geometry).with_stages(stages),
         ),
         validation: extraction.validation,
     }))
 }
 
+fn event_has_stage(
+    capture: &Capture,
+    frame: &Frame,
+    event: u32,
+    stage: lampas_shader::ShaderStage,
+) -> bool {
+    let Some(entry) = frame
+        .events
+        .iter()
+        .find(|candidate| candidate.id.raw() == event)
+    else {
+        return false;
+    };
+    super::constants::active_stages(capture, entry)
+        .iter()
+        .any(|active| active.stage == stage)
+}
+
+fn stage_missing(event: u32, stage: lampas_shader::ShaderStage) -> Error {
+    Error::UnsupportedQuery(format!(
+        "event {event} has no {} shader stage",
+        stage.name()
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn export_obj_text(
     capture: &mut Capture,
     path: &Path,
@@ -1290,6 +1321,7 @@ fn export_obj_text(
     instance: u32,
     sub: Option<u32>,
     out: &Path,
+    stage: ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<lampas_replay::ProbeResult<(String, crate::view::GeometryExportView)>, Error> {
@@ -1309,172 +1341,224 @@ fn export_obj_text(
     let mesh_pipeline = lampas_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
     let tessellation_pipeline = lampas_replay::posttes::event_has_tessellation(capture, entry);
     let geometry_pipeline = lampas_replay::postgs::event_has_geometry(capture, entry);
-    let (export, note, mut export_view, validation) = if cage {
-        let extraction =
-            lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
-        let export = lampas_frame::vsgeom::decode_export_cage(
-            extraction.output.stride,
-            &extraction.output.slot,
-            &extraction.bytes,
-            extraction.patches,
-            extraction.output.output_vertices,
-        )
-        .map_err(|error| Error::UnsupportedQuery(format!("control cage export: {error}")))?;
-        (
-            export,
-            format!(
-                "patches={} controlPoints={} instances={}",
-                extraction.patches, extraction.output.output_vertices, extraction.instances
-            ),
-            crate::view::GeometryExportView {
-                stage: Some("cage".to_owned()),
-                patches: Some(extraction.patches as usize),
-                control_points: Some(extraction.output.output_vertices),
-                instances: Some(extraction.instances),
-                ..Default::default()
-            },
-            extraction.validation,
-        )
-    } else if mesh_pipeline {
-        let contents = mesh_indirect_contents(capture, frame, event);
-        let draws = lampas_replay::mesh::mesh_draws(capture, frame_index, event, &contents)?;
-        let chosen = sub.unwrap_or(0);
-        if chosen as usize >= draws.len() {
-            return Err(lampas_frame::meshgeom::Error::SubDrawOutOfRange {
-                event,
-                count: draws.len() as u32,
-            }
-            .into());
-        }
-        let mesh_draw = &draws[chosen as usize];
-        let slots = mesh_draw.meshlets();
-        let patch = mesh_indirect_patch(capture, frame, event, chosen)?;
-        let extraction = lampas_replay::mesh::extract(
-            capture,
-            event,
-            depth,
-            frame_index,
-            validate,
-            slots,
-            patch.as_ref(),
-        )?;
-        let mesh_output = extraction
-            .mesh_output
-            .as_ref()
-            .ok_or(lampas_frame::meshgeom::Error::NotMesh(event))?;
-        let mut geometry = lampas_frame::meshgeom::decode_mesh(
-            mesh_output,
-            &extraction.bytes,
-            extraction.meshlets,
-        )?;
-        geometry.event = event;
-        let export = lampas_frame::meshgeom::decode_export_mesh(&geometry).ok_or_else(|| {
-            Error::UnsupportedQuery(
-                "the mesh shader exposes no position output to export".to_owned(),
-            )
-        })?;
-        (
-            export,
-            format!("meshlets={} sub={chosen}", extraction.meshlets),
-            crate::view::GeometryExportView {
-                stage: Some("mesh".to_owned()),
-                meshlets: Some(extraction.meshlets as usize),
-                sub: Some(chosen),
-                ..Default::default()
-            },
-            extraction.validation,
-        )
+    let auto = if mesh_pipeline {
+        lampas_shader::ShaderStage::Mesh
     } else if geometry_pipeline {
-        let extraction =
-            lampas_replay::postgs::extract_geometry(capture, event, depth, frame_index, validate)?;
-        let (export, stream) = lampas_frame::gsgeom::decode_export_geometry(
-            &extraction.output,
-            &extraction.bytes,
-            instance,
-        )
-        .map_err(|error| Error::UnsupportedQuery(format!("geometry export: {error}")))?;
-        (
-            export,
-            format!(
-                "invocations={} emits={} instance={instance}",
-                extraction.invocations, stream.records
-            ),
-            crate::view::GeometryExportView {
-                stage: Some("geometry".to_owned()),
-                invocations: Some(extraction.invocations as usize),
-                emits: Some(stream.records as usize),
-                instance: Some(instance),
-                ..Default::default()
-            },
-            extraction.validation,
-        )
+        lampas_shader::ShaderStage::Geometry
     } else if tessellation_pipeline {
-        let extraction = lampas_replay::posttes::extract_tessellation(
-            capture,
-            event,
-            depth,
-            frame_index,
-            validate,
-        )?;
-        let input = lampas_frame::tessgeom::TessDecodeInput {
-            output: &extraction.output,
-            control: &extraction.control,
-            control_bytes: &extraction.control_bytes,
-            bytes: &extraction.bytes,
-            vertex_base: extraction.vertex_base,
-            patches: extraction.patches,
-            instance,
-            instances: extraction.instances,
-            mode: extraction.mode,
-        };
-        let geometry = lampas_frame::tessgeom::decode_tessellation(&input)
-            .map_err(|error| Error::UnsupportedQuery(format!("tessellation export: {error}")))?;
-        let matched = geometry.matched;
-        let orphans = geometry.orphans;
-        let export = lampas_frame::tessgeom::export_mesh(&geometry, &extraction.output)
-            .map_err(|error| Error::UnsupportedQuery(format!("tessellation export: {error}")))?;
-        (
-            export,
-            format!(
-                "patches={} matched={} unmatchedLattice={orphans}",
-                extraction.patches, matched
-            ),
-            crate::view::GeometryExportView {
-                stage: Some("tessellation".to_owned()),
-                patches: Some(extraction.patches as usize),
-                matched: Some(matched as usize),
-                unmatched_lattice: Some(orphans as usize),
-                instance: Some(instance),
-                ..Default::default()
-            },
-            extraction.validation,
-        )
+        lampas_shader::ShaderStage::TessellationEvaluation
     } else {
-        let extraction =
-            lampas_replay::postvs::extract_vertex(capture, event, depth, frame_index, validate)?;
-        let restart = extraction.restart.is_some();
-        let export = lampas_frame::vsgeom::decode_export_mesh(
-            &extraction.output,
-            &extraction.bytes,
-            &extraction.mapping,
-            extraction.topology,
-            restart,
-            &extraction.draws,
-            instance,
-            extraction.patch_control_points,
-        )
-        .map_err(|error| Error::UnsupportedQuery(format!("vertex export: {error}")))?;
-        (
-            export,
-            format!("draws={} instance={instance}", extraction.draws.len()),
-            crate::view::GeometryExportView {
-                stage: Some("vertex".to_owned()),
-                draws: Some(extraction.draws.len()),
-                instance: Some(instance),
-                ..Default::default()
-            },
-            extraction.validation,
-        )
+        lampas_shader::ShaderStage::Vertex
+    };
+    let target = if cage {
+        lampas_shader::ShaderStage::TessellationControl
+    } else {
+        stage.shader_stage().unwrap_or(auto)
+    };
+    let (export, note, mut export_view, validation) = match target {
+        lampas_shader::ShaderStage::TessellationControl => {
+            if !event_has_stage(capture, frame, event, target) {
+                return Err(stage_missing(event, target));
+            }
+            let extraction =
+                lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
+            let export = lampas_frame::vsgeom::decode_export_cage(
+                extraction.output.stride,
+                &extraction.output.slot,
+                &extraction.bytes,
+                extraction.patches,
+                extraction.output.output_vertices,
+            )
+            .map_err(|error| Error::UnsupportedQuery(format!("control cage export: {error}")))?;
+            (
+                export,
+                format!(
+                    "patches={} controlPoints={} instances={}",
+                    extraction.patches, extraction.output.output_vertices, extraction.instances
+                ),
+                crate::view::GeometryExportView {
+                    stage: Some("tessellation-control".to_owned()),
+                    patches: Some(extraction.patches as usize),
+                    control_points: Some(extraction.output.output_vertices),
+                    instances: Some(extraction.instances),
+                    ..Default::default()
+                },
+                extraction.validation,
+            )
+        }
+        lampas_shader::ShaderStage::Mesh => {
+            if !mesh_pipeline {
+                return Err(stage_missing(event, target));
+            }
+            let contents = mesh_indirect_contents(capture, frame, event);
+            let draws = lampas_replay::mesh::mesh_draws(capture, frame_index, event, &contents)?;
+            let chosen = sub.unwrap_or(0);
+            if chosen as usize >= draws.len() {
+                return Err(lampas_frame::meshgeom::Error::SubDrawOutOfRange {
+                    event,
+                    count: draws.len() as u32,
+                }
+                .into());
+            }
+            let mesh_draw = &draws[chosen as usize];
+            let slots = mesh_draw.meshlets();
+            let patch = mesh_indirect_patch(capture, frame, event, chosen)?;
+            let extraction = lampas_replay::mesh::extract(
+                capture,
+                event,
+                depth,
+                frame_index,
+                validate,
+                slots,
+                patch.as_ref(),
+            )?;
+            let mesh_output = extraction
+                .mesh_output
+                .as_ref()
+                .ok_or(lampas_frame::meshgeom::Error::NotMesh(event))?;
+            let mut geometry = lampas_frame::meshgeom::decode_mesh(
+                mesh_output,
+                &extraction.bytes,
+                extraction.meshlets,
+            )?;
+            geometry.event = event;
+            let export =
+                lampas_frame::meshgeom::decode_export_mesh(&geometry).ok_or_else(|| {
+                    Error::UnsupportedQuery(
+                        "the mesh shader exposes no position output to export".to_owned(),
+                    )
+                })?;
+            (
+                export,
+                format!("meshlets={} sub={chosen}", extraction.meshlets),
+                crate::view::GeometryExportView {
+                    stage: Some("mesh".to_owned()),
+                    meshlets: Some(extraction.meshlets as usize),
+                    sub: Some(chosen),
+                    ..Default::default()
+                },
+                extraction.validation,
+            )
+        }
+        lampas_shader::ShaderStage::Geometry => {
+            if !geometry_pipeline || !event_has_stage(capture, frame, event, target) {
+                return Err(stage_missing(event, target));
+            }
+            let extraction = lampas_replay::postgs::extract_geometry(
+                capture,
+                event,
+                depth,
+                frame_index,
+                validate,
+            )?;
+            let (export, stream) = lampas_frame::gsgeom::decode_export_geometry(
+                &extraction.output,
+                &extraction.bytes,
+                instance,
+            )
+            .map_err(|error| Error::UnsupportedQuery(format!("geometry export: {error}")))?;
+            (
+                export,
+                format!(
+                    "invocations={} emits={} instance={instance}",
+                    extraction.invocations, stream.records
+                ),
+                crate::view::GeometryExportView {
+                    stage: Some("geometry".to_owned()),
+                    invocations: Some(extraction.invocations as usize),
+                    emits: Some(stream.records as usize),
+                    instance: Some(instance),
+                    ..Default::default()
+                },
+                extraction.validation,
+            )
+        }
+        lampas_shader::ShaderStage::TessellationEvaluation => {
+            if !tessellation_pipeline || !event_has_stage(capture, frame, event, target) {
+                return Err(stage_missing(event, target));
+            }
+            let extraction = lampas_replay::posttes::extract_tessellation(
+                capture,
+                event,
+                depth,
+                frame_index,
+                validate,
+            )?;
+            let input = lampas_frame::tessgeom::TessDecodeInput {
+                output: &extraction.output,
+                control: &extraction.control,
+                control_bytes: &extraction.control_bytes,
+                bytes: &extraction.bytes,
+                vertex_base: extraction.vertex_base,
+                patches: extraction.patches,
+                instance,
+                instances: extraction.instances,
+                mode: extraction.mode,
+            };
+            let geometry =
+                lampas_frame::tessgeom::decode_tessellation(&input).map_err(|error| {
+                    Error::UnsupportedQuery(format!("tessellation export: {error}"))
+                })?;
+            let matched = geometry.matched;
+            let orphans = geometry.orphans;
+            let export = lampas_frame::tessgeom::export_mesh(&geometry, &extraction.output)
+                .map_err(|error| {
+                    Error::UnsupportedQuery(format!("tessellation export: {error}"))
+                })?;
+            (
+                export,
+                format!(
+                    "patches={} matched={} unmatchedLattice={orphans}",
+                    extraction.patches, matched
+                ),
+                crate::view::GeometryExportView {
+                    stage: Some("tessellation-evaluation".to_owned()),
+                    patches: Some(extraction.patches as usize),
+                    matched: Some(matched as usize),
+                    unmatched_lattice: Some(orphans as usize),
+                    instance: Some(instance),
+                    ..Default::default()
+                },
+                extraction.validation,
+            )
+        }
+        lampas_shader::ShaderStage::Vertex => {
+            if mesh_pipeline || !event_has_stage(capture, frame, event, target) {
+                return Err(stage_missing(event, target));
+            }
+            let extraction = lampas_replay::postvs::extract_vertex_stage(
+                capture,
+                event,
+                depth,
+                frame_index,
+                validate,
+                target,
+            )?;
+            let restart = extraction.restart.is_some();
+            let export = lampas_frame::vsgeom::decode_export_mesh(
+                &extraction.output,
+                &extraction.bytes,
+                &extraction.mapping,
+                extraction.topology,
+                restart,
+                &extraction.draws,
+                instance,
+                extraction.patch_control_points,
+            )
+            .map_err(|error| Error::UnsupportedQuery(format!("vertex export: {error}")))?;
+            (
+                export,
+                format!("draws={} instance={instance}", extraction.draws.len()),
+                crate::view::GeometryExportView {
+                    stage: Some("vertex".to_owned()),
+                    draws: Some(extraction.draws.len()),
+                    instance: Some(instance),
+                    ..Default::default()
+                },
+                extraction.validation,
+            )
+        }
+        other => return Err(stage_missing(event, other)),
     };
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
@@ -1512,6 +1596,7 @@ fn geometry_output(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    stage: ExportStage,
     cage: bool,
     force: bool,
     json: bool,
@@ -1531,6 +1616,7 @@ fn geometry_output(
             "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
         ));
     }
+    let stages = super::stageio::event_stages(capture, frame, event);
     if let Some(out) = out {
         let result = export_obj_text(
             capture,
@@ -1542,16 +1628,22 @@ fn geometry_output(
             instance,
             sub,
             out,
+            stage,
             cage,
             force,
         )?;
         let validation = result.validation;
         let value = if json {
             let view = crate::view::GeometryView::export(event, result.value.1)
+                .with_stages(stages)
                 .with_validation(validation.as_ref().map(crate::view::validation_view));
             crate::serde_support::pretty_json(&view)?
         } else {
-            result.value.0
+            format!(
+                "{}{}",
+                result.value.0,
+                crate::adapter::query_report::geometry_stages_text(&stages)
+            )
         };
         return Ok(lampas_replay::ProbeResult { value, validation });
     }
@@ -1611,7 +1703,7 @@ fn geometry_output(
         }
     }
     let (input, list) = plan.input(capture, &contents)?;
-    let (text, view) = match sub {
+    let (mut text, mut view) = match sub {
         Some(sub) => {
             let geometry = input.decode(
                 &contents,
@@ -1675,6 +1767,8 @@ fn geometry_output(
             )
         }
     };
+    text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
+    view = view.with_stages(stages);
     let value = if json {
         let view = view.with_validation(validation.as_ref().map(crate::view::validation_view));
         crate::serde_support::pretty_json(&view)?
@@ -1697,6 +1791,7 @@ pub fn geometry_json(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    stage: ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
@@ -1712,6 +1807,7 @@ pub fn geometry_json(
         first,
         count,
         out,
+        stage,
         cage,
         force,
         true,
@@ -1731,6 +1827,7 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    stage: ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
@@ -1746,6 +1843,7 @@ pub fn geometry_text(
         first,
         count,
         out,
+        stage,
         cage,
         force,
         false,

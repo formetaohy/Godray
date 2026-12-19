@@ -2080,6 +2080,38 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
+fn geometry_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let Ok((state, _)) = d3d11_state(capture, frame, event) else {
+        return Vec::new();
+    };
+    let stages = [
+        (md::ShaderStage::Vertex, QueryShaderStage::Vertex),
+        (md::ShaderStage::Hull, QueryShaderStage::TessellationControl),
+        (
+            md::ShaderStage::Domain,
+            QueryShaderStage::TessellationEvaluation,
+        ),
+        (md::ShaderStage::Geometry, QueryShaderStage::Geometry),
+    ];
+    let mut views = Vec::new();
+    for (stage, shader_stage) in stages {
+        let Some(shader_id) = state.shaders[stage_index(stage)] else {
+            continue;
+        };
+        let Some(shader) = capture.shaders.get(&shader_id) else {
+            continue;
+        };
+        let io =
+            lampas_shader::stageio::shader_io(&shader.bytecode, shader_stage).unwrap_or_default();
+        views.push(crate::view::GeometryStageView::of(shader_stage, None, io));
+    }
+    views
+}
+
 #[allow(clippy::too_many_arguments)]
 fn geometry_output(
     capture: &Capture,
@@ -2091,6 +2123,7 @@ fn geometry_output(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
     json: bool,
@@ -2100,15 +2133,19 @@ fn geometry_output(
             "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
         ));
     }
+    let stages = geometry_stages(capture, frame, event);
     if let Some(out) = out {
         let (text, export) = crate::adapter::direct3d11::mesh::export_obj_text(
-            capture, frame, event, validate, instance, out, cage, force,
+            capture, frame, event, validate, instance, out, stage, cage, force,
         )?;
         if json {
-            let view = crate::view::GeometryView::export(event, export);
+            let view = crate::view::GeometryView::export(event, export).with_stages(stages);
             return Ok(crate::serde_support::pretty_json(&view)?);
         }
-        return Ok(text);
+        return Ok(format!(
+            "{text}{}",
+            crate::adapter::query_report::geometry_stages_text(&stages)
+        ));
     }
     let mut buffers = EventBuffers::new(capture, frame, event);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
@@ -2119,7 +2156,7 @@ fn geometry_output(
         first,
         count,
     };
-    let (text, view) = match sub {
+    let (mut text, mut view) = match sub {
         Some(_) => {
             let geometry = input.decode(&contents, selection)?;
             (
@@ -2159,6 +2196,8 @@ fn geometry_output(
             )
         }
     };
+    text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
+    view = view.with_stages(stages);
     if json {
         Ok(crate::serde_support::pretty_json(&view)?)
     } else {
@@ -2176,11 +2215,12 @@ pub fn geometry_json(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     geometry_output(
-        capture, frame, event, validate, instance, sub, first, count, out, cage, force, true,
+        capture, frame, event, validate, instance, sub, first, count, out, stage, cage, force, true,
     )
 }
 
@@ -2195,11 +2235,13 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
     out: Option<&std::path::Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     geometry_output(
-        capture, frame, event, validate, instance, sub, first, count, out, cage, force, false,
+        capture, frame, event, validate, instance, sub, first, count, out, stage, cage, force,
+        false,
     )
 }
 

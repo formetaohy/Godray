@@ -1024,6 +1024,63 @@ pub(crate) fn timing_text(timing: Option<&TimingInfo>) -> String {
     out
 }
 
+pub(crate) fn geometry_stages_text(stages: &[crate::view::GeometryStageView]) -> String {
+    let mut out = String::new();
+    for stage in stages {
+        let _ = write!(
+            out,
+            "stage {} inputs={} outputs={}",
+            stage.stage,
+            stage.inputs.len(),
+            stage.outputs.len()
+        );
+        if let Some(entry) = &stage.entry {
+            let _ = write!(out, " entry={}", quote(entry));
+        }
+        out.push('\n');
+        for (direction, columns) in [("input", &stage.inputs), ("output", &stage.outputs)] {
+            for column in columns {
+                let _ = write!(
+                    out,
+                    "stageColumn {} {direction} name={}",
+                    stage.stage,
+                    quote(&column.name)
+                );
+                if let Some(semantic) = &column.semantic {
+                    let _ = write!(out, " semantic={}", quote(semantic));
+                }
+                if let Some(location) = column.location {
+                    let _ = write!(out, " location={location}");
+                }
+                if let Some(component) = column.component {
+                    let _ = write!(out, " component={component}");
+                }
+                if let Some(format) = &column.format {
+                    let _ = write!(out, " format={format}");
+                }
+                if let Some(builtin) = &column.builtin {
+                    let _ = write!(out, " builtin={builtin}");
+                }
+                let _ = write!(out, " components={}", column.components);
+                if let Some(array) = column.array {
+                    let _ = write!(out, " array={array}");
+                }
+                if column.patch {
+                    out.push_str(" patch");
+                }
+                if column.per_primitive {
+                    out.push_str(" perPrimitive");
+                }
+                if column.flat {
+                    out.push_str(" flat");
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn geometry_text(geometry: &geometry::Geometry) -> String {
     let draw = geometry.draw;
     let mut out = format!(

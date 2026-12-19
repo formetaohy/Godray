@@ -1360,6 +1360,78 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
     Ok(crate::adapter::query_report::usage_text(&usage))
 }
 
+fn stage_missing(event: u32, stage: lampas_shader::reflect::ShaderStage) -> Error {
+    d3d12_error(format!(
+        "event {event} has no {} shader stage",
+        stage.name()
+    ))
+}
+
+fn geometry_stage_rank(stage: lampas_shader::reflect::ShaderStage) -> Option<u8> {
+    Some(match stage {
+        lampas_shader::reflect::ShaderStage::Vertex => 0,
+        lampas_shader::reflect::ShaderStage::TessellationControl => 1,
+        lampas_shader::reflect::ShaderStage::TessellationEvaluation => 2,
+        lampas_shader::reflect::ShaderStage::Geometry => 3,
+        lampas_shader::reflect::ShaderStage::Task => 4,
+        lampas_shader::reflect::ShaderStage::Mesh => 5,
+        _ => return None,
+    })
+}
+
+fn geometry_stages(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Vec<crate::view::GeometryStageView> {
+    let Ok(state) = d3d12_state(capture, frame, event) else {
+        return Vec::new();
+    };
+    let mut stages: Vec<(u8, lampas_shader::reflect::ShaderStage, String, Vec<u8>)> = Vec::new();
+    if let Some(pipeline_id) = state.pipeline {
+        if let Some(description) = capture.pipelines.get(&pipeline_id) {
+            for (stage, _, _, code) in super::constants::stage_for_pipeline(description) {
+                if let Some(rank) = geometry_stage_rank(stage)
+                    && !code.is_empty()
+                    && !stages.iter().any(|(existing, _, _, _)| *existing == rank)
+                {
+                    stages.push((rank, stage, String::new(), code.to_vec()));
+                }
+            }
+        }
+    } else if let Ok(Some(program)) = super::stateobject::resolve_generic_program(capture, &state) {
+        for (stage, _, code) in program.stages {
+            if let Some(rank) = geometry_stage_rank(stage)
+                && !code.is_empty()
+                && !stages.iter().any(|(existing, _, _, _)| *existing == rank)
+            {
+                stages.push((rank, stage, String::new(), code));
+            }
+        }
+        for (stage, entry, code) in program.export_stages {
+            if let Some(rank) = geometry_stage_rank(stage)
+                && !code.is_empty()
+                && !stages.iter().any(|(existing, _, _, _)| *existing == rank)
+            {
+                stages.push((rank, stage, entry, code));
+            }
+        }
+    }
+    stages.sort_by_key(|(rank, _, _, _)| *rank);
+    stages
+        .into_iter()
+        .map(|(_, stage, entry, code)| {
+            let io = lampas_shader::stageio::shader_io_entry(
+                &code,
+                stage,
+                (!entry.is_empty()).then_some(entry.as_str()),
+            )
+            .unwrap_or_default();
+            crate::view::GeometryStageView::of(stage, (!entry.is_empty()).then_some(entry), io)
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 fn export_mesh_pipeline_obj(
     capture: &Capture,
@@ -1399,6 +1471,7 @@ fn export_mesh_pipeline_obj(
             bytes,
             vertices: export.position.len(),
             primitives: export.primitive.len(),
+            stage: Some("mesh".to_owned()),
             meshlets: Some(extraction.meshlets as usize),
             ..Default::default()
         },
@@ -1413,7 +1486,7 @@ fn export_obj_text(
     _validate: bool,
     _instance: u32,
     _out: &Path,
-    _cage: bool,
+    _stage: crate::geometry::ExportStage,
     _force: bool,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
     Err(d3d12_error(
@@ -1487,7 +1560,7 @@ fn export_obj_text(
     validate: bool,
     instance: u32,
     out: &Path,
-    cage: bool,
+    stage: crate::geometry::ExportStage,
     force: bool,
 ) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
@@ -1507,16 +1580,18 @@ fn export_obj_text(
             .is_some_and(|argument| matches!(argument, md::IndirectArgument::DispatchMesh)),
         _ => false,
     };
+    let requested = stage.shader_stage();
     if is_mesh_dispatch {
-        if cage {
-            return Err(d3d12_error(
-                "control cage export does not apply to mesh shader pipelines",
-            ));
+        if let Some(requested) = requested
+            && requested != lampas_shader::reflect::ShaderStage::Mesh
+        {
+            return Err(stage_missing(event, requested));
         }
         return export_mesh_pipeline_obj(capture, frame, event, out, force);
     }
-    let extraction = lampas_direct3d::windows::mesh_capture(capture, frame, event, validate, cage)
-        .map_err(|error| d3d12_error(format!("mesh capture: {error}")))?;
+    let extraction =
+        lampas_direct3d::windows::mesh_capture(capture, frame, event, validate, requested)
+            .map_err(|error| d3d12_error(format!("mesh capture: {error}")))?;
     let plan = &extraction.plan;
     let output = lampas_frame::dxmesh::vertex_output(plan.stage.output());
     let (export, stage) = match &plan.stage {
@@ -1574,7 +1649,7 @@ fn export_obj_text(
                 patch_points,
             )
             .map_err(|error| d3d12_error(format!("mesh export: {error}")))?;
-            (export, "mesh")
+            (export, "vertex")
         }
         lampas_direct3d::windows::MirrorStage::Geometry {
             max_vertices,
@@ -1625,7 +1700,7 @@ fn export_obj_text(
                 &output.slot,
             )
             .map_err(|error| d3d12_error(format!("tessellation export: {error}")))?;
-            (export, "tessellation")
+            (export, "tessellation-evaluation")
         }
         lampas_direct3d::windows::MirrorStage::Hull {
             patches,
@@ -1641,7 +1716,7 @@ fn export_obj_text(
                 *output_control_points,
             )
             .map_err(|error| d3d12_error(format!("control cage export: {error}")))?;
-            (export, "cage")
+            (export, "tessellation-control")
         }
     };
     let text_obj = export.write_obj();
@@ -1683,6 +1758,7 @@ fn geometry_output(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
     json: bool,
@@ -1692,14 +1768,31 @@ fn geometry_output(
             "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
         ));
     }
+    let effective_stage = if cage {
+        crate::geometry::ExportStage::TessellationControl
+    } else {
+        stage
+    };
+    let stages = geometry_stages(capture, frame, event);
     if let Some(out) = out {
-        let (text, export) =
-            export_obj_text(capture, frame, event, validate, instance, out, cage, force)?;
+        let (text, export) = export_obj_text(
+            capture,
+            frame,
+            event,
+            validate,
+            instance,
+            out,
+            effective_stage,
+            force,
+        )?;
         if json {
-            let view = crate::view::GeometryView::export(event, export);
+            let view = crate::view::GeometryView::export(event, export).with_stages(stages);
             return Ok(crate::serde_support::pretty_json(&view)?);
         }
-        return Ok(text);
+        return Ok(format!(
+            "{text}{}",
+            crate::adapter::query_report::geometry_stages_text(&stages)
+        ));
     }
     let mut buffers = EventBuffers::new(capture, frame, event);
     let input = geometry_input(capture, frame, event, &mut buffers)?;
@@ -1710,7 +1803,7 @@ fn geometry_output(
         first,
         count,
     };
-    let (text, view) = match sub {
+    let (mut text, mut view) = match sub {
         Some(_) => {
             let geometry = input.decode(&contents, selection)?;
             (
@@ -1750,6 +1843,8 @@ fn geometry_output(
             )
         }
     };
+    text.push_str(&crate::adapter::query_report::geometry_stages_text(&stages));
+    view = view.with_stages(stages);
     if json {
         Ok(crate::serde_support::pretty_json(&view)?)
     } else {
@@ -1767,11 +1862,12 @@ pub fn geometry_json(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     geometry_output(
-        capture, frame, event, validate, instance, sub, first, count, out, cage, force, true,
+        capture, frame, event, validate, instance, sub, first, count, out, stage, cage, force, true,
     )
 }
 
@@ -1785,11 +1881,13 @@ pub fn geometry_text(
     first: u32,
     count: Option<u32>,
     out: Option<&Path>,
+    stage: crate::geometry::ExportStage,
     cage: bool,
     force: bool,
 ) -> Result<String, Error> {
     geometry_output(
-        capture, frame, event, validate, instance, sub, first, count, out, cage, force, false,
+        capture, frame, event, validate, instance, sub, first, count, out, stage, cage, force,
+        false,
     )
 }
 
@@ -3090,7 +3188,7 @@ fn geometry_input(
     }
     let command = commands[event as usize - 1];
     let state = d3d12_state(capture, frame, event)?;
-    let program_graphics = if state.pipeline.is_none() && state.state_object.is_some() {
+    let program_graphics = if state.pipeline.is_none() {
         resolve_generic_program(capture, &state)?
     } else {
         None

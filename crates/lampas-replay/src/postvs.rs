@@ -425,7 +425,12 @@ struct VertexPlan {
     read_buffers: Vec<ObjectId>,
 }
 
-fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> {
+fn plan(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    requested: Option<lampas_shader::ShaderStage>,
+) -> Result<VertexPlan, Error> {
     let model = lampas_frame::Frame::build(capture, frame)?;
     let entry = model
         .events
@@ -441,18 +446,22 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
             "vertex export applies to mesh pipelines through mesh extraction".to_owned(),
         ));
     }
-    let geometry_flag = lampas_shader::ShaderStage::Geometry.vulkan_flag();
-    if crate::shader_probe::has_stage(capture, entry, geometry_flag) {
-        return Err(Error::UnsupportedCapture(
-            "vertex export of pipelines with a geometry shader".to_owned(),
-        ));
-    }
     let vertex_stage_flag = lampas_shader::ShaderStage::Vertex.vulkan_flag();
-    let stage_flag =
-        match crate::shader_probe::has_stage(capture, entry, STAGE_TESSELLATION_EVALUATION) {
+    let stage_flag = match requested {
+        Some(lampas_shader::ShaderStage::Vertex) => vertex_stage_flag,
+        Some(lampas_shader::ShaderStage::TessellationEvaluation) => STAGE_TESSELLATION_EVALUATION,
+        Some(other) => {
+            return Err(Error::UnsupportedCapture(format!(
+                "vertex export does not support the {} shader stage",
+                other.name()
+            )));
+        }
+        None => match crate::shader_probe::has_stage(capture, entry, STAGE_TESSELLATION_EVALUATION)
+        {
             true => STAGE_TESSELLATION_EVALUATION,
             false => vertex_stage_flag,
-        };
+        },
+    };
     let stage =
         crate::shader_probe::stage_ref_opt(capture, entry, stage_flag)?.ok_or_else(|| {
             Error::UnsupportedCapture(
@@ -561,7 +570,29 @@ pub fn extract_vertex(
     frame: u32,
     validate: bool,
 ) -> Result<VertexExtraction, Error> {
-    let plan = plan(capture, frame, event)?;
+    extract_vertex_with_stage(capture, event, depth, frame, validate, None)
+}
+
+pub fn extract_vertex_stage(
+    capture: &Capture,
+    event: u32,
+    depth: u32,
+    frame: u32,
+    validate: bool,
+    stage: lampas_shader::ShaderStage,
+) -> Result<VertexExtraction, Error> {
+    extract_vertex_with_stage(capture, event, depth, frame, validate, Some(stage))
+}
+
+fn extract_vertex_with_stage(
+    capture: &Capture,
+    event: u32,
+    depth: u32,
+    frame: u32,
+    validate: bool,
+    requested: Option<lampas_shader::ShaderStage>,
+) -> Result<VertexExtraction, Error> {
+    let plan = plan(capture, frame, event, requested)?;
     let mut ranges = Vec::new();
     for buffer in &plan.read_buffers {
         let Some(entry) = capture.objects.get(*buffer) else {

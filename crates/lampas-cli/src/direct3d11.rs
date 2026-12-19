@@ -855,6 +855,7 @@ pub(crate) fn dispatch(
             count,
             out,
             cage,
+            stage,
             force,
             json,
             ..
@@ -875,6 +876,9 @@ pub(crate) fn dispatch(
                     *first,
                     *count,
                     out.as_deref(),
+                    stage
+                        .unwrap_or(crate::GeometryStageArg::PreRasterization)
+                        .into(),
                     *cage,
                     *force,
                 )?
@@ -889,6 +893,9 @@ pub(crate) fn dispatch(
                     *first,
                     *count,
                     out.as_deref(),
+                    stage
+                        .unwrap_or(crate::GeometryStageArg::PreRasterization)
+                        .into(),
                     *cage,
                     *force,
                 )?

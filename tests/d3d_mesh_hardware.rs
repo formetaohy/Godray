@@ -355,6 +355,49 @@ fn verify_direct(registry: &Path, capture_path: &Path, directory: &Path) {
     let faces: Vec<&str> = obj.lines().filter(|line| line.starts_with("f ")).collect();
     assert_eq!(vertices.len(), 6, "cli obj exports six vertices");
     assert_eq!(faces.len(), 2, "cli obj exports two faces");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let frame_arg = frame.to_string();
+    let event_arg = event.to_string();
+    let stage_out = directory.join("mesh-stage.obj");
+    let stage_arg = stage_out.to_string_lossy().into_owned();
+    let staged = lampas(
+        registry,
+        &[
+            "geometry",
+            &capture_arg,
+            &event_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "mesh",
+            "--out",
+            &stage_arg,
+            "--force",
+            "--json",
+        ],
+    );
+    assert!(
+        staged.status.success(),
+        "mesh stage export failed:\nstdout:{}\nstderr:{}",
+        text(&staged.stdout),
+        text(&staged.stderr)
+    );
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    assert_eq!(staged["export"]["stage"], "mesh");
+    assert_eq!(staged["export"]["meshlets"], 2);
+    let stages = staged["stages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("mesh stages array: {staged}"));
+    assert_eq!(stages.len(), 1, "mesh pipeline stages: {staged}");
+    assert_eq!(stages[0]["stage"], "mesh");
+    assert!(
+        stages[0]["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|column| column["builtin"] == "Position"),
+        "mesh stage outputs: {staged}"
+    );
 }
 
 fn verify_task(_registry: &Path, capture_path: &Path, _directory: &Path) {

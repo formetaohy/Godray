@@ -34,7 +34,7 @@ pub struct LibraryRuntime {
     pub exports: Vec<LibraryExport>,
 }
 
-fn function_stage(shader_kind: u32) -> ShaderStage {
+fn shader_stage(shader_kind: u32) -> ShaderStage {
     match shader_kind {
         0 => ShaderStage::Fragment,
         1 => ShaderStage::Vertex,
@@ -160,7 +160,7 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
         } else {
             function.unmangled_name.clone()
         };
-        let stage = function_stage(function.shader_kind);
+        let stage = shader_stage(function.shader_kind);
         let constant_buffers = function_constant_buffers(
             &library.resources,
             &library.reflection.constant_buffers,

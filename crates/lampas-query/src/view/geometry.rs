@@ -5,6 +5,86 @@ use crate::geometry::{Column, DrawList, Geometry};
 use crate::view::ValidationView;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GeometryStageColumnView {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    pub components: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array: Option<u32>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub patch: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub per_primitive: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub flat: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl GeometryStageColumnView {
+    pub fn from_stage(column: &lampas_shader::stageio::StageColumn) -> Self {
+        Self {
+            name: column.name.clone(),
+            semantic: column.semantic.clone(),
+            location: column.location,
+            component: column.component,
+            format: Some(column.format.clone()),
+            builtin: column.builtin.clone(),
+            components: column.components,
+            array: column.array,
+            patch: column.patch,
+            per_primitive: column.per_primitive,
+            flat: column.flat,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GeometryStageView {
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<GeometryStageColumnView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<GeometryStageColumnView>,
+}
+
+impl GeometryStageView {
+    pub fn of(
+        stage: lampas_shader::reflect::ShaderStage,
+        entry: Option<String>,
+        io: lampas_shader::stageio::StageIo,
+    ) -> Self {
+        Self {
+            stage: stage.name().replace(' ', "-"),
+            entry: entry.filter(|entry| !entry.is_empty()),
+            inputs: io
+                .inputs
+                .iter()
+                .map(GeometryStageColumnView::from_stage)
+                .collect(),
+            outputs: io
+                .outputs
+                .iter()
+                .map(GeometryStageColumnView::from_stage)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GeometryColumnView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -308,6 +388,8 @@ pub struct GeometryView {
     pub tessellation: Option<TessellationGeometryView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export: Option<GeometryExportView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<GeometryStageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationView>,
 }
@@ -368,6 +450,11 @@ impl GeometryView {
 
     pub fn with_validation(mut self, validation: Option<ValidationView>) -> Self {
         self.validation = validation;
+        self
+    }
+
+    pub fn with_stages(mut self, stages: Vec<GeometryStageView>) -> Self {
+        self.stages = stages;
         self
     }
 }

@@ -963,11 +963,25 @@ pub fn plan_mesh_capture(
     frame: u32,
     event: u32,
     validate_ir: bool,
-    cage: bool,
+    requested_stage: Option<lampas_shader::reflect::ShaderStage>,
     scan: &DrawScan,
     index_bytes: &[u8],
     index_format: u32,
 ) -> Result<MeshPlan, Error> {
+    if let Some(stage) = requested_stage
+        && !matches!(
+            stage,
+            lampas_shader::reflect::ShaderStage::Vertex
+                | lampas_shader::reflect::ShaderStage::TessellationControl
+                | lampas_shader::reflect::ShaderStage::TessellationEvaluation
+                | lampas_shader::reflect::ShaderStage::Geometry
+        )
+    {
+        return Err(windows_error(format!(
+            "Direct3D 12 mesh capture cannot export the {} shader stage",
+            stage.name()
+        )));
+    }
     if scan.vertex_count == 0 {
         return Err(windows_error(format!(
             "Direct3D 12 mesh capture of event {event} has no vertices"
@@ -1084,18 +1098,41 @@ pub fn plan_mesh_capture(
                 &program_name,
                 lampas_shader::trace::TraceStage::Geometry,
             )?;
-            let target_candidate = if cage {
-                hull.clone().ok_or_else(|| {
-                    windows_error(
-                        "Direct3D 12 control cage export requires a hull shader in the pipeline",
-                    )
-                })?
-            } else if let Some(geometry) = &geometry {
-                geometry.clone()
-            } else if let Some(domain) = &domain {
-                domain.clone()
-            } else {
-                vertex.clone()
+            let target_candidate = match requested_stage {
+                Some(lampas_shader::reflect::ShaderStage::TessellationControl) => {
+                    hull.clone().ok_or_else(|| {
+                        windows_error(
+                            "Direct3D 12 tessellation control export requires a hull shader in the pipeline",
+                        )
+                    })?
+                }
+                Some(lampas_shader::reflect::ShaderStage::TessellationEvaluation) => {
+                    domain.clone().ok_or_else(|| {
+                        windows_error(
+                            "Direct3D 12 tessellation evaluation export requires a domain shader in the pipeline",
+                        )
+                    })?
+                }
+                Some(lampas_shader::reflect::ShaderStage::Geometry) => {
+                    geometry.clone().ok_or_else(|| {
+                        windows_error(
+                            "Direct3D 12 geometry export requires a geometry shader in the pipeline",
+                        )
+                    })?
+                }
+                _ => {
+                    if let Some(geometry) = &geometry
+                        && requested_stage.is_none()
+                    {
+                        geometry.clone()
+                    } else if let Some(domain) = &domain
+                        && requested_stage.is_none()
+                    {
+                        domain.clone()
+                    } else {
+                        vertex.clone()
+                    }
+                }
             };
             let context = d3d_trace::prepare_state_object_context(
                 capture,
@@ -1197,266 +1234,299 @@ pub fn plan_mesh_capture(
             start_instance: scan.start_instance,
         }
     };
-    let (stage, bytecode, pass_bytes, instance_passes) = if cage {
-        let Some(hs) = shaders.hs.as_ref() else {
-            return Err(windows_error(
-                "Direct3D 12 control cage export requires a hull shader in the pipeline",
-            ));
-        };
-        let info = hull_metadata(hs, "hull shader")?;
-        if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
-            return Err(windows_error(
-                "Direct3D 12 control cage export requires patch list topology",
-            ));
+    let target_stage = requested_stage.unwrap_or_else(|| {
+        if shaders.gs.is_some() {
+            lampas_shader::reflect::ShaderStage::Geometry
+        } else if shaders.ds.is_some() {
+            lampas_shader::reflect::ShaderStage::TessellationEvaluation
+        } else {
+            lampas_shader::reflect::ShaderStage::Vertex
         }
-        let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
-        if info.input_control_points != 0 && info.input_control_points != input_control_points {
-            return Err(windows_error(format!(
-                "Direct3D 12 hull shader expects {input_control_points} input control points but declares {}",
-                info.input_control_points
-            )));
-        }
-        let elements = stream.len() as u32;
-        if input_control_points == 0 || !elements.is_multiple_of(input_control_points) {
-            return Err(windows_error(
-                "Direct3D 12 control cage export found a partial input patch",
-            ));
-        }
-        let patches = elements / input_control_points;
-        if patches == 0 {
-            return Err(windows_error(
-                "Direct3D 12 control cage export found no complete patch",
-            ));
-        }
-        let output_control_points = info.output_control_points.max(1);
-        let OutputInstrumentation { output, bytecode } = instrument_hull_stage(
-            hs,
-            output_control_points,
-            occupied,
-            "Direct3D 12 control cage instrumentation",
-        )?;
-        let stride = u64::from(output.stride);
-        let slots = u64::from(patches) * u64::from(output_control_points);
-        let per_pass = slots
-            .checked_mul(stride)
-            .ok_or_else(|| windows_error("Direct3D 12 control cage buffer size overflow"))?;
-        let pass_bytes = align_up(per_pass, PASS_ALIGNMENT)?;
-        (
-            MirrorStage::Hull {
-                output,
-                patches,
-                output_control_points,
-            },
-            bytecode,
-            pass_bytes,
-            true,
-        )
-    } else if let Some(gs) = shaders.gs.as_ref() {
-        let info = geometry_metadata(gs)?;
-        let (addressing, ticketed, capacity) = if scan.topology >= D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE
-        {
+    });
+    let (stage, bytecode, pass_bytes, instance_passes) = match target_stage {
+        lampas_shader::reflect::ShaderStage::TessellationControl => {
             let Some(hs) = shaders.hs.as_ref() else {
                 return Err(windows_error(
-                    "Direct3D 12 geometry shader tessellation capture requires a hull shader",
+                    "Direct3D 12 tessellation control export requires a hull shader in the pipeline",
                 ));
             };
+            let info = hull_metadata(hs, "hull shader")?;
+            if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
+                return Err(windows_error(
+                    "Direct3D 12 tessellation control export requires patch list topology",
+                ));
+            }
             let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
+            if info.input_control_points != 0 && info.input_control_points != input_control_points {
+                return Err(windows_error(format!(
+                    "Direct3D 12 hull shader expects {input_control_points} input control points but declares {}",
+                    info.input_control_points
+                )));
+            }
             let elements = stream.len() as u32;
             if input_control_points == 0 || !elements.is_multiple_of(input_control_points) {
                 return Err(windows_error(
-                    "Direct3D 12 geometry shader tessellation capture found a partial input patch",
+                    "Direct3D 12 tessellation control export found a partial input patch",
                 ));
             }
             let patches = elements / input_control_points;
             if patches == 0 {
                 return Err(windows_error(
-                    "Direct3D 12 geometry shader tessellation capture found no complete patch",
+                    "Direct3D 12 tessellation control export found no complete patch",
                 ));
             }
+            let output_control_points = info.output_control_points.max(1);
+            let OutputInstrumentation { output, bytecode } = instrument_hull_stage(
+                hs,
+                output_control_points,
+                occupied,
+                "Direct3D 12 tessellation control instrumentation",
+            )?;
+            let stride = u64::from(output.stride);
+            let slots = u64::from(patches) * u64::from(output_control_points);
+            let per_pass = slots.checked_mul(stride).ok_or_else(|| {
+                windows_error("Direct3D 12 tessellation control buffer size overflow")
+            })?;
+            let pass_bytes = align_up(per_pass, PASS_ALIGNMENT)?;
+            (
+                MirrorStage::Hull {
+                    output,
+                    patches,
+                    output_control_points,
+                },
+                bytecode,
+                pass_bytes,
+                true,
+            )
+        }
+        lampas_shader::reflect::ShaderStage::Geometry => {
+            let Some(gs) = shaders.gs.as_ref() else {
+                return Err(windows_error(
+                    "Direct3D 12 geometry export requires a geometry shader in the pipeline",
+                ));
+            };
+            let info = geometry_metadata(gs)?;
+            let (addressing, ticketed, capacity) = if scan.topology
+                >= D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE
+            {
+                let Some(hs) = shaders.hs.as_ref() else {
+                    return Err(windows_error(
+                        "Direct3D 12 geometry shader tessellation capture requires a hull shader",
+                    ));
+                };
+                let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
+                let elements = stream.len() as u32;
+                if input_control_points == 0 || !elements.is_multiple_of(input_control_points) {
+                    return Err(windows_error(
+                        "Direct3D 12 geometry shader tessellation capture found a partial input patch",
+                    ));
+                }
+                let patches = elements / input_control_points;
+                if patches == 0 {
+                    return Err(windows_error(
+                        "Direct3D 12 geometry shader tessellation capture found no complete patch",
+                    ));
+                }
+                let hull = hull_metadata(hs, "hull shader")?;
+                let bound = tessellation_primitive_bound(
+                    hull.domain,
+                    hull.max_tess_factor.clamp(1.0, 64.0),
+                );
+                let capacity = u64::from(patches)
+                    .checked_mul(bound)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        windows_error("Direct3D 12 geometry shader invocation capacity overflows")
+                    })?;
+                (
+                    lampas_shader::output_mirror::GeometryAddressing::Ticket { capacity },
+                    true,
+                    capacity,
+                )
+            } else {
+                let input_primitives = input_primitive_count(scan.topology, &stream, cut_value)?;
+                if input_primitives == 0 {
+                    return Err(windows_error(
+                        "Direct3D 12 geometry shader capture found no input primitives",
+                    ));
+                }
+                (
+                    lampas_shader::output_mirror::GeometryAddressing::Primitive {
+                        input_primitives,
+                    },
+                    false,
+                    input_primitives,
+                )
+            };
+            let GeometryInstrumentation {
+                output,
+                bytecode,
+                max_vertices,
+                slot_count,
+                data_offset,
+                metadata_offset,
+                metadata_bytes,
+            } = instrument_geometry_stage(
+                gs,
+                addressing,
+                occupied,
+                "Direct3D 12 geometry shader instrumentation",
+            )?;
+            let per_pass = u64::from(slot_count)
+                .checked_mul(u64::from(output.stride))
+                .and_then(|bytes| {
+                    bytes
+                        .checked_add(u64::from(data_offset))
+                        .and_then(|bytes| bytes.checked_add(u64::from(metadata_bytes)))
+                })
+                .ok_or_else(|| windows_error("Direct3D 12 geometry shader buffer size overflow"))?;
+            let pass_bytes = align_up(per_pass, PASS_ALIGNMENT)?;
+            (
+                MirrorStage::Geometry {
+                    output,
+                    max_vertices,
+                    output_topology: info.output_topology,
+                    ticketed,
+                    capacity,
+                    data_offset,
+                    metadata_offset,
+                },
+                bytecode,
+                pass_bytes,
+                true,
+            )
+        }
+        lampas_shader::reflect::ShaderStage::TessellationEvaluation => {
+            let Some(ds) = shaders.ds.as_ref() else {
+                return Err(windows_error(
+                    "Direct3D 12 tessellation evaluation export requires a domain shader in the pipeline",
+                ));
+            };
+            let Some(hs) = shaders.hs.as_ref() else {
+                return Err(windows_error(
+                    "Direct3D 12 tessellation evaluation export requires a hull shader alongside the domain shader",
+                ));
+            };
             let hull = hull_metadata(hs, "hull shader")?;
-            let bound =
-                tessellation_primitive_bound(hull.domain, hull.max_tess_factor.clamp(1.0, 64.0));
+            let (domain_type, domain_input_control_points) = domain_metadata(ds)?;
+            if domain_type != hull.domain {
+                return Err(windows_error(
+                    "Direct3D 12 hull and domain shaders declare different tessellation domains",
+                ));
+            }
+            if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
+                return Err(windows_error(
+                    "Direct3D 12 tessellation evaluation export requires patch list topology",
+                ));
+            }
+            let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
+            if hull.input_control_points != input_control_points {
+                return Err(windows_error(format!(
+                    "Direct3D 12 hull shader expects {input_control_points} input control points but declares {}",
+                    hull.input_control_points
+                )));
+            }
+            if domain_input_control_points != 0
+                && domain_input_control_points != hull.output_control_points
+            {
+                return Err(windows_error(format!(
+                    "Direct3D 12 domain shader expects {domain_input_control_points} input control points but the hull shader outputs {}",
+                    hull.output_control_points
+                )));
+            }
+            let elements = stream.len() as u32;
+            if !elements.is_multiple_of(input_control_points) {
+                return Err(windows_error(
+                    "Direct3D 12 tessellation evaluation export found a partial input patch",
+                ));
+            }
+            let patches = elements / input_control_points;
+            if patches == 0 {
+                return Err(windows_error(
+                    "Direct3D 12 tessellation evaluation export found no complete patch",
+                ));
+            }
+            let max_tess_factor = hull.max_tess_factor.clamp(1.0, 64.0);
+            let bound = tessellation_vertex_bound(hull.domain, max_tess_factor);
             let capacity = u64::from(patches)
                 .checked_mul(bound)
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or_else(|| {
-                    windows_error("Direct3D 12 geometry shader invocation capacity overflows")
+                    windows_error("Direct3D 12 tessellation mirror capacity overflows")
                 })?;
-            (
-                lampas_shader::output_mirror::GeometryAddressing::Ticket { capacity },
-                true,
-                capacity,
-            )
-        } else {
-            let input_primitives = input_primitive_count(scan.topology, &stream, cut_value)?;
-            if input_primitives == 0 {
+            if capacity == 0 {
                 return Err(windows_error(
-                    "Direct3D 12 geometry shader capture found no input primitives",
+                    "Direct3D 12 tessellation mirror capacity is empty",
                 ));
             }
-            (
-                lampas_shader::output_mirror::GeometryAddressing::Primitive { input_primitives },
-                false,
-                input_primitives,
-            )
-        };
-        let GeometryInstrumentation {
-            output,
-            bytecode,
-            max_vertices,
-            slot_count,
-            data_offset,
-            metadata_offset,
-            metadata_bytes,
-        } = instrument_geometry_stage(
-            gs,
-            addressing,
-            occupied,
-            "Direct3D 12 geometry shader instrumentation",
-        )?;
-        let per_pass = u64::from(slot_count)
-            .checked_mul(u64::from(output.stride))
-            .and_then(|bytes| {
-                bytes
-                    .checked_add(u64::from(data_offset))
-                    .and_then(|bytes| bytes.checked_add(u64::from(metadata_bytes)))
-            })
-            .ok_or_else(|| windows_error("Direct3D 12 geometry shader buffer size overflow"))?;
-        let pass_bytes = align_up(per_pass, PASS_ALIGNMENT)?;
-        (
-            MirrorStage::Geometry {
+            let DomainInstrumentation {
                 output,
-                max_vertices,
-                output_topology: info.output_topology,
-                ticketed,
-                capacity,
-                data_offset,
-                metadata_offset,
-            },
-            bytecode,
-            pass_bytes,
-            true,
-        )
-    } else if let Some(ds) = shaders.ds.as_ref() {
-        let Some(hs) = shaders.hs.as_ref() else {
-            return Err(windows_error(
-                "Direct3D 12 tessellation export requires a hull shader alongside the domain shader",
-            ));
-        };
-        let hull = hull_metadata(hs, "hull shader")?;
-        let (domain_type, domain_input_control_points) = domain_metadata(ds)?;
-        if domain_type != hull.domain {
-            return Err(windows_error(
-                "Direct3D 12 hull and domain shaders declare different tessellation domains",
-            ));
-        }
-        if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
-            return Err(windows_error(
-                "Direct3D 12 tessellation export requires patch list topology",
-            ));
-        }
-        let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
-        if hull.input_control_points != input_control_points {
-            return Err(windows_error(format!(
-                "Direct3D 12 hull shader expects {input_control_points} input control points but declares {}",
-                hull.input_control_points
-            )));
-        }
-        if domain_input_control_points != 0
-            && domain_input_control_points != hull.output_control_points
-        {
-            return Err(windows_error(format!(
-                "Direct3D 12 domain shader expects {domain_input_control_points} input control points but the hull shader outputs {}",
-                hull.output_control_points
-            )));
-        }
-        let elements = stream.len() as u32;
-        if !elements.is_multiple_of(input_control_points) {
-            return Err(windows_error(
-                "Direct3D 12 tessellation export found a partial input patch",
-            ));
-        }
-        let patches = elements / input_control_points;
-        if patches == 0 {
-            return Err(windows_error(
-                "Direct3D 12 tessellation export found no complete patch",
-            ));
-        }
-        let max_tess_factor = hull.max_tess_factor.clamp(1.0, 64.0);
-        let bound = tessellation_vertex_bound(hull.domain, max_tess_factor);
-        let capacity = u64::from(patches)
-            .checked_mul(bound)
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| windows_error("Direct3D 12 tessellation mirror capacity overflows"))?;
-        if capacity == 0 {
-            return Err(windows_error(
-                "Direct3D 12 tessellation mirror capacity is empty",
-            ));
-        }
-        let DomainInstrumentation {
-            output,
-            bytecode,
-            data_offset,
-            meta_offset,
-            meta_stride,
-            buffer_bytes,
-        } = instrument_domain_stage(
-            ds,
-            capacity,
-            occupied,
-            "Direct3D 12 domain shader instrumentation",
-        )?;
-        let pass_bytes = align_up(buffer_bytes, PASS_ALIGNMENT)?;
-        (
-            MirrorStage::Domain {
-                output,
-                tessellation: TessellationPlan {
-                    domain: hull.domain,
-                    partitioning: hull.partitioning,
-                    output_primitive: hull.output_primitive,
-                    patches,
-                    output_control_points: hull.output_control_points,
-                    capacity,
-                    max_tess_factor,
-                },
+                bytecode,
                 data_offset,
                 meta_offset,
                 meta_stride,
-            },
-            bytecode,
-            pass_bytes,
-            true,
-        )
-    } else {
-        let mapping = lampas_shader::output_mirror::OutputMapping {
-            span,
-            vertex_base: low,
-            instance_base: 0,
-        };
-        let OutputInstrumentation { output, bytecode } = instrument_output_stage(
-            &shaders.vs,
-            mapping,
-            occupied,
-            "Direct3D 12 mesh capture instrumentation",
-        )?;
-        let stride = u64::from(output.stride.max(16));
-        let total_slots = u64::from(span)
-            .checked_mul(u64::from(scan.instance_count))
-            .ok_or_else(|| windows_error("Direct3D 12 mesh capture invocation count overflow"))?;
-        let pass_bytes = total_slots
-            .checked_mul(stride)
-            .and_then(|bytes| bytes.checked_add(256))
-            .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))?;
-        (
-            MirrorStage::Vertex {
-                output,
+                buffer_bytes,
+            } = instrument_domain_stage(
+                ds,
+                capacity,
+                occupied,
+                "Direct3D 12 domain shader instrumentation",
+            )?;
+            let pass_bytes = align_up(buffer_bytes, PASS_ALIGNMENT)?;
+            (
+                MirrorStage::Domain {
+                    output,
+                    tessellation: TessellationPlan {
+                        domain: hull.domain,
+                        partitioning: hull.partitioning,
+                        output_primitive: hull.output_primitive,
+                        patches,
+                        output_control_points: hull.output_control_points,
+                        capacity,
+                        max_tess_factor,
+                    },
+                    data_offset,
+                    meta_offset,
+                    meta_stride,
+                },
+                bytecode,
+                pass_bytes,
+                true,
+            )
+        }
+        _ => {
+            let mapping = lampas_shader::output_mirror::OutputMapping {
                 span,
                 vertex_base: low,
-            },
-            bytecode,
-            pass_bytes,
-            false,
-        )
+                instance_base: 0,
+            };
+            let OutputInstrumentation { output, bytecode } = instrument_output_stage(
+                &shaders.vs,
+                mapping,
+                occupied,
+                "Direct3D 12 mesh capture instrumentation",
+            )?;
+            let stride = u64::from(output.stride.max(16));
+            let total_slots = u64::from(span)
+                .checked_mul(u64::from(scan.instance_count))
+                .ok_or_else(|| {
+                    windows_error("Direct3D 12 mesh capture invocation count overflow")
+                })?;
+            let pass_bytes = total_slots
+                .checked_mul(stride)
+                .and_then(|bytes| bytes.checked_add(256))
+                .ok_or_else(|| windows_error("Direct3D 12 mesh capture buffer size overflow"))?;
+            (
+                MirrorStage::Vertex {
+                    output,
+                    span,
+                    vertex_base: low,
+                },
+                bytecode,
+                pass_bytes,
+                false,
+            )
+        }
     };
     let _ = validate_ir;
     let passes = if instance_passes {

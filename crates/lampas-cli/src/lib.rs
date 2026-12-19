@@ -364,6 +364,29 @@ impl From<PropertyArg> for lampas_minimize::Property {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum GeometryStageArg {
+    PreRasterization,
+    Vertex,
+    TessellationControl,
+    TessellationEvaluation,
+    Geometry,
+    Mesh,
+}
+
+impl From<GeometryStageArg> for lampas_query::geometry::ExportStage {
+    fn from(value: GeometryStageArg) -> Self {
+        match value {
+            GeometryStageArg::PreRasterization => Self::PreRasterization,
+            GeometryStageArg::Vertex => Self::Vertex,
+            GeometryStageArg::TessellationControl => Self::TessellationControl,
+            GeometryStageArg::TessellationEvaluation => Self::TessellationEvaluation,
+            GeometryStageArg::Geometry => Self::Geometry,
+            GeometryStageArg::Mesh => Self::Mesh,
+        }
+    }
+}
+
 impl From<ContentStageArg> for ContentStage {
     fn from(value: ContentStageArg) -> Self {
         match value {
@@ -953,6 +976,14 @@ enum Command {
             help = "Export the tessellation control output cage instead of the final vertex stage"
         )]
         cage: bool,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with = "cage",
+            requires = "out",
+            help = "Shader stage output to inspect or export: vertex, tessellation-control, tessellation-evaluation, geometry, mesh or pre-rasterization"
+        )]
+        stage: Option<GeometryStageArg>,
         #[arg(long, help = "Overwrite an existing export file instead of failing")]
         force: bool,
         #[arg(long, help = "Emit machine readable json")]

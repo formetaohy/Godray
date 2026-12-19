@@ -312,6 +312,7 @@ impl Plan {
                 count,
                 out,
                 cage,
+                stage,
                 force,
                 json,
                 ..
@@ -328,6 +329,13 @@ impl Plan {
                 builder.arg(first.to_string());
                 builder.value("--count", *count);
                 builder.flag(*cage, "--cage");
+                let export_stage: lampas_query::geometry::ExportStage = stage
+                    .unwrap_or(crate::GeometryStageArg::PreRasterization)
+                    .into();
+                if export_stage != lampas_query::geometry::ExportStage::PreRasterization {
+                    builder.arg("--stage");
+                    builder.arg(export_stage.name());
+                }
                 if let Some(out) = out {
                     let remote = builder.output(out, *force);
                     builder.arg("--out");
@@ -2107,6 +2115,21 @@ mod tests {
                     "--count",
                     "3",
                     "--cage",
+                ],
+                "geometry",
+            ),
+            (
+                vec![
+                    "lampas",
+                    "geometry",
+                    &capture_text,
+                    "9",
+                    "--out",
+                    "stage.obj",
+                    "--stage",
+                    "tessellation-evaluation",
+                    "--force",
+                    "--json",
                 ],
                 "geometry",
             ),

@@ -7,6 +7,7 @@ pub mod history;
 pub mod model;
 pub mod reflection;
 pub mod report;
+pub(crate) mod stageio;
 pub mod timing;
 pub mod view;
 

@@ -1534,7 +1534,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
             id: id(4),
             library: md::Library {
                 source: true,
-                data: b"source".to_vec(),
+                data: b"#include <metal_stdlib>\nusing namespace metal;\nstruct VIn { float2 pos [[attribute(0)]]; };\nstruct VOut { float4 position [[position]]; float2 uv; };\nvertex VOut main(VIn in [[stage_in]], uint vid [[vertex_id]]) {\n    VOut out;\n    out.position = float4(in.pos, 0.0, 1.0);\n    out.uv = in.pos;\n    return out;\n}\n".to_vec(),
                 library_type: 0,
                 install_name: None,
                 dynamic_libraries: Vec::new(),
@@ -1746,6 +1746,11 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
         "- 0 0,0",
         "- 1 0.5,1",
         "- 2 1,0",
+        "stage vertex inputs=2 outputs=2",
+        "stageColumn vertex input name=pos location=0 format=float2 components=2",
+        "stageColumn vertex input name=vid format=uint builtin=VertexId components=1",
+        "stageColumn vertex output name=position format=float4 builtin=Position components=4",
+        "stageColumn vertex output name=uv format=float2 components=2",
     ] {
         assert!(
             geometry.text.contains(expected),
@@ -1767,6 +1772,12 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
     assert_eq!(parsed["draw"]["rows"][1]["vertex"], 1);
     assert_eq!(parsed["draw"]["rows"][1]["values"][0][0], 0.5);
     assert_eq!(parsed["draw"]["rows"][1]["values"][0][1], 1.0);
+    assert_eq!(parsed["stages"][0]["stage"], "vertex");
+    assert_eq!(parsed["stages"][0]["entry"], "main");
+    assert_eq!(parsed["stages"][0]["inputs"][0]["name"], "pos");
+    assert_eq!(parsed["stages"][0]["inputs"][1]["builtin"], "VertexId");
+    assert_eq!(parsed["stages"][0]["outputs"][0]["builtin"], "Position");
+    assert_eq!(parsed["stages"][0]["outputs"][1]["format"], "float2");
     let indexed = run_command(format!("geometry {quoted_capture} 5"));
     assert_eq!(indexed.code, 0, "{}", indexed.text);
     for expected in ["indexed", "0 0 0,0", "1 1 0.5,1", "2 2 1,0"] {

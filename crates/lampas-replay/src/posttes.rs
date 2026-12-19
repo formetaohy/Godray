@@ -16,7 +16,6 @@ const STAGE_TESSELLATION_EVALUATION: u32 =
     lampas_shader::ShaderStage::TessellationEvaluation.vulkan_flag();
 const STAGE_MESH_EXT: u32 = lampas_shader::ShaderStage::Mesh.vulkan_flag();
 const STAGE_TASK_EXT: u32 = lampas_shader::ShaderStage::Task.vulkan_flag();
-const STAGE_GEOMETRY: u32 = lampas_shader::ShaderStage::Geometry.vulkan_flag();
 
 #[derive(Clone, Debug)]
 pub struct TessExtraction {
@@ -59,11 +58,6 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<TessPlan, Error> {
     {
         return Err(Error::UnsupportedCapture(
             "tessellation export applies to mesh pipelines through mesh extraction".to_owned(),
-        ));
-    }
-    if crate::shader_probe::has_stage(capture, entry, STAGE_GEOMETRY) {
-        return Err(Error::UnsupportedCapture(
-            "tessellation export of pipelines with a geometry shader".to_owned(),
         ));
     }
     let vertex =

@@ -25,8 +25,8 @@ pub use database::{
 };
 pub use geometry::{
     GeometryColumnView, GeometryDrawListView, GeometryDrawParametersView, GeometryDrawView,
-    GeometryExportView, GeometryRowView, GeometryView, MeshGeometryView, MeshPrimitiveView,
-    MeshVertexView, MeshletView, TessellationGeometryView,
+    GeometryExportView, GeometryRowView, GeometryStageColumnView, GeometryStageView, GeometryView,
+    MeshGeometryView, MeshPrimitiveView, MeshVertexView, MeshletView, TessellationGeometryView,
 };
 pub use profile::{GpuProfileView, ProfilePhaseView, ProfileSpanView, ProfileView};
 pub use shader::{

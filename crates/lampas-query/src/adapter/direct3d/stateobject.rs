@@ -712,6 +712,7 @@ pub(crate) struct GenericProgramGraphics {
     pub(crate) program_name: String,
     pub(crate) variant_replay: bool,
     pub(crate) stages: Vec<(ShaderStage, &'static str, Vec<u8>)>,
+    pub(crate) export_stages: Vec<(ShaderStage, String, Vec<u8>)>,
     pub(crate) input_layout: Vec<md::InputElement>,
     pub(crate) ib_strip_cut_value: u32,
     pub(crate) primitive_topology: Option<u32>,
@@ -806,6 +807,36 @@ fn collect_program_graphics(
     Ok(())
 }
 
+fn collect_dxil_libraries(
+    capture: &Capture,
+    state_object: ObjectId,
+    seen: &mut BTreeSet<ObjectId>,
+    libraries: &mut Vec<(Vec<u8>, Vec<md::ShaderExport>)>,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH || !seen.insert(state_object) {
+        return;
+    }
+    let Some(object) = capture.state_objects.get(&state_object) else {
+        return;
+    };
+    if let Some(base) = object.base {
+        collect_dxil_libraries(capture, base, seen, libraries, depth + 1);
+    }
+    for subobject in &object.desc.subobjects {
+        match subobject {
+            md::StateSubobject::DxilLibrary { library, exports } if !library.is_empty() => {
+                libraries.push((library.clone(), exports.clone()));
+            }
+            md::StateSubobject::ExistingCollection {
+                collection: Some(collection),
+                ..
+            } => collect_dxil_libraries(capture, *collection, seen, libraries, depth + 1),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn resolve_generic_program(
     capture: &Capture,
     state: &D3d12State,
@@ -819,7 +850,7 @@ pub(crate) fn resolve_generic_program(
     else {
         return Ok(None);
     };
-    let (_, indices) = match generic_program(capture, state_object, &name) {
+    let (declared, indices) = match generic_program(capture, state_object, &name) {
         Ok(program) => program,
         Err(_) => return Ok(None),
     };
@@ -841,5 +872,42 @@ pub(crate) fn resolve_generic_program(
             })
         });
     collect_program_graphics(capture, state_object, &indices, &mut graphics, 0)?;
+    let mut libraries = Vec::new();
+    collect_dxil_libraries(
+        capture,
+        state_object,
+        &mut BTreeSet::new(),
+        &mut libraries,
+        0,
+    );
+    for (library, exports) in libraries {
+        let Ok(ir) = lampas_direct3d::windows::disassemble_dxil(&library) else {
+            continue;
+        };
+        let Ok(entries) = lampas_shader::dxil::trace::library_exports(&ir) else {
+            continue;
+        };
+        let mut chosen: Vec<(String, lampas_shader::reflect::ShaderStage)> = Vec::new();
+        if exports.is_empty() {
+            for entry in entries {
+                chosen.push((entry.name, entry.stage.shader_stage()));
+            }
+        } else {
+            for export in &exports {
+                let original = export.rename.as_deref().unwrap_or(&export.name);
+                if let Some(entry) = entries.iter().find(|entry| entry.name == original) {
+                    chosen.push((original.to_owned(), entry.stage.shader_stage()));
+                }
+            }
+        }
+        for (original, stage) in chosen {
+            if !declared.is_empty() && !declared.iter().any(|entry| entry == &original) {
+                continue;
+            }
+            graphics
+                .export_stages
+                .push((stage, original, library.clone()));
+        }
+    }
     Ok(Some(graphics))
 }
