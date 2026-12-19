@@ -28,19 +28,28 @@ fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
         geometry_chunks: 0,
         texture_chunks: 0,
         metadata_chunks: 0,
+        dedup_blocks: u64::MAX,
+        dedup_raw_bytes: u64::MAX,
+        dedup_stored_bytes: u64::MAX,
     };
     saturated.account(Category::Command, 1, 1, true);
+    saturated.account_dedup(1, 1);
     assert_eq!(saturated.chunks, u32::MAX);
     assert_eq!(saturated.raw_bytes, u64::MAX);
     assert_eq!(saturated.stored_bytes, u64::MAX);
     assert_eq!(saturated.compressed_chunks, u64::MAX);
     assert_eq!(saturated.command_chunks, u64::MAX);
+    assert_eq!(saturated.dedup_blocks, u64::MAX);
+    assert_eq!(saturated.dedup_raw_bytes, u64::MAX);
+    assert_eq!(saturated.dedup_stored_bytes, u64::MAX);
 
     let mut left = StreamStats::default();
     left.account(Category::Texture, 30, 20, true);
+    left.account_dedup(12, 8);
     let mut right = StreamStats::default();
     right.account(Category::Texture, 10, 5, false);
     right.account(Category::Metadata, 2, 2, false);
+    right.account_dedup(4, 2);
     left.merge(&right);
     assert_eq!(left.chunks, 3);
     assert_eq!(left.raw_bytes, 42);
@@ -48,6 +57,9 @@ fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
     assert_eq!(left.compressed_chunks, 1);
     assert_eq!(left.texture_chunks, 2);
     assert_eq!(left.metadata_chunks, 1);
+    assert_eq!(left.dedup_blocks, 2);
+    assert_eq!(left.dedup_raw_bytes, 16);
+    assert_eq!(left.dedup_stored_bytes, 10);
 
     let capture = CaptureStats {
         api: GraphicsApi::Vulkan,

@@ -108,6 +108,10 @@ pub enum Error {
         "sparse content at frame {frame} for resource #{resource} does not match its start content"
     )]
     InvalidSparseContent { frame: u32, resource: u32 },
+    #[error(
+        "frame {frame} content capture statistics count more reused content than captured content"
+    )]
+    InvalidContentStats { frame: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1129,6 +1133,9 @@ impl Capture {
                     capture.content_resources.insert(resource);
                 }
                 Record::ContentStats { frame, stats } => {
+                    if !stats.is_consistent() {
+                        return Err(Error::InvalidContentStats { frame });
+                    }
                     capture
                         .content_stats
                         .entry(frame)

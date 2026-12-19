@@ -894,6 +894,12 @@ impl CaptureReader {
             u64::from(header.stored_len),
             header.flags & FLAG_COMPRESSED != 0,
         );
+        if header.id == ids::DEDUP_BLOCK {
+            self.stats.account_dedup(
+                u64::from(header.raw_len.saturating_sub(16)),
+                u64::from(header.stored_len.saturating_sub(16)),
+            );
+        }
         if header.id != ids::END {
             self.chunks += 1;
         }

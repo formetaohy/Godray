@@ -366,17 +366,10 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
         ),
     );
     let content_stats = capture.content_capture_stats();
+    fact("contentCapture", content_stats.summary());
     fact(
-        "contentCapture",
-        format!(
-            "captured={} capturedBytes={} skipped={} skippedBytes={} reused={} reusedBytes={}",
-            content_stats.captured,
-            content_stats.captured_bytes,
-            content_stats.skipped,
-            content_stats.skipped_bytes,
-            content_stats.reused,
-            content_stats.reused_bytes
-        ),
+        "contentDedup",
+        capture.stats.stream.dedup_summary(capture.content_bytes()),
     );
     let lossy = capture.lossy_content(frame.frame);
     if !lossy.is_empty() {
@@ -1560,6 +1553,10 @@ pub struct Validation {
     pub resources: usize,
     pub content_bytes: u64,
     pub content_resources: usize,
+    pub content_capture: lampas_model::ContentCaptureStats,
+    pub dedup_blocks: u64,
+    pub dedup_raw_bytes: u64,
+    pub dedup_stored_bytes: u64,
     pub events: usize,
     pub submissions: usize,
     pub presents: usize,
@@ -1584,6 +1581,10 @@ impl Validation {
             resources: capture.objects.len(),
             content_bytes: capture.content_bytes(),
             content_resources: capture.content_count(),
+            content_capture: capture.content_capture_stats(),
+            dedup_blocks: stats.stream.dedup_blocks,
+            dedup_raw_bytes: stats.stream.dedup_raw_bytes,
+            dedup_stored_bytes: stats.stream.dedup_stored_bytes,
             events: frame.events.len(),
             submissions: capture
                 .frame_ops
@@ -1625,6 +1626,23 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
         "content {} {}\n",
         validation.content_resources,
         bytes(validation.content_bytes)
+    ));
+    out.push_str(&format!(
+        "contentCapture {}\n",
+        validation.content_capture.summary()
+    ));
+    out.push_str(&format!(
+        "contentDedup blocks={} rawBytes={} storedBytes={} savedBytes={}\n",
+        validation.dedup_blocks,
+        validation.dedup_raw_bytes,
+        validation.dedup_stored_bytes,
+        if validation.dedup_blocks == 0 {
+            0
+        } else {
+            validation
+                .content_bytes
+                .saturating_sub(validation.dedup_raw_bytes)
+        }
     ));
     out.push_str(&format!("events {}\n", validation.events));
     out.push_str(&format!(

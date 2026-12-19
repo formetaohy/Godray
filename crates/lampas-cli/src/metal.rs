@@ -516,7 +516,7 @@ pub(crate) fn dispatch(
             }
             Ok(Some(text))
         }
-        Command::Validate { capture } => {
+        Command::Validate { capture, .. } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }

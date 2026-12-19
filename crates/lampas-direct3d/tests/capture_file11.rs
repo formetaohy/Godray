@@ -270,6 +270,42 @@ fn direct3d11_capture_file_reuses_start_content_and_reports_stats() {
         ),
         "{text}"
     );
+    assert!(
+        text.contains("contentDedup blocks=1 rawBytes=160 storedBytes=160 savedBytes=0"),
+        "{text}"
+    );
+    let validated = d3d11::validate_text(&capture);
+    assert!(
+        validated.contains(
+            "contentCapture captured=1 capturedBytes=160 skipped=1 skippedBytes=16 reused=1 reusedBytes=160"
+        ),
+        "{validated}"
+    );
+    assert!(
+        validated.contains("contentDedup blocks=1 rawBytes=160 storedBytes=160 savedBytes=0"),
+        "{validated}"
+    );
+    let mut invalid = records;
+    invalid.push(md::Record::ContentStats {
+        frame: 2,
+        stats: lampas_model::ContentCaptureStats {
+            captured: 1,
+            captured_bytes: 160,
+            skipped: 0,
+            skipped_bytes: 0,
+            reused: 2,
+            reused_bytes: 320,
+        },
+    });
+    let invalid_path = scratch.file("invalid-stats");
+    d3d11::write(&invalid_path, &invalid).unwrap();
+    let Err(error) = Capture::load(&invalid_path, Verification::Complete) else {
+        panic!("inconsistent content statistics must be rejected");
+    };
+    assert!(
+        error.to_string().contains("content capture statistics"),
+        "{error}"
+    );
 }
 
 #[test]

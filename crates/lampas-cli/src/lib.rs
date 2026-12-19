@@ -584,6 +584,8 @@ enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "List frame events or API calls")]
     Events {
@@ -1164,7 +1166,11 @@ enum Command {
         capture: PathBuf,
     },
     #[command(about = "Verify a capture file")]
-    Validate { capture: PathBuf },
+    Validate {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Decode GPU queries captured in the frame")]
     Timing {
         #[command(flatten)]
@@ -2050,7 +2056,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let data = entry.borrow();
             lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
         }
-        Command::Validate { capture } => {
+        Command::Validate { capture, .. } => {
             let data = Capture::load_verified(&capture)?;
             let index = data.frame_index().ok_or_else(|| Error::NoFrames {
                 path: capture.clone(),

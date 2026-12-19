@@ -594,7 +594,7 @@ pub(crate) fn dispatch(
                 None => Ok(Some(text)),
             }
         }
-        Command::Validate { capture } => {
+        Command::Validate { capture, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }

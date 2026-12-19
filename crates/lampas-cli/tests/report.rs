@@ -23,6 +23,10 @@ fn validation() -> Validation {
         resources: 0,
         content_bytes: 0,
         content_resources: 0,
+        content_capture: lampas_model::ContentCaptureStats::default(),
+        dedup_blocks: 0,
+        dedup_raw_bytes: 0,
+        dedup_stored_bytes: 0,
         events: 0,
         submissions: 0,
         presents: 0,
@@ -94,6 +98,8 @@ raw 1KiB stored 512B ratio 50%
 compressed 5
 resources 9
 content 3 2KiB
+contentCapture captured=0 capturedBytes=0 skipped=0 skippedBytes=0 reused=0 reusedBytes=0
+contentDedup blocks=0 rawBytes=0 storedBytes=0 savedBytes=0
 events 7
 submits 11 presents 2
 warnings 4

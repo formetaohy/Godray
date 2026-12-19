@@ -383,6 +383,23 @@ fn write_d3d11_capture(path: &Path) {
             resource: id(3),
             data: vec![3; 32],
         },
+        d3d11_model::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            source: ContentStage::Start,
+        }),
+        d3d11_model::Record::ContentStats {
+            frame: 1,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 3,
+                captured_bytes: 96,
+                skipped: 0,
+                skipped_bytes: 0,
+                reused: 1,
+                reused_bytes: 32,
+            },
+        },
         d3d11_model::Record::FrameBegin(2),
         d3d11_model::Record::Commands {
             frame: 2,
@@ -394,9 +411,32 @@ fn write_d3d11_capture(path: &Path) {
         d3d11_model::Record::FrameEnd(2),
         d3d11_model::Record::Content {
             frame: 2,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: vec![5; 32],
+        },
+        d3d11_model::Record::Content {
+            frame: 2,
             stage: ContentStage::End,
             resource: id(2),
             data: vec![4; 32],
+        },
+        d3d11_model::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: id(1),
+            source: ContentStage::Start,
+        }),
+        d3d11_model::Record::ContentStats {
+            frame: 2,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 1,
+                captured_bytes: 32,
+                skipped: 0,
+                skipped_bytes: 0,
+                reused: 1,
+                reused_bytes: 32,
+            },
         },
         d3d11_model::Record::EventStacks {
             frame: 1,
@@ -446,6 +486,11 @@ fn direct3d11_plan_prunes_frames_actions_and_dead_content() {
             .contents
             .keys()
             .all(|(frame, resource, _)| *frame == 1 && *resource != id(2))
+    );
+    assert_eq!(capture.content_reuses_start, BTreeSet::from([(1, id(1))]));
+    assert_eq!(
+        capture.content_stats.keys().copied().collect::<Vec<_>>(),
+        vec![1]
     );
     assert_eq!(
         capture.frames[&1].event_stacks,
@@ -531,6 +576,23 @@ fn write_metal_capture(path: &Path) {
             resource: id(3),
             data: vec![3; 8],
         },
+        metal::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            source: ContentStage::Start,
+        }),
+        metal::Record::ContentStats {
+            frame: 1,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 3,
+                captured_bytes: 24,
+                skipped: 0,
+                skipped_bytes: 0,
+                reused: 1,
+                reused_bytes: 8,
+            },
+        },
         metal::Record::FrameBegin(2),
         metal::Record::Commands {
             frame: 2,
@@ -539,9 +601,32 @@ fn write_metal_capture(path: &Path) {
         metal::Record::FrameEnd(2),
         metal::Record::Content {
             frame: 2,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: vec![5; 8],
+        },
+        metal::Record::Content {
+            frame: 2,
             stage: ContentStage::End,
             resource: id(2),
             data: vec![4; 8],
+        },
+        metal::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: id(1),
+            source: ContentStage::Start,
+        }),
+        metal::Record::ContentStats {
+            frame: 2,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 1,
+                captured_bytes: 8,
+                skipped: 0,
+                skipped_bytes: 0,
+                reused: 1,
+                reused_bytes: 8,
+            },
         },
         metal::Record::EventStacks {
             frame: 1,
@@ -591,6 +676,11 @@ fn metal_plan_prunes_frames_actions_and_dead_content() {
             .contents
             .keys()
             .all(|(frame, resource, _)| *frame == 1 && *resource != id(2))
+    );
+    assert_eq!(capture.content_reuses_start, BTreeSet::from([(1, id(1))]));
+    assert_eq!(
+        capture.content_stats.keys().copied().collect::<Vec<_>>(),
+        vec![1]
     );
     assert_eq!(
         capture.frames[&1].event_stacks,

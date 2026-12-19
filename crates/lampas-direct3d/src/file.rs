@@ -129,6 +129,8 @@ pub enum Error {
         heap: u32,
         message: String,
     },
+    #[error("direct3d capture frame {frame} content capture statistics are inconsistent")]
+    InvalidContentStats { frame: u32 },
     #[error("direct3d capture carries blocker: {0}")]
     Blocker(String),
     #[error("invalid direct3d override: {0}")]
@@ -894,6 +896,9 @@ impl Capture {
                     }
                 }
                 md::Record::ContentStats { frame, stats } => {
+                    if !stats.is_consistent() {
+                        return Err(Error::InvalidContentStats { frame });
+                    }
                     capture
                         .content_stats
                         .entry(frame)
@@ -3380,15 +3385,11 @@ pub fn summary(capture: &Capture) -> String {
         .sum();
     let _ = writeln!(out, "contentBytes {}\n", content_bytes);
     let capture_stats = content_capture_stats(capture);
+    let _ = writeln!(out, "contentCapture {}\n", capture_stats.summary());
     let _ = writeln!(
         out,
-        "contentCapture captured={} capturedBytes={} skipped={} skippedBytes={} reused={} reusedBytes={}\n",
-        capture_stats.captured,
-        capture_stats.captured_bytes,
-        capture_stats.skipped,
-        capture_stats.skipped_bytes,
-        capture_stats.reused,
-        capture_stats.reused_bytes
+        "contentDedup {}\n",
+        capture.stats.stream.dedup_summary(content_bytes)
     );
     for warning in &capture.warnings {
         let _ = writeln!(out, "warning {warning}\n");
@@ -3476,6 +3477,18 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "queryResults {}\n", query_results);
     let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
     let _ = writeln!(out, "descriptors {}\n", capture.descriptors.len());
+    let content_bytes: u64 = capture
+        .contents
+        .values()
+        .map(|data| data.len() as u64)
+        .sum();
+    let content_stats = content_capture_stats(capture);
+    let _ = writeln!(out, "contentCapture {}\n", content_stats.summary());
+    let _ = writeln!(
+        out,
+        "contentDedup {}\n",
+        capture.stats.stream.dedup_summary(content_bytes)
+    );
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     if !capture.blockers.is_empty() {
         let _ = writeln!(out, "blockers {}\n", capture.blockers.len());

@@ -146,11 +146,26 @@ fn multi_queue_timeline_regions_capture_and_replay_hardware() {
         panic!("timeline capture failed: {reason}");
     }
     let validation = lampas(&registry, &["validate", &capture_arg]);
+    let validation_text = text(&validation.stdout);
     assert!(
         validation.status.success(),
-        "timeline capture validation failed:\nstdout:{}\nstderr:{}",
-        text(&validation.stdout),
+        "timeline capture validation failed:\nstdout:{validation_text}\nstderr:{}",
         text(&validation.stderr)
+    );
+    assert!(
+        validation_text.contains("contentCapture ") && validation_text.contains("contentDedup "),
+        "timeline validation must report content reuse and dedup statistics:\n{validation_text}"
+    );
+    let summary = lampas(&registry, &["summary", &capture_arg]);
+    let summary_text = text(&summary.stdout);
+    assert!(
+        summary.status.success(),
+        "timeline capture summary failed:\nstdout:{summary_text}\nstderr:{}",
+        text(&summary.stderr)
+    );
+    assert!(
+        summary_text.contains("contentCapture ") && summary_text.contains("contentDedup "),
+        "timeline summary must report content reuse and dedup statistics:\n{summary_text}"
     );
 
     let mut capture = lampas_frame::Capture::load_verified(&capture_path).unwrap();

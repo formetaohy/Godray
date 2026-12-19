@@ -158,6 +158,9 @@ fn write_and_read_round_trip_preserves_chunks_stats_and_owned_output() {
     assert_eq!(stats.chunks, 6);
     assert_eq!(stats.category(Category::Metadata), 3);
     assert_eq!(stats.category(Category::Texture), 1);
+    assert_eq!(stats.stream.dedup_blocks, 1);
+    assert_eq!(stats.stream.dedup_raw_bytes, 12);
+    assert_eq!(stats.stream.dedup_stored_bytes, 12);
     let section = reader.directory().find(SectionKind::Objects).unwrap();
     drop(reader);
 

@@ -418,6 +418,9 @@ impl Capture {
                     }
                 }
                 md::Record::ContentStats { frame, stats } => {
+                    if !stats.is_consistent() {
+                        return Err(Error::InvalidContentStats { frame });
+                    }
                     capture
                         .content_stats
                         .entry(frame)
@@ -986,15 +989,11 @@ pub fn summary(capture: &Capture) -> String {
         .sum();
     let _ = writeln!(out, "contentBytes {content_bytes}\n");
     let stats = content_capture_stats(capture);
+    let _ = writeln!(out, "contentCapture {}\n", stats.summary());
     let _ = writeln!(
         out,
-        "contentCapture captured={} capturedBytes={} skipped={} skippedBytes={} reused={} reusedBytes={}\n",
-        stats.captured,
-        stats.captured_bytes,
-        stats.skipped,
-        stats.skipped_bytes,
-        stats.reused,
-        stats.reused_bytes
+        "contentDedup {}\n",
+        capture.stats.stream.dedup_summary(content_bytes)
     );
     for warning in &capture.warnings {
         let _ = writeln!(out, "warning {warning}\n");
@@ -1032,6 +1031,18 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "debugMessages {}\n", capture.debug_messages.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
+    let content_bytes: u64 = capture
+        .contents
+        .values()
+        .map(|data| data.len() as u64)
+        .sum();
+    let content_stats = content_capture_stats(capture);
+    let _ = writeln!(out, "contentCapture {}\n", content_stats.summary());
+    let _ = writeln!(
+        out,
+        "contentDedup {}\n",
+        capture.stats.stream.dedup_summary(content_bytes)
+    );
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
     if !capture.blockers.is_empty() {
         let _ = writeln!(out, "blockers {}\n", capture.blockers.len());

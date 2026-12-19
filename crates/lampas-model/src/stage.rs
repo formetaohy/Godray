@@ -43,6 +43,22 @@ pub struct ContentCaptureStats {
 }
 
 impl ContentCaptureStats {
+    pub fn is_consistent(self) -> bool {
+        self.reused <= self.captured && self.reused_bytes <= self.captured_bytes
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "captured={} capturedBytes={} skipped={} skippedBytes={} reused={} reusedBytes={}",
+            self.captured,
+            self.captured_bytes,
+            self.skipped,
+            self.skipped_bytes,
+            self.reused,
+            self.reused_bytes
+        )
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.captured = self.captured.saturating_add(other.captured);
         self.captured_bytes = self.captured_bytes.saturating_add(other.captured_bytes);

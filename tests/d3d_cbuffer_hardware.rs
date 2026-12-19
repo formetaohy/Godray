@@ -178,6 +178,15 @@ fn constant_buffer_array_capture_reflection_constants_and_replay_hardware() {
         .unwrap_or_else(|error| panic!("{mode} capture load failed: {error}"));
         let frames: Vec<u32> = capture.frame_indices().into_iter().take(2).collect();
         assert_eq!(frames.len(), 2, "capture must hold two {mode} frames");
+        assert!(
+            !capture.content_reuses_start.is_empty(),
+            "{mode} capture must reuse read-only constant buffer start content"
+        );
+        let reused_stats = lampas_direct3d::file::content_capture_stats(&capture);
+        assert!(
+            reused_stats.reused > 0 && reused_stats.reused_bytes > 0,
+            "{mode} capture must report content reuse statistics: {reused_stats:?}"
+        );
         let resource_named = |name: &str| {
             capture
                 .resources
@@ -325,6 +334,38 @@ fn constant_buffer_array_capture_reflection_constants_and_replay_hardware() {
                 "--validate",
             ],
             "cbuffer array replay",
+        );
+        let validation = run_ok(
+            &registry,
+            &["validate", &capture_arg],
+            "cbuffer array validation",
+        );
+        let summary = run_ok(
+            &registry,
+            &["summary", &capture_arg],
+            "cbuffer array summary",
+        );
+        assert!(
+            validation.contains("contentCapture ") && validation.contains("contentDedup "),
+            "{mode} validation lacks content reuse statistics:\n{validation}"
+        );
+        assert!(
+            summary.contains("contentCapture ") && summary.contains("contentDedup "),
+            "{mode} summary lacks content reuse statistics:\n{summary}"
+        );
+        let frame_reuses = capture
+            .content_reuses_start
+            .iter()
+            .filter(|(frame, _)| *frame == frames[0])
+            .count();
+        let compared_resources: usize = replay
+            .lines()
+            .find_map(|line| line.strip_prefix("resources "))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{mode} replay lacks resource count:\n{replay}"));
+        assert!(
+            compared_resources >= frame_reuses,
+            "{mode} replay compared {compared_resources} resources, fewer than the {frame_reuses} reused resources:\n{replay}"
         );
         assert!(
             replay.contains("compare identical") && replay.contains("validation errors 0"),

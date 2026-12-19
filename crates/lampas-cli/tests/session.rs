@@ -772,6 +772,24 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
             .push(chunk, Category::Metadata, &record.encode().unwrap())
             .unwrap();
     }
+    let stats_record = Record::ContentStats {
+        frame: 1,
+        stats: lampas_model::ContentCaptureStats {
+            captured: 2,
+            captured_bytes: 64,
+            skipped: 1,
+            skipped_bytes: 8,
+            reused: 1,
+            reused_bytes: 32,
+        },
+    };
+    objects
+        .push(
+            stats_record.chunk_id(),
+            stats_record.category(),
+            &stats_record.encode().unwrap(),
+        )
+        .unwrap();
     let contents = ChunkSpool::new(&target);
     let recordings = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
@@ -817,6 +835,8 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
         format!("summary {quoted}"),
         format!("pipelines {quoted}"),
         format!("instrumentation {quoted}"),
+        format!("summary {quoted} --json"),
+        format!("validate {quoted} --json"),
     ]);
     assert_eq!(replies[0].code, 0, "{}", replies[0].text);
     for expected in [
@@ -824,6 +844,8 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
         "pipelineBinary internalCache=true control=true prefersInternalCache=false precompiledInternalCache=true compressed=true",
         "shaderInstrumentation numMetrics=1 perBasicBlock=true described=1",
         "instrumentationMetric index=0 name=cycles description=\"shader cycles\"",
+        "contentCapture captured=2 capturedBytes=64 skipped=1 skippedBytes=8 reused=1 reusedBytes=32",
+        "contentDedup blocks=0 rawBytes=0 storedBytes=0 savedBytes=0",
     ] {
         assert!(
             replies[0].text.contains(expected),
@@ -855,6 +877,19 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
             replies[2].text
         );
     }
+    let summary: serde_json::Value = serde_json::from_str(&replies[3].text).unwrap();
+    assert_eq!(replies[3].code, 0, "{}", replies[3].text);
+    assert_eq!(summary["api"], "Vulkan");
+    assert_eq!(summary["frame"], 1);
+    assert_eq!(summary["content_capture"]["captured"], 2);
+    assert_eq!(summary["content_capture"]["reused_bytes"], 32);
+    assert_eq!(summary["content_dedup"]["blocks"], 0);
+    let validate: serde_json::Value = serde_json::from_str(&replies[4].text).unwrap();
+    assert_eq!(replies[4].code, 0, "{}", replies[4].text);
+    assert_eq!(validate["valid"], true);
+    assert_eq!(validate["content_capture"]["captured"], 2);
+    assert_eq!(validate["content_capture"]["skipped_bytes"], 8);
+    assert_eq!(validate["content_dedup"]["blocks"], 0);
 }
 
 #[test]

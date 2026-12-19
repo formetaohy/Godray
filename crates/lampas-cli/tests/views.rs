@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lampas_cli::session::{END_SENTINEL, run_session};
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11;
+use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 
 struct TempDir(PathBuf);
@@ -112,6 +113,29 @@ fn write_capture(path: &Path) {
             ],
         },
         md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: vec![7; 64],
+        },
+        md::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(1),
+            source: ContentStage::Start,
+        }),
+        md::Record::ContentStats {
+            frame: 1,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 1,
+                captured_bytes: 64,
+                skipped: 1,
+                skipped_bytes: 8,
+                reused: 1,
+                reused_bytes: 64,
+            },
+        },
         md::Record::DebugMessage(lampas_model::direct3d::D3dDebugMessage {
             frame: Some(1),
             event: Some(2),
@@ -199,6 +223,48 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
             .contains("attachment pass=0 index=0 resource=1 role=color"),
         "{}",
         passes_text.text
+    );
+
+    let summary = run_command(format!("summary {path} --json"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    let parsed: serde_json::Value = serde_json::from_str(&summary.text).unwrap();
+    assert_eq!(parsed["api"], "Direct3D 11");
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["content_resources"], 1);
+    assert_eq!(parsed["content_bytes"], 64);
+    assert_eq!(parsed["content_capture"]["captured"], 1);
+    assert_eq!(parsed["content_capture"]["reused"], 1);
+    assert_eq!(parsed["content_capture"]["reused_bytes"], 64);
+    assert_eq!(parsed["content_dedup"]["blocks"], 1);
+    assert_eq!(parsed["content_dedup"]["raw_bytes"], 64);
+    assert!(parsed["content_dedup"]["stored_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(parsed["content_reuse"][0]["frame"], 1);
+    assert_eq!(parsed["content_reuse"][0]["resource"], 1);
+    assert_eq!(parsed["content_reuse"][0]["source"], "start");
+
+    let validate = run_command(format!("validate {path} --json"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    let parsed: serde_json::Value = serde_json::from_str(&validate.text).unwrap();
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["content_capture"]["captured"], 1);
+    assert_eq!(parsed["content_capture"]["reused"], 1);
+    assert_eq!(parsed["content_dedup"]["blocks"], 1);
+    assert_eq!(parsed["content_reuse"][0]["resource"], 1);
+    let validate_text = run_command(format!("validate {path}"));
+    assert_eq!(validate_text.code, 0, "{}", validate_text.text);
+    assert!(
+        validate_text.text.contains(
+            "contentCapture captured=1 capturedBytes=64 skipped=1 skippedBytes=8 reused=1 reusedBytes=64"
+        ),
+        "{}",
+        validate_text.text
+    );
+    assert!(
+        validate_text
+            .text
+            .contains("contentDedup blocks=1 rawBytes=64 storedBytes=64 savedBytes=0"),
+        "{}",
+        validate_text.text
     );
 }
 

@@ -20,6 +20,9 @@ pub struct StreamStats {
     pub geometry_chunks: u64,
     pub texture_chunks: u64,
     pub metadata_chunks: u64,
+    pub dedup_blocks: u64,
+    pub dedup_raw_bytes: u64,
+    pub dedup_stored_bytes: u64,
 }
 
 impl StreamStats {
@@ -39,6 +42,29 @@ impl StreamStats {
         *counter = counter.saturating_add(1);
     }
 
+    pub fn account_dedup(&mut self, raw: u64, stored: u64) {
+        self.dedup_blocks = self.dedup_blocks.saturating_add(1);
+        self.dedup_raw_bytes = self.dedup_raw_bytes.saturating_add(raw);
+        self.dedup_stored_bytes = self.dedup_stored_bytes.saturating_add(stored);
+    }
+
+    pub fn dedup_saved_bytes(&self, content_bytes: u64) -> u64 {
+        if self.dedup_blocks == 0 {
+            return 0;
+        }
+        content_bytes.saturating_sub(self.dedup_raw_bytes)
+    }
+
+    pub fn dedup_summary(&self, content_bytes: u64) -> String {
+        format!(
+            "blocks={} rawBytes={} storedBytes={} savedBytes={}",
+            self.dedup_blocks,
+            self.dedup_raw_bytes,
+            self.dedup_stored_bytes,
+            self.dedup_saved_bytes(content_bytes)
+        )
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.chunks = self.chunks.saturating_add(other.chunks);
         self.raw_bytes = self.raw_bytes.saturating_add(other.raw_bytes);
@@ -50,6 +76,11 @@ impl StreamStats {
         self.geometry_chunks = self.geometry_chunks.saturating_add(other.geometry_chunks);
         self.texture_chunks = self.texture_chunks.saturating_add(other.texture_chunks);
         self.metadata_chunks = self.metadata_chunks.saturating_add(other.metadata_chunks);
+        self.dedup_blocks = self.dedup_blocks.saturating_add(other.dedup_blocks);
+        self.dedup_raw_bytes = self.dedup_raw_bytes.saturating_add(other.dedup_raw_bytes);
+        self.dedup_stored_bytes = self
+            .dedup_stored_bytes
+            .saturating_add(other.dedup_stored_bytes);
     }
 }
 
