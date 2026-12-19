@@ -456,12 +456,23 @@ pub(crate) fn execute_probed(
     options: &Options,
     probe: &crate::instrument::ShaderProbe,
 ) -> Result<ProbeResult<Vec<u8>>, Error> {
+    Ok(execute_probed_with_addresses(capture, options, probe)?.0)
+}
+
+pub(crate) type BufferAddressRanges = Vec<(ObjectId, u64, u64)>;
+
+pub(crate) fn execute_probed_with_addresses(
+    capture: &Capture,
+    options: &Options,
+    probe: &crate::instrument::ShaderProbe,
+) -> Result<(ProbeResult<Vec<u8>>, BufferAddressRanges), Error> {
     let (replayer, _, bytes) = execute_core(capture, options, Some(Probe::Shader(probe)))?;
     let validation = validation_report(&replayer.federation);
     let value = bytes.ok_or(Error::UnsupportedCapture(
         "shader probe replay produced no output".to_owned(),
     ))?;
-    Ok(ProbeResult { value, validation })
+    let addresses = replayer.patcher.replay_buffers();
+    Ok((ProbeResult { value, validation }, addresses))
 }
 
 #[derive(Clone, Copy)]

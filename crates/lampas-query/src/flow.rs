@@ -27,6 +27,10 @@ pub struct FlowEdge {
     pub kind: String,
     pub name: String,
     pub access: Access,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<crate::ElementAccess>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<crate::AccessRange>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -62,11 +66,46 @@ impl AccessIndex {
         Self { writers, accesses }
     }
 
-    fn latest_writer(&self, resource: ObjectId, before: usize) -> Option<usize> {
+    fn latest_writer_overlapping(
+        &self,
+        frame: &Frame,
+        resource: ObjectId,
+        before: usize,
+        reader_ranges: &[crate::AccessRange],
+    ) -> Option<usize> {
         let list = self.writers.get(&resource)?;
         let position = list.partition_point(|index| *index < before);
-        (position > 0).then(|| list[position - 1])
+        for &writer in list[..position].iter().rev() {
+            let writer_ranges = frame.events[writer]
+                .dynamic_access(resource)
+                .map_or(&[][..], |entry| entry.ranges.as_slice());
+            if ranges_overlap(writer_ranges, reader_ranges) {
+                return Some(writer);
+            }
+        }
+        None
     }
+}
+
+fn ranges_overlap(left: &[crate::AccessRange], right: &[crate::AccessRange]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return true;
+    }
+    left.iter().any(|left| {
+        let left_end = if left.size == 0 {
+            u64::MAX
+        } else {
+            left.offset.saturating_add(left.size)
+        };
+        right.iter().any(|right| {
+            let right_end = if right.size == 0 {
+                u64::MAX
+            } else {
+                right.offset.saturating_add(right.size)
+            };
+            left.offset < right_end && right.offset < left_end
+        })
+    })
 }
 
 fn edge_from_indices(
@@ -78,6 +117,7 @@ fn edge_from_indices(
     access: Access,
 ) -> FlowEdge {
     let info = frame.resources.get(&resource);
+    let dynamic = frame.events[to].dynamic_access(resource);
     FlowEdge {
         from: frame.events[from].id,
         to: frame.events[to].id,
@@ -86,6 +126,12 @@ fn edge_from_indices(
         kind: info.map_or_else(|| "-".to_owned(), |info| info.kind.clone()),
         name: info.map_or_else(String::new, |info| info.name.clone()),
         access,
+        elements: dynamic
+            .map(|entry| entry.elements.clone())
+            .unwrap_or_default(),
+        ranges: dynamic
+            .map(|entry| entry.ranges.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -129,7 +175,12 @@ fn upstream(frame: &Frame, target: usize, limit: u32, index: &AccessIndex) -> Ve
             if !matches!(access.access, Access::Read | Access::ReadWrite) {
                 continue;
             }
-            let Some(writer) = index.latest_writer(access.resource, current) else {
+            let reader_ranges = frame.events[current]
+                .dynamic_access(access.resource)
+                .map_or(&[][..], |entry| entry.ranges.as_slice());
+            let Some(writer) =
+                index.latest_writer_overlapping(frame, access.resource, current, reader_ranges)
+            else {
                 continue;
             };
             let next_depth = depth + 1;
@@ -168,11 +219,20 @@ fn downstream(frame: &Frame, target: usize, limit: u32, index: &AccessIndex) -> 
             let Some(list) = index.accesses.get(&access.resource) else {
                 continue;
             };
+            let writer_ranges = frame.events[current]
+                .dynamic_access(access.resource)
+                .map_or(&[][..], |entry| entry.ranges.as_slice());
             let start = list.partition_point(|(event, _)| *event <= current);
             for &(consumer, consumer_access) in &list[start..] {
                 match consumer_access {
                     Access::State => continue,
                     Access::Read | Access::ReadWrite => {
+                        let consumer_ranges = frame.events[consumer]
+                            .dynamic_access(access.resource)
+                            .map_or(&[][..], |entry| entry.ranges.as_slice());
+                        if !ranges_overlap(writer_ranges, consumer_ranges) {
+                            continue;
+                        }
                         let next_depth = depth + 1;
                         let edge = edge_from_indices(
                             frame,
@@ -362,6 +422,59 @@ mod tests {
         assert_eq!(
             flow_resource(&frame, id(99), 8).unwrap_err(),
             FlowError::MissingResource(id(99))
+        );
+    }
+
+    fn scalar_range_event(
+        id_value: u32,
+        kind: EventKind,
+        access: Access,
+        offset: u64,
+        size: u64,
+    ) -> Event {
+        let resource = id(1);
+        let mut event = Event::new(id_value, kind, format!("event {id_value}"))
+            .with_accesses(vec![ResourceAccess { resource, access }]);
+        event.dynamic.push(crate::ResourceDynamicAccess {
+            resource,
+            access,
+            elements: Vec::new(),
+            ranges: vec![crate::AccessRange {
+                offset,
+                size,
+                access,
+            }],
+        });
+        event
+    }
+
+    #[test]
+    fn flow_refines_dependencies_by_dynamic_byte_ranges() {
+        let frame = frame(vec![
+            scalar_range_event(1, EventKind::Clear, Access::Write, 0, 4),
+            scalar_range_event(2, EventKind::Draw, Access::Read, 100, 4),
+            scalar_range_event(3, EventKind::Draw, Access::Read, 0, 4),
+            scalar_range_event(4, EventKind::Copy, Access::Write, 100, 4),
+        ]);
+        let reader = flow(&frame, 2, 8).unwrap();
+        assert!(reader.upstream.is_empty());
+        let consumer = flow(&frame, 3, 8).unwrap();
+        assert_eq!(
+            consumer
+                .upstream
+                .iter()
+                .map(|edge| (edge.from, edge.to, edge.resource, edge.ranges[0].offset))
+                .collect::<Vec<_>>(),
+            vec![(1, 3, id(1), 0)]
+        );
+        let writer = flow(&frame, 1, 8).unwrap();
+        assert_eq!(
+            writer
+                .downstream
+                .iter()
+                .map(|edge| (edge.from, edge.to, edge.resource))
+                .collect::<Vec<_>>(),
+            vec![(1, 3, id(1))]
         );
     }
 

@@ -619,6 +619,149 @@ fn resources_view(
     })
 }
 
+fn require_vulkan_dynamic(capture: &Path) -> Result<(), Error> {
+    let api = capture_api(capture)?;
+    match api {
+        GraphicsApi::Vulkan => Ok(()),
+        api => Err(Error::DynamicAccessUnsupported { api: api.name() }),
+    }
+}
+
+fn dynamic_usage_text(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<String, Error> {
+    require_vulkan_dynamic(capture)?;
+    let entry = session.load(capture)?;
+    let index = select_frame(&entry.borrow(), capture, frame)?;
+    let model = session.frame(capture, index)?;
+    let mut data = entry.borrow_mut();
+    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+    let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+    Ok(lampas_query::adapter::vulkan::usage_text_dynamic(
+        &data,
+        capture,
+        &model,
+        lampas_core::ObjectId::from_raw(resource),
+        &traces,
+    )?)
+}
+
+fn dynamic_usage_json(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<String, Error> {
+    require_vulkan_dynamic(capture)?;
+    let entry = session.load(capture)?;
+    let index = select_frame(&entry.borrow(), capture, frame)?;
+    let model = session.frame(capture, index)?;
+    let mut data = entry.borrow_mut();
+    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+    let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+    let query = lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces);
+    let usage =
+        lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
+            Error::MissingResource {
+                path: capture.to_path_buf(),
+                resource,
+            }
+        })?;
+    json(&usage)
+}
+
+fn dynamic_constants(
+    capture: &Path,
+    frame: Option<u32>,
+    event: u32,
+    stage: Option<lampas_shader::reflect::ShaderStage>,
+    emit_json: bool,
+    session: &mut crate::session::Session,
+) -> Result<String, Error> {
+    require_vulkan_dynamic(capture)?;
+    let entry = session.load(capture)?;
+    let index = select_frame(&entry.borrow(), capture, frame)?;
+    let model = session.frame(capture, index)?;
+    let mut data = entry.borrow_mut();
+    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+    let dynamic = lampas_query::adapter::vulkan::probe_event(&data, index, event)?;
+    let report = lampas_query::adapter::vulkan::constants_report_with_dynamic(
+        &mut data,
+        capture,
+        &model,
+        index,
+        event,
+        stage,
+        Some(&dynamic),
+    )?;
+    if emit_json {
+        json(&report)
+    } else {
+        Ok(lampas_query::constants::constants_text(&report))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dynamic_history(
+    capture: &Path,
+    frame: Option<u32>,
+    x: u32,
+    y: u32,
+    resource: Option<u32>,
+    aspect: lampas_image::ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+    emit_json: bool,
+    session: &mut crate::session::Session,
+) -> Result<String, Error> {
+    require_vulkan_dynamic(capture)?;
+    let entry = session.load(capture)?;
+    let index = select_frame(&entry.borrow(), capture, frame)?;
+    let mut data = entry.borrow_mut();
+    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+    let result = if emit_json {
+        lampas_query::adapter::vulkan::history_json(
+            &mut data,
+            capture,
+            index,
+            x,
+            y,
+            resource,
+            aspect,
+            mip,
+            layer,
+            events_limit,
+            validate,
+            true,
+        )?
+    } else {
+        lampas_query::adapter::vulkan::history_text(
+            &mut data,
+            capture,
+            index,
+            x,
+            y,
+            resource,
+            aspect,
+            mip,
+            layer,
+            events_limit,
+            validate,
+            true,
+        )?
+    };
+    if emit_json {
+        crate::finish_probe_json(result.value, result.validation.as_ref())
+    } else {
+        crate::finish_probe(result.value, result.validation.as_ref())
+    }
+}
+
 fn usage_view(
     capture: &Path,
     frame: Option<u32>,
@@ -640,9 +783,21 @@ fn flow_view(
     event: Option<u32>,
     resource: Option<u32>,
     depth: u32,
+    dynamic: bool,
     session: &mut crate::session::Session,
 ) -> Result<lampas_query::Flow, Error> {
-    let (_, _, query) = query_frame(capture, frame, session)?;
+    let query = if dynamic {
+        require_vulkan_dynamic(capture)?;
+        let entry = session.load(capture)?;
+        let index = select_frame(&entry.borrow(), capture, frame)?;
+        let model = session.frame(capture, index)?;
+        let mut data = entry.borrow_mut();
+        data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+        let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+        lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces)
+    } else {
+        query_frame(capture, frame, session)?.2
+    };
     let outcome = match (event, resource) {
         (Some(event), None) => lampas_query::flow(&query, event, depth),
         (None, Some(resource)) => {
@@ -853,21 +1008,78 @@ pub(crate) fn dispatch(
         Command::Usage {
             capture,
             resource,
+            dynamic: true,
+            json: emit_json,
+            ..
+        } => {
+            let view = if *emit_json {
+                dynamic_usage_json(capture, frame, *resource, session)?
+            } else {
+                dynamic_usage_text(capture, frame, *resource, session)?
+            };
+            Ok(Some(view))
+        }
+        Command::Usage {
+            capture,
+            resource,
             json: emit_json,
             ..
         } if *emit_json => {
             let view = usage_view(capture, frame, *resource, session)?;
             Ok(Some(json(&view)?))
         }
+        Command::Constants {
+            capture,
+            event,
+            stage,
+            dynamic: true,
+            json: emit_json,
+            ..
+        } => Ok(Some(dynamic_constants(
+            capture,
+            frame,
+            *event,
+            stage.map(crate::search::trace_stage),
+            *emit_json,
+            session,
+        )?)),
+        Command::History {
+            capture,
+            x,
+            y,
+            resource,
+            aspect,
+            mip,
+            layer,
+            events,
+            dynamic: true,
+            validate,
+            json: emit_json,
+            ..
+        } => Ok(Some(dynamic_history(
+            capture,
+            frame,
+            *x,
+            *y,
+            *resource,
+            (*aspect).into(),
+            *mip,
+            *layer,
+            *events,
+            *validate,
+            *emit_json,
+            session,
+        )?)),
         Command::Flow {
             capture,
             event,
             resource,
             depth,
+            dynamic,
             json: emit_json,
             ..
         } => {
-            let view = flow_view(capture, frame, *event, *resource, *depth, session)?;
+            let view = flow_view(capture, frame, *event, *resource, *depth, *dynamic, session)?;
             if *emit_json {
                 Ok(Some(json(&view)?))
             } else {

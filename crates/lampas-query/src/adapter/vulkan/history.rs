@@ -82,6 +82,8 @@ fn entry(value: &Entry) -> HistoryEntry {
             event: value.writer.event,
             kind: value.writer.kind.name(),
             command: value.writer.label.clone(),
+            elements: Vec::new(),
+            ranges: Vec::new(),
         },
         carries_value: value.writer.kind.carries_value(),
         outcome: outcome(value),
@@ -132,6 +134,8 @@ fn convert(history: &FrameHistory) -> History {
                 event: writer.event,
                 kind: writer.kind.name(),
                 command: writer.label.clone(),
+                elements: Vec::new(),
+                ranges: Vec::new(),
             })
             .collect(),
         initial: None,
@@ -157,6 +161,7 @@ pub fn history_text(
     layer: u32,
     events_limit: usize,
     validate: bool,
+    dynamic: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
     history_output(
         capture,
@@ -170,6 +175,7 @@ pub fn history_text(
         layer,
         events_limit,
         validate,
+        dynamic,
         false,
     )
 }
@@ -186,6 +192,7 @@ pub fn history_json(
     layer: u32,
     events_limit: usize,
     validate: bool,
+    dynamic: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
     history_output(
         capture,
@@ -199,6 +206,7 @@ pub fn history_json(
         layer,
         events_limit,
         validate,
+        dynamic,
         true,
     )
 }
@@ -216,6 +224,7 @@ fn history_output(
     layer: u32,
     events_limit: usize,
     validate: bool,
+    dynamic: bool,
     json: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
     let image = match id {
@@ -249,7 +258,74 @@ fn history_output(
             validate,
         },
     )?;
-    let history = convert(&report.history);
+    let mut history = convert(&report.history);
+    if dynamic {
+        let model = lampas_frame::Frame::build(capture, frame)?;
+        let mut traces: std::collections::BTreeMap<
+            u32,
+            lampas_shader::access_trace::DynamicAccess,
+        > = std::collections::BTreeMap::new();
+        let mut removed = std::collections::BTreeSet::new();
+        let mut details: std::collections::BTreeMap<
+            u32,
+            (Vec<crate::ElementAccess>, Vec<crate::AccessRange>),
+        > = std::collections::BTreeMap::new();
+        for writer in &report.history.plan.writers {
+            if !matches!(
+                writer.kind,
+                lampas_frame::history::WriterKind::Draw
+                    | lampas_frame::history::WriterKind::Dispatch
+            ) || writer.attachment.is_some()
+            {
+                continue;
+            }
+            let event_id = writer.event;
+            if let std::collections::btree_map::Entry::Vacant(slot) = traces.entry(event_id) {
+                slot.insert(super::access::probe_event(capture, frame, event_id)?);
+            }
+            let Some(frame_event) = model.events.get(writer.index) else {
+                continue;
+            };
+            let mapped = super::access::map_event_access(capture, frame_event, &traces[&event_id]);
+            let write_bits = frame_event
+                .edges
+                .iter()
+                .filter(|edge| edge.resource == image && edge.access.writes())
+                .map(|edge| edge.detail.stage & super::access::SHADER_STAGE_MASK)
+                .fold(0u64, |left, right| left | right);
+            let covered =
+                mapped.stage_bits != 0 && write_bits != 0 && write_bits & !mapped.stage_bits == 0;
+            let mapped_access = mapped.resources.get(&image);
+            let writes = mapped_access.is_some_and(|entry| entry.access.is_write());
+            if covered && !writes {
+                removed.insert(event_id);
+            }
+            if let Some(entry) = mapped_access {
+                details.insert(event_id, (entry.elements.clone(), entry.ranges.clone()));
+            }
+        }
+        if !removed.is_empty() {
+            history
+                .writers
+                .retain(|writer| !removed.contains(&writer.event));
+            history
+                .entries
+                .retain(|entry| !removed.contains(&entry.writer.event));
+            history.first_change = history.entries.iter().position(|entry| entry.changed);
+        }
+        for writer in &mut history.writers {
+            if let Some((elements, ranges)) = details.get(&writer.event) {
+                writer.elements = elements.clone();
+                writer.ranges = ranges.clone();
+            }
+        }
+        for entry in &mut history.entries {
+            if let Some((elements, ranges)) = details.get(&entry.writer.event) {
+                entry.writer.elements = elements.clone();
+                entry.writer.ranges = ranges.clone();
+            }
+        }
+    }
     let value = if json {
         crate::serde_support::pretty_json(&history)?
     } else {
@@ -295,6 +371,8 @@ mod tests {
                 event: 3,
                 kind: "draw",
                 command: "draw".to_owned(),
+                elements: Vec::new(),
+                ranges: Vec::new(),
             }],
             initial: None,
             end: None,
@@ -303,6 +381,8 @@ mod tests {
                     event: 3,
                     kind: "draw",
                     command: "draw".to_owned(),
+                    elements: Vec::new(),
+                    ranges: Vec::new(),
                 },
                 carries_value: true,
                 outcome: HistoryOutcome::Wrote,

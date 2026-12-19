@@ -1,5 +1,6 @@
 pub mod abort;
 pub mod access;
+pub mod access_trace;
 pub mod bda;
 pub mod binding;
 pub mod counts;

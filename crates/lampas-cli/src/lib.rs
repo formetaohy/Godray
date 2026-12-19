@@ -70,6 +70,8 @@ pub enum Error {
         command: &'static str,
         api: &'static str,
     },
+    #[error("dynamic shader access tracing is only supported for Vulkan captures, not {api}")]
+    DynamicAccessUnsupported { api: &'static str },
     #[error("no program to launch; use -- <program> [args...]")]
     MissingProgram,
     #[error("{0}")]
@@ -682,6 +684,11 @@ enum Command {
         capture: PathBuf,
         #[arg(help = "Resource id from the resources listing")]
         resource: u32,
+        #[arg(
+            long,
+            help = "Trace actual shader binding array elements and device address ranges by replaying with instrumented shaders"
+        )]
+        dynamic: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -709,6 +716,11 @@ enum Command {
             help = "Maximum dependency hops to follow in each direction"
         )]
         depth: u32,
+        #[arg(
+            long,
+            help = "Trace actual shader binding array elements and device address ranges by replaying with instrumented shaders"
+        )]
+        dynamic: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -979,6 +991,11 @@ enum Command {
             help = "Stop after this many candidate writers"
         )]
         events: usize,
+        #[arg(
+            long,
+            help = "Drop candidate shader writers whose instrumented execution does not access this image"
+        )]
+        dynamic: bool,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
         #[arg(long, help = "Emit machine readable json")]
@@ -1137,6 +1154,11 @@ enum Command {
         event: u32,
         #[arg(long, value_enum, help = "Only show constants for this shader stage")]
         stage: Option<ShaderTraceArg>,
+        #[arg(
+            long,
+            help = "Trace actual shader binding array elements by replaying with instrumented shaders"
+        )]
+        dynamic: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
         #[command(flatten)]

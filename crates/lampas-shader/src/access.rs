@@ -38,7 +38,7 @@ pub struct AccessSet {
     pub complete: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BindingAccess {
     pub read: bool,
     pub write: bool,
@@ -394,7 +394,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     })
 }
 
-fn classify_variable(
+pub(crate) fn classify_variable(
     types: &TypeIndex,
     decorations: &DecorationIndex,
     storage: StorageClass,
@@ -428,7 +428,7 @@ fn classify_variable(
     }
 }
 
-fn peel_array(types: &TypeIndex, mut ty: u32) -> Option<u32> {
+pub(crate) fn peel_array(types: &TypeIndex, mut ty: u32) -> Option<u32> {
     for _ in 0..16 {
         match types.node(ty)? {
             TypeNode::Array { element, .. } => ty = *element,

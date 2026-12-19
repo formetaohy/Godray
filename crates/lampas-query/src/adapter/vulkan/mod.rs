@@ -1,4 +1,5 @@
 pub mod acceleration;
+pub mod access;
 pub mod constants;
 pub mod fault;
 pub mod geometry;
@@ -10,17 +11,21 @@ pub mod timing;
 pub mod view;
 
 pub use acceleration::{acceleration_json, acceleration_text};
-pub use constants::{constants_report, constants_text};
+pub use constants::{
+    constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
+};
 pub use fault::{fault_text, fault_view};
 pub use geometry::{geometry_json, geometry_text};
 pub use history::{history_json, history_text};
-pub use model::query_frame;
+pub use model::{query_frame, query_frame_with_access};
 pub use reflection::reflection_text as vulkan_reflection_text;
 pub use reflection::words_of_object as shader_object_words;
 pub use report::{
     draw_report, draw_text, instrumentation, instrumentation_text, instrumentation_view,
     pipelines_info, pipelines_text, shader_instrumentation_text, submissions_info,
-    submissions_text, usage_text,
+    submissions_text, usage_dynamic, usage_text, usage_text_dynamic,
 };
 pub use timing::timing_text;
 pub use view::{events_view, frame_view, frames_view, passes_view};
+
+pub use access::{probe_event, probe_frame};

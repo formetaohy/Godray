@@ -195,6 +195,7 @@ fn constants_text_decodes_layout_values_and_preserves_issues() {
     let constants = Constants {
         frame: 2,
         event: 9,
+        elements: Vec::new(),
         bindings: vec![
             ConstantBinding {
                 stage: "vertex".to_owned(),

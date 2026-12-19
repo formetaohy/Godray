@@ -112,10 +112,21 @@ impl Serialize for ConstantBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConstantElementAccess {
+    pub stage: String,
+    pub set: u32,
+    pub binding: u32,
+    pub element: u32,
+    pub access: crate::BindingAccess,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Constants {
     pub frame: u32,
     pub event: u32,
     pub bindings: Vec<ConstantBinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<ConstantElementAccess>,
 }
 
 pub fn constants_text(constants: &Constants) -> String {
@@ -196,6 +207,17 @@ pub fn constants_text(constants: &Constants) -> String {
             }
             out.push('\n');
         }
+    }
+    for element in &constants.elements {
+        let _ = writeln!(
+            out,
+            "element stage={} set={} binding={} element={} access={}",
+            quote(&element.stage),
+            element.set,
+            element.binding,
+            element.element,
+            element.access.name()
+        );
     }
     out
 }

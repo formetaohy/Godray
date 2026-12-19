@@ -81,7 +81,7 @@ fn flow_edge_text(out: &mut String, edge: &FlowEdge) {
     } else {
         quote(&edge.name)
     };
-    let _ = writeln!(
+    let _ = write!(
         out,
         "edge from={} to={} depth={} resource={} kind={} name={} access={}",
         edge.from,
@@ -92,6 +92,32 @@ fn flow_edge_text(out: &mut String, edge: &FlowEdge) {
         name,
         edge.access.name()
     );
+    if !edge.elements.is_empty() {
+        let items: Vec<String> = edge
+            .elements
+            .iter()
+            .map(|element| {
+                format!(
+                    "{}:{}:{}:{}={}",
+                    element.stage,
+                    element.set,
+                    element.binding,
+                    element.element,
+                    element.access.name()
+                )
+            })
+            .collect();
+        let _ = write!(out, " elements={}", items.join(","));
+    }
+    if !edge.ranges.is_empty() {
+        let items: Vec<String> = edge
+            .ranges
+            .iter()
+            .map(|range| format!("{}+{}:{}", range.offset, range.size, range.access.name()))
+            .collect();
+        let _ = write!(out, " ranges={}", items.join(","));
+    }
+    out.push('\n');
 }
 
 pub fn flow_text(flow: &Flow) -> String {
@@ -127,7 +153,33 @@ pub fn usage_text(usage: &Usage) -> String {
     );
     out.push_str("event access command\n");
     for row in &usage.rows {
-        let _ = writeln!(out, "{} {} {}", row.event, row.access.name(), row.command);
+        let _ = write!(out, "{} {} {}", row.event, row.access.name(), row.command);
+        if !row.elements.is_empty() {
+            let items: Vec<String> = row
+                .elements
+                .iter()
+                .map(|element| {
+                    format!(
+                        "{}:{}:{}:{}={}",
+                        element.stage,
+                        element.set,
+                        element.binding,
+                        element.element,
+                        element.access.name()
+                    )
+                })
+                .collect();
+            let _ = write!(out, " elements={}", items.join(","));
+        }
+        if !row.ranges.is_empty() {
+            let items: Vec<String> = row
+                .ranges
+                .iter()
+                .map(|range| format!("{}+{}:{}", range.offset, range.size, range.access.name()))
+                .collect();
+            let _ = write!(out, " ranges={}", items.join(","));
+        }
+        out.push('\n');
     }
     if usage.rows.is_empty() {
         out.push_str("uses 0\n");
@@ -681,12 +733,40 @@ pub(crate) fn history_text(history: &History) -> String {
         out.push_str(&format!("initial {}\n", pixel_text(None, aspect)));
     }
     for entry in &history.entries {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "event {} {} {}",
             entry.writer.event,
             entry.writer.kind,
             quote(&entry.writer.command)
-        ));
+        );
+        if !entry.writer.elements.is_empty() {
+            let items: Vec<String> = entry
+                .writer
+                .elements
+                .iter()
+                .map(|element| {
+                    format!(
+                        "{}:{}:{}:{}={}",
+                        element.stage,
+                        element.set,
+                        element.binding,
+                        element.element,
+                        element.access.name()
+                    )
+                })
+                .collect();
+            let _ = write!(out, " elements={}", items.join(","));
+        }
+        if !entry.writer.ranges.is_empty() {
+            let items: Vec<String> = entry
+                .writer
+                .ranges
+                .iter()
+                .map(|range| format!("{}+{}:{}", range.offset, range.size, range.access.name()))
+                .collect();
+            let _ = write!(out, " ranges={}", items.join(","));
+        }
         if entry.carries_value {
             if !entry.probed {
                 out.push_str(&format!(

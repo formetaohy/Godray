@@ -443,6 +443,7 @@ pub(crate) fn dispatch(
                     *layer,
                     *events,
                     *validate,
+                    false,
                 )?
             } else {
                 lampas_query::adapter::vulkan::history_text(
@@ -457,6 +458,7 @@ pub(crate) fn dispatch(
                     *layer,
                     *events,
                     *validate,
+                    false,
                 )?
             };
             Ok(Some(if *json {

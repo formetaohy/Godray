@@ -359,6 +359,7 @@ impl Plan {
                 layer,
                 events,
                 validate,
+                dynamic,
                 json,
                 ..
             } => {
@@ -376,6 +377,7 @@ impl Plan {
                 builder.arg(layer.to_string());
                 builder.arg("--events");
                 builder.arg(events.to_string());
+                builder.flag(*dynamic, "--dynamic");
                 builder.flag(*validate, "--validate");
                 builder.flag(*json, "--json");
             }
@@ -461,7 +463,11 @@ impl Plan {
                 builder.flag(*json, "--json");
             }
             crate::Command::Constants {
-                event, stage, json, ..
+                event,
+                stage,
+                dynamic,
+                json,
+                ..
             } => {
                 builder.arg("constants");
                 builder.arg(capture_remote);
@@ -471,6 +477,7 @@ impl Plan {
                     builder.arg("--stage");
                     builder.arg(shader_trace_arg_name(*stage));
                 }
+                builder.flag(*dynamic, "--dynamic");
                 builder.flag(*json, "--json");
             }
             crate::Command::Content {

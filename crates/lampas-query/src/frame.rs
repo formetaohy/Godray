@@ -6,7 +6,7 @@ use serde::{Serialize, Serializer};
 
 use crate::history::QueryError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
     Read,
     Write,
@@ -188,12 +188,40 @@ impl DrawParameters {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct AccessRange {
+    pub offset: u64,
+    pub size: u64,
+    pub access: Access,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ElementAccess {
+    pub stage: &'static str,
+    pub set: u32,
+    pub binding: u32,
+    pub element: u32,
+    pub access: BindingAccess,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ResourceDynamicAccess {
+    #[serde(serialize_with = "crate::serde_support::object_id")]
+    pub resource: ObjectId,
+    pub access: Access,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<ElementAccess>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<AccessRange>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Event {
     pub id: u32,
     pub kind: EventKind,
     pub label: String,
     pub accesses: Vec<ResourceAccess>,
+    pub dynamic: Vec<ResourceDynamicAccess>,
     pub draw: Option<DrawParameters>,
     pub pipeline: Option<ObjectId>,
     pub depth: Option<u32>,
@@ -208,12 +236,17 @@ impl Event {
             kind,
             label,
             accesses: Vec::new(),
+            dynamic: Vec::new(),
             draw: None,
             pipeline: None,
             depth: None,
             queue: None,
             submission: None,
         }
+    }
+
+    pub fn dynamic_access(&self, resource: ObjectId) -> Option<&ResourceDynamicAccess> {
+        self.dynamic.iter().find(|entry| entry.resource == resource)
     }
 
     pub fn with_accesses(mut self, accesses: Vec<ResourceAccess>) -> Self {
@@ -317,6 +350,10 @@ pub struct UsageRow {
     pub kind: &'static str,
     pub access: Access,
     pub command: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<ElementAccess>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<AccessRange>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -337,11 +374,18 @@ pub fn usage(frame: &Frame, resource: ObjectId) -> Result<Usage, QueryError> {
             if access.resource != resource {
                 continue;
             }
+            let dynamic = event.dynamic_access(resource);
             rows.push(UsageRow {
                 event: event.id,
                 kind: event.kind.name(),
                 access: access.access,
                 command: event.label.clone(),
+                elements: dynamic
+                    .map(|entry| entry.elements.clone())
+                    .unwrap_or_default(),
+                ranges: dynamic
+                    .map(|entry| entry.ranges.clone())
+                    .unwrap_or_default(),
             });
         }
     }
@@ -497,7 +541,7 @@ pub struct BindingReport {
     pub access: Option<BindingAccess>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BindingAccess {
     Unused,
     Read,

@@ -99,6 +99,54 @@ fn draw_parameters(call: &DrawCall) -> Option<DrawParameters> {
     }
 }
 
+pub fn query_frame_with_access(
+    capture: &Capture,
+    frame: &Frame,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> QueryFrame {
+    let mut result = query_frame(capture, frame);
+    let frame_events: BTreeMap<u32, &lampas_frame::Event> = frame
+        .events
+        .iter()
+        .map(|event| (event.id.raw(), event))
+        .collect();
+    for event in &mut result.events {
+        let Some(dynamic) = traces.get(&event.id) else {
+            continue;
+        };
+        let Some(frame_event) = frame_events.get(&event.id).copied() else {
+            continue;
+        };
+        let mapped = super::access::map_event_access(capture, frame_event, dynamic);
+        if mapped.stage_bits == 0 {
+            continue;
+        }
+        let mut accesses = Vec::new();
+        for edge in &frame_event.edges {
+            let shader_bits = edge.detail.stage & super::access::SHADER_STAGE_MASK;
+            let fixed_bits = edge.detail.stage & !super::access::SHADER_STAGE_MASK;
+            if fixed_bits == 0 && shader_bits != 0 && shader_bits & !mapped.stage_bits == 0 {
+                continue;
+            }
+            push_access(&mut accesses, edge.resource, access(edge.access));
+        }
+        for (resource, detail) in mapped.resources {
+            push_access(&mut accesses, resource, detail.access);
+            event.dynamic.push(detail);
+        }
+        for point in &frame_event.syncs {
+            if !accesses
+                .iter()
+                .any(|candidate| candidate.resource == point.resource)
+            {
+                push_access(&mut accesses, point.resource, Access::State);
+            }
+        }
+        event.accesses = accesses;
+    }
+    result
+}
+
 pub fn query_frame(capture: &Capture, frame: &Frame) -> QueryFrame {
     let mut result = QueryFrame {
         frame: frame.frame,

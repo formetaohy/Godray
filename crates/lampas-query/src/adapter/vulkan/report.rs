@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use lampas_core::ObjectId;
@@ -931,6 +933,167 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
         ));
     }
     Some(out)
+}
+
+fn access_letter(access: crate::Access) -> &'static str {
+    match access {
+        crate::Access::Read => "R",
+        crate::Access::Write => "W",
+        crate::Access::ReadWrite => "RW",
+        crate::Access::State => "S",
+    }
+}
+
+fn dynamic_span(ranges: &[crate::AccessRange]) -> String {
+    match ranges {
+        [] => "*".to_owned(),
+        [range] => format!("{}+{}", range.offset, range.size),
+        ranges => ranges
+            .iter()
+            .map(|range| format!("{}+{}", range.offset, range.size))
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+fn write_dynamic_suffix(
+    out: &mut String,
+    elements: &[crate::ElementAccess],
+    ranges: &[crate::AccessRange],
+) {
+    if !elements.is_empty() {
+        let items: Vec<String> = elements
+            .iter()
+            .map(|element| {
+                format!(
+                    "{}:{}:{}:{}={}",
+                    element.stage,
+                    element.set,
+                    element.binding,
+                    element.element,
+                    element.access.name()
+                )
+            })
+            .collect();
+        let _ = write!(out, " elements={}", items.join(","));
+    }
+    if !ranges.is_empty() {
+        let items: Vec<String> = ranges
+            .iter()
+            .map(|range| format!("{}+{}:{}", range.offset, range.size, range.access.name()))
+            .collect();
+        let _ = write!(out, " ranges={}", items.join(","));
+    }
+}
+
+pub fn usage_text_dynamic(
+    capture: &Capture,
+    path: &Path,
+    frame: &Frame,
+    resource: ObjectId,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> Result<String, Error> {
+    if capture.objects.get(resource).is_none() {
+        return Err(Error::MissingResource {
+            path: path.to_path_buf(),
+            resource: resource.raw(),
+        });
+    }
+    Ok(usage_dynamic(capture, frame, resource, traces))
+}
+
+pub fn usage_dynamic(
+    capture: &Capture,
+    frame: &Frame,
+    resource: lampas_core::ObjectId,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> String {
+    let mut out = format!(
+        "resource {} {} {}\n",
+        resource.raw(),
+        match capture.objects.get(resource) {
+            Some(entry) => entry.object.kind().name().replace(' ', "_"),
+            None => "-".to_owned(),
+        },
+        capture
+            .objects
+            .name_of(resource)
+            .map(quote)
+            .unwrap_or_else(|| "-".to_owned())
+    );
+    out.push_str("event kind access span layout label\n");
+    let mut rows = 0usize;
+    for event in &frame.events {
+        let mapped = traces
+            .get(&event.id.raw())
+            .map(|dynamic| super::access::map_event_access(capture, event, dynamic));
+        for edge in &event.edges {
+            if edge.resource != resource {
+                continue;
+            }
+            let shader_bits = edge.detail.stage & super::access::SHADER_STAGE_MASK;
+            let fixed_bits = edge.detail.stage & !super::access::SHADER_STAGE_MASK;
+            let replaced = mapped.as_ref().is_some_and(|mapped| {
+                mapped.stage_bits != 0
+                    && fixed_bits == 0
+                    && shader_bits != 0
+                    && shader_bits & !mapped.stage_bits == 0
+            });
+            if replaced {
+                continue;
+            }
+            out.push_str(&format!(
+                "{} {} {} {} {} {}\n",
+                event.id.raw(),
+                event.kind.name(),
+                access(edge.access),
+                span(edge.span),
+                layout(None, None),
+                quote(&event.label)
+            ));
+            rows += 1;
+        }
+        if let Some(detail) = mapped
+            .as_ref()
+            .and_then(|mapped| mapped.resources.get(&resource))
+        {
+            let _ = write!(
+                out,
+                "{} {} {} {} {} {}",
+                event.id.raw(),
+                event.kind.name(),
+                access_letter(detail.access),
+                dynamic_span(&detail.ranges),
+                layout(None, None),
+                quote(&event.label)
+            );
+            write_dynamic_suffix(&mut out, &detail.elements, &detail.ranges);
+            out.push('\n');
+            rows += 1;
+        }
+        for point in &event.syncs {
+            if point.resource != resource {
+                continue;
+            }
+            let (previous, next) = match point.transition {
+                Some(transition) => (Some(transition.previous), Some(transition.next)),
+                None => (None, None),
+            };
+            out.push_str(&format!(
+                "{} {} S {} {} {}\n",
+                event.id.raw(),
+                event.kind.name(),
+                span(point.span),
+                layout(previous, next),
+                quote(&event.label)
+            ));
+            rows += 1;
+        }
+    }
+    if rows == 0 {
+        out.push_str("uses 0\n");
+    }
+    out
 }
 
 pub fn usage(capture: &Capture, frame: &Frame, resource: lampas_core::ObjectId) -> String {

@@ -1177,6 +1177,10 @@ impl EditModule {
         id
     }
 
+    pub fn reserve_ids(&mut self, next: Word) {
+        self.next = self.next.max(next);
+    }
+
     pub fn intern(
         &mut self,
         opcode: Op,

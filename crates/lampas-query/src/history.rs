@@ -22,6 +22,10 @@ pub struct HistoryWriter {
     pub event: u32,
     pub kind: &'static str,
     pub command: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<crate::ElementAccess>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<crate::AccessRange>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +295,8 @@ pub fn history(
                 event: event.id,
                 kind: event.kind.name(),
                 command: event.label.clone(),
+                elements: Vec::new(),
+                ranges: Vec::new(),
             });
         }
     }

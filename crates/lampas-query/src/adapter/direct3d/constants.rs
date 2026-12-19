@@ -402,6 +402,7 @@ pub fn constants_report(
             frame,
             event,
             bindings: Vec::new(),
+            elements: Vec::new(),
         });
     };
     let Some(pipeline) = capture.pipelines.get(&pipeline_id) else {
@@ -688,6 +689,7 @@ pub fn constants_report(
         frame,
         event,
         bindings,
+        elements: Vec::new(),
     })
 }
 
@@ -1113,6 +1115,7 @@ fn work_graph_constants_report(
         frame,
         event,
         bindings,
+        elements: Vec::new(),
     })
 }
 
@@ -1228,6 +1231,7 @@ fn state_object_constants_report(
             frame,
             event,
             bindings,
+            elements: Vec::new(),
         });
     }
     let mut bindings = Vec::new();
@@ -1426,5 +1430,6 @@ fn state_object_constants_report(
         frame,
         event,
         bindings,
+        elements: Vec::new(),
     })
 }

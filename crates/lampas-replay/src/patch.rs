@@ -838,6 +838,25 @@ impl Patcher {
         &self.spans
     }
 
+    pub fn replay_buffers(&self) -> Vec<(ObjectId, u64, u64)> {
+        let mut buffers = Vec::new();
+        for (&buffer, &replay) in &self.addresses.replay {
+            let size = self
+                .addresses
+                .captured
+                .values()
+                .flatten()
+                .filter(|range| range.buffer == buffer)
+                .map(|range| range.end.saturating_sub(range.base))
+                .max()
+                .unwrap_or(0);
+            if size != 0 {
+                buffers.push((buffer, replay, size));
+            }
+        }
+        buffers
+    }
+
     pub fn restore_captured(&self, buffer: ObjectId, offset: u64, data: &mut [u8]) {
         let Some(entries) = self.positions.get(&buffer) else {
             return;

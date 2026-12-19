@@ -102,6 +102,18 @@ pub enum Error {
     MessageFormat(String),
     #[error("shader message instrumentation cannot handle {0}")]
     MessageUnsupported(String),
+    #[error("shader access trace capacity {capacity} is outside 1..={max}")]
+    AccessTraceCapacity { capacity: u32, max: u32 },
+    #[error(
+        "shader access trace buffer holds {bytes} bytes, but capacity {capacity} needs {needed}"
+    )]
+    AccessTraceBuffer {
+        bytes: usize,
+        capacity: u32,
+        needed: usize,
+    },
+    #[error("shader access trace record slot {slot} has unsupported kind {kind}")]
+    AccessTraceRecord { slot: u32, kind: u32 },
     #[error("shader input variable %{variable} has no typed pointer pointee")]
     TraceInput { variable: u32 },
     #[error("dxbc bytecode is malformed: {0}")]

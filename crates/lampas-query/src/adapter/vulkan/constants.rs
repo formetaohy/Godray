@@ -12,11 +12,11 @@ use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
 use super::reflection::{entry_bindings, module_access, module_reflection};
 
-struct ActiveStage {
-    flags: u32,
-    stage: ShaderStage,
-    entry_point: String,
-    module: ObjectId,
+pub(super) struct ActiveStage {
+    pub(super) flags: u32,
+    pub(super) stage: ShaderStage,
+    pub(super) entry_point: String,
+    pub(super) module: ObjectId,
 }
 
 fn collect_graphics_stages(
@@ -73,7 +73,7 @@ fn push_stage(stage: &PipelineStage, out: &mut Vec<ActiveStage>) {
     });
 }
 
-fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage> {
+pub(super) fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage> {
     let mut stages = Vec::new();
     let Some(state) = event.state.as_ref() else {
         return stages;
@@ -221,7 +221,35 @@ pub fn constants_text(
     event_id: u32,
     stage_filter: Option<ShaderStage>,
 ) -> Result<String, Error> {
-    let constants = constants_report(capture, path, model, frame_index, event_id, stage_filter)?;
+    constants_text_with_dynamic(
+        capture,
+        path,
+        model,
+        frame_index,
+        event_id,
+        stage_filter,
+        None,
+    )
+}
+
+pub fn constants_text_with_dynamic(
+    capture: &mut Capture,
+    path: &Path,
+    model: &Frame,
+    frame_index: u32,
+    event_id: u32,
+    stage_filter: Option<ShaderStage>,
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
+) -> Result<String, Error> {
+    let constants = constants_report_with_dynamic(
+        capture,
+        path,
+        model,
+        frame_index,
+        event_id,
+        stage_filter,
+        dynamic,
+    )?;
     Ok(crate::constants::constants_text(&constants))
 }
 
@@ -232,6 +260,26 @@ pub fn constants_report(
     frame_index: u32,
     event_id: u32,
     stage_filter: Option<ShaderStage>,
+) -> Result<Constants, Error> {
+    constants_report_with_dynamic(
+        capture,
+        path,
+        model,
+        frame_index,
+        event_id,
+        stage_filter,
+        None,
+    )
+}
+
+pub fn constants_report_with_dynamic(
+    capture: &mut Capture,
+    path: &Path,
+    model: &Frame,
+    frame_index: u32,
+    event_id: u32,
+    stage_filter: Option<ShaderStage>,
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
 ) -> Result<Constants, Error> {
     let event = model
         .events
@@ -249,7 +297,9 @@ pub fn constants_report(
     }
     let descriptors = event.descriptors(capture);
     let stages = active_stages(capture, event);
+    let validated = dynamic.map(|access| super::access::validated_stages(capture, event, access));
     let mut bindings = Vec::new();
+    let mut constant_rows = Vec::new();
     let mut stage_access = BTreeMap::new();
     let mut ranges: BTreeMap<(ObjectId, u64, u64), Option<Vec<u8>>> = BTreeMap::new();
     let host_writes = capture
@@ -296,6 +346,7 @@ pub fn constants_report(
                 .filter(|descriptor| descriptor_matches(descriptor, binding))
                 .collect();
             if matched.is_empty() {
+                constant_rows.push((bindings.len(), stage.stage, 0));
                 bindings.push(ConstantBinding {
                     stage: stage.stage.name().to_owned(),
                     kind: ConstantKind::ConstantBuffer,
@@ -322,6 +373,7 @@ pub fn constants_report(
                     _ => format!("{}[{}]", binding.name, descriptor.array_index),
                 };
                 let Some(resource) = descriptor.resource else {
+                    constant_rows.push((bindings.len(), stage.stage, descriptor.array_index));
                     bindings.push(ConstantBinding {
                         stage: stage.stage.name().to_owned(),
                         kind: ConstantKind::ConstantBuffer,
@@ -360,6 +412,7 @@ pub fn constants_report(
                         }
                     }
                 }
+                constant_rows.push((bindings.len(), stage.stage, descriptor.array_index));
                 bindings.push(ConstantBinding {
                     stage: stage.stage.name().to_owned(),
                     kind: ConstantKind::ConstantBuffer,
@@ -443,6 +496,42 @@ pub fn constants_report(
         &stage_access,
         lampas_shader::access::BindingClass::ConstantBuffer,
     );
+    let mut elements = Vec::new();
+    if let Some(validated) = validated.as_ref() {
+        for (row, stage, element) in &constant_rows {
+            let Some(stage_access) = validated.iter().find(|entry| entry.stage == *stage) else {
+                continue;
+            };
+            let binding = &mut bindings[*row];
+            let (Some(set), Some(slot)) = (binding.set, binding.binding) else {
+                continue;
+            };
+            let role = stage_access.bindings.iter().find(|entry| {
+                entry.binding.class == lampas_shader::access::BindingClass::ConstantBuffer
+                    && entry.binding.space == set
+                    && entry.binding.binding == slot
+                    && entry.element == *element
+            });
+            binding.access = Some(
+                role.map(|entry| crate::BindingAccess::from_shader(entry.access))
+                    .unwrap_or(crate::BindingAccess::Unused),
+            );
+        }
+        for stage_access in validated {
+            for entry in &stage_access.bindings {
+                if entry.binding.class != lampas_shader::access::BindingClass::ConstantBuffer {
+                    continue;
+                }
+                elements.push(crate::constants::ConstantElementAccess {
+                    stage: stage_access.stage.name().to_owned(),
+                    set: entry.binding.space,
+                    binding: entry.binding.binding,
+                    element: entry.element,
+                    access: crate::BindingAccess::from_shader(entry.access),
+                });
+            }
+        }
+    }
     let needed: BTreeSet<(ObjectId, u64, u64)> = ranges.keys().copied().collect();
     capture.attach_content(path, |frame_id, resource, stage| {
         frame_id == frame_index
@@ -520,6 +609,7 @@ pub fn constants_report(
         frame: frame_index,
         event: event_id,
         bindings,
+        elements,
     })
 }
 

@@ -388,5 +388,6 @@ pub fn constants_report(
         frame,
         event,
         bindings,
+        elements: Vec::new(),
     })
 }
