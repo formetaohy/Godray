@@ -4228,7 +4228,8 @@ impl Scene {
             lampas_model::vulkan::QueryKind::TransformFeedback => {
                 vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT
             }
-            lampas_model::vulkan::QueryKind::Other => {
+            lampas_model::vulkan::QueryKind::Other
+            | lampas_model::vulkan::QueryKind::AccelerationStructureProperties => {
                 vk::QueryType::from_raw(pool.query_type as i32)
             }
             lampas_model::vulkan::QueryKind::VideoEncodeFeedback => {

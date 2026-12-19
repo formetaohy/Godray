@@ -32,7 +32,6 @@ const STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR: i32 
 const STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_2_KHR: i32 = 1_000_318_015;
 const ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR: i32 = 1_000_623_000;
 const GEOMETRY_TYPE_MICROMAP_KHR: i32 = 1_000_623_000;
-const QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR: i32 = 1_000_386_001;
 const EXTENSION_KHR_OPACITY_MICROMAP: &std::ffi::CStr = c"VK_KHR_opacity_micromap";
 const EXTENSION_KHR_DEVICE_ADDRESS_COMMANDS: &std::ffi::CStr = c"VK_KHR_device_address_commands";
 const EXTENSION_KHR_RAY_TRACING_MAINTENANCE_1: &std::ffi::CStr = c"VK_KHR_ray_tracing_maintenance1";
@@ -436,9 +435,18 @@ struct Resources {
     micromap: vk::AccelerationStructureKHR,
     micromap_buffer: vk::Buffer,
     micromap_memory: vk::DeviceMemory,
-    clone: vk::AccelerationStructureKHR,
-    clone_buffer: vk::Buffer,
-    clone_memory: vk::DeviceMemory,
+    compact: vk::AccelerationStructureKHR,
+    compact_buffer: vk::Buffer,
+    compact_memory: vk::DeviceMemory,
+    restored_blas: vk::AccelerationStructureKHR,
+    restored_blas_buffer: vk::Buffer,
+    restored_blas_memory: vk::DeviceMemory,
+    serialized_buffer: vk::Buffer,
+    serialized_memory: vk::DeviceMemory,
+    serialized_address: vk::DeviceAddress,
+    serialized_output_buffer: vk::Buffer,
+    serialized_output_memory: vk::DeviceMemory,
+    serialized_output_address: vk::DeviceAddress,
     query_pool: vk::QueryPool,
     micromap_data_buffer: vk::Buffer,
     micromap_data_memory: vk::DeviceMemory,
@@ -541,8 +549,6 @@ fn create_resources(
     let micromap_size = sizes.acceleration_structure_size.max(1);
     let (micromap, micromap_buffer, micromap_memory) =
         create_opacity_micromap(instance, physical, device, create2, micromap_size)?;
-    let (clone, clone_buffer, clone_memory) =
-        create_opacity_micromap(instance, physical, device, create2, micromap_size)?;
     let scratch_alignment = u64::from(
         found
             .acceleration_properties
@@ -562,9 +568,7 @@ fn create_resources(
     let query_pool = unsafe {
         device.create_query_pool(
             &vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::from_raw(
-                    QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR,
-                ))
+                .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
                 .query_count(1),
             None,
         )
@@ -601,7 +605,7 @@ fn create_resources(
         index_buffer: omm_index_address,
         index_stride: 4,
         base_triangle: 0,
-        micromap: clone,
+        micromap,
     };
     let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
         .vertex_format(vk::Format::R32G32B32_SFLOAT)
@@ -645,6 +649,41 @@ fn create_resources(
         .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
     let blas = unsafe { acceleration.create_acceleration_structure(&blas_create, None) }
         .map_err(|error| format!("create BLAS: {error}"))?;
+    let (restored_blas_buffer, restored_blas_memory, _) = create_address_buffer(
+        instance,
+        physical,
+        device,
+        blas_size,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let restored_blas_create = vk::AccelerationStructureCreateInfoKHR::default()
+        .buffer(restored_blas_buffer)
+        .offset(0)
+        .size(blas_size)
+        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+    let restored_blas =
+        unsafe { acceleration.create_acceleration_structure(&restored_blas_create, None) }
+            .map_err(|error| format!("create restored BLAS: {error}"))?;
+    let (serialized_buffer, serialized_memory, serialized_base) = create_address_buffer(
+        instance,
+        physical,
+        device,
+        blas_size.max(micromap_size) + 256,
+        ACCELERATION_STRUCTURE_STORAGE | vk::BufferUsageFlags::STORAGE_BUFFER,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let serialized_address = align_up(serialized_base, 256);
+    let (serialized_output_buffer, serialized_output_memory, serialized_output_base) =
+        create_address_buffer(
+            instance,
+            physical,
+            device,
+            blas_size.max(micromap_size) + 256,
+            ACCELERATION_STRUCTURE_STORAGE | vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+    let serialized_output_address = align_up(serialized_output_base, 256);
     let (blas_scratch_buffer, blas_scratch_memory, blas_scratch_base) = create_address_buffer(
         instance,
         physical,
@@ -658,9 +697,18 @@ fn create_resources(
         micromap,
         micromap_buffer,
         micromap_memory,
-        clone,
-        clone_buffer,
-        clone_memory,
+        compact: vk::AccelerationStructureKHR::null(),
+        compact_buffer: vk::Buffer::null(),
+        compact_memory: vk::DeviceMemory::null(),
+        restored_blas,
+        restored_blas_buffer,
+        restored_blas_memory,
+        serialized_buffer,
+        serialized_memory,
+        serialized_address,
+        serialized_output_buffer,
+        serialized_output_memory,
+        serialized_output_address,
         query_pool,
         micromap_data_buffer,
         micromap_data_memory,
@@ -686,7 +734,26 @@ fn create_resources(
     })
 }
 
-fn record_builds(
+fn record_acceleration_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) {
+    let barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access);
+    let dependency = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+    unsafe {
+        device.cmd_pipeline_barrier2(command, &dependency);
+    }
+}
+
+fn record_micromap_build(
     device: &ash::Device,
     acceleration: &ash::khr::acceleration_structure::Device,
     command: vk::CommandBuffer,
@@ -727,47 +794,23 @@ fn record_builds(
             ranges.as_ptr(),
         );
     }
-    let barrier = vk::MemoryBarrier2::default()
-        .src_stage_mask(PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD)
-        .src_access_mask(ACCESS_ACCELERATION_STRUCTURE_WRITE)
-        .dst_stage_mask(
-            PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD
-                | PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY,
-        )
-        .dst_access_mask(ACCESS_ACCELERATION_STRUCTURE_READ);
-    let dependency = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-    unsafe {
-        device.cmd_pipeline_barrier2(command, &dependency);
-    }
-    unsafe {
-        device.cmd_reset_query_pool(command, resources.query_pool, 0, 1);
-    }
-    unsafe {
-        acceleration.cmd_write_acceleration_structures_properties(
-            command,
-            &[resources.micromap],
-            vk::QueryType::from_raw(QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR),
-            resources.query_pool,
-            0,
-        );
-    }
-    let copy = vk::CopyAccelerationStructureInfoKHR::default()
-        .src(resources.micromap)
-        .dst(resources.clone)
-        .mode(vk::CopyAccelerationStructureModeKHR::CLONE);
-    unsafe {
-        acceleration.cmd_copy_acceleration_structure(command, &copy);
-    }
-    let barrier = vk::MemoryBarrier2::default()
-        .src_stage_mask(PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY)
-        .src_access_mask(ACCESS_ACCELERATION_STRUCTURE_WRITE)
-        .dst_stage_mask(PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD)
-        .dst_access_mask(ACCESS_ACCELERATION_STRUCTURE_READ);
-    let dependency = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
-    unsafe {
-        device.cmd_pipeline_barrier2(command, &dependency);
-    }
+    record_acceleration_barrier(
+        device,
+        command,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD,
+        ACCESS_ACCELERATION_STRUCTURE_WRITE,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD | PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY,
+        ACCESS_ACCELERATION_STRUCTURE_READ,
+    );
+}
 
+fn record_blas_build(
+    device: &ash::Device,
+    acceleration: &ash::khr::acceleration_structure::Device,
+    command: vk::CommandBuffer,
+    resources: &Resources,
+    micromap: vk::AccelerationStructureKHR,
+) {
     let omm_linkage = AccelerationStructureTrianglesOpacityMicromapKhr {
         s_type: STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR,
         p_next: std::ptr::null(),
@@ -775,7 +818,7 @@ fn record_builds(
         index_buffer: resources.omm_index_address,
         index_stride: 4,
         base_triangle: 0,
-        micromap: resources.clone,
+        micromap,
     };
     let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
         .vertex_format(vk::Format::R32G32B32_SFLOAT)
@@ -801,6 +844,99 @@ fn record_builds(
     let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(1);
     unsafe {
         acceleration.cmd_build_acceleration_structures(command, &[blas_info], &[&[range]]);
+    }
+    record_acceleration_barrier(
+        device,
+        command,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD,
+        ACCESS_ACCELERATION_STRUCTURE_WRITE,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD | PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY,
+        ACCESS_ACCELERATION_STRUCTURE_READ,
+    );
+}
+
+fn record_serialize_frame(
+    device: &ash::Device,
+    acceleration: &ash::khr::acceleration_structure::Device,
+    command: vk::CommandBuffer,
+    resources: &Resources,
+) {
+    record_micromap_build(device, acceleration, command, resources);
+    let copy = vk::CopyAccelerationStructureInfoKHR::default()
+        .src(resources.micromap)
+        .dst(resources.compact)
+        .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+    unsafe {
+        acceleration.cmd_copy_acceleration_structure(command, &copy);
+    }
+    record_acceleration_barrier(
+        device,
+        command,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY,
+        ACCESS_ACCELERATION_STRUCTURE_WRITE,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD,
+        ACCESS_ACCELERATION_STRUCTURE_READ,
+    );
+    record_blas_build(device, acceleration, command, resources, resources.compact);
+    let serialize = vk::CopyAccelerationStructureToMemoryInfoKHR::default()
+        .src(resources.blas)
+        .dst(vk::DeviceOrHostAddressKHR {
+            device_address: resources.serialized_address,
+        })
+        .mode(vk::CopyAccelerationStructureModeKHR::SERIALIZE);
+    unsafe {
+        acceleration.cmd_copy_acceleration_structure_to_memory(command, &serialize);
+    }
+}
+
+fn record_deserialize_frame(
+    device: &ash::Device,
+    acceleration: &ash::khr::acceleration_structure::Device,
+    command: vk::CommandBuffer,
+    resources: &Resources,
+) {
+    record_micromap_build(device, acceleration, command, resources);
+    let compact = vk::CopyAccelerationStructureInfoKHR::default()
+        .src(resources.micromap)
+        .dst(resources.compact)
+        .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+    unsafe {
+        acceleration.cmd_copy_acceleration_structure(command, &compact);
+    }
+    let deserialize = vk::CopyMemoryToAccelerationStructureInfoKHR::default()
+        .src(vk::DeviceOrHostAddressConstKHR {
+            device_address: resources.serialized_address,
+        })
+        .dst(resources.restored_blas)
+        .mode(vk::CopyAccelerationStructureModeKHR::DESERIALIZE);
+    unsafe {
+        acceleration.cmd_copy_memory_to_acceleration_structure(command, &deserialize);
+    }
+    record_acceleration_barrier(
+        device,
+        command,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY,
+        ACCESS_ACCELERATION_STRUCTURE_WRITE | vk::AccessFlags2::TRANSFER_READ,
+        PIPELINE_STAGE_ACCELERATION_STRUCTURE_COPY | PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD,
+        ACCESS_ACCELERATION_STRUCTURE_READ | vk::AccessFlags2::TRANSFER_WRITE,
+    );
+    record_blas_build(device, acceleration, command, resources, resources.compact);
+    let serialize = vk::CopyAccelerationStructureToMemoryInfoKHR::default()
+        .src(resources.blas)
+        .dst(vk::DeviceOrHostAddressKHR {
+            device_address: resources.serialized_output_address,
+        })
+        .mode(vk::CopyAccelerationStructureModeKHR::SERIALIZE);
+    unsafe {
+        acceleration.cmd_copy_acceleration_structure_to_memory(command, &serialize);
+        device.cmd_reset_query_pool(command, resources.query_pool, 0, 1);
+        acceleration.cmd_write_acceleration_structures_properties(
+            command,
+            &[resources.compact],
+            vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+            resources.query_pool,
+            0,
+        );
     }
 }
 
@@ -882,7 +1018,7 @@ fn run() -> Result<(), String> {
     .ok_or_else(|| "vkCreateAccelerationStructure2KHR unavailable".to_owned())?;
     let create2: FnCreateAccelerationStructure2Khr =
         unsafe { std::mem::transmute(create2_pointer) };
-    let resources = create_resources(
+    let mut resources = create_resources(
         &instance,
         found.physical,
         &device,
@@ -1024,10 +1160,65 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("acquire semaphore: {error}"))?;
     let rendered = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
         .map_err(|error| format!("render semaphore: {error}"))?;
+    unsafe {
+        device
+            .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+            .map_err(|error| format!("reset setup pool: {error}"))?;
+        device
+            .begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|error| format!("begin setup command buffer: {error}"))?;
+        record_micromap_build(&device, &acceleration_device, command, &resources);
+        device.cmd_reset_query_pool(command, resources.query_pool, 0, 1);
+        acceleration_device.cmd_write_acceleration_structures_properties(
+            command,
+            &[resources.micromap],
+            vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+            resources.query_pool,
+            0,
+        );
+        device
+            .end_command_buffer(command)
+            .map_err(|error| format!("end setup command buffer: {error}"))?;
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command));
+        device
+            .queue_submit(queue, &[submit], vk::Fence::null())
+            .map_err(|error| format!("submit setup: {error}"))?;
+        device
+            .queue_wait_idle(queue)
+            .map_err(|error| format!("wait setup: {error}"))?;
+        let mut compacted_size = [0u64];
+        let result = device.get_query_pool_results(
+            resources.query_pool,
+            0,
+            &mut compacted_size,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+        );
+        if result.is_err() || compacted_size[0] == 0 {
+            return Err(format!(
+                "compacted size query failed: {result:?}, size {}",
+                compacted_size[0]
+            ));
+        }
+        let (compact, compact_buffer, compact_memory) = create_opacity_micromap(
+            &instance,
+            found.physical,
+            &device,
+            create2,
+            compacted_size[0],
+        )?;
+        resources.compact = compact;
+        resources.compact_buffer = compact_buffer;
+        resources.compact_memory = compact_memory;
+    }
     let limit = std::env::var("LAMPAS_PROBE_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
     let mut frames = 0u32;
+    let mut first_frame = true;
     while KEEP_RUNNING.load(Ordering::SeqCst) {
         pump_messages();
         let (image_index, _) = unsafe {
@@ -1045,7 +1236,11 @@ fn run() -> Result<(), String> {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|error| format!("begin command buffer: {error}"))?;
-            record_builds(&device, &acceleration_device, command, &resources);
+            if first_frame {
+                record_serialize_frame(&device, &acceleration_device, command, &resources);
+            } else {
+                record_deserialize_frame(&device, &acceleration_device, command, &resources);
+            }
             let clear = vk::ClearValue {
                 color: vk::ClearColorValue {
                     float32: [0.25, 0.5, 0.75, 1.0],
@@ -1075,6 +1270,24 @@ fn run() -> Result<(), String> {
             device
                 .queue_submit(queue, &[submit], vk::Fence::null())
                 .map_err(|error| format!("queue submit: {error}"))?;
+            device
+                .queue_wait_idle(queue)
+                .map_err(|error| format!("queue idle: {error}"))?;
+            if !first_frame {
+                let mut compacted_size = [0u64];
+                let result = device.get_query_pool_results(
+                    resources.query_pool,
+                    0,
+                    &mut compacted_size,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                );
+                if result.is_err() || compacted_size[0] == 0 {
+                    return Err(format!(
+                        "frame compacted size query failed: {result:?}, size {}",
+                        compacted_size[0]
+                    ));
+                }
+            }
             let present = vk::PresentInfoKHR::default()
                 .wait_semaphores(&signal)
                 .swapchains(std::slice::from_ref(&swapchain))
@@ -1086,6 +1299,10 @@ fn run() -> Result<(), String> {
             device
                 .queue_wait_idle(queue)
                 .map_err(|error| format!("queue idle: {error}"))?;
+            if first_frame {
+                first_frame = false;
+                println!("probe ready");
+            }
         }
         frames += 1;
         if limit.is_some_and(|limit| frames >= limit) {
@@ -1095,13 +1312,20 @@ fn run() -> Result<(), String> {
     unsafe {
         device.device_wait_idle().ok();
         acceleration_device.destroy_acceleration_structure(resources.blas, None);
-        acceleration_device.destroy_acceleration_structure(resources.clone, None);
+        acceleration_device.destroy_acceleration_structure(resources.restored_blas, None);
+        acceleration_device.destroy_acceleration_structure(resources.compact, None);
         acceleration_device.destroy_acceleration_structure(resources.micromap, None);
         device.destroy_query_pool(resources.query_pool, None);
+        device.destroy_buffer(resources.serialized_buffer, None);
+        device.free_memory(resources.serialized_memory, None);
+        device.destroy_buffer(resources.serialized_output_buffer, None);
+        device.free_memory(resources.serialized_output_memory, None);
+        device.destroy_buffer(resources.restored_blas_buffer, None);
+        device.free_memory(resources.restored_blas_memory, None);
+        device.destroy_buffer(resources.compact_buffer, None);
+        device.free_memory(resources.compact_memory, None);
         device.destroy_buffer(resources.micromap_buffer, None);
         device.free_memory(resources.micromap_memory, None);
-        device.destroy_buffer(resources.clone_buffer, None);
-        device.free_memory(resources.clone_memory, None);
         device.destroy_buffer(resources.micromap_data_buffer, None);
         device.free_memory(resources.micromap_data_memory, None);
         device.destroy_buffer(resources.micromap_triangle_buffer, None);

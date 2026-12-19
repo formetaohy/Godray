@@ -4211,13 +4211,29 @@ pub unsafe extern "system" fn create_query_pool(
         return result;
     }
     let info = unsafe { &*create_info };
-    let kind = match info.query_type {
-        vk::QueryType::OCCLUSION => QueryKind::Occlusion,
-        vk::QueryType::PIPELINE_STATISTICS => QueryKind::PipelineStatistics,
-        vk::QueryType::TIMESTAMP => QueryKind::Timestamp,
-        vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT => QueryKind::TransformFeedback,
-        vk::QueryType::PERFORMANCE_QUERY_KHR => QueryKind::Performance,
-        vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR => QueryKind::VideoEncodeFeedback,
+    let kind = match info.query_type.as_raw() {
+        raw if raw == vk::QueryType::OCCLUSION.as_raw() => QueryKind::Occlusion,
+        raw if raw == vk::QueryType::PIPELINE_STATISTICS.as_raw() => QueryKind::PipelineStatistics,
+        raw if raw == vk::QueryType::TIMESTAMP.as_raw() => QueryKind::Timestamp,
+        raw if raw == vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT.as_raw() => {
+            QueryKind::TransformFeedback
+        }
+        raw if raw == vk::QueryType::PERFORMANCE_QUERY_KHR.as_raw() => QueryKind::Performance,
+        raw if raw == vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR.as_raw() => {
+            QueryKind::VideoEncodeFeedback
+        }
+        raw if raw == vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR.as_raw()
+            || raw == vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR.as_raw()
+            || raw == vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_NV.as_raw()
+            || raw
+                == vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR
+                    .as_raw()
+            || raw == vk::QueryType::ACCELERATION_STRUCTURE_SIZE_KHR.as_raw()
+            || raw == vk::QueryType::MICROMAP_SERIALIZATION_SIZE_EXT.as_raw()
+            || raw == vk::QueryType::MICROMAP_COMPACTED_SIZE_EXT.as_raw() =>
+        {
+            QueryKind::AccelerationStructureProperties
+        }
         _ => QueryKind::Other,
     };
     let (video_profile, video_encode_feedback, video_encode_per_partition_feedback) =

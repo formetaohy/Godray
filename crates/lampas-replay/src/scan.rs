@@ -12,6 +12,7 @@ use crate::error::Error;
 #[derive(Clone, Debug)]
 pub enum BuildEvent {
     Build(Vec<AccelerationStructureBuild>),
+    Compaction(AccelerationStructureBuild),
     Barrier,
 }
 
@@ -51,6 +52,11 @@ impl FrameScan {
             })
             .collect();
         let mut clock: u32 = 0;
+        let mut latest_builds: BTreeMap<ObjectId, AccelerationStructureBuild> = capture
+            .acceleration_builds
+            .iter()
+            .filter_map(|(structure, chain)| chain.last().map(|build| (*structure, build.clone())))
+            .collect();
         while let Some((sequence, recording)) = pending.pop() {
             if !scan.recordings.insert(recording) || !capture.recordings.contains_key(&recording) {
                 continue;
@@ -80,6 +86,7 @@ impl FrameScan {
                             .insert((recording, step.saturating_sub(1)), position);
                         for build in builds {
                             scan.positioned_builds.push((position, build.clone()));
+                            latest_builds.insert(build.destination, build.clone());
                         }
                         events.push(BuildEvent::Build(builds.clone()));
                     }
@@ -92,10 +99,16 @@ impl FrameScan {
                     Command::CopyAccelerationStructure {
                         source,
                         destination,
-                        ..
+                        mode,
                     } => {
                         scan.referenced_structures.insert(*source);
                         scan.referenced_structures.insert(*destination);
+                        if *mode
+                            == ash::vk::CopyAccelerationStructureModeKHR::COMPACT.as_raw() as u32
+                            && let Some(build) = latest_builds.get(source)
+                        {
+                            events.push(BuildEvent::Compaction(build.clone()));
+                        }
                     }
                     Command::WriteAccelerationStructuresProperties { structures, .. } => {
                         scan.referenced_structures
@@ -166,7 +179,7 @@ impl FrameScan {
             .flatten()
             .filter_map(|event| match event {
                 BuildEvent::Build(builds) => Some(builds.iter()),
-                BuildEvent::Barrier => None,
+                BuildEvent::Compaction(_) | BuildEvent::Barrier => None,
             })
             .flatten()
             .collect()

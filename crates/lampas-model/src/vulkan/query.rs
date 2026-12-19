@@ -13,6 +13,7 @@ pub enum QueryKind {
     TransformFeedback,
     Performance,
     VideoEncodeFeedback,
+    AccelerationStructureProperties,
     Other,
 }
 
@@ -26,6 +27,7 @@ impl QueryKind {
             Self::Performance => 4,
             Self::Other => 5,
             Self::VideoEncodeFeedback => 6,
+            Self::AccelerationStructureProperties => 7,
         }
     }
 
@@ -38,6 +40,7 @@ impl QueryKind {
             4 => Some(Self::Performance),
             5 => Some(Self::Other),
             6 => Some(Self::VideoEncodeFeedback),
+            7 => Some(Self::AccelerationStructureProperties),
             _ => None,
         }
     }
@@ -50,13 +53,18 @@ impl QueryKind {
             Self::TransformFeedback => "transform feedback",
             Self::Performance => "performance",
             Self::VideoEncodeFeedback => "video encode feedback",
+            Self::AccelerationStructureProperties => "acceleration structure properties",
             Self::Other => "other",
         }
     }
 
     pub const fn counters(self, statistics: u32) -> u32 {
         match self {
-            Self::Occlusion | Self::Timestamp | Self::Performance | Self::Other => 1,
+            Self::Occlusion
+            | Self::Timestamp
+            | Self::Performance
+            | Self::AccelerationStructureProperties
+            | Self::Other => 1,
             Self::TransformFeedback => 2,
             Self::PipelineStatistics => statistics.count_ones(),
             Self::VideoEncodeFeedback => 0,
@@ -145,6 +153,7 @@ impl QueryPool {
             | QueryKind::Timestamp
             | QueryKind::TransformFeedback
             | QueryKind::Performance
+            | QueryKind::AccelerationStructureProperties
             | QueryKind::Other => self.kind.counters(self.statistics),
         }
     }
@@ -196,6 +205,7 @@ impl QueryPool {
             QueryKind::Timestamp => vec!["ticks"],
             QueryKind::TransformFeedback => vec!["primitives written", "primitives generated"],
             QueryKind::Performance | QueryKind::Other => vec!["value"],
+            QueryKind::AccelerationStructureProperties => vec!["bytes"],
             QueryKind::PipelineStatistics => statistics_names(self.statistics),
             QueryKind::VideoEncodeFeedback => {
                 let flags = self.video_encode_feedback.unwrap_or(0);

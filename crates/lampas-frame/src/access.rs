@@ -429,12 +429,12 @@ pub const AS_COPY_DETAIL: AccessDetail = AccessDetail::of(
     bits::ACCELERATION_STRUCTURE_WRITE,
 );
 pub const AS_TRANSFER_READ_DETAIL: AccessDetail = AccessDetail::of(
-    stage::ACCELERATION_STRUCTURE_BUILD,
+    stage::ACCELERATION_STRUCTURE_COPY,
     bits::TRANSFER_READ,
     bits::NONE,
 );
 pub const AS_TRANSFER_WRITE_DETAIL: AccessDetail = AccessDetail::of(
-    stage::ACCELERATION_STRUCTURE_BUILD,
+    stage::ACCELERATION_STRUCTURE_COPY,
     bits::NONE,
     bits::TRANSFER_WRITE,
 );

@@ -100,6 +100,25 @@ fn launch(registry: &Path, name: &str, probe: &Path) -> Result<Target, String> {
     }
 }
 
+fn wait_ready(registry: &Path, name: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(log) = output_log(registry, name) {
+            if log.contains("probe ready") {
+                return Ok(());
+            }
+            if let Some(line) = log.lines().find(|line| line.contains("probe error:")) {
+                return Err(line.to_owned());
+            }
+        }
+        if Instant::now() >= deadline {
+            let log = output_log(registry, name).unwrap_or_default();
+            return Err(format!("probe {name} never became ready:\n{log}"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn skip(reason: &str) -> bool {
     reason.contains("opacity micromap unsupported")
         || reason.contains("vulkan loader")
@@ -134,6 +153,13 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
         }
         Err(reason) => panic!("opacity micromap KHR probe launch failed: {reason}"),
     };
+    if let Err(reason) = wait_ready(&registry, &target.name) {
+        if skip(&reason) {
+            eprintln!("skipping Vulkan opacity micromap KHR hardware test: {reason}");
+            return;
+        }
+        panic!("opacity micromap KHR probe failed before capture: {reason}");
+    }
     let capture_path = directory.path().join("opacity-micromap-khr.lcap");
     let capture_arg = capture_path.to_string_lossy().into_owned();
     let output = lampas(
@@ -165,7 +191,7 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
     drop(target);
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
 
-    let capture = lampas_frame::Capture::load_verified(&capture_path).unwrap();
+    let mut capture = lampas_frame::Capture::load_verified(&capture_path).unwrap();
     let frame = *capture.frames.first().expect("capture holds a frame");
     let mut micromaps = Vec::new();
     let mut bottom = None;
@@ -175,7 +201,9 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
         };
         if structure.kind == ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR {
             micromaps.push(entry.id);
-        } else if structure.kind == ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL {
+        } else if structure.kind == ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+            && capture.acceleration_builds.contains_key(&entry.id)
+        {
             bottom = Some(entry.id);
         }
     }
@@ -183,8 +211,68 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
     assert_eq!(
         micromaps.len(),
         2,
-        "capture holds the built and cloned opacity micromaps"
+        "capture holds the built and compacted opacity micromaps"
     );
+    let mut compact = None;
+    let mut restored = None;
+    let mut serialized_source = None;
+    let mut serialized_output = None;
+    for operation in capture.frame_ops_for(frame) {
+        let lampas_frame::FrameOp::Submit(submission) = operation else {
+            continue;
+        };
+        for recording in &submission.command_buffers {
+            let mut stream = capture.command_stream(recording.recording).unwrap();
+            while let Some(command) = stream.next_command() {
+                match &*command.unwrap() {
+                    lampas_model::vulkan::Command::CopyAccelerationStructure {
+                        destination,
+                        mode: 1,
+                        ..
+                    } => compact = Some(*destination),
+                    lampas_model::vulkan::Command::CopyMemoryToAccelerationStructure {
+                        source,
+                        destination,
+                        ..
+                    } => {
+                        restored = Some(*destination);
+                        serialized_source = Some(source.buffer);
+                    }
+                    lampas_model::vulkan::Command::CopyAccelerationStructureToMemory {
+                        destination,
+                        ..
+                    } => serialized_output = Some(destination.buffer),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let compact = compact.expect("frame holds the COMPACT micromap copy");
+    let restored = restored.expect("frame deserializes an acceleration structure from memory");
+    assert!(!micromaps.contains(&restored));
+    let serialized = serialized_source.expect("frame reads a serialized acceleration structure");
+    let serialized_output =
+        serialized_output.expect("frame writes a serialized acceleration structure");
+    assert_ne!(serialized, serialized_output);
+    capture
+        .attach_content(&capture_path, |candidate_frame, resource, stage| {
+            candidate_frame == frame
+                && resource == serialized
+                && stage == lampas_model::vulkan::ContentStage::Start
+        })
+        .unwrap();
+    let serialized_content = capture
+        .resource_content(frame, serialized)
+        .and_then(|content| content.start.as_ref())
+        .expect("capture holds the pre-frame serialized opacity micromap bytes");
+    assert!(
+        matches!(
+            &serialized_content.content,
+            lampas_model::vulkan::Content::Buffer { data, .. } if data.iter().any(|byte| *byte != 0)
+        ),
+        "serialized opacity micromap bytes are non-zero"
+    );
+    assert!(micromaps.contains(&compact));
     let bottom = bottom.expect("capture holds the bottom-level acceleration structure");
     assert!(
         capture.acceleration_builds.contains_key(&bottom),
@@ -205,11 +293,49 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
     assert!(
         model.events.iter().any(|event| {
             event.kind == EventKind::Copy
-                && event.label.starts_with("CopyAccelerationStructure(mode 0)")
+                && event.label.starts_with("CopyAccelerationStructure(mode 1)")
         }),
-        "frame holds the opacity micromap clone copy"
+        "frame holds the opacity micromap compact copy"
+    );
+    assert!(
+        model.events.iter().any(|event| {
+            event.kind == EventKind::Copy
+                && event
+                    .label
+                    .starts_with("CopyAccelerationStructureToMemory(mode 2)")
+        }),
+        "frame serializes an opacity micromap"
+    );
+    assert!(
+        model.events.iter().any(|event| {
+            event.kind == EventKind::Copy
+                && event
+                    .label
+                    .starts_with("CopyMemoryToAccelerationStructure(mode 3)")
+        }),
+        "frame deserializes an opacity micromap"
+    );
+    assert!(
+        model.events.iter().any(|event| {
+            event.kind == EventKind::Query
+                && event.label.starts_with(
+                    "WriteAccelerationStructuresProperties(1 structures, type 1000150000",
+                )
+        }),
+        "frame queries the compacted opacity micromap size"
     );
     let frame_arg = frame.to_string();
+    assert!(
+        capture.objects.iter().any(|entry| {
+            matches!(
+                &entry.object,
+                lampas_model::vulkan::Object::QueryPool(pool)
+                    if pool.kind == lampas_model::vulkan::QueryKind::AccelerationStructureProperties
+                        && pool.query_type == 1_000_150_000
+            )
+        }),
+        "query pool is not classified as acceleration structure properties"
+    );
 
     let replay = run_ok(
         &registry,
@@ -219,6 +345,14 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
     assert!(
         replay.contains("compare identical") && replay.contains("validate active messages=0"),
         "opacity micromap KHR replay is not clean:\n{replay}"
+    );
+    assert!(
+        replay.contains("queries verified=1"),
+        "opacity micromap KHR compacted size query was not verified:\n{replay}"
+    );
+    assert!(
+        replay.contains("compare relocated="),
+        "opacity micromap KHR serialized OMM block relocation was not exercised:\n{replay}"
     );
     assert!(
         !replay.contains("compare unproven")
@@ -245,11 +379,6 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
         .copied()
         .find(|id| micromap_line.contains(&format!("structure {id} ")))
         .expect("report names one of the captured opacity micromaps");
-    let copied_omm = micromaps
-        .iter()
-        .copied()
-        .find(|id| *id != built_omm)
-        .expect("capture holds the cloned opacity micromap");
     assert!(
         micromap_line.contains(&format!(
             "structure {built_omm} offset 0 kind opacity-micromap flags 4 event "
@@ -279,7 +408,7 @@ fn opacity_micromap_khr_capture_replay_query_and_obj_hardware() {
         report.lines().any(|line| {
             line.contains("geometry 0 omm indices ")
                 && line.contains("index-format U32_UINT base 0 array ")
-                && line.contains(&format!("array {}@0", copied_omm.raw()))
+                && line.contains(&format!("array {}@0", compact.raw()))
         }),
         "{report}"
     );

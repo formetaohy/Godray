@@ -8942,6 +8942,9 @@ impl Replayer {
                 "rebuilt {count} micromap(s) that the capture built before its frame"
             ));
         }
+        for realm in 0..self.federation.realms.len() {
+            self.scene.scratch_release(realm);
+        }
         Ok(())
     }
 
@@ -8998,6 +9001,9 @@ impl Replayer {
                 "rebuilt {} acceleration structure(s) that the capture built before its frame",
                 chain_count
             ));
+        }
+        for realm in 0..self.federation.realms.len() {
+            self.scene.scratch_release(realm);
         }
         Ok(())
     }
@@ -9885,7 +9891,10 @@ impl Replayer {
         match kind {
             lampas_model::vulkan::QueryKind::Occlusion
             | lampas_model::vulkan::QueryKind::TransformFeedback
-            | lampas_model::vulkan::QueryKind::PipelineStatistics => QueryProvenance::Compared,
+            | lampas_model::vulkan::QueryKind::PipelineStatistics
+            | lampas_model::vulkan::QueryKind::AccelerationStructureProperties => {
+                QueryProvenance::Compared
+            }
             lampas_model::vulkan::QueryKind::Timestamp
             | lampas_model::vulkan::QueryKind::Performance
             | lampas_model::vulkan::QueryKind::VideoEncodeFeedback
@@ -12073,6 +12082,13 @@ fn scratch_requirement(
                         used = crate::object::scratch_align(used).saturating_add(size);
                         largest = largest.max(used);
                     }
+                }
+                crate::scan::BuildEvent::Compaction(build) => {
+                    realm = scene.owner(build.destination)?;
+                    let context = federation.realm(realm);
+                    let size = build_scratch_size(scene, context, capture, build)?;
+                    used = crate::object::scratch_align(used).saturating_add(size);
+                    largest = largest.max(used);
                 }
                 crate::scan::BuildEvent::Barrier => used = 0,
             }

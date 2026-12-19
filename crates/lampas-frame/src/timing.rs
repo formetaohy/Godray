@@ -154,6 +154,7 @@ impl Timing {
                 | QueryKind::TransformFeedback
                 | QueryKind::Performance
                 | QueryKind::VideoEncodeFeedback
+                | QueryKind::AccelerationStructureProperties
                 | QueryKind::Other => {
                     if annotation.phase != QueryPhase::End {
                         continue;
