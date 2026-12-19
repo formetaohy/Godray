@@ -8,7 +8,10 @@ use crate::access_trace::{
 use crate::error::{Error, Result};
 use crate::trace::TraceStage;
 
-use super::access::{class_of, is_write_intrinsic, parse_resources};
+use super::access::{
+    class_of, global_range, is_write_intrinsic, mentions_op, operand_value, parse_resource_globals,
+    parse_resources,
+};
 use super::text::{EntryPoint, ModuleText, function_definition_symbol, split_top_level};
 
 const PREFIX: &str = "%lampas.at";
@@ -79,11 +82,16 @@ fn strip_comment(line: &str) -> &str {
 
 pub(crate) fn dx_op_call(line: &str) -> Option<(String, Vec<String>)> {
     let code = strip_comment(line);
-    let callee_start = code.find("@dx.op.")?;
-    let after = &code[callee_start + "@dx.op.".len()..];
+    let callee_start = code.find("dx.op.")?;
+    let after = &code[callee_start + "dx.op.".len()..];
     let open = after.find('(')?;
-    let full_name = &after[..open];
-    let base = full_name.split('.').next().unwrap_or(full_name).to_owned();
+    let full_name = after[..open].trim_end_matches('"');
+    let base = full_name
+        .split('.')
+        .next()
+        .unwrap_or(full_name)
+        .trim_matches('"')
+        .to_owned();
     let rest = &after[open + 1..];
     let close = rest.rfind(')')?;
     Some((base, split_top_level(&rest[..close])))
@@ -211,7 +219,7 @@ fn parse_origin(
     rhs: &str,
     resources: &HashMap<(u8, u32), super::access::Range>,
 ) -> Option<Origin> {
-    if rhs.contains("@dx.op.createHandleFromBinding(") {
+    if mentions_op(rhs, "createHandleFromBinding") {
         let (_, args) = dx_op_call(line)?;
         let (lower, _upper, space, class_code_value) = parse_res_bind(args.get(1)?)?;
         let class = class_of(class_code_value);
@@ -226,7 +234,7 @@ fn parse_origin(
             index,
         });
     }
-    if rhs.contains("@dx.op.createHandle(") {
+    if mentions_op(rhs, "createHandle") {
         let (_, args) = dx_op_call(line)?;
         let class_code_value = parse_int(typed_operand(args.get(1)?, "i8")?)?;
         if !(0..=255).contains(&class_code_value) {
@@ -246,7 +254,7 @@ fn parse_origin(
             index,
         });
     }
-    if rhs.contains("@dx.op.createHandleFromHeap(") {
+    if mentions_op(rhs, "createHandleFromHeap") {
         let (_, args) = dx_op_call(line)?;
         let sampler = typed_operand(args.get(2)?, "i1")?;
         if sampler == "true" {
@@ -261,6 +269,7 @@ fn parse_origin(
 fn compute_origins(
     body: &[String],
     resources: &HashMap<(u8, u32), super::access::Range>,
+    globals: &HashMap<String, super::access::Range>,
 ) -> (HashMap<String, BTreeSet<Origin>>, bool) {
     let mut origins: HashMap<String, BTreeSet<Origin>> = HashMap::new();
     let mut pointers: HashMap<String, BTreeSet<Origin>> = HashMap::new();
@@ -273,16 +282,25 @@ fn compute_origins(
                 continue;
             }
             if let Some((result, rhs)) = assignment(code) {
-                if rhs.contains("@dx.op.createHandleFromBinding(")
-                    || rhs.contains("@dx.op.createHandle(")
-                    || rhs.contains("@dx.op.createHandleFromHeap(")
+                if mentions_op(rhs, "createHandleFromBinding")
+                    || mentions_op(rhs, "createHandle")
+                    || mentions_op(rhs, "createHandleFromHeap")
                 {
                     if let Some(origin) = parse_origin(code, rhs, resources) {
                         changed |= add_origins(&mut origins, &result, [origin]);
                     }
                     continue;
                 }
-                if rhs.contains("@dx.op.annotateHandle(") {
+                if mentions_op(rhs, "createHandleForLib") {
+                    if let Some((_, args)) = dx_op_call(code)
+                        && let Some(handle) = args.get(1).and_then(|arg| operand_value(arg))
+                    {
+                        let incoming = origins_of(&origins, &handle);
+                        changed |= add_origins(&mut origins, &result, incoming);
+                    }
+                    continue;
+                }
+                if mentions_op(rhs, "annotateHandle") {
                     if let Some((_, args)) = dx_op_call(code) {
                         for arg in &args {
                             if let Some(handle) = handle_value(arg) {
@@ -335,6 +353,21 @@ fn compute_origins(
                     } else {
                         unresolved = true;
                     }
+                    continue;
+                }
+                if rhs.starts_with("load ")
+                    && let Some(range) = global_range(rhs, globals)
+                {
+                    changed |= add_origins(
+                        &mut origins,
+                        &result,
+                        [Origin::Binding {
+                            class: range.class,
+                            space: range.space,
+                            base: range.lower,
+                            index: IndexExpr::Literal(range.lower),
+                        }],
+                    );
                     continue;
                 }
             }
@@ -616,7 +649,8 @@ fn instrument_entry(
         .ok_or(Error::DxilMalformed("unterminated function definition"))?;
     let original = module.body[start + 1..end].to_vec();
     let resources = parse_resources(ir);
-    let (origins, mut unresolved) = compute_origins(&original, &resources);
+    let globals = parse_resource_globals(ir);
+    let (origins, mut unresolved) = compute_origins(&original, &resources, &globals);
     let (insertions, sites) = collect_sites(&original, &origins, &mut unresolved, capacity, stage);
     if sites == 0 {
         return Ok(Instrumented {

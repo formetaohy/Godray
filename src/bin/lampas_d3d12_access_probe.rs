@@ -263,7 +263,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, S
         pParameters: parameters.as_ptr(),
         NumStaticSamplers: 0,
         pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
     };
     let mut blob: Option<ID3DBlob> = None;
     let mut error_blob: Option<ID3DBlob> = None;
@@ -303,11 +303,11 @@ fn create_pipeline(
         .map_err(|error| format!("compute pipeline: {error}"))
 }
 
-fn load_shader() -> Result<Vec<u8>, String> {
+fn load_shader(name: &str) -> Result<Vec<u8>, String> {
     let directory = std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| "LAMPAS_PROBE_SHADER_DIR is not set".to_owned())?;
-    let path = directory.join("d3d_access_probe.dxil");
+    let path = directory.join(name);
     std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))
 }
 
@@ -385,7 +385,8 @@ fn add_gpu(
 }
 
 fn run() -> Result<(), String> {
-    let bytecode = load_shader()?;
+    let bytecode = load_shader("d3d_access_probe.dxil")?;
+    let heap_bytecode = load_shader("d3d_access_heap_probe.dxil")?;
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;
@@ -438,6 +439,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("swapchain3: {error}"))?;
     let root = create_root_signature(&device)?;
     let pipeline = create_pipeline(&device, &root, &bytecode)?;
+    let heap_pipeline = create_pipeline(&device, &root, &heap_bytecode)?;
     let first = upload_buffer(&device, &constant_data(1.5, 10), "params-0")?;
     let second = upload_buffer(&device, &constant_data(2.5, 20), "params-1")?;
     let inputs: Vec<ID3D12Resource> = [10u32, 20, 30]
@@ -463,6 +465,18 @@ fn run() -> Result<(), String> {
         create_texture(&device, "access-target-0")?,
         create_texture(&device, "access-target-1")?,
     ];
+    let heap_targets: Vec<ID3D12Resource> = (0..4)
+        .map(|index| {
+            create_buffer(
+                &device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                4,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+                &format!("heap-target-{index}"),
+            )
+        })
+        .collect::<Result<_, _>>()?;
     let heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -529,6 +543,42 @@ fn run() -> Result<(), String> {
         unsafe { device.CreateUnorderedAccessView(texture, None, Some(&view), handle) };
         handle.ptr += increment as usize;
     }
+    let heap_probe_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 7,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+    .map_err(|error| format!("heap probe descriptors: {error}"))?;
+    let mut handle = unsafe { heap_probe_heap.GetCPUDescriptorHandleForHeapStart() };
+    let buffer_view = |num_elements: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: num_elements,
+                StructureByteStride: 4,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+            },
+        },
+    };
+    for target in &heap_targets {
+        let view = buffer_view(1);
+        unsafe { device.CreateUnorderedAccessView(target, None, Some(&view), handle) };
+        handle.ptr += increment as usize;
+    }
+    let source_view = buffer_view(4);
+    unsafe { device.CreateUnorderedAccessView(&output, None, Some(&source_view), handle) };
+    handle.ptr += increment as usize;
+    for target in &heap_targets[..2] {
+        let view = buffer_view(1);
+        unsafe { device.CreateUnorderedAccessView(target, None, Some(&view), handle) };
+        handle.ptr += increment as usize;
+    }
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
         .map(|_| {
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
@@ -565,14 +615,14 @@ fn run() -> Result<(), String> {
                     .map_err(|error| format!("allocator reset: {error}"))?;
                 list.Reset(allocator, Some(&pipeline))
                     .map_err(|error| format!("list reset: {error}"))?;
-                list.SetComputeRootSignature(&root);
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
                 let base = heap.GetGPUDescriptorHandleForHeapStart();
                 list.SetComputeRootDescriptorTable(0, add_gpu(base, 0, increment));
                 list.SetComputeRootDescriptorTable(1, add_gpu(base, 2, increment));
                 list.SetComputeRootDescriptorTable(2, add_gpu(base, 5, increment));
                 if frames == 0 {
-                    let barriers = [
+                    let mut barriers = vec![
                         barrier(
                             &output,
                             D3D12_RESOURCE_STATE_COMMON,
@@ -589,12 +639,24 @@ fn run() -> Result<(), String> {
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         ),
                     ];
+                    barriers.extend(heap_targets.iter().map(|target| {
+                        barrier(
+                            target,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )
+                    }));
                     list.ResourceBarrier(&barriers);
                 }
                 list.SetComputeRoot32BitConstant(3, 0, 0);
                 list.Dispatch(1, 1, 1);
                 list.SetComputeRoot32BitConstant(3, 1, 0);
                 list.Dispatch(1, 1, 1);
+                list.SetPipelineState(&heap_pipeline);
+                list.SetDescriptorHeaps(&[Some(heap_probe_heap.clone())]);
+                let heap_base = heap_probe_heap.GetGPUDescriptorHandleForHeapStart();
+                list.SetComputeRootDescriptorTable(2, add_gpu(heap_base, 4, increment));
+                list.Dispatch(3, 1, 1);
                 list.Close()
                     .map_err(|error| format!("list close: {error}"))?;
             }

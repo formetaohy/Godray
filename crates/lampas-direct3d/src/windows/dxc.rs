@@ -684,6 +684,38 @@ attributes #2 = { nounwind }
     }
 
     #[test]
+    fn instrumented_library_access_trace_ir_passes_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lampas-shader/tests/fixtures/lib_uav.dxil");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let ir = super::disassemble_ir(&bytes).expect("library disassembly");
+        let access = lampas_shader::access::dxil_ir(&ir).expect("library static access");
+        assert!(access.complete);
+        assert!(
+            access
+                .access(lampas_shader::access::BindingClass::UnorderedAccess, 0, 0)
+                .is_some_and(|role| role.write)
+        );
+        let instrumented = lampas_shader::dxil::access_trace::instrument_library(
+            &ir,
+            "RayGen",
+            lampas_shader::trace::TraceStage::RayGeneration,
+            16,
+            0,
+        )
+        .expect("library access instrumentation");
+        assert_eq!(instrumented.sites, 1);
+        assert!(!instrumented.unresolved);
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented library access container must validate");
+    }
+
+    #[test]
     fn instrumented_heap_access_trace_ir_passes_validator() {
         if super::assemble_container(VERTEX_IR).is_err() {
             panic!("dxcompiler unavailable for validation");

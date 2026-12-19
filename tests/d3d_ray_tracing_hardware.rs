@@ -515,6 +515,87 @@ fn ray_tracing_pipeline_capture_trace_instrumentation_override_hardware() {
     );
     let words = read_words(&raw_path);
     assert_eq!(&words[..7], &[40, 80, 85, 47, 44, 45, 46]);
+    assert_eq!(
+        &words[16..23],
+        &[16, 17, 18, 19, 20, 21, 22],
+        "each ray tracing shader must execute its probe access write"
+    );
+
+    let dynamic = lampas_direct3d::windows::dynamic_access(&data, frame, event, true, 1 << 12)
+        .expect("ray tracing dynamic access trace");
+    assert!(
+        dynamic.complete(),
+        "ray tracing dynamic access trace is incomplete: {dynamic:?}"
+    );
+    let write = lampas_shader::access::BindingAccess::from_bools(false, true);
+    let output_binding = lampas_shader::access::Binding::new(
+        lampas_shader::access::BindingClass::UnorderedAccess,
+        0,
+        0,
+    );
+    for expected in [
+        lampas_shader::reflect::ShaderStage::RayGeneration,
+        lampas_shader::reflect::ShaderStage::Miss,
+        lampas_shader::reflect::ShaderStage::ClosestHit,
+        lampas_shader::reflect::ShaderStage::AnyHit,
+        lampas_shader::reflect::ShaderStage::Callable,
+    ] {
+        let stage = dynamic.stage(expected).unwrap_or_else(|| {
+            panic!("ray tracing dynamic access misses {expected:?}: {dynamic:?}")
+        });
+        assert!(stage.complete(), "{expected:?} is incomplete: {stage:?}");
+        assert!(
+            stage
+                .binding_access(output_binding, 0)
+                .is_some_and(|access| access.write),
+            "{expected:?} misses the output write: {stage:?}"
+        );
+    }
+    assert_eq!(
+        dynamic
+            .stage(lampas_shader::reflect::ShaderStage::Miss)
+            .map(|stage| stage.binding_access(output_binding, 0)),
+        Some(Some(write)),
+        "both miss shaders must merge into one miss stage"
+    );
+    let usage_dynamic = run_ok(
+        &registry,
+        &[
+            "usage",
+            &capture_arg,
+            &output_arg,
+            "--frame",
+            &frame_arg,
+            "--dynamic",
+            "--json",
+        ],
+        "ray tracing dynamic usage",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&usage_dynamic).unwrap();
+    let rows = parsed["rows"].as_array().unwrap();
+    let ray_row = rows
+        .iter()
+        .find(|row| row["event"].as_u64() == Some(u64::from(event)))
+        .unwrap_or_else(|| panic!("dynamic usage misses the ray tracing event:\n{usage_dynamic}"));
+    let elements = ray_row["elements"].as_array().unwrap();
+    for expected in [
+        "ray generation",
+        "miss",
+        "closest hit",
+        "any hit",
+        "callable",
+    ] {
+        assert!(
+            elements.iter().any(|element| {
+                element["stage"] == expected
+                    && element["set"] == 0
+                    && element["binding"] == 0
+                    && element["element"] == 0
+                    && element["access"] == "write"
+            }),
+            "dynamic usage misses {expected} for the output resource:\n{usage_dynamic}"
+        );
+    }
 
     let override_shader = shaders.join("rt_override.dxil");
     let override_spec = format!(

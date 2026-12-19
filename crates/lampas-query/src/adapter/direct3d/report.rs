@@ -466,6 +466,22 @@ fn push_program_accesses(
     {
         return;
     }
+    if let Some(dynamic) = dynamic {
+        let mapped =
+            super::access::map_state_object_access(capture, state, dynamic, &report.bindings);
+        if !mapped.stages.is_empty() {
+            report.bindings.retain(|binding| {
+                stage_from_report_name(binding.stage)
+                    .is_none_or(|stage| !mapped.stages.contains(&stage))
+            });
+            push_binding_accesses(&report, out);
+            for (resource, detail) in mapped.resources {
+                push_access(out, resource, detail.access);
+                dynamic_out.push(detail);
+            }
+            return;
+        }
+    }
     push_binding_accesses(&report, out);
 }
 
@@ -2915,7 +2931,7 @@ fn state_object_program_bindings(
         || capture
             .state_objects
             .get(&state_object)
-            .is_some_and(|object| object.desc.object_type == 1)
+            .is_some_and(|object| object.desc.object_type == 3)
     {
         if report.pipeline_kind.is_none() {
             report.pipeline_kind = Some("state-object-raytracing".to_owned());

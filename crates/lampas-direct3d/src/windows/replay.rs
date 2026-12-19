@@ -536,6 +536,7 @@ struct ReplayState {
     instrumentation: Option<InstrumentationState>,
     relocation: Relocation,
     descriptor_heaps: BTreeMap<ObjectId, ReplayHeap>,
+    bound_heaps: Vec<ObjectId>,
     memory_heaps: BTreeMap<ObjectId, ID3D12Heap>,
     query_heaps: BTreeMap<ObjectId, ID3D12QueryHeap>,
     command_signatures: BTreeMap<ObjectId, ID3D12CommandSignature>,
@@ -1185,6 +1186,7 @@ impl ReplayState {
             instrumentation: None,
             relocation: Relocation::default(),
             descriptor_heaps: BTreeMap::new(),
+            bound_heaps: Vec::new(),
             memory_heaps: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
             command_signatures: BTreeMap::new(),
@@ -3934,12 +3936,33 @@ fn restore_graphics_state(
     Ok(())
 }
 
-fn apply_graphics_root_arguments(list: &ID3D12GraphicsCommandList, arguments: &[RootArgument]) {
+fn descriptor_table_bound(state: &ReplayState, handle: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    state.bound_heaps.iter().any(|id| {
+        state.descriptor_heaps.get(id).is_some_and(|heap| {
+            if heap.increment == 0 || handle.ptr < heap.gpu_start.ptr {
+                return false;
+            }
+            let offset = handle.ptr - heap.gpu_start.ptr;
+            if !offset.is_multiple_of(u64::from(heap.increment)) {
+                return false;
+            }
+            offset / u64::from(heap.increment) < u64::from(heap.desc.num_descriptors)
+        })
+    })
+}
+
+fn apply_graphics_root_arguments(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    arguments: &[RootArgument],
+) {
     for argument in arguments {
         match argument {
-            RootArgument::Table { parameter, handle } => unsafe {
-                list.SetGraphicsRootDescriptorTable(*parameter, *handle);
-            },
+            RootArgument::Table { parameter, handle } => {
+                if descriptor_table_bound(state, *handle) {
+                    unsafe { list.SetGraphicsRootDescriptorTable(*parameter, *handle) };
+                }
+            }
             RootArgument::Constant {
                 parameter,
                 value,
@@ -3980,12 +4003,18 @@ fn apply_graphics_root_arguments(list: &ID3D12GraphicsCommandList, arguments: &[
     }
 }
 
-fn apply_compute_root_arguments(list: &ID3D12GraphicsCommandList, arguments: &[RootArgument]) {
+fn apply_compute_root_arguments(
+    state: &ReplayState,
+    list: &ID3D12GraphicsCommandList,
+    arguments: &[RootArgument],
+) {
     for argument in arguments {
         match argument {
-            RootArgument::Table { parameter, handle } => unsafe {
-                list.SetComputeRootDescriptorTable(*parameter, *handle);
-            },
+            RootArgument::Table { parameter, handle } => {
+                if descriptor_table_bound(state, *handle) {
+                    unsafe { list.SetComputeRootDescriptorTable(*parameter, *handle) };
+                }
+            }
             RootArgument::Constant {
                 parameter,
                 value,
@@ -4047,11 +4076,11 @@ fn apply_trace(
             unsafe { list.SetPipelineState(pipeline) };
             if *compute {
                 unsafe { list.SetComputeRootSignature(&trace.root_signature) };
-                apply_compute_root_arguments(list, &state.compute.root_arguments);
+                apply_compute_root_arguments(state, list, &state.compute.root_arguments);
                 unsafe { list.SetComputeRootUnorderedAccessView(trace.root_parameter, address) };
             } else {
                 unsafe { list.SetGraphicsRootSignature(&trace.root_signature) };
-                apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+                apply_graphics_root_arguments(state, list, &state.graphics.root_arguments);
                 unsafe { list.SetGraphicsRootUnorderedAccessView(trace.root_parameter, address) };
             }
         }
@@ -4062,13 +4091,13 @@ fn apply_trace(
             unsafe {
                 list4.SetPipelineState1(state_object);
                 list.SetComputeRootSignature(&trace.root_signature);
-                apply_compute_root_arguments(list, &state.compute.root_arguments);
+                apply_compute_root_arguments(state, list, &state.compute.root_arguments);
                 list.SetComputeRootUnorderedAccessView(trace.root_parameter, address);
             }
         }
         TraceBinding::WorkGraph { .. } => unsafe {
             list.SetComputeRootSignature(&trace.root_signature);
-            apply_compute_root_arguments(list, &state.compute.root_arguments);
+            apply_compute_root_arguments(state, list, &state.compute.root_arguments);
             list.SetComputeRootUnorderedAccessView(trace.root_parameter, address);
         },
         TraceBinding::GenericProgram {
@@ -4090,7 +4119,7 @@ fn apply_trace(
             unsafe {
                 list10.SetProgram(&native);
                 list.SetGraphicsRootSignature(&trace.root_signature);
-                apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+                apply_graphics_root_arguments(state, list, &state.graphics.root_arguments);
                 list.SetGraphicsRootUnorderedAccessView(trace.root_parameter, address);
             }
         }
@@ -5298,7 +5327,7 @@ fn apply_mesh_mirror(
         }
     }
     unsafe { list.SetGraphicsRootSignature(&mirror.root_signature) };
-    apply_graphics_root_arguments(list, &state.graphics.root_arguments);
+    apply_graphics_root_arguments(state, list, &state.graphics.root_arguments);
     let address = unsafe { mirror.buffer.GetGPUVirtualAddress() };
     unsafe { list.SetGraphicsRootUnorderedAccessView(mirror.root_parameter, address) };
     Ok(())
@@ -6414,6 +6443,7 @@ fn record_command(
                 ..GraphicsState::default()
             };
             state.compute = ComputeState::default();
+            state.bound_heaps.clear();
             match pipeline {
                 Some(id) => {
                     let pipeline = state
@@ -6434,6 +6464,7 @@ fn record_command(
                     .ok_or(Error::MissingDescriptorHeap { heap: heap.raw() })?;
                 values.push(Some(entry.heap.clone()));
             }
+            state.bound_heaps = heaps.clone();
             unsafe { list.SetDescriptorHeaps(&values) };
         }
         md::Command::SetGraphicsRootSignature { root_signature } => {
@@ -10505,27 +10536,62 @@ pub fn messages(
     })
 }
 
-fn access_event_stages(command: &md::Command) -> Vec<TraceStage> {
-    match command {
-        md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. } => vec![
-            TraceStage::Vertex,
-            TraceStage::TessellationControl,
-            TraceStage::TessellationEvaluation,
-            TraceStage::Geometry,
-            TraceStage::Fragment,
-        ],
-        md::Command::Dispatch { .. } => vec![TraceStage::Compute],
-        md::Command::DispatchMesh { .. } => vec![TraceStage::Task, TraceStage::Mesh],
-        md::Command::ExecuteIndirect { .. } => vec![
-            TraceStage::Vertex,
-            TraceStage::TessellationControl,
-            TraceStage::TessellationEvaluation,
-            TraceStage::Geometry,
-            TraceStage::Fragment,
-            TraceStage::Compute,
-        ],
-        _ => Vec::new(),
+fn combine_binding_access(
+    left: lampas_shader::access::BindingAccess,
+    right: lampas_shader::access::BindingAccess,
+) -> lampas_shader::access::BindingAccess {
+    lampas_shader::access::BindingAccess::from_bools(
+        left.read || right.read,
+        left.write || right.write,
+    )
+}
+
+fn merge_stage_access(
+    target: &mut lampas_shader::access_trace::StageAccess,
+    source: lampas_shader::access_trace::StageAccess,
+) {
+    target.unresolved |= source.unresolved;
+    target.truncated |= source.truncated;
+    for entry in source.bindings {
+        if let Some(existing) = target
+            .bindings
+            .iter_mut()
+            .find(|existing| existing.binding == entry.binding && existing.element == entry.element)
+        {
+            existing.access = combine_binding_access(existing.access, entry.access);
+        } else {
+            target.bindings.push(entry);
+        }
     }
+    for entry in source.heaps {
+        if let Some(existing) = target
+            .heaps
+            .iter_mut()
+            .find(|existing| existing.index == entry.index)
+        {
+            existing.access = combine_binding_access(existing.access, entry.access);
+        } else {
+            target.heaps.push(entry);
+        }
+    }
+    for entry in source.addresses {
+        if let Some(existing) = target
+            .addresses
+            .iter_mut()
+            .find(|existing| existing.address == entry.address && existing.size == entry.size)
+        {
+            existing.access = combine_binding_access(existing.access, entry.access);
+        } else {
+            target.addresses.push(entry);
+        }
+    }
+    target
+        .bindings
+        .sort_by_key(|entry| (entry.binding, entry.element));
+    target.heaps.sort_by_key(|entry| entry.index);
+    target
+        .addresses
+        .sort_by_key(|entry| (entry.address, entry.size));
 }
 
 fn validate_access_stage(
@@ -10569,86 +10635,85 @@ pub fn dynamic_access(
         )));
     }
     let frame_ref = capture.check_replayable(frame)?;
-    if event == 0 {
-        return Err(Error::Windows(
-            "Direct3D 12 dynamic access trace event ids start at 1".to_owned(),
-        ));
-    }
-    let commands: Vec<&md::Command> = frame_ref.commands().collect();
-    let Some(command) = commands.get(event as usize - 1) else {
-        return Err(Error::Windows(format!(
-            "Direct3D 12 frame {frame} has no event {event}"
-        )));
-    };
-    let stages = access_event_stages(command);
-    if stages.is_empty() {
+    let targets = d3d_trace::access_targets(capture, frame, event)?;
+    if targets.is_empty() {
         return Ok(lampas_shader::access_trace::DynamicAccess::default());
     }
     let mut result = lampas_shader::access_trace::DynamicAccess::default();
-    for stage in stages {
-        let Some(plan) = d3d_trace::plan_access(capture, frame, event, stage, capacity)? else {
-            continue;
-        };
+    for target in targets {
+        let stage = target.stage;
+        let plan = d3d_trace::plan_access(capture, frame, event, &target, capacity)?;
         let d3d_trace::AccessPlan {
             trace,
             unresolved,
             static_access,
-            ..
         } = plan;
-        let Some(trace) = trace else {
-            let mut stage_access = lampas_shader::access_trace::StageAccess {
-                stage: stage.shader_stage(),
-                bindings: Vec::new(),
-                heaps: Vec::new(),
-                addresses: Vec::new(),
-                unresolved,
-                truncated: false,
-            };
-            validate_access_stage(&mut stage_access, static_access.as_ref());
-            result.stages.push(stage_access);
-            continue;
-        };
-        let mut state = ReplayState::create(capture, frame, validate)?;
-        initialize_frame_state(&mut state, capture, frame)?;
-        prepare_trace(&mut state, capture, &trace)?;
-        upload_start(&mut state, capture, frame)?;
-        run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
-        let bytes = read_trace(&mut state)?;
-        if let Some(info) = &state.info_queue {
-            let report = collect_validation(info)?;
-            if report.errors > 0 {
-                return Err(Error::Windows(format!(
-                    "Direct3D 12 dynamic access trace raised {} validation error(s): {}",
-                    report.errors,
-                    report.messages.join("\n")
-                )));
+        let stage_access = match trace {
+            None => {
+                let mut stage_access = lampas_shader::access_trace::StageAccess {
+                    stage: stage.shader_stage(),
+                    bindings: Vec::new(),
+                    heaps: Vec::new(),
+                    addresses: Vec::new(),
+                    unresolved,
+                    truncated: false,
+                };
+                validate_access_stage(&mut stage_access, static_access.as_ref());
+                stage_access
             }
-        }
-        let decoded =
-            lampas_shader::access_trace::decode_records(&bytes, capacity).map_err(|error| {
-                Error::Windows(format!(
-                    "Direct3D 12 dynamic access trace decoding: {error}"
-                ))
-            })?;
-        let shader_stage = stage.shader_stage();
-        let mut stage_access = decoded
+            Some(trace) => {
+                let mut state = ReplayState::create(capture, frame, validate)?;
+                initialize_frame_state(&mut state, capture, frame)?;
+                prepare_trace(&mut state, capture, &trace)?;
+                upload_start(&mut state, capture, frame)?;
+                run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+                let bytes = read_trace(&mut state)?;
+                if let Some(info) = &state.info_queue {
+                    let report = collect_validation(info)?;
+                    if report.errors > 0 {
+                        return Err(Error::Windows(format!(
+                            "Direct3D 12 dynamic access trace raised {} validation error(s): {}",
+                            report.errors,
+                            report.messages.join("\n")
+                        )));
+                    }
+                }
+                let decoded = lampas_shader::access_trace::decode_records(&bytes, capacity)
+                    .map_err(|error| {
+                        Error::Windows(format!(
+                            "Direct3D 12 dynamic access trace decoding: {error}"
+                        ))
+                    })?;
+                let shader_stage = stage.shader_stage();
+                let mut stage_access = decoded
+                    .stages
+                    .into_iter()
+                    .find(|entry| entry.stage == shader_stage)
+                    .unwrap_or(lampas_shader::access_trace::StageAccess {
+                        stage: shader_stage,
+                        bindings: Vec::new(),
+                        heaps: Vec::new(),
+                        addresses: Vec::new(),
+                        unresolved: false,
+                        truncated: false,
+                    });
+                stage_access.unresolved |= unresolved || decoded.truncated;
+                stage_access.truncated |= decoded.truncated;
+                validate_access_stage(&mut stage_access, static_access.as_ref());
+                result.total = result.total.saturating_add(decoded.total);
+                result.truncated |= decoded.truncated;
+                stage_access
+            }
+        };
+        if let Some(existing) = result
             .stages
-            .into_iter()
-            .find(|entry| entry.stage == shader_stage)
-            .unwrap_or(lampas_shader::access_trace::StageAccess {
-                stage: shader_stage,
-                bindings: Vec::new(),
-                heaps: Vec::new(),
-                addresses: Vec::new(),
-                unresolved: false,
-                truncated: false,
-            });
-        stage_access.unresolved |= unresolved || decoded.truncated;
-        stage_access.truncated |= decoded.truncated;
-        validate_access_stage(&mut stage_access, static_access.as_ref());
-        result.total = result.total.saturating_add(decoded.total);
-        result.truncated |= decoded.truncated;
-        result.stages.push(stage_access);
+            .iter_mut()
+            .find(|entry| entry.stage == stage_access.stage)
+        {
+            merge_stage_access(existing, stage_access);
+        } else {
+            result.stages.push(stage_access);
+        }
     }
     result.stages.sort_by_key(|entry| entry.stage.vulkan_flag());
     Ok(result)
@@ -10671,6 +10736,8 @@ pub fn dynamic_access_frame(
                     | md::Command::DrawIndexedInstanced { .. }
                     | md::Command::Dispatch { .. }
                     | md::Command::DispatchMesh { .. }
+                    | md::Command::DispatchRays { .. }
+                    | md::Command::DispatchGraph { .. }
                     | md::Command::ExecuteIndirect { .. }
             )
         })

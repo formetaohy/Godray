@@ -125,9 +125,25 @@ fn parse_resource_id(field: &str) -> Option<u32> {
     u32::try_from(value).ok()
 }
 
-pub(crate) fn parse_resources(ir: &str) -> HashMap<(u8, u32), Range> {
+#[derive(Clone)]
+pub(crate) struct ResourceEntry {
+    id: u32,
+    class_code: u8,
+    class: BindingClass,
+    space: u32,
+    lower: u32,
+    upper: u32,
+    symbol: Option<String>,
+}
+
+fn resource_symbol(field: &str) -> Option<String> {
+    let at = field.find('@')?;
+    Some(field[at..].trim().to_owned())
+}
+
+pub(crate) fn parse_resource_entries(ir: &str) -> Vec<ResourceEntry> {
     let nodes = metadata_nodes(ir);
-    let mut result = HashMap::new();
+    let mut result = Vec::new();
     let resources = ir.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("!dx.resources = ")?.trim();
         let inner = rest.strip_prefix("!{")?.strip_suffix('}')?.trim();
@@ -165,18 +181,67 @@ pub(crate) fn parse_resources(ir: &str) -> HashMap<(u8, u32), Range> {
             let lower = parse_resource_id(&fields[4]).unwrap_or(0);
             let count = parse_resource_id(&fields[5]).unwrap_or(1).max(1);
             let upper = lower.saturating_add(count).saturating_sub(1);
-            result.insert(
-                (u8::try_from(class_code).unwrap_or(0), id),
-                Range {
-                    class: class_of(u8::try_from(class_code).unwrap_or(0)),
-                    space,
-                    lower,
-                    upper,
-                },
-            );
+            result.push(ResourceEntry {
+                id,
+                class_code: u8::try_from(class_code).unwrap_or(0),
+                class: class_of(u8::try_from(class_code).unwrap_or(0)),
+                space,
+                lower,
+                upper,
+                symbol: fields.get(1).and_then(|field| resource_symbol(field)),
+            });
         }
     }
     result
+}
+
+pub(crate) fn parse_resources(ir: &str) -> HashMap<(u8, u32), Range> {
+    let mut result = HashMap::new();
+    for entry in parse_resource_entries(ir) {
+        result.insert(
+            (entry.class_code, entry.id),
+            Range {
+                class: entry.class,
+                space: entry.space,
+                lower: entry.lower,
+                upper: entry.upper,
+            },
+        );
+    }
+    result
+}
+
+pub(crate) fn parse_resource_globals(ir: &str) -> HashMap<String, Range> {
+    let mut result = HashMap::new();
+    for entry in parse_resource_entries(ir) {
+        let Some(symbol) = entry.symbol else {
+            continue;
+        };
+        result.insert(
+            symbol,
+            Range {
+                class: entry.class,
+                space: entry.space,
+                lower: entry.lower,
+                upper: entry.upper,
+            },
+        );
+    }
+    result
+}
+
+pub(crate) fn global_range(line: &str, globals: &HashMap<String, Range>) -> Option<Range> {
+    globals
+        .iter()
+        .find(|(symbol, _)| line.contains(symbol.as_str()))
+        .map(|(_, range)| *range)
+}
+
+pub(crate) fn operand_value(arg: &str) -> Option<String> {
+    let token = arg.split_whitespace().last()?;
+    token
+        .starts_with('%')
+        .then(|| token.trim_end_matches([')', ',']).to_owned())
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -241,12 +306,33 @@ fn handle_pointers(text: &str) -> Vec<String> {
     names
 }
 
+pub(crate) fn mentions_op(text: &str, name: &str) -> bool {
+    let needle = format!("dx.op.{name}");
+    let mut offset = 0;
+    while let Some(found) = text[offset..].find(&needle) {
+        let end = offset + found + needle.len();
+        if text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| matches!(ch, '(' | '"' | '.'))
+        {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
 pub(crate) fn call_parts(line: &str) -> Option<(&str, Vec<String>)> {
-    let callee_start = line.find("@dx.op.")?;
-    let after = &line[callee_start + "@dx.op.".len()..];
+    let callee_start = line.find("dx.op.")?;
+    let after = &line[callee_start + "dx.op.".len()..];
     let open = after.find('(')?;
-    let full_name = &after[..open];
-    let base = full_name.split('.').next().unwrap_or(full_name);
+    let full_name = after[..open].trim_end_matches('"');
+    let base = full_name
+        .split('.')
+        .next()
+        .unwrap_or(full_name)
+        .trim_matches('"');
     let rest = &after[open + 1..];
     let close = rest.find(")  ; ").or_else(|| rest.rfind(')'))?;
     let args = split_top_level(&rest[..close]);
@@ -283,7 +369,7 @@ fn definition(line: &str) -> Option<String> {
 }
 
 fn parse_origin(line: &str) -> Option<Range> {
-    if !line.contains("@dx.op.createHandleFromBinding(") {
+    if !mentions_op(line, "createHandleFromBinding") {
         return None;
     }
     let (_, args) = call_parts(line)?;
@@ -296,7 +382,7 @@ fn parse_origin(line: &str) -> Option<Range> {
 }
 
 fn parse_create_handle(line: &str, resources: &HashMap<(u8, u32), Range>) -> Option<Range> {
-    if !line.contains("@dx.op.createHandle(") {
+    if !mentions_op(line, "createHandle") {
         return None;
     }
     let (_, args) = call_parts(line)?;
@@ -319,6 +405,7 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         return None;
     }
     let resources = parse_resources(ir);
+    let globals = parse_resource_globals(ir);
     let lines: Vec<&str> = ir
         .lines()
         .map(strip_comment)
@@ -334,17 +421,22 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
             let Some(result) = definition(line) else {
                 continue;
             };
-            if line.contains("@dx.op.createHandleFromHeap(") {
+            if mentions_op(line, "createHandleFromHeap") {
                 if opaque.insert(result) {
                     changed = true;
                 }
                 continue;
             }
-            let range = if line.contains("@dx.op.createHandleFromBinding(") {
+            let range = if mentions_op(line, "createHandleFromBinding") {
                 parse_origin(line)
-            } else if line.contains("@dx.op.createHandle(") {
+            } else if mentions_op(line, "createHandle") {
                 parse_create_handle(line, &resources)
-            } else if line.contains("@dx.op.annotateHandle(") {
+            } else if mentions_op(line, "createHandleForLib") {
+                call_parts(line).and_then(|(_, args)| {
+                    let handle = operand_value(args.get(1)?)?;
+                    origins.get(&handle).copied()
+                })
+            } else if mentions_op(line, "annotateHandle") {
                 call_parts(line).and_then(|(_, args)| {
                     let handle = handle_variables(args.get(1)?).first()?.clone();
                     if opaque.contains(&handle) {
@@ -357,6 +449,8 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
                 handle_pointers(line)
                     .first()
                     .and_then(|pointer| pointer_origins.get(pointer).copied())
+            } else if line.contains(" = load ") {
+                global_range(line, &globals)
             } else {
                 None
             };
@@ -396,7 +490,7 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
     let mut write_ranges = BTreeSet::new();
     let mut complete = true;
     for line in &lines {
-        if !line.contains("call ") || !line.contains("@dx.op.") {
+        if !line.contains("call ") || !line.contains("dx.op.") {
             continue;
         }
         let Some((name, _)) = call_parts(line) else {

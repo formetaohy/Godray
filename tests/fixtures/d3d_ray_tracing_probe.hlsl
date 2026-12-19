@@ -42,6 +42,7 @@ void RayGen() {
     payload.value = 0;
     CallShader(0, payload);
     outbuf[6] = payload.value;
+    outbuf[16] = 16;
 }
 
 [shader("miss")]
@@ -50,6 +51,7 @@ void MissA(inout Payload payload : SV_RayPayload) {
     int product = value * 2;
     LampasMessage("miss a %d", value);
     payload.value = product / 2;
+    outbuf[17] = 17;
 }
 
 [shader("miss")]
@@ -58,6 +60,7 @@ void MissB(inout Payload payload : SV_RayPayload) {
     int product = value * 2;
     LampasMessage("miss b %d", value);
     payload.value = product / 2;
+    outbuf[18] = 18;
 }
 
 [shader("callable")]
@@ -66,6 +69,7 @@ void Callable(inout Payload payload : SV_CallableData) {
     int product = value * 2;
     LampasMessage("callable %d", value);
     payload.value = product / 2;
+    outbuf[19] = 19;
 }
 
 [shader("closesthit")]
@@ -77,6 +81,7 @@ void ClosestHit(
     int product = value * 2;
     LampasMessage("closest hit %d", product / 2);
     payload.value += product / 2;
+    outbuf[20] = 20;
 }
 
 [shader("closesthit")]
@@ -88,6 +93,7 @@ void ClosestHitAlt(
     int product = value * 2;
     LampasMessage("closest hit alt %d", product / 2);
     payload.value += product / 2;
+    outbuf[21] = 21;
 }
 
 [shader("anyhit")]
@@ -99,4 +105,5 @@ void AnyHit(
     int product = value * 2;
     LampasMessage("any hit %d", product / 2);
     payload.value += product / 2;
+    outbuf[22] = 22;
 }

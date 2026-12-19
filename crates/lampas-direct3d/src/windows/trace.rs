@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 
 use lampas_core::ObjectId;
@@ -40,6 +40,7 @@ pub(super) struct TracePlan {
     pub invocation: Option<Invocation>,
     pub capacity: u32,
     pub instrumented: TracedShader,
+    pub static_access: Option<lampas_shader::access::AccessSet>,
     pub target: TraceTarget,
 }
 
@@ -771,6 +772,7 @@ struct StateObjectTraceData {
     root_node_mask: u32,
     root_parameter: u32,
     instrumented: TracedShader,
+    static_access: Option<lampas_shader::access::AccessSet>,
 }
 
 pub(super) struct StateObjectPatches {
@@ -1326,6 +1328,7 @@ fn plan_work_graph_trace(
         invocation,
         capacity,
         instrumented: data.instrumented,
+        static_access: data.static_access,
         target: TraceTarget::WorkGraph {
             state_object,
             program_name,
@@ -1348,6 +1351,9 @@ fn prepare_state_object_data(
     let context =
         prepare_state_object_context(capture, state_object, candidate.clone(), mode.word())?;
     let ir = super::dxc::disassemble_ir(&context.library).map_err(windows_error)?;
+    let static_access = matches!(mode, PlanMode::Access { .. })
+        .then(|| lampas_shader::access::dxil_ir(&ir))
+        .flatten();
     let (instrumented_ir, uav_slot, traced) = match mode {
         PlanMode::Trace {
             invocation,
@@ -1435,6 +1441,7 @@ fn prepare_state_object_data(
                         access_unresolved: false,
                         zero_initialized: false,
                     },
+                    static_access,
                 });
             };
             (
@@ -1481,6 +1488,7 @@ fn prepare_state_object_data(
                         access_unresolved: instrumented.unresolved,
                         zero_initialized: false,
                     },
+                    static_access,
                 });
             }
             (
@@ -1509,6 +1517,7 @@ fn prepare_state_object_data(
         root_node_mask: finalized.root_node_mask,
         root_parameter: finalized.root_parameter,
         instrumented: traced,
+        static_access,
     })
 }
 
@@ -1559,6 +1568,7 @@ fn plan_generic_program_trace(
         invocation,
         capacity,
         instrumented: data.instrumented,
+        static_access: data.static_access,
         target: TraceTarget::GenericProgram {
             state_object,
             program_name: program_name.to_owned(),
@@ -1710,6 +1720,9 @@ fn plan_instrumented(
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let instrumented = instrument_pipeline_shader(stage, &bytecode, occupied, mode)?;
+    let static_access = matches!(mode, PlanMode::Access { .. })
+        .then(|| super::shader_access(&bytecode))
+        .flatten();
     let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
@@ -1718,6 +1731,7 @@ fn plan_instrumented(
         invocation,
         capacity,
         instrumented,
+        static_access,
         target: TraceTarget::Pipeline {
             pipeline,
             root_signature,
@@ -1974,25 +1988,267 @@ pub(super) fn plan_counts(
     plan_instrumented(capture, frame, event, stage, export, PlanMode::Counts)
 }
 
+pub(super) struct AccessTarget {
+    pub stage: TraceStage,
+    pub export: Option<String>,
+}
+
 pub(super) struct AccessPlan {
     pub trace: Option<TracePlan>,
     pub unresolved: bool,
     pub static_access: Option<lampas_shader::access::AccessSet>,
 }
 
-pub(super) fn plan_access(
+fn pipeline_event_stages(command: &md::Command) -> Vec<TraceStage> {
+    match command {
+        md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. } => vec![
+            TraceStage::Vertex,
+            TraceStage::TessellationControl,
+            TraceStage::TessellationEvaluation,
+            TraceStage::Geometry,
+            TraceStage::Fragment,
+        ],
+        md::Command::Dispatch { .. } => vec![TraceStage::Compute],
+        md::Command::DispatchMesh { .. } => vec![TraceStage::Task, TraceStage::Mesh],
+        md::Command::ExecuteIndirect { .. } => vec![
+            TraceStage::Vertex,
+            TraceStage::TessellationControl,
+            TraceStage::TessellationEvaluation,
+            TraceStage::Geometry,
+            TraceStage::Fragment,
+            TraceStage::Compute,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn ray_record_export(record: &[u8], identifiers: &BTreeMap<Vec<u8>, String>) -> Option<String> {
+    identifiers.get(record.get(..32)?).cloned()
+}
+
+fn ray_table_exports(
+    capture: &crate::file::Capture,
+    frame: u32,
+    table: &md::BufferRangeStride,
+    identifiers: &BTreeMap<Vec<u8>, String>,
+    used: &mut BTreeSet<String>,
+) {
+    let Some(content) = capture
+        .content(
+            frame,
+            table.address.resource,
+            lampas_model::ContentStage::End,
+        )
+        .or_else(|| {
+            capture.content(
+                frame,
+                table.address.resource,
+                lampas_model::ContentStage::Start,
+            )
+        })
+    else {
+        return;
+    };
+    let Ok(base) = usize::try_from(table.address.offset) else {
+        return;
+    };
+    let Ok(stride) = usize::try_from(table.stride) else {
+        return;
+    };
+    let Ok(size) = usize::try_from(table.size) else {
+        return;
+    };
+    if stride < 32 || size < stride {
+        return;
+    }
+    for index in 0..size / stride {
+        let Some(start) = base.checked_add(index * stride) else {
+            break;
+        };
+        let Some(record) = content.get(start..start.saturating_add(stride)) else {
+            break;
+        };
+        if let Some(export) = ray_record_export(record, identifiers) {
+            used.insert(export);
+        }
+    }
+}
+
+fn ray_used_exports(
+    capture: &crate::file::Capture,
+    frame: u32,
+    state_object: ObjectId,
+    desc: &md::DispatchRaysDesc,
+) -> Result<BTreeSet<String>, Error> {
+    let identifiers: BTreeMap<Vec<u8>, String> = capture
+        .state_object_identifiers
+        .iter()
+        .filter(|((owner, kind, _), _)| {
+            *owner == state_object && *kind == md::IdentifierKind::Shader
+        })
+        .map(|((_, _, name), data)| (data.clone(), name.clone()))
+        .collect();
+    let mut records = BTreeSet::new();
+    if let Some(range) = &desc.ray_generation
+        && let Some(content) = capture
+            .content(
+                frame,
+                range.address.resource,
+                lampas_model::ContentStage::End,
+            )
+            .or_else(|| {
+                capture.content(
+                    frame,
+                    range.address.resource,
+                    lampas_model::ContentStage::Start,
+                )
+            })
+        && let Ok(offset) = usize::try_from(range.address.offset)
+        && let Some(record) = content.get(offset..offset.saturating_add(32))
+        && let Some(export) = ray_record_export(record, &identifiers)
+    {
+        records.insert(export);
+    }
+    for table in [&desc.miss, &desc.hit_group, &desc.callable]
+        .into_iter()
+        .flatten()
+    {
+        ray_table_exports(capture, frame, table, &identifiers, &mut records);
+    }
+    let mut used = BTreeSet::new();
+    for export in records {
+        used.insert(export.clone());
+        if let Some(hit_group) = find_hit_group(capture, state_object, &export, 0)? {
+            for member in [
+                hit_group.closest_hit,
+                hit_group.any_hit,
+                hit_group.intersection,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                used.insert(member);
+            }
+        }
+    }
+    Ok(used)
+}
+
+fn ray_access_targets(
+    capture: &crate::file::Capture,
+    frame: u32,
+    commands: &[&md::Command],
+    index: usize,
+    desc: &md::DispatchRaysDesc,
+) -> Result<Vec<AccessTarget>, Error> {
+    let state_object = scan_state_object(capture, commands, index, "dynamic access trace")?;
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    if object.desc.object_type != 3 {
+        return Err(windows_error(format!(
+            "Direct3D 12 DispatchRays requires a raytracing pipeline state object, got state object {}",
+            state_object.raw()
+        )));
+    }
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let used = ray_used_exports(capture, frame, state_object, desc)?;
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for candidate in candidates {
+        if !supports_ray_stage(candidate.stage) || !seen.insert(candidate.export_name.clone()) {
+            continue;
+        }
+        if !used.is_empty()
+            && !used.contains(&candidate.export_name)
+            && !used.contains(&candidate.original_name)
+        {
+            continue;
+        }
+        targets.push(AccessTarget {
+            stage: candidate.stage,
+            export: Some(candidate.export_name),
+        });
+    }
+    Ok(targets)
+}
+
+fn work_graph_access_targets(
+    capture: &crate::file::Capture,
+    commands: &[&md::Command],
+    index: usize,
+) -> Result<Vec<AccessTarget>, Error> {
+    let mut identifier = None;
+    for command in &commands[..index] {
+        match command {
+            md::Command::SetProgram {
+                program:
+                    md::SetProgram::WorkGraph {
+                        program_identifier, ..
+                    },
+            } => identifier = Some(*program_identifier),
+            md::Command::SetProgram { .. } | md::Command::ClearState { .. } => identifier = None,
+            _ => {}
+        }
+    }
+    let Some(identifier) = identifier else {
+        return Ok(Vec::new());
+    };
+    let (state_object, program_name, _) = find_captured_program(capture, &identifier)?;
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    if object.desc.object_type != 4 {
+        return Err(windows_error(format!(
+            "Direct3D 12 work graph program {program_name:?} requires an executable state object, got state object {}",
+            state_object.raw()
+        )));
+    }
+    let nodes = find_work_graph(capture, state_object, &program_name, 0)?.ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 12 state object {} has no work graph program {program_name:?}",
+            state_object.raw()
+        ))
+    })?;
+    let wanted: BTreeSet<&str> = nodes
+        .iter()
+        .filter(|node| !node.shader.is_empty())
+        .map(|node| node.shader.as_str())
+        .collect();
+    let mut cache = BTreeMap::new();
+    let candidates = collect_exports(capture, state_object, 0, &mut cache)?;
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for candidate in candidates {
+        if candidate.stage != TraceStage::Compute || !seen.insert(candidate.export_name.clone()) {
+            continue;
+        }
+        if !wanted.is_empty()
+            && !wanted.contains(candidate.export_name.as_str())
+            && !wanted.contains(candidate.original_name.as_str())
+        {
+            continue;
+        }
+        targets.push(AccessTarget {
+            stage: TraceStage::Compute,
+            export: Some(candidate.export_name),
+        });
+    }
+    Ok(targets)
+}
+
+pub(super) fn access_targets(
     capture: &crate::file::Capture,
     frame: u32,
     event: u32,
-    stage: TraceStage,
-    capacity: u32,
-) -> Result<Option<AccessPlan>, Error> {
-    if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
-        return Err(windows_error(format!(
-            "shader access trace capacity {capacity} is outside 1..={}",
-            lampas_shader::access_trace::MAX_CAPACITY
-        )));
-    }
+) -> Result<Vec<AccessTarget>, Error> {
     let frame_entry = capture.check_replayable(frame)?;
     if event == 0 {
         return Err(windows_error(
@@ -2004,75 +2260,139 @@ pub(super) fn plan_access(
         .ok()
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
-    let mut pipeline = None;
-    let mut state_object = false;
-    let mut program = false;
-    for command in &commands[..index] {
-        match command {
-            md::Command::SetPipelineState { pipeline: value } => {
-                pipeline = *value;
-                state_object = false;
-                program = false;
+    match commands[index] {
+        md::Command::DispatchRays { desc } => {
+            ray_access_targets(capture, frame, &commands, index, desc)
+        }
+        md::Command::DispatchGraph { input } => {
+            if matches!(input, md::DispatchGraphInput::MlirProgram(_)) {
+                Ok(Vec::new())
+            } else {
+                work_graph_access_targets(capture, &commands, index)
             }
-            md::Command::SetStateObject { .. } => {
-                pipeline = None;
-                state_object = true;
+        }
+        command => {
+            let stages = pipeline_event_stages(command);
+            if stages.is_empty() {
+                return Ok(Vec::new());
             }
-            md::Command::SetProgram { .. } => program = true,
-            md::Command::ClearState { pipeline: value } => {
-                pipeline = *value;
-                state_object = false;
-                program = false;
+            let mut pipeline = None;
+            let mut state_object = None;
+            let mut program = None;
+            for command in &commands[..index] {
+                match command {
+                    md::Command::SetPipelineState { pipeline: value } => {
+                        pipeline = *value;
+                        state_object = None;
+                        program = None;
+                    }
+                    md::Command::SetStateObject {
+                        state_object: value,
+                    } => {
+                        pipeline = None;
+                        state_object = *value;
+                        program = None;
+                    }
+                    md::Command::SetProgram { program: value } => {
+                        program = Some(value.clone());
+                    }
+                    md::Command::ClearState { pipeline: value } => {
+                        pipeline = *value;
+                        state_object = None;
+                        program = None;
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
+            if let Some(md::SetProgram::GenericPipeline { program_identifier }) = program {
+                let (state_object, program_name, _) =
+                    find_captured_program(capture, &program_identifier)?;
+                let candidates = generic_program_candidates(capture, state_object, &program_name)?;
+                let mut seen = BTreeSet::new();
+                let mut targets = Vec::new();
+                for candidate in candidates {
+                    if !stages.contains(&candidate.stage)
+                        || !seen.insert(candidate.export_name.clone())
+                    {
+                        continue;
+                    }
+                    targets.push(AccessTarget {
+                        stage: candidate.stage,
+                        export: Some(candidate.export_name),
+                    });
+                }
+                return Ok(targets);
+            }
+            if state_object.is_some() {
+                return Ok(Vec::new());
+            }
+            let Some(pipeline) = pipeline else {
+                return Ok(Vec::new());
+            };
+            let pipeline_desc = capture
+                .pipelines
+                .get(&pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let mut targets = Vec::new();
+            for stage in stages {
+                let bytecode = match pipeline_desc {
+                    md::PipelineDesc::Graphics(graphics) if is_graphics_stage(stage) => {
+                        graphics_stage_shader(graphics, stage)
+                    }
+                    md::PipelineDesc::Compute(compute) if stage == TraceStage::Compute => {
+                        &compute.cs
+                    }
+                    md::PipelineDesc::Stream(stream) => {
+                        let Some(bytecode) = stream_stage_shader(stream, stage) else {
+                            continue;
+                        };
+                        bytecode
+                    }
+                    _ => continue,
+                };
+                if !bytecode.is_empty() && lampas_shader::dxil::is_dxil_container(bytecode) {
+                    targets.push(AccessTarget {
+                        stage,
+                        export: None,
+                    });
+                }
+            }
+            Ok(targets)
         }
     }
-    if state_object || program || pipeline.is_none() {
-        return Ok(None);
+}
+
+pub(super) fn plan_access(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    target: &AccessTarget,
+    capacity: u32,
+) -> Result<AccessPlan, Error> {
+    if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
+        return Err(windows_error(format!(
+            "shader access trace capacity {capacity} is outside 1..={}",
+            lampas_shader::access_trace::MAX_CAPACITY
+        )));
     }
-    let (pipeline, _) =
-        match scan_binding_mode(capture, &commands, index, stage, "dynamic access trace")? {
-            ShaderBinding::GenericProgram { .. } => return Ok(None),
-            ShaderBinding::Pipeline {
-                pipeline,
-                root_signature,
-            } => (pipeline, root_signature),
-        };
-    let Some(pipeline_desc) = capture.pipelines.get(&pipeline) else {
-        return Err(Error::MissingPipeline {
-            pipeline: pipeline.raw(),
-        });
-    };
-    let bytecode = match pipeline_desc {
-        md::PipelineDesc::Graphics(graphics) if is_graphics_stage(stage) => {
-            graphics_stage_shader(graphics, stage)
-        }
-        md::PipelineDesc::Compute(compute) if stage == TraceStage::Compute => &compute.cs,
-        md::PipelineDesc::Stream(stream) => match stream_stage_shader(stream, stage) {
-            Some(bytecode) => bytecode,
-            None => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    if bytecode.is_empty() || !lampas_shader::dxil::is_dxil_container(bytecode) {
-        return Ok(None);
-    }
-    let plan = plan_instrumented(
+    let mut plan = plan_instrumented(
         capture,
         frame,
         event,
-        stage,
-        None,
+        target.stage,
+        target.export.as_deref(),
         PlanMode::Access { capacity },
     )?;
     let unresolved = plan.instrumented.access_unresolved;
+    let static_access = plan.static_access.take();
     let trace = (plan.instrumented.access_sites > 0 && !unresolved).then_some(plan);
-    let static_access = super::shader_access(bytecode);
-    Ok(Some(AccessPlan {
+    Ok(AccessPlan {
         trace,
         unresolved,
         static_access,
-    }))
+    })
 }
 
 pub(super) struct MessagePlan {
@@ -2515,6 +2835,7 @@ pub(super) fn plan_messages(
             invocation: None,
             capacity,
             instrumented,
+            static_access: None,
             target: TraceTarget::Pipeline {
                 pipeline,
                 root_signature,
@@ -2620,6 +2941,7 @@ fn plan_raytracing_trace(
         root_node_mask,
         root_parameter,
         instrumented: shader,
+        static_access,
     } = data;
     let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
@@ -2629,6 +2951,7 @@ fn plan_raytracing_trace(
         invocation,
         capacity,
         instrumented: shader,
+        static_access,
         target: TraceTarget::Raytracing {
             state_object,
             patches,
@@ -2935,6 +3258,10 @@ pub(super) fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u
         ));
     }
     let desc = unsafe { &*pointer };
+    let preserved_flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0
+        | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT.0
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0;
     let mut owned = OwnedRootSignature {
         version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         flags: D3D12_ROOT_SIGNATURE_FLAGS(0),
@@ -2971,7 +3298,7 @@ pub(super) fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u
                 std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize)
             });
         }
-        owned.flags = D3D12_ROOT_SIGNATURE_FLAGS(desc.Flags.0 & 0x41);
+        owned.flags = D3D12_ROOT_SIGNATURE_FLAGS(desc.Flags.0 & preserved_flags);
     } else if desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_2 {
         let desc = unsafe { &desc.Anonymous.Desc_1_2 };
         owned.version = D3D_ROOT_SIGNATURE_VERSION_1_2;
@@ -3001,7 +3328,7 @@ pub(super) fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u
                 std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize)
             });
         }
-        owned.flags = D3D12_ROOT_SIGNATURE_FLAGS(desc.Flags.0 & 0x41);
+        owned.flags = D3D12_ROOT_SIGNATURE_FLAGS(desc.Flags.0 & preserved_flags);
     } else if desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_1 {
         let desc = unsafe { &desc.Anonymous.Desc_1_1 };
         let params = if desc.NumParameters == 0 {
@@ -3030,7 +3357,7 @@ pub(super) fn materialize_root_signature(blob: &[u8], slot: u32) -> Result<Vec<u
                 std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize)
             });
         }
-        owned.flags = D3D12_ROOT_SIGNATURE_FLAGS(desc.Flags.0 & 0x41);
+        owned.flags = D3D12_ROOT_SIGNATURE_FLAGS(desc.Flags.0 & preserved_flags);
     } else {
         return Err(windows_error(format!(
             "Direct3D 12 root signature version {} is not supported",
@@ -3519,6 +3846,95 @@ mod tests {
                 .contains("program identifier that was not recorded by capture"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn work_graph_access_targets_follow_node_exports() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lampas-shader/tests/fixtures/node_lib68.dxil"
+        ))
+        .expect("node library fixture");
+        let mut graph = work_graph();
+        if let md::StateSubobject::WorkGraph { nodes, .. } = &mut graph {
+            nodes[0].shader = "main".to_owned();
+        }
+        let capture = write_capture(
+            "work-graph-access",
+            md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 4,
+                    roots: vec![0, 1],
+                    subobjects: vec![
+                        md::StateSubobject::DxilLibrary {
+                            library: bytes,
+                            exports: Vec::new(),
+                        },
+                        graph,
+                    ],
+                },
+            },
+            vec![7; 32],
+            vec![
+                md::Command::SetProgram {
+                    program: md::SetProgram::WorkGraph {
+                        program_identifier: program_identifier([7; 32]),
+                        flags: 1,
+                        backing_memory: None,
+                        node_local_root_arguments_table: None,
+                    },
+                },
+                dispatch_graph(node_input()),
+            ],
+        );
+        let targets = access_targets(&capture, 1, 2).expect("work graph access targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].stage, TraceStage::Compute);
+        assert_eq!(targets[0].export.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn generic_program_access_targets_follow_program_exports() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lampas-shader/tests/fixtures/cbuffer_cs66.dxil"
+        ))
+        .expect("compute library fixture");
+        let capture = write_capture(
+            "generic-access",
+            md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 4,
+                    roots: vec![0, 1],
+                    subobjects: vec![
+                        md::StateSubobject::DxilLibrary {
+                            library: bytes,
+                            exports: Vec::new(),
+                        },
+                        md::StateSubobject::GenericProgram {
+                            program_name: "main".to_owned(),
+                            exports: vec!["main".to_owned()],
+                            subobjects: Vec::new(),
+                        },
+                    ],
+                },
+            },
+            vec![7; 32],
+            vec![
+                md::Command::SetProgram {
+                    program: md::SetProgram::GenericPipeline {
+                        program_identifier: program_identifier([7; 32]),
+                    },
+                },
+                md::Command::Dispatch { x: 1, y: 1, z: 1 },
+            ],
+        );
+        let targets = access_targets(&capture, 1, 2).expect("generic program access targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].stage, TraceStage::Compute);
+        assert_eq!(targets[0].export.as_deref(), Some("main"));
     }
 
     #[test]

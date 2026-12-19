@@ -8,6 +8,7 @@ use lampas_shader::access::BindingClass;
 use lampas_shader::access_trace::{DynamicAccess, StageAccess};
 use lampas_shader::reflect::ShaderStage;
 
+use crate::BindingReport;
 use crate::adapter::Error;
 use crate::adapter::direct3d::descriptor_resource_id;
 use crate::adapter::direct3d::report::{
@@ -102,6 +103,132 @@ pub(crate) fn stage_by_name(name: &str) -> Option<ShaderStage> {
     .find(|stage| stage.name() == name)
 }
 
+fn head_access(entry: &lampas_shader::access_trace::BindingElementAccess) -> Option<Access> {
+    role_access(entry.access)
+}
+
+fn bind_kind(class: BindingClass) -> Option<&'static str> {
+    match class {
+        BindingClass::ConstantBuffer => Some("cbuffer"),
+        BindingClass::ShaderResource => Some("srv"),
+        BindingClass::UnorderedAccess => Some("uav"),
+        BindingClass::Buffer | BindingClass::Texture => None,
+    }
+}
+
+fn push_dynamic_binding(
+    resources: &mut BTreeMap<ObjectId, ResourceDynamicAccess>,
+    resource: ObjectId,
+    access: Access,
+    element: ElementAccess,
+) {
+    let record = resources
+        .entry(resource)
+        .or_insert_with(|| ResourceDynamicAccess {
+            resource,
+            access,
+            elements: Vec::new(),
+            ranges: Vec::new(),
+        });
+    record.access = merge_access(Some(record.access), access);
+    if !record.elements.contains(&element) {
+        record.elements.push(element);
+    }
+}
+
+fn bound_descriptor_heap(capture: &Capture, state: &D3d12State) -> Option<ObjectId> {
+    state.heaps.iter().copied().find(|heap| {
+        capture
+            .descriptor_heaps
+            .get(heap)
+            .is_some_and(|desc| desc.heap_type == 0)
+    })
+}
+
+fn heap_resource(state: &D3d12State, heap: Option<ObjectId>, index: u32) -> Option<ObjectId> {
+    let reference = md::DescriptorRef { heap: heap?, index };
+    state.descriptor(reference).and_then(descriptor_resource_id)
+}
+
+pub(crate) fn map_state_object_access(
+    capture: &Capture,
+    state: &D3d12State,
+    dynamic: &DynamicAccess,
+    bindings: &[BindingReport],
+) -> EventDynamicAccess {
+    let mut stages = Vec::new();
+    let mut resources: BTreeMap<ObjectId, ResourceDynamicAccess> = BTreeMap::new();
+    let heap = bound_descriptor_heap(capture, state);
+    for stage in &dynamic.stages {
+        if !stage.complete() {
+            continue;
+        }
+        let report_stage = match (&state.program, stage.stage) {
+            (Some(md::SetProgram::WorkGraph { .. }), ShaderStage::Compute) => "node",
+            _ => stage.stage.name(),
+        };
+        if !stages.contains(&stage.stage) {
+            stages.push(stage.stage);
+        }
+        if let Some(report_stage) = stage_by_name(report_stage)
+            && !stages.contains(&report_stage)
+        {
+            stages.push(report_stage);
+        }
+        for entry in &stage.bindings {
+            let Some(register) = entry.binding.binding.checked_add(entry.element) else {
+                continue;
+            };
+            let Some(kind) = bind_kind(entry.binding.class) else {
+                continue;
+            };
+            let Some(access) = head_access(entry) else {
+                continue;
+            };
+            let element = ElementAccess {
+                stage: stage.stage.name(),
+                set: entry.binding.space,
+                binding: entry.binding.binding,
+                element: entry.element,
+                access: ReportBindingAccess::from_shader(entry.access),
+            };
+            for binding in bindings.iter().filter(|binding| {
+                binding.stage == report_stage
+                    && binding.kind == kind
+                    && binding.set == entry.binding.space
+                    && binding.binding == register
+            }) {
+                let Some(resource) = binding.resource else {
+                    continue;
+                };
+                push_dynamic_binding(&mut resources, resource, access, element.clone());
+            }
+        }
+        for entry in &stage.heaps {
+            let Some(access) = role_access(entry.access) else {
+                continue;
+            };
+            let Some(resource) = heap_resource(state, heap, entry.index) else {
+                continue;
+            };
+            let record = resources
+                .entry(resource)
+                .or_insert_with(|| ResourceDynamicAccess {
+                    resource,
+                    access,
+                    elements: Vec::new(),
+                    ranges: Vec::new(),
+                });
+            record.access = merge_access(Some(record.access), access);
+        }
+    }
+    for record in resources.values_mut() {
+        record.elements.sort();
+        record.elements.dedup();
+    }
+    EventDynamicAccess { stages, resources }
+}
+
 pub(crate) fn map_event_access(
     capture: &Capture,
     command: &md::Command,
@@ -127,12 +254,7 @@ pub(crate) fn map_event_access(
             label: "root",
         })
         .collect();
-    let heap = state.heaps.iter().copied().find(|heap| {
-        capture
-            .descriptor_heaps
-            .get(heap)
-            .is_some_and(|desc| desc.heap_type == 0)
-    });
+    let heap = bound_descriptor_heap(capture, state);
     for stage in &dynamic.stages {
         if !stage.complete() {
             continue;
@@ -170,6 +292,22 @@ pub(crate) fn map_event_access(
             let Some(access) = role_access(entry.access) else {
                 continue;
             };
+            let element = ElementAccess {
+                stage: stage.stage.name(),
+                set: entry.binding.space,
+                binding: entry.binding.binding,
+                element: entry.element,
+                access: ReportBindingAccess::from_shader(entry.access),
+            };
+            push_dynamic_binding(&mut resources, resource, access, element);
+        }
+        for entry in &stage.heaps {
+            let Some(resource) = heap_resource(state, heap, entry.index) else {
+                continue;
+            };
+            let Some(access) = role_access(entry.access) else {
+                continue;
+            };
             let record = resources
                 .entry(resource)
                 .or_insert_with(|| ResourceDynamicAccess {
@@ -179,40 +317,6 @@ pub(crate) fn map_event_access(
                     ranges: Vec::new(),
                 });
             record.access = merge_access(Some(record.access), access);
-            let element = ElementAccess {
-                stage: stage.stage.name(),
-                set: entry.binding.space,
-                binding: entry.binding.binding,
-                element: entry.element,
-                access: ReportBindingAccess::from_shader(entry.access),
-            };
-            if !record.elements.contains(&element) {
-                record.elements.push(element);
-            }
-        }
-        if let Some(heap) = heap {
-            for entry in &stage.heaps {
-                let reference = md::DescriptorRef {
-                    heap,
-                    index: entry.index,
-                };
-                let Some(resource) = state.descriptor(reference).and_then(descriptor_resource_id)
-                else {
-                    continue;
-                };
-                let Some(access) = role_access(entry.access) else {
-                    continue;
-                };
-                let record = resources
-                    .entry(resource)
-                    .or_insert_with(|| ResourceDynamicAccess {
-                        resource,
-                        access,
-                        elements: Vec::new(),
-                        ranges: Vec::new(),
-                    });
-                record.access = merge_access(Some(record.access), access);
-            }
         }
     }
     for record in resources.values_mut() {
