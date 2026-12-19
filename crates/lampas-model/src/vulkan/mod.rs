@@ -21,6 +21,8 @@ pub mod object;
 pub mod present_timing;
 pub mod push_bank;
 pub mod query;
+pub mod ray_tracing_invocation_reorder;
+pub mod shader_tile_image;
 pub mod sparse;
 pub mod state;
 pub mod state_override;
@@ -99,21 +101,24 @@ pub use object::{
     DescriptorContent, DescriptorCount, DescriptorCounts, DescriptorKind, DescriptorSet,
     DescriptorSetContent, DescriptorSetLayout, ExternalFormatProperties, ExternalHandle,
     ExternalHandleKind, ExternalMemory, FragmentShadingRate, Framebuffer,
-    FramebufferAttachmentImage, GraphicsPipeline, GraphicsShaderGroup, Image, ImageView,
-    ImageViewAddress, ImageViewHandle, ImageViewHandleKey, InternalHandle, InternalHandleTarget,
-    Memory, MemoryBinding, MemoryDeviceGroup, Micromap, MultisampledRenderToSingleSampled,
-    NvAccelerationStructure, Object, OpticalFlowSession, PipelineCoarseSampleOrder,
-    PipelineCoverage, PipelineCoverageToColor, PipelineDepthClampControl,
-    PipelineDiscardRectangles, PipelineFragmentShadingRateEnum, PipelineIndirectBuffer,
-    PipelineLayout, PipelineSampleLocations, PipelineShadingRateImage, PipelineStage,
-    PipelineViewportSwizzle, PipelineViewportWScaling, PushConstantRange, RayTracingPipeline,
-    RayTracingPipelineInterface, RenderPass, RenderPassAttachment, RenderPassSubpass,
-    RenderPassTileShading, RenderingAttachmentLocation, RenderingInputAttachmentIndex,
-    SHADER_CODE_TYPE_BINARY, SHADER_CODE_TYPE_SPIRV, SHADER_LINK_STAGE_FLAG, SHADER_UNUSED,
-    Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal,
-    Shader, ShaderGroup, ShaderObject, ShadingRateReference, Specialization,
-    SpecializationConstant, SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor,
-    TensorView, VertexAttribute, VertexBinding, pipeline_state, swapchain_image_flags,
+    FramebufferAttachmentImage, GraphicsPipeline, GraphicsShaderGroup,
+    IMAGE_COMPRESSION_DEFAULT_EXT, IMAGE_COMPRESSION_DISABLED_EXT,
+    IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT, IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT, Image,
+    ImageCompressionControl, ImageView, ImageViewAddress, ImageViewHandle, ImageViewHandleKey,
+    InternalHandle, InternalHandleTarget, MAX_IMAGE_COMPRESSION_PLANES, Memory, MemoryBinding,
+    MemoryDeviceGroup, Micromap, MultisampledRenderToSingleSampled, NvAccelerationStructure,
+    Object, OpticalFlowSession, PipelineCoarseSampleOrder, PipelineCoverage,
+    PipelineCoverageToColor, PipelineDepthClampControl, PipelineDiscardRectangles,
+    PipelineFragmentShadingRateEnum, PipelineIndirectBuffer, PipelineLayout,
+    PipelineSampleLocations, PipelineShadingRateImage, PipelineStage, PipelineViewportSwizzle,
+    PipelineViewportWScaling, PushConstantRange, RayTracingPipeline, RayTracingPipelineInterface,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, RenderPassTileShading,
+    RenderingAttachmentLocation, RenderingInputAttachmentIndex, SHADER_CODE_TYPE_BINARY,
+    SHADER_CODE_TYPE_SPIRV, SHADER_LINK_STAGE_FLAG, SHADER_UNUSED, Sampler,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Semaphore, SemaphoreExternal, Shader,
+    ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
+    SubpassDependency, SubpassShadingPipeline, Swapchain, Tensor, TensorView, VertexAttribute,
+    VertexBinding, pipeline_state, swapchain_image_flags,
 };
 pub use present_timing::{
     PastPresentationTiming, PresentStageTime, PresentTimingEvent, TimeDomainEntry,
@@ -123,6 +128,8 @@ pub use query::{
     EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
     QueryRange, QueryResult, QueryResultLayout, TimeDomain, statistics_names,
 };
+pub use ray_tracing_invocation_reorder::RayTracingInvocationReorderProperties;
+pub use shader_tile_image::ShaderTileImageProperties;
 pub use sparse::{SparseBufferMemory, SparseImageAspect, SparseImageMemory};
 pub use state::{
     CoarseSampleLocation, CoarseSampleOrder, ColorBlendAdvanced, ColorBlendAttachment,

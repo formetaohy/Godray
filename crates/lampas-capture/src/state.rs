@@ -267,6 +267,9 @@ pub struct PhysicalDeviceData {
     pub shader_instrumentation: Option<lampas_model::vulkan::ShaderInstrumentationProperties>,
     pub shader_instrumentation_metrics: Vec<lampas_model::vulkan::ShaderInstrumentationMetric>,
     pub external_compute_queue: Option<lampas_model::vulkan::ExternalComputeQueueProperties>,
+    pub shader_tile_image: Option<lampas_model::vulkan::ShaderTileImageProperties>,
+    pub ray_tracing_invocation_reorder:
+        Option<lampas_model::vulkan::RayTracingInvocationReorderProperties>,
 }
 
 impl PhysicalDeviceData {
@@ -298,6 +301,8 @@ impl PhysicalDeviceData {
             shader_instrumentation: None,
             shader_instrumentation_metrics: Vec::new(),
             external_compute_queue: None,
+            shader_tile_image: None,
+            ray_tracing_invocation_reorder: None,
         }
     }
 
@@ -324,6 +329,8 @@ impl PhysicalDeviceData {
             shader_instrumentation: self.shader_instrumentation,
             shader_instrumentation_metrics: self.shader_instrumentation_metrics.clone(),
             external_compute_queue: self.external_compute_queue,
+            shader_tile_image: self.shader_tile_image,
+            ray_tracing_invocation_reorder: self.ray_tracing_invocation_reorder,
         }
     }
 }
@@ -350,7 +357,7 @@ pub struct AttachmentLayouts {
     pub stencil: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SwapchainTemplate {
     pub format: u32,
     pub extent: [u32; 2],
@@ -358,6 +365,7 @@ pub struct SwapchainTemplate {
     pub readable: bool,
     pub array_layers: u32,
     pub flags: u32,
+    pub compression: Option<lampas_model::vulkan::ImageCompressionControl>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2601,6 +2609,24 @@ pub fn register_object_shared(
 ) -> ObjectId {
     let id = allocate_object_id(kind, handle);
     register_allocated_object_shared(id, device, handle, object, entry);
+    id
+}
+
+pub fn register_inline_shader_shared(
+    device: vk::Device,
+    shader: lampas_model::vulkan::Shader,
+) -> ObjectId {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let handle =
+        (1usize << (usize::BITS - 1)) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = allocate_object_id(ObjectKind::Shader, handle);
+    register_allocated_object_shared(
+        id,
+        device,
+        handle,
+        Object::Shader(shader),
+        ResourceEntry::Other,
+    );
     id
 }
 
@@ -4851,7 +4877,7 @@ pub fn swapchain_template_shared(swapchain: vk::SwapchainKHR) -> Option<Swapchai
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&(swapchain.as_raw() as usize))
-        .map(|entry| entry.0)
+        .map(|entry| entry.0.clone())
 }
 
 pub fn unregister_swapchain_shared(swapchain: vk::SwapchainKHR) -> Vec<ObjectId> {

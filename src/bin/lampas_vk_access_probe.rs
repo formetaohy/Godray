@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
+use ash::vk::Handle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -417,10 +418,32 @@ fn run() -> Result<(), String> {
         .shader_storage_buffer_array_dynamic_indexing(true)
         .shader_uniform_buffer_array_dynamic_indexing(true);
     let mut features12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+    let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+    let enable_maintenance5 =
+        if has_extension(&instance, found.physical, ash::khr::maintenance5::NAME)? {
+            let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut query = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut supported12)
+                .push_next(&mut maintenance5);
+            unsafe { instance.get_physical_device_features2(found.physical, &mut query) };
+            maintenance5.p_next = std::ptr::null_mut();
+            maintenance5.maintenance5 == vk::TRUE
+        } else {
+            false
+        };
+    if enable_maintenance5 {
+        maintenance5.maintenance5 = vk::TRUE;
+    }
     let mut features2 = vk::PhysicalDeviceFeatures2::default()
         .features(features)
         .push_next(&mut features12);
-    let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
+    if enable_maintenance5 {
+        features2 = features2.push_next(&mut maintenance5);
+    }
+    let mut device_extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+    if enable_maintenance5 {
+        device_extensions.push(ash::khr::maintenance5::NAME.as_ptr());
+    }
     let device_create = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_create)
         .enabled_extension_names(&device_extensions)
@@ -568,6 +591,49 @@ fn run() -> Result<(), String> {
         create_storage_image(&instance, found.physical, &device)?;
     let (image1, image1_memory, image1_view) =
         create_storage_image(&instance, found.physical, &device)?;
+    let maintenance5_buffer = if enable_maintenance5 {
+        let usage2 = vk::BufferUsageFlags2KHR::from_raw(
+            vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER.as_raw() as u64,
+        );
+        let mut create = vk::BufferCreateInfo::default()
+            .size(16)
+            .usage(vk::BufferUsageFlags::empty())
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let usage_info = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage2);
+        create.p_next = (&usage_info as *const vk::BufferUsageFlags2CreateInfoKHR<'_>).cast();
+        let buffer = unsafe { device.create_buffer(&create, None) }
+            .map_err(|error| format!("create usage2 buffer: {error}"))?;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory_type = find_memory_type(
+            &instance,
+            found.physical,
+            &requirements,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            )
+        }
+        .map_err(|error| format!("allocate usage2 buffer memory: {error}"))?;
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }
+            .map_err(|error| format!("bind usage2 buffer memory: {error}"))?;
+        let mut view_create = vk::BufferViewCreateInfo::default()
+            .buffer(buffer)
+            .format(vk::Format::R32_UINT)
+            .offset(0)
+            .range(16);
+        let view_usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage2);
+        view_create.p_next = (&view_usage as *const vk::BufferUsageFlags2CreateInfoKHR<'_>).cast();
+        let view = unsafe { device.create_buffer_view(&view_create, None) }
+            .map_err(|error| format!("create usage2 buffer view: {error}"))?;
+        Some((Buffer { buffer, memory }, view))
+    } else {
+        None
+    };
 
     let set_layout_bindings = [
         vk::DescriptorSetLayoutBinding::default()
@@ -683,14 +749,22 @@ fn run() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("pipeline layout: {error}"))?;
-    let module = unsafe {
-        device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader), None)
-    }
-    .map_err(|error| format!("compute shader module: {error}"))?;
-    let stage = vk::PipelineShaderStageCreateInfo::default()
+    let module = if enable_maintenance5 {
+        vk::ShaderModule::null()
+    } else {
+        unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader), None)
+        }
+        .map_err(|error| format!("compute shader module: {error}"))?
+    };
+    let inline_module = vk::ShaderModuleCreateInfo::default().code(&shader);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main");
+    if enable_maintenance5 {
+        stage.p_next = (&inline_module as *const vk::ShaderModuleCreateInfo<'_>).cast();
+    }
     let pipeline = unsafe {
         device.create_compute_pipelines(
             vk::PipelineCache::null(),
@@ -703,7 +777,9 @@ fn run() -> Result<(), String> {
         )
     }
     .map_err(|(_, error)| format!("compute pipeline: {error}"))?[0];
-    unsafe { device.destroy_shader_module(module, None) };
+    if !module.is_null() {
+        unsafe { device.destroy_shader_module(module, None) };
+    }
 
     let pool_create = vk::CommandPoolCreateInfo::default()
         .queue_family_index(found.queue_family)
@@ -859,6 +935,11 @@ fn run() -> Result<(), String> {
         device.destroy_command_pool(command_pool, None);
         device.destroy_pipeline(pipeline, None);
         device.destroy_pipeline_layout(pipeline_layout, None);
+        if let Some((buffer, view)) = maintenance5_buffer {
+            device.destroy_buffer_view(view, None);
+            device.destroy_buffer(buffer.buffer, None);
+            device.free_memory(buffer.memory, None);
+        }
         device.destroy_descriptor_pool(pool, None);
         device.destroy_descriptor_set_layout(set_layout, None);
         device.destroy_image_view(image1_view, None);

@@ -1402,7 +1402,16 @@ fn copy_buffer_region_span(
             let row_bytes = row_blocks.saturating_mul(element);
             let slice_bytes = row_bytes.saturating_mul(height_blocks);
             let layer_bytes = slice_bytes.saturating_mul(depth_blocks);
-            let layers = u64::from(region.image_subresource.layer_count.max(1));
+            let layers = capture
+                .image_levels(image)
+                .map(|(mip_levels, array_layers)| {
+                    u64::from(
+                        SubresourceRange::of_layers(region.image_subresource)
+                            .normalized(mip_levels, array_layers)
+                            .layer_count,
+                    )
+                })
+                .unwrap_or_else(|| u64::from(region.image_subresource.layer_count.max(1)));
             let last = layer_bytes
                 .saturating_mul(layers.saturating_sub(1))
                 .saturating_add(slice_bytes.saturating_mul(depth_blocks.saturating_sub(1)))

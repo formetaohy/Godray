@@ -174,6 +174,30 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 ),
             );
         }
+        if let Some(tile) = device.shader_tile_image {
+            fact(
+                "shaderTileImage",
+                format!(
+                    "coherentReadAccelerated={} readSampleFromPixelRateInvocation={} readFromHelperInvocation={}",
+                    flag(tile.coherent_read_accelerated),
+                    flag(tile.read_sample_from_pixel_rate_invocation),
+                    flag(tile.read_from_helper_invocation)
+                ),
+            );
+        }
+        if let Some(reorder) = device.ray_tracing_invocation_reorder {
+            fact(
+                "rayTracingInvocationReorder",
+                format!(
+                    "hint={} maxSbtRecordIndex={}",
+                    reorder.hint_name(),
+                    reorder
+                        .max_shader_binding_table_record_index
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "-".to_owned())
+                ),
+            );
+        }
         for (index, metric) in device.shader_instrumentation_metrics.iter().enumerate() {
             fact(
                 "instrumentationMetric",
@@ -745,6 +769,28 @@ fn device_group_binding_text(group: &lampas_model::vulkan::MemoryDeviceGroup) ->
     text
 }
 
+fn image_compression_detail(compression: &lampas_model::vulkan::ImageCompressionControl) -> String {
+    let mut text = format!(
+        " compression={}",
+        names::image_compression_flags(compression.flags)
+    );
+    if compression.plane_count > 0 {
+        text.push_str(&format!(" compressionPlanes={}", compression.plane_count));
+    }
+    if !compression.fixed_rate_flags.is_empty() {
+        text.push_str(&format!(
+            " fixedRates={}",
+            compression
+                .fixed_rate_flags
+                .iter()
+                .map(|flags| names::image_compression_fixed_rate_flags(*flags))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    text
+}
+
 pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
     match &entry.object {
         Object::Buffer(buffer) => {
@@ -762,13 +808,19 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             }
             text
         }
-        Object::BufferView(view) => format!(
-            "buffer={} format={} offset={} size={}",
-            label(capture, view.buffer),
-            names::format(view.format).unwrap_or("?"),
-            view.offset,
-            bytes(view.size)
-        ),
+        Object::BufferView(view) => {
+            let mut text = format!(
+                "buffer={} format={} offset={} size={}",
+                label(capture, view.buffer),
+                names::format(view.format).unwrap_or("?"),
+                view.offset,
+                bytes(view.size)
+            );
+            if let Some(usage) = view.usage_flags2 {
+                text.push_str(&format!(" usage={}", names::buffer_usage(usage)));
+            }
+            text
+        }
         Object::Image(image) => {
             let mut text = format!(
                 "size={}x{}x{} format={} mips={} layers={} samples={} usage={} tiling={} layout={} content={} mem={}",
@@ -798,6 +850,9 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                     first.offset,
                     bytes(first.size)
                 ));
+            }
+            if let Some(compression) = &image.compression {
+                text.push_str(&image_compression_detail(compression));
             }
             if let Some(memory) = capture.sparse_images.get(&entry.id) {
                 text.push_str(&sparse_image_detail(memory));
@@ -1198,29 +1253,35 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 "binary".to_owned()
             }
         }
-        Object::Swapchain(swapchain) => format!(
-            "size={}x{} format={} images={} present={}{}{}{}",
-            swapchain.extent[0],
-            swapchain.extent[1],
-            names::format(swapchain.format).unwrap_or("?"),
-            swapchain.image_count,
-            names::present_mode(swapchain.present_mode).unwrap_or("?"),
-            if swapchain.present_timing {
-                " presentTiming"
-            } else {
-                ""
-            },
-            if swapchain.flags != 0 {
-                format!(" flags={}", names::swapchain_create(swapchain.flags))
-            } else {
-                String::new()
-            },
-            if swapchain.device_group_modes != 0 {
-                format!(" deviceGroupModes={:#x}", swapchain.device_group_modes)
-            } else {
-                String::new()
+        Object::Swapchain(swapchain) => {
+            let mut text = format!(
+                "size={}x{} format={} images={} present={}{}{}{}",
+                swapchain.extent[0],
+                swapchain.extent[1],
+                names::format(swapchain.format).unwrap_or("?"),
+                swapchain.image_count,
+                names::present_mode(swapchain.present_mode).unwrap_or("?"),
+                if swapchain.present_timing {
+                    " presentTiming"
+                } else {
+                    ""
+                },
+                if swapchain.flags != 0 {
+                    format!(" flags={}", names::swapchain_create(swapchain.flags))
+                } else {
+                    String::new()
+                },
+                if swapchain.device_group_modes != 0 {
+                    format!(" deviceGroupModes={:#x}", swapchain.device_group_modes)
+                } else {
+                    String::new()
+                }
+            );
+            if let Some(compression) = &swapchain.compression {
+                text.push_str(&image_compression_detail(compression));
             }
-        ),
+            text
+        }
         Object::CommandBuffer(command_buffer) => format!("level={}", command_buffer.level),
         Object::CommandPool(command_pool) => format!(
             "family={} flags={:#x}",

@@ -661,6 +661,20 @@ fn is_atomic_opcode(opcode: Op) -> bool {
     )
 }
 
+fn ray_tracing_acceleration_operand(opcode: Op) -> Option<usize> {
+    match opcode {
+        Op::TraceRayKHR | Op::TraceNV | Op::TraceMotionNV | Op::TraceRayMotionNV => Some(0),
+        Op::RayQueryInitializeKHR => Some(1),
+        Op::HitObjectTraceRayEXT
+        | Op::HitObjectTraceRayMotionEXT
+        | Op::HitObjectTraceReorderExecuteEXT
+        | Op::HitObjectTraceMotionReorderExecuteEXT
+        | Op::HitObjectTraceRayNV
+        | Op::HitObjectTraceRayMotionNV => Some(1),
+        _ => None,
+    }
+}
+
 fn is_image_read_opcode(opcode: Op) -> bool {
     matches!(
         opcode,
@@ -918,6 +932,17 @@ fn collect_sites(
                             origins,
                             descriptors,
                             pointer_operand,
+                            false,
+                            BindingAccess::from_bools(true, false),
+                        );
+                    }
+                    opcode if ray_tracing_acceleration_operand(opcode).is_some() => {
+                        let index = ray_tracing_acceleration_operand(opcode).unwrap_or(0);
+                        emit_binding_sites(
+                            &mut emissions,
+                            origins,
+                            descriptors,
+                            instruction.operands.get(index).and_then(id_ref),
                             false,
                             BindingAccess::from_bools(true, false),
                         );

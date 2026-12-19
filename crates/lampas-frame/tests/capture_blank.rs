@@ -468,6 +468,8 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
         }),
         shader_instrumentation_metrics: Vec::new(),
         external_compute_queue: None,
+        shader_tile_image: None,
+        ray_tracing_invocation_reorder: None,
     };
     let mut later = base.clone();
     later.push_constant_bank = None;

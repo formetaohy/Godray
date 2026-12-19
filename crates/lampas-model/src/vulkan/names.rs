@@ -729,6 +729,39 @@ pub fn swapchain_create(value: u32) -> String {
     )
 }
 
+pub fn image_compression_flags(value: u32) -> String {
+    if value == 0 {
+        return "DEFAULT".to_owned();
+    }
+    combine(
+        &[
+            (1, "FIXED_RATE_DEFAULT"),
+            (2, "FIXED_RATE_EXPLICIT"),
+            (4, "DISABLED"),
+        ],
+        value,
+    )
+}
+
+pub fn image_compression_fixed_rate_flags(value: u32) -> String {
+    if value == 0 {
+        return "NONE".to_owned();
+    }
+    let mut remaining = value;
+    let mut parts = Vec::new();
+    for bit in 0..24 {
+        let mask = 1u32 << bit;
+        if remaining & mask != 0 {
+            parts.push(format!("{}BPC", bit + 1));
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        parts.push("unknown".to_owned());
+    }
+    parts.join("|")
+}
+
 pub fn sample_count(value: u32) -> String {
     combine(
         &[

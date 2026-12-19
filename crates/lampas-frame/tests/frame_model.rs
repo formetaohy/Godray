@@ -325,6 +325,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
             downsample_factors: None,
             optical_flow_usage: None,
             tiling_control: None,
+            compression: None,
 
             initial_layout: 1,
             memory: MemoryBinding::default(),
@@ -747,6 +748,7 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
                 downsample_factors: None,
                 optical_flow_usage: Some(1),
                 tiling_control: None,
+                compression: None,
 
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
@@ -918,6 +920,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             downsample_factors: None,
             optical_flow_usage: None,
             tiling_control: None,
+            compression: None,
 
             initial_layout: 0,
             memory: MemoryBinding::default(),
@@ -2285,6 +2288,7 @@ fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
                 downsample_factors: None,
                 optical_flow_usage: None,
                 tiling_control: None,
+                compression: None,
                 initial_layout: 1,
                 memory: MemoryBinding::default(),
                 memory_group: None,

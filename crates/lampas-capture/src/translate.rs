@@ -17,12 +17,13 @@ use lampas_model::vulkan::{
     BuildRange, ColorBlendAttachment, ComputePipeline, ConservativeRasterization,
     DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, DeviceGroupRenderPass,
     DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
-    GraphicsShaderGroup, Image, ImageView, MemoryHeap, MemoryType, NvAccelerationStructure, Object,
-    PipelineIndirectBuffer, PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo,
-    RayTracingPipeline, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
-    SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject,
-    ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
-    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    GraphicsShaderGroup, Image, ImageCompressionControl, ImageView, MemoryHeap, MemoryType,
+    NvAccelerationStructure, Object, PipelineIndirectBuffer, PipelineLayout, PipelineStage,
+    PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect, RenderPass, RenderPassAttachment,
+    RenderPassSubpass, Sampler, SamplerCustomBorderColor, SamplerYcbcrConversion, Shader,
+    ShaderGroup, ShaderObject, ShadingRateReference, Specialization, SpecializationConstant,
+    StencilOpState, SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport,
+    pipeline_state,
 };
 
 pub fn c_string(pointer: *const std::ffi::c_char) -> String {
@@ -444,6 +445,43 @@ pub(crate) fn device_group_render_pass(
     })
 }
 
+pub fn image_compression_control(
+    next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::ImageCompressionControl> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::ImageCompressionControlEXT<'_>>(
+            next,
+            vk::StructureType::IMAGE_COMPRESSION_CONTROL_EXT.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let plane_count = info.compression_control_plane_count;
+    let fixed_rate_flags = if plane_count == 0 || info.p_fixed_rate_flags.is_null() {
+        Vec::new()
+    } else if plane_count > lampas_model::vulkan::MAX_IMAGE_COMPRESSION_PLANES {
+        crate::state::blocker_now(format!(
+            "VkImageCompressionControlEXT carries {plane_count} compression planes, more than lampas models"
+        ));
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_fixed_rate_flags.cast_const(), plane_count as usize)
+        }
+        .iter()
+        .map(|flags| flags.as_raw())
+        .collect()
+    };
+    Some(ImageCompressionControl {
+        flags: info.flags.as_raw(),
+        plane_count: if fixed_rate_flags.is_empty() {
+            plane_count.min(lampas_model::vulkan::MAX_IMAGE_COMPRESSION_PLANES)
+        } else {
+            plane_count
+        },
+        fixed_rate_flags,
+    })
+}
+
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
     unmodeled_chain(
         "vkCreateImage",
@@ -457,6 +495,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
             vk::StructureType::OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV.as_raw(),
             VIDEO_ENCODE_DOWNSAMPLED_PICTURE_IMAGE_CREATE_INFO_NV,
             IMAGE_TILING_CONTROL_CREATE_INFO_EXT,
+            vk::StructureType::IMAGE_COMPRESSION_CONTROL_EXT.as_raw(),
         ],
     );
     let view_formats = unsafe {
@@ -538,6 +577,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         downsample_factors,
         optical_flow_usage,
         tiling_control,
+        compression: image_compression_control(info.p_next),
         initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
         memory_group: None,
@@ -548,11 +588,24 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
 }
 
 pub fn buffer_view(info: &vk::BufferViewCreateInfo<'_>, buffer: ObjectId) -> BufferView {
+    let usage_flags2 = unsafe {
+        crate::ffi::chain_find::<vk::BufferUsageFlags2CreateInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).usage.as_raw() });
+    unmodeled_chain(
+        "vkCreateBufferView",
+        info.p_next,
+        &[vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR.as_raw()],
+    );
     BufferView {
         buffer,
         format: info.format.as_raw() as u32,
         offset: info.offset,
         size: info.range,
+        usage_flags2,
     }
 }
 
@@ -1683,10 +1736,34 @@ fn pipeline_stage_node(
     })
 }
 
-fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStage {
+fn inline_shader(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> Option<Shader> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::ShaderModuleCreateInfo<'_>>(
+            stage.p_next,
+            vk::StructureType::SHADER_MODULE_CREATE_INFO.as_raw(),
+        )
+    }?;
+    Some(shader(unsafe { &*pointer }))
+}
+
+fn pipeline_stage(
+    device: vk::Device,
+    stage: &vk::PipelineShaderStageCreateInfo<'_>,
+) -> PipelineStage {
+    let module = if !stage.module.is_null() {
+        crate::state::object_id_of(ObjectKind::Shader, stage.module.as_raw() as usize)
+    } else if let Some(model) = inline_shader(stage) {
+        if device.is_null() {
+            ObjectId::NONE
+        } else {
+            crate::state::register_inline_shader_shared(device, model)
+        }
+    } else {
+        ObjectId::NONE
+    };
     PipelineStage {
         stage: stage.stage.as_raw(),
-        module: crate::state::object_id_of(ObjectKind::Shader, stage.module.as_raw() as usize),
+        module,
         entry_point: c_string(stage.p_name),
         specialization: specialization(stage.p_specialization_info),
         mappings: shader_mappings(stage.p_next),
@@ -1696,6 +1773,7 @@ fn pipeline_stage(stage: &vk::PipelineShaderStageCreateInfo<'_>) -> PipelineStag
 
 pub fn execution_graph_pipeline(
     info: &lampas_model::vulkan::execution_graph::ExecutionGraphPipelineCreateInfoAmdx,
+    device: vk::Device,
 ) -> lampas_model::vulkan::ExecutionGraphPipeline {
     use lampas_model::vulkan::ExecutionGraphPipeline;
     let stages = if info.p_stages.is_null() || info.stage_count == 0 {
@@ -1709,7 +1787,7 @@ pub fn execution_graph_pipeline(
             )
         }
         .iter()
-        .map(pipeline_stage)
+        .map(|stage| pipeline_stage(device, stage))
         .collect()
     };
     let libraries = unsafe {
@@ -1988,6 +2066,7 @@ fn mapping_source(mapping: &RawShaderMapping) -> Option<MappingSource> {
 
 fn pipeline_shader_groups(
     next: *const std::ffi::c_void,
+    device: vk::Device,
 ) -> (Vec<GraphicsShaderGroup>, Vec<ObjectId>) {
     let Some(pointer) = (unsafe {
         crate::ffi::chain_find::<vk::GraphicsPipelineShaderGroupsCreateInfoNV<'_>>(
@@ -2073,7 +2152,7 @@ fn pipeline_shader_groups(
                 None => None,
             };
             GraphicsShaderGroup {
-                stages: stages.iter().map(pipeline_stage).collect(),
+                stages: stages.iter().map(|stage| pipeline_stage(device, stage)).collect(),
                 vertex_bindings,
                 vertex_attributes,
                 patch_control_points,
@@ -2083,13 +2162,16 @@ fn pipeline_shader_groups(
     (groups, referenced)
 }
 
-pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsPipeline {
+pub fn graphics_pipeline(
+    info: &vk::GraphicsPipelineCreateInfo<'_>,
+    device: vk::Device,
+) -> GraphicsPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
             .iter()
-            .map(pipeline_stage)
+            .map(|stage| pipeline_stage(device, stage))
             .collect()
     };
     let (vertex_bindings, vertex_attributes) = vertex_input(info);
@@ -2534,7 +2616,7 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
     let custom_resolve = custom_resolve(info.p_next);
     let attachment_location = rendering_attachment_location(info.p_next);
     let input_attachment_index = rendering_input_attachment_index(info.p_next);
-    let (shader_groups, referenced_pipelines) = pipeline_shader_groups(info.p_next);
+    let (shader_groups, referenced_pipelines) = pipeline_shader_groups(info.p_next, device);
     GraphicsPipeline {
         layout: crate::state::object_id_of(
             ObjectKind::PipelineLayout,
@@ -3316,13 +3398,16 @@ pub fn micromap(info: &vk::MicromapCreateInfoEXT<'_>) -> lampas_model::vulkan::M
     }
 }
 
-pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> RayTracingPipeline {
+pub fn ray_tracing_pipeline(
+    info: &vk::RayTracingPipelineCreateInfoKHR<'_>,
+    device: vk::Device,
+) -> RayTracingPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
             .iter()
-            .map(pipeline_stage)
+            .map(|stage| pipeline_stage(device, stage))
             .collect()
     };
     let groups = if info.p_groups.is_null() {
@@ -3426,13 +3511,14 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
 
 pub fn ray_tracing_pipeline_nv(
     info: &vk::RayTracingPipelineCreateInfoNV<'_>,
+    device: vk::Device,
 ) -> RayTracingPipeline {
     let stages = if info.p_stages.is_null() {
         Vec::new()
     } else {
         unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
             .iter()
-            .map(pipeline_stage)
+            .map(|stage| pipeline_stage(device, stage))
             .collect()
     };
     let groups = if info.p_groups.is_null() {
@@ -3473,13 +3559,16 @@ pub fn ray_tracing_pipeline_nv(
     }
 }
 
-pub fn compute_pipeline(info: &vk::ComputePipelineCreateInfo<'_>) -> ComputePipeline {
+pub fn compute_pipeline(
+    info: &vk::ComputePipelineCreateInfo<'_>,
+    device: vk::Device,
+) -> ComputePipeline {
     ComputePipeline {
         layout: crate::state::object_id_of(
             ObjectKind::PipelineLayout,
             info.layout.as_raw() as usize,
         ),
-        stage: pipeline_stage(&info.stage),
+        stage: pipeline_stage(device, &info.stage),
         flags: info.flags.as_raw(),
         flags2: pipeline_flags2(info.p_next),
         indirect: compute_pipeline_indirect(info.p_next),
@@ -3561,6 +3650,7 @@ pub fn swapchain(info: &vk::SwapchainCreateInfoKHR<'_>) -> Swapchain {
         ),
         flags: info.flags.as_raw(),
         device_group_modes,
+        compression: image_compression_control(info.p_next),
     }
 }
 
@@ -3910,7 +4000,7 @@ mod tests {
             p_multisample_state: &multisample,
             ..Default::default()
         };
-        let pipeline = graphics_pipeline(&info);
+        let pipeline = graphics_pipeline(&info, vk::Device::null());
         let control = pipeline.depth_clamp_control.expect("depth clamp control");
         assert_eq!(control.mode, 1);
         assert_eq!(control.range, Some([0.25, 0.75]));
@@ -4060,10 +4150,14 @@ mod tests {
             p_stencil_input_attachment_index: &stencil_index,
             ..Default::default()
         };
-        let pipeline = graphics_pipeline(&vk::GraphicsPipelineCreateInfo {
-            p_next: (&input_index as *const vk::RenderingInputAttachmentIndexInfoKHR<'_>).cast(),
-            ..Default::default()
-        });
+        let pipeline = graphics_pipeline(
+            &vk::GraphicsPipelineCreateInfo {
+                p_next: (&input_index as *const vk::RenderingInputAttachmentIndexInfoKHR<'_>)
+                    .cast(),
+                ..Default::default()
+            },
+            vk::Device::null(),
+        );
         assert_eq!(
             pipeline.attachment_location,
             Some(lampas_model::vulkan::RenderingAttachmentLocation {
@@ -4171,5 +4265,69 @@ mod tests {
             lampas_model::vulkan::swapchain_image_flags(parsed.flags),
             0x40000
         );
+    }
+
+    #[test]
+    fn captures_image_compression_controls_and_buffer_view_usage2() {
+        let mut fixed = [
+            vk::ImageCompressionFixedRateFlagsEXT::from_raw(1 << 7),
+            vk::ImageCompressionFixedRateFlagsEXT::from_raw(1 << 11),
+        ];
+        let control = vk::ImageCompressionControlEXT {
+            flags: vk::ImageCompressionFlagsEXT::from_raw(2),
+            compression_control_plane_count: fixed.len() as u32,
+            p_fixed_rate_flags: fixed.as_mut_ptr(),
+            ..Default::default()
+        };
+        let expected = Some(lampas_model::vulkan::ImageCompressionControl {
+            flags: 2,
+            plane_count: 2,
+            fixed_rate_flags: vec![1 << 7, 1 << 11],
+        });
+        let image_info = vk::ImageCreateInfo {
+            p_next: (&control as *const vk::ImageCompressionControlEXT<'_>).cast(),
+            ..Default::default()
+        };
+        assert_eq!(super::image(&image_info).compression, expected);
+        let swapchain_info = vk::SwapchainCreateInfoKHR {
+            p_next: (&control as *const vk::ImageCompressionControlEXT<'_>).cast(),
+            ..Default::default()
+        };
+        assert_eq!(swapchain(&swapchain_info).compression, expected);
+        assert_eq!(
+            super::image(&vk::ImageCreateInfo::default()).compression,
+            None
+        );
+
+        let usage = vk::BufferUsageFlags2CreateInfoKHR::default()
+            .usage(vk::BufferUsageFlags2KHR::from_raw(0x1_0000_0040));
+        let view_info = vk::BufferViewCreateInfo {
+            p_next: (&usage as *const vk::BufferUsageFlags2CreateInfoKHR<'_>).cast(),
+            format: vk::Format::R32_UINT,
+            offset: 16,
+            range: 256,
+            ..Default::default()
+        };
+        let view = super::buffer_view(&view_info, ObjectId::from_raw(3));
+        assert_eq!(view.buffer, ObjectId::from_raw(3));
+        assert_eq!(view.usage_flags2, Some(0x1_0000_0040));
+        assert_eq!(
+            super::buffer_view(&vk::BufferViewCreateInfo::default(), ObjectId::from_raw(3))
+                .usage_flags2,
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_inline_pipeline_stage_shader_modules() {
+        let code = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+        let module = vk::ShaderModuleCreateInfo::default().code(&code);
+        let stage = vk::PipelineShaderStageCreateInfo {
+            p_next: (&module as *const vk::ShaderModuleCreateInfo<'_>).cast(),
+            ..Default::default()
+        };
+        let shader = inline_shader(&stage).expect("inline shader module");
+        assert_eq!(shader.code, code);
+        assert!(inline_shader(&vk::PipelineShaderStageCreateInfo::default()).is_none());
     }
 }

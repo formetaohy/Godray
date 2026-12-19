@@ -152,6 +152,9 @@ pub struct PhysicalDeviceInfo {
     pub shader_instrumentation: Option<crate::vulkan::ShaderInstrumentationProperties>,
     pub shader_instrumentation_metrics: Vec<crate::vulkan::ShaderInstrumentationMetric>,
     pub external_compute_queue: Option<crate::vulkan::ExternalComputeQueueProperties>,
+    pub shader_tile_image: Option<crate::vulkan::ShaderTileImageProperties>,
+    pub ray_tracing_invocation_reorder:
+        Option<crate::vulkan::RayTracingInvocationReorderProperties>,
 }
 
 impl PhysicalDeviceInfo {
@@ -211,6 +214,20 @@ impl PhysicalDeviceInfo {
             |writer, metric| metric.encode(writer),
         )?;
         match &self.external_compute_queue {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match &self.shader_tile_image {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        match &self.ray_tracing_invocation_reorder {
             Some(properties) => {
                 writer.bool(true);
                 properties.encode(writer);
@@ -288,6 +305,16 @@ impl PhysicalDeviceInfo {
         } else {
             None
         };
+        let shader_tile_image = if reader.bool()? {
+            Some(crate::vulkan::ShaderTileImageProperties::decode(reader)?)
+        } else {
+            None
+        };
+        let ray_tracing_invocation_reorder = if reader.bool()? {
+            Some(crate::vulkan::RayTracingInvocationReorderProperties::decode(reader)?)
+        } else {
+            None
+        };
         Ok(Self {
             index,
             name,
@@ -310,6 +337,8 @@ impl PhysicalDeviceInfo {
             shader_instrumentation,
             shader_instrumentation_metrics,
             external_compute_queue,
+            shader_tile_image,
+            ray_tracing_invocation_reorder,
         })
     }
 }

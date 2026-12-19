@@ -470,6 +470,7 @@ mod tests {
                 present_timing: true,
                 flags: 0x200,
                 device_group_modes: 0,
+                compression: None,
             }),
         );
         capture.frame_ops.push(FrameOp::Present(Present {

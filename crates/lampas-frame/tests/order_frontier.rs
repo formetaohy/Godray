@@ -102,6 +102,7 @@ fn base_capture() -> Capture {
             downsample_factors: None,
             optical_flow_usage: None,
             tiling_control: None,
+            compression: None,
 
             initial_layout: 0,
             memory: MemoryBinding::default(),
@@ -932,6 +933,64 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
             .warnings
             .iter()
             .any(|warning| warning.contains("node count"))
+    );
+}
+
+#[test]
+fn remaining_array_layers_copy_resolves_against_image_array_layers() {
+    let mut capture = base_capture();
+    let mut object = capture.objects.get(image()).unwrap().object.clone();
+    if let Object::Image(image) = &mut object {
+        image.array_layers = 3;
+    }
+    capture
+        .objects
+        .insert(image(), Some(0), "image".to_owned(), object);
+    submit(
+        &mut capture,
+        1,
+        0,
+        0,
+        1,
+        vec![Command::CopyBufferImage {
+            buffer: buffer(),
+            image: image(),
+            layout: 0,
+            to_image: true,
+            regions: vec![BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: SubresourceLayers {
+                    aspect: 1,
+                    mip_level: 0,
+                    base_array_layer: 1,
+                    layer_count: u32::MAX,
+                },
+                image_offset: [0, 0, 0],
+                image_extent: [16, 16, 1],
+            }],
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    let built = Frame::build(&capture, 0).unwrap();
+    let event = built
+        .events
+        .iter()
+        .find(|event| event.label.starts_with("CopyBufferToImage"))
+        .expect("copy event");
+    let buffer_edge = event
+        .edges
+        .iter()
+        .find(|edge| edge.resource == buffer())
+        .expect("buffer edge");
+    assert_eq!(
+        buffer_edge.span,
+        lampas_frame::ResourceSpan::Bytes {
+            offset: 0,
+            size: 2048
+        }
     );
 }
 

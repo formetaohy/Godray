@@ -351,6 +351,15 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                     record(&origins, image, false, &mut reads);
                 }
             }
+            opcode if ray_tracing_acceleration_operand(opcode).is_some() => {
+                let index = ray_tracing_acceleration_operand(opcode).unwrap_or(0);
+                if let Some(acceleration) = instruction.operands.get(index).and_then(id_ref) {
+                    record(&origins, acceleration, false, &mut reads);
+                    if origins.get(&acceleration).is_none_or(BTreeSet::is_empty) {
+                        incomplete = true;
+                    }
+                }
+            }
             Op::CopyMemory | Op::CopyMemorySized => {
                 if let Some(target) = instruction.operands.first().and_then(id_ref) {
                     record(&origins, target, true, &mut writes);
@@ -413,7 +422,10 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             | Op::Variable
             | Op::Undef
             | Op::Image
-            | Op::ImageTexelPointer => {}
+            | Op::ImageTexelPointer
+            | Op::ColorAttachmentReadEXT
+            | Op::DepthAttachmentReadEXT
+            | Op::StencilAttachmentReadEXT => {}
             _ => {
                 for id in instruction.operands.iter().filter_map(id_ref) {
                     if origins
@@ -629,6 +641,20 @@ fn propagate(
             changed
         }
         _ => false,
+    }
+}
+
+fn ray_tracing_acceleration_operand(opcode: Op) -> Option<usize> {
+    match opcode {
+        Op::TraceRayKHR | Op::TraceNV | Op::TraceMotionNV | Op::TraceRayMotionNV => Some(0),
+        Op::RayQueryInitializeKHR => Some(1),
+        Op::HitObjectTraceRayEXT
+        | Op::HitObjectTraceRayMotionEXT
+        | Op::HitObjectTraceReorderExecuteEXT
+        | Op::HitObjectTraceMotionReorderExecuteEXT
+        | Op::HitObjectTraceRayNV
+        | Op::HitObjectTraceRayMotionNV => Some(1),
+        _ => None,
     }
 }
 

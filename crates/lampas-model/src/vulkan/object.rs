@@ -592,6 +592,69 @@ impl ExternalFormatProperties {
     }
 }
 
+pub const IMAGE_COMPRESSION_DEFAULT_EXT: u32 = 0;
+pub const IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT: u32 = 1;
+pub const IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT: u32 = 2;
+pub const IMAGE_COMPRESSION_DISABLED_EXT: u32 = 4;
+pub const MAX_IMAGE_COMPRESSION_PLANES: u32 = 16;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageCompressionControl {
+    pub flags: u32,
+    pub plane_count: u32,
+    pub fixed_rate_flags: Vec<u32>,
+}
+
+impl ImageCompressionControl {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        if self.plane_count > MAX_IMAGE_COMPRESSION_PLANES {
+            return Err(Error::OutOfRange {
+                kind: "image compression plane count",
+                value: u64::from(self.plane_count),
+                limit: u64::from(MAX_IMAGE_COMPRESSION_PLANES),
+            });
+        }
+        if self.fixed_rate_flags.len() > self.plane_count as usize {
+            return Err(Error::OutOfRange {
+                kind: "image compression fixed rate plane count",
+                value: self.fixed_rate_flags.len() as u64,
+                limit: u64::from(self.plane_count),
+            });
+        }
+        writer.u32(self.flags);
+        writer.u32(self.plane_count);
+        put_vec(writer, &self.fixed_rate_flags, |writer, flags| {
+            writer.u32(*flags);
+            Ok(())
+        })
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let flags = reader.u32()?;
+        let plane_count = reader.u32()?;
+        if plane_count > MAX_IMAGE_COMPRESSION_PLANES {
+            return Err(Error::OutOfRange {
+                kind: "image compression plane count",
+                value: u64::from(plane_count),
+                limit: u64::from(MAX_IMAGE_COMPRESSION_PLANES),
+            });
+        }
+        let fixed_rate_flags = get_vec(reader, |reader| Ok(reader.u32()?))?;
+        if fixed_rate_flags.len() > plane_count as usize {
+            return Err(Error::OutOfRange {
+                kind: "image compression fixed rate plane count",
+                value: fixed_rate_flags.len() as u64,
+                limit: u64::from(plane_count),
+            });
+        }
+        Ok(Self {
+            flags,
+            plane_count,
+            fixed_rate_flags,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Image {
     pub extent: [u32; 3],
@@ -615,6 +678,7 @@ pub struct Image {
     pub downsample_factors: Option<u32>,
     pub optical_flow_usage: Option<u32>,
     pub tiling_control: Option<u32>,
+    pub compression: Option<ImageCompressionControl>,
     pub initial_layout: u32,
     pub memory: MemoryBinding,
     pub memory_group: Option<MemoryDeviceGroup>,
@@ -681,6 +745,13 @@ impl Image {
         put_option_u32(writer, self.downsample_factors);
         put_option_u32(writer, self.optical_flow_usage);
         put_option_u32(writer, self.tiling_control);
+        match &self.compression {
+            Some(compression) => {
+                writer.bool(true);
+                compression.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
         writer.u32(self.initial_layout);
         self.memory.encode(writer);
         match &self.memory_group {
@@ -758,6 +829,11 @@ impl Image {
             downsample_factors: get_option_u32(reader)?,
             optical_flow_usage: get_option_u32(reader)?,
             tiling_control: get_option_u32(reader)?,
+            compression: if reader.bool()? {
+                Some(ImageCompressionControl::decode(reader)?)
+            } else {
+                None
+            },
             initial_layout: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
             memory_group: match reader.bool()? {
@@ -775,6 +851,7 @@ pub struct BufferView {
     pub format: u32,
     pub offset: u64,
     pub size: u64,
+    pub usage_flags2: Option<u64>,
 }
 
 impl BufferView {
@@ -783,6 +860,13 @@ impl BufferView {
         writer.u32(self.format);
         writer.u64(self.offset);
         writer.u64(self.size);
+        match self.usage_flags2 {
+            Some(usage) => {
+                writer.bool(true);
+                writer.u64(usage);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -792,6 +876,11 @@ impl BufferView {
             format: reader.u32()?,
             offset: reader.u64()?,
             size: reader.u64()?,
+            usage_flags2: if reader.bool()? {
+                Some(reader.u64()?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -4869,6 +4958,7 @@ pub struct Swapchain {
     pub present_timing: bool,
     pub flags: u32,
     pub device_group_modes: u32,
+    pub compression: Option<ImageCompressionControl>,
 }
 
 impl Swapchain {
@@ -4881,6 +4971,13 @@ impl Swapchain {
         writer.bool(self.present_timing);
         writer.u32(self.flags);
         writer.u32(self.device_group_modes);
+        match &self.compression {
+            Some(compression) => {
+                writer.bool(true);
+                compression.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -4893,6 +4990,11 @@ impl Swapchain {
             present_timing: reader.bool()?,
             flags: reader.u32()?,
             device_group_modes: reader.u32()?,
+            compression: if reader.bool()? {
+                Some(ImageCompressionControl::decode(reader)?)
+            } else {
+                None
+            },
         })
     }
 }

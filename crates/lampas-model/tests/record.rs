@@ -108,6 +108,8 @@ fn simple_record_variants_round_trip_and_report_identity() {
             shader_instrumentation: None,
             shader_instrumentation_metrics: Vec::new(),
             external_compute_queue: None,
+            shader_tile_image: None,
+            ray_tracing_invocation_reorder: None,
         }),
         Record::DriverState(DriverState {
             physical_device: 2,
@@ -1056,6 +1058,17 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
             external_data_size: 16,
             max_external_queues: 2,
         }),
+        shader_tile_image: Some(lampas_model::vulkan::ShaderTileImageProperties {
+            coherent_read_accelerated: true,
+            read_sample_from_pixel_rate_invocation: false,
+            read_from_helper_invocation: true,
+        }),
+        ray_tracing_invocation_reorder: Some(
+            lampas_model::vulkan::RayTracingInvocationReorderProperties {
+                reordering_hint: 1,
+                max_shader_binding_table_record_index: Some(4096),
+            },
+        ),
     });
     let decoded = round_trip(&physical);
     assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);

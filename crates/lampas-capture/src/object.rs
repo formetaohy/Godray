@@ -1914,7 +1914,7 @@ pub unsafe extern "system" fn create_graphics_pipelines(
         if pipeline.is_null() {
             continue;
         }
-        let object = Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(info)));
+        let object = Object::GraphicsPipeline(Box::new(translate::graphics_pipeline(info, device)));
         state::register_object_shared(
             device,
             ObjectKind::GraphicsPipeline,
@@ -1959,7 +1959,7 @@ pub unsafe extern "system" fn create_compute_pipelines(
         if pipeline.is_null() {
             continue;
         }
-        let object = Object::ComputePipeline(translate::compute_pipeline(info));
+        let object = Object::ComputePipeline(translate::compute_pipeline(info, device));
         state::register_object_shared(
             device,
             ObjectKind::ComputePipeline,
@@ -2007,7 +2007,7 @@ pub unsafe extern "system" fn create_execution_graph_pipelines(
         if pipeline.as_raw() == 0 {
             continue;
         }
-        let mut model = translate::execution_graph_pipeline(info);
+        let mut model = translate::execution_graph_pipeline(info, device);
         if info.flags & vk::PipelineCreateFlags::DERIVATIVE.as_raw() != 0 {
             let base = if info.base_pipeline_handle != 0 {
                 state::object_id_of(
@@ -2963,6 +2963,7 @@ pub unsafe extern "system" fn create_swapchain(
     }
     let info = unsafe { &*create_info };
     let readable = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let object = translate::swapchain(info);
     state::register_swapchain_shared(
         unsafe { *swapchain },
         crate::state::SwapchainTemplate {
@@ -2972,14 +2973,14 @@ pub unsafe extern "system" fn create_swapchain(
             readable,
             array_layers: info.image_array_layers.max(1),
             flags: info.flags.as_raw(),
+            compression: object.compression.clone(),
         },
     );
-    let object = Object::Swapchain(translate::swapchain(info));
     state::register_object_shared(
         device,
         ObjectKind::Swapchain,
         handle_of(unsafe { *swapchain }),
-        object,
+        Object::Swapchain(object),
         ResourceEntry::Other,
     );
     result
@@ -3224,6 +3225,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             downsample_factors: None,
             optical_flow_usage: None,
             tiling_control: None,
+            compression: template.compression.clone(),
             initial_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),
             memory_group: None,
@@ -5409,6 +5411,7 @@ pub unsafe extern "system" fn get_device_combined_image_sampler_index_nvx(
 }
 
 unsafe fn prepare_ray_tracing_pipelines(
+    device: vk::Device,
     count: u32,
     create_infos: *const vk::RayTracingPipelineCreateInfoKHR<'_>,
 ) -> Option<Vec<Option<lampas_model::vulkan::RayTracingPipeline>>> {
@@ -5423,7 +5426,7 @@ unsafe fn prepare_ray_tracing_pipelines(
     Some(
         infos
             .iter()
-            .map(|info| Some(translate::ray_tracing_pipeline(info)))
+            .map(|info| Some(translate::ray_tracing_pipeline(info, device)))
             .collect(),
     )
 }
@@ -5499,7 +5502,8 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
         );
         return result;
     }
-    let Some(models) = (unsafe { prepare_ray_tracing_pipelines(count, create_infos) }) else {
+    let Some(models) = (unsafe { prepare_ray_tracing_pipelines(device, count, create_infos) })
+    else {
         return result;
     };
     match outcome {
@@ -5600,7 +5604,7 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines_nv(
         if pipeline.is_null() {
             continue;
         }
-        let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline_nv(info));
+        let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline_nv(info, device));
         state::register_object_shared(
             device,
             ObjectKind::RayTracingPipeline,

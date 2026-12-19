@@ -537,11 +537,63 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         }
     })
     .filter(|properties| properties.external_data_size != 0 || properties.max_external_queues != 0);
+    let shader_tile_image = unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::shader_tile_image::PhysicalDeviceShaderTileImagePropertiesExt>(
+            chain,
+            lampas_model::vulkan::shader_tile_image::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT,
+        )
+    }
+    .map(|pointer| unsafe {
+        lampas_model::vulkan::ShaderTileImageProperties {
+            coherent_read_accelerated: (*pointer).shader_tile_image_coherent_read_accelerated != 0,
+            read_sample_from_pixel_rate_invocation: (*pointer)
+                .shader_tile_image_read_sample_from_pixel_rate_invocation
+                != 0,
+            read_from_helper_invocation: (*pointer).shader_tile_image_read_from_helper_invocation
+                != 0,
+        }
+    })
+    .filter(|properties| {
+        properties.coherent_read_accelerated
+            || properties.read_sample_from_pixel_rate_invocation
+            || properties.read_from_helper_invocation
+    });
+    let ray_tracing_invocation_reorder = unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::ray_tracing_invocation_reorder::PhysicalDeviceRayTracingInvocationReorderPropertiesExt>(
+            chain,
+            lampas_model::vulkan::ray_tracing_invocation_reorder::STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_EXT,
+        )
+    }
+    .map(|pointer| lampas_model::vulkan::RayTracingInvocationReorderProperties {
+        reordering_hint: unsafe { (*pointer).reordering_hint as u32 },
+        max_shader_binding_table_record_index: Some(unsafe {
+            (*pointer).max_shader_binding_table_record_index
+        }),
+    })
+    .filter(|properties| {
+        properties.reordering_hint != 0
+            || properties
+                .max_shader_binding_table_record_index
+                .is_some_and(|index| index != 0)
+    })
+    .or_else(|| unsafe {
+        crate::ffi::chain_find::<lampas_model::vulkan::ray_tracing_invocation_reorder::PhysicalDeviceRayTracingInvocationReorderPropertiesNv>(
+            chain,
+            lampas_model::vulkan::ray_tracing_invocation_reorder::STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV,
+        )
+    }
+    .map(|pointer| lampas_model::vulkan::RayTracingInvocationReorderProperties {
+        reordering_hint: unsafe { (*pointer).reordering_hint as u32 },
+        max_shader_binding_table_record_index: None,
+    }))
+    .filter(|properties| properties.reordering_hint != 0);
     state::update_physical_device_shared(physical_device, |data| {
         let changed = data.push_constant_bank != push
             || data.pipeline_binary != binary
             || data.shader_instrumentation != instrumentation
-            || data.external_compute_queue != external_compute_queue;
+            || data.external_compute_queue != external_compute_queue
+            || data.shader_tile_image != shader_tile_image
+            || data.ray_tracing_invocation_reorder != ray_tracing_invocation_reorder;
         if push.is_some() {
             data.push_constant_bank = push;
         }
@@ -553,6 +605,12 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         }
         if external_compute_queue.is_some() {
             data.external_compute_queue = external_compute_queue;
+        }
+        if shader_tile_image.is_some() {
+            data.shader_tile_image = shader_tile_image;
+        }
+        if ray_tracing_invocation_reorder.is_some() {
+            data.ray_tracing_invocation_reorder = ray_tracing_invocation_reorder;
         }
         changed
     });
@@ -597,6 +655,45 @@ fn probe_extension_properties(
             external_data_size: 0,
             max_external_queues: 0,
         };
+        let mut tail: *mut c_void = std::ptr::null_mut();
+        let supported = |name: &std::ffi::CStr| unsafe {
+            crate::translate::device_extension_supported(
+                instance.get_instance_proc_addr,
+                instance.instance,
+                physical_device,
+                name,
+            )
+        };
+        let mut shader_tile_image =
+            lampas_model::vulkan::shader_tile_image::PhysicalDeviceShaderTileImagePropertiesExt {
+                s_type: lampas_model::vulkan::shader_tile_image::STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT,
+                p_next: tail,
+                ..Default::default()
+            };
+        if supported(c"VK_EXT_shader_tile_image") {
+            shader_tile_image.p_next = tail;
+            tail = (&raw mut shader_tile_image).cast();
+        }
+        let mut reorder_ext = lampas_model::vulkan::ray_tracing_invocation_reorder::PhysicalDeviceRayTracingInvocationReorderPropertiesExt {
+            s_type: lampas_model::vulkan::ray_tracing_invocation_reorder::STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_EXT,
+            p_next: tail,
+            reordering_hint: 0,
+            max_shader_binding_table_record_index: 0,
+        };
+        if supported(c"VK_EXT_ray_tracing_invocation_reorder") {
+            reorder_ext.p_next = tail;
+            tail = (&raw mut reorder_ext).cast();
+        }
+        let mut reorder_nv = lampas_model::vulkan::ray_tracing_invocation_reorder::PhysicalDeviceRayTracingInvocationReorderPropertiesNv {
+            s_type: lampas_model::vulkan::ray_tracing_invocation_reorder::STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV,
+            p_next: tail,
+            reordering_hint: 0,
+        };
+        if supported(c"VK_NV_ray_tracing_invocation_reorder") {
+            reorder_nv.p_next = tail;
+            tail = (&raw mut reorder_nv).cast();
+        }
+        external_compute.p_next = tail;
         instrumentation.p_next = (&raw mut external_compute).cast();
         binary.p_next = (&raw mut instrumentation).cast();
         push.p_next = (&raw mut binary).cast();

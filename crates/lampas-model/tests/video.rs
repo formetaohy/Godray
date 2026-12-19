@@ -135,6 +135,7 @@ fn sample_image() -> Image {
         downsample_factors: None,
         optical_flow_usage: None,
         tiling_control: None,
+        compression: None,
         initial_layout: 0,
         memory: MemoryBinding::default(),
         memory_group: None,

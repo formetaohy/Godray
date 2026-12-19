@@ -326,6 +326,144 @@ fn image_view_detail_reports_nvx_handles_and_address() {
 }
 
 #[test]
+fn detail_reports_compression_controls_usage2_and_device_extension_properties() {
+    use lampas_cli::report::detail;
+    use lampas_model::vulkan::{
+        BufferView, Image, ImageCompressionControl, PhysicalDeviceInfo,
+        RayTracingInvocationReorderProperties, ShaderTileImageProperties, Swapchain,
+    };
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    let image = ObjectId::from_raw(1);
+    capture.objects.insert(
+        image,
+        None,
+        "compressed".to_owned(),
+        Object::Image(Image {
+            extent: [8, 8, 1],
+            format: 37,
+            external_format: None,
+            external_properties: None,
+            migration_format: None,
+            migration_sampled: false,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x10,
+            flags: 0,
+            tiling: 1,
+            image_type: 1,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            downsample_factors: None,
+            optical_flow_usage: None,
+            tiling_control: None,
+            compression: Some(ImageCompressionControl {
+                flags: 2,
+                plane_count: 2,
+                fixed_rate_flags: vec![1 << 7, 1 << 11],
+            }),
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+            memory_group: None,
+            video_profiles: Vec::new(),
+        }),
+    );
+    let view = ObjectId::from_raw(2);
+    capture.objects.insert(
+        view,
+        None,
+        "view".to_owned(),
+        Object::BufferView(BufferView {
+            buffer: ObjectId::from_raw(9),
+            format: 98,
+            offset: 0,
+            size: 64,
+            usage_flags2: Some(0x1_0000_0040),
+        }),
+    );
+    let swapchain = ObjectId::from_raw(3);
+    capture.objects.insert(
+        swapchain,
+        None,
+        "swap".to_owned(),
+        Object::Swapchain(Swapchain {
+            format: 44,
+            extent: [64, 32],
+            image_count: 2,
+            present_mode: 2,
+            present_timing: false,
+            flags: 0,
+            device_group_modes: 0,
+            compression: Some(ImageCompressionControl {
+                flags: 4,
+                plane_count: 0,
+                fixed_rate_flags: Vec::new(),
+            }),
+        }),
+    );
+    let text = detail(&capture, 0, capture.objects.get(image).unwrap());
+    assert!(
+        text.contains("compression=FIXED_RATE_EXPLICIT compressionPlanes=2 fixedRates=8BPC,12BPC"),
+        "{text}"
+    );
+    let text = detail(&capture, 0, capture.objects.get(view).unwrap());
+    assert!(
+        text.contains("usage=INDEX_BUFFER|MEMORY_DECOMPRESSION_BIT_EXT"),
+        "{text}"
+    );
+    let text = detail(&capture, 0, capture.objects.get(swapchain).unwrap());
+    assert!(text.contains("compression=DISABLED"), "{text}");
+
+    capture.physical_devices.push(PhysicalDeviceInfo {
+        index: 0,
+        name: "gpu".to_owned(),
+        vendor_id: 1,
+        device_id: 2,
+        driver_version: 3,
+        device_type: 2,
+        api_version: 0x0040_0000,
+        driver_name: "driver".to_owned(),
+        driver_info: "info".to_owned(),
+        memory_heaps: Vec::new(),
+        memory_types: Vec::new(),
+        queue_families: Vec::new(),
+        noncoherent_atom: 256,
+        timestamp_period: 1.0,
+        device_uuid: [0; 16],
+        driver_uuid: [0; 16],
+        push_constant_bank: None,
+        pipeline_binary: None,
+        shader_instrumentation: None,
+        shader_instrumentation_metrics: Vec::new(),
+        external_compute_queue: None,
+        shader_tile_image: Some(ShaderTileImageProperties {
+            coherent_read_accelerated: true,
+            read_sample_from_pixel_rate_invocation: false,
+            read_from_helper_invocation: true,
+        }),
+        ray_tracing_invocation_reorder: Some(RayTracingInvocationReorderProperties {
+            reordering_hint: 1,
+            max_shader_binding_table_record_index: Some(4096),
+        }),
+    });
+    let frame = Frame::build(&capture, 0).unwrap();
+    let text = summary(&capture, Path::new("capture.lcap"), &frame);
+    assert!(
+        text.contains(
+            "shaderTileImage coherentReadAccelerated=1 readSampleFromPixelRateInvocation=0 readFromHelperInvocation=1\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("rayTracingInvocationReorder hint=REORDER maxSbtRecordIndex=4096\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn detail_reports_ray_tracing_pipeline_flags2() {
     use lampas_cli::report::detail;
     use lampas_model::vulkan::RayTracingPipeline;

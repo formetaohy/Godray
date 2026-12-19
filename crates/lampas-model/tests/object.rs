@@ -3,11 +3,12 @@ use lampas_core::ObjectKind;
 use lampas_core::binary::{Reader, Writer};
 use lampas_model::Error;
 use lampas_model::vulkan::{
-    Buffer, CuFunction, CuModule, CudaFunction, CudaModule, DedicatedMemory, DescriptorBinding,
-    DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorCounts,
-    DescriptorKind, DescriptorSetLayout, ExternalFormatProperties, ExternalHandle,
-    ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, MemoryDeviceGroup, Object,
-    OpticalFlowSession, Rect, SamplerYcbcrConversion, Tensor, TensorView,
+    Buffer, BufferView, CuFunction, CuModule, CudaFunction, CudaModule, DedicatedMemory,
+    DescriptorBinding, DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent,
+    DescriptorCounts, DescriptorKind, DescriptorSetLayout, ExternalFormatProperties,
+    ExternalHandle, ExternalHandleKind, ExternalMemory, Image, ImageCompressionControl, Memory,
+    MemoryBinding, MemoryDeviceGroup, Object, OpticalFlowSession, Rect, SamplerYcbcrConversion,
+    Tensor, TensorView,
 };
 
 fn round_trip_object(object: Object) -> Object {
@@ -54,6 +55,11 @@ fn sample_image() -> Image {
         downsample_factors: Some(0x15),
         optical_flow_usage: Some(0x2),
         tiling_control: Some(2),
+        compression: Some(ImageCompressionControl {
+            flags: 2,
+            plane_count: 2,
+            fixed_rate_flags: vec![1 << 7, 0],
+        }),
         initial_layout: 5,
         memory: MemoryBinding {
             memory: Some(ObjectId::from_raw(9)),
@@ -113,6 +119,14 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     assert_eq!(decoded.stencil_usage, Some(8));
     assert_eq!(decoded.downsample_factors, Some(0x15));
     assert_eq!(decoded.optical_flow_usage, Some(0x2));
+    assert_eq!(
+        decoded.compression,
+        Some(lampas_model::vulkan::ImageCompressionControl {
+            flags: 2,
+            plane_count: 2,
+            fixed_rate_flags: vec![1 << 7, 0],
+        })
+    );
     assert_eq!(decoded.initial_layout, 5);
     assert_eq!(decoded.memory.memory, Some(ObjectId::from_raw(9)));
     assert_eq!(decoded.memory.offset, 128);
@@ -287,6 +301,48 @@ fn buffer_round_trips_extended_usage_flags() {
     assert_eq!(decoded.usage, 0x1_0002_0123);
     assert_eq!(decoded.device_address_alignment, Some(0x10000));
     assert!(decoded.usage_flags2);
+}
+
+#[test]
+fn buffer_view_round_trips_extended_usage_flags() {
+    let view = BufferView {
+        buffer: ObjectId::from_raw(5),
+        format: 37,
+        offset: 64,
+        size: 1024,
+        usage_flags2: Some(0x1_0000_0040),
+    };
+    let Object::BufferView(decoded) = round_trip_object(Object::BufferView(view)) else {
+        panic!("expected buffer view object");
+    };
+    assert_eq!(decoded.buffer, ObjectId::from_raw(5));
+    assert_eq!(decoded.format, 37);
+    assert_eq!(decoded.offset, 64);
+    assert_eq!(decoded.size, 1024);
+    assert_eq!(decoded.usage_flags2, Some(0x1_0000_0040));
+
+    let plain = BufferView {
+        usage_flags2: None,
+        ..decoded
+    };
+    let Object::BufferView(decoded) = round_trip_object(Object::BufferView(plain)) else {
+        panic!("expected buffer view object");
+    };
+    assert_eq!(decoded.usage_flags2, None);
+}
+
+#[test]
+fn image_compression_control_rejects_plane_mismatch() {
+    let control = lampas_model::vulkan::ImageCompressionControl {
+        flags: 2,
+        plane_count: 1,
+        fixed_rate_flags: vec![1, 2],
+    };
+    let mut writer = Writer::new();
+    assert!(matches!(
+        control.encode(&mut writer),
+        Err(Error::OutOfRange { .. })
+    ));
 }
 
 #[test]
@@ -1049,12 +1105,25 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
         present_timing: false,
         flags: 0x100,
         device_group_modes: 0x4,
+        compression: Some(lampas_model::vulkan::ImageCompressionControl {
+            flags: 2,
+            plane_count: 2,
+            fixed_rate_flags: vec![1 << 7, 1 << 11],
+        }),
     };
     let Object::Swapchain(decoded) = round_trip_object(Object::Swapchain(swapchain)) else {
         panic!("expected swapchain object");
     };
     assert_eq!(decoded.flags, 0x100);
     assert_eq!(decoded.device_group_modes, 0x4);
+    assert_eq!(
+        decoded.compression,
+        Some(lampas_model::vulkan::ImageCompressionControl {
+            flags: 2,
+            plane_count: 2,
+            fixed_rate_flags: vec![1 << 7, 1 << 11],
+        })
+    );
     assert_eq!(
         lampas_model::vulkan::swapchain_image_flags(0x1 | 0x2 | 0x4 | 0x100),
         0x1 | 0x800 | 0x8 | 0x40000

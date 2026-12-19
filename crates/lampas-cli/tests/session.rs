@@ -698,6 +698,8 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
                     description: "shader cycles".to_owned(),
                 }],
                 external_compute_queue: None,
+                shader_tile_image: None,
+                ray_tracing_invocation_reorder: None,
             }),
         ),
         (
@@ -1002,6 +1004,7 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
                 downsample_factors: None,
                 optical_flow_usage: None,
                 tiling_control: None,
+                compression: None,
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
                 memory_group: None,

@@ -2129,6 +2129,12 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     if incoming.external_compute_queue.is_some() {
         target.external_compute_queue = incoming.external_compute_queue;
     }
+    if incoming.shader_tile_image.is_some() {
+        target.shader_tile_image = incoming.shader_tile_image;
+    }
+    if incoming.ray_tracing_invocation_reorder.is_some() {
+        target.ray_tracing_invocation_reorder = incoming.ray_tracing_invocation_reorder;
+    }
 }
 
 #[cfg(test)]

@@ -3929,11 +3929,19 @@ impl Scene {
             .buffers
             .get(&view.buffer)
             .ok_or(Error::MissingObject(view.buffer.raw()))?;
-        let info = vk::BufferViewCreateInfo::default()
+        let mut info = vk::BufferViewCreateInfo::default()
             .buffer(buffer)
             .format(vk::Format::from_raw(view.format as i32))
             .offset(view.offset)
             .range(view.size);
+        let mut usage2 = view.usage_flags2.map(|usage| {
+            vk::BufferUsageFlags2CreateInfoKHR::default()
+                .usage(vk::BufferUsageFlags2KHR::from_raw(usage))
+        });
+        if let Some(usage2) = usage2.as_mut() {
+            usage2.p_next = info.p_next;
+            info.p_next = (usage2 as *const vk::BufferUsageFlags2CreateInfoKHR<'_>).cast();
+        }
         let handle = check("vkCreateBufferView", unsafe {
             context.device.create_buffer_view(&info, None)
         })?;
@@ -4069,6 +4077,27 @@ impl Scene {
         if let Some(raw) = tiling_control.as_mut() {
             raw.p_next = create.p_next;
             create.p_next = (raw as *const ImageTilingControlCreateInfoExtRaw).cast();
+        }
+        let mut compression_rates: Vec<vk::ImageCompressionFixedRateFlagsEXT> = Vec::new();
+        let mut compression_control = image.compression.as_ref().map(|compression| {
+            compression_rates.extend(
+                compression
+                    .fixed_rate_flags
+                    .iter()
+                    .map(|flags| vk::ImageCompressionFixedRateFlagsEXT::from_raw(*flags)),
+            );
+            vk::ImageCompressionControlEXT {
+                flags: vk::ImageCompressionFlagsEXT::from_raw(compression.flags),
+                compression_control_plane_count: compression.plane_count,
+                ..Default::default()
+            }
+        });
+        if let Some(control) = compression_control.as_mut() {
+            if !compression_rates.is_empty() {
+                control.p_fixed_rate_flags = compression_rates.as_mut_ptr();
+            }
+            control.p_next = create.p_next;
+            create.p_next = (control as *const vk::ImageCompressionControlEXT<'_>).cast();
         }
         let handle = check("vkCreateImage", unsafe {
             context.device.create_image(&create, None)
