@@ -1,6 +1,7 @@
 mod database;
 mod dxgi;
 mod query;
+mod references;
 mod video;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -434,6 +435,7 @@ struct State {
     records: Vec<md::Record>,
     resources: BTreeMap<u32, LiveResource>,
     root_signatures: BTreeMap<u32, usize>,
+    root_signature_blobs: BTreeMap<u32, Vec<u8>>,
     state_objects: BTreeMap<u32, usize>,
     recorded_identifiers: BTreeSet<(u32, u8, String)>,
     descriptor_heaps: BTreeMap<u32, LiveDescriptorHeap>,
@@ -650,6 +652,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         records: Vec::new(),
         resources: BTreeMap::new(),
         root_signatures: BTreeMap::new(),
+        root_signature_blobs: BTreeMap::new(),
         state_objects: BTreeMap::new(),
         recorded_identifiers: BTreeSet::new(),
         descriptor_heaps: BTreeMap::new(),
@@ -1972,6 +1975,7 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
 
 fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
+    guard.root_signature_blobs.clear();
     guard.descriptor_heaps.clear();
     guard.descriptors.clear();
     guard.descriptor_sequence = 0;
@@ -3665,6 +3669,7 @@ unsafe fn wrap_returned_root_signature(
     let id = guard.next_id;
     guard.next_id += 1;
     guard.root_signatures.insert(id, raw as usize);
+    guard.root_signature_blobs.insert(id, blob.clone());
     if !guard.finished {
         guard.records.push(md::Record::RootSignature {
             id: ObjectId::from_raw(id),
@@ -4935,6 +4940,7 @@ unsafe extern "system" fn device_create_root_signature(
     let id = guard.next_id;
     guard.next_id += 1;
     guard.root_signatures.insert(id, raw as usize);
+    guard.root_signature_blobs.insert(id, bytes.clone());
     guard.records.push(md::Record::RootSignature {
         id: ObjectId::from_raw(id),
         root_signature: md::RootSignature {
@@ -6597,6 +6603,7 @@ unsafe extern "system" fn device_create_root_signature_from_subobject_in_library
     let mut guard = state();
     let id = guard.next_id;
     guard.next_id += 1;
+    guard.root_signature_blobs.insert(id, resolved.clone());
     if !guard.finished {
         guard.records.push(md::Record::RootSignature {
             id: ObjectId::from_raw(id),
@@ -7415,6 +7422,24 @@ unsafe extern "system" fn resource_map(
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Resource_Vtbl) };
+    {
+        let mut guard = state();
+        if !guard.finished {
+            let already = guard
+                .resources
+                .get(&wrapper.object_id)
+                .is_some_and(|resource| resource.mapped.contains_key(&subresource));
+            if !already
+                && let Err(message) = ensure_start_resources(
+                    &mut guard,
+                    &BTreeSet::from([ObjectId::from_raw(wrapper.object_id)]),
+                )
+            {
+                drop(guard);
+                abort_capture(&message);
+            }
+        }
+    }
     let result = unsafe { (vtable.Map)(wrapper.inner, subresource, read_range, output) };
     if result.0 < 0 || output.is_null() {
         return result;
@@ -7611,6 +7636,18 @@ unsafe extern "system" fn resource_write_to_subresource(
 ) -> HRESULT {
     let wrapper = unsafe { wrapper_from(this) };
     let vtable = unsafe { &**(wrapper.inner as *const *const ID3D12Resource_Vtbl) };
+    {
+        let mut guard = state();
+        if !guard.finished
+            && let Err(message) = ensure_start_resources(
+                &mut guard,
+                &BTreeSet::from([ObjectId::from_raw(wrapper.object_id)]),
+            )
+        {
+            drop(guard);
+            abort_capture(&message);
+        }
+    }
     let result = unsafe {
         (vtable.WriteToSubresource)(
             wrapper.inner,
@@ -13144,6 +13181,11 @@ unsafe extern "system" fn queue_execute_command_lists(
             abort_capture(&message);
         }
         apply_descriptor_copies(&mut guard.descriptors, &commands);
+        let referenced = submission_references(&guard, &commands);
+        if let Err(message) = ensure_start_resources(&mut guard, &referenced) {
+            drop(guard);
+            abort_capture(&message);
+        }
         if let State {
             active, resources, ..
         } = &mut *guard
@@ -13183,6 +13225,11 @@ unsafe extern "system" fn queue_execute_command_lists(
         abort_capture(&message);
     }
     apply_descriptor_copies(&mut guard.descriptors, &commands);
+    let referenced = submission_references(&guard, &commands);
+    if let Err(message) = ensure_start_resources(&mut guard, &referenced) {
+        drop(guard);
+        abort_capture(&message);
+    }
     record_present_submission(&mut guard, submission, &stacks);
     drop(guard);
     unsafe { execute_queue(wrapper.inner, &real_lists) };
@@ -13411,6 +13458,13 @@ unsafe extern "system" fn queue_update_tile_mappings(
                 drop(guard);
                 abort_capture(&message);
             }
+            if !resource_id.is_none()
+                && let Err(message) =
+                    ensure_start_resources(&mut guard, &BTreeSet::from([resource_id]))
+            {
+                drop(guard);
+                abort_capture(&message);
+            }
         }
     }
     let vtable = unsafe { queue_vtable(wrapper.inner) };
@@ -13518,6 +13572,17 @@ unsafe extern "system" fn queue_copy_tile_mappings(
         if !guard.finished {
             flush_mapped_buffers(&mut guard);
             if let Err(message) = prepare_queue_operation(&mut guard) {
+                drop(guard);
+                abort_capture(&message);
+            }
+            let mut referenced = BTreeSet::new();
+            if !destination_id.is_none() {
+                referenced.insert(destination_id);
+            }
+            if !source_id.is_none() {
+                referenced.insert(source_id);
+            }
+            if let Err(message) = ensure_start_resources(&mut guard, &referenced) {
                 drop(guard);
                 abort_capture(&message);
             }
@@ -13965,8 +14030,6 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
             }
         })
         .collect();
-    let start_requests: Vec<ReadRequest> = live.iter().map(ReadRequest::new).collect();
-    let start = read_live(guard, &start_requests)?;
     let states: BTreeMap<u32, Vec<u32>> = live
         .iter()
         .map(|resource| (resource.id, resource.states.clone()))
@@ -14022,11 +14085,18 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         frame,
         record_start,
         live,
-        start,
+        start: BTreeMap::new(),
         states,
         layouts,
         queries: query::QueryCapture::default(),
     });
+    let mapped: BTreeSet<ObjectId> = guard
+        .resources
+        .values()
+        .filter(|resource| !resource.mapped.is_empty())
+        .map(|resource| resource.id)
+        .collect();
+    ensure_start_resources(guard, &mapped)?;
     for resource in guard.resources.values_mut() {
         if resource.mapped.is_empty() {
             continue;
@@ -14054,10 +14124,58 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn submission_references(guard: &State, commands: &[md::Command]) -> BTreeSet<ObjectId> {
+    references::collect_submission_references(
+        &guard.descriptors,
+        &guard.root_signature_blobs,
+        commands,
+    )
+    .into_iter()
+    .filter(|resource| guard.resources.contains_key(&resource.raw()))
+    .collect()
+}
+
+fn ensure_start_resources(guard: &mut State, resources: &BTreeSet<ObjectId>) -> Result<(), String> {
+    let Some(active) = guard.active.as_ref() else {
+        return Ok(());
+    };
+    let requests: Vec<ReadRequest> = resources
+        .iter()
+        .filter_map(|resource| {
+            let id = resource.raw();
+            if active.start.contains_key(&id) {
+                return None;
+            }
+            let snapshot = active.live.iter().find(|candidate| candidate.id == id)?;
+            let mut request = ReadRequest::new(snapshot);
+            if let Some(states) = active.states.get(&id) {
+                request.states = states.clone();
+            }
+            if let Some(layouts) = active.layouts.get(&id) {
+                request.layouts = layouts.clone();
+            }
+            Some(request)
+        })
+        .collect();
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let read = read_live(guard, &requests)?;
+    if let Some(active) = guard.active.as_mut() {
+        active.start.extend(read);
+    }
+    Ok(())
+}
+
 fn finish_frame(
     guard: &mut State,
     present: Option<md::Present>,
 ) -> Result<Option<PendingWrite>, String> {
+    if let Some(present) = &present
+        && !present.image.is_none()
+    {
+        ensure_start_resources(guard, &BTreeSet::from([present.image]))?;
+    }
     flush_mapped_buffers(guard);
     let Some(active) = guard.active.take() else {
         return Ok(None);
@@ -14077,6 +14195,7 @@ fn finish_frame(
     let query_results = queries.take_results();
     let end_requests: Vec<ReadRequest> = live
         .iter()
+        .filter(|resource| start.contains_key(&resource.id))
         .map(|resource| {
             let mut request = ReadRequest::new(resource);
             if let Some(current) = states.get(&resource.id) {

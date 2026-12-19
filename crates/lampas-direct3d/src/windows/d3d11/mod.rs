@@ -6,6 +6,7 @@ mod message;
 mod msaa;
 mod query;
 mod query_capture;
+mod reference;
 mod replay;
 mod shader;
 mod snapshot;

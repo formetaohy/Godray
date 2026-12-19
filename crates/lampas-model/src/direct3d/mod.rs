@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod query;
 pub mod queue;
 pub mod raytracing;
+pub mod reference;
 pub mod resource;
 pub mod state_object;
 pub mod state_object_database;
@@ -66,6 +67,7 @@ pub use raytracing::{
     RtAsClusterLimits, RtAsOperationData, RtAsOperationDesc, RtAsOperationInputs,
     RtAsOperationPrebuildInfo, RtAsPartitionedTlasOperationData, TrianglesGeometry,
 };
+pub use reference::{CommandReference, CommandReferences, collect_command_references};
 pub use resource::{
     DepthUavSupport, HeapDesc, HeapType, ProtectedSessionDesc, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,

@@ -32,6 +32,7 @@ use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 use super::content;
 use super::msaa;
 use super::query_capture::{self, LiveQuery, QueryTracker};
+use super::reference;
 use super::translate;
 use crate::d3d11::{planar_layout, resource_layout};
 
@@ -328,6 +329,7 @@ struct State {
     finished: bool,
     records: Vec<md::Record>,
     resources: BTreeMap<u32, LiveResource>,
+    view_resources: BTreeMap<u32, u32>,
     objects: BTreeMap<usize, u32>,
     swapchains: BTreeMap<u32, LiveSwapchain>,
     mapped: Vec<MappedWrite>,
@@ -383,6 +385,121 @@ fn state() -> MutexGuard<'static, State> {
         .expect("direct3d11 capture state exists")
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn capture_start_ids(guard: &mut State, ids: &[ObjectId]) -> Result<(), String> {
+    if guard.finished {
+        return Ok(());
+    }
+    let expected = guard.frames.saturating_add(1);
+    if !guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.frame == expected)
+    {
+        return Ok(());
+    }
+    let mut resources = Vec::new();
+    for id in ids {
+        let raw = id.raw();
+        let resource = if guard.resources.contains_key(&raw) {
+            Some(raw)
+        } else {
+            guard
+                .view_resources
+                .get(&raw)
+                .copied()
+                .filter(|resource| guard.resources.contains_key(resource))
+        };
+        if let Some(resource) = resource
+            && !resources.contains(&resource)
+        {
+            resources.push(resource);
+        }
+    }
+    let device =
+        ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
+    let context = ManuallyDrop::new(unsafe {
+        ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
+    });
+    for id in resources {
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|active| active.start.contains_key(&id))
+        {
+            continue;
+        }
+        let Some((inner, desc)) = guard
+            .resources
+            .get(&id)
+            .map(|resource| (resource.inner, resource.desc.clone()))
+        else {
+            continue;
+        };
+        if !content::snapshot_supported(&desc) {
+            continue;
+        }
+        if content::is_tile_pool(&desc) && guard.pool_texture_mapped(id) {
+            continue;
+        }
+        let data = if content::is_tile_pool(&desc) {
+            let md::ResourceKind::Buffer(buffer) = &desc.kind else {
+                unreachable!("tile pool is a buffer");
+            };
+            unsafe {
+                content::read_tile_pool(
+                    &device,
+                    &context,
+                    inner as *mut c_void,
+                    u64::from(buffer.byte_width),
+                )
+            }
+        } else {
+            let key = guard.keyed_mutex_key(id);
+            let held = guard.keyed_mutex_acquired(id);
+            unsafe {
+                content::read_contents_keyed(
+                    &device,
+                    &context,
+                    inner as *mut c_void,
+                    &desc,
+                    key,
+                    held,
+                )
+            }
+        }
+        .map_err(|message| {
+            format!("Direct3D 11 capture could not read resource {id} start content: {message}")
+        })?;
+        if let Some(active) = guard.active.as_mut() {
+            active.start.insert(id, data);
+        }
+    }
+    Ok(())
+}
+
+fn touch_active_resources(ids: &[ObjectId]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut guard = state();
+    if let Err(message) = capture_start_ids(&mut guard, ids) {
+        drop(guard);
+        abort_capture(&message);
+    }
+}
+
+fn touch_immediate_resources(wrapper: &Wrapper, ids: &[ObjectId]) {
+    if wrapper.object_id == 0 {
+        touch_active_resources(ids);
+    }
+}
+
+fn touch_command_resources(guard: &mut State, command: &md::Command) -> Result<(), String> {
+    let mut ids = Vec::new();
+    reference::command_resources(command, &mut ids);
+    capture_start_ids(guard, &ids)
 }
 
 fn failure_message(message: &str) {
@@ -449,6 +566,7 @@ pub(crate) fn attach() -> Result<(), String> {
         finished: false,
         records: Vec::new(),
         resources: BTreeMap::new(),
+        view_resources: BTreeMap::new(),
         objects: BTreeMap::new(),
         swapchains: BTreeMap::new(),
         mapped: Vec::new(),
@@ -675,6 +793,7 @@ fn append_fault_record(path: &Path, record: &md::Record) {
 
 fn clear_capture_state(guard: &mut State) {
     guard.resources.clear();
+    guard.view_resources.clear();
     guard.objects.clear();
     guard.swapchains.clear();
     guard.mapped.clear();
@@ -1776,6 +1895,10 @@ fn append_active_command(command: md::Command) {
         .as_ref()
         .is_some_and(|active| active.frame == frame)
     {
+        if let Err(message) = touch_command_resources(&mut guard, &command) {
+            drop(guard);
+            abort_capture(&message);
+        }
         let stack = guard.capture_stack();
         if let Some(active) = guard.active.as_mut() {
             active.commands.push(command);
@@ -2570,6 +2693,15 @@ fn context_table() -> Vec<usize> {
 fn register_video_object(guard: &mut State, object: md::VideoObject) -> u32 {
     let id = guard.next_id;
     guard.next_id += 1;
+    let resource = match &object {
+        md::VideoObject::DecoderOutputView { resource, .. }
+        | md::VideoObject::ProcessorInputView { resource, .. }
+        | md::VideoObject::ProcessorOutputView { resource, .. } => Some(resource.raw()),
+        _ => None,
+    };
+    if let Some(resource) = resource {
+        guard.view_resources.insert(id, resource);
+    }
     guard.records.push(md::Record::Video {
         id: ObjectId::from_raw(id),
         object,
@@ -3453,6 +3585,7 @@ unsafe extern "system" fn video_decoder_begin_frame(
     }
     if video_context_result(this) {
         prepare_context(wrapper);
+        touch_immediate_resources(wrapper, &[ObjectId::from_raw(view_id)]);
     }
     let result = unsafe {
         (vtable.DecoderBeginFrame)(wrapper.inner, decoder, view, content_key_size, content_key)
@@ -4658,6 +4791,9 @@ unsafe extern "system" fn video_decoder_begin_frame1(
     }
     if video_context_result(this) {
         prepare_context(wrapper);
+        let mut ids = vec![ObjectId::from_raw(view_id)];
+        ids.extend(model_buffers.iter().flatten().copied());
+        touch_immediate_resources(wrapper, &ids);
     }
     let result = unsafe {
         (vtable.DecoderBeginFrame1)(
@@ -4763,6 +4899,8 @@ unsafe extern "system" fn video_decoder_extension(
     };
     if video_context_result(this) {
         prepare_context(wrapper);
+        let ids: Vec<ObjectId> = model_resources.iter().flatten().copied().collect();
+        touch_immediate_resources(wrapper, &ids);
     }
     let result =
         unsafe { (vtable.DecoderExtension)(wrapper.inner, inner_decoder as *mut c_void, &shadow) };
@@ -5090,6 +5228,13 @@ unsafe extern "system" fn video_encryption_blt(
     let model_iv = copy_video_bytes(iv, iv_size, "EncryptionBlt IV");
     if video_context_result(this) {
         prepare_context(wrapper);
+        touch_immediate_resources(
+            wrapper,
+            &[
+                ObjectId::from_raw(source_id),
+                ObjectId::from_raw(destination_id),
+            ],
+        );
     }
     unsafe {
         (vtable.EncryptionBlt)(
@@ -5152,6 +5297,13 @@ unsafe extern "system" fn video_decryption_blt(
     let model_iv = copy_video_bytes(iv, iv_size, "DecryptionBlt IV");
     if video_context_result(this) {
         prepare_context(wrapper);
+        touch_immediate_resources(
+            wrapper,
+            &[
+                ObjectId::from_raw(source_id),
+                ObjectId::from_raw(destination_id),
+            ],
+        );
     }
     unsafe {
         (vtable.DecryptionBlt)(
@@ -5559,6 +5711,11 @@ unsafe extern "system" fn video_processor_blt(
     }
     if video_context_result(this) {
         prepare_context(wrapper);
+        let mut ids = vec![ObjectId::from_raw(output_view_id)];
+        for stream in &model_streams {
+            ids.extend(stream.view_ids());
+        }
+        touch_immediate_resources(wrapper, &ids);
     }
     let result = unsafe {
         (vtable.VideoProcessorBlt)(
@@ -5897,7 +6054,11 @@ unsafe fn wrap_recorded_object(
     guard.next_id += 1;
     let object = ObjectId::from_raw(id);
     guard.objects.insert(raw as usize, id);
-    guard.records.push(build(object));
+    let record = build(object);
+    if let md::Record::View { view, .. } = &record {
+        guard.view_resources.insert(id, view.resource.raw());
+    }
+    guard.records.push(record);
     drop(guard);
     unsafe { wrap_object(raw, kind, id, table_for(kind)) }
 }
@@ -5993,68 +6154,35 @@ fn poll_live_trigger(guard: &mut State) {
 }
 
 fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
-    let device =
-        ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
     let context = ManuallyDrop::new(unsafe {
         ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
     });
     let initial_commands = super::snapshot::capture(&guard.objects, &context)?;
-    let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
-        .resources
-        .values()
-        .filter(|resource| {
-            content::snapshot_supported(&resource.desc)
-                && (!content::is_tile_pool(&resource.desc)
-                    || !guard.pool_texture_mapped(resource.id))
-        })
-        .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
-        .collect();
-    let mut start = BTreeMap::new();
-    for (id, inner, desc) in resources {
-        let data = if content::is_tile_pool(&desc) {
-            let md::ResourceKind::Buffer(buffer) = &desc.kind else {
-                unreachable!("tile pool is a buffer");
-            };
-            unsafe {
-                content::read_tile_pool(
-                    &device,
-                    &context,
-                    inner as *mut c_void,
-                    u64::from(buffer.byte_width),
-                )
-            }
-        } else {
-            let key = guard.keyed_mutex_key(id);
-            let held = guard.keyed_mutex_acquired(id);
-            unsafe {
-                content::read_contents_keyed(
-                    &device,
-                    &context,
-                    inner as *mut c_void,
-                    &desc,
-                    key,
-                    held,
-                )
-            }
-        }
-        .map_err(|message| {
-            format!("Direct3D 11 capture could not read resource {id} start content: {message}")
-        })?;
-        start.insert(id, data);
+    let mut initial_ids = Vec::new();
+    for command in &initial_commands {
+        reference::command_resources(command, &mut initial_ids);
     }
     guard.records.push(md::Record::FrameBegin(frame));
     let initial_stacks = vec![0; initial_commands.len()];
     guard.active = Some(ActiveFrame {
         frame,
-        start,
+        start: BTreeMap::new(),
         commands: initial_commands,
         command_stacks: initial_stacks,
         queries: QueryTracker::new(),
     });
+    capture_start_ids(guard, &initial_ids)?;
+    let mapped: Vec<ObjectId> = guard
+        .mapped
+        .iter()
+        .map(|mapped| ObjectId::from_raw(mapped.resource))
+        .collect();
+    capture_start_ids(guard, &mapped)?;
     Ok(())
 }
 
 fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<PendingWrite>, String> {
+    capture_start_ids(guard, &[present.image])?;
     let Some(active) = guard.active.take() else {
         return Ok(None);
     };
@@ -6069,15 +6197,19 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     let context = ManuallyDrop::new(unsafe {
         ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
     });
-    let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
-        .resources
-        .values()
-        .filter(|resource| {
-            content::snapshot_supported(&resource.desc)
-                && (!content::is_tile_pool(&resource.desc)
-                    || !guard.pool_texture_mapped(resource.id))
+    let resources: Vec<(u32, usize, md::ResourceDesc)> = active
+        .start
+        .keys()
+        .filter_map(|id| {
+            guard
+                .resources
+                .get(id)
+                .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
         })
-        .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
+        .filter(|(id, _, desc)| {
+            content::snapshot_supported(desc)
+                && (!content::is_tile_pool(desc) || !guard.pool_texture_mapped(*id))
+        })
         .collect();
     let mut end = BTreeMap::new();
     for (id, inner, desc) in &resources {
@@ -6243,6 +6375,10 @@ fn append_context_command(wrapper: &Wrapper, command: md::Command) {
             .as_ref()
             .is_some_and(|active| active.frame == frame)
         {
+            if let Err(message) = touch_command_resources(&mut guard, &command) {
+                drop(guard);
+                abort_capture(&message);
+            }
             let stack = guard.capture_stack();
             let state = &mut *guard;
             let active = state
@@ -9444,6 +9580,7 @@ unsafe extern "system" fn context_clear_render_target_view(
         [slice[0], slice[1], slice[2], slice[3]]
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.ClearRenderTargetView)(wrapper.inner, inner as *mut c_void, color) };
     append_context_command(
         wrapper,
@@ -9480,6 +9617,7 @@ unsafe extern "system" fn context_clear_depth_stencil_view(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe {
         (vtable.ClearDepthStencilView)(wrapper.inner, inner as *mut c_void, flags, depth, stencil)
     };
@@ -9523,6 +9661,7 @@ unsafe extern "system" fn context_clear_unordered_access_view_uint(
         [slice[0], slice[1], slice[2], slice[3]]
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.ClearUnorderedAccessViewUint)(wrapper.inner, inner as *mut c_void, values) };
     append_context_command(
         wrapper,
@@ -9562,6 +9701,7 @@ unsafe extern "system" fn context_clear_unordered_access_view_float(
         [slice[0], slice[1], slice[2], slice[3]]
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.ClearUnorderedAccessViewFloat)(wrapper.inner, inner as *mut c_void, values) };
     append_context_command(
         wrapper,
@@ -9740,6 +9880,13 @@ unsafe extern "system" fn context_copy_resource(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(destination_id),
+            ObjectId::from_raw(source_id),
+        ],
+    );
     unsafe {
         (vtable.CopyResource)(
             wrapper.inner,
@@ -9807,6 +9954,13 @@ unsafe extern "system" fn context_copy_subresource_region(
         })
     };
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(destination_id),
+            ObjectId::from_raw(source_id),
+        ],
+    );
     unsafe {
         (vtable.CopySubresourceRegion)(
             wrapper.inner,
@@ -10013,6 +10167,7 @@ unsafe extern "system" fn context_update_subresource(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe {
         (vtable.UpdateSubresource)(
             wrapper.inner,
@@ -10169,6 +10324,7 @@ unsafe extern "system" fn context_map(
     };
     if map_type.0 != D3D11_MAP_READ.0 {
         prepare_context(wrapper);
+        touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     }
     let result = unsafe {
         (vtable.Map)(
@@ -10286,6 +10442,13 @@ unsafe extern "system" fn context_resolve_subresource(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(destination_id),
+            ObjectId::from_raw(source_id),
+        ],
+    );
     unsafe {
         (vtable.ResolveSubresource)(
             wrapper.inner,
@@ -10320,6 +10483,7 @@ unsafe extern "system" fn context_generate_mips(this: *mut c_void, view: *mut c_
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.GenerateMips)(wrapper.inner, inner as *mut c_void) };
     append_context_command(wrapper, md::Command::GenerateMips(ObjectId::from_raw(id)));
 }
@@ -10567,6 +10731,13 @@ unsafe extern "system" fn context_copy_structure_count(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(destination_id),
+            ObjectId::from_raw(source_id),
+        ],
+    );
     unsafe {
         (vtable.CopyStructureCount)(
             wrapper.inner,
@@ -10722,6 +10893,19 @@ unsafe extern "system" fn context_execute_command_list(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    if wrapper.object_id == 0 {
+        let resource_ids = {
+            let guard = state();
+            if guard.finished {
+                Vec::new()
+            } else {
+                let mut ids = Vec::new();
+                reference::command_list_resources(&guard.records, ObjectId::from_raw(id), &mut ids);
+                ids
+            }
+        };
+        touch_active_resources(&resource_ids);
+    }
     unsafe { (vtable.ExecuteCommandList)(wrapper.inner, inner as *mut c_void, restore_state) };
     append_context_command(
         wrapper,
@@ -10886,6 +11070,13 @@ unsafe extern "system" fn context_copy_subresource_region1(
         })
     };
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(destination_id),
+            ObjectId::from_raw(source_id),
+        ],
+    );
     unsafe {
         (vtable.CopySubresourceRegion1)(
             wrapper.inner,
@@ -10974,6 +11165,7 @@ unsafe extern "system" fn context_update_subresource1(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe {
         (vtable.UpdateSubresource1)(
             wrapper.inner,
@@ -11010,6 +11202,7 @@ unsafe extern "system" fn context_discard_resource(this: *mut c_void, resource: 
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.DiscardResource)(wrapper.inner, inner as *mut c_void) };
     append_context_command(
         wrapper,
@@ -11029,6 +11222,7 @@ unsafe extern "system" fn context_discard_view(this: *mut c_void, view: *mut c_v
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.DiscardView)(wrapper.inner, inner as *mut c_void) };
     append_context_command(
         wrapper,
@@ -11075,6 +11269,7 @@ unsafe extern "system" fn context_discard_view1(
         }
     }
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe { (vtable.DiscardView1)(wrapper.inner, inner as *mut c_void, rects, rect_count) };
     append_context_command(
         wrapper,
@@ -11130,6 +11325,7 @@ unsafe extern "system" fn context_clear_view(
         }
     }
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe {
         (vtable.ClearView)(
             wrapper.inner,
@@ -12134,6 +12330,7 @@ unsafe extern "system" fn device_write_to_subresource(
         Ok(canonical) => canonical,
         Err(message) => abort_capture(&message),
     };
+    touch_active_resources(&[ObjectId::from_raw(id)]);
     unsafe {
         (vtable.WriteToSubresource)(
             wrapper.inner,
@@ -12321,6 +12518,9 @@ unsafe extern "system" fn context_update_tile_mappings(
     };
     let device_inner = state().device_inner;
     prepare_context(wrapper);
+    let mut touch_ids = vec![ObjectId::from_raw(resource_id)];
+    touch_ids.extend(pool_id);
+    touch_immediate_resources(wrapper, &touch_ids);
     let result = unsafe {
         (vtable.UpdateTileMappings)(
             wrapper.inner,
@@ -12470,6 +12670,13 @@ unsafe extern "system" fn context_copy_tile_mappings(
         flags,
     };
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(destination_id),
+            ObjectId::from_raw(source_id),
+        ],
+    );
     let result = unsafe {
         (vtable.CopyTileMappings)(
             wrapper.inner,
@@ -12526,6 +12733,13 @@ unsafe extern "system" fn context_copy_tiles(
     let start = tile_coordinate_from_windows(unsafe { &*tile_region_start });
     let size = tile_region_from_windows(unsafe { &*tile_region_size });
     prepare_context(wrapper);
+    touch_immediate_resources(
+        wrapper,
+        &[
+            ObjectId::from_raw(resource_id),
+            ObjectId::from_raw(buffer_id),
+        ],
+    );
     unsafe {
         (vtable.CopyTiles)(
             wrapper.inner,
@@ -12598,6 +12812,7 @@ unsafe extern "system" fn context_update_tiles(
         unsafe { std::slice::from_raw_parts(source_data.cast::<u8>(), bytes) }.to_vec()
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     unsafe {
         (vtable.UpdateTiles)(
             wrapper.inner,
@@ -12637,6 +12852,7 @@ unsafe extern "system" fn context_resize_tile_pool(
         Err(message) => abort_capture(&message),
     };
     prepare_context(wrapper);
+    touch_immediate_resources(wrapper, &[ObjectId::from_raw(id)]);
     let result = unsafe { (vtable.ResizeTilePool)(wrapper.inner, inner as *mut c_void, new_size) };
     if result.0 >= 0 {
         if wrapper.object_id == 0 {
