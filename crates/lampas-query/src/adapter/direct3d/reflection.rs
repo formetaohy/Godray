@@ -52,7 +52,11 @@ fn bindings_from_reflection(reflection: &Reflection) -> Vec<BindingReflection> {
             kind: "uniform buffer".to_owned(),
             set: buffer.space,
             binding: buffer.register,
-            array: "scalar".to_owned(),
+            array: if buffer.count <= 1 {
+                "scalar".to_owned()
+            } else {
+                buffer.count.to_string()
+            },
             name: buffer.name.clone(),
             size: Some(buffer.layout.size()),
             layout: Some(buffer.layout.clone()),

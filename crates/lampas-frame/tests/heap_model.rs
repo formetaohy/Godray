@@ -426,6 +426,7 @@ fn descriptor_heap_mappings_resolve_resource_index_and_sbt_reads() {
             library_interface: None,
             allow_cluster_acceleration_structure: false,
             binaries: Vec::new(),
+            nv: false,
         }),
     );
     capture.objects.insert(

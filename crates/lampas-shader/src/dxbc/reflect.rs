@@ -23,6 +23,7 @@ pub struct ConstantBuffer {
     pub name: String,
     pub register: u32,
     pub space: u32,
+    pub count: u32,
     pub layout: LayoutType,
 }
 
@@ -393,6 +394,7 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
             .find(|binding| binding.name == name && binding.kind == BindingKind::UniformBuffer);
         let register = binding.map_or(0, |binding| binding.register);
         let space = binding.map_or(0, |binding| binding.space);
+        let count = binding.map_or(1, |binding| binding.count.max(1));
         let mut members = Vec::with_capacity(variables.min(4096));
         for variable in 0..variables {
             let offset = variable_offset
@@ -422,6 +424,7 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
             name: name.clone(),
             register,
             space,
+            count,
             layout: LayoutType::Struct {
                 name,
                 members,

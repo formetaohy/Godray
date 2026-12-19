@@ -16,7 +16,7 @@ const PARTITIONED_ACCELERATION_STRUCTURE_TYPE: vk::DescriptorType =
     vk::DescriptorType::from_raw(1_000_570_000);
 const TENSOR_DESCRIPTOR_TYPE: vk::DescriptorType = vk::DescriptorType::from_raw(1_000_460_000);
 
-const SUPPORTED: [vk::DescriptorType; 16] = [
+const SUPPORTED: [vk::DescriptorType; 17] = [
     vk::DescriptorType::SAMPLER,
     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     vk::DescriptorType::SAMPLED_IMAGE,
@@ -29,6 +29,7 @@ const SUPPORTED: [vk::DescriptorType; 16] = [
     vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
     vk::DescriptorType::INPUT_ATTACHMENT,
     vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+    vk::DescriptorType::ACCELERATION_STRUCTURE_NV,
     PARTITIONED_ACCELERATION_STRUCTURE_TYPE,
     TENSOR_DESCRIPTOR_TYPE,
     vk::DescriptorType::INLINE_UNIFORM_BLOCK,
@@ -551,6 +552,11 @@ pub enum ExtensionWrite {
         array_index: u32,
         structure: vk::AccelerationStructureKHR,
     },
+    AccelerationStructureNv {
+        binding: u32,
+        array_index: u32,
+        structure: vk::AccelerationStructureNV,
+    },
     PartitionedAccelerationStructure {
         binding: u32,
         array_index: u32,
@@ -593,20 +599,53 @@ impl Writes {
                 DescriptorContent::AccelerationStructure {
                     acceleration_structure,
                 } => {
-                    let structure = if acceleration_structure.is_none() {
-                        vk::AccelerationStructureKHR::null()
+                    if descriptor.descriptor_type
+                        == vk::DescriptorType::ACCELERATION_STRUCTURE_NV.as_raw() as u32
+                    {
+                        let structure = if acceleration_structure.is_none() {
+                            vk::AccelerationStructureNV::null()
+                        } else {
+                            scene
+                                .acceleration_structure(*acceleration_structure)?
+                                .nv_handle
+                        };
+                        if !acceleration_structure.is_none()
+                            && structure == vk::AccelerationStructureNV::null()
+                        {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "descriptor write binds acceleration structure #{acceleration_structure} to a VK_NV_ray_tracing descriptor, but it was not created through that extension"
+                            )));
+                        }
+                        writes
+                            .extension
+                            .push(ExtensionWrite::AccelerationStructureNv {
+                                binding: binding.binding,
+                                array_index: binding.array_index,
+                                structure,
+                            });
                     } else {
-                        scene
-                            .acceleration_structure(*acceleration_structure)?
-                            .handle
-                    };
-                    writes
-                        .extension
-                        .push(ExtensionWrite::AccelerationStructure {
-                            binding: binding.binding,
-                            array_index: binding.array_index,
-                            structure,
-                        });
+                        let structure = if acceleration_structure.is_none() {
+                            vk::AccelerationStructureKHR::null()
+                        } else {
+                            scene
+                                .acceleration_structure(*acceleration_structure)?
+                                .handle
+                        };
+                        if !acceleration_structure.is_none()
+                            && structure == vk::AccelerationStructureKHR::null()
+                        {
+                            return Err(Error::UnsupportedCapture(format!(
+                                "descriptor write binds acceleration structure #{acceleration_structure} to a VK_KHR_acceleration_structure descriptor, but it was created through VK_NV_ray_tracing"
+                            )));
+                        }
+                        writes
+                            .extension
+                            .push(ExtensionWrite::AccelerationStructure {
+                                binding: binding.binding,
+                                array_index: binding.array_index,
+                                structure,
+                            });
+                    }
                     writes.produced.push((binding.binding, binding.array_index));
                     continue;
                 }
@@ -828,6 +867,23 @@ fn write_extension_descriptors(
                     .push_next(&mut info);
                 unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
             }
+            ExtensionWrite::AccelerationStructureNv {
+                binding,
+                array_index,
+                structure,
+            } => {
+                let structures = [*structure];
+                let mut info = vk::WriteDescriptorSetAccelerationStructureNV::default()
+                    .acceleration_structures(&structures);
+                let descriptor = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .dst_array_element(*array_index)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_NV)
+                    .descriptor_count(1)
+                    .push_next(&mut info);
+                unsafe { context.device.update_descriptor_sets(&[descriptor], &[]) };
+            }
             ExtensionWrite::PartitionedAccelerationStructure {
                 binding,
                 array_index,
@@ -948,6 +1004,24 @@ fn fill_unwritten(
             {
                 let structures = [vk::AccelerationStructureKHR::null()];
                 let mut info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                    .acceleration_structures(&structures);
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(descriptor.binding)
+                    .dst_array_element(element)
+                    .descriptor_type(resolved_type)
+                    .descriptor_count(1)
+                    .push_next(&mut info);
+                unsafe { context.device.update_descriptor_sets(&[write], &[]) };
+            }
+            continue;
+        }
+        if resolved_type == vk::DescriptorType::ACCELERATION_STRUCTURE_NV {
+            for element in
+                (0..count).filter(|index| !produced.contains(&(descriptor.binding, *index)))
+            {
+                let structures = [vk::AccelerationStructureNV::null()];
+                let mut info = vk::WriteDescriptorSetAccelerationStructureNV::default()
                     .acceleration_structures(&structures);
                 let write = vk::WriteDescriptorSet::default()
                     .dst_set(set)
@@ -1084,6 +1158,7 @@ fn descriptor_kind_type(kind: DescriptorKind) -> Option<vk::DescriptorType> {
         DescriptorKind::InputAttachment => vk::DescriptorType::INPUT_ATTACHMENT,
         DescriptorKind::InlineUniformBlock => vk::DescriptorType::INLINE_UNIFORM_BLOCK,
         DescriptorKind::AccelerationStructure => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+        DescriptorKind::AccelerationStructureNv => vk::DescriptorType::ACCELERATION_STRUCTURE_NV,
         DescriptorKind::PartitionedAccelerationStructure => PARTITIONED_ACCELERATION_STRUCTURE_TYPE,
         DescriptorKind::Tensor => TENSOR_DESCRIPTOR_TYPE,
         DescriptorKind::Mutable => return None,

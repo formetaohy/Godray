@@ -709,12 +709,22 @@ pub fn write_acceleration_structures_properties(
     } else {
         unsafe { std::slice::from_raw_parts(structures, count as usize) }
     };
-    let structures: Vec<ObjectId> = handles
+    let structures = handles
         .iter()
         .map(|structure| {
             state::object_id_of(ObjectKind::AccelerationStructure, handle_of(*structure))
         })
         .collect();
+    emit_write_acceleration_structures_properties(entry, structures, query_type, query_pool, first);
+}
+
+fn emit_write_acceleration_structures_properties(
+    entry: &crate::state::RecordingEntry,
+    structures: Vec<ObjectId>,
+    query_type: vk::QueryType,
+    query_pool: vk::QueryPool,
+    first: u32,
+) {
     let pool = state::object_id_of(ObjectKind::QueryPool, handle_of(query_pool));
     let query_type = query_type.as_raw() as u32;
     emit_command(entry, |state, writer| {
@@ -734,5 +744,253 @@ pub fn write_acceleration_structures_properties(
         state.use_resource(pool);
         let end = first.saturating_add(structures.len() as u32);
         note_query(state, pool, first..end);
+    });
+}
+
+pub fn write_acceleration_structures_properties_nv(
+    entry: &crate::state::RecordingEntry,
+    count: u32,
+    structures: *const vk::AccelerationStructureNV,
+    query_type: vk::QueryType,
+    query_pool: vk::QueryPool,
+    first: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let handles: &[vk::AccelerationStructureNV] = if structures.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(structures, count as usize) }
+    };
+    let structures = handles
+        .iter()
+        .map(|structure| {
+            state::object_id_of(ObjectKind::AccelerationStructure, handle_of(*structure))
+        })
+        .collect();
+    emit_write_acceleration_structures_properties(entry, structures, query_type, query_pool, first);
+}
+
+fn buffer_slice_of_handle(buffer: vk::Buffer, offset: u64, subject: &str) -> Option<BufferSlice> {
+    if buffer.is_null() {
+        return None;
+    }
+    let id = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    if id.is_none() {
+        state::blocker_now(format!(
+            "{subject} references a buffer handle that the capture never created, so the acceleration structure cannot be replayed"
+        ));
+        return Some(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        });
+    }
+    Some(BufferSlice { buffer: id, offset })
+}
+
+pub fn build_acceleration_structure_nv(
+    entry: &crate::state::RecordingEntry,
+    info: *const vk::AccelerationStructureInfoNV<'_>,
+    instance_data: vk::Buffer,
+    instance_offset: vk::DeviceSize,
+    update: vk::Bool32,
+    destination: vk::AccelerationStructureNV,
+    source: vk::AccelerationStructureNV,
+    scratch: vk::Buffer,
+    scratch_offset: vk::DeviceSize,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        state::blocker_now(
+            "vkCmdBuildAccelerationStructureNV was recorded with no build info, so the build cannot be replayed"
+                .to_owned(),
+        );
+        return;
+    };
+    let destination =
+        state::object_id_of(ObjectKind::AccelerationStructure, handle_of(destination));
+    let source = if source.is_null() {
+        None
+    } else {
+        Some(state::object_id_of(
+            ObjectKind::AccelerationStructure,
+            handle_of(source),
+        ))
+    };
+    let mut geometries = Vec::new();
+    let mut ranges = Vec::new();
+    if info.ty == vk::AccelerationStructureTypeKHR::TOP_LEVEL {
+        let instances = buffer_slice_of_handle(
+            instance_data,
+            instance_offset,
+            "vkCmdBuildAccelerationStructureNV instance data",
+        )
+        .unwrap_or(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        });
+        geometries.push(BuildGeometry::Instances {
+            flags: 0,
+            instances,
+            array_of_pointers: false,
+        });
+        ranges.push(BuildRange {
+            primitive_count: info.instance_count,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        });
+    } else {
+        if info.geometry_count != 0 && info.p_geometries.is_null() {
+            state::blocker_now(
+                "vkCmdBuildAccelerationStructureNV declared geometries with a null geometry pointer, so the build cannot be replayed"
+                    .to_owned(),
+            );
+            return;
+        }
+        let input = if info.p_geometries.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(info.p_geometries, info.geometry_count as usize) }
+        };
+        for geometry in input {
+            if let Some((geometry, range)) = crate::translate::nv_geometry(geometry) {
+                geometries.push(geometry);
+                ranges.push(range);
+            }
+        }
+    }
+    let scratch = buffer_slice_of_handle(
+        scratch,
+        scratch_offset,
+        "vkCmdBuildAccelerationStructureNV scratch buffer",
+    )
+    .unwrap_or(BufferSlice {
+        buffer: ObjectId::NONE,
+        offset: 0,
+    });
+    let build = AccelerationStructureBuild {
+        destination,
+        source,
+        flags: info.flags.as_raw(),
+        mode: if update == vk::TRUE { 1 } else { 0 },
+        geometries,
+        ranges: BuildRanges::Direct(ranges),
+        scratch,
+    };
+    state::note_acceleration_build(&build);
+    emit_build_acceleration_structures(entry, &[build]);
+}
+
+pub fn copy_acceleration_structure_nv(
+    entry: &crate::state::RecordingEntry,
+    destination: vk::AccelerationStructureNV,
+    source: vk::AccelerationStructureNV,
+    mode: vk::CopyAccelerationStructureModeKHR,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let source = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(source));
+    let destination =
+        state::object_id_of(ObjectKind::AccelerationStructure, handle_of(destination));
+    if mode == vk::CopyAccelerationStructureModeKHR::CLONE
+        || mode == vk::CopyAccelerationStructureModeKHR::COMPACT
+    {
+        state::note_acceleration_clone(source, destination);
+    }
+    let mode = mode.as_raw() as u32;
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::COPY_ACCELERATION_STRUCTURE);
+        put_object(writer, source);
+        put_object(writer, destination);
+        writer.u32(mode);
+        state.use_resource(source);
+        state.use_resource(destination);
+    });
+}
+
+fn nv_sbt_region(buffer: vk::Buffer, offset: u64, stride: u64, subject: &str) -> SbtRegion {
+    if buffer.is_null() {
+        return SbtRegion::default();
+    }
+    let id = state::object_id_of(ObjectKind::Buffer, handle_of(buffer));
+    if id.is_none() {
+        state::blocker_now(format!(
+            "{subject} uses a buffer the capture never created, so the shader binding table cannot be rebuilt"
+        ));
+        return SbtRegion::default();
+    }
+    let size = state::buffer_size(id).unwrap_or(0);
+    SbtRegion {
+        buffer: id,
+        offset,
+        stride,
+        size: size.saturating_sub(offset),
+    }
+}
+
+pub fn trace_rays_nv(
+    entry: &crate::state::RecordingEntry,
+    raygen_buffer: vk::Buffer,
+    raygen_offset: vk::DeviceSize,
+    miss_buffer: vk::Buffer,
+    miss_offset: vk::DeviceSize,
+    miss_stride: vk::DeviceSize,
+    hit_buffer: vk::Buffer,
+    hit_offset: vk::DeviceSize,
+    hit_stride: vk::DeviceSize,
+    callable_buffer: vk::Buffer,
+    callable_offset: vk::DeviceSize,
+    callable_stride: vk::DeviceSize,
+    width: u32,
+    height: u32,
+    depth: u32,
+) {
+    if !tables().capturing() {
+        return;
+    }
+    let raygen = nv_sbt_region(
+        raygen_buffer,
+        raygen_offset,
+        0,
+        "vkCmdTraceRaysNV raygen table",
+    );
+    let miss = nv_sbt_region(
+        miss_buffer,
+        miss_offset,
+        miss_stride,
+        "vkCmdTraceRaysNV miss table",
+    );
+    let hit = nv_sbt_region(
+        hit_buffer,
+        hit_offset,
+        hit_stride,
+        "vkCmdTraceRaysNV hit table",
+    );
+    let callable = nv_sbt_region(
+        callable_buffer,
+        callable_offset,
+        callable_stride,
+        "vkCmdTraceRaysNV callable table",
+    );
+    emit_command(entry, |state, writer| {
+        writer.u8(tag::TRACE_RAYS_NV);
+        put_sbt_region(writer, &raygen);
+        put_sbt_region(writer, &miss);
+        put_sbt_region(writer, &hit);
+        put_sbt_region(writer, &callable);
+        writer.u32(width);
+        writer.u32(height);
+        writer.u32(depth);
+        for region in [&raygen, &miss, &hit, &callable] {
+            if !region.buffer.is_none() {
+                state.use_resource(region.buffer);
+            }
+        }
+        state.note_conservative_shader_writes();
     });
 }

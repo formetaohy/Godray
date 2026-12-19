@@ -1051,3 +1051,97 @@ fn pipeline_binary_and_shader_instrumentation_objects_round_trip() {
     assert_eq!(decoded.metrics[0].name, "cycles");
     assert_eq!(decoded.metrics[0].description, "shader cycles");
 }
+
+#[test]
+fn nv_acceleration_structure_pipeline_and_descriptor_kind_round_trip() {
+    use lampas_model::vulkan::{
+        AccelerationStructure, BufferSlice, BuildGeometry, BuildRange, MemoryBinding,
+        NvAccelerationStructure, RayTracingPipeline,
+    };
+    let structure = AccelerationStructure {
+        kind: 0,
+        flags: 6,
+        size: 4096,
+        device_address: 0,
+        backing: None,
+        backing_offset: 0,
+        nv: Some(NvAccelerationStructure {
+            instance_count: 4,
+            geometries: vec![BuildGeometry::Aabbs {
+                flags: 0,
+                aabbs: BufferSlice {
+                    buffer: ObjectId::from_raw(7),
+                    offset: 24,
+                },
+                stride: 24,
+            }],
+            ranges: vec![BuildRange {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+            compacted_size: 2048,
+            memory: MemoryBinding {
+                memory: Some(ObjectId::from_raw(8)),
+                offset: 64,
+                size: 4096,
+            },
+            handle: 0x1234_5678,
+        }),
+    };
+    let Object::AccelerationStructure(decoded) =
+        round_trip_object(Object::AccelerationStructure(structure.clone()))
+    else {
+        panic!("expected acceleration structure object");
+    };
+    let nv = decoded.nv.as_ref().expect("NV acceleration structure data");
+    assert_eq!(decoded.kind, structure.kind);
+    assert_eq!(decoded.size, 4096);
+    assert_eq!(nv.instance_count, 4);
+    assert_eq!(nv.compacted_size, 2048);
+    assert_eq!(nv.handle, 0x1234_5678);
+    assert_eq!(nv.memory.memory, Some(ObjectId::from_raw(8)));
+    assert_eq!(nv.memory.offset, 64);
+    assert_eq!(nv.geometries.len(), 1);
+    assert_eq!(nv.ranges.len(), 1);
+    assert!(matches!(
+        &nv.geometries[0],
+        BuildGeometry::Aabbs { aabbs, stride, .. }
+            if aabbs.buffer == ObjectId::from_raw(7) && aabbs.offset == 24 && *stride == 24
+    ));
+    assert_eq!(nv.ranges[0].primitive_count, 1);
+
+    let pipeline = RayTracingPipeline {
+        layout: ObjectId::from_raw(2),
+        stages: Vec::new(),
+        groups: Vec::new(),
+        flags: 0,
+        flags2: 0,
+        max_recursion_depth: 2,
+        dynamic_states: Vec::new(),
+        libraries: Vec::new(),
+        library_interface: None,
+        allow_cluster_acceleration_structure: false,
+        binaries: Vec::new(),
+        nv: true,
+    };
+    let Object::RayTracingPipeline(decoded) =
+        round_trip_object(Object::RayTracingPipeline(pipeline))
+    else {
+        panic!("expected ray tracing pipeline object");
+    };
+    assert!(decoded.nv);
+    assert_eq!(decoded.max_recursion_depth, 2);
+
+    assert_eq!(
+        DescriptorKind::from_vulkan(1_000_165_000),
+        Some(DescriptorKind::AccelerationStructureNv)
+    );
+    assert_eq!(
+        DescriptorKind::from_raw(16),
+        Some(DescriptorKind::AccelerationStructureNv)
+    );
+    assert_eq!(DescriptorKind::AccelerationStructureNv.code(), 16);
+    assert!(!DescriptorKind::AccelerationStructureNv.writable());
+}

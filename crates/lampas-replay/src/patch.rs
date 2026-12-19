@@ -240,8 +240,12 @@ impl Patcher {
             else {
                 continue;
             };
-            if captured.device_address != 0 {
-                references.insert(captured.device_address, structure.address);
+            let (captured_reference, replay_reference) = match &captured.nv {
+                Some(nv) => (nv.handle, structure.nv_reference),
+                None => (captured.device_address, structure.address),
+            };
+            if captured_reference != 0 {
+                references.insert(captured_reference, replay_reference);
             }
         }
         let addresses = AddressSpace::of(capture, scene);

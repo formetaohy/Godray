@@ -2918,6 +2918,9 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64, size: u64
             Object::Buffer(buffer) => buffer.memory.memory,
             Object::Image(image) => image.memory.memory,
             Object::Tensor(tensor) => tensor.memory.memory,
+            Object::AccelerationStructure(structure) => {
+                structure.nv.as_ref().and_then(|nv| nv.memory.memory)
+            }
             _ => None,
         })
         .is_some_and(|memory| !memory.is_none());
@@ -4811,6 +4814,26 @@ pub fn register_swapchain_image_shared(swapchain: vk::SwapchainKHR, image: Objec
     {
         entry.1.push(image);
     }
+}
+
+pub fn set_acceleration_structure_size_shared(id: ObjectId, size: u64) {
+    update_object_shared(id, |object| {
+        if let Object::AccelerationStructure(structure) = object
+            && structure.nv.is_some()
+        {
+            structure.size = size;
+        }
+    });
+}
+
+pub fn set_acceleration_structure_nv_handle_shared(id: ObjectId, handle: u64) {
+    update_object_shared(id, |object| {
+        if let Object::AccelerationStructure(structure) = object
+            && let Some(nv) = structure.nv.as_mut()
+        {
+            nv.handle = handle;
+        }
+    });
 }
 
 pub fn set_acceleration_structure_address_shared(id: ObjectId, address: u64) {

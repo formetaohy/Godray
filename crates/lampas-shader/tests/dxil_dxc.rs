@@ -146,3 +146,70 @@ fn dxc_bindings_include_cbuffer_register() {
             .any(|binding| binding.register == 0 && binding.space == 2)
     );
 }
+
+#[test]
+fn dxc_constant_buffer_arrays_reflect_element_layout_and_count() {
+    for (code, expected_count) in [
+        (
+            include_bytes!("fixtures/cbuffer_unbounded_cs68.dxil").as_slice(),
+            u32::MAX,
+        ),
+        (
+            include_bytes!("fixtures/cbuffer_fixed_cs68.dxil").as_slice(),
+            2,
+        ),
+    ] {
+        let reflection = reflect::reflection(code)
+            .expect("reflection parses")
+            .expect("reflection is present");
+        let binding = reflection
+            .bindings
+            .iter()
+            .find(|binding| {
+                binding.register == 0
+                    && binding.space == 0
+                    && binding.kind == lampas_shader::BindingKind::UniformBuffer
+            })
+            .expect("cbuffer binding");
+        assert_eq!(binding.count, expected_count);
+        let cbuffer = &reflection.constant_buffers[0];
+        assert_eq!(cbuffer.name, "params");
+        assert_eq!(cbuffer.count, expected_count);
+        let LayoutType::Struct {
+            name,
+            members,
+            size,
+        } = &cbuffer.layout
+        else {
+            panic!("expected struct layout, got {:?}", cbuffer.layout);
+        };
+        assert_eq!(name, "params");
+        assert_eq!(*size, 32);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "params");
+        assert_eq!(members[0].offset, 0);
+        let LayoutType::Struct {
+            name,
+            members,
+            size,
+        } = &members[0].ty
+        else {
+            panic!("expected element struct layout, got {:?}", members[0].ty);
+        };
+        assert_eq!(name, "Params");
+        assert_eq!(*size, 32);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].name, "v");
+        assert_eq!(members[0].offset, 0);
+        assert!(f32vec(&members[0].ty, 4));
+        assert_eq!(members[1].name, "n");
+        assert_eq!(members[1].offset, 16);
+        assert!(matches!(
+            members[1].ty,
+            LayoutType::Scalar(lampas_shader::interface::ScalarType {
+                kind: ScalarKind::UnsignedInt,
+                width: 32
+            })
+        ));
+    }
+}

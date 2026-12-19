@@ -440,6 +440,8 @@ fn allocate_dedicated(
 
 pub struct AccelerationStructureResources {
     pub handle: vk::AccelerationStructureKHR,
+    pub nv_handle: vk::AccelerationStructureNV,
+    pub nv_reference: u64,
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
@@ -487,6 +489,7 @@ pub struct Scene {
     devices: Vec<ash::Device>,
     accelerations: Vec<ash::khr::acceleration_structure::Device>,
     ray_tracings: Vec<ash::khr::ray_tracing_pipeline::Device>,
+    nv_ray_tracings: Vec<ash::nv::ray_tracing::Device>,
     indirect_devices: Vec<crate::indirect::Device>,
     external_apis: Vec<crate::external::Api>,
     exported_memory: BTreeMap<(u8, u64), (ObjectId, crate::external::OwnedHandle)>,
@@ -648,6 +651,11 @@ impl Scene {
                 .realms
                 .iter()
                 .map(|realm| realm.ray_tracing.clone())
+                .collect(),
+            nv_ray_tracings: federation
+                .realms
+                .iter()
+                .map(|realm| realm.nv_ray_tracing.clone())
                 .collect(),
             indirect_devices: federation
                 .realms
@@ -1454,6 +1462,19 @@ impl Scene {
             .ok_or(Error::MissingObject(id.raw()))
     }
 
+    pub fn acceleration_structure_nv(
+        &self,
+        id: ObjectId,
+    ) -> Result<vk::AccelerationStructureNV, Error> {
+        let structure = self.acceleration_structure(id)?;
+        if structure.nv_handle == vk::AccelerationStructureNV::null() {
+            return Err(Error::UnsupportedCapture(format!(
+                "acceleration structure #{id} was not created through VK_NV_ray_tracing"
+            )));
+        }
+        Ok(structure.nv_handle)
+    }
+
     pub fn indirect_layout(&self, id: ObjectId) -> Result<u64, Error> {
         self.indirect_layouts
             .get(&id)
@@ -2236,6 +2257,9 @@ impl Scene {
         id: ObjectId,
         structure: &lampas_model::vulkan::AccelerationStructure,
     ) -> Result<(), Error> {
+        if let Some(nv) = &structure.nv {
+            return self.create_nv_acceleration_structure(context, id, structure, nv);
+        }
         let size = match structure.size {
             0 => self.acceleration_structure_size(capture, id)?,
             size => size,
@@ -2248,6 +2272,222 @@ impl Scene {
             size,
         )?;
         self.acceleration_structures.insert(id, resources);
+        Ok(())
+    }
+
+    pub(crate) fn nv_buffer_slice(
+        &self,
+        slice: &lampas_model::vulkan::BufferSlice,
+    ) -> Result<(vk::Buffer, u64), Error> {
+        if slice.buffer.is_none() {
+            return Ok((vk::Buffer::null(), 0));
+        }
+        let buffer = *self
+            .buffers
+            .get(&slice.buffer)
+            .ok_or(Error::MissingObject(slice.buffer.raw()))?;
+        Ok((buffer, slice.offset))
+    }
+
+    pub(crate) fn nv_geometry_infos(
+        &self,
+        geometries: &[lampas_model::vulkan::BuildGeometry],
+        ranges: &[lampas_model::vulkan::BuildRange],
+    ) -> Result<Vec<vk::GeometryNV<'static>>, Error> {
+        let empty = lampas_model::vulkan::BuildRange::default();
+        let mut result = Vec::with_capacity(geometries.len());
+        for (index, geometry) in geometries.iter().enumerate() {
+            let range = ranges.get(index).copied().unwrap_or(empty);
+            match geometry {
+                lampas_model::vulkan::BuildGeometry::Triangles {
+                    flags,
+                    vertex,
+                    vertex_format,
+                    vertex_stride,
+                    max_vertex,
+                    index: index_slice,
+                    index_type,
+                    transform,
+                    ..
+                } => {
+                    let (vertex_buffer, vertex_offset) = self.nv_buffer_slice(vertex)?;
+                    let indexed = index_slice.is_some()
+                        && *index_type != vk::IndexType::NONE_NV.as_raw() as u32;
+                    let (index_buffer, index_offset, index_count) = match index_slice {
+                        Some(slice) if indexed => {
+                            let (buffer, offset) = self.nv_buffer_slice(slice)?;
+                            (buffer, offset, range.primitive_count.saturating_mul(3))
+                        }
+                        _ => (vk::Buffer::null(), 0, 0),
+                    };
+                    let (transform_buffer, transform_offset) = match transform {
+                        Some(slice) => self.nv_buffer_slice(slice)?,
+                        None => (vk::Buffer::null(), 0),
+                    };
+                    let triangles = vk::GeometryTrianglesNV::default()
+                        .vertex_data(vertex_buffer)
+                        .vertex_offset(vertex_offset)
+                        .vertex_count(*max_vertex)
+                        .vertex_stride(*vertex_stride)
+                        .vertex_format(vk::Format::from_raw(*vertex_format as i32))
+                        .index_data(index_buffer)
+                        .index_offset(index_offset)
+                        .index_count(index_count)
+                        .index_type(if indexed {
+                            vk::IndexType::from_raw(*index_type as i32)
+                        } else {
+                            vk::IndexType::NONE_NV
+                        })
+                        .transform_data(transform_buffer)
+                        .transform_offset(transform_offset);
+                    result.push(
+                        vk::GeometryNV::default()
+                            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                            .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                            .geometry(vk::GeometryDataNV::default().triangles(triangles)),
+                    );
+                }
+                lampas_model::vulkan::BuildGeometry::Aabbs {
+                    flags,
+                    aabbs,
+                    stride,
+                } => {
+                    let (buffer, offset) = self.nv_buffer_slice(aabbs)?;
+                    let stride = u32::try_from(*stride).map_err(|_| {
+                        Error::UnsupportedCapture(
+                            "an acceleration structure bounding box stride exceeds the Vulkan range"
+                                .to_owned(),
+                        )
+                    })?;
+                    let boxes = vk::GeometryAABBNV::default()
+                        .aabb_data(buffer)
+                        .num_aab_bs(range.primitive_count)
+                        .stride(stride)
+                        .offset(offset);
+                    result.push(
+                        vk::GeometryNV::default()
+                            .geometry_type(vk::GeometryTypeKHR::AABBS)
+                            .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                            .geometry(vk::GeometryDataNV::default().aabbs(boxes)),
+                    );
+                }
+                lampas_model::vulkan::BuildGeometry::Instances { .. } => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn create_nv_acceleration_structure(
+        &mut self,
+        context: &Context,
+        id: ObjectId,
+        structure: &lampas_model::vulkan::AccelerationStructure,
+        nv: &lampas_model::vulkan::NvAccelerationStructure,
+    ) -> Result<(), Error> {
+        let geometries = self.nv_geometry_infos(&nv.geometries, &nv.ranges)?;
+        let mut info = vk::AccelerationStructureInfoNV::default()
+            .ty(vk::AccelerationStructureTypeKHR::from_raw(
+                structure.kind as i32,
+            ))
+            .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+                structure.flags,
+            ))
+            .instance_count(nv.instance_count);
+        if !geometries.is_empty() {
+            info = info.geometries(&geometries);
+        }
+        let create = vk::AccelerationStructureCreateInfoNV::default()
+            .compacted_size(nv.compacted_size)
+            .info(info);
+        let handle = check("vkCreateAccelerationStructureNV", unsafe {
+            context
+                .nv_ray_tracing
+                .create_acceleration_structure(&create, None)
+        })?;
+        let requirements_info = vk::AccelerationStructureMemoryRequirementsInfoNV::default()
+            .ty(vk::AccelerationStructureMemoryRequirementsTypeNV::OBJECT)
+            .acceleration_structure(handle);
+        let requirements = unsafe {
+            context
+                .nv_ray_tracing
+                .get_acceleration_structure_memory_requirements(&requirements_info)
+        }
+        .memory_requirements;
+        let Some(memory_type) = context.find_memory_type(
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::empty(),
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) else {
+            unsafe {
+                context
+                    .nv_ray_tracing
+                    .destroy_acceleration_structure(handle, None)
+            };
+            return Err(Error::MemoryType);
+        };
+        let memory =
+            match context.allocate_memory(requirements.size.max(1), memory_type, None, false) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    unsafe {
+                        context
+                            .nv_ray_tracing
+                            .destroy_acceleration_structure(handle, None)
+                    };
+                    return Err(error);
+                }
+            };
+        let bind = [vk::BindAccelerationStructureMemoryInfoNV::default()
+            .acceleration_structure(handle)
+            .memory(memory)
+            .memory_offset(0)];
+        if let Err(source) = unsafe {
+            context
+                .nv_ray_tracing
+                .bind_acceleration_structure_memory(&bind)
+        } {
+            unsafe {
+                context
+                    .nv_ray_tracing
+                    .destroy_acceleration_structure(handle, None);
+                context.device.free_memory(memory, None);
+            }
+            return Err(Error::Vulkan {
+                call: "vkBindAccelerationStructureMemoryNV",
+                source,
+            });
+        }
+        let reference = match unsafe {
+            context
+                .nv_ray_tracing
+                .get_acceleration_structure_handle(handle)
+        } {
+            Ok(reference) => reference,
+            Err(source) => {
+                unsafe {
+                    context
+                        .nv_ray_tracing
+                        .destroy_acceleration_structure(handle, None);
+                    context.device.free_memory(memory, None);
+                }
+                return Err(Error::Vulkan {
+                    call: "vkGetAccelerationStructureHandleNV",
+                    source,
+                });
+            }
+        };
+        self.acceleration_structures.insert(
+            id,
+            AccelerationStructureResources {
+                handle: vk::AccelerationStructureKHR::null(),
+                nv_handle: handle,
+                nv_reference: reference,
+                buffer: vk::Buffer::null(),
+                memory,
+                size: requirements.size,
+                address: 0,
+            },
+        );
         Ok(())
     }
 
@@ -2345,6 +2585,8 @@ impl Scene {
         };
         Ok(AccelerationStructureResources {
             handle,
+            nv_handle: vk::AccelerationStructureNV::null(),
+            nv_reference: 0,
             buffer,
             memory,
             size,
@@ -3099,6 +3341,10 @@ impl Scene {
 
     pub fn ray_tracing_loader(&self, realm: usize) -> &ash::khr::ray_tracing_pipeline::Device {
         &self.ray_tracings[realm]
+    }
+
+    pub fn nv_ray_tracing_loader(&self, realm: usize) -> &ash::nv::ray_tracing::Device {
+        &self.nv_ray_tracings[realm]
     }
 
     pub fn register_owner(&mut self, id: ObjectId, realm: usize) {
@@ -5496,6 +5742,7 @@ impl Scene {
     pub fn destroy(&mut self) {
         let devices = std::mem::take(&mut self.devices);
         let accelerations = std::mem::take(&mut self.accelerations);
+        let nv_accelerations = std::mem::take(&mut self.nv_ray_tracings);
         let _ = std::mem::take(&mut self.ray_tracings);
         let indirect = std::mem::take(&mut self.indirect_devices);
         let owners = std::mem::take(&mut self.owners);
@@ -5742,8 +5989,15 @@ impl Scene {
             }
             for (id, structure) in std::mem::take(&mut self.acceleration_structures) {
                 let realm = owners.get(&id).copied().unwrap_or(0);
-                accelerations[realm].destroy_acceleration_structure(structure.handle, None);
-                devices[realm].destroy_buffer(structure.buffer, None);
+                if structure.nv_handle != vk::AccelerationStructureNV::null() {
+                    nv_accelerations[realm]
+                        .destroy_acceleration_structure(structure.nv_handle, None);
+                } else {
+                    accelerations[realm].destroy_acceleration_structure(structure.handle, None);
+                }
+                if structure.buffer != vk::Buffer::null() {
+                    devices[realm].destroy_buffer(structure.buffer, None);
+                }
                 devices[realm].free_memory(structure.memory, None);
             }
             for (id, buffer) in std::mem::take(&mut self.buffers) {

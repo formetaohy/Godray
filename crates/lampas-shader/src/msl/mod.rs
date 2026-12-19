@@ -2389,6 +2389,7 @@ pub fn reflection(
                     name: param.name.clone(),
                     register: index,
                     space: 0,
+                    count: 1,
                     layout,
                 });
             }

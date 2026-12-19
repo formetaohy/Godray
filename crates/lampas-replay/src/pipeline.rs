@@ -18,6 +18,7 @@ pub struct CompileTarget {
     pub device: ash::Device,
     pub pipeline_cache: vk::PipelineCache,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
+    pub nv_ray_tracing: ash::nv::ray_tracing::Device,
     pub data_graph: Option<crate::context::FnCreateDataGraphPipelinesArm>,
     pub execution_graph: Option<crate::context::FnCreateExecutionGraphPipelinesAmdx>,
 }
@@ -28,6 +29,7 @@ impl CompileTarget {
             device: context.device.clone(),
             pipeline_cache: context.pipeline_cache,
             ray_tracing: context.ray_tracing.clone(),
+            nv_ray_tracing: context.nv_ray_tracing.clone(),
             data_graph: context.optional.create_data_graph_pipelines_arm,
             execution_graph: context.optional.create_execution_graph_pipelines_amdx,
         }
@@ -151,7 +153,8 @@ pub struct PipelineTables {
 
 fn replay_pipeline_flags(flags: u32) -> vk::PipelineCreateFlags {
     let descriptor_buffer = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw();
-    vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer)
+    let defer_compile = vk::PipelineCreateFlags::DEFER_COMPILE_NV.as_raw();
+    vk::PipelineCreateFlags::from_raw(flags & !descriptor_buffer & !defer_compile)
 }
 
 #[repr(C)]
@@ -896,19 +899,14 @@ impl Scene {
                 return Err(Error::MissingShaderGroupHandles(*id));
             }
             let handle_size = captured.len() / group_count;
-            let replay = unsafe {
-                self.ray_tracing_loader(self.owner(*id)?)
-                    .get_ray_tracing_shader_group_handles(
-                        *handle,
-                        0,
-                        group_count as u32,
-                        captured.len(),
-                    )
-            }
-            .map_err(|source| Error::Vulkan {
-                call: "vkGetRayTracingShaderGroupHandlesKHR",
-                source,
-            })?;
+            let replay = ray_tracing_group_handles(
+                self,
+                *id,
+                pipeline,
+                *handle,
+                group_count as u32,
+                captured.len(),
+            )?;
             if replay.len() != captured.len() {
                 return Err(Error::MissingShaderGroupHandles(*id));
             }
@@ -1149,14 +1147,20 @@ impl Scene {
             .collect();
         let handle =
             compile_ray_tracing(&tables, &linked, &CompileTarget::of(context), id, pipeline)?;
-        let replay = unsafe {
-            self.ray_tracing_loader(self.owner(id)?)
-                .get_ray_tracing_shader_group_handles(handle, 0, group_count as u32, captured.len())
-        }
-        .map_err(|source| Error::Vulkan {
-            call: "vkGetRayTracingShaderGroupHandlesKHR",
-            source,
-        })?;
+        let replay = match ray_tracing_group_handles(
+            self,
+            id,
+            pipeline,
+            handle,
+            group_count as u32,
+            captured.len(),
+        ) {
+            Ok(replay) => replay,
+            Err(error) => {
+                unsafe { context.device.destroy_pipeline(handle, None) };
+                return Err(error);
+            }
+        };
         if replay.len() != captured.len() {
             unsafe { context.device.destroy_pipeline(handle, None) };
             return Err(Error::MissingShaderGroupHandles(id));
@@ -2193,6 +2197,40 @@ pub(crate) fn compile_graphics(
     Ok(pipelines[0])
 }
 
+fn ray_tracing_group_handles(
+    scene: &Scene,
+    id: ObjectId,
+    pipeline: &lampas_model::vulkan::RayTracingPipeline,
+    handle: vk::Pipeline,
+    group_count: u32,
+    size: usize,
+) -> Result<Vec<u8>, Error> {
+    let realm = scene.owner(id)?;
+    if pipeline.nv {
+        let mut replay = vec![0u8; size];
+        unsafe {
+            scene
+                .nv_ray_tracing_loader(realm)
+                .get_ray_tracing_shader_group_handles(handle, 0, group_count, &mut replay)
+        }
+        .map_err(|source| Error::Vulkan {
+            call: "vkGetRayTracingShaderGroupHandlesNV",
+            source,
+        })?;
+        Ok(replay)
+    } else {
+        unsafe {
+            scene
+                .ray_tracing_loader(realm)
+                .get_ray_tracing_shader_group_handles(handle, 0, group_count, size)
+        }
+        .map_err(|source| Error::Vulkan {
+            call: "vkGetRayTracingShaderGroupHandlesKHR",
+            source,
+        })
+    }
+}
+
 fn compile_ray_tracing(
     tables: &PipelineTables,
     linked: &std::collections::BTreeMap<ObjectId, vk::Pipeline>,
@@ -2258,6 +2296,56 @@ fn compile_ray_tracing(
             Ok(info)
         })
         .collect::<Result<_, Error>>()?;
+    let layout = pipeline_layout(tables, pipeline.layout)?;
+    if pipeline.nv {
+        if !pipeline.libraries.is_empty()
+            || !pipeline.binaries.is_empty()
+            || pipeline.library_interface.is_some()
+            || !pipeline.dynamic_states.is_empty()
+            || pipeline.allow_cluster_acceleration_structure
+        {
+            return Err(Error::UnsupportedCapture(format!(
+                "ray tracing pipeline #{id} mixes VK_NV_ray_tracing with state its creation API does not accept"
+            )));
+        }
+        let groups: Vec<vk::RayTracingShaderGroupCreateInfoNV> = pipeline
+            .groups
+            .iter()
+            .map(|group| {
+                vk::RayTracingShaderGroupCreateInfoNV::default()
+                    .ty(vk::RayTracingShaderGroupTypeKHR::from_raw(
+                        group.kind as i32,
+                    ))
+                    .general_shader(group.general)
+                    .closest_hit_shader(group.closest_hit)
+                    .any_hit_shader(group.any_hit)
+                    .intersection_shader(group.intersection)
+            })
+            .collect();
+        let mut info = vk::RayTracingPipelineCreateInfoNV::default()
+            .flags(replay_pipeline_flags(pipeline.flags))
+            .max_recursion_depth(pipeline.max_recursion_depth)
+            .layout(layout)
+            .base_pipeline_index(-1);
+        if !stages.is_empty() {
+            info = info.stages(&stages);
+        }
+        if !groups.is_empty() {
+            info = info.groups(&groups);
+        }
+        let pipelines = unsafe {
+            target.nv_ray_tracing.create_ray_tracing_pipelines(
+                target.pipeline_cache,
+                std::slice::from_ref(&info),
+                None,
+            )
+        }
+        .map_err(|(_, source)| Error::Vulkan {
+            call: "vkCreateRayTracingPipelinesNV",
+            source,
+        })?;
+        return Ok(pipelines[0]);
+    }
     let groups: Vec<vk::RayTracingShaderGroupCreateInfoKHR> = pipeline
         .groups
         .iter()
@@ -2288,7 +2376,6 @@ fn compile_ray_tracing(
                 .ok_or(Error::MissingObject(library.raw()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let layout = pipeline_layout(tables, pipeline.layout)?;
     let library_interface = pipeline.library_interface.map(|interface| {
         vk::RayTracingPipelineInterfaceCreateInfoKHR::default()
             .max_pipeline_ray_payload_size(interface.max_payload_size)
@@ -3206,6 +3293,7 @@ mod tests {
             library_interface: None,
             allow_cluster_acceleration_structure: false,
             binaries: Vec::new(),
+            nv: false,
         }
     }
 

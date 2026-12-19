@@ -312,6 +312,7 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
                 name,
                 register: cbuffer.register,
                 space: cbuffer.space,
+                count: cbuffer.count.max(1),
                 layout,
             });
         }

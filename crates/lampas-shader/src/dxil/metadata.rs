@@ -273,11 +273,16 @@ fn cbuffer_resources(module: &Module) -> Vec<CBufferResource> {
                     }
                 }
             }
+            let count = match module.md_int(record[5]) {
+                Some(-1) => u32::MAX,
+                Some(count) => count.max(0) as u32,
+                None => 0,
+            };
             out.push(CBufferResource {
                 name: module.md_string(record[2]).unwrap_or_default(),
                 space: module.md_int(record[3]).unwrap_or(0) as u32,
                 register: module.md_int(record[4]).unwrap_or(0) as u32,
-                count: module.md_int(record[5]).unwrap_or(0) as u32,
+                count,
                 size: module.md_int(record[6]).unwrap_or(0) as u32,
                 ty,
                 tbuffer,
@@ -840,7 +845,10 @@ pub fn cbuffer_layout(
     annotations: &[StructAnnotation],
     resource: &CBufferResource,
 ) -> Option<LayoutType> {
-    let ty = resource.ty?;
+    let mut ty = resource.ty?;
+    while let Some(IrType::Array { element, .. }) = module.ty(ty) {
+        ty = *element;
+    }
     let mut ctx = LayoutCtx {
         module,
         annotations,

@@ -4497,7 +4497,7 @@ pub unsafe extern "system" fn trace_rays_nv(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(trace) = state::next_function(next.cmd_trace_rays_nv, "vkCmdTraceRaysNV")
             else {
                 return;
@@ -4521,13 +4521,23 @@ pub unsafe extern "system" fn trace_rays_nv(
                     depth,
                 )
             };
-            if !state::tables().capturing() {
-                return;
-            }
-            state::blocker_now(
-        "vkCmdTraceRaysNV traced rays through the NVIDIA extension, which lampas does not model"
-            .to_owned(),
-    );
+            crate::emit::rt::trace_rays_nv(
+                entry,
+                raygen,
+                raygen_offset,
+                miss,
+                miss_offset,
+                miss_stride,
+                hit,
+                hit_offset,
+                hit_stride,
+                callable,
+                callable_offset,
+                callable_stride,
+                width,
+                height,
+                depth,
+            );
         },
         || {},
     );
@@ -4546,7 +4556,7 @@ pub unsafe extern "system" fn build_acceleration_structure_nv(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(build) = state::next_function(
                 next.cmd_build_acceleration_structure_nv,
                 "vkCmdBuildAccelerationStructureNV",
@@ -4566,13 +4576,17 @@ pub unsafe extern "system" fn build_acceleration_structure_nv(
                     scratch_offset,
                 )
             };
-            if !state::tables().capturing() {
-                return;
-            }
-            state::blocker_now(
-        "vkCmdBuildAccelerationStructureNV builds acceleration structures through the NVIDIA extension, which lampas does not model"
-            .to_owned(),
-    );
+            crate::emit::rt::build_acceleration_structure_nv(
+                entry,
+                info,
+                instance_data,
+                instance_offset,
+                update,
+                destination,
+                source,
+                scratch,
+                scratch_offset,
+            );
         },
         || {},
     );
@@ -4586,7 +4600,7 @@ pub unsafe extern "system" fn copy_acceleration_structure_nv(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(copy) = state::next_function(
                 next.cmd_copy_acceleration_structure_nv,
                 "vkCmdCopyAccelerationStructureNV",
@@ -4594,13 +4608,7 @@ pub unsafe extern "system" fn copy_acceleration_structure_nv(
                 return;
             };
             unsafe { copy(command_buffer, destination, source, mode) };
-            if !state::tables().capturing() {
-                return;
-            }
-            state::blocker_now(
-        "vkCmdCopyAccelerationStructureNV copies acceleration structures through the NVIDIA extension, which lampas does not model"
-            .to_owned(),
-    );
+            crate::emit::rt::copy_acceleration_structure_nv(entry, destination, source, mode);
         },
         || {},
     );
@@ -4616,7 +4624,7 @@ pub unsafe extern "system" fn write_acceleration_structures_properties_nv(
 ) {
     state::with_command_buffer(
         command_buffer,
-        |next, _entry| {
+        |next, entry| {
             let Some(write) = state::next_function(
                 next.cmd_write_acceleration_structures_properties_nv,
                 "vkCmdWriteAccelerationStructuresPropertiesNV",
@@ -4633,13 +4641,14 @@ pub unsafe extern "system" fn write_acceleration_structures_properties_nv(
                     first_query,
                 )
             };
-            if !state::tables().capturing() {
-                return;
-            }
-            state::blocker_now(
-        "vkCmdWriteAccelerationStructuresPropertiesNV reads acceleration structure sizes through the NVIDIA extension, which lampas does not model"
-            .to_owned(),
-    );
+            crate::emit::rt::write_acceleration_structures_properties_nv(
+                entry,
+                count,
+                structures,
+                query_type,
+                query_pool,
+                first_query,
+            );
         },
         || {},
     );

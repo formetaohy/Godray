@@ -471,6 +471,7 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
                             name: name.clone(),
                             register: binding.register,
                             space: binding.space,
+                            count: binding.count.max(1),
                             layout,
                         });
                     }

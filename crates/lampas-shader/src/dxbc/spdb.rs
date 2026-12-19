@@ -1107,6 +1107,7 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
             name: recovered.clone(),
             register,
             space,
+            count: 1,
             layout: LayoutType::Struct {
                 name: recovered,
                 members,

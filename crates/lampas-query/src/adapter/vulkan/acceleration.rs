@@ -329,14 +329,20 @@ fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
                     });
                 }
             }
-            Object::AccelerationStructure(structure) if structure.device_address != 0 => {
-                input.references.insert(
-                    structure.device_address,
-                    StructureKey {
-                        id: entry.id,
-                        offset: 0,
-                    },
-                );
+            Object::AccelerationStructure(structure) => {
+                let reference = structure
+                    .nv
+                    .as_ref()
+                    .map_or(structure.device_address, |nv| nv.handle);
+                if reference != 0 {
+                    input.references.insert(
+                        reference,
+                        StructureKey {
+                            id: entry.id,
+                            offset: 0,
+                        },
+                    );
+                }
             }
             _ => {}
         }
@@ -440,6 +446,7 @@ mod tests {
                     device_address: 0,
                     backing: None,
                     backing_offset: 0,
+                    nv: None,
                 }),
             );
         }
@@ -486,6 +493,7 @@ mod tests {
                 device_address: 0x5000,
                 backing: None,
                 backing_offset: 0,
+                nv: None,
             }),
         );
         capture.objects.insert(
@@ -499,6 +507,7 @@ mod tests {
                 device_address: 0x6000,
                 backing: None,
                 backing_offset: 0,
+                nv: None,
             }),
         );
         for (raw, content) in [

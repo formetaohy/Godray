@@ -352,6 +352,7 @@ fn is_reflected_descriptor(kind: lampas_model::vulkan::DescriptorKind) -> bool {
             | DescriptorKind::UniformBufferDynamic
             | DescriptorKind::StorageBufferDynamic
             | DescriptorKind::AccelerationStructure
+            | DescriptorKind::AccelerationStructureNv
     )
 }
 
@@ -4087,6 +4088,15 @@ impl<'a> Walker<'a> {
                 width,
                 height,
                 depth,
+            }
+            | Command::TraceRaysNv {
+                raygen,
+                miss,
+                hit,
+                callable,
+                width,
+                height,
+                depth,
             } => {
                 let regions = [*raygen, *miss, *hit, *callable];
                 let mut edges =
@@ -7496,6 +7506,7 @@ impl<'a> Walker<'a> {
                         crate::access::INPUT_ATTACHMENT_READ_DETAIL
                     }
                     lampas_model::vulkan::DescriptorKind::AccelerationStructure
+                    | lampas_model::vulkan::DescriptorKind::AccelerationStructureNv
                     | lampas_model::vulkan::DescriptorKind::PartitionedAccelerationStructure => {
                         crate::access::AccessDetail::of(
                             stages,

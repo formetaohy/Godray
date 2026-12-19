@@ -1192,8 +1192,16 @@ struct TemporaryBuffer {
     memory: vk::DeviceMemory,
 }
 
+#[derive(Clone, Copy, Default)]
+struct NvSbtRegion {
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    stride: vk::DeviceSize,
+}
+
 struct TraceSbt {
     regions: [vk::StridedDeviceAddressRegionKHR; 4],
+    nv_regions: [NvSbtRegion; 4],
     indirect2: Option<vk::DeviceAddress>,
 }
 
@@ -1507,6 +1515,7 @@ impl Replayer {
         }
         let target = trace_command_target(capture, probe.command)?;
         let mut regions = [empty_sbt_region(); 4];
+        let mut nv_regions = [NvSbtRegion::default(); 4];
         for (index, region) in target.regions.iter().enumerate() {
             if region.buffer.is_none() || region.size == 0 {
                 continue;
@@ -1551,6 +1560,11 @@ impl Replayer {
                 device_address: address,
                 stride: region.stride,
                 size: region.size,
+            };
+            nv_regions[index] = NvSbtRegion {
+                buffer,
+                offset: 0,
+                stride: region.stride,
             };
         }
         let indirect2 = if let Some(dispatch) = target.indirect2 {
@@ -1627,8 +1641,40 @@ impl Replayer {
         } else {
             None
         };
-        self.trace_sbt = Some(TraceSbt { regions, indirect2 });
+        self.trace_sbt = Some(TraceSbt {
+            regions,
+            nv_regions,
+            indirect2,
+        });
         Ok(())
+    }
+
+    fn nv_trace_regions(&self, regions: &[SbtRegion; 4]) -> Result<[NvSbtRegion; 4], Error> {
+        if self
+            .shader_window
+            .as_ref()
+            .is_some_and(|window| window.active)
+            && let Some(sbt) = &self.trace_sbt
+        {
+            return Ok(sbt.nv_regions);
+        }
+        let mut out = [NvSbtRegion::default(); 4];
+        for (index, region) in regions.iter().enumerate() {
+            if region.buffer.is_none() {
+                continue;
+            }
+            let buffer = *self
+                .scene
+                .buffers
+                .get(&region.buffer)
+                .ok_or(Error::MissingObject(region.buffer.raw()))?;
+            out[index] = NvSbtRegion {
+                buffer,
+                offset: region.offset,
+                stride: region.stride,
+            };
+        }
+        Ok(out)
     }
 
     fn trace_regions(
@@ -1703,6 +1749,13 @@ fn trace_command_target(capture: &Capture, key: (u32, u32)) -> Result<TraceTarge
                     callable,
                     ..
                 }
+                | Command::TraceRaysNv {
+                    raygen,
+                    miss,
+                    hit,
+                    callable,
+                    ..
+                }
                 | Command::TraceRaysIndirect {
                     raygen,
                     miss,
@@ -1735,7 +1788,7 @@ fn trace_command_target(capture: &Capture, key: (u32, u32)) -> Result<TraceTarge
                     })
                 }
                 _ => Err(Error::UnsupportedCapture(
-                    "shader trace of a ray tracing event whose command is not vkCmdTraceRaysKHR, vkCmdTraceRaysIndirectKHR or vkCmdTraceRaysIndirect2KHR"
+                    "shader trace of a ray tracing event whose command is not vkCmdTraceRaysKHR, vkCmdTraceRaysNV, vkCmdTraceRaysIndirectKHR or vkCmdTraceRaysIndirect2KHR"
                         .to_owned(),
                 )),
             };
@@ -5535,6 +5588,43 @@ impl Replayer {
                     )
                 };
             }
+            Command::TraceRaysNv {
+                raygen,
+                miss,
+                hit,
+                callable,
+                width,
+                height,
+                depth,
+            } => {
+                let regions = self.nv_trace_regions(&[*raygen, *miss, *hit, *callable])?;
+                if let Some(pipeline) = self.bound_pipelines.get(&(
+                    buffer,
+                    vk::PipelineBindPoint::RAY_TRACING_KHR.as_raw() as u32,
+                )) && !self.scene.ray_tracing_handles.contains_key(pipeline)
+                {
+                    return Err(Error::MissingShaderGroupHandles(*pipeline));
+                }
+                unsafe {
+                    self.realm().nv_ray_tracing.cmd_trace_rays(
+                        buffer,
+                        regions[0].buffer,
+                        regions[0].offset,
+                        regions[1].buffer,
+                        regions[1].offset,
+                        regions[1].stride,
+                        regions[2].buffer,
+                        regions[2].offset,
+                        regions[2].stride,
+                        regions[3].buffer,
+                        regions[3].offset,
+                        regions[3].stride,
+                        *width,
+                        *height,
+                        *depth,
+                    )
+                };
+            }
             Command::TraceRaysIndirect {
                 raygen,
                 miss,
@@ -5624,35 +5714,73 @@ impl Replayer {
                 pool,
                 first,
             } => {
-                let Some(write) = self
-                    .realm()
-                    .optional
-                    .write_acceleration_structures_properties
-                else {
-                    return Err(Error::UnsupportedCommand(
-                        "acceleration structure property query",
+                let nv_structures = structures
+                    .iter()
+                    .filter(|structure| {
+                        self.scene
+                            .acceleration_structure(**structure)
+                            .is_ok_and(|resources| {
+                                resources.nv_handle != vk::AccelerationStructureNV::null()
+                            })
+                    })
+                    .count();
+                if nv_structures > 0 && nv_structures != structures.len() {
+                    return Err(Error::UnsupportedCapture(
+                        "an acceleration structure property query mixes VK_NV_ray_tracing and VK_KHR_acceleration_structure objects"
+                            .to_owned(),
                     ));
-                };
-                if let Some(query_pool) = self.scene.query_pool(*pool)? {
-                    let handles = structures
-                        .iter()
-                        .map(|structure| self.scene.acceleration_structure(*structure))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .map(|structure| structure.handle)
-                        .collect::<Vec<_>>();
-                    unsafe {
-                        write(
-                            buffer,
-                            handles.len() as u32,
-                            handles.as_ptr(),
-                            vk::QueryType::from_raw(*query_type as i32),
-                            query_pool,
-                            *first,
-                        )
-                    };
+                }
+                if nv_structures > 0 {
+                    if let Some(query_pool) = self.scene.query_pool(*pool)? {
+                        let handles = structures
+                            .iter()
+                            .map(|structure| self.scene.acceleration_structure_nv(*structure))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        unsafe {
+                            self.realm()
+                                .nv_ray_tracing
+                                .cmd_write_acceleration_structures_properties(
+                                    buffer,
+                                    &handles,
+                                    vk::QueryType::from_raw(*query_type as i32),
+                                    query_pool,
+                                    *first,
+                                )
+                        };
+                    } else {
+                        self.skipped_query_commands += 1;
+                    }
                 } else {
-                    self.skipped_query_commands += 1;
+                    let Some(write) = self
+                        .realm()
+                        .optional
+                        .write_acceleration_structures_properties
+                    else {
+                        return Err(Error::UnsupportedCommand(
+                            "acceleration structure property query",
+                        ));
+                    };
+                    if let Some(query_pool) = self.scene.query_pool(*pool)? {
+                        let handles = structures
+                            .iter()
+                            .map(|structure| self.scene.acceleration_structure(*structure))
+                            .collect::<Result<Vec<_>, _>>()?
+                            .into_iter()
+                            .map(|structure| structure.handle)
+                            .collect::<Vec<_>>();
+                        unsafe {
+                            write(
+                                buffer,
+                                handles.len() as u32,
+                                handles.as_ptr(),
+                                vk::QueryType::from_raw(*query_type as i32),
+                                query_pool,
+                                *first,
+                            )
+                        };
+                    } else {
+                        self.skipped_query_commands += 1;
+                    }
                 }
             }
             Command::CopyAccelerationStructure {
@@ -5660,25 +5788,56 @@ impl Replayer {
                 destination,
                 mode,
             } => {
-                if *mode == vk::CopyAccelerationStructureModeKHR::COMPACT.as_raw() as u32 {
-                    return self.record_compaction(buffer, capture, *source, *destination);
+                let source_nv = self
+                    .scene
+                    .acceleration_structure(*source)
+                    .is_ok_and(|resources| {
+                        resources.nv_handle != vk::AccelerationStructureNV::null()
+                    });
+                let destination_nv =
+                    self.scene
+                        .acceleration_structure(*destination)
+                        .is_ok_and(|resources| {
+                            resources.nv_handle != vk::AccelerationStructureNV::null()
+                        });
+                if source_nv || destination_nv {
+                    if !source_nv || !destination_nv {
+                        return Err(Error::UnsupportedCapture(
+                            "acceleration structure copy mixes VK_NV_ray_tracing and VK_KHR_acceleration_structure objects"
+                                .to_owned(),
+                        ));
+                    }
+                    let source = self.scene.acceleration_structure_nv(*source)?;
+                    let destination = self.scene.acceleration_structure_nv(*destination)?;
+                    unsafe {
+                        self.realm().nv_ray_tracing.cmd_copy_acceleration_structure(
+                            buffer,
+                            destination,
+                            source,
+                            vk::CopyAccelerationStructureModeKHR::from_raw(*mode as i32),
+                        )
+                    };
+                } else {
+                    if *mode == vk::CopyAccelerationStructureModeKHR::COMPACT.as_raw() as u32 {
+                        return self.record_compaction(buffer, capture, *source, *destination);
+                    }
+                    if *mode != vk::CopyAccelerationStructureModeKHR::CLONE.as_raw() as u32 {
+                        return Err(Error::UnsupportedCommand(
+                            "acceleration structure serialization copy",
+                        ));
+                    }
+                    let source = self.scene.acceleration_structure(*source)?.handle;
+                    let destination = self.scene.acceleration_structure(*destination)?.handle;
+                    let info = vk::CopyAccelerationStructureInfoKHR::default()
+                        .src(source)
+                        .dst(destination)
+                        .mode(vk::CopyAccelerationStructureModeKHR::CLONE);
+                    unsafe {
+                        self.realm()
+                            .acceleration
+                            .cmd_copy_acceleration_structure(buffer, &info)
+                    };
                 }
-                if *mode != vk::CopyAccelerationStructureModeKHR::CLONE.as_raw() as u32 {
-                    return Err(Error::UnsupportedCommand(
-                        "acceleration structure serialization copy",
-                    ));
-                }
-                let source = self.scene.acceleration_structure(*source)?.handle;
-                let destination = self.scene.acceleration_structure(*destination)?.handle;
-                let info = vk::CopyAccelerationStructureInfoKHR::default()
-                    .src(source)
-                    .dst(destination)
-                    .mode(vk::CopyAccelerationStructureModeKHR::CLONE);
-                unsafe {
-                    self.realm()
-                        .acceleration
-                        .cmd_copy_acceleration_structure(buffer, &info)
-                };
             }
             Command::CopyAccelerationStructureToMemory {
                 source,
@@ -7033,14 +7192,13 @@ impl Replayer {
         capture: &Capture,
         build: &AccelerationStructureBuild,
     ) -> Result<(), Error> {
-        let destination = self.scene.acceleration_structure(build.destination)?.handle;
         record_acceleration_build(
             &mut self.scene,
             self.federation.realm(self.recording_realm),
             capture,
             buffer,
             build,
-            destination,
+            None,
         )
     }
 
@@ -7062,7 +7220,7 @@ impl Replayer {
         buffer: vk::CommandBuffer,
         capture: &Capture,
         build: &AccelerationStructureBuild,
-        destination: vk::AccelerationStructureKHR,
+        destination: Option<vk::AccelerationStructureKHR>,
     ) -> Result<(), Error> {
         record_acceleration_build(
             &mut self.scene,
@@ -8006,7 +8164,7 @@ impl Replayer {
             kind,
             sizes.acceleration_structure_size.max(1),
         )?;
-        self.execute_acceleration_build(buffer, capture, &build, temporary)?;
+        self.execute_acceleration_build(buffer, capture, &build, Some(temporary))?;
         let destination = self.scene.acceleration_structure(destination)?.handle;
         let copy = vk::CopyAccelerationStructureInfoKHR::default()
             .src(temporary)
@@ -8839,15 +8997,7 @@ impl Replayer {
                 for chain in chains {
                     for build in chain {
                         scene.scratch_release(realm);
-                        let destination = scene.acceleration_structure(build.destination)?.handle;
-                        record_acceleration_build(
-                            scene,
-                            context,
-                            capture,
-                            buffer,
-                            build,
-                            destination,
-                        )?;
+                        record_acceleration_build(scene, context, capture, buffer, build, None)?;
                         scene.barrier_builds(&context.device, buffer, realm)?;
                     }
                 }
@@ -11615,19 +11765,31 @@ fn record_acceleration_build(
     capture: &Capture,
     buffer: vk::CommandBuffer,
     build: &AccelerationStructureBuild,
-    destination: vk::AccelerationStructureKHR,
+    destination: Option<vk::AccelerationStructureKHR>,
 ) -> Result<(), Error> {
     let realm = scene.owner(build.destination)?;
-    let kind = match capture
+    let structure = match capture
         .objects
         .get(build.destination)
         .map(|entry| &entry.object)
     {
-        Some(Object::AccelerationStructure(structure)) => {
-            vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32)
-        }
+        Some(Object::AccelerationStructure(structure)) => structure,
         _ => return Err(Error::MissingObject(build.destination.raw())),
     };
+    if structure.nv.is_some() {
+        if destination.is_some() {
+            return Err(Error::UnsupportedCapture(
+                "VK_NV_ray_tracing acceleration structure build cannot target a temporary VK_KHR_acceleration_structure"
+                    .to_owned(),
+            ));
+        }
+        return record_nv_acceleration_build(scene, context, capture, buffer, build);
+    }
+    let destination = match destination {
+        Some(destination) => destination,
+        None => scene.acceleration_structure(build.destination)?.handle,
+    };
+    let kind = vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32);
     let geometries = scene.build_geometry_infos(&build.geometries)?;
     let counts = build.ranges.counts();
     let source = match build.source {
@@ -11705,6 +11867,95 @@ fn record_acceleration_build(
     Ok(())
 }
 
+fn record_nv_acceleration_build(
+    scene: &Scene,
+    context: &Context,
+    capture: &Capture,
+    buffer: vk::CommandBuffer,
+    build: &AccelerationStructureBuild,
+) -> Result<(), Error> {
+    let structure = match capture
+        .objects
+        .get(build.destination)
+        .map(|entry| &entry.object)
+    {
+        Some(Object::AccelerationStructure(structure)) if structure.nv.is_some() => structure,
+        _ => return Err(Error::MissingObject(build.destination.raw())),
+    };
+    let destination = scene.acceleration_structure_nv(build.destination)?;
+    let source = match build.source {
+        Some(source) => scene.acceleration_structure_nv(source)?,
+        None => vk::AccelerationStructureNV::null(),
+    };
+    let direct = build.ranges.direct().ok_or_else(|| {
+        Error::UnsupportedCapture(format!(
+            "acceleration structure #{} was built through VK_NV_ray_tracing with indirect ranges, which the extension does not support",
+            build.destination
+        ))
+    })?;
+    if direct.len() != build.geometries.len() {
+        return Err(Error::UnsupportedCapture(format!(
+            "acceleration structure #{} carries {} geometries but {} ranges",
+            build.destination,
+            build.geometries.len(),
+            direct.len()
+        )));
+    }
+    let top_level = vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32)
+        == vk::AccelerationStructureTypeKHR::TOP_LEVEL;
+    let mut instance_buffer = vk::Buffer::null();
+    let mut instance_offset = 0u64;
+    let mut instance_count = 0u32;
+    let geometries = if top_level {
+        let mut found = false;
+        for (index, geometry) in build.geometries.iter().enumerate() {
+            if let lampas_model::vulkan::BuildGeometry::Instances { instances, .. } = geometry {
+                let (buffer_handle, offset) = scene.nv_buffer_slice(instances)?;
+                instance_buffer = buffer_handle;
+                instance_offset = offset;
+                instance_count = direct[index].primitive_count;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(Error::UnsupportedCapture(format!(
+                "top-level acceleration structure #{} has no captured instance geometry",
+                build.destination
+            )));
+        }
+        Vec::new()
+    } else {
+        scene.nv_geometry_infos(&build.geometries, direct)?
+    };
+    let (scratch_buffer, scratch_offset) = scene.nv_buffer_slice(&build.scratch)?;
+    let mut info = vk::AccelerationStructureInfoNV::default()
+        .ty(vk::AccelerationStructureTypeKHR::from_raw(
+            structure.kind as i32,
+        ))
+        .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
+            build.flags,
+        ))
+        .instance_count(instance_count);
+    if !geometries.is_empty() {
+        info = info.geometries(&geometries);
+    }
+    unsafe {
+        context.nv_ray_tracing.cmd_build_acceleration_structure(
+            buffer,
+            &info,
+            instance_buffer,
+            instance_offset,
+            build.mode == 1,
+            destination,
+            source,
+            scratch_buffer,
+            scratch_offset,
+        )
+    };
+    Ok(())
+}
+
 pub(crate) fn build_scratch_size(
     scene: &Scene,
     context: &Context,
@@ -11718,6 +11969,9 @@ pub(crate) fn build_scratch_size(
     else {
         return Ok(0);
     };
+    if structure.nv.is_some() {
+        return Ok(0);
+    }
     let geometries = scene.build_geometry_infos(&build.geometries)?;
     let counts = build.ranges.counts();
     let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
@@ -11753,7 +12007,6 @@ fn scratch_requirement(
     scan: &crate::scan::FrameScan,
 ) -> Result<Vec<(usize, u64)>, Error> {
     let mut totals: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut seen: BTreeMap<usize, bool> = BTreeMap::new();
     for (_, chain) in prestate {
         let mut largest = 0u64;
         let mut realm = 0usize;
@@ -11761,7 +12014,6 @@ fn scratch_requirement(
             realm = scene.owner(build.destination)?;
             let context = federation.realm(realm);
             largest = largest.max(build_scratch_size(scene, context, capture, build)?);
-            seen.insert(realm, true);
         }
         if largest != 0 {
             *totals.entry(realm).or_insert(0) = totals
@@ -11784,7 +12036,6 @@ fn scratch_requirement(
                         let size = build_scratch_size(scene, context, capture, build)?;
                         used = crate::object::scratch_align(used).saturating_add(size);
                         largest = largest.max(used);
-                        seen.insert(realm, true);
                     }
                 }
                 crate::scan::BuildEvent::Barrier => used = 0,
@@ -11798,11 +12049,7 @@ fn scratch_requirement(
                 .saturating_add(largest);
         }
     }
-    Ok(seen
-        .keys()
-        .copied()
-        .map(|realm| (realm, totals.get(&realm).copied().unwrap_or(0)))
-        .collect())
+    Ok(totals.into_iter().collect())
 }
 
 fn collect_builds(

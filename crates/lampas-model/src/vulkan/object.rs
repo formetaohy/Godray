@@ -7,7 +7,9 @@ use crate::codec::{
     put_vec,
 };
 use crate::error::{Error, Result};
-use crate::vulkan::command::{Rect, Viewport};
+use crate::vulkan::command::{
+    BuildGeometry, BuildRange, Rect, Viewport, get_geometry, put_geometry,
+};
 use crate::vulkan::gpa::GpaSession;
 use crate::vulkan::indirect::{
     ExtIndirectCommandsLayout, IndirectExecutionSet, NvIndirectCommandsLayout,
@@ -114,6 +116,11 @@ impl Object {
             Self::Buffer(buffer) => buffer.memory = binding,
             Self::Image(image) => image.memory = binding,
             Self::Tensor(tensor) => tensor.memory = binding,
+            Self::AccelerationStructure(structure) => {
+                if let Some(nv) = structure.nv.as_mut() {
+                    nv.memory = binding;
+                }
+            }
             _ => {}
         }
     }
@@ -123,6 +130,7 @@ impl Object {
             Self::Buffer(buffer) => Some(buffer.memory),
             Self::Image(image) => Some(image.memory),
             Self::Tensor(tensor) => Some(tensor.memory),
+            Self::AccelerationStructure(structure) => structure.nv.as_ref().map(|nv| nv.memory),
             _ => None,
         }
     }
@@ -265,8 +273,7 @@ impl Object {
             }
             Self::AccelerationStructure(value) => {
                 writer.u8(21);
-                value.encode(writer);
-                Ok(())
+                value.encode(writer)
             }
             Self::RayTracingPipeline(value) => {
                 writer.u8(22);
@@ -2289,7 +2296,7 @@ impl ComputePipeline {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AccelerationStructure {
     pub kind: u32,
     pub flags: u32,
@@ -2297,26 +2304,89 @@ pub struct AccelerationStructure {
     pub device_address: u64,
     pub backing: Option<ObjectId>,
     pub backing_offset: u64,
+    pub nv: Option<NvAccelerationStructure>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NvAccelerationStructure {
+    pub instance_count: u32,
+    pub geometries: Vec<BuildGeometry>,
+    pub ranges: Vec<BuildRange>,
+    pub compacted_size: u64,
+    pub memory: MemoryBinding,
+    pub handle: u64,
 }
 
 impl AccelerationStructure {
-    pub fn encode(&self, writer: &mut Writer) {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u32(self.kind);
         writer.u32(self.flags);
         writer.u64(self.size);
         writer.u64(self.device_address);
         put_option_u32(writer, self.backing.map(|id| id.raw()));
         writer.u64(self.backing_offset);
+        match &self.nv {
+            Some(nv) => {
+                writer.bool(true);
+                writer.u32(nv.instance_count);
+                writer.count(nv.geometries.len())?;
+                for geometry in &nv.geometries {
+                    put_geometry(writer, geometry)?;
+                }
+                writer.count(nv.ranges.len())?;
+                for range in &nv.ranges {
+                    writer.u32(range.primitive_count);
+                    writer.u32(range.primitive_offset);
+                    writer.u32(range.first_vertex);
+                    writer.u32(range.transform_offset);
+                }
+                writer.u64(nv.compacted_size);
+                writer.u64(nv.handle);
+                nv.memory.encode(writer);
+            }
+            None => writer.bool(false),
+        }
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let kind = reader.u32()?;
+        let flags = reader.u32()?;
+        let size = reader.u64()?;
+        let device_address = reader.u64()?;
+        let backing = get_option_u32(reader)?.map(ObjectId::from_raw);
+        let backing_offset = reader.u64()?;
+        let nv = if reader.bool()? {
+            Some(NvAccelerationStructure {
+                instance_count: reader.u32()?,
+                geometries: get_vec(reader, get_geometry)?,
+                ranges: {
+                    let mut ranges = Vec::new();
+                    for _ in 0..reader.count()? {
+                        ranges.push(BuildRange {
+                            primitive_count: reader.u32()?,
+                            primitive_offset: reader.u32()?,
+                            first_vertex: reader.u32()?,
+                            transform_offset: reader.u32()?,
+                        });
+                    }
+                    ranges
+                },
+                compacted_size: reader.u64()?,
+                handle: reader.u64()?,
+                memory: MemoryBinding::decode(reader)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            kind: reader.u32()?,
-            flags: reader.u32()?,
-            size: reader.u64()?,
-            device_address: reader.u64()?,
-            backing: get_option_u32(reader)?.map(ObjectId::from_raw),
-            backing_offset: reader.u64()?,
+            kind,
+            flags,
+            size,
+            device_address,
+            backing,
+            backing_offset,
+            nv,
         })
     }
 }
@@ -2403,6 +2473,7 @@ pub struct RayTracingPipeline {
     pub library_interface: Option<RayTracingPipelineInterface>,
     pub allow_cluster_acceleration_structure: bool,
     pub binaries: Vec<ObjectId>,
+    pub nv: bool,
 }
 
 impl RayTracingPipeline {
@@ -2444,7 +2515,9 @@ impl RayTracingPipeline {
         put_vec(writer, &self.binaries, |writer, id| {
             writer.u32(id.raw());
             Ok(())
-        })
+        })?;
+        writer.bool(self.nv);
+        Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -2467,6 +2540,7 @@ impl RayTracingPipeline {
             },
             allow_cluster_acceleration_structure: reader.bool()?,
             binaries: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+            nv: reader.bool()?,
         })
     }
 }
@@ -3092,6 +3166,7 @@ pub enum DescriptorKind {
     PartitionedAccelerationStructure,
     Mutable,
     Tensor,
+    AccelerationStructureNv,
 }
 
 impl DescriptorKind {
@@ -3113,6 +3188,7 @@ impl DescriptorKind {
             Self::PartitionedAccelerationStructure => 14,
             Self::Mutable => 13,
             Self::Tensor => 15,
+            Self::AccelerationStructureNv => 16,
         }
     }
 
@@ -3134,6 +3210,7 @@ impl DescriptorKind {
             14 => Some(Self::PartitionedAccelerationStructure),
             13 => Some(Self::Mutable),
             15 => Some(Self::Tensor),
+            16 => Some(Self::AccelerationStructureNv),
             _ => None,
         }
     }
@@ -3153,6 +3230,7 @@ impl DescriptorKind {
             10 => Some(Self::InputAttachment),
             1_000_138_000 => Some(Self::InlineUniformBlock),
             1_000_150_000 => Some(Self::AccelerationStructure),
+            1_000_165_000 => Some(Self::AccelerationStructureNv),
             1_000_570_000 => Some(Self::PartitionedAccelerationStructure),
             1_000_351_000 => Some(Self::Mutable),
             1_000_460_000 => Some(Self::Tensor),

@@ -975,6 +975,202 @@ fn compute_pipeline(shader: Vec<u8>) -> md3::PipelineDesc {
 }
 
 #[test]
+fn direct3d12_constant_buffer_arrays_reflect_and_decode_slots() {
+    let dir = TempDir::new("d3d12-cbuffer-array");
+    for (name, fixture, range_count, expected_array) in [
+        ("fixed", "cbuffer_fixed_cs68.dxil", 2u32, "2"),
+        (
+            "unbounded",
+            "cbuffer_unbounded_cs68.dxil",
+            u32::MAX,
+            "4294967295",
+        ),
+    ] {
+        let shader = std::fs::read(format!(
+            "{}/../lampas-shader/tests/fixtures/{fixture}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("constant buffer array DXIL fixture");
+        let mut first = vec![0u8; 32];
+        first[0..4].copy_from_slice(&1.5f32.to_le_bytes());
+        first[16..20].copy_from_slice(&10u32.to_le_bytes());
+        let mut second = vec![0u8; 32];
+        second[0..4].copy_from_slice(&2.5f32.to_le_bytes());
+        second[16..20].copy_from_slice(&20u32.to_le_bytes());
+        let root_words: [u32; 17] = [
+            2,
+            1,
+            24,
+            0,
+            0,
+            0,
+            0,
+            0,
+            36,
+            1,
+            44,
+            2,
+            range_count,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let root_blob: Vec<u8> = root_words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let resource = |resource_id, buffer_name: &str| md3::Record::Resource {
+            id: resource_id,
+            created: 1,
+            resource: md3::ResourceDesc {
+                name: buffer_name.to_owned(),
+                heap: md3::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md3::ResourceKind::Buffer { size: 32 },
+                placement: md3::ResourcePlacement::Committed,
+            },
+        };
+        let descriptor = |index, buffer| md3::Record::Descriptor {
+            frame: 1,
+            heap: id(30),
+            index,
+            descriptor: md3::Descriptor::ConstantBufferView {
+                buffer: Some(buffer),
+                offset: 0,
+                size: 32,
+            },
+        };
+        let capture = dir.path().join(format!("{name}.lcap"));
+        let records = vec![
+            md3::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+            md3::Record::CaptureInfo(md3::CaptureInfo {
+                tool_version: "0.1.0".to_owned(),
+                feature_level: 0xc000,
+                executable: "probe.exe".to_owned(),
+                started_unix_seconds: 1,
+                process_id: 2,
+            }),
+            resource(id(1), "first"),
+            resource(id(2), "second"),
+            md3::Record::RootSignature {
+                id: id(20),
+                root_signature: md3::RootSignature {
+                    node_mask: 0,
+                    blob: root_blob,
+                    library: None,
+                },
+            },
+            md3::Record::Pipeline {
+                id: id(10),
+                pipeline: compute_pipeline(shader),
+            },
+            md3::Record::DescriptorHeap {
+                id: id(30),
+                heap: md3::DescriptorHeapDesc {
+                    heap_type: 0,
+                    num_descriptors: 2,
+                    flags: 0,
+                    node_mask: 0,
+                    gpu_start: 0,
+                    increment: 0,
+                },
+            },
+            descriptor(0, id(1)),
+            descriptor(1, id(2)),
+            md3::Record::Queue {
+                id: id(40),
+                queue: md3::QueueDesc {
+                    queue_type: 0,
+                    priority: 0,
+                    flags: 0,
+                    node_mask: 0,
+                },
+                timestamp_frequency: 1,
+            },
+            md3::Record::FrameBegin(1),
+            md3::Record::Submission {
+                frame: 1,
+                submission: md3::Submission::Execute {
+                    queue: id(40),
+                    commands: vec![
+                        md3::Command::SetPipelineState {
+                            pipeline: Some(id(10)),
+                        },
+                        md3::Command::SetComputeRootSignature {
+                            root_signature: Some(id(20)),
+                        },
+                        md3::Command::SetComputeRootDescriptorTable {
+                            root_parameter: 0,
+                            base: md3::DescriptorRef {
+                                heap: id(30),
+                                index: 0,
+                            },
+                        },
+                        md3::Command::Dispatch { x: 1, y: 1, z: 1 },
+                    ],
+                },
+            },
+            md3::Record::FrameEnd(1),
+            md3::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource: id(1),
+                data: first,
+            },
+            md3::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource: id(2),
+                data: second,
+            },
+        ];
+        direct3d_file::write(&capture, &records).unwrap();
+        let quoted_capture = quoted(&capture);
+        let reflection = run_command(format!("reflection {quoted_capture}"));
+        assert_success(
+            &reflection,
+            &format!(
+                "binding pipeline:10:cs kind=\"uniform buffer\" set=0 binding=0 array={expected_array} name=params size=32"
+            ),
+        );
+        let constants = run_command(format!("constants {quoted_capture} 4"));
+        assert_success(
+            &constants,
+            "constant stage=compute kind=constantBuffer name=params[0] offset=0 size=32 set=0 binding=0 resource=1",
+        );
+        assert_success(
+            &constants,
+            "constant stage=compute kind=constantBuffer name=params[1] offset=0 size=32 set=0 binding=1 resource=2",
+        );
+        assert!(
+            !constants.text.contains("params[2]"),
+            "unexpected extra array slot:\n{}",
+            constants.text
+        );
+        let first_value = constants
+            .text
+            .find("1.5")
+            .expect("first array element value");
+        let second_value = constants
+            .text
+            .find("2.5")
+            .expect("second array element value");
+        assert!(
+            first_value < second_value,
+            "constant buffer array values were not decoded in slot order:\n{}",
+            constants.text
+        );
+    }
+}
+
+#[test]
 fn direct3d12_reflection_and_constants_cli() {
     let dir = TempDir::new("d3d12");
     let capture = dir.path().join("d3d12.lcap");

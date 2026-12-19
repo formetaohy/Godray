@@ -305,6 +305,7 @@ pub mod tag {
     pub const BEGIN_CUSTOM_RESOLVE: u8 = 128;
     pub const BEGIN_SHADER_INSTRUMENTATION: u8 = 129;
     pub const END_SHADER_INSTRUMENTATION: u8 = 130;
+    pub const TRACE_RAYS_NV: u8 = 131;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -859,6 +860,15 @@ pub enum Command {
         group_count_z: u32,
     },
     TraceRays {
+        raygen: SbtRegion,
+        miss: SbtRegion,
+        hit: SbtRegion,
+        callable: SbtRegion,
+        width: u32,
+        height: u32,
+        depth: u32,
+    },
+    TraceRaysNv {
         raygen: SbtRegion,
         miss: SbtRegion,
         hit: SbtRegion,
@@ -2103,7 +2113,7 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) -> Result<()>
     Ok(())
 }
 
-fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
+pub(crate) fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
     Ok(match reader.u8()? {
         0 => BuildGeometry::Triangles {
             flags: reader.u32()?,
@@ -2693,6 +2703,7 @@ impl Command {
             | Self::DrawMeshTasksIndirectCount { .. }
             | Self::DispatchBase { .. }
             | Self::TraceRays { .. }
+            | Self::TraceRaysNv { .. }
             | Self::TraceRaysIndirect { .. }
             | Self::TraceRaysIndirect2 { .. }
             | Self::CopyAccelerationStructure { .. }
@@ -2764,6 +2775,7 @@ impl Command {
                 | Self::DispatchIndirect { .. }
                 | Self::DispatchBase { .. }
                 | Self::TraceRays { .. }
+                | Self::TraceRaysNv { .. }
                 | Self::TraceRaysIndirect { .. }
                 | Self::TraceRaysIndirect2 { .. }
                 | Self::CopyBuffer { .. }
@@ -2821,6 +2833,13 @@ impl Command {
     pub fn sbt_regions(&self) -> Option<[&SbtRegion; 4]> {
         match self {
             Self::TraceRays {
+                raygen,
+                miss,
+                hit,
+                callable,
+                ..
+            }
+            | Self::TraceRaysNv {
                 raygen,
                 miss,
                 hit,
@@ -3105,6 +3124,15 @@ impl Command {
                 group_count_z: reader.u32()?,
             },
             tag::TRACE_RAYS => Self::TraceRays {
+                raygen: get_sbt_region(reader)?,
+                miss: get_sbt_region(reader)?,
+                hit: get_sbt_region(reader)?,
+                callable: get_sbt_region(reader)?,
+                width: reader.u32()?,
+                height: reader.u32()?,
+                depth: reader.u32()?,
+            },
+            tag::TRACE_RAYS_NV => Self::TraceRaysNv {
                 raygen: get_sbt_region(reader)?,
                 miss: get_sbt_region(reader)?,
                 hit: get_sbt_region(reader)?,
@@ -3947,6 +3975,13 @@ impl std::fmt::Display for Command {
                 "DrawMeshTasksIndirectCount(#{buffer}, {offset}, #{count_buffer} + {count_offset}, max {max_draw_count}, stride {stride})"
             ),
             Self::TraceRays {
+                width,
+                height,
+                depth,
+                raygen,
+                ..
+            }
+            | Self::TraceRaysNv {
                 width,
                 height,
                 depth,

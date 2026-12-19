@@ -31,6 +31,7 @@ pub struct Realm {
     pub physical: vk::PhysicalDevice,
     pub acceleration: ash::khr::acceleration_structure::Device,
     pub ray_tracing: ash::khr::ray_tracing_pipeline::Device,
+    pub nv_ray_tracing: ash::nv::ray_tracing::Device,
     pub device_address: Option<vk::PFN_vkGetBufferDeviceAddress>,
     pub indirect: crate::indirect::Device,
     pub timeline_commands: Option<crate::transfer::TimelineCommands>,
@@ -193,7 +194,12 @@ impl Realm {
             .iter()
             .any(|name| name == "VK_KHR_ray_tracing_pipeline")
         {
-            query_ray_tracing_base_alignment(entry, instance, physical)?
+            query_ray_tracing_base_alignment(entry, instance, physical, true)?
+        } else if enabled_extensions
+            .iter()
+            .any(|name| name == "VK_NV_ray_tracing")
+        {
+            query_ray_tracing_base_alignment(entry, instance, physical, false)?
         } else {
             1
         };
@@ -341,6 +347,7 @@ impl Realm {
             .collect();
         let acceleration = ash::khr::acceleration_structure::Device::new(instance, &device);
         let ray_tracing = ash::khr::ray_tracing_pipeline::Device::new(instance, &device);
+        let nv_ray_tracing = ash::nv::ray_tracing::Device::new(instance, &device);
         let indirect = crate::indirect::Device::load(instance, &device);
         let device_address =
             command_pointer(instance, device.handle(), c"vkGetBufferDeviceAddressKHR")
@@ -374,6 +381,7 @@ impl Realm {
             physical,
             acceleration,
             ray_tracing,
+            nv_ray_tracing,
             device_address,
             indirect,
             timeline_commands,
@@ -900,6 +908,7 @@ fn query_ray_tracing_base_alignment(
     entry: &ash::Entry,
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
+    khr: bool,
 ) -> Result<u64, Error> {
     let pointer = unsafe {
         entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceProperties2".as_ptr())
@@ -914,10 +923,17 @@ fn query_ray_tracing_base_alignment(
         "VK_KHR_get_physical_device_properties2, which replay needs to query ray tracing shader group alignment",
     ))?;
     let query: vk::PFN_vkGetPhysicalDeviceProperties2 = unsafe { std::mem::transmute(pointer) };
-    let mut ray = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
-    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ray);
-    unsafe { query(physical, &mut properties) };
-    Ok(u64::from(ray.shader_group_base_alignment).max(1))
+    if khr {
+        let mut ray = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ray);
+        unsafe { query(physical, &mut properties) };
+        Ok(u64::from(ray.shader_group_base_alignment).max(1))
+    } else {
+        let mut ray = vk::PhysicalDeviceRayTracingPropertiesNV::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ray);
+        unsafe { query(physical, &mut properties) };
+        Ok(u64::from(ray.shader_group_base_alignment).max(1))
+    }
 }
 
 fn query_custom_border_color_limit(

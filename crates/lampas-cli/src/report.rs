@@ -876,12 +876,15 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             } else {
                 format!(" builds={builds}")
             };
+            let address = match &structure.nv {
+                Some(nv) => format!("handle={:#x}", nv.handle),
+                None => format!("address={:#x}", structure.device_address),
+            };
             format!(
-                "type={} flags={:#x} size={} address={:#x}{builds}",
+                "type={} flags={:#x} size={} {address}{builds}",
                 names::acceleration_structure_type(structure.kind).unwrap_or("?"),
                 structure.flags,
-                bytes(structure.size),
-                structure.device_address
+                bytes(structure.size)
             )
         }
         Object::Micromap(micromap) => {

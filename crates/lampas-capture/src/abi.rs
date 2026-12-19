@@ -221,10 +221,25 @@ pub fn verify() {
             same(crate::object::destroy_acceleration_structure);
         let _: vk::PFN_vkGetAccelerationStructureDeviceAddressKHR =
             same(crate::object::get_acceleration_structure_device_address);
+        let _: vk::PFN_vkCreateAccelerationStructureNV =
+            same(crate::object::create_acceleration_structure_nv);
+        let _: vk::PFN_vkDestroyAccelerationStructureNV =
+            same(crate::object::destroy_acceleration_structure_nv);
+        let _: vk::PFN_vkGetAccelerationStructureMemoryRequirementsNV =
+            same(crate::object::get_acceleration_structure_memory_requirements_nv);
+        let _: vk::PFN_vkBindAccelerationStructureMemoryNV =
+            same(crate::object::bind_acceleration_structure_memory_nv);
+        let _: vk::PFN_vkGetAccelerationStructureHandleNV =
+            same(crate::object::get_acceleration_structure_handle_nv);
         let _: vk::PFN_vkCreateRayTracingPipelinesKHR =
             same(crate::object::create_ray_tracing_pipelines);
         let _: vk::PFN_vkGetRayTracingShaderGroupHandlesKHR =
             same(crate::object::get_ray_tracing_shader_group_handles);
+        let _: crate::ffi::FnGetRayTracingShaderGroupHandles =
+            same(crate::object::get_ray_tracing_shader_group_handles_nv);
+        let _: vk::PFN_vkCreateRayTracingPipelinesNV =
+            same(crate::object::create_ray_tracing_pipelines_nv);
+        let _: vk::PFN_vkCompileDeferredNV = same(crate::object::compile_deferred_nv);
         let _: vk::PFN_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR =
             same(crate::object::get_ray_tracing_capture_replay_shader_group_handles);
         let _: vk::PFN_vkGetImageViewHandleNVX = same(crate::object::get_image_view_handle_nvx);

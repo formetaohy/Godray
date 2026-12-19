@@ -299,8 +299,12 @@ pub fn acceleration_addresses(capture: &Capture) -> BTreeMap<u64, ObjectId> {
         .objects
         .iter()
         .filter_map(|entry| match &entry.object {
-            Object::AccelerationStructure(structure) if structure.device_address != 0 => {
-                Some((structure.device_address, entry.id))
+            Object::AccelerationStructure(structure) => {
+                let reference = structure
+                    .nv
+                    .as_ref()
+                    .map_or(structure.device_address, |nv| nv.handle);
+                (reference != 0).then_some((reference, entry.id))
             }
             _ => None,
         })

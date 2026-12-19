@@ -2845,6 +2845,40 @@ fn descriptor_contents(
                 })
                 .collect()
         }
+        vk::DescriptorType::ACCELERATION_STRUCTURE_NV => {
+            let Some(pointer) = (unsafe {
+                crate::ffi::chain_find::<vk::WriteDescriptorSetAccelerationStructureNV<'_>>(
+                    write.p_next,
+                    vk::StructureType::WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_NV.as_raw(),
+                )
+            }) else {
+                return Vec::new();
+            };
+            let info = unsafe { &*pointer };
+            if info.p_acceleration_structures.is_null() {
+                return Vec::new();
+            }
+            let structures = unsafe {
+                std::slice::from_raw_parts(
+                    info.p_acceleration_structures,
+                    info.acceleration_structure_count as usize,
+                )
+            };
+            structures
+                .iter()
+                .map(|structure| {
+                    (
+                        kind,
+                        DescriptorContent::AccelerationStructure {
+                            acceleration_structure: state::object_id_of(
+                                ObjectKind::AccelerationStructure,
+                                handle_of(*structure),
+                            ),
+                        },
+                    )
+                })
+                .collect()
+        }
         vk::DescriptorType::INLINE_UNIFORM_BLOCK => {
             let Some(pointer) = (unsafe {
                 crate::ffi::chain_find::<vk::WriteDescriptorSetInlineUniformBlock<'_>>(
@@ -4487,6 +4521,7 @@ pub unsafe extern "system" fn create_acceleration_structure2(
         device_address: 0,
         backing,
         backing_offset,
+        nv: None,
     });
     state::register_object_shared(
         device,
@@ -4498,6 +4533,170 @@ pub unsafe extern "system" fn create_acceleration_structure2(
     let info =
         vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(created);
     unsafe { get_acceleration_structure_device_address(device, &info) };
+    result
+}
+
+pub unsafe extern "system" fn create_acceleration_structure_nv(
+    device: vk::Device,
+    create_info: *const vk::AccelerationStructureCreateInfoNV<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    structure: *mut vk::AccelerationStructureNV,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_acceleration_structure_nv,
+        "vkCreateAccelerationStructureNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { create(device, create_info, allocator, structure) };
+    if result != vk::Result::SUCCESS || structure.is_null() || create_info.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let created = unsafe { *structure };
+    let object = Object::AccelerationStructure(translate::acceleration_structure_nv(unsafe {
+        &*create_info
+    }));
+    state::register_object_shared(
+        device,
+        ObjectKind::AccelerationStructure,
+        handle_of(created),
+        object,
+        ResourceEntry::Other,
+    );
+    result
+}
+
+pub unsafe extern "system" fn destroy_acceleration_structure_nv(
+    device: vk::Device,
+    structure: vk::AccelerationStructureNV,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(destroy) = state::next_function(
+        next.destroy_acceleration_structure_nv,
+        "vkDestroyAccelerationStructureNV",
+    ) else {
+        return;
+    };
+    unsafe { destroy(device, structure, allocator) };
+    state::destroy_object_shared(ObjectKind::AccelerationStructure, handle_of(structure));
+}
+
+pub unsafe extern "system" fn get_acceleration_structure_memory_requirements_nv(
+    device: vk::Device,
+    info: *const vk::AccelerationStructureMemoryRequirementsInfoNV<'_>,
+    requirements: *mut vk::MemoryRequirements2KHR<'_>,
+) {
+    let Some(next) = state::device_next(device) else {
+        return;
+    };
+    let Some(query) = state::next_function(
+        next.get_acceleration_structure_memory_requirements_nv,
+        "vkGetAccelerationStructureMemoryRequirementsNV",
+    ) else {
+        return;
+    };
+    unsafe { query(device, info, requirements) };
+    if !state::tables().capturing() || info.is_null() || requirements.is_null() {
+        return;
+    }
+    let info = unsafe { &*info };
+    if info.acceleration_structure.is_null()
+        || info.ty != vk::AccelerationStructureMemoryRequirementsTypeNV::OBJECT
+    {
+        return;
+    }
+    let id = state::object_id_of(
+        ObjectKind::AccelerationStructure,
+        handle_of(info.acceleration_structure),
+    );
+    if id.is_none() {
+        return;
+    }
+    let size = unsafe { (*requirements).memory_requirements.size };
+    state::set_acceleration_structure_size_shared(id, size);
+}
+
+pub unsafe extern "system" fn bind_acceleration_structure_memory_nv(
+    device: vk::Device,
+    bind_count: u32,
+    bind_infos: *const vk::BindAccelerationStructureMemoryInfoNV<'_>,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(bind) = state::next_function(
+        next.bind_acceleration_structure_memory_nv,
+        "vkBindAccelerationStructureMemoryNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { bind(device, bind_count, bind_infos) };
+    if result != vk::Result::SUCCESS || !state::tables().capturing() || bind_infos.is_null() {
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(bind_infos, bind_count as usize) };
+    for info in infos {
+        if info.acceleration_structure.is_null() || info.memory.is_null() {
+            continue;
+        }
+        let structure = state::object_id_of(
+            ObjectKind::AccelerationStructure,
+            handle_of(info.acceleration_structure),
+        );
+        let memory = state::object_id_of(ObjectKind::Memory, handle_of(info.memory));
+        if structure.is_none() || memory.is_none() {
+            continue;
+        }
+        let size = match state::object_clone_of(structure) {
+            Some(Object::AccelerationStructure(object)) => object.size,
+            _ => 0,
+        };
+        state::bind_memory_shared(structure, memory, info.memory_offset, size);
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_acceleration_structure_handle_nv(
+    device: vk::Device,
+    structure: vk::AccelerationStructureNV,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(handle_of_structure) = state::next_function(
+        next.get_acceleration_structure_handle_nv,
+        "vkGetAccelerationStructureHandleNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { handle_of_structure(device, structure, data_size, data) };
+    if result != vk::Result::SUCCESS || !state::tables().capturing() || data.is_null() {
+        return result;
+    }
+    let id = state::object_id_of(ObjectKind::AccelerationStructure, handle_of(structure));
+    if id.is_none() {
+        return result;
+    }
+    if data_size < std::mem::size_of::<u64>() {
+        state::blocker_now(format!(
+            "vkGetAccelerationStructureHandleNV wrote a {data_size}-byte handle, which replay cannot relocate as a 64-bit acceleration structure reference"
+        ));
+        return result;
+    }
+    let mut bytes = [0u8; 8];
+    unsafe { std::ptr::copy_nonoverlapping(data.cast::<u8>(), bytes.as_mut_ptr(), 8) };
+    state::set_acceleration_structure_nv_handle_shared(id, u64::from_le_bytes(bytes));
     result
 }
 
@@ -5230,6 +5429,103 @@ pub unsafe extern "system" fn get_ray_tracing_shader_group_handles(
     let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size) };
     state::record_shader_group_handles_shared(id, first_group, group_count, bytes.to_vec());
     result
+}
+
+pub unsafe extern "system" fn create_ray_tracing_pipelines_nv(
+    device: vk::Device,
+    pipeline_cache: vk::PipelineCache,
+    count: u32,
+    create_infos: *const vk::RayTracingPipelineCreateInfoNV<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    pipelines: *mut vk::Pipeline,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(create) = state::next_function(
+        next.create_ray_tracing_pipelines_nv,
+        "vkCreateRayTracingPipelinesNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe {
+        create(
+            device,
+            pipeline_cache,
+            count,
+            create_infos,
+            allocator,
+            pipelines,
+        )
+    };
+    if result != vk::Result::SUCCESS || pipelines.is_null() || create_infos.is_null() {
+        return result;
+    }
+    if !state::tables().capturing() {
+        return result;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
+    let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
+    for (info, pipeline) in infos.iter().zip(created.iter()) {
+        if pipeline.is_null() {
+            continue;
+        }
+        let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline_nv(info));
+        state::register_object_shared(
+            device,
+            ObjectKind::RayTracingPipeline,
+            handle_of(*pipeline),
+            object,
+            ResourceEntry::Other,
+        );
+    }
+    result
+}
+
+pub unsafe extern "system" fn get_ray_tracing_shader_group_handles_nv(
+    device: vk::Device,
+    pipeline: vk::Pipeline,
+    first_group: u32,
+    group_count: u32,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(handles) = state::next_function(
+        next.get_ray_tracing_shader_group_handles_nv,
+        "vkGetRayTracingShaderGroupHandlesNV",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe { handles(device, pipeline, first_group, group_count, data_size, data) };
+    if !state::tables().capturing()
+        || result != vk::Result::SUCCESS
+        || data.is_null()
+        || data_size == 0
+    {
+        return result;
+    }
+    let id = state::object_id_of(ObjectKind::RayTracingPipeline, handle_of(pipeline));
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size) };
+    state::record_shader_group_handles_shared(id, first_group, group_count, bytes.to_vec());
+    result
+}
+
+pub unsafe extern "system" fn compile_deferred_nv(
+    device: vk::Device,
+    pipeline: vk::Pipeline,
+    shader: u32,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(compile) = state::next_function(next.compile_deferred_nv, "vkCompileDeferredNV")
+    else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    unsafe { compile(device, pipeline, shader) }
 }
 
 pub unsafe extern "system" fn get_ray_tracing_capture_replay_shader_group_handles(

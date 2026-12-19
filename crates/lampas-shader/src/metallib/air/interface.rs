@@ -824,6 +824,7 @@ pub fn reflection_for_entry(_module: &Module, entry: &EntryPoint) -> Reflection 
                 name: name.clone(),
                 register,
                 space,
+                count,
                 layout,
             });
         }

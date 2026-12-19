@@ -1889,3 +1889,42 @@ fn push_constant_bank_and_shader_instrumentation_commands_decode() {
     }
     reader.finish().unwrap();
 }
+
+#[test]
+fn trace_rays_nv_round_trips_sbt_regions_and_reports_dispatch() {
+    let mut writer = Writer::new();
+    writer.u8(tag::TRACE_RAYS_NV);
+    for index in 1..=4 {
+        lampas_model::vulkan::command::put_sbt_region(&mut writer, &region(index));
+    }
+    writer.u32(8);
+    writer.u32(4);
+    writer.u32(1);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::TraceRaysNv {
+        raygen,
+        miss,
+        hit,
+        callable,
+        width,
+        height,
+        depth,
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*raygen, region(1));
+    assert_eq!(*miss, region(2));
+    assert_eq!(*hit, region(3));
+    assert_eq!(*callable, region(4));
+    assert_eq!((*width, *height, *depth), (8, 4, 1));
+    assert!(command.is_action());
+    assert_eq!(
+        command.sbt_regions().unwrap()[3].buffer,
+        ObjectId::from_raw(4)
+    );
+    assert_eq!(command.to_string(), "TraceRays(8, 4, 1, raygen #1)");
+}

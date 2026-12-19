@@ -8,6 +8,7 @@ use lampas_direct3d::windows::root_signature::{
 };
 use lampas_model::ContentStage;
 use lampas_model::direct3d as md;
+use lampas_shader::LayoutType;
 use lampas_shader::dxbc::reflect::{ConstantBuffer, Reflection};
 use lampas_shader::reflect::ShaderStage;
 
@@ -166,50 +167,156 @@ fn lookup_descriptor(
     }
 }
 
-fn descriptor_table_binding(
+const UNBOUNDED_DESCRIPTOR_COUNT: u32 = u32::MAX;
+const MAX_CONSTANT_BUFFER_SLOTS: u32 = 1024;
+
+fn emit_descriptor_table_cbuffer(
+    capture: &Capture,
     descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     ranges: &[DescriptorRangeDesc],
     argument: Option<md::DescriptorRef>,
     cbuffer: &ConstantBuffer,
-) -> Option<Result<(ObjectId, u64, u64), String>> {
-    for range in ranges {
-        if range.range_type != 2
-            || range.space != cbuffer.space
-            || cbuffer.register < range.base_register
-            || cbuffer.register >= range.base_register.saturating_add(range.count)
-        {
-            continue;
-        }
-        let Some(base) = argument else {
-            return Some(Err(
-                "descriptor table is not bound to this root parameter".to_owned()
-            ));
-        };
-        let offset = match range
-            .offset
-            .checked_add(cbuffer.register - range.base_register)
-        {
-            Some(offset) => offset,
-            None => {
-                return Some(Err(
-                    "Direct3D 12 descriptor table offset overflow".to_owned()
-                ));
-            }
-        };
-        return Some(match lookup_descriptor(descriptors, base, offset) {
-            Some((resource, descriptor_offset)) => Ok((
-                resource,
-                descriptor_offset,
-                u64::from(cbuffer.layout.size()),
-            )),
-            None => Err(format!(
-                "descriptor {}:{} is not a constant buffer view",
-                base.heap.raw(),
-                base.index.saturating_add(offset)
-            )),
+    layout: &LayoutType,
+    stage: ShaderStage,
+    node: Option<&str>,
+    bindings: &mut Vec<ConstantBinding>,
+    needed: &mut BTreeSet<ObjectId>,
+    resolved: &mut Vec<BoundBuffer>,
+) -> bool {
+    let Some(range) = ranges.iter().find(|range| {
+        range.range_type == 2
+            && range.space == cbuffer.space
+            && cbuffer.register >= range.base_register
+            && cbuffer.register < range.base_register.saturating_add(range.count)
+    }) else {
+        return false;
+    };
+    let Some(base) = argument else {
+        bindings.push(ConstantBinding {
+            stage: stage.name().to_owned(),
+            kind: ConstantKind::ConstantBuffer,
+            set: Some(cbuffer.space),
+            binding: Some(cbuffer.register),
+            bank: None,
+            node: node.map(str::to_owned),
+            name: cbuffer.name.clone(),
+            resource: None,
+            offset: 0,
+            size: u64::from(layout.size()),
+            layout: Some(layout.clone()),
+            bytes: None,
+            issue: Some("descriptor table is not bound to this root parameter".to_owned()),
         });
+        return true;
+    };
+    let unbounded = cbuffer.count == UNBOUNDED_DESCRIPTOR_COUNT;
+    let array = cbuffer.count > 1;
+    let slots = if unbounded {
+        MAX_CONSTANT_BUFFER_SLOTS
+    } else {
+        cbuffer.count.clamp(1, MAX_CONSTANT_BUFFER_SLOTS)
+    };
+    let requested = u64::from(layout.size());
+    for element in 0..slots {
+        let name = if array {
+            format!("{}[{element}]", cbuffer.name)
+        } else {
+            cbuffer.name.clone()
+        };
+        let Some(register) = cbuffer.register.checked_add(element) else {
+            break;
+        };
+        let covered = register >= range.base_register
+            && register < range.base_register.saturating_add(range.count);
+        if !covered {
+            break;
+        }
+        let offset = range.offset.checked_add(register - range.base_register);
+        let Some(table_offset) = offset else {
+            bindings.push(ConstantBinding {
+                stage: stage.name().to_owned(),
+                kind: ConstantKind::ConstantBuffer,
+                set: Some(cbuffer.space),
+                binding: Some(register),
+                bank: None,
+                node: node.map(str::to_owned),
+                name,
+                resource: None,
+                offset: 0,
+                size: requested,
+                layout: Some(layout.clone()),
+                bytes: None,
+                issue: Some("Direct3D 12 descriptor table offset overflow".to_owned()),
+            });
+            break;
+        };
+        match lookup_descriptor(descriptors, base, table_offset) {
+            Some((resource, descriptor_offset)) => {
+                let limit = buffer_size(capture, resource).unwrap_or(0);
+                let effective = if descriptor_offset >= limit {
+                    0
+                } else {
+                    descriptor_offset.saturating_add(requested).min(limit) - descriptor_offset
+                };
+                needed.insert(resource);
+                let binding_index = bindings.len();
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: Some(cbuffer.space),
+                    binding: Some(register),
+                    bank: None,
+                    node: node.map(str::to_owned),
+                    name,
+                    resource: Some(resource),
+                    offset: descriptor_offset,
+                    size: requested,
+                    layout: Some(layout.clone()),
+                    bytes: None,
+                    issue: (effective < requested).then(|| {
+                        format!(
+                            "buffer {} holds {limit} bytes, shorter than the constant buffer",
+                            resource.raw()
+                        )
+                    }),
+                });
+                resolved.push(BoundBuffer {
+                    binding_index,
+                    resource,
+                    offset: descriptor_offset,
+                    effective,
+                });
+            }
+            None => {
+                if unbounded && element > 0 {
+                    break;
+                }
+                bindings.push(ConstantBinding {
+                    stage: stage.name().to_owned(),
+                    kind: ConstantKind::ConstantBuffer,
+                    set: Some(cbuffer.space),
+                    binding: Some(register),
+                    bank: None,
+                    node: node.map(str::to_owned),
+                    name,
+                    resource: None,
+                    offset: 0,
+                    size: requested,
+                    layout: Some(layout.clone()),
+                    bytes: None,
+                    issue: Some(format!(
+                        "descriptor {}:{} is not a constant buffer view",
+                        base.heap.raw(),
+                        base.index.saturating_add(table_offset)
+                    )),
+                });
+                if unbounded {
+                    break;
+                }
+            }
+        }
     }
-    None
+    true
 }
 
 pub fn constants_text(
@@ -379,71 +486,31 @@ pub fn constants_text(
                                     RootArgument::Table { base } => Some(*base),
                                     _ => None,
                                 });
-                        match descriptor_table_binding(&state.descriptors, ranges, table, cbuffer) {
-                            Some(Ok((resource, offset, requested))) => {
-                                handled = true;
-                                let limit = buffer_size(capture, resource).unwrap_or(0);
-                                let effective = if offset >= limit {
-                                    0
-                                } else {
-                                    offset.saturating_add(requested).min(limit) - offset
-                                };
-                                needed.insert(resource);
-                                resolved.push(BoundBuffer {
-                                    binding_index: bindings.len(),
-                                    resource,
-                                    offset,
-                                    effective,
-                                });
-                                bindings.push(ConstantBinding {
-                                    stage: stage.name().to_owned(),
-                                    kind: ConstantKind::ConstantBuffer,
-                                    set: Some(cbuffer.space),
-                                    binding: Some(cbuffer.register),
-                                    bank: None,
-                                    node: None,
-                                    name: cbuffer.name.clone(),
-                                    resource: Some(resource),
-                                    offset,
-                                    size: requested,
-                                    layout: Some(layout.clone()),
-                                    bytes: None,
-                                    issue: (effective < requested).then(|| {
-                                        format!(
-                                            "buffer {} holds {limit} bytes, shorter than the constant buffer",
-                                            resource.raw()
-                                        )
-                                    }),
-                                });
-                                break;
-                            }
-                            Some(Err(error)) => {
-                                handled = true;
-                                bindings.push(ConstantBinding {
-                                    stage: stage.name().to_owned(),
-                                    kind: ConstantKind::ConstantBuffer,
-                                    set: Some(cbuffer.space),
-                                    binding: Some(cbuffer.register),
-                                    bank: None,
-                                    node: None,
-                                    name: cbuffer.name.clone(),
-                                    resource: None,
-                                    offset: 0,
-                                    size: u64::from(layout.size()),
-                                    layout: Some(layout.clone()),
-                                    bytes: None,
-                                    issue: Some(error),
-                                });
-                                break;
-                            }
-                            None => {}
+                        if emit_descriptor_table_cbuffer(
+                            capture,
+                            &state.descriptors,
+                            ranges,
+                            table,
+                            cbuffer,
+                            &layout,
+                            stage,
+                            None,
+                            &mut bindings,
+                            &mut needed,
+                            &mut resolved,
+                        ) {
+                            handled = true;
+                            break;
                         }
                     }
                     RootParameterBody::Constants {
                         register,
                         space,
                         count,
-                    } if *space == cbuffer.space && *register == cbuffer.register => {
+                    } if cbuffer.count <= 1
+                        && *space == cbuffer.space
+                        && *register == cbuffer.register =>
+                    {
                         handled = true;
                         let bytes = match arguments.get(&(index as u32)) {
                             Some(RootArgument::Constants { values }) => {
@@ -481,7 +548,10 @@ pub fn constants_text(
                         kind: RootDescriptorKind::Cbv,
                         register,
                         space,
-                    } if *space == cbuffer.space && *register == cbuffer.register => {
+                    } if cbuffer.count <= 1
+                        && *space == cbuffer.space
+                        && *register == cbuffer.register =>
+                    {
                         handled = true;
                         let argument = match arguments.get(&(index as u32)) {
                             Some(RootArgument::Buffer {
@@ -756,7 +826,10 @@ fn emit_state_bindings(
                         register,
                         space,
                         count,
-                    } if *space == cbuffer.space && *register == cbuffer.register => {
+                    } if cbuffer.count <= 1
+                        && *space == cbuffer.space
+                        && *register == cbuffer.register =>
+                    {
                         handled = true;
                         let bytes = root_argument(index).and_then(|slot| match slot {
                             RootArgumentValue::Constants(values) => {
@@ -794,7 +867,10 @@ fn emit_state_bindings(
                         kind: RootDescriptorKind::Cbv,
                         register,
                         space,
-                    } if *space == cbuffer.space && *register == cbuffer.register => {
+                    } if cbuffer.count <= 1
+                        && *space == cbuffer.space
+                        && *register == cbuffer.register =>
+                    {
                         handled = true;
                         let argument = root_argument(index).and_then(|slot| match slot {
                             RootArgumentValue::Buffer {
@@ -867,64 +943,21 @@ fn emit_state_bindings(
                             RootArgumentValue::Table(base) => Some(*base),
                             _ => None,
                         });
-                        match descriptor_table_binding(descriptors, ranges, argument, cbuffer) {
-                            Some(Ok((resource, offset, requested))) => {
-                                handled = true;
-                                let limit = buffer_size(capture, resource).unwrap_or(0);
-                                let effective = if offset >= limit {
-                                    0
-                                } else {
-                                    offset.saturating_add(requested).min(limit) - offset
-                                };
-                                needed.insert(resource);
-                                resolved.push(BoundBuffer {
-                                    binding_index: bindings.len(),
-                                    resource,
-                                    offset,
-                                    effective,
-                                });
-                                bindings.push(ConstantBinding {
-                                    stage: stage.name().to_owned(),
-                                    kind: ConstantKind::ConstantBuffer,
-                                    set: Some(cbuffer.space),
-                                    binding: Some(cbuffer.register),
-                                    bank: None,
-                                    node: node_field.clone(),
-                                    name: cbuffer.name.clone(),
-                                    resource: Some(resource),
-                                    offset,
-                                    size: requested,
-                                    layout: Some(layout.clone()),
-                                    bytes: None,
-                                    issue: (effective < requested).then(|| {
-                                        format!(
-                                            "buffer {} holds {limit} bytes, shorter than the constant buffer",
-                                            resource.raw()
-                                        )
-                                    }),
-                                });
-                                break;
-                            }
-                            Some(Err(error)) => {
-                                handled = true;
-                                bindings.push(ConstantBinding {
-                                    stage: stage.name().to_owned(),
-                                    kind: ConstantKind::ConstantBuffer,
-                                    set: Some(cbuffer.space),
-                                    binding: Some(cbuffer.register),
-                                    bank: None,
-                                    node: node_field.clone(),
-                                    name: cbuffer.name.clone(),
-                                    resource: None,
-                                    offset: 0,
-                                    size: u64::from(layout.size()),
-                                    layout: Some(layout.clone()),
-                                    bytes: None,
-                                    issue: Some(error),
-                                });
-                                break;
-                            }
-                            None => {}
+                        if emit_descriptor_table_cbuffer(
+                            capture,
+                            descriptors,
+                            ranges,
+                            argument,
+                            cbuffer,
+                            &layout,
+                            stage,
+                            node,
+                            bindings,
+                            needed,
+                            resolved,
+                        ) {
+                            handled = true;
+                            break;
                         }
                     }
                     _ => {}

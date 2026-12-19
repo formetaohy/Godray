@@ -1458,6 +1458,43 @@ pub type FnCopyMemoryToAccelerationStructure = for<'a> unsafe extern "system" fn
     vk::DeferredOperationKHR,
     *const vk::CopyMemoryToAccelerationStructureInfoKHR<'a>,
 ) -> vk::Result;
+pub type FnCreateAccelerationStructureNv = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AccelerationStructureCreateInfoNV<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::AccelerationStructureNV,
+) -> vk::Result;
+pub type FnDestroyAccelerationStructureNv = unsafe extern "system" fn(
+    vk::Device,
+    vk::AccelerationStructureNV,
+    *const vk::AllocationCallbacks<'_>,
+);
+pub type FnGetAccelerationStructureMemoryRequirementsNv = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AccelerationStructureMemoryRequirementsInfoNV<'_>,
+    *mut vk::MemoryRequirements2KHR<'_>,
+);
+pub type FnBindAccelerationStructureMemoryNv = unsafe extern "system" fn(
+    vk::Device,
+    u32,
+    *const vk::BindAccelerationStructureMemoryInfoNV<'_>,
+) -> vk::Result;
+pub type FnGetAccelerationStructureHandleNv = unsafe extern "system" fn(
+    vk::Device,
+    vk::AccelerationStructureNV,
+    usize,
+    *mut std::ffi::c_void,
+) -> vk::Result;
+pub type FnCreateRayTracingPipelinesNv = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::PipelineCache,
+    u32,
+    *const vk::RayTracingPipelineCreateInfoNV<'a>,
+    *const vk::AllocationCallbacks<'a>,
+    *mut vk::Pipeline,
+) -> vk::Result;
+pub type FnCompileDeferredNv =
+    unsafe extern "system" fn(vk::Device, vk::Pipeline, u32) -> vk::Result;
 pub type FnGetRayTracingCaptureReplayShaderGroupHandles = unsafe extern "system" fn(
     vk::Device,
     vk::Pipeline,
@@ -1999,6 +2036,12 @@ pub struct DeviceNext {
     pub create_acceleration_structure: Option<FnCreateAccelerationStructure>,
     pub destroy_acceleration_structure: Option<FnDestroyAccelerationStructure>,
     pub get_acceleration_structure_device_address: Option<FnGetAccelerationStructureDeviceAddress>,
+    pub create_acceleration_structure_nv: Option<FnCreateAccelerationStructureNv>,
+    pub destroy_acceleration_structure_nv: Option<FnDestroyAccelerationStructureNv>,
+    pub get_acceleration_structure_memory_requirements_nv:
+        Option<FnGetAccelerationStructureMemoryRequirementsNv>,
+    pub bind_acceleration_structure_memory_nv: Option<FnBindAccelerationStructureMemoryNv>,
+    pub get_acceleration_structure_handle_nv: Option<FnGetAccelerationStructureHandleNv>,
     pub get_buffer_device_address: Option<FnGetBufferDeviceAddress>,
     pub get_image_view_handle_nvx: Option<FnGetImageViewHandleNvx>,
     pub get_image_view_handle64_nvx: Option<FnGetImageViewHandle64Nvx>,
@@ -2009,7 +2052,10 @@ pub struct DeviceNext {
     pub get_queue_internal_handle_nv: Option<FnGetQueueInternalHandleNv>,
     pub get_command_buffer_internal_handle_nv: Option<FnGetCommandBufferInternalHandleNv>,
     pub create_ray_tracing_pipelines: Option<FnCreateRayTracingPipelines>,
+    pub create_ray_tracing_pipelines_nv: Option<FnCreateRayTracingPipelinesNv>,
     pub get_ray_tracing_shader_group_handles: Option<FnGetRayTracingShaderGroupHandles>,
+    pub get_ray_tracing_shader_group_handles_nv: Option<FnGetRayTracingShaderGroupHandles>,
+    pub compile_deferred_nv: Option<FnCompileDeferredNv>,
     pub get_ray_tracing_capture_replay_shader_group_handles:
         Option<FnGetRayTracingCaptureReplayShaderGroupHandles>,
     pub build_acceleration_structures: Option<FnBuildAccelerationStructures>,
@@ -2675,6 +2721,21 @@ impl DeviceNext {
                 get_acceleration_structure_device_address: load_optional!(
                     c"vkGetAccelerationStructureDeviceAddressKHR"
                 ),
+                create_acceleration_structure_nv: load_optional!(
+                    c"vkCreateAccelerationStructureNV"
+                ),
+                destroy_acceleration_structure_nv: load_optional!(
+                    c"vkDestroyAccelerationStructureNV"
+                ),
+                get_acceleration_structure_memory_requirements_nv: load_optional!(
+                    c"vkGetAccelerationStructureMemoryRequirementsNV"
+                ),
+                bind_acceleration_structure_memory_nv: load_optional!(
+                    c"vkBindAccelerationStructureMemoryNV"
+                ),
+                get_acceleration_structure_handle_nv: load_optional!(
+                    c"vkGetAccelerationStructureHandleNV"
+                ),
                 get_buffer_device_address: load_alias!(
                     c"vkGetBufferDeviceAddress",
                     c"vkGetBufferDeviceAddressKHR",
@@ -2692,9 +2753,14 @@ impl DeviceNext {
                     c"vkGetCommandBufferInternalHandleNV"
                 ),
                 create_ray_tracing_pipelines: load_optional!(c"vkCreateRayTracingPipelinesKHR"),
+                create_ray_tracing_pipelines_nv: load_optional!(c"vkCreateRayTracingPipelinesNV"),
                 get_ray_tracing_shader_group_handles: load_optional!(
                     c"vkGetRayTracingShaderGroupHandlesKHR"
                 ),
+                get_ray_tracing_shader_group_handles_nv: load_optional!(
+                    c"vkGetRayTracingShaderGroupHandlesNV"
+                ),
+                compile_deferred_nv: load_optional!(c"vkCompileDeferredNV"),
                 get_ray_tracing_capture_replay_shader_group_handles: load_optional!(
                     c"vkGetRayTracingCaptureReplayShaderGroupHandlesKHR"
                 ),

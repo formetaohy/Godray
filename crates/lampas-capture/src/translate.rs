@@ -13,15 +13,16 @@ use lampas_model::vulkan::mapping::{
     STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO, ShaderMapping, raw_mappings,
 };
 use lampas_model::vulkan::{
-    AccelerationStructure, AttachmentReference, Buffer, BufferView, ColorBlendAttachment,
-    ComputePipeline, ConservativeRasterization, DepthStencilResolve, DescriptorBinding,
-    DescriptorSetLayout, DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage,
-    GraphicsPipeline, GraphicsShaderGroup, Image, ImageView, MemoryHeap, MemoryType, Object,
-    PipelineIndirectBuffer, PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo,
-    RayTracingPipeline, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
-    SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject,
-    ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
-    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    AccelerationStructure, AttachmentReference, Buffer, BufferSlice, BufferView, BuildGeometry,
+    BuildRange, ColorBlendAttachment, ComputePipeline, ConservativeRasterization,
+    DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, DeviceQueue, FragmentShadingRate,
+    Framebuffer, FramebufferAttachmentImage, GraphicsPipeline, GraphicsShaderGroup, Image,
+    ImageView, MemoryHeap, MemoryType, NvAccelerationStructure, Object, PipelineIndirectBuffer,
+    PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect,
+    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
+    SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
+    Specialization, SpecializationConstant, StencilOpState, SubpassDependency, Swapchain,
+    VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 pub fn c_string(pointer: *const std::ffi::c_char) -> String {
@@ -2985,6 +2986,152 @@ pub fn acceleration_structure(
             ))
         },
         backing_offset: info.offset,
+        nv: None,
+    }
+}
+
+fn buffer_handle_slice(buffer: vk::Buffer, offset: u64, subject: &str) -> BufferSlice {
+    if buffer.is_null() {
+        return BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        };
+    }
+    let id = crate::state::object_id_of(ObjectKind::Buffer, buffer.as_raw() as usize);
+    if id.is_none() {
+        crate::state::blocker_now(format!(
+            "{subject} references a buffer handle that the capture never created, so the acceleration structure cannot be replayed"
+        ));
+    }
+    BufferSlice { buffer: id, offset }
+}
+
+pub fn nv_geometry(geometry: &vk::GeometryNV<'_>) -> Option<(BuildGeometry, BuildRange)> {
+    if !geometry.p_next.is_null() {
+        crate::state::blocker_now(
+            "a VkGeometryNV carried pNext structures, which lampas does not model".to_owned(),
+        );
+    }
+    let flags = geometry.flags.as_raw();
+    match geometry.geometry_type {
+        vk::GeometryTypeKHR::TRIANGLES => {
+            let triangles = &geometry.geometry.triangles;
+            let vertex = buffer_handle_slice(
+                triangles.vertex_data,
+                triangles.vertex_offset,
+                "an acceleration structure triangle geometry vertex buffer",
+            );
+            let indexed =
+                !triangles.index_data.is_null() && triangles.index_type != vk::IndexType::NONE_NV;
+            let index = if indexed {
+                Some(buffer_handle_slice(
+                    triangles.index_data,
+                    triangles.index_offset,
+                    "an acceleration structure triangle geometry index buffer",
+                ))
+            } else {
+                None
+            };
+            let transform = if triangles.transform_data.is_null() {
+                None
+            } else {
+                Some(buffer_handle_slice(
+                    triangles.transform_data,
+                    triangles.transform_offset,
+                    "an acceleration structure triangle geometry transform buffer",
+                ))
+            };
+            let primitive_count = if indexed {
+                triangles.index_count / 3
+            } else {
+                triangles.vertex_count / 3
+            };
+            Some((
+                BuildGeometry::Triangles {
+                    flags,
+                    vertex,
+                    vertex_format: triangles.vertex_format.as_raw() as u32,
+                    vertex_stride: triangles.vertex_stride,
+                    max_vertex: triangles.vertex_count,
+                    index,
+                    index_type: if indexed {
+                        triangles.index_type.as_raw() as u32
+                    } else {
+                        vk::IndexType::NONE_NV.as_raw() as u32
+                    },
+                    transform,
+                    micromap: None,
+                },
+                BuildRange {
+                    primitive_count,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                },
+            ))
+        }
+        vk::GeometryTypeKHR::AABBS => {
+            let aabbs = &geometry.geometry.aabbs;
+            Some((
+                BuildGeometry::Aabbs {
+                    flags,
+                    aabbs: buffer_handle_slice(
+                        aabbs.aabb_data,
+                        aabbs.offset,
+                        "an acceleration structure bounding box geometry buffer",
+                    ),
+                    stride: u64::from(aabbs.stride),
+                },
+                BuildRange {
+                    primitive_count: aabbs.num_aab_bs,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                },
+            ))
+        }
+        other => {
+            crate::state::blocker_now(format!(
+                "a VkGeometryNV used geometry type {}, which lampas does not model",
+                other.as_raw()
+            ));
+            None
+        }
+    }
+}
+
+pub fn acceleration_structure_nv(
+    info: &vk::AccelerationStructureCreateInfoNV<'_>,
+) -> AccelerationStructure {
+    let inner = &info.info;
+    let mut geometries = Vec::new();
+    let mut ranges = Vec::new();
+    if !inner.p_geometries.is_null() && inner.geometry_count != 0 {
+        let input = unsafe {
+            std::slice::from_raw_parts(inner.p_geometries, inner.geometry_count as usize)
+        };
+        for geometry in input {
+            if let Some((geometry, range)) = nv_geometry(geometry) {
+                geometries.push(geometry);
+                ranges.push(range);
+            }
+        }
+    }
+    AccelerationStructure {
+        kind: inner.ty.as_raw() as u32,
+        flags: inner.flags.as_raw(),
+        size: 0,
+        device_address: 0,
+        backing: None,
+        backing_offset: 0,
+        nv: Some(NvAccelerationStructure {
+            instance_count: inner.instance_count,
+            geometries,
+            ranges,
+            compacted_size: info.compacted_size,
+            memory: lampas_model::vulkan::MemoryBinding::default(),
+            handle: 0,
+        }),
     }
 }
 
@@ -3110,6 +3257,56 @@ pub fn ray_tracing_pipeline(info: &vk::RayTracingPipelineCreateInfoKHR<'_>) -> R
         library_interface,
         allow_cluster_acceleration_structure,
         binaries: pipeline_binaries(info.p_next),
+        nv: false,
+    }
+}
+
+pub fn ray_tracing_pipeline_nv(
+    info: &vk::RayTracingPipelineCreateInfoNV<'_>,
+) -> RayTracingPipeline {
+    let stages = if info.p_stages.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_stages, info.stage_count as usize) }
+            .iter()
+            .map(pipeline_stage)
+            .collect()
+    };
+    let groups = if info.p_groups.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(info.p_groups, info.group_count as usize) }
+            .iter()
+            .map(|group| ShaderGroup {
+                kind: group.ty.as_raw() as u32,
+                general: group.general_shader,
+                closest_hit: group.closest_hit_shader,
+                any_hit: group.any_hit_shader,
+                intersection: group.intersection_shader,
+            })
+            .collect()
+    };
+    unmodeled_chain(
+        "vkCreateRayTracingPipelinesNV",
+        info.p_next,
+        &[vk::StructureType::PIPELINE_CREATION_FEEDBACK_CREATE_INFO.as_raw()],
+    );
+    RayTracingPipeline {
+        layout: crate::state::object_id_of(
+            ObjectKind::PipelineLayout,
+            info.layout.as_raw() as usize,
+        ),
+        stages,
+        groups,
+        flags: info.flags.as_raw(),
+        flags2: 0,
+        max_recursion_depth: info.max_recursion_depth,
+        dynamic_states: Vec::new(),
+        libraries: Vec::new(),
+        library_interface: None,
+        allow_cluster_acceleration_structure: false,
+        binaries: Vec::new(),
+        nv: true,
     }
 }
 

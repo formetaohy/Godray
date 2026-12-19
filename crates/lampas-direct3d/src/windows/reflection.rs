@@ -174,6 +174,7 @@ fn convert_shader(
         });
         let register = binding.map_or(0, |binding| binding.register);
         let space = binding.map_or(0, |binding| binding.space);
+        let count = binding.map_or(1, |binding| binding.count.max(1));
         constant_buffers.push(ConstantBuffer {
             layout: LayoutType::Struct {
                 name: name.clone(),
@@ -183,6 +184,7 @@ fn convert_shader(
             name,
             register,
             space,
+            count,
         });
     }
     Ok(Reflection {

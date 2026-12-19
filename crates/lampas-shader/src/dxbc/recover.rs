@@ -1979,6 +1979,7 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
                 name,
                 register,
                 space,
+                count: 1,
             }
         })
         .collect();

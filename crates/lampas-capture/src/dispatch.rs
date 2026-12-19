@@ -369,9 +369,16 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCreateRayTracingPipelinesKHR" => {
             entry(crate::object::create_ray_tracing_pipelines as *const ())
         }
+        b"vkCreateRayTracingPipelinesNV" => {
+            entry(crate::object::create_ray_tracing_pipelines_nv as *const ())
+        }
         b"vkGetRayTracingShaderGroupHandlesKHR" => {
             entry(crate::object::get_ray_tracing_shader_group_handles as *const ())
         }
+        b"vkGetRayTracingShaderGroupHandlesNV" => {
+            entry(crate::object::get_ray_tracing_shader_group_handles_nv as *const ())
+        }
+        b"vkCompileDeferredNV" => entry(crate::object::compile_deferred_nv as *const ()),
         b"vkGetRayTracingCaptureReplayShaderGroupHandlesKHR" => {
             entry(crate::object::get_ray_tracing_capture_replay_shader_group_handles as *const ())
         }
@@ -383,6 +390,21 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         }
         b"vkGetAccelerationStructureDeviceAddressKHR" => {
             entry(crate::object::get_acceleration_structure_device_address as *const ())
+        }
+        b"vkCreateAccelerationStructureNV" => {
+            entry(crate::object::create_acceleration_structure_nv as *const ())
+        }
+        b"vkDestroyAccelerationStructureNV" => {
+            entry(crate::object::destroy_acceleration_structure_nv as *const ())
+        }
+        b"vkGetAccelerationStructureMemoryRequirementsNV" => {
+            entry(crate::object::get_acceleration_structure_memory_requirements_nv as *const ())
+        }
+        b"vkBindAccelerationStructureMemoryNV" => {
+            entry(crate::object::bind_acceleration_structure_memory_nv as *const ())
+        }
+        b"vkGetAccelerationStructureHandleNV" => {
+            entry(crate::object::get_acceleration_structure_handle_nv as *const ())
         }
         b"vkGetBufferDeviceAddress"
         | b"vkGetBufferDeviceAddressKHR"
