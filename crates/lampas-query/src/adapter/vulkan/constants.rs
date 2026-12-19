@@ -10,7 +10,7 @@ use lampas_shader::{Binding, BindingKind, ShaderStage};
 use crate::adapter::Error;
 use crate::constants::{ConstantBinding, ConstantKind, Constants};
 
-use super::reflection::{entry_bindings, module_reflection};
+use super::reflection::{entry_bindings, module_access, module_reflection};
 
 struct ActiveStage {
     flags: u32,
@@ -118,6 +118,22 @@ fn active_stages(capture: &Capture, event: &Event) -> Vec<ActiveStage> {
         }
     }
     stages
+}
+
+pub(super) fn event_accesses(
+    capture: &Capture,
+    event: &Event,
+) -> Option<Vec<lampas_shader::access::AccessSet>> {
+    let stages = active_stages(capture, event);
+    if stages.is_empty() {
+        return None;
+    }
+    let mut accesses = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let access = module_access(capture, stage.module).filter(|access| access.complete)?;
+        accesses.push(access);
+    }
+    Some(accesses)
 }
 
 fn descriptor_matches(descriptor: &ResolvedBinding, binding: &Binding) -> bool {
@@ -234,6 +250,7 @@ pub fn constants_report(
     let descriptors = event.descriptors(capture);
     let stages = active_stages(capture, event);
     let mut bindings = Vec::new();
+    let mut stage_access = BTreeMap::new();
     let mut ranges: BTreeMap<(ObjectId, u64, u64), Option<Vec<u8>>> = BTreeMap::new();
     let host_writes = capture
         .frame_ops_for(frame_index)
@@ -243,6 +260,9 @@ pub fn constants_report(
         if stage_filter.is_some_and(|requested| requested != stage.stage) {
             continue;
         }
+        let access = super::reflection::module_access(capture, stage.module)
+            .filter(|access| access.complete);
+        stage_access.insert(stage.stage.name().to_owned(), access);
         let Some(shader) = module_reflection(capture, stage.module) else {
             bindings.push(ConstantBinding {
                 stage: stage.stage.name().to_owned(),
@@ -261,6 +281,7 @@ pub fn constants_report(
                     "shader module {} has no SPIR-V reflection",
                     stage.module.raw()
                 )),
+                access: None,
             });
             continue;
         };
@@ -291,6 +312,7 @@ pub fn constants_report(
                     layout,
                     bytes: None,
                     issue: Some("descriptor is not bound".to_owned()),
+                    access: None,
                 });
                 continue;
             }
@@ -314,6 +336,7 @@ pub fn constants_report(
                         layout: layout.clone(),
                         bytes: None,
                         issue: Some("descriptor has no buffer".to_owned()),
+                        access: None,
                     });
                     continue;
                 };
@@ -355,6 +378,7 @@ pub fn constants_report(
                             "buffer {resource} holds {limit} bytes, shorter than the {requested} byte constant block"
                         )
                     }),
+                access: None,
                 });
             }
         }
@@ -379,6 +403,7 @@ pub fn constants_report(
                     layout: None,
                     bytes: None,
                     issue: Some("push constant layout is unavailable".to_owned()),
+                    access: None,
                 });
                 continue;
             };
@@ -409,9 +434,15 @@ pub fn constants_report(
                 layout: Some(layout.clone()),
                 bytes,
                 issue,
+                access: None,
             });
         }
     }
+    crate::adapter::shader_access::annotate_constants(
+        &mut bindings,
+        &stage_access,
+        lampas_shader::access::BindingClass::ConstantBuffer,
+    );
     let needed: BTreeSet<(ObjectId, u64, u64)> = ranges.keys().copied().collect();
     capture.attach_content(path, |frame_id, resource, stage| {
         frame_id == frame_index

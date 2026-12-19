@@ -316,10 +316,16 @@ fn push_binding_accesses(report: &crate::DrawReport, out: &mut Vec<(ObjectId, Ac
         let Some(resource) = binding.resource else {
             continue;
         };
-        let access = match binding.kind {
-            "uav" => Access::ReadWrite,
-            "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
-            _ => continue,
+        let access = match binding.access {
+            Some(crate::BindingAccess::Unused) => continue,
+            Some(crate::BindingAccess::Read) => Access::Read,
+            Some(crate::BindingAccess::Write) => Access::Write,
+            Some(crate::BindingAccess::ReadWrite) => Access::ReadWrite,
+            Some(crate::BindingAccess::Unknown) | None => match binding.kind {
+                "uav" => Access::ReadWrite,
+                "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
+                _ => continue,
+            },
         };
         push_access(out, resource, access);
     }
@@ -377,6 +383,7 @@ fn push_program_accesses(
             else {
                 continue;
             };
+            let access = super::super::shader_access::direct3d(bytecode);
             d3d12_add_reflection_bindings_scoped(
                 state,
                 &scopes,
@@ -384,6 +391,7 @@ fn push_program_accesses(
                 shader_stage,
                 &reflection,
                 None,
+                access.as_ref(),
                 &mut report,
             );
         }
@@ -460,17 +468,12 @@ fn command_accesses(
         }
         md::Command::SetGraphicsRootDescriptorTable { base, .. }
         | md::Command::SetComputeRootDescriptorTable { base, .. } => {
-            descriptor_resource_access(state, *base, Access::Read, &mut out);
+            descriptor_resource_access(state, *base, Access::State, &mut out);
         }
-        md::Command::SetGraphicsRootBufferView { kind, resource, .. }
-        | md::Command::SetComputeRootBufferView { kind, resource, .. } => {
+        md::Command::SetGraphicsRootBufferView { resource, .. }
+        | md::Command::SetComputeRootBufferView { resource, .. } => {
             if !resource.is_none() {
-                let access = match kind {
-                    md::RootBufferViewKind::UnorderedAccess => Access::ReadWrite,
-                    md::RootBufferViewKind::ConstantBuffer
-                    | md::RootBufferViewKind::ShaderResource => Access::Read,
-                };
-                out.push((*resource, access));
+                out.push((*resource, Access::State));
             }
         }
         md::Command::IASetVertexBuffers { views, .. } => {
@@ -2154,6 +2157,7 @@ fn d3d12_descriptor_binding(
             reference.heap.raw(),
             reference.index
         )),
+        access: None,
     };
     match descriptor {
         md::Descriptor::ConstantBufferView {
@@ -2276,6 +2280,7 @@ fn d3d12_binding_slot(
                                 offset,
                                 size: None,
                                 detail: Some(format!("{}={parameter_index}", scope.label)),
+                                access: None,
                             }
                         }
                         _ => BindingReport {
@@ -2288,6 +2293,7 @@ fn d3d12_binding_slot(
                             offset: 0,
                             size: None,
                             detail: Some(format!("{}={parameter_index} unbound", scope.label)),
+                            access: None,
                         },
                     });
                 }
@@ -2319,6 +2325,7 @@ fn d3d12_binding_slot(
                         offset: 0,
                         size: Some(u64::from(*count) * 4),
                         detail: Some(detail),
+                        access: None,
                     });
                 }
                 RootParameterBody::DescriptorTable { ranges } => {
@@ -2345,6 +2352,7 @@ fn d3d12_binding_slot(
                             offset: 0,
                             size: None,
                             detail: Some(format!("{}={parameter_index} unbound", scope.label)),
+                            access: None,
                         });
                     };
                     let Some(index) = base.index.checked_add(offset) else {
@@ -2381,6 +2389,7 @@ fn d3d12_binding_slot(
                                 base.heap.raw(),
                                 index
                             )),
+                            access: None,
                         },
                     });
                 }
@@ -2413,11 +2422,22 @@ fn d3d12_add_reflection_bindings_scoped(
     shader_stage: ShaderStage,
     reflection: &Reflection,
     node: Option<&str>,
+    access: Option<&lampas_shader::access::AccessSet>,
     report: &mut crate::DrawReport,
 ) {
     let visibility = d3d12_stage_visibility(shader_stage);
     for binding in &reflection.bindings {
         let (kind, range_type) = names::binding_kind(binding.kind);
+        let role = |register: u32| {
+            access.and_then(|access| {
+                super::super::shader_access::binding_access(
+                    access,
+                    binding.kind,
+                    binding.space,
+                    register,
+                )
+            })
+        };
         let cbuffer_size = if kind == "cbuffer" {
             reflection
                 .constant_buffers
@@ -2444,6 +2464,7 @@ fn d3d12_add_reflection_bindings_scoped(
                 offset: 0,
                 size: cbuffer_size,
                 detail: Some(format!("array={count} unbound")),
+                access: None,
             });
             continue;
         }
@@ -2475,7 +2496,9 @@ fn d3d12_add_reflection_bindings_scoped(
                 offset: 0,
                 size: None,
                 detail: Some("unbound".to_owned()),
+                access: None,
             });
+            entry.access = role(register);
             if entry.size.is_none() {
                 entry.size = cbuffer_size;
             }
@@ -2498,6 +2521,7 @@ fn d3d12_add_reflection_bindings(
     stage: &'static str,
     shader_stage: ShaderStage,
     reflection: &Reflection,
+    access: Option<&lampas_shader::access::AccessSet>,
     report: &mut crate::DrawReport,
 ) {
     let argument = root_argument_slot(arguments);
@@ -2516,6 +2540,7 @@ fn d3d12_add_reflection_bindings(
         shader_stage,
         reflection,
         None,
+        access,
         report,
     );
 }
@@ -2652,6 +2677,7 @@ fn mlir_program_bindings(
             offset,
             size,
             detail: Some(detail),
+            access: None,
         });
     }
 }
@@ -2719,6 +2745,7 @@ fn state_object_program_bindings(
                 export.stage.name(),
                 export.stage,
                 &export.reflection,
+                None,
                 None,
                 report,
             );
@@ -2810,6 +2837,7 @@ fn state_object_program_bindings(
                     instance.export.stage,
                     &instance.export.reflection,
                     Some(&instance.label),
+                    None,
                     report,
                 );
             }
@@ -2903,6 +2931,7 @@ fn state_object_program_bindings(
                     export.stage,
                     &export.reflection,
                     None,
+                    None,
                     report,
                 );
             }
@@ -2956,6 +2985,7 @@ fn state_object_program_bindings(
                     export.stage.name(),
                     export.stage,
                     &export.reflection,
+                    None,
                     None,
                     report,
                 );
@@ -3525,6 +3555,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             else {
                 continue;
             };
+            let access = super::super::shader_access::direct3d(bytecode);
             d3d12_add_reflection_bindings(
                 &state,
                 root_signature.as_ref(),
@@ -3532,6 +3563,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                 stage,
                 shader_stage,
                 &reflection,
+                access.as_ref(),
                 &mut report,
             );
         }
@@ -3540,6 +3572,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         let Ok(Some(reflection)) = super::reflect_bytecode(bytecode, *shader_stage, &search) else {
             continue;
         };
+        let access = super::super::shader_access::direct3d(bytecode);
         d3d12_add_reflection_bindings(
             &state,
             root_signature.as_ref(),
@@ -3547,6 +3580,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             stage,
             *shader_stage,
             &reflection,
+            access.as_ref(),
             &mut report,
         );
     }

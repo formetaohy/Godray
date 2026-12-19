@@ -2332,6 +2332,7 @@ pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<cr
             back: face(&pipeline.stencil_back),
         });
     }
+    let event_accesses = super::constants::event_accesses(capture, event);
     report.bindings = event
         .descriptors(capture)
         .into_iter()
@@ -2356,6 +2357,14 @@ pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<cr
                     .map(|secondary| label(capture, secondary))
                     .unwrap_or_else(|| "-".to_owned())
             )),
+            access: event_accesses.as_ref().map(|accesses| {
+                accesses
+                    .iter()
+                    .filter_map(|access| access.any_access(binding.slot, binding.binding))
+                    .map(crate::BindingAccess::from_shader)
+                    .reduce(|left, right| left.combine(right))
+                    .unwrap_or(crate::BindingAccess::Unused)
+            }),
         })
         .collect();
     let mut resources = std::collections::BTreeSet::new();

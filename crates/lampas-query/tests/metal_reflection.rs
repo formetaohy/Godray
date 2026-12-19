@@ -236,7 +236,7 @@ fn metal_reflection_and_constants_decode_source_layouts() {
     );
     assert!(
         constants.contains(
-            "constant stage=vertex kind=constantBuffer name=params offset=0 size=48 binding=0 resource=1\n"
+            "constant stage=vertex kind=constantBuffer name=params offset=0 size=48 binding=0 resource=1 access=read\n"
         ),
         "{constants}"
     );

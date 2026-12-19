@@ -6,10 +6,16 @@ use super::mnemonics::mnemonic;
 use super::operand::parse_instruction;
 use super::trace::{Container, parse_instructions};
 
+const OPERAND_TYPE_RESOURCE: u32 = 7;
+const OPERAND_TYPE_CONSTANT_BUFFER: u32 = 8;
 const OPERAND_TYPE_UNORDERED_ACCESS_VIEW: u32 = 30;
 
 fn is_write(name: &str) -> bool {
     name.starts_with("store_") || name.starts_with("atomic_") || name.starts_with("imm_atomic_")
+}
+
+fn register_of(operand: &super::operand::Operand) -> Option<u32> {
+    operand.index.first().copied().flatten()
 }
 
 pub(crate) fn access(code: &[u8]) -> Option<AccessSet> {
@@ -52,24 +58,26 @@ pub(crate) fn access(code: &[u8]) -> Option<AccessSet> {
             instruction.operand_start,
         )
         .ok()?;
+        let write = is_write(name);
         for operand in operands {
-            if operand.register_type != OPERAND_TYPE_UNORDERED_ACCESS_VIEW {
-                continue;
-            }
-            let register = if operand.relative || operand.index.len() != 1 {
+            let class = match operand.register_type {
+                OPERAND_TYPE_CONSTANT_BUFFER => BindingClass::ConstantBuffer,
+                OPERAND_TYPE_RESOURCE => BindingClass::ShaderResource,
+                OPERAND_TYPE_UNORDERED_ACCESS_VIEW => BindingClass::UnorderedAccess,
+                _ => continue,
+            };
+            let Some(register) = register_of(&operand) else {
                 complete = false;
-                None
-            } else {
-                operand.index.first().copied().flatten()
-            };
-            let Some(register) = register else {
                 continue;
             };
-            let binding = Binding::new(BindingClass::UnorderedAccess, 0, register);
-            if is_write(name) {
-                writes.insert(binding);
-            } else {
-                reads.insert(binding);
+            let binding = Binding::new(class, 0, register);
+            match class {
+                BindingClass::UnorderedAccess if write => {
+                    writes.insert(binding);
+                }
+                _ => {
+                    reads.insert(binding);
+                }
             }
         }
     }

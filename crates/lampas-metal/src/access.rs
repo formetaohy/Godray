@@ -49,6 +49,22 @@ impl ShaderAccess {
     }
 }
 
+pub fn function_access(
+    library: &md::Library,
+    function: &md::Function,
+) -> Option<lampas_shader::access::AccessSet> {
+    if library.metadata_only() {
+        return None;
+    }
+    if library.source {
+        let source = std::str::from_utf8(&library.data).ok()?;
+        let options = crate::msl_compile_options(library);
+        lampas_shader::access::msl(source, &function.name, &options)
+    } else {
+        lampas_shader::access::metallib(&library.data, &function.name)
+    }
+}
+
 pub fn shader_access(library: &md::Library, function: &md::Function) -> Option<ShaderAccess> {
     if library.metadata_only() {
         return None;

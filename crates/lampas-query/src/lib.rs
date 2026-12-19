@@ -12,7 +12,7 @@ pub mod view;
 
 pub use adapter::{AspectChoice, Selection};
 pub use frame::{
-    Access, AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
+    Access, AttachmentReport, BindingAccess, BindingReport, BlendStateReport, BlendTargetReport,
     DepthStencilStateReport, DrawParameters, DrawReport, Event, EventKind, Frame, IndexStream,
     PipelineInfo, PixelInfo, RasterizerStateReport, ResourceAccess, ResourceInfo,
     RootParameterReport, ScissorStateReport, StencilFaceReport, SubmissionInfo, Usage, UsageRow,

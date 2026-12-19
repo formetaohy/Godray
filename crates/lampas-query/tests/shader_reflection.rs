@@ -210,6 +210,7 @@ fn constants_text_decodes_layout_values_and_preserves_issues() {
                 layout: Some(layout),
                 bytes: Some(bytes),
                 issue: None,
+                access: None,
             },
             ConstantBinding {
                 stage: "fragment".to_owned(),
@@ -225,6 +226,7 @@ fn constants_text_decodes_layout_values_and_preserves_issues() {
                 layout: None,
                 bytes: None,
                 issue: Some("push constants are not bound for this stage".to_owned()),
+                access: None,
             },
         ],
     };

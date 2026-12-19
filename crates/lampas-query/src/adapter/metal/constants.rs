@@ -321,6 +321,7 @@ pub fn constants_report(
         }
     }
     let mut resolved = Vec::new();
+    let mut stage_access = BTreeMap::new();
     for StageBuffers {
         stage,
         function,
@@ -340,6 +341,11 @@ pub fn constants_report(
         let Some(library) = capture.libraries.get(&function.library) else {
             continue;
         };
+        stage_access.insert(
+            stage.name().to_owned(),
+            lampas_metal::access::function_access(library, function)
+                .filter(|access| access.complete),
+        );
         let reflection = match super::reflection::library_reflection(library, &function.name) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
@@ -360,6 +366,7 @@ pub fn constants_report(
                         "Metal library has no reflection for entry function {}",
                         function.name
                     )),
+                    access: None,
                 });
                 continue;
             }
@@ -378,6 +385,7 @@ pub fn constants_report(
                     layout: None,
                     bytes: None,
                     issue: Some(error),
+                    access: None,
                 });
                 continue;
             }
@@ -415,6 +423,7 @@ pub fn constants_report(
                             resource.raw()
                         )
                     }),
+                    access: None,
                 });
             } else if let Some(data) = bytes.get(&index) {
                 let requested = layout.size() as usize;
@@ -440,6 +449,7 @@ pub fn constants_report(
                     layout: Some(layout),
                     bytes: Some(raw),
                     issue,
+                    access: None,
                 });
             } else {
                 bindings.push(ConstantBinding {
@@ -456,6 +466,7 @@ pub fn constants_report(
                     layout: Some(layout),
                     bytes: None,
                     issue: Some("buffer slot is not bound".to_owned()),
+                    access: None,
                 });
             }
         }
@@ -499,6 +510,11 @@ pub fn constants_report(
             bindings[binding_index].bytes = Some(bytes.to_vec());
         }
     }
+    crate::adapter::shader_access::annotate_constants(
+        &mut bindings,
+        &stage_access,
+        lampas_shader::access::BindingClass::Buffer,
+    );
     Ok(Constants {
         frame,
         event,

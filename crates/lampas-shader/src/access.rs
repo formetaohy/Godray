@@ -38,6 +38,22 @@ pub struct AccessSet {
     pub complete: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BindingAccess {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl BindingAccess {
+    pub fn from_bools(read: bool, write: bool) -> Self {
+        Self { read, write }
+    }
+
+    pub fn used(self) -> bool {
+        self.read || self.write
+    }
+}
+
 impl AccessSet {
     pub fn complete(reads: BTreeSet<Binding>, writes: BTreeSet<Binding>) -> Self {
         Self {
@@ -63,6 +79,28 @@ impl AccessSet {
             return None;
         }
         Some(self.reads.contains(&Binding::new(class, space, binding)))
+    }
+
+    pub fn access(&self, class: BindingClass, space: u32, binding: u32) -> Option<BindingAccess> {
+        if !self.complete {
+            return None;
+        }
+        let key = Binding::new(class, space, binding);
+        Some(BindingAccess::from_bools(
+            self.reads.contains(&key),
+            self.writes.contains(&key),
+        ))
+    }
+
+    pub fn any_access(&self, space: u32, binding: u32) -> Option<BindingAccess> {
+        if !self.complete {
+            return None;
+        }
+        let matches = |entry: &Binding| entry.space == space && entry.binding == binding;
+        Some(BindingAccess::from_bools(
+            self.reads.iter().any(matches),
+            self.writes.iter().any(matches),
+        ))
     }
 }
 

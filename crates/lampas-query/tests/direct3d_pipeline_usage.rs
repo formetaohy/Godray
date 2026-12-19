@@ -178,14 +178,125 @@ fn normal_compute_pipeline_uav_binding_tracks_read_write_usage() {
     let query = lampas_query::adapter::direct3d::query_frame(&capture, 1);
     let dispatch = query.events.last().expect("dispatch event");
     assert!(dispatch.accesses.iter().any(|access| {
-        access.resource == id(1) && access.access == lampas_query::Access::ReadWrite
+        access.resource == id(1) && access.access == lampas_query::Access::Write
     }));
     let usage = lampas_query::adapter::direct3d::usage_text(&capture, 1, id(1)).unwrap();
-    assert!(usage.contains("5 read-write dispatch 1 1 1"), "{usage}");
+    assert!(usage.contains("5 write dispatch 1 1 1"), "{usage}");
     let draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 5).unwrap();
     assert!(
         draw.contains("binding stage=cs kind=uav set=0 binding=0 resource=1 offset=0 name=output"),
         "{draw}"
+    );
+}
+
+fn two_uav_root_signature() -> Vec<u8> {
+    let words: &[u32] = &[
+        2, 1, 24, 0, 0, 0, // header
+        0, 0, 36, // descriptor table root parameter 0
+        1, 44, // payload: one range at byte 44
+        1, 2, 0, 0, 0, 0, // UAV range register 0 space 0 count 2
+    ];
+    let mut blob = Vec::new();
+    for word in words {
+        blob.extend_from_slice(&word.to_le_bytes());
+    }
+    blob
+}
+
+#[test]
+fn direct3d12_shader_access_prunes_unused_and_distinguishes_read_write_uavs() {
+    let scratch = Scratch::new("uav-access");
+    let shader = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lampas-shader/tests/fixtures/readonly_uav_cs68.dxil"
+    ))
+    .expect("DXIL read/write UAV fixture");
+    let root = id(4);
+    let pipeline = id(7);
+    let heap = id(8);
+    let mut records = header();
+    records.push(buffer(id(1), "input", 64));
+    records.push(buffer(id(2), "output", 64));
+    records.push(md::Record::RootSignature {
+        id: root,
+        root_signature: md::RootSignature {
+            node_mask: 0,
+            blob: two_uav_root_signature(),
+            library: None,
+        },
+    });
+    records.push(md::Record::Pipeline {
+        id: pipeline,
+        pipeline: md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+            root_signature: Some(root),
+            cs: shader,
+            node_mask: 0,
+            cached_pso: Vec::new(),
+            flags: 0,
+        })),
+    });
+    records.push(md::Record::DescriptorHeap {
+        id: heap,
+        heap: md::DescriptorHeapDesc {
+            heap_type: 2,
+            num_descriptors: 2,
+            flags: 0,
+            node_mask: 0,
+            gpu_start: 0,
+            increment: 0,
+        },
+    });
+    for (index, resource) in [(0u32, id(1)), (1u32, id(2))] {
+        records.push(md::Record::Descriptor {
+            frame: 1,
+            heap,
+            index,
+            descriptor: md::Descriptor::UnorderedAccessView {
+                resource: Some(resource),
+                counter_resource: None,
+                desc: None,
+            },
+        });
+    }
+    records.push(queue());
+    records.extend(frame(vec![
+        md::Command::SetDescriptorHeaps { heaps: vec![heap] },
+        md::Command::SetComputeRootSignature {
+            root_signature: Some(root),
+        },
+        md::Command::SetComputeRootDescriptorTable {
+            root_parameter: 0,
+            base: md::DescriptorRef { heap, index: 0 },
+        },
+        md::Command::SetPipelineState {
+            pipeline: Some(pipeline),
+        },
+        md::Command::Dispatch { x: 1, y: 1, z: 1 },
+    ]));
+    let path = scratch.dir.join("uav-access.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let query = lampas_query::adapter::direct3d::query_frame(&capture, 1);
+    let dispatch = query.events.last().expect("dispatch event");
+    assert!(
+        dispatch.accesses.iter().any(|access| {
+            access.resource == id(1) && access.access == lampas_query::Access::Read
+        })
+    );
+    assert!(dispatch.accesses.iter().any(|access| {
+        access.resource == id(2) && access.access == lampas_query::Access::Write
+    }));
+    let input_draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 5).unwrap();
+    assert!(
+        input_draw
+            .contains("binding stage=cs kind=uav set=0 binding=0 resource=1 offset=0 name=input"),
+        "{input_draw}"
+    );
+    assert!(input_draw.contains("access=read"), "{input_draw}");
+    let output_draw = lampas_query::adapter::direct3d::usage_text(&capture, 1, id(2)).unwrap();
+    assert!(
+        output_draw.contains("5 write dispatch 1 1 1"),
+        "{output_draw}"
     );
 }
 

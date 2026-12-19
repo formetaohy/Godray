@@ -206,6 +206,7 @@ fn emit_descriptor_table_cbuffer(
             layout: Some(layout.clone()),
             bytes: None,
             issue: Some("descriptor table is not bound to this root parameter".to_owned()),
+            access: None,
         });
         return true;
     };
@@ -247,6 +248,7 @@ fn emit_descriptor_table_cbuffer(
                 layout: Some(layout.clone()),
                 bytes: None,
                 issue: Some("Direct3D 12 descriptor table offset overflow".to_owned()),
+                access: None,
             });
             break;
         };
@@ -279,6 +281,7 @@ fn emit_descriptor_table_cbuffer(
                             resource.raw()
                         )
                     }),
+                    access: None,
                 });
                 resolved.push(BoundBuffer {
                     binding_index,
@@ -309,6 +312,7 @@ fn emit_descriptor_table_cbuffer(
                         base.heap.raw(),
                         base.index.saturating_add(table_offset)
                     )),
+                    access: None,
                 });
                 if unbounded {
                     break;
@@ -420,10 +424,15 @@ pub fn constants_report(
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();
     let mut resolved = Vec::new();
+    let mut stage_access = BTreeMap::new();
     for (stage, _name, visibility, bytecode) in stage_for_pipeline(pipeline) {
         if stage_filter.is_some_and(|requested| requested != stage) {
             continue;
         }
+        stage_access.insert(
+            stage.name().to_owned(),
+            super::super::shader_access::direct3d(bytecode).filter(|access| access.complete),
+        );
         let reflection = match shader_reflection(bytecode, stage, &search) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
@@ -441,6 +450,7 @@ pub fn constants_report(
                     layout: None,
                     bytes: None,
                     issue: Some("shader carries no reflection".to_owned()),
+                    access: None,
                 });
                 continue;
             }
@@ -459,6 +469,7 @@ pub fn constants_report(
                     layout: None,
                     bytes: None,
                     issue: Some(error),
+                    access: None,
                 });
                 continue;
             }
@@ -480,6 +491,7 @@ pub fn constants_report(
                     layout: Some(layout),
                     bytes: None,
                     issue: Some("no parsable root signature is bound".to_owned()),
+                    access: None,
                 });
                 continue;
             };
@@ -552,6 +564,7 @@ pub fn constants_report(
                             layout: Some(layout.clone()),
                             bytes,
                             issue,
+                            access: None,
                         });
                         break;
                     }
@@ -590,6 +603,7 @@ pub fn constants_report(
                                     "root constant buffer view is not bound for this parameter"
                                         .to_owned(),
                                 ),
+                                access: None,
                             });
                             break;
                         };
@@ -626,6 +640,7 @@ pub fn constants_report(
                                     resource.raw()
                                 )
                             }),
+                        access: None,
                         });
                         break;
                     }
@@ -650,10 +665,16 @@ pub fn constants_report(
                         "no root parameter binds constant buffer register {} space {}",
                         cbuffer.register, cbuffer.space
                     )),
+                    access: None,
                 });
             }
         }
     }
+    crate::adapter::shader_access::annotate_constants(
+        &mut bindings,
+        &stage_access,
+        lampas_shader::access::BindingClass::ConstantBuffer,
+    );
     resolve_bound_buffers(
         capture,
         frame,
@@ -872,6 +893,7 @@ fn emit_state_bindings(
                             layout: Some(layout.clone()),
                             bytes,
                             issue,
+                            access: None,
                         });
                         break;
                     }
@@ -910,6 +932,7 @@ fn emit_state_bindings(
                                     "root constant buffer view is not bound for this parameter"
                                         .to_owned(),
                                 ),
+                                access: None,
                             });
                             break;
                         };
@@ -946,6 +969,7 @@ fn emit_state_bindings(
                                     resource.raw()
                                 )
                             }),
+                        access: None,
                         });
                         break;
                     }
@@ -997,6 +1021,7 @@ fn emit_state_bindings(
                     "no root parameter binds constant buffer register {} space {}",
                     cbuffer.register, cbuffer.space
                 )),
+                access: None,
             });
         }
     }

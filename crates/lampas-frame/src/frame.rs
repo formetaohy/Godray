@@ -7771,6 +7771,10 @@ impl<'a> Walker<'a> {
                 ResourceAccess::Write,
                 crate::access::storage_atomic_write_detail(stages),
             ),
+            Some(crate::heap::BindingUse::StorageWriteOnly) => (
+                ResourceAccess::Write,
+                crate::access::storage_write_detail(stages),
+            ),
             Some(crate::heap::BindingUse::StorageRead) => (
                 ResourceAccess::Read,
                 crate::access::storage_read_detail(stages),

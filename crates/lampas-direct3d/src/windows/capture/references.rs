@@ -73,14 +73,7 @@ fn add_descriptor(
 }
 
 fn shader_access(code: &[u8]) -> Option<AccessSet> {
-    if lampas_shader::dxil::is_dxil_container(code) {
-        let ir = crate::windows::dxc::disassemble_ir(code).ok()?;
-        lampas_shader::access::dxil_ir(&ir)
-    } else if lampas_shader::dxbc::is_container(code) {
-        lampas_shader::access::dxbc(code)
-    } else {
-        None
-    }
+    crate::windows::shader_access(code)
 }
 
 fn pipeline_shader_codes(pipeline: &md::PipelineDesc) -> Vec<&[u8]> {

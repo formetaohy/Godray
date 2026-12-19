@@ -8,6 +8,7 @@ use lampas_model::vulkan::{
     ShaderMapping,
 };
 use lampas_shader::HeapBinding as ReflectedHeapBinding;
+use lampas_shader::access::{AccessSet, BindingAccess as ShaderBindingAccess, BindingClass};
 use lampas_shader::{ArrayShape, Binding, BindingKind, HeapKind, Reflection, WriteMode};
 
 use crate::access::{self, AccessDetail};
@@ -190,6 +191,7 @@ pub(crate) enum BindingUse {
     Uniform,
     StorageRead,
     StorageAtomicWrite,
+    StorageWriteOnly,
     StorageWrite,
 }
 
@@ -213,12 +215,18 @@ impl BindingUse {
     fn merge(self, other: Self) -> Self {
         use BindingUse::{
             AccelerationStructure, Sampled, Sampler, StorageAtomicWrite, StorageRead, StorageWrite,
-            Uniform,
+            StorageWriteOnly, Uniform,
         };
         match (self, other) {
             (StorageWrite, _) | (_, StorageWrite) => StorageWrite,
             (StorageAtomicWrite, StorageAtomicWrite) => StorageAtomicWrite,
+            (StorageAtomicWrite, StorageWriteOnly) | (StorageWriteOnly, StorageAtomicWrite) => {
+                StorageWriteOnly
+            }
             (StorageAtomicWrite, _) | (_, StorageAtomicWrite) => StorageWrite,
+            (StorageWriteOnly, StorageWriteOnly) => StorageWriteOnly,
+            (StorageWriteOnly, StorageRead) | (StorageRead, StorageWriteOnly) => StorageWrite,
+            (StorageWriteOnly, _) | (_, StorageWriteOnly) => StorageWriteOnly,
             (StorageRead, _) | (_, StorageRead) => StorageRead,
             (Uniform, _) | (_, Uniform) => Uniform,
             (AccelerationStructure, _) | (_, AccelerationStructure) => AccelerationStructure,
@@ -226,6 +234,56 @@ impl BindingUse {
             (Sampler, _) => Sampler,
         }
     }
+}
+
+fn binding_class(kind: BindingKind) -> Option<BindingClass> {
+    Some(match kind {
+        BindingKind::UniformBuffer => BindingClass::ConstantBuffer,
+        BindingKind::StorageBuffer { read_only: false }
+        | BindingKind::StorageImage { read_only: false } => BindingClass::UnorderedAccess,
+        BindingKind::StorageBuffer { read_only: true }
+        | BindingKind::StorageImage { read_only: true }
+        | BindingKind::SampledImage { .. }
+        | BindingKind::AccelerationStructure => BindingClass::ShaderResource,
+        BindingKind::Sampler { .. } => return None,
+    })
+}
+
+fn binding_role(access: Option<&AccessSet>, binding: &Binding) -> Option<ShaderBindingAccess> {
+    let access = access?;
+    let class = binding_class(binding.kind)?;
+    access.access(class, binding.group, binding.binding)
+}
+
+fn binding_use(
+    kind: BindingKind,
+    mode: WriteMode,
+    role: Option<ShaderBindingAccess>,
+) -> Option<BindingUse> {
+    let Some(role) = role else {
+        return Some(BindingUse::of(kind, mode));
+    };
+    if matches!(kind, BindingKind::Sampler { .. }) {
+        return Some(BindingUse::Sampler);
+    }
+    if !role.used() {
+        return None;
+    }
+    if matches!(
+        kind,
+        BindingKind::StorageBuffer { .. } | BindingKind::StorageImage { .. }
+    ) {
+        return Some(match (role.read, role.write) {
+            (true, true) => BindingUse::StorageWrite,
+            (true, false) => BindingUse::StorageRead,
+            (false, true) => match mode {
+                WriteMode::AtomicCommutative => BindingUse::StorageAtomicWrite,
+                WriteMode::General => BindingUse::StorageWriteOnly,
+            },
+            (false, false) => BindingUse::StorageRead,
+        });
+    }
+    Some(BindingUse::of(kind, mode))
 }
 
 pub(crate) struct ReflectedBindings {
@@ -241,6 +299,7 @@ pub struct HeapModel {
     descriptors: RefCell<BTreeMap<(ObjectId, u64), DescriptorRecord>>,
     relocations: RefCell<BTreeMap<ObjectId, BTreeSet<u64>>>,
     reflections: RefCell<BTreeMap<ObjectId, Option<Rc<Reflection>>>>,
+    accesses: RefCell<BTreeMap<ObjectId, Option<Rc<AccessSet>>>>,
     contents: RefCell<BufferContentCache>,
 }
 
@@ -267,6 +326,7 @@ impl HeapModel {
             descriptors: RefCell::new(BTreeMap::new()),
             relocations: RefCell::new(BTreeMap::new()),
             reflections: RefCell::new(BTreeMap::new()),
+            accesses: RefCell::new(BTreeMap::new()),
             contents: RefCell::new(BTreeMap::new()),
         }
     }
@@ -402,6 +462,7 @@ impl HeapModel {
             } else {
                 self.fallback_heaps(capture, state, stages_bits, edges)?;
             }
+            let access = self.access(capture, stage.module, stage.object);
             if stage.mappings.is_empty() {
                 continue;
             }
@@ -419,6 +480,10 @@ impl HeapModel {
                 Vec::new()
             };
             for binding in bindings {
+                let role = binding_role(access.as_deref(), &binding);
+                if role.is_some_and(|role| !role.used()) {
+                    continue;
+                }
                 let Some(mapping) = stage
                     .mappings
                     .iter()
@@ -440,12 +505,12 @@ impl HeapModel {
                     ArrayShape::Fixed(_) | ArrayShape::Runtime => None,
                 };
                 let Some(indices) = indices else {
-                    self.fallback_binding(capture, state, &binding, stages_bits, edges)?;
+                    self.fallback_binding(capture, state, &binding, role, stages_bits, edges)?;
                     continue;
                 };
                 if uses_record && records.is_empty() {
                     if matches!(mapping.source, MappingSource::ShaderRecordIndex { .. }) {
-                        self.fallback_binding(capture, state, &binding, stages_bits, edges)?;
+                        self.fallback_binding(capture, state, &binding, role, stages_bits, edges)?;
                     }
                     continue;
                 }
@@ -464,6 +529,7 @@ impl HeapModel {
                             state,
                             &stage,
                             &binding,
+                            role,
                             mapping,
                             array_index,
                             record,
@@ -513,6 +579,35 @@ impl HeapModel {
         parsed
     }
 
+    fn access(&self, capture: &Capture, module: ObjectId, object: bool) -> Option<Rc<AccessSet>> {
+        if let Some(cached) = self.accesses.borrow().get(&module) {
+            return cached.clone();
+        }
+        let parsed = capture
+            .objects
+            .get(module)
+            .and_then(|entry| match &entry.object {
+                Object::Shader(shader) if !object => lampas_shader::access::spirv(&shader.code),
+                Object::ShaderObject(shader) if object && shader.code_type == SPIRV_CODE_TYPE => {
+                    if !shader.code.len().is_multiple_of(4) || shader.code.is_empty() {
+                        return None;
+                    }
+                    let words: Vec<u32> = shader
+                        .code
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| u32::from_le_bytes(*chunk))
+                        .collect();
+                    lampas_shader::access::spirv(&words)
+                }
+                _ => None,
+            })
+            .map(Rc::new);
+        self.accesses.borrow_mut().insert(module, parsed.clone());
+        parsed
+    }
+
     pub(crate) fn reflected_bindings(
         &self,
         capture: &Capture,
@@ -542,12 +637,16 @@ impl HeapModel {
                 complete = false;
                 continue;
             }
+            let access = self.access(capture, stage.module, stage.object);
             let list = entry_bindings(&reflection, stage.entry_point);
             if list.is_empty() && !reflection.bindings.is_empty() {
                 complete = false;
             }
             for binding in list {
-                let usage = BindingUse::of(binding.kind, binding.write_mode);
+                let role = binding_role(access.as_deref(), &binding);
+                let Some(usage) = binding_use(binding.kind, binding.write_mode, role) else {
+                    continue;
+                };
                 bindings
                     .entry((binding.group, binding.binding))
                     .and_modify(|existing| *existing = existing.merge(usage))
@@ -686,6 +785,7 @@ impl HeapModel {
         state: &DrawState,
         stage: &Stage<'_>,
         binding: &Binding,
+        role: Option<ShaderBindingAccess>,
         mapping: &ShaderMapping,
         array_index: u32,
         record: Option<&SbtRecord>,
@@ -724,6 +824,7 @@ impl HeapModel {
                     state,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     offset,
                     stages,
                     edges,
@@ -738,7 +839,7 @@ impl HeapModel {
                 ..
             } => {
                 let Some(raw) = state.heap.read_u32(mapping.push_bank, *push_offset) else {
-                    return self.fallback_binding(capture, state, binding, stages, edges);
+                    return self.fallback_binding(capture, state, binding, role, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -752,6 +853,7 @@ impl HeapModel {
                     state,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     offset,
                     stages,
                     edges,
@@ -790,7 +892,7 @@ impl HeapModel {
                 let Some(raw) =
                     self.read_buffer_u32(capture, frame, sequence, buffer, index_offset)
                 else {
-                    return self.fallback_binding(capture, state, binding, stages, edges);
+                    return self.fallback_binding(capture, state, binding, role, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -804,6 +906,7 @@ impl HeapModel {
                     state,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     offset,
                     stages,
                     edges,
@@ -843,7 +946,7 @@ impl HeapModel {
                 let Some(raw) =
                     self.read_buffer_u32(capture, frame, sequence, buffer, index_offset)
                 else {
-                    return self.fallback_binding(capture, state, binding, stages, edges);
+                    return self.fallback_binding(capture, state, binding, role, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -856,6 +959,7 @@ impl HeapModel {
                     state,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     offset,
                     stages,
                     edges,
@@ -891,6 +995,7 @@ impl HeapModel {
                     stage.device,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     stages,
                     edges,
                 )
@@ -934,6 +1039,7 @@ impl HeapModel {
                     stage.device,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     stages,
                     edges,
                 )
@@ -974,7 +1080,7 @@ impl HeapModel {
                 let Some(raw) =
                     self.read_buffer_u32(capture, frame, sequence, record.buffer, field_offset)
                 else {
-                    return self.fallback_binding(capture, state, binding, stages, edges);
+                    return self.fallback_binding(capture, state, binding, role, stages, edges);
                 };
                 let index = decode_index(raw, *use_combined_image_sampler_index, binding.kind);
                 let offset = u64::from(*heap_offset)
@@ -988,6 +1094,7 @@ impl HeapModel {
                     state,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     offset,
                     stages,
                     edges,
@@ -1056,6 +1163,7 @@ impl HeapModel {
                     stage.device,
                     binding.kind,
                     binding.write_mode,
+                    role,
                     stages,
                     edges,
                 )
@@ -1069,6 +1177,7 @@ impl HeapModel {
         state: &DrawState,
         kind: BindingKind,
         write_mode: WriteMode,
+        role: Option<ShaderBindingAccess>,
         descriptor_offset: u64,
         stages: u64,
         edges: &mut Vec<ResourceEdge>,
@@ -1081,13 +1190,13 @@ impl HeapModel {
         }
         let Some((memory, memory_offset)) = heap_memory_offset(capture, heap, descriptor_offset)
         else {
-            return self.fallback_kind(capture, state, kind, write_mode, stages, edges);
+            return self.fallback_kind(capture, state, kind, write_mode, role, stages, edges);
         };
         let Some(record) = self.current(memory, memory_offset) else {
-            return self.fallback_kind(capture, state, kind, write_mode, stages, edges);
+            return self.fallback_kind(capture, state, kind, write_mode, role, stages, edges);
         };
         if !descriptor_matches(kind, &record.resource) {
-            return self.fallback_kind(capture, state, kind, write_mode, stages, edges);
+            return self.fallback_kind(capture, state, kind, write_mode, role, stages, edges);
         }
         push_heap_range(
             capture,
@@ -1098,7 +1207,7 @@ impl HeapModel {
             true,
             edges,
         )?;
-        let (access, detail) = kind_detail(kind, write_mode, stages);
+        let (access, detail) = kind_detail_role(kind, write_mode, role, stages);
         push_resource_descriptor(capture, &record.resource, access, detail, edges)
     }
 
@@ -1107,6 +1216,7 @@ impl HeapModel {
         capture: &Capture,
         state: &DrawState,
         binding: &Binding,
+        role: Option<ShaderBindingAccess>,
         stages: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
@@ -1115,6 +1225,7 @@ impl HeapModel {
             state,
             binding.kind,
             binding.write_mode,
+            role,
             stages,
             edges,
         )
@@ -1126,6 +1237,7 @@ impl HeapModel {
         state: &DrawState,
         kind: BindingKind,
         write_mode: WriteMode,
+        role: Option<ShaderBindingAccess>,
         stages: u64,
         edges: &mut Vec<ResourceEdge>,
     ) -> Result<(), crate::Error> {
@@ -1139,7 +1251,7 @@ impl HeapModel {
             return Ok(());
         };
         push_whole_heap_read(capture, heap, stages, edges, true)?;
-        let (access, detail) = kind_detail(kind, write_mode, stages);
+        let (access, detail) = kind_detail_role(kind, write_mode, role, stages);
         let descriptors = self.descriptors.borrow();
         for (&(candidate, _), record) in descriptors.range((memory, start)..(memory, end)) {
             if candidate != memory {
@@ -1530,6 +1642,31 @@ fn decode_index(raw: u32, combined: bool, kind: BindingKind) -> u32 {
     } else {
         raw
     }
+}
+
+fn kind_detail_role(
+    kind: BindingKind,
+    write_mode: WriteMode,
+    role: Option<ShaderBindingAccess>,
+    stages: u64,
+) -> (ResourceAccess, AccessDetail) {
+    if let Some(role) = role
+        && matches!(
+            kind,
+            BindingKind::StorageBuffer { .. } | BindingKind::StorageImage { .. }
+        )
+    {
+        return match (role.read, role.write) {
+            (true, true) => (
+                ResourceAccess::ReadWrite,
+                access::storage_readwrite_detail(stages),
+            ),
+            (true, false) => (ResourceAccess::Read, access::storage_read_detail(stages)),
+            (false, true) => (ResourceAccess::Write, access::storage_write_detail(stages)),
+            (false, false) => (ResourceAccess::Read, access::storage_read_detail(stages)),
+        };
+    }
+    kind_detail(kind, write_mode, stages)
 }
 
 fn kind_detail(
@@ -1932,6 +2069,7 @@ fn push_resolved_address(
     device: Option<u32>,
     kind: BindingKind,
     write_mode: WriteMode,
+    role: Option<ShaderBindingAccess>,
     stages: u64,
     edges: &mut Vec<ResourceEdge>,
 ) -> Result<(), crate::Error> {
@@ -1955,7 +2093,7 @@ fn push_resolved_address(
     let Some((buffer, offset)) = buffer_at_address(capture, address, device) else {
         return Ok(());
     };
-    let (access, detail) = kind_detail(kind, write_mode, stages);
+    let (access, detail) = kind_detail_role(kind, write_mode, role, stages);
     let span = crate::frame::buffer_span(capture, buffer, offset, None)?;
     edges.push(ResourceEdge::accessed_span(buffer, access, span).detailed(detail));
     Ok(())

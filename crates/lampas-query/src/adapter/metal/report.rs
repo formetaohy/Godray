@@ -61,6 +61,377 @@ fn pixel_info(texture: &md::TextureDesc) -> (Option<PixelInfo>, Option<String>) 
     (info, unreadable)
 }
 
+struct MetalFrameState {
+    argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
+    render_arguments: [Option<ObjectId>; 5],
+    compute_argument: Option<ObjectId>,
+    machine_learning_argument: Option<ObjectId>,
+    pipeline: MetalFramePipelines,
+    buffers: [BTreeMap<u32, ObjectId>; 6],
+    textures: [BTreeMap<u32, Option<ObjectId>>; 6],
+}
+
+#[derive(Default)]
+struct MetalFramePipelines {
+    render: Option<ObjectId>,
+    compute: Option<ObjectId>,
+    machine_learning: Option<ObjectId>,
+}
+
+fn overlay_argument_table(
+    buffers: &mut BTreeMap<u32, ObjectId>,
+    textures: &mut BTreeMap<u32, Option<ObjectId>>,
+    state: &md::ArgumentTableState,
+) {
+    for (index, binding) in &state.buffers {
+        match binding {
+            md::ArgumentBufferBinding::Cleared => {
+                buffers.remove(index);
+            }
+            md::ArgumentBufferBinding::Resource { resource } => {
+                buffers.insert(*index, *resource);
+            }
+            md::ArgumentBufferBinding::Address {
+                buffer: resource, ..
+            } => {
+                buffers.insert(*index, *resource);
+            }
+        }
+    }
+    for (index, texture) in &state.textures {
+        match texture {
+            Some(texture) => {
+                textures.insert(*index, Some(*texture));
+            }
+            None => {
+                textures.remove(index);
+            }
+        }
+    }
+}
+
+impl MetalFrameState {
+    fn new() -> Self {
+        Self {
+            argument_states: BTreeMap::new(),
+            render_arguments: [None; 5],
+            compute_argument: None,
+            machine_learning_argument: None,
+            pipeline: MetalFramePipelines::default(),
+            buffers: std::array::from_fn(|_| BTreeMap::new()),
+            textures: std::array::from_fn(|_| BTreeMap::new()),
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.buffers = std::array::from_fn(|_| BTreeMap::new());
+        self.textures = std::array::from_fn(|_| BTreeMap::new());
+        let render = self.render_arguments;
+        for (stage, table) in render.into_iter().enumerate() {
+            if let Some(table) = table
+                && let Some(state) = self.argument_states.get(&table)
+            {
+                overlay_argument_table(&mut self.buffers[stage], &mut self.textures[stage], state);
+            }
+        }
+        if let Some(table) = self.compute_argument
+            && let Some(state) = self.argument_states.get(&table)
+        {
+            overlay_argument_table(&mut self.buffers[5], &mut self.textures[5], state);
+        }
+    }
+
+    fn apply(&mut self, command: &md::Command) {
+        match command {
+            md::Command::BeginRenderPass(_) => {
+                self.pipeline.render = None;
+                self.render_arguments = [None; 5];
+                self.refresh();
+            }
+            md::Command::BeginCompute => {
+                self.pipeline.compute = None;
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh();
+            }
+            md::Command::BeginBlit | md::Command::BeginAccelerationStructure => {
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh();
+            }
+            md::Command::BeginMachineLearning => {
+                self.pipeline.machine_learning = None;
+                self.machine_learning_argument = None;
+                self.compute_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh();
+            }
+            md::Command::EndEncoding => {
+                self.pipeline = MetalFramePipelines::default();
+                self.compute_argument = None;
+                self.machine_learning_argument = None;
+                self.render_arguments = [None; 5];
+                self.refresh();
+            }
+            md::Command::SetRenderPipelineState(pipeline) => self.pipeline.render = *pipeline,
+            md::Command::SetComputePipelineState(pipeline) => self.pipeline.compute = *pipeline,
+            md::Command::SetMachineLearningPipelineState(pipeline) => {
+                self.pipeline.machine_learning = *pipeline;
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                self.machine_learning_argument = *table;
+            }
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                for (bit, slot) in self.render_arguments.iter_mut().enumerate() {
+                    if stages & (1 << bit) != 0 {
+                        *slot = Some(*table);
+                    }
+                }
+                self.refresh();
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                self.compute_argument = *table;
+                self.refresh();
+            }
+            md::Command::SetArgumentTableState { table, state } => {
+                self.argument_states.insert(*table, state.clone());
+                self.refresh();
+            }
+            md::Command::SetVertexBuffer {
+                index, resource, ..
+            } => set_buffer_slot(&mut self.buffers[0], *index, *resource),
+            md::Command::SetFragmentBuffer {
+                index, resource, ..
+            } => set_buffer_slot(&mut self.buffers[1], *index, *resource),
+            md::Command::SetTileBuffer {
+                index, resource, ..
+            } => set_buffer_slot(&mut self.buffers[2], *index, *resource),
+            md::Command::SetObjectBuffer {
+                index, resource, ..
+            } => set_buffer_slot(&mut self.buffers[3], *index, *resource),
+            md::Command::SetMeshBuffer {
+                index, resource, ..
+            } => set_buffer_slot(&mut self.buffers[4], *index, *resource),
+            md::Command::SetComputeBuffer {
+                index, resource, ..
+            } => set_buffer_slot(&mut self.buffers[5], *index, *resource),
+            md::Command::SetVertexTexture { index, texture } => {
+                set_texture_slot(&mut self.textures[0], *index, *texture);
+            }
+            md::Command::SetFragmentTexture { index, texture } => {
+                set_texture_slot(&mut self.textures[1], *index, *texture);
+            }
+            md::Command::SetTileTexture { index, texture } => {
+                set_texture_slot(&mut self.textures[2], *index, *texture);
+            }
+            md::Command::SetObjectTexture { index, texture } => {
+                set_texture_slot(&mut self.textures[3], *index, *texture);
+            }
+            md::Command::SetMeshTexture { index, texture } => {
+                set_texture_slot(&mut self.textures[4], *index, *texture);
+            }
+            md::Command::SetComputeTexture { index, texture } => {
+                set_texture_slot(&mut self.textures[5], *index, *texture);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_buffer_slot(slots: &mut BTreeMap<u32, ObjectId>, index: u32, resource: Option<ObjectId>) {
+    match resource {
+        Some(resource) => {
+            slots.insert(index, resource);
+        }
+        None => {
+            slots.remove(&index);
+        }
+    }
+}
+
+fn set_texture_slot(
+    slots: &mut BTreeMap<u32, Option<ObjectId>>,
+    index: u32,
+    texture: Option<ObjectId>,
+) {
+    match texture {
+        Some(texture) => {
+            slots.insert(index, Some(texture));
+        }
+        None => {
+            slots.remove(&index);
+        }
+    }
+}
+
+fn metal_function_access(
+    capture: &Capture,
+    function: ObjectId,
+    cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
+) -> Option<lampas_shader::access::AccessSet> {
+    cache
+        .entry(function)
+        .or_insert_with(|| {
+            let function = capture.functions.get(&function)?;
+            let library = capture.libraries.get(&function.library)?;
+            lampas_metal::access::function_access(library, function)
+        })
+        .clone()
+}
+
+fn render_stage_functions(
+    capture: &Capture,
+    pipeline: ObjectId,
+    command: &md::Command,
+) -> Vec<(usize, ObjectId)> {
+    let Some(desc) = capture.render_pipelines.get(&pipeline) else {
+        return Vec::new();
+    };
+    match desc {
+        md::RenderPipelineDesc::Vertex(desc) => {
+            if matches!(command, md::Command::DispatchThreadsPerTile { .. }) {
+                return Vec::new();
+            }
+            let mut stages = vec![(0, desc.vertex_function)];
+            if let Some(fragment) = desc.fragment_function {
+                stages.push((1, fragment));
+            }
+            stages
+        }
+        md::RenderPipelineDesc::Mesh(desc) => {
+            if matches!(command, md::Command::DispatchThreadsPerTile { .. }) {
+                return Vec::new();
+            }
+            let mut stages = Vec::new();
+            if let Some(object) = desc.object_function {
+                stages.push((3, object));
+            }
+            if let Some(mesh) = desc.mesh_function {
+                stages.push((4, mesh));
+            }
+            if let Some(fragment) = desc.fragment_function {
+                stages.push((1, fragment));
+            }
+            stages
+        }
+        md::RenderPipelineDesc::Tile(desc) => {
+            if matches!(command, md::Command::DispatchThreadsPerTile { .. }) {
+                vec![(2, desc.tile_function)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn active_shader_stages(
+    capture: &Capture,
+    state: &MetalFrameState,
+    command: &md::Command,
+) -> Vec<(usize, ObjectId)> {
+    match command {
+        md::Command::DispatchThreadgroups { .. }
+        | md::Command::DispatchThreads { .. }
+        | md::Command::DispatchThreadgroupsIndirect { .. }
+        | md::Command::DispatchThreadsIndirect { .. } => state
+            .pipeline
+            .compute
+            .and_then(|pipeline| capture.compute_pipelines.get(&pipeline))
+            .map(|desc| vec![(5, desc.function)])
+            .unwrap_or_default(),
+        md::Command::DispatchThreadsPerTile { .. } => {
+            if state.pipeline.render.is_some() {
+                state
+                    .pipeline
+                    .render
+                    .map(|pipeline| render_stage_functions(capture, pipeline, command))
+                    .unwrap_or_default()
+            } else {
+                state
+                    .pipeline
+                    .compute
+                    .and_then(|pipeline| capture.compute_pipelines.get(&pipeline))
+                    .map(|desc| vec![(5, desc.function)])
+                    .unwrap_or_default()
+            }
+        }
+        md::Command::DrawPrimitives(_)
+        | md::Command::DrawIndexedPrimitives(_)
+        | md::Command::DrawPatches(_)
+        | md::Command::DrawIndexedPatches(_)
+        | md::Command::DrawPrimitivesIndirect { .. }
+        | md::Command::DrawIndexedPrimitivesIndirect { .. }
+        | md::Command::DrawMeshThreadgroups { .. }
+        | md::Command::DrawMeshThreads { .. }
+        | md::Command::DrawMeshThreadgroupsIndirect { .. } => state
+            .pipeline
+            .render
+            .map(|pipeline| render_stage_functions(capture, pipeline, command))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn push_stage_access(
+    capture: &Capture,
+    state: &MetalFrameState,
+    stage: usize,
+    function: ObjectId,
+    cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
+    out: &mut Vec<ResourceAccess>,
+) {
+    let push_fallback = |out: &mut Vec<ResourceAccess>| {
+        for resource in state.buffers[stage].values() {
+            push_access(out, *resource, Access::Read);
+        }
+        for texture in state.textures[stage].values().flatten() {
+            push_access(out, view_resource(capture, *texture), Access::Read);
+        }
+    };
+    let Some(access) =
+        metal_function_access(capture, function, cache).filter(|access| access.complete)
+    else {
+        push_fallback(out);
+        return;
+    };
+    for key in access.reads.union(&access.writes) {
+        let Some(role) = access.access(key.class, 0, key.binding) else {
+            continue;
+        };
+        let access = match (role.read, role.write) {
+            (true, true) => Access::ReadWrite,
+            (true, false) => Access::Read,
+            (false, true) => Access::Write,
+            (false, false) => continue,
+        };
+        match key.class {
+            lampas_shader::access::BindingClass::Buffer => {
+                if let Some(resource) = state.buffers[stage].get(&key.binding) {
+                    push_access(out, *resource, access);
+                }
+            }
+            lampas_shader::access::BindingClass::Texture => {
+                if let Some(Some(texture)) = state.textures[stage].get(&key.binding) {
+                    push_access(out, view_resource(capture, *texture), access);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_shader_access(
+    capture: &Capture,
+    state: &MetalFrameState,
+    command: &md::Command,
+    cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
+    out: &mut Vec<ResourceAccess>,
+) {
+    for (stage, function) in active_shader_stages(capture, state, command) {
+        push_stage_access(capture, state, stage, function, cache, out);
+    }
+}
+
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
@@ -112,129 +483,83 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
-    let mut argument_states: BTreeMap<ObjectId, md::ArgumentTableState> = BTreeMap::new();
-    let mut render_arguments: [Option<ObjectId>; 5] = [None; 5];
-    let mut compute_argument: Option<ObjectId> = None;
-    let mut machine_learning_pipeline = None;
-    let mut machine_learning_table = None;
-    let mut render_pipeline = None;
-    let mut compute_pipeline = None;
+    let mut state = MetalFrameState::new();
+    let mut access_cache = BTreeMap::new();
     for (index, command) in entry.commands.iter().enumerate() {
+        state.apply(command);
         let mut accesses = command_accesses(capture, frame, command);
         if command_consumes_arguments(command) {
             for resource in argument_table_indirect_command_buffers(
                 capture,
-                &argument_states,
-                render_arguments
+                &state.argument_states,
+                state
+                    .render_arguments
                     .iter()
                     .copied()
-                    .chain(std::iter::once(compute_argument)),
+                    .chain(std::iter::once(state.compute_argument)),
             ) {
                 push_access(&mut accesses, resource, Access::ReadWrite);
             }
         }
-        match command {
-            md::Command::BeginMachineLearning => {
-                machine_learning_pipeline = None;
-                machine_learning_table = None;
-            }
-            md::Command::SetMachineLearningPipelineState(pipeline) => {
-                machine_learning_pipeline = *pipeline;
-            }
-            md::Command::SetMachineLearningArgumentTable(table) => {
-                machine_learning_table = *table;
-            }
-            md::Command::SetArgumentTableState { table, state } => {
-                argument_states.insert(*table, state.clone());
-            }
-            md::Command::SetRenderArgumentTable { stages, table } => {
-                for (bit, slot) in render_arguments.iter_mut().enumerate() {
-                    if stages & (1 << bit) != 0 {
-                        *slot = Some(*table);
+        if matches!(command, md::Command::DispatchNetwork { .. })
+            && let (Some(pipeline), Some(table)) = (
+                state.pipeline.machine_learning,
+                state.machine_learning_argument,
+            )
+            && let Some(table_state) = state.argument_states.get(&table)
+        {
+            let bindings = capture
+                .machine_learning_pipelines
+                .get(&pipeline)
+                .map(|pipeline| pipeline.bindings.as_slice())
+                .unwrap_or_default();
+            for (slot, binding) in &table_state.buffers {
+                match binding {
+                    md::ArgumentBufferBinding::Cleared => {}
+                    md::ArgumentBufferBinding::Resource { resource } => {
+                        let tensor_binding = bindings.iter().find(|candidate| {
+                            candidate.binding_type == md::BINDING_TYPE_TENSOR
+                                && candidate.index == *slot
+                        });
+                        let access = match tensor_binding {
+                            Some(binding) => match binding.access {
+                                0 => Access::Read,
+                                2 => Access::Write,
+                                _ => Access::ReadWrite,
+                            },
+                            None => {
+                                if matches!(
+                                    capture
+                                        .resources
+                                        .get(resource)
+                                        .map(|entry| &entry.resource.kind),
+                                    Some(md::ResourceKind::Tensor(_))
+                                ) {
+                                    Access::ReadWrite
+                                } else {
+                                    Access::Read
+                                }
+                            }
+                        };
+                        push_access(&mut accesses, *resource, access);
+                    }
+                    md::ArgumentBufferBinding::Address { buffer, .. } => {
+                        push_access(&mut accesses, *buffer, Access::Read);
                     }
                 }
             }
-            md::Command::SetComputeArgumentTable(table) => {
-                compute_argument = *table;
-            }
-            md::Command::SetRenderPipelineState(pipeline) => render_pipeline = *pipeline,
-            md::Command::SetComputePipelineState(pipeline) => compute_pipeline = *pipeline,
-            md::Command::BeginRenderPass(_) => {
-                render_pipeline = None;
-                render_arguments = [None; 5];
-            }
-            md::Command::BeginCompute => {
-                compute_pipeline = None;
-                compute_argument = None;
-            }
-            md::Command::BeginBlit => {
-                compute_argument = None;
-            }
-            md::Command::EndEncoding => {
-                machine_learning_pipeline = None;
-                machine_learning_table = None;
-                render_pipeline = None;
-                compute_pipeline = None;
-                render_arguments = [None; 5];
-                compute_argument = None;
-            }
-            md::Command::DispatchNetwork { .. } => {
-                if let (Some(pipeline), Some(table)) =
-                    (machine_learning_pipeline, machine_learning_table)
-                    && let Some(state) = argument_states.get(&table)
-                {
-                    let bindings = capture
-                        .machine_learning_pipelines
-                        .get(&pipeline)
-                        .map(|pipeline| pipeline.bindings.as_slice())
-                        .unwrap_or_default();
-                    for (slot, binding) in &state.buffers {
-                        match binding {
-                            md::ArgumentBufferBinding::Cleared => {}
-                            md::ArgumentBufferBinding::Resource { resource } => {
-                                let tensor_binding = bindings.iter().find(|candidate| {
-                                    candidate.binding_type == md::BINDING_TYPE_TENSOR
-                                        && candidate.index == *slot
-                                });
-                                let access = match tensor_binding {
-                                    Some(binding) => match binding.access {
-                                        0 => Access::Read,
-                                        2 => Access::Write,
-                                        _ => Access::ReadWrite,
-                                    },
-                                    None => {
-                                        if matches!(
-                                            capture
-                                                .resources
-                                                .get(resource)
-                                                .map(|entry| &entry.resource.kind),
-                                            Some(md::ResourceKind::Tensor(_))
-                                        ) {
-                                            Access::ReadWrite
-                                        } else {
-                                            Access::Read
-                                        }
-                                    }
-                                };
-                                push_access(&mut accesses, *resource, access);
-                            }
-                            md::ArgumentBufferBinding::Address { buffer, .. } => {
-                                push_access(&mut accesses, *buffer, Access::Read);
-                            }
-                        }
-                    }
-                    for (_, texture) in &state.textures {
-                        if let Some(texture) = texture {
-                            push_access(
-                                &mut accesses,
-                                view_resource(capture, *texture),
-                                Access::Read,
-                            );
-                        }
-                    }
+            for (_, texture) in &table_state.textures {
+                if let Some(texture) = texture {
+                    push_access(
+                        &mut accesses,
+                        view_resource(capture, *texture),
+                        Access::Read,
+                    );
                 }
             }
-            _ => {}
+        }
+        if !matches!(command, md::Command::DispatchNetwork { .. }) {
+            push_shader_access(capture, &state, command, &mut access_cache, &mut accesses);
         }
         let pipeline = match command {
             md::Command::DrawPrimitives(_)
@@ -245,16 +570,20 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             | md::Command::DrawIndexedPrimitivesIndirect { .. }
             | md::Command::DrawMeshThreadgroups { .. }
             | md::Command::DrawMeshThreads { .. }
-            | md::Command::DrawMeshThreadgroupsIndirect { .. } => render_pipeline,
+            | md::Command::DrawMeshThreadgroupsIndirect { .. } => state.pipeline.render,
             md::Command::DispatchThreadgroups { .. }
             | md::Command::DispatchThreads { .. }
             | md::Command::DispatchThreadgroupsIndirect { .. }
-            | md::Command::DispatchThreadsIndirect { .. }
-            | md::Command::DispatchThreadsPerTile { .. } => compute_pipeline,
-            md::Command::DispatchNetwork { .. } => machine_learning_pipeline,
-            _ => render_pipeline
-                .or(compute_pipeline)
-                .or(machine_learning_pipeline),
+            | md::Command::DispatchThreadsIndirect { .. } => state.pipeline.compute,
+            md::Command::DispatchThreadsPerTile { .. } => {
+                state.pipeline.render.or(state.pipeline.compute)
+            }
+            md::Command::DispatchNetwork { .. } => state.pipeline.machine_learning,
+            _ => state
+                .pipeline
+                .render
+                .or(state.pipeline.compute)
+                .or(state.pipeline.machine_learning),
         };
         let mut event = Event::new(
             index as u32 + 1,
@@ -648,7 +977,7 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
         | md::Command::SetComputeBuffer {
             resource: Some(resource),
             ..
-        } => push_access(&mut out, *resource, Access::Read),
+        } => push_access(&mut out, *resource, Access::State),
         md::Command::SetVertexTexture {
             texture: Some(texture),
             ..
@@ -672,7 +1001,7 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
         | md::Command::SetComputeTexture {
             texture: Some(texture),
             ..
-        } => push_access(&mut out, *texture, Access::Read),
+        } => push_access(&mut out, *texture, Access::State),
         md::Command::DrawIndexedPrimitives(draw) => {
             if let Some(buffer) = draw.index_buffer {
                 push_access(&mut out, buffer, Access::Read);
@@ -775,13 +1104,13 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
                     | md::ArgumentBufferBinding::Address {
                         buffer: resource, ..
                     } => {
-                        push_access(&mut out, *resource, Access::Read);
+                        push_access(&mut out, *resource, Access::State);
                     }
                 }
             }
             for (_, texture) in &state.textures {
                 if let Some(texture) = texture {
-                    push_access(&mut out, view_resource(capture, *texture), Access::Read);
+                    push_access(&mut out, view_resource(capture, *texture), Access::State);
                 }
             }
         }

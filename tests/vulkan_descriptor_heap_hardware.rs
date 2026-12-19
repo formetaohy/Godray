@@ -511,7 +511,7 @@ fn descriptor_heap_capture_reflection_edges_and_replay_hardware() {
         ],
         "push data output usage",
     );
-    assert!(push_usage.contains("dispatch RW 0+16"), "{push_usage}");
+    assert!(push_usage.contains("dispatch W 0+16"), "{push_usage}");
 
     let replay = run_ok(
         &registry,

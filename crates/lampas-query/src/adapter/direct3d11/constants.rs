@@ -208,6 +208,7 @@ pub fn constants_report(
     let mut bindings = Vec::new();
     let mut needed = BTreeSet::new();
     let mut resolved = Vec::new();
+    let mut stage_access = BTreeMap::new();
     let search = DebugSearch::new(&capture.path, &capture.debug_files, pdb_dirs);
     for stage in [
         md::ShaderStage::Vertex,
@@ -227,6 +228,11 @@ pub fn constants_report(
         let Some(shader) = capture.shaders.get(&shader_id) else {
             continue;
         };
+        stage_access.insert(
+            mapped.name().to_owned(),
+            super::super::shader_access::direct3d(&shader.bytecode)
+                .filter(|access| access.complete),
+        );
         let reflection = match search.reflect(&shader.bytecode, mapped) {
             Ok(Some(reflection)) => reflection,
             Ok(None) => {
@@ -244,6 +250,7 @@ pub fn constants_report(
                     layout: None,
                     bytes: None,
                     issue: Some("shader has no RDEF reflection chunk".to_owned()),
+                    access: None,
                 });
                 continue;
             }
@@ -262,6 +269,7 @@ pub fn constants_report(
                     layout: None,
                     bytes: None,
                     issue: Some(error),
+                    access: None,
                 });
                 continue;
             }
@@ -286,6 +294,7 @@ pub fn constants_report(
                     layout: Some(layout),
                     bytes: None,
                     issue: Some("constant buffer slot is not bound".to_owned()),
+                    access: None,
                 });
                 continue;
             };
@@ -322,6 +331,7 @@ pub fn constants_report(
                 layout: Some(layout),
                 bytes: None,
                 issue,
+                access: None,
             });
         }
     }
@@ -369,6 +379,11 @@ pub fn constants_report(
             bindings[binding_index].bytes = Some(bytes.to_vec());
         }
     }
+    crate::adapter::shader_access::annotate_constants(
+        &mut bindings,
+        &stage_access,
+        lampas_shader::access::BindingClass::ConstantBuffer,
+    );
     Ok(Constants {
         frame,
         event,

@@ -388,6 +388,27 @@ pub fn messages(
     ))
 }
 
+#[cfg(windows)]
+pub fn shader_access(bytecode: &[u8]) -> Option<lampas_shader::access::AccessSet> {
+    if lampas_shader::dxil::is_dxil_container(bytecode) {
+        let ir = dxc::disassemble_ir(bytecode).ok()?;
+        lampas_shader::access::dxil_ir(&ir)
+    } else if lampas_shader::dxbc::is_container(bytecode) {
+        lampas_shader::access::dxbc(bytecode)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn shader_access(bytecode: &[u8]) -> Option<lampas_shader::access::AccessSet> {
+    if lampas_shader::dxbc::is_container(bytecode) {
+        lampas_shader::access::dxbc(bytecode)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(windows))]
 pub fn reflect_d3d12_shader(
     _bytecode: &[u8],

@@ -37,6 +37,20 @@ pub(crate) fn module_reflection(capture: &Capture, module: ObjectId) -> Option<R
     }
 }
 
+pub(crate) fn module_access(
+    capture: &Capture,
+    module: ObjectId,
+) -> Option<lampas_shader::access::AccessSet> {
+    match capture.objects.get(module).map(|entry| &entry.object)? {
+        Object::Shader(shader) => lampas_shader::access::spirv(&shader.code),
+        Object::ShaderObject(object) => {
+            let words = words_of_object(object)?;
+            lampas_shader::access::spirv(&words)
+        }
+        _ => None,
+    }
+}
+
 pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
     let shaders = crate::reflection::filtered(reflection(capture), filter);
     crate::reflection::reflection_text(&shaders)

@@ -150,8 +150,9 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
         return result;
     };
     let mut state = D3d11DrawState::default();
+    let mut access_cache = BTreeMap::new();
     for (index, command) in entry.commands.iter().enumerate() {
-        let accesses = command_accesses(capture, command, &mut state, 0);
+        let accesses = command_accesses(capture, command, &mut state, 0, &mut access_cache);
         let mut event = Event::new(
             index as u32 + 1,
             event_kind(command),
@@ -325,7 +326,15 @@ fn view_target(capture: &Capture, id: ObjectId) -> (Option<ObjectId>, md::ViewKi
 }
 
 fn push_access(out: &mut Vec<ResourceAccess>, resource: ObjectId, access: Access) {
-    if !resource.is_none() {
+    if resource.is_none() {
+        return;
+    }
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|candidate| candidate.resource == resource)
+    {
+        existing.access = combine_access(existing.access, access);
+    } else {
         out.push(ResourceAccess { resource, access });
     }
 }
@@ -354,11 +363,121 @@ fn push_buffers(out: &mut Vec<ResourceAccess>, buffers: &[Option<ObjectId>], acc
     }
 }
 
+type ShaderAccessCache = BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>;
+
+fn shader_access(
+    capture: &Capture,
+    shader: ObjectId,
+    cache: &mut ShaderAccessCache,
+) -> Option<lampas_shader::access::AccessSet> {
+    cache
+        .entry(shader)
+        .or_insert_with(|| {
+            capture
+                .shaders
+                .get(&shader)
+                .and_then(|shader| super::super::shader_access::direct3d(&shader.bytecode))
+        })
+        .clone()
+}
+
+fn push_shader_access(
+    capture: &Capture,
+    state: &D3d11DrawState,
+    stages: &[md::ShaderStage],
+    cache: &mut ShaderAccessCache,
+    out: &mut Vec<ResourceAccess>,
+) {
+    for &stage in stages {
+        let index = stage_index(stage);
+        let Some(shader) = state.shaders[index] else {
+            continue;
+        };
+        let Some(access) = shader_access(capture, shader, cache).filter(|access| access.complete)
+        else {
+            for buffer in state.constant_buffers[index].values() {
+                push_access(out, buffer.buffer, Access::Read);
+            }
+            for view in state.shader_resources[index].values() {
+                push_view(capture, out, *view, Access::Read);
+            }
+            let uavs = match stage {
+                md::ShaderStage::Pixel => Some(&state.om_uavs),
+                md::ShaderStage::Compute => Some(&state.cs_uavs),
+                _ => None,
+            };
+            if let Some(uavs) = uavs {
+                for view in uavs.values() {
+                    push_view(capture, out, *view, Access::ReadWrite);
+                }
+            }
+            continue;
+        };
+        for binding in access.reads.union(&access.writes) {
+            let Some(role) = access.access(binding.class, binding.space, binding.binding) else {
+                continue;
+            };
+            match binding.class {
+                lampas_shader::access::BindingClass::ConstantBuffer => {
+                    if let Some(buffer) = state.constant_buffers[index].get(&binding.binding) {
+                        push_access(out, buffer.buffer, Access::Read);
+                    }
+                }
+                lampas_shader::access::BindingClass::ShaderResource => {
+                    if let Some(view) = state.shader_resources[index].get(&binding.binding) {
+                        push_view(capture, out, *view, Access::Read);
+                    }
+                }
+                lampas_shader::access::BindingClass::UnorderedAccess => {
+                    let view = match stage {
+                        md::ShaderStage::Pixel => state.om_uavs.get(&binding.binding),
+                        md::ShaderStage::Compute => state.cs_uavs.get(&binding.binding),
+                        _ => None,
+                    };
+                    if let Some(view) = view {
+                        let access = match (role.read, role.write) {
+                            (true, true) => Access::ReadWrite,
+                            (true, false) => Access::Read,
+                            (false, true) => Access::Write,
+                            (false, false) => continue,
+                        };
+                        push_view(capture, out, *view, access);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn annotate_bindings_access(
+    bindings: &mut [BindingReport],
+    access: &lampas_shader::access::AccessSet,
+) {
+    for binding in bindings {
+        let kind = match binding.kind {
+            "cbuffer" => lampas_shader::BindingKind::UniformBuffer,
+            "srv" => lampas_shader::BindingKind::SampledImage {
+                depth: false,
+                arrayed: false,
+                multisampled: false,
+                combined: false,
+            },
+            "uav" => lampas_shader::BindingKind::StorageBuffer { read_only: false },
+            "acceleration-structure" => lampas_shader::BindingKind::AccelerationStructure,
+            _ => continue,
+        };
+        binding.access =
+            super::super::shader_access::binding_access(access, kind, binding.set, binding.binding);
+    }
+}
+
 fn command_accesses(
     capture: &Capture,
     command: &md::Command,
     state: &mut D3d11DrawState,
     depth: u32,
+    cache: &mut ShaderAccessCache,
 ) -> Vec<ResourceAccess> {
     let mut out: Vec<ResourceAccess> = Vec::new();
     if let md::Command::ExecuteCommandList {
@@ -371,7 +490,8 @@ fn command_accesses(
         {
             let mut inner = state.clone();
             for inner_command in &command_list.commands {
-                for access in command_accesses(capture, inner_command, &mut inner, depth + 1) {
+                for access in command_accesses(capture, inner_command, &mut inner, depth + 1, cache)
+                {
                     if let Some(existing) = out
                         .iter_mut()
                         .find(|candidate| candidate.resource == access.resource)
@@ -400,12 +520,14 @@ fn command_accesses(
         } => push_access(&mut out, *resource, Access::Read),
         md::Command::SetConstantBuffers { buffers, .. }
         | md::Command::SetConstantBufferRanges { buffers, .. } => {
-            push_buffers(&mut out, buffers, Access::Read);
+            push_buffers(&mut out, buffers, Access::State);
         }
         md::Command::SetShaderResources { views, .. } => {
-            push_views(capture, &mut out, views, Access::Read);
+            push_views(capture, &mut out, views, Access::State);
         }
-        md::Command::SetUnorderedAccessViews { .. } => {}
+        md::Command::SetUnorderedAccessViews { views, .. } => {
+            push_views(capture, &mut out, views, Access::State);
+        }
         md::Command::SetRenderTargets {
             render_targets,
             depth_stencil,
@@ -418,6 +540,7 @@ fn command_accesses(
         md::Command::SetRenderTargetsAndUnorderedAccessViews {
             render_targets,
             depth_stencil,
+            uavs,
             ..
         } => {
             if let Some(render_targets) = render_targets {
@@ -425,6 +548,9 @@ fn command_accesses(
             }
             if let Some(depth) = depth_stencil {
                 push_view(capture, &mut out, *depth, Access::State);
+            }
+            if let Some(uavs) = uavs {
+                push_views(capture, &mut out, uavs, Access::State);
             }
         }
         md::Command::ClearRenderTargetView { view, .. }
@@ -590,13 +716,21 @@ fn command_accesses(
         if let Some(depth) = state.depth_stencil {
             push_view(capture, &mut out, depth, Access::Write);
         }
-        for uav in state.om_uavs.values() {
-            push_view(capture, &mut out, *uav, Access::ReadWrite);
-        }
+        push_shader_access(
+            capture,
+            state,
+            &[
+                md::ShaderStage::Vertex,
+                md::ShaderStage::Hull,
+                md::ShaderStage::Domain,
+                md::ShaderStage::Geometry,
+                md::ShaderStage::Pixel,
+            ],
+            cache,
+            &mut out,
+        );
     } else if is_dispatch_command(command) {
-        for uav in state.cs_uavs.values() {
-            push_view(capture, &mut out, *uav, Access::ReadWrite);
-        }
+        push_shader_access(capture, state, &[md::ShaderStage::Compute], cache, &mut out);
     }
     apply_state_command(capture, state, command, depth);
     out
@@ -1405,6 +1539,7 @@ fn d3d11_cbuffer_binding(
                 offset,
                 size,
                 detail,
+                access: None,
             });
         }
         None => report.bindings.push(BindingReport {
@@ -1417,6 +1552,7 @@ fn d3d11_cbuffer_binding(
             offset: 0,
             size: layout_size,
             detail: Some("unbound".to_owned()),
+            access: None,
         }),
     }
 }
@@ -1457,6 +1593,7 @@ fn d3d11_view_binding(
         offset: 0,
         size: None,
         detail,
+        access: None,
     });
 }
 
@@ -1506,6 +1643,7 @@ fn d3d11_sampler_binding(
         offset: 0,
         size: None,
         detail,
+        access: None,
     });
 }
 
@@ -1549,6 +1687,7 @@ fn d3d11_add_reflection_bindings(
                 offset: 0,
                 size: None,
                 detail: Some(format!("array={count} unbound")),
+                access: None,
             });
             continue;
         }
@@ -1768,6 +1907,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             md::ShaderStage::Pixel,
         ]
     };
+    let mut access_cache = BTreeMap::new();
     for stage in stages {
         let Some(shader_id) = state.shaders[stage_index(*stage)] else {
             continue;
@@ -1779,7 +1919,13 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         else {
             continue;
         };
+        let start = report.bindings.len();
         d3d11_add_reflection_bindings(capture, &state, *stage, &reflection, &mut report);
+        if let Some(access) =
+            shader_access(capture, shader_id, &mut access_cache).filter(|access| access.complete)
+        {
+            annotate_bindings_access(&mut report.bindings[start..], &access);
+        }
     }
     for stage in stages {
         let index = stage_index(*stage);
@@ -1825,6 +1971,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                 offset: 0,
                 size: None,
                 detail,
+                access: None,
             });
         }
     }
@@ -1845,7 +1992,7 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
         });
     }
     let mut access_state = state.clone();
-    let accesses = command_accesses(capture, command, &mut access_state, 0);
+    let accesses = command_accesses(capture, command, &mut access_state, 0, &mut BTreeMap::new());
     let unique: BTreeSet<u32> = accesses
         .iter()
         .map(|access| access.resource.raw())

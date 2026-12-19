@@ -493,6 +493,68 @@ pub struct BindingReport {
     pub offset: u64,
     pub size: Option<u64>,
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<BindingAccess>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingAccess {
+    Unused,
+    Read,
+    Write,
+    ReadWrite,
+    Unknown,
+}
+
+impl BindingAccess {
+    pub const fn from_role(read: bool, write: bool) -> Self {
+        match (read, write) {
+            (true, true) => Self::ReadWrite,
+            (true, false) => Self::Read,
+            (false, true) => Self::Write,
+            (false, false) => Self::Unused,
+        }
+    }
+
+    pub const fn from_shader(access: lampas_shader::access::BindingAccess) -> Self {
+        Self::from_role(access.read, access.write)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unused => "unused",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read-write",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn reads(self) -> bool {
+        matches!(self, Self::Read | Self::ReadWrite)
+    }
+
+    pub const fn writes(self) -> bool {
+        matches!(self, Self::Write | Self::ReadWrite)
+    }
+
+    pub fn combine(self, other: Self) -> Self {
+        if self == Self::Unknown || other == Self::Unknown {
+            return Self::Unknown;
+        }
+        let read = self.reads() || other.reads();
+        let write = self.writes() || other.writes();
+        if !read && !write {
+            return Self::Unused;
+        }
+        Self::from_role(read, write)
+    }
+}
+
+impl Serialize for BindingAccess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -47,6 +47,7 @@ pub struct ConstantBinding {
     pub layout: Option<LayoutType>,
     pub bytes: Option<Vec<u8>>,
     pub issue: Option<String>,
+    pub access: Option<crate::BindingAccess>,
 }
 
 impl Eq for ConstantBinding {}
@@ -92,7 +93,7 @@ fn value_views(binding: &ConstantBinding) -> Vec<ConstantValueView> {
 impl Serialize for ConstantBinding {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let values = value_views(self);
-        let mut state = serializer.serialize_struct("ConstantBinding", 13)?;
+        let mut state = serializer.serialize_struct("ConstantBinding", 14)?;
         state.serialize_field("stage", &self.stage)?;
         state.serialize_field("node", &self.node)?;
         state.serialize_field("kind", &self.kind)?;
@@ -104,6 +105,7 @@ impl Serialize for ConstantBinding {
         state.serialize_field("offset", &self.offset)?;
         state.serialize_field("size", &self.size)?;
         state.serialize_field("issue", &self.issue)?;
+        state.serialize_field("access", &self.access)?;
         state.serialize_field("values", &values)?;
         state.end()
     }
@@ -150,6 +152,9 @@ pub fn constants_text(constants: &Constants) -> String {
         }
         if let Some(issue) = &binding.issue {
             let _ = write!(out, " issue={}", quote(issue));
+        }
+        if let Some(access) = binding.access {
+            let _ = write!(out, " access={}", access.name());
         }
         out.push('\n');
         let (Some(bytes), Some(layout)) = (&binding.bytes, &binding.layout) else {

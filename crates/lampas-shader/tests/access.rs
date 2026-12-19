@@ -95,6 +95,28 @@ fn dxbc_access_reports_written_and_read_unordered_access_registers() {
 }
 
 #[test]
+fn dxbc_access_reports_constant_buffer_reads_and_roles() {
+    let code = include_bytes!("fixtures/dxbc_flow_probe.cso");
+    let result = access::dxbc(code).expect("dxbc parses");
+    assert!(result.complete);
+    let key = Binding::new(BindingClass::ConstantBuffer, 0, 0);
+    assert!(result.reads.contains(&key));
+    assert!(!result.writes.contains(&key));
+    assert_eq!(
+        result.access(BindingClass::ConstantBuffer, 0, 0),
+        Some(lampas_shader::access::BindingAccess::from_bools(
+            true, false
+        ))
+    );
+    assert_eq!(
+        result.access(BindingClass::ConstantBuffer, 0, 1),
+        Some(lampas_shader::access::BindingAccess::from_bools(
+            false, false
+        ))
+    );
+}
+
+#[test]
 fn dxil_ir_access_tracks_handle_bindings_through_annotation() {
     let ir = r#"
 define void @main() {

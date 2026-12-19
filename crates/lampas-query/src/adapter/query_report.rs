@@ -442,6 +442,9 @@ pub(crate) fn draw_text(report: &DrawReport) -> String {
         if let Some(detail) = &binding.detail {
             let _ = write!(out, " {detail}");
         }
+        if let Some(access) = binding.access {
+            let _ = write!(out, " access={}", access.name());
+        }
         out.push('\n');
     }
     for line in &report.extra {
