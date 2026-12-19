@@ -10,6 +10,7 @@ use super::acceleration::{
 use super::argument::ArgumentTableState;
 use super::indirect::{IndexedPatchDrawArguments, PatchDrawArguments};
 use super::pipeline::{decode_option_object, encode_option_object, unknown_tag};
+use super::tensor::{get_rank_values, put_rank_values};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
@@ -571,6 +572,20 @@ pub enum Command {
     SetComputeIntersectionFunctionTable {
         index: u32,
         table: Option<ObjectId>,
+    },
+    BeginMachineLearning,
+    SetMachineLearningPipelineState(Option<ObjectId>),
+    SetMachineLearningArgumentTable(Option<ObjectId>),
+    DispatchNetwork {
+        intermediates_heap: ObjectId,
+    },
+    CopyTensor {
+        source: ObjectId,
+        source_origin: Vec<u64>,
+        source_dimensions: Vec<u64>,
+        destination: ObjectId,
+        destination_origin: Vec<u64>,
+        destination_dimensions: Vec<u64>,
     },
 }
 
@@ -1147,6 +1162,35 @@ impl Command {
                 writer.u32(*index);
                 encode_option_object(writer, *table);
             }
+            Self::BeginMachineLearning => writer.u8(80),
+            Self::SetMachineLearningPipelineState(pipeline) => {
+                writer.u8(81);
+                encode_option_object(writer, *pipeline);
+            }
+            Self::SetMachineLearningArgumentTable(table) => {
+                writer.u8(82);
+                encode_option_object(writer, *table);
+            }
+            Self::DispatchNetwork { intermediates_heap } => {
+                writer.u8(83);
+                writer.u32(intermediates_heap.raw());
+            }
+            Self::CopyTensor {
+                source,
+                source_origin,
+                source_dimensions,
+                destination,
+                destination_origin,
+                destination_dimensions,
+            } => {
+                writer.u8(84);
+                writer.u32(source.raw());
+                put_rank_values(writer, source_origin)?;
+                put_rank_values(writer, source_dimensions)?;
+                writer.u32(destination.raw());
+                put_rank_values(writer, destination_origin)?;
+                put_rank_values(writer, destination_dimensions)?;
+            }
         }
         Ok(())
     }
@@ -1475,6 +1519,20 @@ impl Command {
             79 => Self::SetComputeIntersectionFunctionTable {
                 index: reader.u32()?,
                 table: decode_option_object(reader)?,
+            },
+            80 => Self::BeginMachineLearning,
+            81 => Self::SetMachineLearningPipelineState(decode_option_object(reader)?),
+            82 => Self::SetMachineLearningArgumentTable(decode_option_object(reader)?),
+            83 => Self::DispatchNetwork {
+                intermediates_heap: ObjectId::from_raw(reader.u32()?),
+            },
+            84 => Self::CopyTensor {
+                source: ObjectId::from_raw(reader.u32()?),
+                source_origin: get_rank_values(reader)?,
+                source_dimensions: get_rank_values(reader)?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_origin: get_rank_values(reader)?,
+                destination_dimensions: get_rank_values(reader)?,
             },
             value => return Err(unknown_tag("metal command", value)),
         };

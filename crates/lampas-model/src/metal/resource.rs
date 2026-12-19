@@ -6,6 +6,42 @@ use crate::error::{Error, Result};
 use super::acceleration::AccelerationStructureDesc;
 use super::function::FunctionTableDesc;
 use super::pipeline::unknown_tag;
+use super::tensor::TensorDesc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapDesc {
+    pub size: u64,
+    pub resource_options: u64,
+    pub heap_type: u32,
+    pub sparse_page_size: u64,
+    pub max_compatible_placement_sparse_page_size: u64,
+}
+
+impl HeapDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.size);
+        writer.u64(self.resource_options);
+        writer.u32(self.heap_type);
+        writer.u64(self.sparse_page_size);
+        writer.u64(self.max_compatible_placement_sparse_page_size);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            size: reader.u64()?,
+            resource_options: reader.u64()?,
+            heap_type: reader.u32()?,
+            sparse_page_size: reader.u64()?,
+            max_compatible_placement_sparse_page_size: reader.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapPlacement {
+    pub heap: ObjectId,
+    pub offset: Option<u64>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferDesc {
@@ -295,6 +331,8 @@ pub enum ResourceKind {
     AccelerationStructure(AccelerationStructureDesc),
     VisibleFunctionTable(FunctionTableDesc),
     IntersectionFunctionTable(FunctionTableDesc),
+    Tensor(TensorDesc),
+    Heap(HeapDesc),
 }
 
 impl ResourceKind {
@@ -306,6 +344,8 @@ impl ResourceKind {
             Self::AccelerationStructure(_) => "acceleration structure",
             Self::VisibleFunctionTable(_) => "visible function table",
             Self::IntersectionFunctionTable(_) => "intersection function table",
+            Self::Tensor(_) => "tensor",
+            Self::Heap(_) => "heap",
         }
     }
 
@@ -335,6 +375,14 @@ impl ResourceKind {
                 writer.u8(5);
                 desc.encode(writer);
             }
+            Self::Tensor(desc) => {
+                writer.u8(6);
+                desc.encode(writer)?;
+            }
+            Self::Heap(desc) => {
+                writer.u8(7);
+                desc.encode(writer);
+            }
         }
         Ok(())
     }
@@ -355,6 +403,8 @@ impl ResourceKind {
             5 => Ok(Self::IntersectionFunctionTable(FunctionTableDesc::decode(
                 reader,
             )?)),
+            6 => Ok(Self::Tensor(TensorDesc::decode(reader)?)),
+            7 => Ok(Self::Heap(HeapDesc::decode(reader)?)),
             value => Err(Error::UnknownTag {
                 kind: "metal resource kind",
                 value: u32::from(value),

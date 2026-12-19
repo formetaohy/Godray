@@ -189,6 +189,8 @@ pub mod ids {
     pub const METAL_ARGUMENT_TABLE: ChunkId = chunk_id(b"MTAT");
     pub const METAL_FUNCTION_HANDLE: ChunkId = chunk_id(b"MTHD");
     pub const METAL_FUNCTION_TABLE_STATE: ChunkId = chunk_id(b"MTFT");
+    pub const METAL_MACHINE_LEARNING_PIPELINE: ChunkId = chunk_id(b"MTML");
+    pub const METAL_HEAP_PLACEMENT: ChunkId = chunk_id(b"MTHP");
     pub const METAL_FRAME_BEGIN: ChunkId = chunk_id(b"MTFB");
     pub const METAL_FRAME_END: ChunkId = chunk_id(b"MTFE");
     pub const METAL_COMMANDS: ChunkId = chunk_id(b"MTCM");
@@ -204,7 +206,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 161] = [
+    pub const KNOWN: [ChunkId; 163] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -352,6 +354,8 @@ pub mod ids {
         METAL_ARGUMENT_TABLE,
         METAL_FUNCTION_HANDLE,
         METAL_FUNCTION_TABLE_STATE,
+        METAL_MACHINE_LEARNING_PIPELINE,
+        METAL_HEAP_PLACEMENT,
         METAL_FRAME_BEGIN,
         METAL_FRAME_END,
         METAL_COMMANDS,

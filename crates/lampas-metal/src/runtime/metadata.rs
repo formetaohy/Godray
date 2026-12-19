@@ -16,7 +16,8 @@ use objc2_metal::{
     MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState,
     MTL4IndirectInstanceAccelerationStructureDescriptor,
     MTL4InstanceAccelerationStructureDescriptor, MTL4LibraryDescriptor,
-    MTL4LibraryFunctionDescriptor, MTL4MeshRenderPipelineDescriptor,
+    MTL4LibraryFunctionDescriptor, MTL4MachineLearningPipelineDescriptor,
+    MTL4MachineLearningPipelineState, MTL4MeshRenderPipelineDescriptor,
     MTL4PipelineStageDynamicLinkingDescriptor, MTL4PrimitiveAccelerationStructureDescriptor,
     MTL4RenderPassDescriptor, MTL4RenderPipelineBinaryFunctionsDescriptor,
     MTL4RenderPipelineDescriptor, MTL4RenderPipelineDynamicLinkingDescriptor,
@@ -25,11 +26,11 @@ use objc2_metal::{
     MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor,
-    MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLCompileOptions,
+    MTLAccelerationStructureTriangleGeometryDescriptor, MTLBinding, MTLBuffer, MTLCompileOptions,
     MTLComputePipelineDescriptor, MTLDepthStencilDescriptor, MTLDevice, MTLDynamicLibrary,
     MTLFunction, MTLFunctionDescriptor, MTLFunctionStitchingAttributeAlwaysInline,
     MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
-    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+    MTLHeapDescriptor, MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
     MTLIntersectionFunctionTableDescriptor, MTLLibrary, MTLLinkedFunctions,
     MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
@@ -37,9 +38,9 @@ use objc2_metal::{
     MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor,
     MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
     MTLRenderPipelineFunctionsDescriptor, MTLResource, MTLResourceID, MTLSamplerDescriptor,
-    MTLSamplerState, MTLStencilDescriptor, MTLTexture,
-    MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
-    MTLVertexDescriptor, MTLVisibleFunctionTableDescriptor,
+    MTLSamplerState, MTLStencilDescriptor, MTLTensor, MTLTensorDataType, MTLTensorDescriptor,
+    MTLTensorExtents, MTLTexture, MTLTileRenderPipelineColorAttachmentDescriptorArray,
+    MTLTileRenderPipelineDescriptor, MTLVertexDescriptor, MTLVisibleFunctionTableDescriptor,
 };
 
 use super::hook;
@@ -59,6 +60,10 @@ pub unsafe fn buffer<'a>(
 
 pub unsafe fn texture<'a>(pointer: *mut AnyObject) -> &'a ProtocolObject<dyn MTLTexture> {
     unsafe { &*(pointer as *const ProtocolObject<dyn MTLTexture>) }
+}
+
+pub unsafe fn tensor<'a>(pointer: *mut AnyObject) -> &'a ProtocolObject<dyn MTLTensor> {
+    unsafe { &*(pointer as *const ProtocolObject<dyn MTLTensor>) }
 }
 
 pub unsafe fn render_pipeline_descriptor<'a>(
@@ -149,6 +154,7 @@ pub fn register_buffer(
     capturer.object_kinds.insert(id, ObjectKind::Buffer);
     retain(capturer, pointer);
     hook::install_label(pointer);
+    super::tensor::install_buffer(pointer);
     let desc = md::BufferDesc { length, options };
     capturer.resource_ptrs.insert(id, raw);
     capturer
@@ -276,6 +282,287 @@ pub fn register_texture(capturer: &mut Capturer, pointer: *mut AnyObject) -> Obj
         });
     }
     id
+}
+
+pub fn heap_desc(pointer: *mut AnyObject) -> md::HeapDesc {
+    if pointer.is_null() {
+        return md::HeapDesc {
+            size: 0,
+            resource_options: 0,
+            heap_type: 0,
+            sparse_page_size: 0,
+            max_compatible_placement_sparse_page_size: 0,
+        };
+    }
+    let descriptor = unsafe { &*(pointer as *const MTLHeapDescriptor) };
+    md::HeapDesc {
+        size: descriptor.size() as u64,
+        resource_options: descriptor.resourceOptions().0 as u64,
+        heap_type: u32::try_from(descriptor.r#type().0).unwrap_or(u32::MAX),
+        sparse_page_size: u64::try_from(descriptor.sparsePageSize().0).unwrap_or(0),
+        max_compatible_placement_sparse_page_size: u64::try_from(
+            descriptor.maxCompatiblePlacementSparsePageSize().0,
+        )
+        .unwrap_or(0),
+    }
+}
+
+pub fn tensor_extents_values(extents: &MTLTensorExtents) -> Result<Vec<u64>, String> {
+    let rank = extents.rank();
+    if rank > md::MAX_TENSOR_RANK {
+        return Err(format!(
+            "Metal tensor extents rank {rank} exceeds {}",
+            md::MAX_TENSOR_RANK
+        ));
+    }
+    let mut values = Vec::with_capacity(rank);
+    for index in 0..rank {
+        let value = unsafe { extents.extentAtDimensionIndex(index) };
+        let value = u64::try_from(value)
+            .map_err(|_| format!("Metal tensor extent {index} is negative ({value})"))?;
+        if value == 0 {
+            return Err(format!("Metal tensor extent {index} is zero"));
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
+pub fn tensor_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    backing: Option<(usize, u64)>,
+) -> Result<md::TensorDesc, String> {
+    if descriptor.is_null() {
+        return Err("Metal tensor descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTLTensorDescriptor) };
+    let dimensions = tensor_extents_values(&descriptor.dimensions())?;
+    let descriptor_strides = match descriptor.strides() {
+        Some(strides) => Some(tensor_extents_values(&strides)?),
+        None => None,
+    };
+    let tensor = unsafe { tensor(pointer) };
+    let strides = match tensor.strides() {
+        Some(strides) => Some(tensor_extents_values(&strides)?),
+        None => descriptor_strides,
+    };
+    let buffer = match backing {
+        Some((buffer, offset)) => {
+            let id = capturer.lookup(buffer, ObjectKind::Buffer).ok_or_else(|| {
+                "Metal tensor backing buffer was not created through a captured call".to_owned()
+            })?;
+            Some(md::TensorBuffer { buffer: id, offset })
+        }
+        None => None,
+    };
+    let data_type = u32::try_from(descriptor.dataType().0)
+        .map_err(|_| "Metal tensor data type exceeds u32".to_owned())?;
+    Ok(md::TensorDesc {
+        dimensions,
+        strides,
+        data_type,
+        usage: descriptor.usage().0 as u64,
+        resource_options: descriptor.resourceOptions().0 as u64,
+        buffer,
+    })
+}
+
+pub fn register_tensor(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::TensorDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::Tensor) {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer.objects.insert(raw, (id, ObjectKind::Tensor));
+    capturer.object_kinds.insert(id, ObjectKind::Tensor);
+    retain(capturer, pointer);
+    hook::install_label(pointer);
+    capturer.resource_ptrs.insert(id, raw);
+    capturer
+        .resource_kinds
+        .insert(id, md::ResourceKind::Tensor(desc.clone()));
+    let created = capturer.frames_presented.saturating_add(1);
+    capturer.record(md::Record::Resource {
+        id,
+        created,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind: md::ResourceKind::Tensor(desc),
+        },
+    });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn register_heap(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::HeapDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::Heap) {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer.objects.insert(raw, (id, ObjectKind::Heap));
+    capturer.object_kinds.insert(id, ObjectKind::Heap);
+    retain(capturer, pointer);
+    hook::install_label(pointer);
+    capturer.resource_ptrs.insert(id, raw);
+    capturer
+        .resource_kinds
+        .insert(id, md::ResourceKind::Heap(desc));
+    let created = capturer.frames_presented.saturating_add(1);
+    capturer.record(md::Record::Resource {
+        id,
+        created,
+        resource: md::ResourceDesc {
+            name: String::new(),
+            kind: md::ResourceKind::Heap(desc),
+        },
+    });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn register_heap_placement(
+    capturer: &mut Capturer,
+    resource: ObjectId,
+    heap: ObjectId,
+    offset: Option<u64>,
+) {
+    capturer.record(md::Record::HeapPlacement {
+        resource,
+        heap,
+        offset,
+    });
+}
+
+pub fn register_machine_learning_pipeline(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::MachineLearningPipelineDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::MachineLearningPipeline) {
+        return id;
+    }
+    let id = capturer.register_object(raw, ObjectKind::MachineLearningPipeline);
+    retain(capturer, pointer);
+    capturer.record(md::Record::MachineLearningPipeline { id, desc });
+    id
+}
+
+#[derive(Clone)]
+pub struct MachineLearningPipelineCapture {
+    pub function: ObjectId,
+    pub input_dimensions: Vec<md::TensorInputDimensions>,
+}
+
+pub fn mtl4_machine_learning_pipeline_descriptor_capture(
+    capturer: &mut Capturer,
+    descriptor: *mut AnyObject,
+) -> Result<MachineLearningPipelineCapture, String> {
+    if descriptor.is_null() {
+        return Err("MTL4 machine learning pipeline descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTL4MachineLearningPipelineDescriptor) };
+    let function = descriptor
+        .machineLearningFunctionDescriptor()
+        .ok_or_else(|| "MTL4 machine learning pipeline has no function descriptor".to_owned())?;
+    let function = mtl4_function_id(capturer, raw_pointer(&*function))?;
+    let mut input_dimensions = Vec::new();
+    for index in 0..31usize {
+        let dimensions = unsafe { descriptor.inputDimensionsAtBufferIndex(index as isize) };
+        if let Some(dimensions) = dimensions {
+            input_dimensions.push(md::TensorInputDimensions {
+                buffer_index: index as u32,
+                dimensions: tensor_extents_values(&dimensions)?,
+            });
+        }
+    }
+    Ok(MachineLearningPipelineCapture {
+        function,
+        input_dimensions,
+    })
+}
+
+pub fn mtl4_machine_learning_pipeline_state_capture(
+    capture: MachineLearningPipelineCapture,
+    state: *mut AnyObject,
+) -> Result<md::MachineLearningPipelineDesc, String> {
+    let state = unsafe { &*(state as *const ProtocolObject<dyn MTL4MachineLearningPipelineState>) };
+    let intermediates_heap_size = state.intermediatesHeapSize() as u64;
+    let mut bindings = Vec::new();
+    if let Some(reflection) = state.reflection() {
+        let array = reflection.bindings();
+        for index in 0..array.count() {
+            let binding = array.objectAtIndex(index);
+            let binding_type = u32::try_from(binding.r#type().0)
+                .map_err(|_| "MTL4 machine learning binding type exceeds u32".to_owned())?;
+            let binding_index = u32::try_from(binding.index())
+                .map_err(|_| "MTL4 machine learning binding index exceeds u32".to_owned())?;
+            let access = u32::try_from(binding.access().0)
+                .map_err(|_| "MTL4 machine learning binding access exceeds u32".to_owned())?;
+            let mut tensor_data_type = None;
+            let mut dimensions = None;
+            if binding_type == md::BINDING_TYPE_TENSOR {
+                let data_type: MTLTensorDataType =
+                    unsafe { objc2::msg_send![&*binding, tensorDataType] };
+                tensor_data_type = Some(
+                    u32::try_from(data_type.0)
+                        .map_err(|_| "MTL4 tensor binding data type exceeds u32".to_owned())?,
+                );
+                let extents: Option<Retained<MTLTensorExtents>> =
+                    unsafe { objc2::msg_send![&*binding, dimensions] };
+                dimensions = match extents {
+                    Some(extents) => Some(tensor_extents_values(&extents)?),
+                    None => None,
+                };
+            }
+            bindings.push(md::MachineLearningBinding {
+                name: binding.name().to_string(),
+                index: binding_index,
+                binding_type,
+                access,
+                tensor_data_type,
+                dimensions,
+            });
+        }
+    }
+    Ok(md::MachineLearningPipelineDesc {
+        function: capture.function,
+        input_dimensions: capture.input_dimensions,
+        bindings,
+        intermediates_heap_size,
+    })
+}
+
+pub fn mtl4_machine_learning_pipeline_capture(
+    capturer: &mut Capturer,
+    state: *mut AnyObject,
+    descriptor: *mut AnyObject,
+) -> Result<md::MachineLearningPipelineDesc, String> {
+    let capture = mtl4_machine_learning_pipeline_descriptor_capture(capturer, descriptor)?;
+    mtl4_machine_learning_pipeline_state_capture(capture, state)
 }
 
 pub fn register_acceleration_structure(
@@ -2772,6 +3059,10 @@ pub fn indirect_resource_id(pointer: *mut AnyObject) -> u64 {
     resource_id_raw(buffer.gpuResourceID())
 }
 
+pub fn tensor_resource_id(pointer: *mut AnyObject) -> u64 {
+    call_return_usize(pointer, sel!(gpuResourceID)).unwrap_or(0) as u64
+}
+
 pub fn buffer_address(pointer: *mut AnyObject) -> u64 {
     unsafe { buffer(pointer) }.gpuAddress()
 }
@@ -2783,6 +3074,7 @@ pub fn resolve_resource_id(capturer: &Capturer, raw: u64) -> Option<(ObjectId, O
             ObjectKind::Texture => texture_resource_id(pointer as *mut AnyObject),
             ObjectKind::Sampler => sampler_resource_id(pointer as *mut AnyObject),
             ObjectKind::IndirectCommandBuffer => indirect_resource_id(pointer as *mut AnyObject),
+            ObjectKind::Tensor => tensor_resource_id(pointer as *mut AnyObject),
             ObjectKind::AccelerationStructure => {
                 acceleration_structure_resource_id(pointer as *mut AnyObject)
             }

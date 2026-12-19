@@ -265,10 +265,14 @@ pub fn content_size(resource: &md::ResourceDesc) -> Result<u64, String> {
             let slices = texture_layout(desc)?;
             Ok(slices.last().map_or(0, |slice| slice.offset + slice.len))
         }
+        md::ResourceKind::Tensor(desc) => desc
+            .byte_len()
+            .ok_or_else(|| "Metal tensor has no valid content size".to_owned()),
         md::ResourceKind::IndirectCommandBuffer(_) => Ok(0),
         md::ResourceKind::AccelerationStructure(_) => Ok(0),
         md::ResourceKind::VisibleFunctionTable(_) => Ok(0),
         md::ResourceKind::IntersectionFunctionTable(_) => Ok(0),
+        md::ResourceKind::Heap(_) => Ok(0),
     }
 }
 

@@ -43,11 +43,18 @@ enum Encoder {
     Compute,
     Blit,
     Acceleration,
+    MachineLearning,
 }
 
 #[derive(Clone, Debug, Default)]
 struct ComputeState {
     pipeline: Option<ObjectId>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MachineLearningState {
+    pipeline: Option<ObjectId>,
+    argument_table: Option<ObjectId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,6 +73,8 @@ struct Validator<'a> {
     render_suspends: bool,
     suspended_render: Option<md::RenderPassDesc>,
     compute: ComputeState,
+    machine_learning: MachineLearningState,
+    argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
     threadgroup_lengths: BTreeMap<u32, u64>,
 }
 
@@ -80,6 +89,8 @@ pub fn validate_frame(capture: &Capture, frame: u32, boundary: Option<u32>) -> V
         render_suspends: false,
         suspended_render: None,
         compute: ComputeState::default(),
+        machine_learning: MachineLearningState::default(),
+        argument_states: BTreeMap::new(),
         threadgroup_lengths: BTreeMap::new(),
     };
     validator.run(boundary);
@@ -169,6 +180,7 @@ impl Validator<'_> {
         self.render_pass = None;
         self.render_suspends = false;
         self.compute = ComputeState::default();
+        self.machine_learning = MachineLearningState::default();
         self.threadgroup_lengths.clear();
     }
 
@@ -222,6 +234,189 @@ impl Validator<'_> {
             .resources
             .get(&id)
             .map(|entry| &entry.resource.kind)
+    }
+
+    fn tensor_desc(&self, id: ObjectId) -> Option<&md::TensorDesc> {
+        match self.resource_kind(id) {
+            Some(md::ResourceKind::Tensor(desc)) => Some(desc),
+            _ => None,
+        }
+    }
+
+    fn validate_dispatch_network(&mut self, event: u32, heap: ObjectId) {
+        let Some(pipeline_id) = self.machine_learning.pipeline else {
+            self.error(
+                event,
+                "dispatch-network has no machine learning pipeline bound",
+            );
+            return;
+        };
+        let Some(pipeline) = self
+            .capture
+            .machine_learning_pipelines
+            .get(&pipeline_id)
+            .cloned()
+        else {
+            self.error(
+                event,
+                format!(
+                    "machine learning pipeline {} does not exist",
+                    pipeline_id.raw()
+                ),
+            );
+            return;
+        };
+        let Some(table_id) = self.machine_learning.argument_table else {
+            self.error(
+                event,
+                "dispatch-network has no machine learning argument table bound",
+            );
+            return;
+        };
+        let Some(table_desc) = self.capture.argument_tables.get(&table_id).copied() else {
+            self.error(
+                event,
+                format!("argument table {} does not exist", table_id.raw()),
+            );
+            return;
+        };
+        match self.resource_kind(heap).cloned() {
+            Some(md::ResourceKind::Heap(desc)) => {
+                if desc.heap_type != 1 {
+                    self.error(
+                        event,
+                        format!(
+                            "machine learning intermediates heap {} has type {}, expected a placement heap",
+                            heap.raw(),
+                            desc.heap_type
+                        ),
+                    );
+                }
+                if desc.size < pipeline.intermediates_heap_size {
+                    self.error(
+                        event,
+                        format!(
+                            "machine learning intermediates heap {} is {} bytes but pipeline {} requires {} bytes",
+                            heap.raw(),
+                            desc.size,
+                            pipeline_id.raw(),
+                            pipeline.intermediates_heap_size
+                        ),
+                    );
+                }
+            }
+            _ => self.error(
+                event,
+                format!(
+                    "machine learning intermediates resource {} is not a heap",
+                    heap.raw()
+                ),
+            ),
+        }
+        for input in &pipeline.input_dimensions {
+            if input.buffer_index >= table_desc.max_buffer_bind_count {
+                self.error(
+                    event,
+                    format!(
+                        "machine learning pipeline {} input dimensions target buffer index {} beyond the {} slots of argument table {}",
+                        pipeline_id.raw(),
+                        input.buffer_index,
+                        table_desc.max_buffer_bind_count,
+                        table_id.raw()
+                    ),
+                );
+            }
+        }
+        let state = self
+            .argument_states
+            .get(&table_id)
+            .cloned()
+            .unwrap_or_default();
+        for binding in &pipeline.bindings {
+            if binding.binding_type != md::BINDING_TYPE_TENSOR {
+                continue;
+            }
+            if binding.index >= table_desc.max_buffer_bind_count {
+                self.error(
+                    event,
+                    format!(
+                        "machine learning pipeline {} tensor binding {:?} targets buffer index {} beyond the {} slots of argument table {}",
+                        pipeline_id.raw(),
+                        binding.name,
+                        binding.index,
+                        table_desc.max_buffer_bind_count,
+                        table_id.raw()
+                    ),
+                );
+                continue;
+            }
+            let bound = state
+                .buffers
+                .iter()
+                .find_map(|(slot, value)| (*slot == binding.index).then_some(value));
+            let resource = match bound {
+                Some(md::ArgumentBufferBinding::Resource { resource }) => *resource,
+                _ => {
+                    self.error(
+                        event,
+                        format!(
+                            "machine learning pipeline {} tensor binding {:?} at buffer index {} has no tensor bound",
+                            pipeline_id.raw(),
+                            binding.name,
+                            binding.index
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let Some(tensor) = self.tensor_desc(resource).cloned() else {
+                self.error(
+                    event,
+                    format!(
+                        "machine learning pipeline {} tensor binding {:?} at buffer index {} binds resource {} which is not a tensor",
+                        pipeline_id.raw(),
+                        binding.name,
+                        binding.index,
+                        resource.raw()
+                    ),
+                );
+                continue;
+            };
+            if let Some(data_type) = binding.tensor_data_type
+                && tensor.data_type != data_type
+            {
+                self.error(
+                    event,
+                    format!(
+                        "machine learning pipeline {} tensor binding {:?} expects data type {} but tensor {} has data type {}",
+                        pipeline_id.raw(),
+                        binding.name,
+                        data_type,
+                        resource.raw(),
+                        tensor.data_type
+                    ),
+                );
+            }
+            if let Some(input) = pipeline
+                .input_dimensions
+                .iter()
+                .find(|input| input.buffer_index == binding.index)
+                && tensor.dimensions != input.dimensions
+            {
+                self.error(
+                    event,
+                    format!(
+                        "machine learning pipeline {} input tensor {:?} at buffer index {} expects dimensions {:?} but tensor {} has {:?}",
+                        pipeline_id.raw(),
+                        binding.name,
+                        binding.index,
+                        input.dimensions,
+                        resource.raw(),
+                        tensor.dimensions
+                    ),
+                );
+            }
+        }
     }
 
     fn validate_buffer_offset(&mut self, event: u32, id: ObjectId, offset: u64, what: &str) {
@@ -643,6 +838,7 @@ impl Validator<'_> {
                     self.encoder = Encoder::None;
                     self.render = RenderState::default();
                     self.compute = ComputeState::default();
+                    self.machine_learning = MachineLearningState::default();
                     self.threadgroup_lengths.clear();
                 }
             }
@@ -1208,6 +1404,125 @@ impl Validator<'_> {
                 self.enter(event, Encoder::Acceleration, "acceleration structure");
                 self.encoder = Encoder::Acceleration;
             }
+            md::Command::BeginMachineLearning => {
+                self.require_resumed(event);
+                self.enter(event, Encoder::MachineLearning, "machine learning");
+                self.encoder = Encoder::MachineLearning;
+            }
+            md::Command::SetMachineLearningPipelineState(pipeline) => {
+                if self.require_encoder(
+                    event,
+                    Encoder::MachineLearning,
+                    "set-machine-learning-pipeline-state",
+                ) {
+                    if let Some(id) = pipeline {
+                        if self.capture.machine_learning_pipelines.contains_key(id) {
+                            self.machine_learning.pipeline = Some(*id);
+                        } else {
+                            self.error(
+                                event,
+                                format!("machine learning pipeline {} does not exist", id.raw()),
+                            );
+                        }
+                    } else {
+                        self.error(event, "binds an uncaptured machine learning pipeline");
+                    }
+                }
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                if self.require_encoder(
+                    event,
+                    Encoder::MachineLearning,
+                    "set-machine-learning-argument-table",
+                ) {
+                    match table {
+                        Some(id) if self.capture.argument_tables.contains_key(id) => {
+                            self.machine_learning.argument_table = Some(*id);
+                        }
+                        Some(id) => {
+                            self.error(event, format!("argument table {} does not exist", id.raw()))
+                        }
+                        None => {
+                            self.error(event, "binds an uncaptured machine learning argument table")
+                        }
+                    }
+                }
+            }
+            md::Command::DispatchNetwork { intermediates_heap } => {
+                if self.require_encoder(event, Encoder::MachineLearning, "dispatch-network") {
+                    self.validate_dispatch_network(event, *intermediates_heap);
+                }
+            }
+            md::Command::CopyTensor {
+                source,
+                source_origin,
+                source_dimensions,
+                destination,
+                destination_origin,
+                destination_dimensions,
+            } => {
+                if self.require_encoder(event, Encoder::Compute, "copy-tensor") {
+                    let valid = |id: ObjectId,
+                                 origin: &[u64],
+                                 dimensions: &[u64],
+                                 what: &str,
+                                 validator: &mut Self|
+                     -> Option<md::TensorDesc> {
+                        let Some(desc) = validator.tensor_desc(id).cloned() else {
+                            validator.error(event, format!("{what} {} is not a tensor", id.raw()));
+                            return None;
+                        };
+                        if !desc.contains_slice(origin, dimensions) {
+                            validator
+                                .error(event, format!("{what} slice exceeds tensor {}", id.raw()));
+                            return None;
+                        }
+                        Some(desc)
+                    };
+                    let Some(source_desc) = valid(
+                        *source,
+                        source_origin,
+                        source_dimensions,
+                        "copy tensor source",
+                        self,
+                    ) else {
+                        return;
+                    };
+                    let Some(destination_desc) = valid(
+                        *destination,
+                        destination_origin,
+                        destination_dimensions,
+                        "copy tensor destination",
+                        self,
+                    ) else {
+                        return;
+                    };
+                    if source_desc.data_type != destination_desc.data_type {
+                        self.error(
+                            event,
+                            format!(
+                                "copy tensor data types {} and {} differ",
+                                source_desc.data_type, destination_desc.data_type
+                            ),
+                        );
+                    }
+                    let source_elements = md::TensorDesc::slice_elements(source_dimensions);
+                    let destination_elements =
+                        md::TensorDesc::slice_elements(destination_dimensions);
+                    if source_elements.is_none()
+                        || destination_elements.is_none()
+                        || source_elements != destination_elements
+                    {
+                        self.error(
+                            event,
+                            format!(
+                                "copy tensor elements {:?} do not match destination elements {:?}",
+                                source_elements, destination_elements
+                            ),
+                        );
+                    }
+                }
+            }
             md::Command::BuildAccelerationStructure {
                 destination,
                 scratch_buffer,
@@ -1633,7 +1948,8 @@ impl Validator<'_> {
                             }
                             Some(md::ResourceKind::AccelerationStructure(_))
                             | Some(md::ResourceKind::VisibleFunctionTable(_))
-                            | Some(md::ResourceKind::IntersectionFunctionTable(_)) => {}
+                            | Some(md::ResourceKind::IntersectionFunctionTable(_))
+                            | Some(md::ResourceKind::Tensor(_)) => {}
                             _ => self.error(
                                 event,
                                 format!(
@@ -1688,6 +2004,7 @@ impl Validator<'_> {
                         self.validate_sampler_id(event, *id, "argument table sampler");
                     }
                 }
+                self.argument_states.insert(*table, state.clone());
             }
             md::Command::SetDepthBias { .. }
             | md::Command::SetDepthClipMode(_)

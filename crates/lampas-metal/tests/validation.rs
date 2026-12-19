@@ -700,3 +700,241 @@ fn metal_replay_validation_tracks_suspended_render_passes() {
         "resuming render pass does not match the suspended render pass",
     );
 }
+
+fn machine_learning_capture() -> Capture {
+    let dir = TempDir::new("machine-learning");
+    let path = dir.path().join("machine-learning.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "intermediates".to_owned(),
+                kind: md::ResourceKind::Heap(md::HeapDesc {
+                    size: 4096,
+                    resource_options: 0,
+                    heap_type: 1,
+                    sparse_page_size: 102,
+                    max_compatible_placement_sparse_page_size: 103,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "input".to_owned(),
+                kind: md::ResourceKind::Tensor(md::TensorDesc {
+                    dimensions: vec![4, 2],
+                    strides: None,
+                    data_type: md::TENSOR_DATA_TYPE_FLOAT16,
+                    usage: md::TENSOR_USAGE_COMPUTE | md::TENSOR_USAGE_MACHINE_LEARNING,
+                    resource_options: 0,
+                    buffer: None,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "output".to_owned(),
+                kind: md::ResourceKind::Tensor(md::TensorDesc {
+                    dimensions: vec![2, 4],
+                    strides: None,
+                    data_type: md::TENSOR_DATA_TYPE_FLOAT16,
+                    usage: md::TENSOR_USAGE_COMPUTE | md::TENSOR_USAGE_MACHINE_LEARNING,
+                    resource_options: 0,
+                    buffer: None,
+                }),
+            },
+        },
+        md::Record::Library {
+            id: id(4),
+            library: md::Library {
+                source: true,
+                data: b"kernel void ml() {}".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
+            },
+        },
+        md::Record::Function {
+            id: id(5),
+            function: md::Function {
+                library: id(4),
+                name: "ml".to_owned(),
+            },
+        },
+        md::Record::MachineLearningPipeline {
+            id: id(6),
+            desc: md::MachineLearningPipelineDesc {
+                function: id(5),
+                input_dimensions: vec![md::TensorInputDimensions {
+                    buffer_index: 0,
+                    dimensions: vec![4, 2],
+                }],
+                bindings: vec![
+                    md::MachineLearningBinding {
+                        name: "input".to_owned(),
+                        index: 0,
+                        binding_type: md::BINDING_TYPE_TENSOR,
+                        access: 0,
+                        tensor_data_type: Some(md::TENSOR_DATA_TYPE_FLOAT16),
+                        dimensions: Some(vec![4, 2]),
+                    },
+                    md::MachineLearningBinding {
+                        name: "output".to_owned(),
+                        index: 1,
+                        binding_type: md::BINDING_TYPE_TENSOR,
+                        access: 2,
+                        tensor_data_type: Some(md::TENSOR_DATA_TYPE_FLOAT16),
+                        dimensions: Some(vec![2, 4]),
+                    },
+                ],
+                intermediates_heap_size: 2048,
+            },
+        },
+        md::Record::ArgumentTable {
+            id: id(7),
+            desc: md::ArgumentTableDesc {
+                max_buffer_bind_count: 4,
+                max_texture_bind_count: 4,
+                max_sampler_state_bind_count: 2,
+                initialize_bindings: true,
+                support_attribute_strides: false,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: machine_learning_commands(),
+        },
+        md::Record::FrameEnd(1),
+    ];
+    file::write(&path, &records).unwrap();
+    Capture::load(&path, Verification::Complete).unwrap()
+}
+
+fn machine_learning_commands() -> Vec<md::Command> {
+    vec![
+        md::Command::BeginMachineLearning,
+        md::Command::SetMachineLearningPipelineState(Some(id(6))),
+        md::Command::SetMachineLearningArgumentTable(Some(id(7))),
+        md::Command::SetArgumentTableState {
+            table: id(7),
+            state: md::ArgumentTableState {
+                buffers: vec![
+                    (0, md::ArgumentBufferBinding::Resource { resource: id(2) }),
+                    (1, md::ArgumentBufferBinding::Resource { resource: id(3) }),
+                ],
+                textures: Vec::new(),
+                samplers: Vec::new(),
+            },
+        },
+        md::Command::DispatchNetwork {
+            intermediates_heap: id(1),
+        },
+        md::Command::EndEncoding,
+        md::Command::BeginCompute,
+        md::Command::CopyTensor {
+            source: id(2),
+            source_origin: vec![0, 0],
+            source_dimensions: vec![4, 2],
+            destination: id(3),
+            destination_origin: vec![0, 0],
+            destination_dimensions: vec![2, 4],
+        },
+        md::Command::EndEncoding,
+    ]
+}
+
+#[test]
+fn metal_replay_validation_accepts_machine_learning_frame() {
+    let mut capture = machine_learning_capture();
+    let report = validate_frame(&capture, 1, None);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(validate_frame(&capture, 1, Some(5)).errors, 0);
+
+    let mut commands = machine_learning_commands();
+    commands[4] = md::Command::DispatchNetwork {
+        intermediates_heap: id(99),
+    };
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "is not a heap");
+
+    let mut commands = machine_learning_commands();
+    commands[3] = md::Command::SetArgumentTableState {
+        table: id(7),
+        state: md::ArgumentTableState {
+            buffers: vec![(0, md::ArgumentBufferBinding::Resource { resource: id(2) })],
+            textures: Vec::new(),
+            samplers: Vec::new(),
+        },
+    };
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "has no tensor bound");
+
+    let mut commands = machine_learning_commands();
+    commands[3] = md::Command::SetArgumentTableState {
+        table: id(7),
+        state: md::ArgumentTableState {
+            buffers: vec![
+                (0, md::ArgumentBufferBinding::Resource { resource: id(3) }),
+                (1, md::ArgumentBufferBinding::Resource { resource: id(3) }),
+            ],
+            textures: Vec::new(),
+            samplers: Vec::new(),
+        },
+    };
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "expects dimensions");
+
+    let mut commands = machine_learning_commands();
+    commands[4] = md::Command::DispatchNetwork {
+        intermediates_heap: id(1),
+    };
+    commands[5] = md::Command::EndEncoding;
+    commands[6] = md::Command::EndEncoding;
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "end-encoding has no active encoder");
+
+    let mut commands = machine_learning_commands();
+    commands.insert(1, md::Command::BeginCompute);
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "encoder begins while another encoder is active");
+
+    let mut commands = machine_learning_commands();
+    commands[7].clone_from(&md::Command::CopyTensor {
+        source: id(2),
+        source_origin: vec![0, 0],
+        source_dimensions: vec![4, 1],
+        destination: id(3),
+        destination_origin: vec![0, 0],
+        destination_dimensions: vec![2, 4],
+    });
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "do not match destination elements");
+
+    let mut commands = machine_learning_commands();
+    commands[1] = md::Command::SetMachineLearningPipelineState(Some(id(99)));
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "machine learning pipeline 99 does not exist");
+
+    let mut commands = machine_learning_commands();
+    commands.remove(0);
+    let report = errors_for(&mut capture, commands);
+    assert_error(&report, "is not valid inside the current command encoder");
+}

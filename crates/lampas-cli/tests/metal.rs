@@ -3026,3 +3026,314 @@ fn metal_metadata_library_and_suspended_pass_reports_fall_back_cleanly() {
         suspended.text
     );
 }
+
+fn write_machine_learning_capture(path: &Path) {
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "intermediates".to_owned(),
+                kind: md::ResourceKind::Heap(md::HeapDesc {
+                    size: 4096,
+                    resource_options: 0,
+                    heap_type: 1,
+                    sparse_page_size: 102,
+                    max_compatible_placement_sparse_page_size: 103,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "input".to_owned(),
+                kind: md::ResourceKind::Tensor(md::TensorDesc {
+                    dimensions: vec![4, 2],
+                    strides: None,
+                    data_type: md::TENSOR_DATA_TYPE_FLOAT16,
+                    usage: md::TENSOR_USAGE_COMPUTE | md::TENSOR_USAGE_MACHINE_LEARNING,
+                    resource_options: 0,
+                    buffer: None,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "output".to_owned(),
+                kind: md::ResourceKind::Tensor(md::TensorDesc {
+                    dimensions: vec![2, 4],
+                    strides: None,
+                    data_type: md::TENSOR_DATA_TYPE_FLOAT16,
+                    usage: md::TENSOR_USAGE_COMPUTE | md::TENSOR_USAGE_MACHINE_LEARNING,
+                    resource_options: 0,
+                    buffer: None,
+                }),
+            },
+        },
+        md::Record::Resource {
+            id: id(4),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "placed".to_owned(),
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    length: 64,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::HeapPlacement {
+            resource: id(4),
+            heap: id(1),
+            offset: Some(512),
+        },
+        md::Record::Library {
+            id: id(5),
+            library: md::Library {
+                source: true,
+                data: b"kernel void ml() {}".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
+            },
+        },
+        md::Record::Function {
+            id: id(6),
+            function: md::Function {
+                library: id(5),
+                name: "ml".to_owned(),
+            },
+        },
+        md::Record::MachineLearningPipeline {
+            id: id(7),
+            desc: md::MachineLearningPipelineDesc {
+                function: id(6),
+                input_dimensions: vec![md::TensorInputDimensions {
+                    buffer_index: 0,
+                    dimensions: vec![4, 2],
+                }],
+                bindings: vec![
+                    md::MachineLearningBinding {
+                        name: "input".to_owned(),
+                        index: 0,
+                        binding_type: md::BINDING_TYPE_TENSOR,
+                        access: 0,
+                        tensor_data_type: Some(md::TENSOR_DATA_TYPE_FLOAT16),
+                        dimensions: Some(vec![4, 2]),
+                    },
+                    md::MachineLearningBinding {
+                        name: "output".to_owned(),
+                        index: 1,
+                        binding_type: md::BINDING_TYPE_TENSOR,
+                        access: 2,
+                        tensor_data_type: Some(md::TENSOR_DATA_TYPE_FLOAT16),
+                        dimensions: Some(vec![2, 4]),
+                    },
+                ],
+                intermediates_heap_size: 2048,
+            },
+        },
+        md::Record::ArgumentTable {
+            id: id(8),
+            desc: md::ArgumentTableDesc {
+                max_buffer_bind_count: 4,
+                max_texture_bind_count: 4,
+                max_sampler_state_bind_count: 2,
+                initialize_bindings: true,
+                support_attribute_strides: false,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginMachineLearning,
+                md::Command::SetMachineLearningPipelineState(Some(id(7))),
+                md::Command::SetMachineLearningArgumentTable(Some(id(8))),
+                md::Command::SetArgumentTableState {
+                    table: id(8),
+                    state: md::ArgumentTableState {
+                        buffers: vec![
+                            (0, md::ArgumentBufferBinding::Resource { resource: id(2) }),
+                            (1, md::ArgumentBufferBinding::Resource { resource: id(3) }),
+                        ],
+                        textures: Vec::new(),
+                        samplers: Vec::new(),
+                    },
+                },
+                md::Command::DispatchNetwork {
+                    intermediates_heap: id(1),
+                },
+                md::Command::EndEncoding,
+                md::Command::BeginCompute,
+                md::Command::CopyTensor {
+                    source: id(2),
+                    source_origin: vec![0, 0],
+                    source_dimensions: vec![4, 2],
+                    destination: id(3),
+                    destination_origin: vec![0, 0],
+                    destination_dimensions: vec![2, 4],
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(2),
+            data: (0..16).collect(),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(3),
+            data: (16..32).collect(),
+        },
+    ];
+    metal_file::write(path, &records).unwrap();
+}
+
+#[test]
+fn metal_capture_reports_machine_learning_resources_pipelines_and_content() {
+    let dir = TempDir::new("machine-learning");
+    let capture = dir.path().join("machine-learning.lcap");
+    write_machine_learning_capture(&capture);
+    let quoted_capture = quoted(&capture);
+
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(
+        summary.text.contains("machineLearningPipelines 1"),
+        "{}",
+        summary.text
+    );
+    assert!(
+        summary.text.contains("heapPlacements 1"),
+        "{}",
+        summary.text
+    );
+    assert!(summary.text.contains("resources 4"), "{}", summary.text);
+
+    let resources = run_command(format!("resources {quoted_capture}"));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    assert!(
+        resources
+            .text
+            .contains("resource 1 kind heap size 4KiB type 1"),
+        "{}",
+        resources.text
+    );
+    assert!(
+        resources
+            .text
+            .contains("resource 2 kind tensor dimensions 4x2 strides 1x4 dataType float16 (16) usage 0x5 options 0x0 name input"),
+        "{}",
+        resources.text
+    );
+    let tensors = run_command(format!("resources {quoted_capture} --kind tensor"));
+    assert_eq!(tensors.code, 0, "{}", tensors.text);
+    assert!(tensors.text.contains("resource 2 kind tensor"));
+    assert!(tensors.text.contains("resource 3 kind tensor"));
+    assert!(!tensors.text.contains("resource 1 kind heap"));
+
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    for expected in [
+        "event 1 begin-machine-learning",
+        "event 2 machine-learning-pipeline 7",
+        "event 3 machine-learning-argument-table 8",
+        "event 4 argument-table-state 8 buffers 2 textures 0 samplers 0",
+        "event 5 dispatch-network heap 1",
+        "event 6 end-encoding",
+        "event 7 begin-compute",
+        "event 8 copy-tensor 2 origin 0x0 dims 4x2 -> 3 origin 0x0 dims 2x4",
+    ] {
+        assert!(
+            events.text.contains(expected),
+            "missing {expected:?} in {}",
+            events.text
+        );
+    }
+    let draws = run_command(format!("events {quoted_capture} --draws"));
+    assert!(
+        draws.text.contains("event 5 dispatch-network heap 1"),
+        "{}",
+        draws.text
+    );
+
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert_eq!(pipelines.code, 0, "{}", pipelines.text);
+    assert!(
+        pipelines.text.contains(
+            "7 machine-learning function=6:ml heapSize=2048 inputs=0=4x2 bindings=0:37:input:float16:4x2:read,1:37:output:float16:2x4:write"
+        ),
+        "{}",
+        pipelines.text
+    );
+
+    let usage = run_command(format!("usage {quoted_capture} 2"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(
+        usage.text.contains("5 read dispatch-network heap 1"),
+        "{}",
+        usage.text
+    );
+    let usage = run_command(format!("usage {quoted_capture} 3"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(
+        usage.text.contains("5 write dispatch-network heap 1"),
+        "{}",
+        usage.text
+    );
+
+    let tensor_out = dir.path().join("tensor.raw");
+    let content = run_command(format!(
+        "content {quoted_capture} --resource 2 --out {}",
+        quoted(&tensor_out)
+    ));
+    assert_eq!(content.code, 0, "{}", content.text);
+    assert!(content.text.contains("16B tensor"), "{}", content.text);
+    assert_eq!(
+        std::fs::read(&tensor_out).unwrap(),
+        (0..16_u8).collect::<Vec<_>>()
+    );
+    let stats = run_command(format!("stats {quoted_capture} --resource 3"));
+    assert_eq!(stats.code, 0, "{}", stats.text);
+    assert!(
+        stats
+            .text
+            .contains("resource 3 tensor output stage=end bytes=16B"),
+        "{}",
+        stats.text
+    );
+    assert!(
+        stats
+            .text
+            .contains("min=16 max=31 mean=23.5 nonzero=16 distinct=16"),
+        "{}",
+        stats.text
+    );
+
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(
+        validate.text.contains("machineLearningPipelines 1"),
+        "{}",
+        validate.text
+    );
+}

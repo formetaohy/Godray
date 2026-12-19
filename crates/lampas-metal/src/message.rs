@@ -1,4 +1,4 @@
-use lampas_core::ObjectId;
+﻿use lampas_core::ObjectId;
 use lampas_model::metal as md;
 use lampas_shader::message::{MAX_CAPACITY, Message, MessageSite, decode_records};
 use lampas_shader::metallib::air;
@@ -191,7 +191,9 @@ fn event_stages(
                 kind = EncoderKind::Compute;
                 compute_pipeline = None;
             }
-            md::Command::BeginBlit | md::Command::BeginAccelerationStructure => {
+            md::Command::BeginBlit
+            | md::Command::BeginAccelerationStructure
+            | md::Command::BeginMachineLearning => {
                 kind = EncoderKind::Other;
             }
             md::Command::EndEncoding => kind = EncoderKind::None,

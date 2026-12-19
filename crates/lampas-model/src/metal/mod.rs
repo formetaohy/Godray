@@ -11,8 +11,10 @@ pub mod argument;
 pub mod command;
 pub mod function;
 pub mod indirect;
+pub mod machine_learning;
 pub mod pipeline;
 pub mod resource;
+pub mod tensor;
 
 pub use acceleration::{
     AccelerationStructureDesc, AccelerationStructureDescriptor, BoundingBoxGeometry, BufferSlice,
@@ -33,6 +35,9 @@ pub use indirect::{
     IndexedPatchDrawArguments, IndirectCommand, IndirectComputeCommand, IndirectRenderCommand,
     PatchDrawArguments,
 };
+pub use machine_learning::{
+    BINDING_TYPE_TENSOR, MachineLearningBinding, MachineLearningPipelineDesc, TensorInputDimensions,
+};
 pub use pipeline::{
     BLEND_FACTOR_UNSPECIALIZED, BLEND_OPERATION_UNSPECIALIZED, BLEND_STATE_DISABLED,
     BLEND_STATE_ENABLED, BLEND_STATE_UNSPECIALIZED, ColorAttachmentDesc,
@@ -46,11 +51,18 @@ pub use pipeline::{
 pub use resource::{
     ArgumentTableDesc, BinaryFunction, BufferDesc, CompileOptions, DynamicLibrary,
     DynamicLibrarySource, Function, FunctionAttribute, FunctionConstant, FunctionConstantLocation,
-    FunctionDescriptor, FunctionGraph, FunctionNode, FunctionNodeArgument,
+    FunctionDescriptor, FunctionGraph, FunctionNode, FunctionNodeArgument, HeapDesc, HeapPlacement,
     INDIRECT_COMMAND_CONCURRENT_DISPATCH, INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS,
     IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC, LIBRARY_TYPE_EXECUTABLE, Library,
     PreprocessorMacro, PreprocessorMacroValue, ResourceDesc, ResourceKind, TextureDesc,
     function_constant_data_size,
+};
+pub use tensor::{
+    MAX_TENSOR_RANK, TENSOR_DATA_TYPE_BFLOAT16, TENSOR_DATA_TYPE_FLOAT16, TENSOR_DATA_TYPE_FLOAT32,
+    TENSOR_DATA_TYPE_INT8, TENSOR_DATA_TYPE_INT16, TENSOR_DATA_TYPE_INT32, TENSOR_DATA_TYPE_UINT8,
+    TENSOR_DATA_TYPE_UINT16, TENSOR_DATA_TYPE_UINT32, TENSOR_USAGE_ALL, TENSOR_USAGE_COMPUTE,
+    TENSOR_USAGE_MACHINE_LEARNING, TENSOR_USAGE_RENDER, TensorBuffer, TensorDesc,
+    tensor_data_type_name, tensor_data_type_size,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +250,15 @@ pub enum Record {
         table: ObjectId,
         state: FunctionTableState,
     },
+    MachineLearningPipeline {
+        id: ObjectId,
+        desc: MachineLearningPipelineDesc,
+    },
+    HeapPlacement {
+        resource: ObjectId,
+        heap: ObjectId,
+        offset: Option<u64>,
+    },
 }
 
 impl Record {
@@ -274,6 +295,8 @@ impl Record {
             Self::EventStacks { .. } => ids::EVENT_STACKS,
             Self::FunctionHandle { .. } => ids::METAL_FUNCTION_HANDLE,
             Self::FunctionTableState { .. } => ids::METAL_FUNCTION_TABLE_STATE,
+            Self::MachineLearningPipeline { .. } => ids::METAL_MACHINE_LEARNING_PIPELINE,
+            Self::HeapPlacement { .. } => ids::METAL_HEAP_PLACEMENT,
         }
     }
 
@@ -424,6 +447,25 @@ impl Record {
                 writer.u32(*frame);
                 writer.u32(table.raw());
                 state.encode(&mut writer)?;
+            }
+            Self::MachineLearningPipeline { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer)?;
+            }
+            Self::HeapPlacement {
+                resource,
+                heap,
+                offset,
+            } => {
+                writer.u32(resource.raw());
+                writer.u32(heap.raw());
+                match offset {
+                    Some(offset) => {
+                        writer.bool(true);
+                        writer.u64(*offset);
+                    }
+                    None => writer.bool(false),
+                }
             }
         }
         Ok(writer.finish())
@@ -583,6 +625,21 @@ impl Record {
                 frame: reader.u32()?,
                 table: ObjectId::from_raw(reader.u32()?),
                 state: FunctionTableState::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_MACHINE_LEARNING_PIPELINE {
+            Self::MachineLearningPipeline {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: MachineLearningPipelineDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_HEAP_PLACEMENT {
+            Self::HeapPlacement {
+                resource: ObjectId::from_raw(reader.u32()?),
+                heap: ObjectId::from_raw(reader.u32()?),
+                offset: if reader.bool()? {
+                    Some(reader.u64()?)
+                } else {
+                    None
+                },
             }
         } else {
             return Err(Error::UnknownChunk(id));

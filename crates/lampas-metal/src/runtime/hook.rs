@@ -308,6 +308,7 @@ fn install_device(device: *mut AnyObject) {
         sel!(functionHandleWithBinaryFunction:),
         replacement_device_binary_function_handle as *const () as usize,
     );
+    super::tensor::install_device(device);
     super::mtl4::install_device(device);
 }
 
@@ -1596,6 +1597,17 @@ pub(super) fn collect_resource_ids(
             {
                 out.insert(*range_buffer);
             }
+        }
+        md::Command::DispatchNetwork { intermediates_heap } => {
+            out.insert(*intermediates_heap);
+        }
+        md::Command::CopyTensor {
+            source,
+            destination,
+            ..
+        } => {
+            out.insert(*source);
+            out.insert(*destination);
         }
         md::Command::SetArgumentTableState { state, .. } => {
             for (_, binding) in &state.buffers {

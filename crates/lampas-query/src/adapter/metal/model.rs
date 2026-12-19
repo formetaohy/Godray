@@ -469,6 +469,44 @@ pub fn command_description(command: &md::Command) -> String {
             "compute-intersection-function-table {index} {}",
             option_id(*table)
         ),
+        md::Command::BeginMachineLearning => "begin-machine-learning".to_owned(),
+        md::Command::SetMachineLearningPipelineState(pipeline) => {
+            format!("machine-learning-pipeline {}", option_id(*pipeline))
+        }
+        md::Command::SetMachineLearningArgumentTable(table) => {
+            format!("machine-learning-argument-table {}", option_id(*table))
+        }
+        md::Command::DispatchNetwork { intermediates_heap } => {
+            format!("dispatch-network heap {}", intermediates_heap.raw())
+        }
+        md::Command::CopyTensor {
+            source,
+            source_origin,
+            source_dimensions,
+            destination,
+            destination_origin,
+            destination_dimensions,
+        } => format!(
+            "copy-tensor {} origin {} dims {} -> {} origin {} dims {}",
+            source.raw(),
+            format_extents(source_origin),
+            format_extents(source_dimensions),
+            destination.raw(),
+            format_extents(destination_origin),
+            format_extents(destination_dimensions)
+        ),
+    }
+}
+
+pub(super) fn format_extents(values: &[u64]) -> String {
+    if values.is_empty() {
+        "scalar".to_owned()
+    } else {
+        values
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("x")
     }
 }
 

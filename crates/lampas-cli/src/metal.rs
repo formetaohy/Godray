@@ -1175,6 +1175,9 @@ fn metal_check_resource_content(capture: &Capture, resource: ObjectId) -> Result
         | md::ResourceKind::IntersectionFunctionTable(_) => Err(metal_error(format!(
             "Metal resource {resource} is a function table and has no content"
         ))),
+        md::ResourceKind::Heap(_) => Err(metal_error(format!(
+            "Metal resource {resource} is a heap and has no content"
+        ))),
         _ => Ok(()),
     }
 }
@@ -1477,6 +1480,35 @@ fn export_content(
         | md::ResourceKind::IntersectionFunctionTable(_) => Err(metal_error(format!(
             "Metal resource {resource} is a function table and has no content"
         ))),
+        md::ResourceKind::Heap(_) => Err(metal_error(format!(
+            "Metal resource {resource} is a heap and has no content"
+        ))),
+        md::ResourceKind::Tensor(_) => {
+            if mip != 0 || layer != 0 || sample != 0 || slice.is_some() || aspect_choice.is_some() {
+                return Err(metal_error(format!(
+                    "Metal resource {resource} is a tensor and has no subresources"
+                )));
+            }
+            if let Some(directory) = dir {
+                std::fs::create_dir_all(directory)?;
+                let path = directory.join(format!("{}-tensor.raw", resource.raw()));
+                crate::content::write_file(&path, content, force)?;
+                Ok(format!(
+                    "wrote {} files=1 size={}\n",
+                    directory.display(),
+                    crate::format::bytes(content.len() as u64)
+                ))
+            } else {
+                let out = out.ok_or(Error::MissingDestination)?;
+                crate::content::require_raw_extension(out)?;
+                crate::content::write_file(out, content, force)?;
+                Ok(format!(
+                    "wrote {} {} tensor\n",
+                    out.display(),
+                    crate::format::bytes(content.len() as u64)
+                ))
+            }
+        }
     }
 }
 
@@ -1507,10 +1539,16 @@ fn statistics_data(
                 "Metal resource {resource} is a function table and has no content"
             )));
         }
+        md::ResourceKind::Heap(_) => {
+            return Err(metal_error(format!(
+                "Metal resource {resource} is a heap and has no content"
+            )));
+        }
         _ => {}
     }
     let (kind, name) = match &entry.resource.kind {
         md::ResourceKind::Buffer(_) => ("buffer".to_owned(), entry.resource.name.clone()),
+        md::ResourceKind::Tensor(_) => ("tensor".to_owned(), entry.resource.name.clone()),
         md::ResourceKind::Texture(texture) => (
             texture_type_name(texture.texture_type).to_owned(),
             entry.resource.name.clone(),
@@ -1527,6 +1565,19 @@ fn statistics_data(
             {
                 return Err(metal_error(format!(
                     "Metal resource {resource} is a buffer and has no subresources"
+                )));
+            }
+            StatisticsData::Buffer(buffer_statistics(content))
+        }
+        md::ResourceKind::Tensor(_) => {
+            if selection.mip_level != 0
+                || selection.array_layer != 0
+                || selection.sample != 0
+                || selection.depth_slice.is_some()
+                || selection.aspect.is_some()
+            {
+                return Err(metal_error(format!(
+                    "Metal resource {resource} is a tensor and has no subresources"
                 )));
             }
             StatisticsData::Buffer(buffer_statistics(content))
@@ -1693,6 +1744,7 @@ fn is_draw(command: &md::Command) -> bool {
             | md::Command::DispatchThreads { .. }
             | md::Command::DispatchThreadsIndirect { .. }
             | md::Command::DispatchThreadsPerTile { .. }
+            | md::Command::DispatchNetwork { .. }
     )
 }
 
@@ -1753,6 +1805,8 @@ fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {
             md::ResourceKind::IntersectionFunctionTable(_) => {
                 kind == "intersection-function-table" || kind == "function-table"
             }
+            md::ResourceKind::Tensor(_) => kind == "tensor",
+            md::ResourceKind::Heap(_) => kind == "heap",
         },
     }
 }
@@ -1925,6 +1979,56 @@ fn resources_text(
                     table.function_count,
                     table.pipeline.raw(),
                     table.stage
+                );
+            }
+            md::ResourceKind::Tensor(tensor) => {
+                let dimensions = if tensor.dimensions.is_empty() {
+                    "scalar".to_owned()
+                } else {
+                    tensor
+                        .dimensions
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join("x")
+                };
+                let effective_strides = tensor
+                    .strides
+                    .clone()
+                    .or_else(|| tensor.effective_strides());
+                let strides = match effective_strides.as_deref() {
+                    Some(strides) if !strides.is_empty() => strides
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join("x"),
+                    Some(_) => "scalar".to_owned(),
+                    None => "invalid".to_owned(),
+                };
+                let backing = match tensor.buffer {
+                    Some(buffer) => format!(" buffer {}@{}", buffer.buffer.raw(), buffer.offset),
+                    None => String::new(),
+                };
+                let _ = writeln!(
+                    out,
+                    "resource {} kind tensor dimensions {dimensions} strides {strides} dataType {} ({}) usage {:#x} options {:#x}{backing}{name}",
+                    resource.id.raw(),
+                    md::tensor_data_type_name(tensor.data_type),
+                    tensor.data_type,
+                    tensor.usage,
+                    tensor.resource_options
+                );
+            }
+            md::ResourceKind::Heap(heap) => {
+                let _ = writeln!(
+                    out,
+                    "resource {} kind heap size {} type {} options {:#x} sparsePageSize {} maxCompatiblePlacementSparsePageSize {}{name}",
+                    resource.id.raw(),
+                    crate::format::bytes(heap.size),
+                    heap.heap_type,
+                    heap.resource_options,
+                    heap.sparse_page_size,
+                    heap.max_compatible_placement_sparse_page_size
                 );
             }
         }

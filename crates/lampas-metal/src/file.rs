@@ -82,6 +82,8 @@ pub struct Capture {
     pub depth_stencil_states: BTreeMap<ObjectId, md::DepthStencilDesc>,
     pub samplers: BTreeMap<ObjectId, md::SamplerDesc>,
     pub argument_tables: BTreeMap<ObjectId, md::ArgumentTableDesc>,
+    pub machine_learning_pipelines: BTreeMap<ObjectId, md::MachineLearningPipelineDesc>,
+    pub heap_placements: BTreeMap<ObjectId, md::HeapPlacement>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub shader_overrides: BTreeSet<ObjectId>,
@@ -123,6 +125,8 @@ impl Capture {
             depth_stencil_states: BTreeMap::new(),
             samplers: BTreeMap::new(),
             argument_tables: BTreeMap::new(),
+            machine_learning_pipelines: BTreeMap::new(),
+            heap_placements: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
@@ -401,6 +405,34 @@ impl Capture {
                             let event = first.saturating_add(offset as u32);
                             entry.event_stacks.insert(event, stack);
                         }
+                    }
+                }
+                md::Record::MachineLearningPipeline { id, desc } => {
+                    if capture
+                        .machine_learning_pipelines
+                        .insert(id, desc)
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "machine learning pipeline",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::HeapPlacement {
+                    resource,
+                    heap,
+                    offset,
+                } => {
+                    if capture
+                        .heap_placements
+                        .insert(resource, md::HeapPlacement { heap, offset })
+                        .is_some()
+                    {
+                        return Err(Error::DuplicateObject {
+                            kind: "heap placement",
+                            id: resource.raw(),
+                        });
                     }
                 }
             }
@@ -940,6 +972,89 @@ impl Capture {
         for pipeline in self.compute_pipelines.values() {
             self.require_function(pipeline.function, "compute function")?;
         }
+        for (&id, pipeline) in &self.machine_learning_pipelines {
+            self.require_function(pipeline.function, "machine learning function")?;
+            let mut input_indices = BTreeSet::new();
+            for input in &pipeline.input_dimensions {
+                if input.buffer_index > 30 {
+                    return Err(Error::Metal(format!(
+                        "metal machine learning pipeline {} sets input dimensions for buffer index {} beyond 30",
+                        id.raw(),
+                        input.buffer_index
+                    )));
+                }
+                if !input_indices.insert(input.buffer_index) {
+                    return Err(Error::Metal(format!(
+                        "metal machine learning pipeline {} sets input dimensions for buffer index {} more than once",
+                        id.raw(),
+                        input.buffer_index
+                    )));
+                }
+                if input.dimensions.len() > md::MAX_TENSOR_RANK {
+                    return Err(Error::Metal(format!(
+                        "metal machine learning pipeline {} input dimensions have rank {} exceeding {}",
+                        id.raw(),
+                        input.dimensions.len(),
+                        md::MAX_TENSOR_RANK
+                    )));
+                }
+                if input.dimensions.contains(&0) {
+                    return Err(Error::Metal(format!(
+                        "metal machine learning pipeline {} input dimensions contain zero",
+                        id.raw()
+                    )));
+                }
+            }
+            for binding in &pipeline.bindings {
+                if binding.binding_type == md::BINDING_TYPE_TENSOR {
+                    if binding.index > 30 {
+                        return Err(Error::Metal(format!(
+                            "metal machine learning pipeline {} binds tensor at buffer index {} beyond 30",
+                            id.raw(),
+                            binding.index
+                        )));
+                    }
+                    let Some(data_type) = binding.tensor_data_type else {
+                        return Err(Error::Metal(format!(
+                            "metal machine learning pipeline {} tensor binding {:?} has no data type",
+                            id.raw(),
+                            binding.name
+                        )));
+                    };
+                    if md::tensor_data_type_size(data_type).is_none() {
+                        return Err(Error::Metal(format!(
+                            "metal machine learning pipeline {} tensor binding {:?} has unsupported data type {}",
+                            id.raw(),
+                            binding.name,
+                            data_type
+                        )));
+                    }
+                    if let Some(dimensions) = &binding.dimensions {
+                        if dimensions.len() > md::MAX_TENSOR_RANK {
+                            return Err(Error::Metal(format!(
+                                "metal machine learning pipeline {} tensor binding {:?} dimensions exceed rank {}",
+                                id.raw(),
+                                binding.name,
+                                md::MAX_TENSOR_RANK
+                            )));
+                        }
+                        if dimensions.contains(&0) {
+                            return Err(Error::Metal(format!(
+                                "metal machine learning pipeline {} tensor binding {:?} has a zero dimension",
+                                id.raw(),
+                                binding.name
+                            )));
+                        }
+                    }
+                } else if binding.tensor_data_type.is_some() || binding.dimensions.is_some() {
+                    return Err(Error::Metal(format!(
+                        "metal machine learning pipeline {} non-tensor binding {:?} carries tensor metadata",
+                        id.raw(),
+                        binding.name
+                    )));
+                }
+            }
+        }
         for resource in self.resources.values() {
             if let md::ResourceKind::AccelerationStructure(acceleration) = &resource.resource.kind
                 && let Some(descriptor) = &acceleration.descriptor
@@ -951,7 +1066,60 @@ impl Capture {
                 | md::ResourceKind::IntersectionFunctionTable(desc) => {
                     self.validate_function_table_desc(resource.id, desc)?;
                 }
+                md::ResourceKind::Tensor(desc) => {
+                    self.validate_tensor_desc(resource.id, desc)?;
+                }
+                md::ResourceKind::Heap(desc) if desc.heap_type > 2 => {
+                    return Err(Error::Metal(format!(
+                        "metal heap {} has unsupported heap type {}",
+                        resource.id.raw(),
+                        desc.heap_type
+                    )));
+                }
                 _ => {}
+            }
+        }
+        for (&resource, placement) in &self.heap_placements {
+            let heap = self.require_resource(placement.heap)?;
+            let md::ResourceKind::Heap(heap_desc) = heap.resource.kind else {
+                return Err(Error::Metal(format!(
+                    "metal heap placement for resource {resource} references resource {} which is not a heap",
+                    placement.heap.raw()
+                )));
+            };
+            let entry = self.require_resource(resource)?;
+            match &entry.resource.kind {
+                md::ResourceKind::Buffer(desc) => {
+                    if let Some(offset) = placement.offset
+                        && offset
+                            .checked_add(desc.length)
+                            .is_none_or(|end| end > heap_desc.size)
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal buffer {resource} placement at offset {offset} with {} bytes exceeds heap {} of {} bytes",
+                            desc.length,
+                            placement.heap.raw(),
+                            heap_desc.size
+                        )));
+                    }
+                }
+                md::ResourceKind::Texture(_) | md::ResourceKind::AccelerationStructure(_) => {
+                    if let Some(offset) = placement.offset
+                        && offset >= heap_desc.size
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal resource {resource} placement offset {offset} is outside heap {} of {} bytes",
+                            placement.heap.raw(),
+                            heap_desc.size
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(Error::Metal(format!(
+                        "metal heap placement is attached to resource {resource} of kind {}",
+                        entry.resource.kind.kind_name()
+                    )));
+                }
             }
         }
         for ((frame, resource, _), data) in &self.contents {
@@ -970,6 +1138,7 @@ impl Capture {
                 md::ResourceKind::AccelerationStructure(_)
                     | md::ResourceKind::VisibleFunctionTable(_)
                     | md::ResourceKind::IntersectionFunctionTable(_)
+                    | md::ResourceKind::Heap(_)
             ) {
                 return Err(Error::Metal(format!(
                     "metal frame {frame} holds content for resource {} that carries no content",
@@ -1604,7 +1773,8 @@ impl Capture {
                                 }
                                 md::ResourceKind::AccelerationStructure(_)
                                 | md::ResourceKind::VisibleFunctionTable(_)
-                                | md::ResourceKind::IntersectionFunctionTable(_) => {}
+                                | md::ResourceKind::IntersectionFunctionTable(_)
+                                | md::ResourceKind::Tensor(_) => {}
                                 _ => {
                                     return Err(Error::Metal(format!(
                                         "metal argument table {} binds resource {} of kind {} in a buffer slot",
@@ -1854,9 +2024,86 @@ impl Capture {
                     }
                 }
             }
+            md::Command::BeginMachineLearning => {}
+            md::Command::SetMachineLearningPipelineState(Some(pipeline)) => {
+                if !self.machine_learning_pipelines.contains_key(pipeline) {
+                    return Err(Error::MissingObject {
+                        kind: "machine learning pipeline",
+                        id: pipeline.raw(),
+                    });
+                }
+            }
+            md::Command::SetMachineLearningArgumentTable(Some(table)) => {
+                if !self.argument_tables.contains_key(table) {
+                    return Err(Error::MissingObject {
+                        kind: "argument table",
+                        id: table.raw(),
+                    });
+                }
+            }
+            md::Command::DispatchNetwork { intermediates_heap } => {
+                let entry = self.require_resource(*intermediates_heap)?;
+                let md::ResourceKind::Heap(desc) = entry.resource.kind else {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} dispatches a machine learning network with resource {} which is not a heap",
+                        intermediates_heap.raw()
+                    )));
+                };
+                if desc.heap_type != 1 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} dispatches a machine learning network with heap {} of type {}, which is not a placement heap",
+                        intermediates_heap.raw(),
+                        desc.heap_type
+                    )));
+                }
+            }
+            md::Command::CopyTensor {
+                source,
+                source_origin,
+                source_dimensions,
+                destination,
+                destination_origin,
+                destination_dimensions,
+            } => {
+                let source_desc = self.require_tensor(*source)?;
+                let destination_desc = self.require_tensor(*destination)?;
+                if !source_desc.contains_slice(source_origin, source_dimensions) {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} tensor copy source slice exceeds tensor {}",
+                        source.raw()
+                    )));
+                }
+                if !destination_desc.contains_slice(destination_origin, destination_dimensions) {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} tensor copy destination slice exceeds tensor {}",
+                        destination.raw()
+                    )));
+                }
+                if source_desc.data_type != destination_desc.data_type {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} tensor copy data types {} and {} differ",
+                        source_desc.data_type, destination_desc.data_type
+                    )));
+                }
+                let source_elements = md::TensorDesc::slice_elements(source_dimensions)
+                    .ok_or_else(|| {
+                        Error::Metal("metal tensor copy source size overflows".to_owned())
+                    })?;
+                let destination_elements = md::TensorDesc::slice_elements(destination_dimensions)
+                    .ok_or_else(|| {
+                    Error::Metal("metal tensor copy destination size overflows".to_owned())
+                })?;
+                if source_elements != destination_elements {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} tensor copy source holds {source_elements} elements but destination holds {destination_elements}"
+                    )));
+                }
+            }
             md::Command::SetRenderPipelineState(None)
             | md::Command::SetComputePipelineState(None)
             | md::Command::SetComputeArgumentTable(None)
+            | md::Command::SetMachineLearningPipelineState(None)
+            | md::Command::SetMachineLearningArgumentTable(None)
             | md::Command::SetDepthBias { .. }
             | md::Command::SetDepthClipMode(_)
             | md::Command::SetStencilReferenceValue(_)
@@ -2199,6 +2446,86 @@ impl Capture {
                 resource.raw()
             )))
         }
+    }
+
+    fn require_tensor(&self, resource: ObjectId) -> Result<&md::TensorDesc, Error> {
+        let entry = self.require_resource(resource)?;
+        let md::ResourceKind::Tensor(desc) = &entry.resource.kind else {
+            return Err(Error::Metal(format!(
+                "metal resource {} is not a tensor",
+                resource.raw()
+            )));
+        };
+        Ok(desc)
+    }
+
+    fn validate_tensor_desc(&self, id: ObjectId, desc: &md::TensorDesc) -> Result<(), Error> {
+        if desc.dimensions.len() > md::MAX_TENSOR_RANK {
+            return Err(Error::Metal(format!(
+                "metal tensor {id} has rank {} exceeding {}",
+                desc.dimensions.len(),
+                md::MAX_TENSOR_RANK
+            )));
+        }
+        if md::tensor_data_type_size(desc.data_type).is_none() {
+            return Err(Error::Metal(format!(
+                "metal tensor {id} has unsupported data type {}",
+                desc.data_type
+            )));
+        }
+        if desc.usage == 0 || desc.usage & !md::TENSOR_USAGE_ALL != 0 {
+            return Err(Error::Metal(format!(
+                "metal tensor {id} has unsupported usage flags {:#x}",
+                desc.usage
+            )));
+        }
+        if desc.dimensions.contains(&0) {
+            return Err(Error::Metal(format!(
+                "metal tensor {id} has a zero dimension"
+            )));
+        }
+        let strides = desc.effective_strides().ok_or_else(|| {
+            Error::Metal(format!(
+                "metal tensor {id} has strides that do not match its rank"
+            ))
+        })?;
+        if !desc.dimensions.is_empty() {
+            if strides.first().copied() != Some(1) {
+                return Err(Error::Metal(format!(
+                    "metal tensor {id} innermost stride is not one"
+                )));
+            }
+            for index in 1..strides.len() {
+                let minimum = strides[index - 1]
+                    .checked_mul(desc.dimensions[index - 1])
+                    .ok_or_else(|| {
+                        Error::Metal(format!("metal tensor {id} stride calculation overflows"))
+                    })?;
+                if strides[index] < minimum {
+                    return Err(Error::Metal(format!(
+                        "metal tensor {id} stride {} is smaller than the packed extent {minimum}",
+                        strides[index]
+                    )));
+                }
+            }
+        }
+        let bytes = desc
+            .byte_len()
+            .ok_or_else(|| Error::Metal(format!("metal tensor {id} content size overflows")))?;
+        if let Some(backing) = desc.buffer {
+            let length = self.buffer_length(backing.buffer)?;
+            let end = backing.offset.checked_add(bytes).ok_or_else(|| {
+                Error::Metal(format!("metal tensor {id} backing range overflows"))
+            })?;
+            if end > length {
+                return Err(Error::Metal(format!(
+                    "metal tensor {id} backing range {}..{end} exceeds buffer {} of {length} bytes",
+                    backing.offset,
+                    backing.buffer.raw()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn require_texture(&self, resource: ObjectId) -> Result<&Resource, Error> {
@@ -2797,10 +3124,10 @@ impl Capture {
         }
         if matches!(
             entry.resource.kind,
-            md::ResourceKind::AccelerationStructure(_)
+            md::ResourceKind::AccelerationStructure(_) | md::ResourceKind::Heap(_)
         ) {
             return Err(Error::Metal(format!(
-                "Metal resource {} is an acceleration structure and has no content",
+                "Metal resource {} is an acceleration structure or heap and has no content",
                 resource.raw()
             )));
         }
@@ -2880,10 +3207,10 @@ impl Capture {
         }
         if matches!(
             entry.resource.kind,
-            md::ResourceKind::AccelerationStructure(_)
+            md::ResourceKind::AccelerationStructure(_) | md::ResourceKind::Heap(_)
         ) {
             return Err(Error::InvalidOverride(format!(
-                "resource {} is an acceleration structure and has no editable content",
+                "resource {} is an acceleration structure or heap and has no editable content",
                 resource.raw()
             )));
         }
@@ -3016,6 +3343,12 @@ pub fn summary(capture: &Capture) -> String {
     );
     let _ = writeln!(
         out,
+        "machineLearningPipelines {}\n",
+        capture.machine_learning_pipelines.len()
+    );
+    let _ = writeln!(out, "heapPlacements {}\n", capture.heap_placements.len());
+    let _ = writeln!(
+        out,
         "depthStencilStates {}\n",
         capture.depth_stencil_states.len()
     );
@@ -3081,6 +3414,12 @@ pub fn validate_text(capture: &Capture) -> String {
         "computePipelines {}\n",
         capture.compute_pipelines.len()
     );
+    let _ = writeln!(
+        out,
+        "machineLearningPipelines {}\n",
+        capture.machine_learning_pipelines.len()
+    );
+    let _ = writeln!(out, "heapPlacements {}\n", capture.heap_placements.len());
     let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
     let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());

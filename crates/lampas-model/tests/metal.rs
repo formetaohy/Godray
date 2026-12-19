@@ -1692,3 +1692,133 @@ fn metal_function_descriptors_and_static_linking_round_trip() {
         assert!(ids::KNOWN.contains(&record.chunk_id()));
     }
 }
+
+#[test]
+fn metal_tensor_heap_and_machine_learning_round_trip() {
+    let tensor = md::TensorDesc {
+        dimensions: vec![4, 2],
+        strides: Some(vec![1, 64]),
+        data_type: md::TENSOR_DATA_TYPE_FLOAT16,
+        usage: md::TENSOR_USAGE_COMPUTE | md::TENSOR_USAGE_MACHINE_LEARNING,
+        resource_options: 0,
+        buffer: Some(md::TensorBuffer {
+            buffer: id(1),
+            offset: 256,
+        }),
+    };
+    assert_eq!(tensor.byte_len(), Some(68 * 2));
+    assert!(tensor.contains_slice(&[1, 1], &[2, 1]));
+    assert!(!tensor.contains_slice(&[3, 1], &[2, 1]));
+    assert_eq!(md::TensorDesc::slice_elements(&[2, 3]), Some(6));
+    assert_eq!(md::TensorDesc::slice_elements(&[]), Some(1));
+    assert_eq!(
+        md::tensor_data_type_size(md::TENSOR_DATA_TYPE_BFLOAT16),
+        Some(2)
+    );
+    assert_eq!(md::tensor_data_type_size(999), None);
+    assert_eq!(
+        md::tensor_data_type_name(md::TENSOR_DATA_TYPE_FLOAT32),
+        "float32"
+    );
+
+    let records = vec![
+        md::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "weights".to_owned(),
+                kind: md::ResourceKind::Tensor(tensor),
+            },
+        },
+        md::Record::Resource {
+            id: id(3),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "intermediates".to_owned(),
+                kind: md::ResourceKind::Heap(md::HeapDesc {
+                    size: 4096,
+                    resource_options: 0,
+                    heap_type: 1,
+                    sparse_page_size: 102,
+                    max_compatible_placement_sparse_page_size: 103,
+                }),
+            },
+        },
+        md::Record::HeapPlacement {
+            resource: id(1),
+            heap: id(3),
+            offset: Some(512),
+        },
+        md::Record::HeapPlacement {
+            resource: id(2),
+            heap: id(3),
+            offset: None,
+        },
+        md::Record::MachineLearningPipeline {
+            id: id(4),
+            desc: md::MachineLearningPipelineDesc {
+                function: id(5),
+                input_dimensions: vec![md::TensorInputDimensions {
+                    buffer_index: 1,
+                    dimensions: vec![4, 2],
+                }],
+                bindings: vec![
+                    md::MachineLearningBinding {
+                        name: "input".to_owned(),
+                        index: 1,
+                        binding_type: md::BINDING_TYPE_TENSOR,
+                        access: 0,
+                        tensor_data_type: Some(md::TENSOR_DATA_TYPE_FLOAT16),
+                        dimensions: Some(vec![4, 2]),
+                    },
+                    md::MachineLearningBinding {
+                        name: "output".to_owned(),
+                        index: 2,
+                        binding_type: md::BINDING_TYPE_TENSOR,
+                        access: 2,
+                        tensor_data_type: Some(md::TENSOR_DATA_TYPE_FLOAT16),
+                        dimensions: None,
+                    },
+                ],
+                intermediates_heap_size: 2048,
+            },
+        },
+    ];
+    for record in records {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
+    let commands = vec![
+        md::Command::BeginMachineLearning,
+        md::Command::SetMachineLearningPipelineState(Some(id(4))),
+        md::Command::SetMachineLearningArgumentTable(Some(id(6))),
+        md::Command::DispatchNetwork {
+            intermediates_heap: id(3),
+        },
+        md::Command::EndEncoding,
+        md::Command::BeginCompute,
+        md::Command::CopyTensor {
+            source: id(2),
+            source_origin: vec![0, 0],
+            source_dimensions: vec![2, 1],
+            destination: id(2),
+            destination_origin: vec![2, 1],
+            destination_dimensions: vec![2, 1],
+        },
+        md::Command::EndEncoding,
+        md::Command::SetMachineLearningPipelineState(None),
+        md::Command::SetMachineLearningArgumentTable(None),
+    ];
+    for command in commands {
+        let mut writer = lampas_core::binary::Writer::new();
+        command.encode(&mut writer).unwrap();
+        let payload = writer.finish();
+        let mut reader = lampas_core::binary::Reader::new(&payload);
+        assert_eq!(md::Command::decode(&mut reader).unwrap(), command);
+        reader.finish().unwrap();
+    }
+}

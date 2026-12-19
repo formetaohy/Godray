@@ -69,7 +69,9 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     };
     for resource in capture.resources.values() {
         let (pixel, unreadable_format) = match &resource.resource.kind {
-            md::ResourceKind::Buffer(_) => (None, None),
+            md::ResourceKind::Buffer(_)
+            | md::ResourceKind::Heap(_)
+            | md::ResourceKind::Tensor(_) => (None, None),
             md::ResourceKind::Texture(texture) => pixel_info(texture),
             md::ResourceKind::IndirectCommandBuffer(_) => (None, None),
             md::ResourceKind::AccelerationStructure(_) => (None, None),
@@ -97,6 +99,8 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
                     md::ResourceKind::IntersectionFunctionTable(_) => {
                         "intersection-function-table".to_owned()
                     }
+                    md::ResourceKind::Tensor(_) => "tensor".to_owned(),
+                    md::ResourceKind::Heap(_) => "heap".to_owned(),
                 },
                 name: resource.resource.name.clone(),
                 pixel,
@@ -107,8 +111,83 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let Some(entry) = capture.frames.get(&frame) else {
         return result;
     };
+    let mut argument_states: BTreeMap<ObjectId, md::ArgumentTableState> = BTreeMap::new();
+    let mut machine_learning_pipeline = None;
+    let mut machine_learning_table = None;
     for (index, command) in entry.commands.iter().enumerate() {
-        let accesses = command_accesses(capture, frame, command);
+        let mut accesses = command_accesses(capture, frame, command);
+        match command {
+            md::Command::BeginMachineLearning => {
+                machine_learning_pipeline = None;
+                machine_learning_table = None;
+            }
+            md::Command::SetMachineLearningPipelineState(pipeline) => {
+                machine_learning_pipeline = *pipeline;
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                machine_learning_table = *table;
+            }
+            md::Command::SetArgumentTableState { table, state } => {
+                argument_states.insert(*table, state.clone());
+            }
+            md::Command::EndEncoding => {
+                machine_learning_pipeline = None;
+                machine_learning_table = None;
+            }
+            md::Command::DispatchNetwork { .. } => {
+                if let (Some(pipeline), Some(table)) =
+                    (machine_learning_pipeline, machine_learning_table)
+                    && let Some(state) = argument_states.get(&table)
+                {
+                    let bindings = capture
+                        .machine_learning_pipelines
+                        .get(&pipeline)
+                        .map(|pipeline| pipeline.bindings.as_slice())
+                        .unwrap_or_default();
+                    for (slot, binding) in &state.buffers {
+                        match binding {
+                            md::ArgumentBufferBinding::Cleared => {}
+                            md::ArgumentBufferBinding::Resource { resource } => {
+                                let tensor_binding = bindings.iter().find(|candidate| {
+                                    candidate.binding_type == md::BINDING_TYPE_TENSOR
+                                        && candidate.index == *slot
+                                });
+                                let access = match tensor_binding {
+                                    Some(binding) => match binding.access {
+                                        0 => Access::Read,
+                                        2 => Access::Write,
+                                        _ => Access::ReadWrite,
+                                    },
+                                    None => {
+                                        if matches!(
+                                            capture
+                                                .resources
+                                                .get(resource)
+                                                .map(|entry| &entry.resource.kind),
+                                            Some(md::ResourceKind::Tensor(_))
+                                        ) {
+                                            Access::ReadWrite
+                                        } else {
+                                            Access::Read
+                                        }
+                                    }
+                                };
+                                push_access(&mut accesses, *resource, access);
+                            }
+                            md::ArgumentBufferBinding::Address { buffer, .. } => {
+                                push_access(&mut accesses, *buffer, Access::Read);
+                            }
+                        }
+                    }
+                    for (_, texture) in &state.textures {
+                        if let Some(texture) = texture {
+                            push_access(&mut accesses, *texture, Access::Read);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         let mut event = Event::new(
             index as u32 + 1,
             event_kind(command),
@@ -195,9 +274,10 @@ fn event_kind(command: &md::Command) -> EventKind {
         | md::Command::DispatchThreads { .. }
         | md::Command::DispatchThreadgroupsIndirect { .. }
         | md::Command::DispatchThreadsIndirect { .. }
-        | md::Command::DispatchThreadsPerTile { .. } => EventKind::Dispatch,
+        | md::Command::DispatchThreadsPerTile { .. }
+        | md::Command::DispatchNetwork { .. } => EventKind::Dispatch,
         md::Command::ExecuteIndirect { .. } => EventKind::ExecuteIndirect,
-        md::Command::CopyBufferToBuffer { .. } => EventKind::Copy,
+        md::Command::CopyBufferToBuffer { .. } | md::Command::CopyTensor { .. } => EventKind::Copy,
         md::Command::FillBuffer { .. } => EventKind::Clear,
         md::Command::BeginRenderPass(_) => EventKind::RenderPass,
         md::Command::BuildAccelerationStructure { .. }
@@ -481,6 +561,17 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             push_access(&mut out, *source, Access::Read);
             push_access(&mut out, *destination, Access::Write);
         }
+        md::Command::CopyTensor {
+            source,
+            destination,
+            ..
+        } => {
+            push_access(&mut out, *source, Access::Read);
+            push_access(&mut out, *destination, Access::Write);
+        }
+        md::Command::DispatchNetwork { intermediates_heap } => {
+            push_access(&mut out, *intermediates_heap, Access::Read);
+        }
         md::Command::FillBuffer { buffer, .. } => push_access(&mut out, *buffer, Access::Write),
         md::Command::DrawPrimitivesIndirect {
             indirect_buffer, ..
@@ -674,6 +765,8 @@ struct MetalState {
     argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
     render_arguments: [Option<ObjectId>; 5],
     compute_argument: Option<ObjectId>,
+    machine_learning_pipeline: Option<ObjectId>,
+    machine_learning_argument: Option<ObjectId>,
 }
 
 impl MetalState {
@@ -778,6 +871,8 @@ fn metal_state(
         argument_states: BTreeMap::new(),
         render_arguments: [None; 5],
         compute_argument: None,
+        machine_learning_pipeline: None,
+        machine_learning_argument: None,
     };
     for command in commands.iter().take(event as usize) {
         match command {
@@ -826,11 +921,22 @@ fn metal_state(
             md::Command::BeginAccelerationStructure => {
                 state.render_pass_active = false;
             }
+            md::Command::BeginMachineLearning => {
+                state.render_pass_active = false;
+                state.machine_learning_pipeline = None;
+                state.machine_learning_argument = None;
+            }
             md::Command::EndEncoding => {
                 state.render_pass_active = false;
             }
             md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
             md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
+            md::Command::SetMachineLearningPipelineState(pipeline) => {
+                state.machine_learning_pipeline = *pipeline;
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                state.machine_learning_argument = *table;
+            }
             md::Command::SetDepthStencilState(value) => state.depth_stencil_state = *value,
             md::Command::SetRenderArgumentTable { stages, table } => {
                 for (bit, slot) in state.render_arguments.iter_mut().enumerate() {
@@ -915,6 +1021,7 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         event,
         crate::adapter::metal::command_description(command),
     );
+    let machine_learning = matches!(command, md::Command::DispatchNetwork { .. });
     let compute = matches!(
         command,
         md::Command::DispatchThreadgroups { .. }
@@ -925,13 +1032,28 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             | md::Command::ExecuteIndirect { .. }
     ) && state.compute_pipeline.is_some()
         && state.render_pipeline.is_none();
-    report.pipeline = if compute {
+    report.pipeline = if machine_learning {
+        state.machine_learning_pipeline
+    } else if compute {
         state.compute_pipeline
     } else {
         state.render_pipeline
     };
+    if machine_learning
+        && let Some(pipeline_id) = state.machine_learning_pipeline
+        && let Some(pipeline) = capture.machine_learning_pipelines.get(&pipeline_id)
+    {
+        report.pipeline_kind = Some("pipeline-machine-learning".to_owned());
+        report.pipeline_detail = Some(format!(
+            "function={} heap={} bindings={}",
+            function_label(capture, pipeline.function),
+            pipeline.intermediates_heap_size,
+            pipeline.bindings.len()
+        ));
+    }
     if let Some(pipeline_id) = state.render_pipeline
         && !compute
+        && !machine_learning
         && let Some(pipeline) = capture.render_pipelines.get(&pipeline_id)
     {
         report.pipeline_kind = Some("pipeline-render".to_owned());
@@ -2576,6 +2698,64 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
         pipelines.push(PipelineInfo {
             id: *id,
             kind: "compute".to_owned(),
+            fields,
+        });
+    }
+    for (id, pipeline) in &capture.machine_learning_pipelines {
+        let inputs = pipeline
+            .input_dimensions
+            .iter()
+            .map(|input| {
+                format!(
+                    "{}={}",
+                    input.buffer_index,
+                    super::model::format_extents(&input.dimensions)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let bindings = pipeline
+            .bindings
+            .iter()
+            .map(|binding| {
+                let mut text = format!(
+                    "{}:{}:{}",
+                    binding.index, binding.binding_type, binding.name
+                );
+                if let Some(data_type) = binding.tensor_data_type {
+                    text.push_str(&format!(":{}", md::tensor_data_type_name(data_type)));
+                }
+                if let Some(dimensions) = &binding.dimensions {
+                    text.push_str(&format!(":{}", super::model::format_extents(dimensions)));
+                }
+                match binding.access {
+                    0 => text.push_str(":read"),
+                    2 => text.push_str(":write"),
+                    _ => text.push_str(":readwrite"),
+                }
+                text
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut fields = vec![
+            (
+                "function".to_owned(),
+                function_label(capture, pipeline.function),
+            ),
+            (
+                "heapSize".to_owned(),
+                pipeline.intermediates_heap_size.to_string(),
+            ),
+        ];
+        if !inputs.is_empty() {
+            fields.push(("inputs".to_owned(), inputs));
+        }
+        if !bindings.is_empty() {
+            fields.push(("bindings".to_owned(), bindings));
+        }
+        pipelines.push(PipelineInfo {
+            id: *id,
+            kind: "machine-learning".to_owned(),
             fields,
         });
     }

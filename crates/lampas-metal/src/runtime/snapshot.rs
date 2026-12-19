@@ -4,12 +4,14 @@ use std::ptr::NonNull;
 
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
+use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::sel;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLOrigin, MTLRegion, MTLResource, MTLSize, MTLStorageMode, MTLTexture,
+    MTLOrigin, MTLRegion, MTLResource, MTLSize, MTLStorageMode, MTLTensor, MTLTensorExtents,
+    MTLTexture,
 };
 
 use super::hook;
@@ -54,9 +56,64 @@ struct TextureTask {
     samples: u32,
 }
 
+struct TensorTask {
+    id: ObjectId,
+    pointer: usize,
+    desc: md::TensorDesc,
+    len: u64,
+}
+
 enum Task {
     Buffer(BufferTask),
     Texture(TextureTask),
+    Tensor(TensorTask),
+}
+
+fn tensor_cpu_accessible(options: u64) -> bool {
+    (options >> 4) & 0xf == 0
+}
+
+fn tensor_extents(values: &[u64]) -> Result<Retained<MTLTensorExtents>, String> {
+    let values = values
+        .iter()
+        .map(|value| {
+            isize::try_from(*value).map_err(|_| format!("Metal tensor extent {value} overflows"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointer = if values.is_empty() {
+        std::ptr::null()
+    } else {
+        values.as_ptr()
+    };
+    unsafe {
+        MTLTensorExtents::initWithRank_values(MTLTensorExtents::alloc(), values.len(), pointer)
+    }
+    .ok_or_else(|| "Metal tensor extents could not be created".to_owned())
+}
+
+fn read_tensor_content(task: &TensorTask) -> Result<Vec<u8>, String> {
+    let tensor = unsafe { metadata::tensor(task.pointer as *mut AnyObject) };
+    let len = usize::try_from(task.len)
+        .map_err(|_| "Metal tensor snapshot length exceeds addressable memory".to_owned())?;
+    let mut data = vec![0u8; len];
+    let dimensions = tensor_extents(&task.desc.dimensions)?;
+    let origin = tensor_extents(&vec![0; task.desc.dimensions.len()])?;
+    let strides = task
+        .desc
+        .effective_strides()
+        .ok_or_else(|| format!("Metal tensor {} has invalid strides", task.id.raw()))?;
+    let strides = tensor_extents(&strides)?;
+    let pointer = NonNull::new(data.as_mut_ptr().cast::<c_void>())
+        .ok_or_else(|| "Metal tensor snapshot pointer is null".to_owned())?;
+    unsafe {
+        tensor.getBytes_strides_fromSliceOrigin_sliceDimensions(
+            pointer,
+            &strides,
+            &origin,
+            &dimensions,
+        );
+    }
+    Ok(data)
 }
 
 pub struct Snapshot {
@@ -174,10 +231,33 @@ fn build_tasks(resources: &[(ObjectId, md::ResourceKind, usize)]) -> (Vec<Task>,
                     samples,
                 }));
             }
+            md::ResourceKind::Tensor(desc) => {
+                if !tensor_cpu_accessible(desc.resource_options) {
+                    blockers.push(format!(
+                        "Metal tensor {} has private or memoryless storage and is not captured",
+                        id.raw()
+                    ));
+                    continue;
+                }
+                let Some(len) = desc.byte_len() else {
+                    blockers.push(format!("Metal tensor {} has no valid layout", id.raw()));
+                    continue;
+                };
+                if len == 0 {
+                    continue;
+                }
+                tasks.push(Task::Tensor(TensorTask {
+                    id,
+                    pointer,
+                    desc: desc.clone(),
+                    len,
+                }));
+            }
             md::ResourceKind::IndirectCommandBuffer(_) => {}
             md::ResourceKind::AccelerationStructure(_) => {}
             md::ResourceKind::VisibleFunctionTable(_) => {}
             md::ResourceKind::IntersectionFunctionTable(_) => {}
+            md::ResourceKind::Heap(_) => {}
         }
     }
     (tasks, blockers)
@@ -209,12 +289,13 @@ pub fn snapshot(
                     total = total.max(slice.staging_offset.saturating_add(read_len));
                 }
             }
+            Task::Tensor(_) => {}
         }
     }
     if total == 0
-        && !tasks
-            .iter()
-            .any(|task| matches!(task, Task::Texture(task) if task.cpu_read))
+        && !tasks.iter().any(|task| {
+            matches!(task, Task::Texture(task) if task.cpu_read) || matches!(task, Task::Tensor(_))
+        })
     {
         return Ok(Snapshot {
             contents: BTreeMap::new(),
@@ -313,6 +394,7 @@ pub fn snapshot(
                     }
                 }
             }
+            Task::Tensor(_) => {}
         }
     }
     encoder.endEncoding();
@@ -396,6 +478,10 @@ pub fn snapshot(
                         data.len()
                     ));
                 }
+                contents.insert(task.id, data);
+            }
+            Task::Tensor(task) => {
+                let data = read_tensor_content(task)?;
                 contents.insert(task.id, data);
             }
         }

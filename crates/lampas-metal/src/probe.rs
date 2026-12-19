@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+﻿use std::collections::BTreeSet;
 
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
@@ -400,7 +400,9 @@ pub(crate) fn resolve_target(
                 kind = EncoderKind::Compute;
                 compute_pipeline = None;
             }
-            md::Command::BeginBlit | md::Command::BeginAccelerationStructure => {
+            md::Command::BeginBlit
+            | md::Command::BeginAccelerationStructure
+            | md::Command::BeginMachineLearning => {
                 kind = EncoderKind::Other;
             }
             md::Command::EndEncoding => kind = EncoderKind::None,

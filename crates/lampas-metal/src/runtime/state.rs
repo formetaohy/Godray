@@ -41,6 +41,9 @@ pub enum ObjectKind {
     DepthStencilState,
     Sampler,
     ArgumentTable,
+    Tensor,
+    Heap,
+    MachineLearningPipeline,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,6 +79,7 @@ impl ArgumentTableRuntime {
 pub struct Mtl4EncoderBindings {
     pub render: [Option<ObjectId>; 5],
     pub compute: Option<ObjectId>,
+    pub machine_learning: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

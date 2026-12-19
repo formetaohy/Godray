@@ -12,6 +12,7 @@ use lampas_shader::message::{
     HEADER_BYTES as MESSAGE_HEADER_BYTES, RECORD_BYTES as MESSAGE_RECORD_BYTES,
 };
 use lampas_shader::trace::{RECORD_BYTES, TraceStage};
+use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{
@@ -19,17 +20,20 @@ use objc2_foundation::{
     NSURL,
 };
 use objc2_metal::{
-    MTL4AlphaToCoverageState, MTL4AlphaToOneState, MTL4BinaryFunction,
-    MTL4BinaryFunctionDescriptor, MTL4BinaryFunctionOptions, MTL4BlendState, MTL4Compiler,
-    MTL4CompilerDescriptor, MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor,
-    MTL4IndirectCommandBufferSupportState, MTL4LibraryFunctionDescriptor,
-    MTL4MeshRenderPipelineDescriptor, MTL4PipelineStageDynamicLinkingDescriptor,
-    MTL4RenderPipelineBinaryFunctionsDescriptor, MTL4RenderPipelineDescriptor,
-    MTL4RenderPipelineDynamicLinkingDescriptor, MTL4SpecializedFunctionDescriptor,
-    MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor, MTL4TileRenderPipelineDescriptor,
-    MTLAccelerationStructure, MTLAccelerationStructureBoundingBoxGeometryDescriptor,
-    MTLAccelerationStructureCommandEncoder, MTLAccelerationStructureDescriptor,
-    MTLAccelerationStructureGeometryDescriptor, MTLAccelerationStructureInstanceDescriptorType,
+    MTL4AlphaToCoverageState, MTL4AlphaToOneState, MTL4ArgumentTable, MTL4ArgumentTableDescriptor,
+    MTL4BinaryFunction, MTL4BinaryFunctionDescriptor, MTL4BinaryFunctionOptions, MTL4BlendState,
+    MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4Compiler,
+    MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
+    MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState, MTL4LibraryFunctionDescriptor,
+    MTL4MachineLearningCommandEncoder, MTL4MachineLearningPipelineDescriptor,
+    MTL4MachineLearningPipelineState, MTL4MeshRenderPipelineDescriptor,
+    MTL4PipelineStageDynamicLinkingDescriptor, MTL4RenderPipelineBinaryFunctionsDescriptor,
+    MTL4RenderPipelineDescriptor, MTL4RenderPipelineDynamicLinkingDescriptor,
+    MTL4SpecializedFunctionDescriptor, MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor,
+    MTL4TileRenderPipelineDescriptor, MTLAccelerationStructure,
+    MTLAccelerationStructureBoundingBoxGeometryDescriptor, MTLAccelerationStructureCommandEncoder,
+    MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
+    MTLAccelerationStructureInstanceDescriptorType,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor, MTLAccelerationStructureRefitOptions,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLAccelerationStructureUsage,
@@ -39,25 +43,27 @@ use objc2_metal::{
     MTLComputePipelineDescriptor, MTLComputePipelineState, MTLCounterErrorValue,
     MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint,
     MTLCounterSet, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLFunction,
-    MTLFunctionConstantValues, MTLFunctionDescriptor, MTLFunctionHandle, MTLFunctionOptions,
-    MTLFunctionStitchingAttributeAlwaysInline, MTLFunctionStitchingFunctionNode,
-    MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode, MTLIndexType,
-    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
-    MTLIndirectComputeCommand, MTLIndirectInstanceAccelerationStructureDescriptor,
-    MTLIndirectRenderCommand, MTLInstanceAccelerationStructureDescriptor,
-    MTLIntersectionFunctionDescriptor, MTLIntersectionFunctionSignature,
-    MTLIntersectionFunctionTable, MTLIntersectionFunctionTableDescriptor, MTLLanguageVersion,
-    MTLLibrary, MTLLibraryType, MTLLinkedFunctions, MTLLoadAction, MTLMatrixLayout,
-    MTLMeshRenderPipelineDescriptor, MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin,
-    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
-    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineState,
-    MTLRenderStages, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode,
-    MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation,
-    MTLStorageMode, MTLStoreAction, MTLTessellationControlPointIndexType,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLEvent,
+    MTLFunction, MTLFunctionConstantValues, MTLFunctionDescriptor, MTLFunctionHandle,
+    MTLFunctionOptions, MTLFunctionStitchingAttributeAlwaysInline,
+    MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
+    MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLIndexType, MTLIndirectCommandBuffer,
+    MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType, MTLIndirectComputeCommand,
+    MTLIndirectInstanceAccelerationStructureDescriptor, MTLIndirectRenderCommand,
+    MTLInstanceAccelerationStructureDescriptor, MTLIntersectionFunctionDescriptor,
+    MTLIntersectionFunctionSignature, MTLIntersectionFunctionTable,
+    MTLIntersectionFunctionTableDescriptor, MTLLanguageVersion, MTLLibrary, MTLLibraryType,
+    MTLLinkedFunctions, MTLLoadAction, MTLMatrixLayout, MTLMeshRenderPipelineDescriptor,
+    MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin, MTLPipelineOption, MTLPixelFormat,
+    MTLPrimitiveAccelerationStructureDescriptor, MTLPrimitiveTopologyClass, MTLPrimitiveType,
+    MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResourceID,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode, MTLSamplerState,
+    MTLScissorRect, MTLSharedEvent, MTLSize, MTLSparsePageSize, MTLStencilDescriptor,
+    MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTensor, MTLTensorDataType,
+    MTLTensorDescriptor, MTLTensorExtents, MTLTensorUsage, MTLTessellationControlPointIndexType,
     MTLTessellationFactorFormat, MTLTessellationFactorStepFunction, MTLTessellationPartitionMode,
     MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
     MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
@@ -77,6 +83,122 @@ const ALIGNMENT: u64 = 256;
 
 fn align_up(value: u64, alignment: u64) -> u64 {
     value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+fn resource_id_from_raw(raw: u64) -> MTLResourceID {
+    unsafe { std::mem::transmute::<u64, MTLResourceID>(raw) }
+}
+
+fn tensor_extents(values: &[u64]) -> Result<Retained<MTLTensorExtents>, file::Error> {
+    let values = values
+        .iter()
+        .map(|value| {
+            isize::try_from(*value)
+                .map_err(|_| metal(format!("Metal tensor extent {value} overflows")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointer = if values.is_empty() {
+        std::ptr::null()
+    } else {
+        values.as_ptr()
+    };
+    unsafe {
+        MTLTensorExtents::initWithRank_values(MTLTensorExtents::alloc(), values.len(), pointer)
+    }
+    .ok_or_else(|| metal("Metal tensor extents could not be created"))
+}
+
+fn tensor_cpu_accessible(options: u64) -> bool {
+    (options >> 4) & 0xf == 0
+}
+
+type TensorSliceExtents = (
+    Retained<MTLTensorExtents>,
+    Retained<MTLTensorExtents>,
+    Retained<MTLTensorExtents>,
+);
+
+fn tensor_slice_extents(
+    desc: &md::TensorDesc,
+    origin: &[u64],
+    dimensions: &[u64],
+) -> Result<TensorSliceExtents, file::Error> {
+    let origin_extents = tensor_extents(origin)?;
+    let dimensions_extents = tensor_extents(dimensions)?;
+    let strides = desc.effective_strides().ok_or_else(|| {
+        metal(format!(
+            "Metal tensor has invalid strides for dimensions {:?}",
+            desc.dimensions
+        ))
+    })?;
+    let strides_extents = tensor_extents(&strides)?;
+    Ok((origin_extents, dimensions_extents, strides_extents))
+}
+
+fn write_tensor_content(
+    tensor: &ProtocolObject<dyn MTLTensor>,
+    desc: &md::TensorDesc,
+    data: &[u8],
+) -> Result<(), String> {
+    let expected = desc
+        .byte_len()
+        .ok_or_else(|| "Metal tensor has no valid content size".to_owned())?;
+    if data.len() as u64 != expected {
+        return Err(format!(
+            "Metal tensor content holds {} bytes, expected {expected}",
+            data.len()
+        ));
+    }
+    if !tensor_cpu_accessible(desc.resource_options) {
+        return Err(
+            "Metal tensor uses non-shared storage and cannot be written from the CPU".to_owned(),
+        );
+    }
+    let origin = vec![0u64; desc.dimensions.len()];
+    let (origin, dimensions, strides) =
+        tensor_slice_extents(desc, &origin, &desc.dimensions).map_err(|error| error.to_string())?;
+    let pointer = NonNull::new(data.as_ptr() as *mut c_void)
+        .ok_or_else(|| "Metal tensor content pointer is null".to_owned())?;
+    unsafe {
+        tensor.replaceSliceOrigin_sliceDimensions_withBytes_strides(
+            &origin,
+            &dimensions,
+            pointer,
+            &strides,
+        );
+    }
+    Ok(())
+}
+
+fn read_tensor_content(
+    tensor: &ProtocolObject<dyn MTLTensor>,
+    desc: &md::TensorDesc,
+) -> Result<Vec<u8>, String> {
+    if !tensor_cpu_accessible(desc.resource_options) {
+        return Err(
+            "Metal tensor uses non-shared storage and cannot be read on the CPU".to_owned(),
+        );
+    }
+    let len = desc
+        .byte_len()
+        .ok_or_else(|| "Metal tensor has no valid content size".to_owned())?;
+    let len = usize::try_from(len)
+        .map_err(|_| "Metal tensor size exceeds addressable memory".to_owned())?;
+    let mut data = vec![0u8; len];
+    let origin = vec![0u64; desc.dimensions.len()];
+    let (origin, dimensions, strides) =
+        tensor_slice_extents(desc, &origin, &desc.dimensions).map_err(|error| error.to_string())?;
+    let pointer = NonNull::new(data.as_mut_ptr() as *mut c_void)
+        .ok_or_else(|| "Metal tensor readback pointer is null".to_owned())?;
+    unsafe {
+        tensor.getBytes_strides_fromSliceOrigin_sliceDimensions(
+            pointer,
+            &strides,
+            &origin,
+            &dimensions,
+        );
+    }
+    Ok(data)
 }
 
 fn apply_compile_options(
@@ -590,6 +712,13 @@ enum ReplayEncoder {
     Acceleration(Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>),
 }
 
+struct MlReplayEncoder {
+    _allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    command_buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    encoder: Retained<ProtocolObject<dyn MTL4MachineLearningCommandEncoder>>,
+    argument_tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+}
+
 impl ReplayEncoder {
     fn end(self) {
         match self {
@@ -977,6 +1106,7 @@ struct ReplayMtl4 {
     states: BTreeMap<ObjectId, md::ArgumentTableState>,
     render: [Option<ObjectId>; 5],
     compute: Option<ObjectId>,
+    machine_learning: Option<ObjectId>,
 }
 
 struct MeshMirrorState {
@@ -1115,9 +1245,14 @@ struct PatchedInstanceBuffer {
 struct Replay {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    mtl4_queue: RefCell<Option<Retained<ProtocolObject<dyn MTL4CommandQueue>>>>,
     frame: u32,
     enable_logging: bool,
     buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    heaps: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLHeap>>>,
+    tensors: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTensor>>>,
+    machine_learning_pipelines:
+        BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTL4MachineLearningPipelineState>>>,
     textures: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTexture>>>,
     indirect_buffers: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>>,
     acceleration_structures:
@@ -1162,9 +1297,13 @@ impl Replay {
         let mut replay = Self {
             device,
             queue,
+            mtl4_queue: RefCell::new(None),
             frame,
             enable_logging,
             buffers: BTreeMap::new(),
+            heaps: BTreeMap::new(),
+            tensors: BTreeMap::new(),
+            machine_learning_pipelines: BTreeMap::new(),
             textures: BTreeMap::new(),
             indirect_buffers: BTreeMap::new(),
             acceleration_structures: BTreeMap::new(),
@@ -1251,6 +1390,7 @@ impl Replay {
         }
         let needs_mtl4_compiler = !capture.binary_functions.is_empty()
             || !capture.pipeline_specializations.is_empty()
+            || !capture.machine_learning_pipelines.is_empty()
             || capture.pipeline_linking.values().any(|linking| {
                 matches!(
                     linking,
@@ -1301,16 +1441,58 @@ impl Replay {
             replay.mtl4_compiler = Some(compiler);
         }
         for (&id, resource) in &capture.resources {
+            let md::ResourceKind::Heap(desc) = &resource.resource.kind else {
+                continue;
+            };
+            let descriptor = MTLHeapDescriptor::new();
+            descriptor.setSize(index(desc.size, "heap size")?);
+            descriptor.setResourceOptions(MTLResourceOptions(
+                usize::try_from(desc.resource_options)
+                    .map_err(|_| metal("Metal heap resource options exceed usize"))?,
+            ));
+            descriptor.setType(MTLHeapType(desc.heap_type as isize));
+            descriptor.setSparsePageSize(MTLSparsePageSize(
+                isize::try_from(desc.sparse_page_size)
+                    .map_err(|_| metal("Metal heap sparse page size exceeds isize"))?,
+            ));
+            descriptor.setMaxCompatiblePlacementSparsePageSize(MTLSparsePageSize(
+                isize::try_from(desc.max_compatible_placement_sparse_page_size)
+                    .map_err(|_| metal("Metal heap placement sparse page size exceeds isize"))?,
+            ));
+            let heap = device
+                .newHeapWithDescriptor(&descriptor)
+                .ok_or_else(|| metal(format!("Metal could not recreate heap {}", id.raw())))?;
+            replay.heaps.insert(id, heap);
+        }
+        for (&id, resource) in &capture.resources {
             match &resource.resource.kind {
                 md::ResourceKind::Buffer(desc) => {
-                    let buffer = device
-                        .newBufferWithLength_options(
-                            (desc.length as usize).max(1),
-                            MTLResourceOptions(desc.options as usize),
-                        )
-                        .ok_or_else(|| {
-                            metal(format!("Metal could not recreate buffer {}", id.raw()))
+                    let length = index(desc.length, "buffer length")?.max(1);
+                    let options = MTLResourceOptions(desc.options as usize);
+                    let buffer = if let Some(placement) = capture.heap_placements.get(&id) {
+                        let heap = replay.heaps.get(&placement.heap).ok_or_else(|| {
+                            metal(format!(
+                                "Metal buffer {} placement references missing heap {}",
+                                id.raw(),
+                                placement.heap.raw()
+                            ))
                         })?;
+                        match placement.offset {
+                            Some(offset) => unsafe {
+                                heap.newBufferWithLength_options_offset(
+                                    length,
+                                    options,
+                                    index(offset, "buffer placement offset")?,
+                                )
+                            },
+                            None => heap.newBufferWithLength_options(length, options),
+                        }
+                    } else {
+                        device.newBufferWithLength_options(length, options)
+                    }
+                    .ok_or_else(|| {
+                        metal(format!("Metal could not recreate buffer {}", id.raw()))
+                    })?;
                     replay.buffers.insert(id, buffer);
                 }
                 md::ResourceKind::Texture(desc) => {
@@ -1327,12 +1509,29 @@ impl Replay {
                     }
                     descriptor.setResourceOptions(MTLResourceOptions(desc.options as usize));
                     descriptor.setUsage(MTLTextureUsage(desc.usage as usize));
-                    let texture =
-                        device
-                            .newTextureWithDescriptor(&descriptor)
-                            .ok_or_else(|| {
-                                metal(format!("Metal could not recreate texture {}", id.raw()))
-                            })?;
+                    let texture = if let Some(placement) = capture.heap_placements.get(&id) {
+                        let heap = replay.heaps.get(&placement.heap).ok_or_else(|| {
+                            metal(format!(
+                                "Metal texture {} placement references missing heap {}",
+                                id.raw(),
+                                placement.heap.raw()
+                            ))
+                        })?;
+                        match placement.offset {
+                            Some(offset) => unsafe {
+                                heap.newTextureWithDescriptor_offset(
+                                    &descriptor,
+                                    index(offset, "texture placement offset")?,
+                                )
+                            },
+                            None => heap.newTextureWithDescriptor(&descriptor),
+                        }
+                    } else {
+                        device.newTextureWithDescriptor(&descriptor)
+                    }
+                    .ok_or_else(|| {
+                        metal(format!("Metal could not recreate texture {}", id.raw()))
+                    })?;
                     replay.textures.insert(id, texture);
                 }
                 md::ResourceKind::IndirectCommandBuffer(desc) => {
@@ -1340,13 +1539,53 @@ impl Replay {
                     replay.indirect_buffers.insert(id, buffer);
                 }
                 md::ResourceKind::AccelerationStructure(desc) => {
-                    let structure = if desc.size > 0 {
-                        device.newAccelerationStructureWithSize(index(desc.size, "size")?)
-                    } else if let Some(model) = &desc.descriptor {
-                        let descriptor = replay.acceleration_descriptor(capture, model)?;
-                        device.newAccelerationStructureWithDescriptor(&descriptor)
+                    let model = if desc.size == 0 {
+                        match &desc.descriptor {
+                            Some(model) => Some(replay.acceleration_descriptor(capture, model)?),
+                            None => None,
+                        }
                     } else {
-                        device.newAccelerationStructureWithSize(1)
+                        None
+                    };
+                    let structure = if let Some(placement) = capture.heap_placements.get(&id) {
+                        let heap = replay.heaps.get(&placement.heap).ok_or_else(|| {
+                            metal(format!(
+                                "Metal acceleration structure {} placement references missing heap {}",
+                                id.raw(),
+                                placement.heap.raw()
+                            ))
+                        })?;
+                        let offset = match placement.offset {
+                            Some(offset) => Some(index(offset, "acceleration placement offset")?),
+                            None => None,
+                        };
+                        match (model.as_ref(), offset) {
+                            (Some(model), Some(offset)) => unsafe {
+                                heap.newAccelerationStructureWithDescriptor_offset(model, offset)
+                            },
+                            (Some(model), None) => {
+                                heap.newAccelerationStructureWithDescriptor(model)
+                            }
+                            (None, Some(offset)) => unsafe {
+                                heap.newAccelerationStructureWithSize_offset(
+                                    index(desc.size.max(1), "acceleration structure size")?,
+                                    offset,
+                                )
+                            },
+                            (None, None) => unsafe {
+                                heap.newAccelerationStructureWithSize(index(
+                                    desc.size.max(1),
+                                    "acceleration structure size",
+                                )?)
+                            },
+                        }
+                    } else if let Some(model) = model.as_ref() {
+                        device.newAccelerationStructureWithDescriptor(model)
+                    } else {
+                        device.newAccelerationStructureWithSize(index(
+                            desc.size.max(1),
+                            "acceleration structure size",
+                        )?)
                     }
                     .ok_or_else(|| {
                         metal(format!(
@@ -1357,8 +1596,81 @@ impl Replay {
                     replay.acceleration_structures.insert(id, structure);
                 }
                 md::ResourceKind::VisibleFunctionTable(_)
-                | md::ResourceKind::IntersectionFunctionTable(_) => {}
+                | md::ResourceKind::IntersectionFunctionTable(_)
+                | md::ResourceKind::Tensor(_)
+                | md::ResourceKind::Heap(_) => {}
             }
+        }
+        for (&id, resource) in &capture.resources {
+            let md::ResourceKind::Tensor(desc) = &resource.resource.kind else {
+                continue;
+            };
+            let descriptor = MTLTensorDescriptor::new();
+            let dimensions = tensor_extents(&desc.dimensions)?;
+            descriptor.setDimensions(&dimensions);
+            if let Some(strides) = &desc.strides {
+                let strides = tensor_extents(strides)?;
+                descriptor.setStrides(Some(&strides));
+            }
+            descriptor.setDataType(MTLTensorDataType(desc.data_type as isize));
+            descriptor.setUsage(MTLTensorUsage(
+                usize::try_from(desc.usage)
+                    .map_err(|_| metal("Metal tensor usage exceeds usize"))?,
+            ));
+            descriptor.setResourceOptions(MTLResourceOptions(
+                usize::try_from(desc.resource_options)
+                    .map_err(|_| metal("Metal tensor resource options exceed usize"))?,
+            ));
+            let created = if let Some(backing) = desc.buffer {
+                let buffer = replay.buffers.get(&backing.buffer).ok_or_else(|| {
+                    metal(format!(
+                        "Metal tensor {} references missing buffer {}",
+                        id.raw(),
+                        backing.buffer.raw()
+                    ))
+                })?;
+                unsafe {
+                    buffer.newTensorWithDescriptor_offset_error(
+                        &descriptor,
+                        index(backing.offset, "tensor buffer offset")?,
+                    )
+                }
+            } else {
+                device.newTensorWithDescriptor_error(&descriptor)
+            };
+            let tensor = created.map_err(|error| {
+                metal(format!(
+                    "Metal tensor {} could not be recreated: {}",
+                    id.raw(),
+                    ns_error(&error)
+                ))
+            })?;
+            replay.tensors.insert(id, tensor);
+        }
+        for (&id, desc) in &capture.machine_learning_pipelines {
+            let descriptor = MTL4MachineLearningPipelineDescriptor::new();
+            let function = replay.mtl4_function_descriptor(capture, desc.function)?;
+            descriptor.setMachineLearningFunctionDescriptor(Some(&function));
+            for input in &desc.input_dimensions {
+                let dimensions = tensor_extents(&input.dimensions)?;
+                unsafe {
+                    descriptor.setInputDimensions_atBufferIndex(
+                        Some(&dimensions),
+                        input.buffer_index as isize,
+                    );
+                }
+            }
+            let pipeline = replay
+                .mtl4_compiler()?
+                .newMachineLearningPipelineStateWithDescriptor_error(&descriptor)
+                .map_err(|error| {
+                    metal(format!(
+                        "Metal machine learning pipeline {} could not be recreated: {}",
+                        id.raw(),
+                        ns_error(&error)
+                    ))
+                })?;
+            replay.machine_learning_pipelines.insert(id, pipeline);
         }
         for (&id, pipeline) in &capture.render_pipelines {
             if capture.pipeline_specializations.contains_key(&id) {
@@ -4406,6 +4718,156 @@ impl Replay {
             .ok_or_else(|| metal(format!("Metal replay has no texture {}", id.raw())))
     }
 
+    fn heap(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLHeap>, file::Error> {
+        self.heaps
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no heap {}", id.raw())))
+    }
+
+    fn tensor(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLTensor>, file::Error> {
+        self.tensors
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| metal(format!("Metal replay has no tensor {}", id.raw())))
+    }
+
+    fn machine_learning_pipeline(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTL4MachineLearningPipelineState>, file::Error> {
+        self.machine_learning_pipelines
+            .get(&id)
+            .map(|value| &**value)
+            .ok_or_else(|| {
+                metal(format!(
+                    "Metal replay has no machine learning pipeline {}",
+                    id.raw()
+                ))
+            })
+    }
+
+    fn mtl4_queue(&self) -> Result<Retained<ProtocolObject<dyn MTL4CommandQueue>>, file::Error> {
+        let mut slot = self.mtl4_queue.borrow_mut();
+        if let Some(queue) = slot.as_ref() {
+            return Ok(queue.clone());
+        }
+        let queue = self
+            .device
+            .newMTL4CommandQueue()
+            .ok_or_else(|| metal("Metal replay could not create a Metal 4 command queue"))?;
+        *slot = Some(queue.clone());
+        Ok(queue)
+    }
+
+    fn build_machine_learning_argument_table(
+        &self,
+        capture: &file::Capture,
+        table: ObjectId,
+    ) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, file::Error> {
+        let desc = capture.argument_tables.get(&table).ok_or_else(|| {
+            metal(format!(
+                "Metal replay has no argument table {}",
+                table.raw()
+            ))
+        })?;
+        let descriptor = MTL4ArgumentTableDescriptor::new();
+        descriptor.setMaxBufferBindCount(desc.max_buffer_bind_count as usize);
+        descriptor.setMaxTextureBindCount(desc.max_texture_bind_count as usize);
+        descriptor.setMaxSamplerStateBindCount(desc.max_sampler_state_bind_count as usize);
+        descriptor.setInitializeBindings(desc.initialize_bindings);
+        descriptor.setSupportAttributeStrides(desc.support_attribute_strides);
+        let argument_table = self
+            .device
+            .newArgumentTableWithDescriptor_error(&descriptor)
+            .map_err(|error| {
+                metal(format!(
+                    "Metal argument table {} could not be recreated: {}",
+                    table.raw(),
+                    ns_error(&error)
+                ))
+            })?;
+        let state = self.argument_table_state(table).unwrap_or_default();
+        for (index, binding) in &state.buffers {
+            let index = *index as usize;
+            match binding {
+                md::ArgumentBufferBinding::Cleared => unsafe {
+                    argument_table.setResource_atBufferIndex(resource_id_from_raw(0), index);
+                },
+                md::ArgumentBufferBinding::Address {
+                    buffer,
+                    offset,
+                    attribute_stride,
+                } => {
+                    let buffer = self.buffer(*buffer)?;
+                    let address = buffer.gpuAddress().wrapping_add(*offset);
+                    match attribute_stride {
+                        Some(stride) => unsafe {
+                            argument_table.setAddress_attributeStride_atIndex(
+                                address,
+                                *stride as usize,
+                                index,
+                            );
+                        },
+                        None => unsafe {
+                            argument_table.setAddress_atIndex(address, index);
+                        },
+                    }
+                }
+                md::ArgumentBufferBinding::Resource { resource } => {
+                    let entry = capture.resource(*resource)?;
+                    let resource_id = match &entry.resource.kind {
+                        md::ResourceKind::Buffer(_) => {
+                            resource_id_from_raw(super::metadata::buffer_resource_id(raw_pointer(
+                                self.buffer(*resource)?,
+                            )))
+                        }
+                        md::ResourceKind::Tensor(_) => self.tensor(*resource)?.gpuResourceID(),
+                        md::ResourceKind::AccelerationStructure(_) => {
+                            self.acceleration_structure(*resource)?.gpuResourceID()
+                        }
+                        md::ResourceKind::VisibleFunctionTable(_) => {
+                            self.visible_table(*resource)?.gpuResourceID()
+                        }
+                        md::ResourceKind::IntersectionFunctionTable(_) => {
+                            self.intersection_table(*resource)?.gpuResourceID()
+                        }
+                        _ => {
+                            return Err(metal(format!(
+                                "Metal machine learning argument table {} cannot bind resource {} of kind {}",
+                                table.raw(),
+                                resource.raw(),
+                                entry.resource.kind.kind_name()
+                            )));
+                        }
+                    };
+                    unsafe {
+                        argument_table.setResource_atBufferIndex(resource_id, index);
+                    }
+                }
+            }
+        }
+        for (index, texture) in &state.textures {
+            let resource_id = match texture {
+                Some(id) => self.texture(*id)?.gpuResourceID(),
+                None => resource_id_from_raw(0),
+            };
+            unsafe {
+                argument_table.setTexture_atIndex(resource_id, *index as usize);
+            }
+        }
+        for (index, sampler) in &state.samplers {
+            let resource_id = match sampler {
+                Some(id) => self.sampler(*id)?.gpuResourceID(),
+                None => resource_id_from_raw(0),
+            };
+            unsafe {
+                argument_table.setSamplerState_atIndex(resource_id, *index as usize);
+            }
+        }
+        Ok(argument_table)
+    }
+
     fn sampler(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLSamplerState>, file::Error> {
         self.samplers
             .get(&id)
@@ -5029,6 +5491,7 @@ impl Replay {
             .blitCommandEncoder()
             .ok_or_else(|| metal("Metal replay could not create an upload blit encoder"))?;
         let mut staging_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
+        let mut tensor_writes: Vec<(ObjectId, md::TensorDesc, &[u8])> = Vec::new();
         let mut encoded = false;
         for (&id, resource) in &capture.resources {
             let Some(data) = capture.content(frame, id, ContentStage::Start) else {
@@ -5114,6 +5577,10 @@ impl Replay {
                 md::ResourceKind::AccelerationStructure(_) => {}
                 md::ResourceKind::VisibleFunctionTable(_) => {}
                 md::ResourceKind::IntersectionFunctionTable(_) => {}
+                md::ResourceKind::Tensor(desc) => {
+                    tensor_writes.push((id, desc.clone(), data));
+                }
+                md::ResourceKind::Heap(_) => {}
             }
         }
         encoder.endEncoding();
@@ -5129,6 +5596,10 @@ impl Replay {
             }
         }
         drop(staging_buffers);
+        for (id, desc, data) in tensor_writes {
+            let tensor = self.tensor(id)?;
+            write_tensor_content(tensor, &desc, data).map_err(metal)?;
+        }
         Ok(())
     }
 
@@ -6186,6 +6657,10 @@ impl Replay {
             }
             md::Command::SetComputeArgumentTable(table) => {
                 self.mtl4.borrow_mut().compute = *table;
+                return Ok(());
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                self.mtl4.borrow_mut().machine_learning = *table;
                 return Ok(());
             }
             _ => {}
@@ -7277,6 +7752,96 @@ impl Replay {
         Ok(())
     }
 
+    fn commit_mtl4_command_buffer(
+        &self,
+        queue: &ProtocolObject<dyn MTL4CommandQueue>,
+        command_buffer: &Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    ) -> Result<(), file::Error> {
+        let mut buffer = NonNull::from(&**command_buffer);
+        unsafe {
+            queue.commit_count(NonNull::from(&mut buffer), 1);
+        }
+        let event = self
+            .device
+            .newSharedEvent()
+            .ok_or_else(|| metal("Metal replay could not create a shared event"))?;
+        let event_ref: &ProtocolObject<dyn MTLEvent> = event.as_ref();
+        queue.signalEvent_value(event_ref, 1);
+        if !event.waitUntilSignaledValue_timeoutMS(1, 60_000) {
+            return Err(metal("Metal 4 replay queue completion timed out"));
+        }
+        Ok(())
+    }
+
+    fn encode_copy_tensor(
+        &self,
+        capture: &file::Capture,
+        command: &md::Command,
+    ) -> Result<(), file::Error> {
+        let md::Command::CopyTensor {
+            source,
+            source_origin,
+            source_dimensions,
+            destination,
+            destination_origin,
+            destination_dimensions,
+        } = command
+        else {
+            return Err(metal("Metal replay expected a tensor copy command"));
+        };
+        let source_desc = match &capture.resource(*source)?.resource.kind {
+            md::ResourceKind::Tensor(desc) => desc,
+            _ => {
+                return Err(metal(format!(
+                    "Metal replay tensor copy source {} is not a tensor",
+                    source.raw()
+                )));
+            }
+        };
+        let destination_desc = match &capture.resource(*destination)?.resource.kind {
+            md::ResourceKind::Tensor(desc) => desc,
+            _ => {
+                return Err(metal(format!(
+                    "Metal replay tensor copy destination {} is not a tensor",
+                    destination.raw()
+                )));
+            }
+        };
+        let source_origin_extents = tensor_extents(source_origin)?;
+        let source_dimension_extents = tensor_extents(source_dimensions)?;
+        let destination_origin_extents = tensor_extents(destination_origin)?;
+        let destination_dimension_extents = tensor_extents(destination_dimensions)?;
+        let _ = (source_desc, destination_desc);
+        let allocator = self
+            .device
+            .newCommandAllocator()
+            .ok_or_else(|| metal("Metal replay could not create a command allocator"))?;
+        let command_buffer = self
+            .device
+            .newCommandBuffer()
+            .ok_or_else(|| metal("Metal replay could not create a Metal 4 command buffer"))?;
+        command_buffer.beginCommandBufferWithAllocator(&allocator);
+        let encoder = command_buffer
+            .computeCommandEncoder()
+            .ok_or_else(|| metal("Metal replay could not create a Metal 4 compute encoder"))?;
+        let source_tensor = self.tensor(*source)?;
+        let destination_tensor = self.tensor(*destination)?;
+        unsafe {
+            encoder.copyFromTensor_sourceOrigin_sourceDimensions_toTensor_destinationOrigin_destinationDimensions(
+                source_tensor,
+                &source_origin_extents,
+                &source_dimension_extents,
+                destination_tensor,
+                &destination_origin_extents,
+                &destination_dimension_extents,
+            );
+        }
+        encoder.endEncoding();
+        command_buffer.endCommandBuffer();
+        let queue = self.mtl4_queue()?;
+        self.commit_mtl4_command_buffer(&queue, &command_buffer)
+    }
+
     fn finish_command_buffer(
         &self,
         command_buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -7309,6 +7874,7 @@ impl Replay {
             .blitCommandEncoder()
             .ok_or_else(|| metal("Metal replay could not create an edit blit encoder"))?;
         let mut staging_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
+        let mut tensor_edits: Vec<(ObjectId, md::TensorDesc, &[u8])> = Vec::new();
         let mut encoded = false;
         for &(id, data) in edits {
             let resource = capture.resource(id)?;
@@ -7423,6 +7989,23 @@ impl Replay {
                         id.raw()
                     )));
                 }
+                md::ResourceKind::Tensor(desc) => {
+                    let expected = layout::content_size(&resource.resource).map_err(metal)?;
+                    if data.len() as u64 != expected {
+                        return Err(metal(format!(
+                            "Metal event edit for resource {} has {} bytes, expected {expected}",
+                            id.raw(),
+                            data.len()
+                        )));
+                    }
+                    tensor_edits.push((id, desc.clone(), data));
+                }
+                md::ResourceKind::Heap(_) => {
+                    return Err(metal(format!(
+                        "Metal resource {} is a heap and has no editable content",
+                        id.raw()
+                    )));
+                }
             }
         }
         encoder.endEncoding();
@@ -7430,6 +8013,10 @@ impl Replay {
             self.finish_command_buffer(&command_buffer, "edit")?;
         }
         drop(staging_buffers);
+        for (id, desc, data) in tensor_edits {
+            let tensor = self.tensor(id)?;
+            write_tensor_content(tensor, &desc, data).map_err(metal)?;
+        }
         Ok(())
     }
 
@@ -7515,12 +8102,18 @@ impl Replay {
             .commandBuffer()
             .ok_or_else(|| metal("Metal replay could not create a command buffer"))?;
         let mut current: Option<ReplayEncoder> = None;
+        let mut ml: Option<MlReplayEncoder> = None;
         let mut context: Option<(EncoderKind, Vec<md::Command>, usize)> = None;
         let mut awaiting_resume = false;
         let mut dirty = false;
         for (index, command) in commands[..limit].iter().enumerate() {
             let event = index as u32 + 1;
             if let Some(edits) = edits_by_event.get(&event) {
+                if ml.is_some() {
+                    return Err(metal(
+                        "Metal replay cannot apply event content edits inside a machine learning encoder",
+                    ));
+                }
                 if let Some(encoder) = current.take() {
                     encoder.end();
                 }
@@ -7588,6 +8181,54 @@ impl Replay {
                         }
                     }
                 }
+            }
+            if ml.is_some() {
+                match command {
+                    md::Command::SetArgumentTableState { table, state } => {
+                        self.mtl4.borrow_mut().states.insert(*table, state.clone());
+                    }
+                    md::Command::SetMachineLearningPipelineState(Some(id)) => {
+                        let pipeline = self.machine_learning_pipeline(*id)?;
+                        ml.as_ref()
+                            .expect("machine learning encoder is active")
+                            .encoder
+                            .setPipelineState(pipeline);
+                    }
+                    md::Command::SetMachineLearningPipelineState(None) => {
+                        return Err(metal(
+                            "Metal replay cannot bind an uncaptured machine learning pipeline",
+                        ));
+                    }
+                    md::Command::SetMachineLearningArgumentTable(table) => {
+                        self.mtl4.borrow_mut().machine_learning = *table;
+                    }
+                    md::Command::DispatchNetwork { intermediates_heap } => {
+                        let table = self.mtl4.borrow().machine_learning.ok_or_else(|| {
+                            metal("Metal replay dispatch-network has no machine learning argument table bound")
+                        })?;
+                        let argument_table =
+                            self.build_machine_learning_argument_table(capture, table)?;
+                        let heap = self.heap(*intermediates_heap)?;
+                        let state = ml.as_mut().expect("machine learning encoder is active");
+                        state.encoder.setArgumentTable(&argument_table);
+                        state.encoder.dispatchNetworkWithIntermediatesHeap(heap);
+                        state.argument_tables.push(argument_table);
+                    }
+                    md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => {}
+                    md::Command::EndEncoding => {
+                        let state = ml.take().expect("machine learning encoder is active");
+                        state.encoder.endEncoding();
+                        state.command_buffer.endCommandBuffer();
+                        let queue = self.mtl4_queue()?;
+                        self.commit_mtl4_command_buffer(&queue, &state.command_buffer)?;
+                    }
+                    _ => {
+                        return Err(metal(
+                            "Metal replay encountered a command that does not match its machine learning encoder",
+                        ));
+                    }
+                }
+                continue;
             }
             if awaiting_resume
                 && !matches!(command, md::Command::BeginRenderPass(pass) if pass.resumes())
@@ -7703,6 +8344,38 @@ impl Replay {
                     dirty = true;
                     continue;
                 }
+                md::Command::BeginMachineLearning => {
+                    if current.is_some() || ml.is_some() {
+                        return Err(metal("Metal replay saw a nested encoder"));
+                    }
+                    if dirty {
+                        self.finish_command_buffer(&command_buffer, "replay")?;
+                        command_buffer = self.queue.commandBuffer().ok_or_else(|| {
+                            metal("Metal replay could not create a command buffer")
+                        })?;
+                        dirty = false;
+                    }
+                    let allocator = self.device.newCommandAllocator().ok_or_else(|| {
+                        metal("Metal replay could not create a command allocator")
+                    })?;
+                    let ml_command_buffer = self.device.newCommandBuffer().ok_or_else(|| {
+                        metal("Metal replay could not create a Metal 4 command buffer")
+                    })?;
+                    ml_command_buffer.beginCommandBufferWithAllocator(&allocator);
+                    let encoder = ml_command_buffer
+                        .machineLearningCommandEncoder()
+                        .ok_or_else(|| {
+                            metal("Metal replay could not create a machine learning encoder")
+                        })?;
+                    ml = Some(MlReplayEncoder {
+                        _allocator: allocator,
+                        command_buffer: ml_command_buffer,
+                        encoder,
+                        argument_tables: Vec::new(),
+                    });
+                    context = None;
+                    continue;
+                }
                 md::Command::EndEncoding => {
                     if matches!(
                         &context,
@@ -7737,6 +8410,38 @@ impl Replay {
                     continue;
                 }
                 _ => {}
+            }
+            if matches!(current, Some(ReplayEncoder::Compute(_)))
+                && matches!(command, md::Command::CopyTensor { .. })
+            {
+                let Some(ReplayEncoder::Compute(encoder)) = current.take() else {
+                    unreachable!("matched compute encoder");
+                };
+                encoder.endEncoding();
+                if dirty {
+                    self.finish_command_buffer(&command_buffer, "replay")?;
+                    command_buffer = self
+                        .queue
+                        .commandBuffer()
+                        .ok_or_else(|| metal("Metal replay could not create a command buffer"))?;
+                }
+                self.encode_copy_tensor(capture, command)?;
+                let encoder = command_buffer
+                    .computeCommandEncoder()
+                    .ok_or_else(|| metal("Metal replay could not resume a compute encoder"))?;
+                if let Some((_, history, _)) = context.as_ref() {
+                    for setup in history {
+                        self.apply_command(
+                            capture,
+                            &ReplayEncoder::Compute(encoder.clone()),
+                            setup,
+                            None,
+                        )?;
+                    }
+                }
+                current = Some(ReplayEncoder::Compute(encoder));
+                dirty = true;
+                continue;
             }
             if matches!(current, Some(ReplayEncoder::Compute(_)))
                 && is_acceleration_command(command)
@@ -7800,6 +8505,12 @@ impl Replay {
                 "Metal replay saw a suspended render pass without resuming it",
             ));
         }
+        if let Some(state) = ml.take() {
+            state.encoder.endEncoding();
+            state.command_buffer.endCommandBuffer();
+            let queue = self.mtl4_queue()?;
+            self.commit_mtl4_command_buffer(&queue, &state.command_buffer)?;
+        }
         if let Some(encoder) = current.take() {
             encoder.end();
         }
@@ -7826,6 +8537,13 @@ impl Replay {
                     .ok_or_else(|| format!("Metal replay has no texture {}", id.raw()))?;
                 read_texture_content(&self.device, &self.queue, texture, desc)
             }
+            md::ResourceKind::Tensor(desc) => {
+                let tensor = self
+                    .tensors
+                    .get(&id)
+                    .ok_or_else(|| format!("Metal replay has no tensor {}", id.raw()))?;
+                read_tensor_content(tensor, desc)
+            }
             md::ResourceKind::IndirectCommandBuffer(_) => Err(format!(
                 "Metal replay does not read indirect command buffer {} content",
                 id.raw()
@@ -7837,6 +8555,10 @@ impl Replay {
             md::ResourceKind::VisibleFunctionTable(_)
             | md::ResourceKind::IntersectionFunctionTable(_) => Err(format!(
                 "Metal replay does not read function table {} content",
+                id.raw()
+            )),
+            md::ResourceKind::Heap(_) => Err(format!(
+                "Metal replay does not read heap {} content",
                 id.raw()
             )),
         }

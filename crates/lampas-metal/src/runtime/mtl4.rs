@@ -14,9 +14,9 @@ use objc2::sel;
 use objc2_foundation::{NSError, NSRange, NSURL};
 use objc2_metal::{
     MTL4BinaryFunction, MTL4BufferRange, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions,
-    MTL4RenderEncoderOptions, MTLComputePipelineState, MTLDevice, MTLDynamicLibrary, MTLEvent,
-    MTLLibrary, MTLRenderPipelineState, MTLResourceID, MTLScissorRect, MTLSharedEvent, MTLSize,
-    MTLViewport,
+    MTL4MachineLearningPipelineState, MTL4RenderEncoderOptions, MTLComputePipelineState, MTLDevice,
+    MTLDynamicLibrary, MTLEvent, MTLLibrary, MTLRenderPipelineState, MTLResourceID, MTLScissorRect,
+    MTLSharedEvent, MTLSize, MTLTensorExtents, MTLViewport,
 };
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -233,6 +233,12 @@ fn install_command_buffer(command_buffer: *mut AnyObject) {
         "computeCommandEncoder",
         sel!(computeCommandEncoder),
         replacement_mtl4_compute_encoder as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        command_buffer,
+        "machineLearningCommandEncoder",
+        sel!(machineLearningCommandEncoder),
+        replacement_mtl4_machine_learning_encoder as *const () as usize,
     );
 }
 
@@ -575,6 +581,40 @@ unsafe extern "C-unwind" fn replacement_mtl4_compute_encoder(
     result
 }
 
+unsafe extern "C-unwind" fn replacement_mtl4_machine_learning_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+) -> *mut AnyObject {
+    let call = orig!(
+        "machineLearningCommandEncoder",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if capturer.pending.contains_key(&(this as usize)) {
+                hook::push_encoder_command(
+                    capturer,
+                    this as usize,
+                    md::Command::BeginMachineLearning,
+                );
+                capturer
+                    .encoder_owner
+                    .insert(result as usize, this as usize);
+                capturer
+                    .mtl4_bindings
+                    .insert(result as usize, Mtl4EncoderBindings::default());
+            } else {
+                capturer
+                    .note_blocker("Metal 4 command buffer was not created through a captured call");
+            }
+        });
+        install_mtl4_machine_learning_encoder(result);
+    }
+    result
+}
+
 unsafe extern "C-unwind" fn replacement_mtl4_end_encoding(this: *mut AnyObject, sel: Sel) {
     let call = orig!(
         "endEncoding",
@@ -650,7 +690,8 @@ unsafe extern "C-unwind" fn replacement_argument_buffer(
                     ObjectKind::Buffer
                     | ObjectKind::AccelerationStructure
                     | ObjectKind::VisibleFunctionTable
-                    | ObjectKind::IntersectionFunctionTable,
+                    | ObjectKind::IntersectionFunctionTable
+                    | ObjectKind::Tensor,
                 )) => md::ArgumentBufferBinding::Resource { resource },
                 Some((resource, kind)) => {
                     capturer.note_blocker(format!(
@@ -1002,6 +1043,18 @@ unsafe extern "C-unwind" fn replacement_compute_pipeline_binary_functions(
 fn install_compiler(compiler: *mut AnyObject) {
     let _ = hook::install_optional(
         compiler,
+        "newMachineLearningPipelineStateWithDescriptor:error:",
+        sel!(newMachineLearningPipelineStateWithDescriptor:error:),
+        replacement_compiler_machine_learning_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
+        "newMachineLearningPipelineStateWithDescriptor:completionHandler:",
+        sel!(newMachineLearningPipelineStateWithDescriptor:completionHandler:),
+        replacement_compiler_machine_learning_pipeline_async as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        compiler,
         "newLibraryWithDescriptor:error:",
         sel!(newLibraryWithDescriptor:error:),
         replacement_compiler_library as *const () as usize,
@@ -1110,6 +1163,107 @@ fn install_compiler(compiler: *mut AnyObject) {
     );
 }
 
+unsafe extern "C-unwind" fn replacement_compiler_machine_learning_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newMachineLearningPipelineStateWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::mtl4_machine_learning_pipeline_capture(capturer, result, descriptor) {
+                Ok(desc) => {
+                    metadata::register_machine_learning_pipeline(capturer, result, desc);
+                }
+                Err(message) => capturer.note_blocker(format!(
+                    "Metal 4 machine learning pipeline is not captured: {message}"
+                )),
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compiler_machine_learning_pipeline_async(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    completion: *mut c_void,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newMachineLearningPipelineStateWithDescriptor:completionHandler:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut c_void,
+        ) -> *mut AnyObject
+    );
+    let mut captured: Option<metadata::MachineLearningPipelineCapture> = None;
+    state::observe(|capturer| {
+        match metadata::mtl4_machine_learning_pipeline_descriptor_capture(capturer, descriptor) {
+            Ok(capture) => captured = Some(capture),
+            Err(message) => capturer.note_blocker(format!(
+                "Metal 4 machine learning pipeline is not captured: {message}"
+            )),
+        }
+    });
+    let Some(original) = (unsafe {
+        RcBlock::copy(
+            completion
+                as *mut DynBlock<
+                    dyn Fn(*mut ProtocolObject<dyn MTL4MachineLearningPipelineState>, *mut NSError),
+                >,
+        )
+    }) else {
+        return unsafe { call(this, sel, descriptor, completion) };
+    };
+    let wrapper: MachineLearningCompletion = RcBlock::new(
+        move |result: *mut ProtocolObject<dyn MTL4MachineLearningPipelineState>,
+              error: *mut NSError| {
+            if !result.is_null()
+                && let Some(capture) = captured.as_ref()
+            {
+                let pointer = result as *mut AnyObject;
+                state::observe(|capturer| {
+                    match metadata::mtl4_machine_learning_pipeline_state_capture(
+                        capture.clone(),
+                        pointer,
+                    ) {
+                        Ok(desc) => {
+                            metadata::register_machine_learning_pipeline(capturer, pointer, desc);
+                        }
+                        Err(message) => capturer.note_blocker(format!(
+                            "Metal 4 machine learning pipeline is not captured: {message}"
+                        )),
+                    }
+                });
+            }
+            original.call((result, error));
+        },
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            descriptor,
+            RcBlock::as_ptr(&wrapper) as *mut c_void,
+        )
+    }
+}
+
 unsafe extern "C-unwind" fn replacement_compiler_binary_function(
     this: *mut AnyObject,
     sel: Sel,
@@ -1152,6 +1306,8 @@ type RenderCompletion =
     RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLRenderPipelineState>, *mut NSError)>;
 type ComputeCompletion =
     RcBlock<dyn Fn(*mut ProtocolObject<dyn MTLComputePipelineState>, *mut NSError)>;
+type MachineLearningCompletion =
+    RcBlock<dyn Fn(*mut ProtocolObject<dyn MTL4MachineLearningPipelineState>, *mut NSError)>;
 
 unsafe extern "C-unwind" fn replacement_compiler_binary_function_async(
     this: *mut AnyObject,
@@ -2053,6 +2209,7 @@ fn flush_argument_tables(capturer: &mut Capturer, owner: usize, encoder: usize) 
         .into_iter()
         .flatten()
         .chain(bindings.compute)
+        .chain(bindings.machine_learning)
     {
         if seen.insert(table) {
             tables.push(table);
@@ -2849,6 +3006,34 @@ fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
     );
 }
 
+fn install_mtl4_machine_learning_encoder(encoder: *mut AnyObject) {
+    hook::install_debug_groups(encoder);
+    let _ = hook::install_optional(
+        encoder,
+        "endEncoding",
+        sel!(endEncoding),
+        replacement_mtl4_end_encoding as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setPipelineState:",
+        sel!(setPipelineState:),
+        replacement_mtl4_machine_learning_set_pipeline as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "setArgumentTable:",
+        sel!(setArgumentTable:),
+        replacement_mtl4_machine_learning_argument_table as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "dispatchNetworkWithIntermediatesHeap:",
+        sel!(dispatchNetworkWithIntermediatesHeap:),
+        replacement_mtl4_machine_learning_dispatch as *const () as usize,
+    );
+}
+
 fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
     hook::install_debug_groups(encoder);
     let _ = hook::install_optional(
@@ -2868,6 +3053,12 @@ fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
         "setArgumentTable:",
         sel!(setArgumentTable:),
         replacement_mtl4_compute_argument_table as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:",
+        sel!(copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:),
+        replacement_mtl4_copy_tensor as *const () as usize,
     );
     let _ = hook::install_optional(
         encoder,
@@ -3627,6 +3818,202 @@ unsafe extern "C-unwind" fn replacement_mtl4_compute_argument_table(
             capturer,
             owner,
             md::Command::SetComputeArgumentTable(table_id),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_machine_learning_argument_table(
+    this: *mut AnyObject,
+    sel: Sel,
+    table: *mut AnyObject,
+) {
+    let call = orig!(
+        "setArgumentTable:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, table) };
+    hook::with_encoder(this, |capturer, owner| {
+        let table_id = if table.is_null() {
+            None
+        } else {
+            hook::resource_option(
+                capturer,
+                table,
+                ObjectKind::ArgumentTable,
+                "machine learning argument table",
+            )
+        };
+        if let Some(bindings) = capturer.mtl4_bindings.get_mut(&(this as usize)) {
+            bindings.machine_learning = table_id;
+        }
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetMachineLearningArgumentTable(table_id),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_machine_learning_set_pipeline(
+    this: *mut AnyObject,
+    sel: Sel,
+    pipeline: *mut AnyObject,
+) {
+    let call = orig!(
+        "setPipelineState:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, pipeline) };
+    hook::with_encoder(this, |capturer, owner| {
+        let resource = hook::resource_option(
+            capturer,
+            pipeline,
+            ObjectKind::MachineLearningPipeline,
+            "machine learning pipeline state",
+        );
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetMachineLearningPipelineState(resource),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_machine_learning_dispatch(
+    this: *mut AnyObject,
+    sel: Sel,
+    heap: *mut AnyObject,
+) {
+    let call = orig!(
+        "dispatchNetworkWithIntermediatesHeap:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, heap) };
+    hook::with_encoder(this, |capturer, owner| {
+        if heap.is_null() {
+            capturer
+                .note_blocker("Metal 4 machine learning dispatch has a null intermediates heap");
+            return;
+        }
+        let Some(heap) = hook::resource_option(
+            capturer,
+            heap,
+            ObjectKind::Heap,
+            "machine learning intermediates heap",
+        ) else {
+            return;
+        };
+        flush_argument_tables(capturer, owner, this as usize);
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::DispatchNetwork {
+                intermediates_heap: heap,
+            },
+        );
+    });
+}
+
+fn tensor_extents(pointer: *mut AnyObject, label: &str) -> Option<Vec<u64>> {
+    if pointer.is_null() {
+        state::observe(|capturer| {
+            capturer.note_blocker(format!("Metal 4 {label} tensor extents are null"));
+        });
+        return None;
+    }
+    let extents = unsafe { &*(pointer as *const MTLTensorExtents) };
+    match metadata::tensor_extents_values(extents) {
+        Ok(values) => Some(values),
+        Err(message) => {
+            state::observe(|capturer| {
+                capturer.note_blocker(format!(
+                    "Metal 4 {label} tensor extents are invalid: {message}"
+                ));
+            });
+            None
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_copy_tensor(
+    this: *mut AnyObject,
+    sel: Sel,
+    source_tensor: *mut AnyObject,
+    source_origin: *mut AnyObject,
+    source_dimensions: *mut AnyObject,
+    destination_tensor: *mut AnyObject,
+    destination_origin: *mut AnyObject,
+    destination_dimensions: *mut AnyObject,
+) {
+    let call = orig!(
+        "copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source_tensor,
+            source_origin,
+            source_dimensions,
+            destination_tensor,
+            destination_origin,
+            destination_dimensions,
+        )
+    };
+    hook::with_encoder(this, |capturer, owner| {
+        let Some(source) = hook::resource_option(
+            capturer,
+            source_tensor,
+            ObjectKind::Tensor,
+            "tensor copy source",
+        ) else {
+            return;
+        };
+        let Some(destination) = hook::resource_option(
+            capturer,
+            destination_tensor,
+            ObjectKind::Tensor,
+            "tensor copy destination",
+        ) else {
+            return;
+        };
+        let (Some(source_origin), Some(source_dimensions)) = (
+            tensor_extents(source_origin, "tensor copy source origin"),
+            tensor_extents(source_dimensions, "tensor copy source dimensions"),
+        ) else {
+            return;
+        };
+        let (Some(destination_origin), Some(destination_dimensions)) = (
+            tensor_extents(destination_origin, "tensor copy destination origin"),
+            tensor_extents(destination_dimensions, "tensor copy destination dimensions"),
+        ) else {
+            return;
+        };
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::CopyTensor {
+                source,
+                source_origin,
+                source_dimensions,
+                destination,
+                destination_origin,
+                destination_dimensions,
+            },
         );
     });
 }

@@ -4,6 +4,7 @@ mod mtl4;
 mod replay;
 mod snapshot;
 mod state;
+mod tensor;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
