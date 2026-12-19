@@ -1232,7 +1232,7 @@ fn plan_work_graph_trace(
 ) -> Result<TracePlan, Error> {
     if matches!(input, md::DispatchGraphInput::MlirProgram(_)) {
         return Err(windows_error(format!(
-            "Direct3D 12 work graph {} does not support MLIR programs",
+            "Direct3D 12 MLIR programs are compiled by the driver and cannot be instrumented for {}",
             mode.word()
         )));
     }
@@ -3249,7 +3249,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("work graph shader trace does not support MLIR programs"),
+                .contains("MLIR programs are compiled by the driver and cannot be instrumented"),
             "{error}"
         );
         let capture = write_capture(

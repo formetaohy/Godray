@@ -2185,6 +2185,122 @@ fn state_object_graphics_state(capture: &Capture, state_object: ObjectId) -> boo
     flags & super::scope::STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE != 0
 }
 
+fn mlir_program_bindings(
+    capture: &Capture,
+    program_identifier: &md::ProgramIdentifier,
+    flags: u32,
+    bindings: &[md::MlirProgramBinding],
+    state: &D3d12State,
+    report: &mut crate::DrawReport,
+) {
+    let resolved = program_identifier_state(capture, program_identifier, state.state_object).ok();
+    if report.state_object.is_none() {
+        report.state_object = resolved.as_ref().map(|(object, _)| *object);
+    }
+    if report.pipeline_kind.is_none() {
+        report.pipeline_kind = Some("mlir-program".to_owned());
+        report.pipeline_detail = Some(format!(
+            "program={} flags={flags:#x} bindings={}",
+            resolved
+                .as_ref()
+                .filter(|(_, name)| !name.is_empty())
+                .map_or("-", |(_, name)| name.as_str()),
+            bindings.len()
+        ));
+    }
+    for binding in bindings {
+        let mut detail = String::new();
+        let (kind, resource, offset, size) = match &binding.value {
+            md::MlirProgramBindingValue::GpuVirtualAddress(range) => {
+                detail.push_str("mlir=gpuVirtualAddress");
+                (
+                    "uav",
+                    Some(range.address.resource),
+                    range.address.offset,
+                    Some(range.size),
+                )
+            }
+            md::MlirProgramBindingValue::GpuDescriptor(reference) => {
+                detail.push_str(&format!(
+                    "mlir=gpuDescriptor descriptor={}:{}",
+                    reference.heap.raw(),
+                    reference.index
+                ));
+                match state.descriptor(*reference) {
+                    Some(md::Descriptor::ConstantBufferView {
+                        buffer,
+                        offset,
+                        size,
+                    }) => ("cbuffer", *buffer, *offset, Some(u64::from(*size))),
+                    Some(md::Descriptor::ShaderResourceView { resource, desc }) => {
+                        detail.push_str(&format!(
+                            " format={}",
+                            desc.as_ref().map_or_else(
+                                || "-".to_owned(),
+                                |desc| names::dxgi_format(desc.format)
+                            )
+                        ));
+                        ("srv", *resource, 0, None)
+                    }
+                    Some(md::Descriptor::UnorderedAccessView {
+                        resource,
+                        counter_resource,
+                        desc,
+                    }) => {
+                        detail.push_str(&format!(
+                            " format={} counter={}",
+                            desc.as_ref().map_or_else(
+                                || "-".to_owned(),
+                                |desc| names::dxgi_format(desc.format)
+                            ),
+                            counter_resource.map_or_else(
+                                || "-".to_owned(),
+                                |resource| resource.raw().to_string()
+                            )
+                        ));
+                        ("uav", *resource, 0, None)
+                    }
+                    Some(md::Descriptor::Sampler(desc)) => {
+                        detail.push_str(&format!(
+                            " filter={:#x} address={}/{}/{}",
+                            desc.filter, desc.address_u, desc.address_v, desc.address_w
+                        ));
+                        ("sampler", None, 0, None)
+                    }
+                    Some(md::Descriptor::RenderTargetView { resource, .. }) => {
+                        ("rtv", *resource, 0, None)
+                    }
+                    Some(md::Descriptor::DepthStencilView { resource, .. }) => {
+                        ("dsv", *resource, 0, None)
+                    }
+                    Some(md::Descriptor::SamplerFeedbackUnorderedAccessView {
+                        resource, ..
+                    }) => ("uav", *resource, 0, None),
+                    None => ("descriptor", None, 0, None),
+                }
+            }
+            md::MlirProgramBindingValue::Cpu(data) => {
+                detail.push_str(&format!("mlir=cpu bytes={}", data.len()));
+                ("cpu", None, 0, Some(data.len() as u64))
+            }
+        };
+        if binding.flags != 0 {
+            detail.push_str(&format!(" flags={:#x}", binding.flags));
+        }
+        report.bindings.push(BindingReport {
+            stage: "compute",
+            kind,
+            set: 0,
+            binding: binding.bind_point_index,
+            name: format!("bindPoint{}", binding.bind_point_index),
+            resource,
+            offset,
+            size,
+            detail: Some(detail),
+        });
+    }
+}
+
 fn state_object_program_bindings(
     capture: &Capture,
     frame: u32,
@@ -2898,6 +3014,23 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         }
     }
     report.state_object = state.state_object;
+    if let Some(md::SetProgram::MlirProgram {
+        program_identifier,
+        flags,
+    }) = &state.program
+        && let md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::MlirProgram(bindings),
+        } = command
+    {
+        mlir_program_bindings(
+            capture,
+            program_identifier,
+            *flags,
+            bindings,
+            &state,
+            &mut report,
+        );
+    }
     let mut program_stages = Vec::new();
     if state.pipeline.is_none()
         && let Some(graphics) = resolve_generic_program(capture, &state)?
@@ -3085,6 +3218,9 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
                 md::SetProgram::GenericPipeline { program_identifier }
                 | md::SetProgram::RaytracingPipeline { program_identifier }
                 | md::SetProgram::WorkGraph {
+                    program_identifier, ..
+                }
+                | md::SetProgram::MlirProgram {
                     program_identifier, ..
                 },
             ) => program_identifier_state(capture, program_identifier, None)

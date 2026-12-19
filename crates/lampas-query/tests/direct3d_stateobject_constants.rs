@@ -940,6 +940,126 @@ fn draws_work_graph_node_bindings_and_local_root_records() {
 }
 
 #[test]
+fn draws_mlir_program_bindings() {
+    let scratch = Scratch::new("mlir-draw");
+    let mut identifier = [0u8; 32];
+    for (chunk, word) in identifier
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip([0x44u64; 4])
+    {
+        *chunk = word.to_le_bytes();
+    }
+    let subobjects = vec![md::StateSubobject::MlirProgram {
+        program_name: "Graph".to_owned(),
+        bytecode: vec![1, 2, 3],
+    }];
+    let commands = vec![
+        md::Command::SetStateObject {
+            state_object: Some(id(6)),
+        },
+        md::Command::SetProgram {
+            program: md::SetProgram::MlirProgram {
+                program_identifier: md::ProgramIdentifier {
+                    opaque_data: [0x44; 4],
+                },
+                flags: 2,
+            },
+        },
+        md::Command::DispatchGraph {
+            input: md::DispatchGraphInput::MlirProgram(vec![
+                md::MlirProgramBinding {
+                    bind_point_index: 0,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::GpuVirtualAddress(md::BufferRange {
+                        address: md::BufferAddress {
+                            resource: id(5),
+                            offset: 8,
+                        },
+                        size: 32,
+                    }),
+                },
+                md::MlirProgramBinding {
+                    bind_point_index: 1,
+                    flags: 1,
+                    value: md::MlirProgramBindingValue::GpuDescriptor(md::DescriptorRef {
+                        heap: id(9),
+                        index: 0,
+                    }),
+                },
+                md::MlirProgramBinding {
+                    bind_point_index: 2,
+                    flags: 0,
+                    value: md::MlirProgramBindingValue::Cpu(vec![1, 2, 3, 4]),
+                },
+            ]),
+        },
+    ];
+    let mut records = work_graph_records(subobjects, commands, identifier, None);
+    records.insert(4, resource_buffer(id(5), 256));
+    records.insert(
+        5,
+        md::Record::DescriptorHeap {
+            id: id(9),
+            heap: md::DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 4,
+                flags: 0,
+                node_mask: 0,
+                gpu_start: 0,
+                increment: 0,
+            },
+        },
+    );
+    records.insert(
+        6,
+        md::Record::Descriptor {
+            frame: 1,
+            heap: id(9),
+            index: 0,
+            descriptor: md::Descriptor::ConstantBufferView {
+                buffer: Some(id(5)),
+                offset: 16,
+                size: 64,
+            },
+        },
+    );
+    let path = scratch.dir.join("mlir-draw.lcap");
+    write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let draw = lampas_query::adapter::direct3d::draw_text(&capture, 1, 3).unwrap();
+    assert!(
+        draw.contains("mlir-program program=Graph flags=0x2 bindings=3"),
+        "{draw}"
+    );
+    assert!(
+        draw.contains(
+            "binding stage=compute kind=uav set=0 binding=0 resource=5 offset=8 size=32 name=bindPoint0 mlir=gpuVirtualAddress"
+        ),
+        "{draw}"
+    );
+    assert!(
+        draw.contains(
+            "binding stage=compute kind=cbuffer set=0 binding=1 resource=5 offset=16 size=64 name=bindPoint1 mlir=gpuDescriptor descriptor=9:0 flags=0x1"
+        ),
+        "{draw}"
+    );
+    assert!(
+        draw.contains(
+            "binding stage=compute kind=cpu set=0 binding=2 resource=- offset=0 size=4 name=bindPoint2 mlir=cpu bytes=4"
+        ),
+        "{draw}"
+    );
+    let error = lampas_query::adapter::direct3d::constants_text(&capture, 1, 3, None, &[])
+        .expect_err("MLIR program constants are unavailable");
+    assert!(
+        error.to_string().contains("compiled by the driver"),
+        "{error}"
+    );
+}
+
+#[test]
 fn draws_raytracing_state_object_local_root_signature() {
     let scratch = Scratch::new("ray-draw");
     let (mut records, _) = sample_records();

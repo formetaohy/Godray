@@ -764,6 +764,7 @@ enum CopyKind {
         mip_level: u32,
         array_layer: u32,
         extent: [u32; 3],
+        row_length: u32,
         transitions: Vec<(SubresourceRange, vk::ImageLayout)>,
     },
     Extraction {
@@ -956,18 +957,13 @@ impl<'s, 'a> Planner<'s, 'a> {
             );
             return Ok(());
         }
-        let layout = format
-            .aspect_layout(layer.aspect)
-            .ok_or(Error::MissingContent(id))?;
-        let geometry = layout.geometry(extent, layer.mip_level);
-        if geometry.bytes() != size || geometry.row_bytes != layer.row_pitch {
-            return Err(Error::ContentGeometry {
-                id,
-                mip_level: layer.mip_level,
-                array_layer: layer.array_layer,
-                aspect: layer.aspect.name(),
-            });
-        }
+        let layer_geometry = crate::content::layer_geometry(id, format, extent, layer)?;
+        let geometry = layer_geometry.geometry;
+        let padding = layer_padding_skips(layer_geometry);
+        let skips = match padding.is_empty() {
+            true => skips,
+            false => combine_skips(&skips, padding),
+        };
         let image = self.scene.image(id)?;
         let range = SubresourceRange {
             aspect: lampas_model::vulkan::layout::aspect_flag(layer.aspect),
@@ -997,6 +993,7 @@ impl<'s, 'a> Planner<'s, 'a> {
                     mip_level: layer.mip_level,
                     array_layer: layer.array_layer,
                     extent: geometry.copy_extent,
+                    row_length: layer_geometry.row_length,
                     transitions: merged,
                 },
                 size,
@@ -1271,6 +1268,7 @@ fn record_item(
             mip_level,
             array_layer,
             extent,
+            row_length,
             transitions,
         } => {
             let command = lease.command();
@@ -1288,7 +1286,7 @@ fn record_item(
             }
             let copy = vk::BufferImageCopy::default()
                 .buffer_offset(destination)
-                .buffer_row_length(0)
+                .buffer_row_length(*row_length)
                 .buffer_image_height(0)
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
@@ -1696,6 +1694,31 @@ fn combine_skips(base: &[SkipSpan], extra: Vec<SkipSpan>) -> Vec<SkipSpan> {
         }
     }
     merged
+}
+
+fn layer_padding_skips(geometry: crate::content::LayerGeometry) -> Vec<SkipSpan> {
+    let width = geometry
+        .row_pitch
+        .saturating_sub(geometry.geometry.row_bytes);
+    if width == 0 {
+        return Vec::new();
+    }
+    let rows = u64::from(geometry.geometry.rows);
+    let slices = u64::from(geometry.geometry.slices);
+    let pitch = u64::from(geometry.row_pitch);
+    let row_bytes = u64::from(geometry.geometry.row_bytes);
+    let width = u64::from(width);
+    let mut spans = Vec::with_capacity((rows * slices) as usize);
+    for slice in 0..slices {
+        for row in 0..rows {
+            spans.push(SkipSpan {
+                offset: (slice * rows + row) * pitch + row_bytes,
+                width,
+                kind: Skip::Nondeterministic,
+            });
+        }
+    }
+    spans
 }
 
 fn unproven_gaps(coverage: &Coverage, size: u64) -> Vec<SkipSpan> {

@@ -1174,7 +1174,7 @@ enum PreparedEditKind {
 
 struct PreparedEditLayer {
     meta: lampas_model::vulkan::ContentLayer,
-    geometry: lampas_image::SubresourceGeometry,
+    geometry: crate::content::LayerGeometry,
     staging_offset: u64,
 }
 

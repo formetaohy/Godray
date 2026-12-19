@@ -151,23 +151,7 @@ impl EmulatedImage {
                     layer.aspect.name()
                 )));
             }
-            let source_layout =
-                self.source
-                    .aspect_layout(layer.aspect)
-                    .ok_or(Error::UnreadableFormat {
-                        id: image,
-                        format: self.source.name(),
-                    })?;
-            let geometry = source_layout.geometry(*extent, layer.mip_level);
-            if geometry.bytes() != layer.data.len() as u64 || geometry.row_bytes != layer.row_pitch
-            {
-                return Err(Error::ContentGeometry {
-                    id: image,
-                    mip_level: layer.mip_level,
-                    array_layer: layer.array_layer,
-                    aspect: layer.aspect.name(),
-                });
-            }
+            crate::content::layer_geometry(image, self.source, *extent, layer)?;
             let mip = self.source.level_extent(*extent, layer.mip_level);
             let view =
                 ImageView::new(self.source, layer.aspect, mip, layer.row_pitch, &layer.data)?;
@@ -364,26 +348,37 @@ fn native_format_usable(
 ) -> bool {
     let realm = federation.realm(realm_index);
     let capabilities = realm.format_capabilities;
-    if !family_supported(capabilities, source) {
-        return false;
-    }
     if is_astc_ldr(source) && views.iter().any(|view| view.astc_decode.is_some()) {
         return false;
     }
     let Ok(required) = required_format_features(image.usage) else {
         return false;
     };
-    let properties = unsafe {
-        federation.instance().get_physical_device_format_properties(
-            realm.physical,
-            vk::Format::from_raw(source.vulkan_code() as i32),
-        )
+    let usable = |format: PixelFormat| -> bool {
+        if !family_supported(capabilities, format) {
+            return false;
+        }
+        let properties = unsafe {
+            federation.instance().get_physical_device_format_properties(
+                realm.physical,
+                vk::Format::from_raw(format.vulkan_code() as i32),
+            )
+        };
+        let features = match vk::ImageTiling::from_raw(image.tiling as i32) {
+            vk::ImageTiling::LINEAR => properties.linear_tiling_features,
+            _ => properties.optimal_tiling_features,
+        };
+        features.contains(required)
     };
-    let features = match vk::ImageTiling::from_raw(image.tiling as i32) {
-        vk::ImageTiling::LINEAR => properties.linear_tiling_features,
-        _ => properties.optimal_tiling_features,
-    };
-    features.contains(required)
+    if !usable(source) {
+        return false;
+    }
+    let mut required_views = views.iter().filter_map(|view| view.format);
+    required_views.all(|raw| PixelFormat::from_vulkan_raw(raw).is_some_and(&usable))
+        && image
+            .view_formats
+            .iter()
+            .all(|raw| PixelFormat::from_vulkan_raw(*raw).is_some_and(&usable))
 }
 
 fn required_format_features(usage: u32) -> Result<vk::FormatFeatureFlags, Error> {
@@ -693,6 +688,57 @@ mod tests {
                 .as_raw(),
             vk::Format::R8G8B8A8_UNORM.as_raw()
         );
+    }
+
+    #[test]
+    fn padded_compressed_content_converts_with_block_row_stride() {
+        let format = PixelFormat::BC1RgbaUnormBlock;
+        let image = image(format);
+        let chosen = plan_emulation(ObjectId::from_raw(4), &image, format, &[]).unwrap();
+        assert_eq!(chosen.kind, EmulationKind::Color8);
+        let red = [0x00u8, 0xf8, 0x00, 0x00, 0, 0, 0, 0];
+        let mut data = vec![0u8; 24 * 2];
+        for row in 0..2 {
+            for column in 0..2 {
+                let offset = row * 24 + column * 8;
+                data[offset..offset + 8].copy_from_slice(&red);
+            }
+        }
+        let snapshot = ContentSnapshot {
+            stage: lampas_model::vulkan::ContentStage::Start,
+            layouts: Vec::new(),
+            content: Content::Image {
+                image: ObjectId::from_raw(4),
+                format,
+                extent: [8, 8, 1],
+                source_samples: 1,
+                samples: lampas_model::vulkan::ContentSamples::Single,
+                layers: vec![ContentLayer {
+                    mip_level: 0,
+                    array_layer: 0,
+                    sample: 0,
+                    aspect: ImageAspect::Color,
+                    row_pitch: 24,
+                    data,
+                }],
+            },
+            completeness: lampas_model::vulkan::Completeness::complete(),
+        };
+        let converted = chosen
+            .convert_content(ObjectId::from_raw(4), &snapshot)
+            .unwrap();
+        let Content::Image {
+            format: target,
+            layers,
+            ..
+        } = converted.content
+        else {
+            panic!("converted content is not an image");
+        };
+        assert_eq!(target, RGBA8_UNORM);
+        assert_eq!(layers[0].row_pitch, 32);
+        assert_eq!(layers[0].data.len(), 8 * 8 * 4);
+        assert_eq!(&layers[0].data[..4], &[255, 0, 0, 255]);
     }
 
     #[test]

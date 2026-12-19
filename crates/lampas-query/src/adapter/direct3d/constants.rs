@@ -364,7 +364,7 @@ pub fn constants_text(
             }
             Some(md::SetProgram::MlirProgram { .. }) => {
                 return Err(Error::UnsupportedQuery(
-                    "Direct3D 12 MLIR program constants are not decoded yet".to_owned(),
+                    "Direct3D 12 MLIR program bytecode is compiled by the driver and carries no shader reflection or constants layout".to_owned(),
                 ));
             }
             _ => {}

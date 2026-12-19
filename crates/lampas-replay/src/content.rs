@@ -30,6 +30,7 @@ enum Job {
         data_size: u64,
         offset: [u32; 3],
         extent: [u32; 3],
+        row_length: u32,
     },
     Memory {
         memory: ObjectId,
@@ -604,15 +605,17 @@ fn push_image_layer(
     layer_index: usize,
     layer: &ContentLayer,
 ) -> Result<usize, Error> {
-    let (geometry, layout) = geometry_with_layout(image, format, extent, layer)?;
+    let layer_geometry = layer_geometry(image, format, extent, layer)?;
+    let geometry = layer_geometry.geometry;
+    let layout = layer_geometry.layout;
     if geometry.bytes() == 0 {
         return Ok(0);
     }
-    let row_bytes = u64::from(geometry.row_bytes);
+    let row_pitch = u64::from(layer_geometry.row_pitch);
     let rows = u64::from(geometry.rows);
     let slices = geometry.slices;
     let copy_extent = geometry.copy_extent;
-    let slice_bytes = row_bytes * rows;
+    let slice_bytes = row_pitch * rows;
     let row_scale = if layout.plane().is_some() {
         1
     } else {
@@ -643,6 +646,7 @@ fn push_image_layer(
                     data_size,
                     offset: [0, 0, z],
                     extent: [copy_extent[0], copy_extent[1], depth],
+                    row_length: layer_geometry.row_length,
                 },
                 data_size,
             )?;
@@ -651,7 +655,7 @@ fn push_image_layer(
         }
         return Ok(pieces);
     }
-    let per_job_rows = (STAGING_CHUNK_BYTES / row_bytes).max(1);
+    let per_job_rows = (STAGING_CHUNK_BYTES / row_pitch).max(1);
     for slice in 0..slices {
         let z = slice * depth_scale;
         let depth = depth_scale.min(copy_extent[2] - z);
@@ -660,8 +664,8 @@ fn push_image_layer(
             let count = per_job_rows.min(u64::from(geometry.rows - row)) as u32;
             let y = row * row_scale;
             let height = (count * row_scale).min(copy_extent[1] - y);
-            let data_offset = u64::from(slice) * slice_bytes + u64::from(row) * row_bytes;
-            let data_size = u64::from(count) * row_bytes;
+            let data_offset = u64::from(slice) * slice_bytes + u64::from(row) * row_pitch;
+            let data_size = u64::from(count) * row_pitch;
             push(
                 plan,
                 chunk,
@@ -676,6 +680,7 @@ fn push_image_layer(
                     data_size,
                     offset: [0, y, z],
                     extent: [copy_extent[0], height, depth],
+                    row_length: layer_geometry.row_length,
                 },
                 data_size,
             )?;
@@ -956,6 +961,7 @@ fn record_chunk(
                 array_layer,
                 offset: image_offset,
                 extent: image_extent,
+                row_length,
                 ..
             } => {
                 let handle = scene
@@ -965,7 +971,7 @@ fn record_chunk(
                     .ok_or(Error::MissingObject(image.raw()))?;
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(*offset)
-                    .buffer_row_length(0)
+                    .buffer_row_length(*row_length)
                     .buffer_image_height(0)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -1099,21 +1105,20 @@ pub(crate) fn full_range(aspect: ImageAspect) -> SubresourceRange {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LayerGeometry {
+    pub geometry: SubresourceGeometry,
+    pub layout: AspectLayout,
+    pub row_pitch: u32,
+    pub row_length: u32,
+}
+
 pub(crate) fn layer_geometry(
     image: ObjectId,
     format: lampas_image::PixelFormat,
     extent: [u32; 3],
     layer: &ContentLayer,
-) -> Result<SubresourceGeometry, Error> {
-    Ok(geometry_with_layout(image, format, extent, layer)?.0)
-}
-
-fn geometry_with_layout(
-    image: ObjectId,
-    format: lampas_image::PixelFormat,
-    extent: [u32; 3],
-    layer: &ContentLayer,
-) -> Result<(SubresourceGeometry, AspectLayout), Error> {
+) -> Result<LayerGeometry, Error> {
     let layout = format
         .aspect_layout(layer.aspect)
         .ok_or(Error::UnreadableFormat {
@@ -1121,25 +1126,58 @@ fn geometry_with_layout(
             format: format.name(),
         })?;
     let geometry = layout.geometry(extent, layer.mip_level);
-    if geometry.bytes() != layer.data.len() as u64 || geometry.row_bytes != layer.row_pitch {
-        return Err(Error::ContentGeometry {
-            id: image,
-            mip_level: layer.mip_level,
-            array_layer: layer.array_layer,
-            aspect: layer.aspect.name(),
-        });
+    let invalid = || Error::ContentGeometry {
+        id: image,
+        mip_level: layer.mip_level,
+        array_layer: layer.array_layer,
+        aspect: layer.aspect.name(),
+    };
+    if layer.row_pitch < geometry.row_bytes {
+        return Err(invalid());
     }
-    Ok((geometry, layout))
+    let row_pitch = u64::from(layer.row_pitch);
+    let rows = u64::from(geometry.rows);
+    let slices = u64::from(geometry.slices);
+    let bytes = row_pitch
+        .checked_mul(rows)
+        .and_then(|value| value.checked_mul(slices))
+        .ok_or_else(invalid)?;
+    if bytes != layer.data.len() as u64 {
+        return Err(invalid());
+    }
+    let row_length = if layer.row_pitch == geometry.row_bytes {
+        0
+    } else {
+        let element_bytes = u64::from(layout.element_bytes);
+        if element_bytes == 0 || row_pitch % element_bytes != 0 {
+            return Err(invalid());
+        }
+        let blocks = row_pitch / element_bytes;
+        let texels = if layout.plane.is_none() && format.is_compressed() {
+            blocks
+                .checked_mul(u64::from(layout.subsample_width))
+                .ok_or_else(invalid)?
+        } else {
+            blocks
+        };
+        u32::try_from(texels).map_err(|_| invalid())?
+    };
+    Ok(LayerGeometry {
+        geometry,
+        layout,
+        row_pitch: layer.row_pitch,
+        row_length,
+    })
 }
 
 pub(crate) fn upload_region(
     layer: &ContentLayer,
     offset: u64,
-    geometry: lampas_image::SubresourceGeometry,
+    geometry: LayerGeometry,
 ) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
-        .buffer_row_length(0)
+        .buffer_row_length(geometry.row_length)
         .buffer_image_height(0)
         .image_subresource(
             vk::ImageSubresourceLayers::default()
@@ -1150,9 +1188,9 @@ pub(crate) fn upload_region(
         )
         .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
         .image_extent(vk::Extent3D {
-            width: geometry.copy_extent[0],
-            height: geometry.copy_extent[1],
-            depth: geometry.copy_extent[2],
+            width: geometry.geometry.copy_extent[0],
+            height: geometry.geometry.copy_extent[1],
+            depth: geometry.geometry.copy_extent[2],
         })
 }
 
@@ -1174,6 +1212,70 @@ fn aspect_flags(aspect: ImageAspect) -> vk::ImageAspectFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn content_layer(
+        format: lampas_image::PixelFormat,
+        aspect: ImageAspect,
+        extent: [u32; 3],
+        row_pitch: u32,
+    ) -> ContentLayer {
+        let layout = format.aspect_layout(aspect).unwrap();
+        let geometry = layout.geometry(extent, 0);
+        let bytes = u64::from(row_pitch) * u64::from(geometry.rows) * u64::from(geometry.slices);
+        ContentLayer {
+            mip_level: 0,
+            array_layer: 0,
+            sample: 0,
+            aspect,
+            row_pitch,
+            data: vec![0u8; usize::try_from(bytes).unwrap()],
+        }
+    }
+
+    #[test]
+    fn layer_geometry_accepts_padded_rows_and_reports_buffer_row_lengths() {
+        let format = lampas_image::PixelFormat::BC3UnormBlock;
+        let layer = content_layer(format, ImageAspect::Color, [8, 8, 1], 48);
+        let geometry = layer_geometry(ObjectId::from_raw(1), format, [8, 8, 1], &layer).unwrap();
+        assert_eq!(geometry.geometry.row_bytes, 32);
+        assert_eq!(geometry.row_pitch, 48);
+        assert_eq!(geometry.row_length, 12);
+
+        let format = lampas_image::PixelFormat::G8B8R82Plane420Unorm;
+        let layer = content_layer(format, ImageAspect::Plane1, [8, 8, 1], 12);
+        let geometry = layer_geometry(ObjectId::from_raw(2), format, [8, 8, 1], &layer).unwrap();
+        assert_eq!(geometry.geometry.row_bytes, 8);
+        assert_eq!(geometry.row_length, 6);
+
+        let format = lampas_image::PixelFormat::R8G8B8A8Unorm;
+        let layer = content_layer(format, ImageAspect::Color, [4, 3, 1], 20);
+        let geometry = layer_geometry(ObjectId::from_raw(3), format, [4, 3, 1], &layer).unwrap();
+        assert_eq!(geometry.row_length, 5);
+    }
+
+    #[test]
+    fn layer_geometry_rejects_narrow_or_misaligned_padded_rows() {
+        let format = lampas_image::PixelFormat::BC3UnormBlock;
+        let mut layer = content_layer(format, ImageAspect::Color, [8, 8, 1], 48);
+        layer.row_pitch = 16;
+        layer.data.resize(16 * 2, 0);
+        assert!(matches!(
+            layer_geometry(ObjectId::from_raw(1), format, [8, 8, 1], &layer),
+            Err(Error::ContentGeometry { .. })
+        ));
+        let mut layer = content_layer(format, ImageAspect::Color, [8, 8, 1], 48);
+        layer.row_pitch = 40;
+        assert!(matches!(
+            layer_geometry(ObjectId::from_raw(1), format, [8, 8, 1], &layer),
+            Err(Error::ContentGeometry { .. })
+        ));
+        let mut layer = content_layer(format, ImageAspect::Color, [8, 8, 1], 48);
+        layer.data.pop();
+        assert!(matches!(
+            layer_geometry(ObjectId::from_raw(1), format, [8, 8, 1], &layer),
+            Err(Error::ContentGeometry { .. })
+        ));
+    }
 
     #[test]
     fn aliased_start_contents_are_deferred_to_the_later_first_use() {

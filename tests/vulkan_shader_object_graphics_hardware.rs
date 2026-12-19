@@ -419,6 +419,43 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
         "multi-stage shader object messages failed:\n{messages}"
     );
 
+    let reflection = run_ok(
+        &registry,
+        &["reflection", &capture_arg],
+        "shader object reflection",
+    );
+    assert!(
+        reflection.contains(&format!(
+            "shader shaderObject:{} stage=fragment",
+            fragment_object.raw()
+        )) && reflection.contains(&format!(
+            "pushConstant shaderObject:{}",
+            fragment_object.raw()
+        )) && reflection.contains("path=tint")
+            && reflection.contains("type=floatx4"),
+        "shader object push constant reflection failed:\n{reflection}"
+    );
+    let constants_text = run_ok(
+        &registry,
+        &["constants", &capture_arg, &main_arg, "--frame", &frame_arg],
+        "shader object constants",
+    );
+    assert!(
+        constants_text.contains("kind=pushConstant")
+            && constants_text.contains("path=tint")
+            && constants_text.contains("value=(0.5,0.25,0.75,1.0)"),
+        "shader object push constant values failed:\n{constants_text}"
+    );
+    let history_text = run_ok(
+        &registry,
+        &["history", &capture_arg, "8", "8", "--frame", &frame_arg],
+        "shader object history",
+    );
+    assert!(
+        history_text.contains(&format!("event {main} draw"))
+            && history_text.contains("outcome=wrote"),
+        "shader object pixel history failed:\n{history_text}"
+    );
     let geometry_text = run_ok(
         &registry,
         &[

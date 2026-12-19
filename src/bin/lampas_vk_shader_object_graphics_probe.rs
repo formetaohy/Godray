@@ -264,17 +264,32 @@ fn create_objects(
         vk::ShaderStageFlags,
         vk::ShaderCreateFlagsEXT,
     )],
+    push_constants: bool,
 ) -> Result<Vec<vk::ShaderEXT>, String> {
+    let push_ranges: Vec<vk::PushConstantRange> = specs
+        .iter()
+        .map(|(_, _, _, _)| {
+            vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .offset(0)
+                .size(if push_constants { 16 } else { 0 })
+        })
+        .collect();
     let infos: Vec<vk::ShaderCreateInfoEXT<'_>> = specs
         .iter()
-        .map(|(code, stage, next_stage, flags)| {
-            vk::ShaderCreateInfoEXT::default()
+        .zip(push_ranges.iter())
+        .map(|((code, stage, next_stage, flags), range)| {
+            let mut info = vk::ShaderCreateInfoEXT::default()
                 .flags(*flags)
                 .stage(*stage)
                 .next_stage(*next_stage)
                 .code_type(vk::ShaderCodeTypeEXT::SPIRV)
                 .code(code)
-                .name(c"main")
+                .name(c"main");
+            if range.size != 0 {
+                info = info.push_constant_ranges(std::slice::from_ref(range));
+            }
+            info
         })
         .collect();
     unsafe { shaders.create_shaders(&infos, None) }.map_err(|(_, error)| {
@@ -410,6 +425,7 @@ fn build_command(
     extent: vk::Extent2D,
     objects: &Objects,
     buffers: &Buffers,
+    probe_layout: vk::PipelineLayout,
 ) -> Result<(), String> {
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -486,6 +502,17 @@ fn build_command(
                 (vk::ShaderStageFlags::VERTEX, objects.main[0]),
                 (vk::ShaderStageFlags::FRAGMENT, objects.main[1]),
             ],
+        );
+        let tint: Vec<u8> = [0.5f32, 0.25, 0.75, 1.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        device.cmd_push_constants(
+            command,
+            probe_layout,
+            vk::ShaderStageFlags::FRAGMENT,
+            0,
+            &tint,
         );
         device.cmd_draw_indexed(command, 3, 1, 0, 0, 0);
 
@@ -715,6 +742,7 @@ fn run() -> Result<(), String> {
                 link,
             ),
         ],
+        true,
     )?;
     let tess = create_objects(
         &so,
@@ -744,6 +772,7 @@ fn run() -> Result<(), String> {
                 link,
             ),
         ],
+        false,
     )?;
     let geometry = create_objects(
         &so,
@@ -767,6 +796,7 @@ fn run() -> Result<(), String> {
                 link,
             ),
         ],
+        false,
     )?;
     let mesh_group = create_objects(
         &so,
@@ -784,6 +814,7 @@ fn run() -> Result<(), String> {
                 link,
             ),
         ],
+        false,
     )?;
     let objects = Objects {
         main: [main[0], main[1]],
@@ -848,6 +879,17 @@ fn run() -> Result<(), String> {
         geometry: geometry_buffer,
         index: index_buffer,
     };
+    let push_range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(16)];
+    let probe_layout = unsafe {
+        device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_range),
+            None,
+        )
+    }
+    .map_err(|error| format!("pipeline layout: {error}"))?;
 
     let pool = unsafe {
         device.create_command_pool(
@@ -896,6 +938,7 @@ fn run() -> Result<(), String> {
                 extent,
                 &objects,
                 &buffers,
+                probe_layout,
             )?;
             let wait = [acquire];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -954,6 +997,7 @@ fn run() -> Result<(), String> {
         ] {
             device.destroy_buffer(buffer, None);
         }
+        device.destroy_pipeline_layout(probe_layout, None);
         device.destroy_device(None);
         surface_instance.destroy_surface(surface, None);
         instance.destroy_instance(None);
