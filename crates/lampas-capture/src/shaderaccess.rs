@@ -78,6 +78,32 @@ fn writable_of(bindings: &[&lampas_shader::Binding]) -> Arc<Vec<WritableBinding>
     Arc::new(out.into_iter().collect())
 }
 
+fn writable_from_access(
+    access: &lampas_shader::access::AccessSet,
+    bindings: &[&lampas_shader::Binding],
+) -> Option<Arc<Vec<WritableBinding>>> {
+    if !access.complete {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    for key in &access.writes {
+        let binding = bindings
+            .iter()
+            .find(|binding| binding.group == key.space && binding.binding == key.binding)?;
+        let image = match binding.kind {
+            BindingKind::StorageImage { .. } => true,
+            BindingKind::StorageBuffer { .. } => false,
+            _ => return None,
+        };
+        out.insert(WritableBinding {
+            group: key.space,
+            binding: key.binding,
+            image,
+        });
+    }
+    Some(Arc::new(out.into_iter().collect()))
+}
+
 fn mapping_heap_kinds(
     bindings: &[WritableBinding],
     mappings: &[ShaderMapping],
@@ -114,6 +140,10 @@ fn parse_module(code: &[u32]) -> Option<Arc<ModuleAccess>> {
         return None;
     }
     let all: Vec<&lampas_shader::Binding> = reflection.bindings.iter().collect();
+    let writable = lampas_shader::access::spirv(code)
+        .as_ref()
+        .and_then(|access| writable_from_access(access, &all))
+        .unwrap_or_else(|| writable_of(&all));
     let mut heap = BTreeSet::new();
     for binding in &reflection.heap_bindings {
         match binding.kind {
@@ -128,7 +158,7 @@ fn parse_module(code: &[u32]) -> Option<Arc<ModuleAccess>> {
     }
     Some(Arc::new(ModuleAccess {
         writable: Arc::new(WritableTargets {
-            bindings: writable_of(&all).as_ref().clone(),
+            bindings: writable.as_ref().clone(),
             heap: heap.into_iter().collect(),
         }),
     }))

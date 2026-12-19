@@ -1,7 +1,10 @@
+mod access;
 pub mod counts;
 pub mod meshshading;
 pub mod message;
 pub(crate) mod preprocess;
+
+pub(crate) use access::binding_access;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

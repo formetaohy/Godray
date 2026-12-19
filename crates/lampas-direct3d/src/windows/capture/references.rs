@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_model::ResourceAccess;
 use lampas_model::direct3d as md;
+use lampas_shader::access::{AccessSet, Binding, BindingClass};
 
 use crate::windows::root_signature::{RootParameterBody, RootSignatureDesc, parse_root_signature};
 
@@ -71,6 +72,131 @@ fn add_descriptor(
     }
 }
 
+fn shader_access(code: &[u8]) -> Option<AccessSet> {
+    if lampas_shader::dxil::is_dxil_container(code) {
+        let ir = crate::windows::dxc::disassemble_ir(code).ok()?;
+        lampas_shader::access::dxil_ir(&ir)
+    } else if lampas_shader::dxbc::is_container(code) {
+        lampas_shader::access::dxbc(code)
+    } else {
+        None
+    }
+}
+
+fn pipeline_shader_codes(pipeline: &md::PipelineDesc) -> Vec<&[u8]> {
+    match pipeline {
+        md::PipelineDesc::Graphics(graphics) => [
+            &graphics.vs,
+            &graphics.ps,
+            &graphics.ds,
+            &graphics.hs,
+            &graphics.gs,
+        ]
+        .into_iter()
+        .map(Vec::as_slice)
+        .filter(|code| !code.is_empty())
+        .collect(),
+        md::PipelineDesc::Compute(compute) => (!compute.cs.is_empty())
+            .then_some(compute.cs.as_slice())
+            .into_iter()
+            .collect(),
+        md::PipelineDesc::Stream(stream) => stream
+            .subobjects
+            .iter()
+            .filter_map(|subobject| match subobject {
+                md::PipelineSubobject::VertexShader(code)
+                | md::PipelineSubobject::PixelShader(code)
+                | md::PipelineSubobject::DomainShader(code)
+                | md::PipelineSubobject::HullShader(code)
+                | md::PipelineSubobject::GeometryShader(code)
+                | md::PipelineSubobject::ComputeShader(code)
+                | md::PipelineSubobject::AmplificationShader(code)
+                | md::PipelineSubobject::MeshShader(code) => {
+                    (!code.is_empty()).then_some(code.as_slice())
+                }
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+pub(super) fn pipeline_access(pipeline: &md::PipelineDesc) -> Option<AccessSet> {
+    let mut reads = BTreeSet::new();
+    let mut writes = BTreeSet::new();
+    let mut any = false;
+    for code in pipeline_shader_codes(pipeline) {
+        any = true;
+        let access = shader_access(code)?;
+        if !access.complete {
+            return None;
+        }
+        reads.extend(access.reads);
+        writes.extend(access.writes);
+    }
+    any.then(|| AccessSet::complete(reads, writes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UavRole {
+    Unknown,
+    Write,
+    Read,
+    Unused,
+}
+
+fn uav_role(
+    pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
+    pipeline: Option<ObjectId>,
+    space: u32,
+    register: u32,
+) -> UavRole {
+    let Some(access) = pipeline
+        .and_then(|pipeline| pipeline_access.get(&pipeline.raw()))
+        .and_then(Option::as_ref)
+        .filter(|access| access.complete)
+    else {
+        return UavRole::Unknown;
+    };
+    let key = Binding::new(BindingClass::UnorderedAccess, space, register);
+    if access.writes.contains(&key) {
+        UavRole::Write
+    } else if access.reads.contains(&key) {
+        UavRole::Read
+    } else {
+        UavRole::Unused
+    }
+}
+
+fn descriptor_uav_access(
+    descriptor: &md::Descriptor,
+    access: ResourceAccess,
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
+) {
+    match descriptor {
+        md::Descriptor::UnorderedAccessView {
+            resource,
+            counter_resource,
+            ..
+        } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, access);
+            }
+            if let Some(counter) = counter_resource {
+                insert_access(out, *counter, access);
+            }
+        }
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, access);
+            }
+            if let Some(feedback) = feedback {
+                insert_access(out, *feedback, access);
+            }
+        }
+        _ => descriptor_resources(descriptor, out),
+    }
+}
+
 fn add_descriptor_range(
     descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
     reference: md::DescriptorRef,
@@ -124,6 +250,8 @@ fn add_table(
     root: Option<ObjectId>,
     parameter: u32,
     base: md::DescriptorRef,
+    pipeline: Option<ObjectId>,
+    pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
     out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
     if let Some(root) = root
@@ -137,7 +265,32 @@ fn add_table(
             }
             let start = base.index.saturating_add(range.offset);
             let end = (range.count != u32::MAX).then(|| start.saturating_add(range.count));
-            add_descriptor_range(descriptors, base, start, end, out);
+            if end.is_some_and(|end| end <= start) {
+                continue;
+            }
+            let heap = base.heap.raw();
+            for (&(candidate_heap, index), descriptor) in
+                descriptors.range((heap, start)..=(heap, u32::MAX))
+            {
+                if candidate_heap != heap || end.is_some_and(|end| index >= end) {
+                    break;
+                }
+                if range.range_type != 1 {
+                    descriptor_resources(descriptor, out);
+                    continue;
+                }
+                let register = range
+                    .base_register
+                    .saturating_add(index.saturating_sub(start));
+                let access = match uav_role(pipeline_access, pipeline, range.space, register) {
+                    UavRole::Unknown | UavRole::Write => Some(ResourceAccess::Write),
+                    UavRole::Read => Some(ResourceAccess::Read),
+                    UavRole::Unused => None,
+                };
+                if let Some(access) = access {
+                    descriptor_uav_access(descriptor, access, out);
+                }
+            }
         }
         return;
     }
@@ -179,6 +332,7 @@ fn indirect_roots(
 #[derive(Default)]
 struct RootSlot {
     root: Option<ObjectId>,
+    pipeline: Option<ObjectId>,
     tables: BTreeMap<u32, md::DescriptorRef>,
     views: BTreeMap<u32, (ObjectId, ResourceAccess)>,
 }
@@ -190,16 +344,52 @@ impl RootSlot {
         self.views.clear();
     }
 
+    fn reset_all(&mut self) {
+        self.reset();
+        self.pipeline = None;
+    }
+
     fn resolve(
         &self,
         descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
         roots: &mut RootCache<'_>,
+        pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
         out: &mut BTreeMap<ObjectId, ResourceAccess>,
     ) {
         for (&parameter, base) in &self.tables {
-            add_table(descriptors, roots, self.root, parameter, *base, out);
+            add_table(
+                descriptors,
+                roots,
+                self.root,
+                parameter,
+                *base,
+                self.pipeline,
+                pipeline_access,
+                out,
+            );
         }
-        for &(resource, access) in self.views.values() {
+        for (&parameter, &(resource, access)) in &self.views {
+            if access == ResourceAccess::Write
+                && let Some(root) = self.root
+                && let Some(signature) = roots.get(root)
+                && let Some(parameter) = signature.parameters.get(parameter as usize)
+                && let RootParameterBody::Descriptor {
+                    kind: crate::windows::root_signature::RootDescriptorKind::Uav,
+                    register,
+                    space,
+                } = &parameter.body
+            {
+                match uav_role(pipeline_access, self.pipeline, *space, *register) {
+                    UavRole::Unknown | UavRole::Write => {
+                        insert_access(out, resource, ResourceAccess::Write);
+                    }
+                    UavRole::Read => {
+                        insert_access(out, resource, ResourceAccess::Read);
+                    }
+                    UavRole::Unused => {}
+                }
+                continue;
+            }
             insert_access(out, resource, access);
         }
     }
@@ -277,6 +467,7 @@ pub(super) fn collect_submission_accesses(
     descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
     root_blobs: &BTreeMap<u32, Vec<u8>>,
     command_signatures: &BTreeMap<u32, md::CommandSignature>,
+    pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
     commands: &[md::Command],
 ) -> BTreeMap<ObjectId, ResourceAccess> {
     let mut out = BTreeMap::new();
@@ -295,6 +486,10 @@ pub(super) fn collect_submission_accesses(
             }
         }
         match command {
+            md::Command::SetPipelineState { pipeline } => {
+                graphics.pipeline = *pipeline;
+                compute.pipeline = *pipeline;
+            }
             md::Command::SetGraphicsRootSignature { root_signature } => {
                 graphics.reset();
                 graphics.root = *root_signature;
@@ -359,13 +554,13 @@ pub(super) fn collect_submission_accesses(
                 add_descriptor(descriptors, *gpu_view, &mut out);
             }
             md::Command::ClearState { .. } => {
-                graphics.reset();
-                compute.reset();
+                graphics.reset_all();
+                compute.reset_all();
                 targets.clear();
             }
             md::Command::SetStateObject { .. } => {
-                graphics.reset();
-                compute.reset();
+                graphics.reset_all();
+                compute.reset_all();
             }
             md::Command::BeginRenderPass {
                 render_targets,
@@ -409,10 +604,10 @@ pub(super) fn collect_submission_accesses(
             action_roots(command, command_signatures)
         {
             if use_graphics {
-                graphics.resolve(descriptors, &mut roots, &mut out);
+                graphics.resolve(descriptors, &mut roots, pipeline_access, &mut out);
             }
             if use_compute {
-                compute.resolve(descriptors, &mut roots, &mut out);
+                compute.resolve(descriptors, &mut roots, pipeline_access, &mut out);
             }
             if write_targets {
                 targets.write(descriptors, &mut out);
@@ -509,8 +704,13 @@ mod tests {
             },
             draw(),
         ];
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([
@@ -533,14 +733,24 @@ mod tests {
                 base: reference(10, 2),
             },
         ];
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert!(accesses.is_empty());
 
         let mut commands = commands;
         commands.push(draw());
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([
@@ -563,20 +773,178 @@ mod tests {
                 base: reference(10, 0),
             },
         ];
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert!(accesses.is_empty());
 
         let mut commands = commands;
         commands.push(md::Command::Dispatch { x: 1, y: 1, z: 1 });
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([
                 (buffer(200), ResourceAccess::Write),
                 (buffer(201), ResourceAccess::Write),
                 (buffer(202), ResourceAccess::Write),
+            ])
+        );
+    }
+
+    #[test]
+    fn pipeline_access_parses_readonly_dxil_bindings() {
+        let pipeline = md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+            root_signature: Some(buffer(1)),
+            cs: include_bytes!("../../../../lampas-shader/tests/fixtures/readonly_uav_cs68.dxil")
+                .to_vec(),
+            node_mask: 0,
+            cached_pso: Vec::new(),
+            flags: 0,
+        }));
+        let access = pipeline_access(&pipeline).expect("readonly dxil pipeline access resolves");
+        assert!(access.complete);
+        assert!(
+            access
+                .reads
+                .contains(&Binding::new(BindingClass::UnorderedAccess, 0, 0))
+        );
+        assert!(
+            access
+                .writes
+                .contains(&Binding::new(BindingClass::UnorderedAccess, 0, 1))
+        );
+        assert!(
+            !access
+                .writes
+                .contains(&Binding::new(BindingClass::UnorderedAccess, 0, 0))
+        );
+    }
+
+    #[test]
+    fn pipeline_access_parses_dxil_bindings() {
+        let pipeline = md::PipelineDesc::Compute(Box::new(md::ComputePipeline {
+            root_signature: Some(buffer(1)),
+            cs: include_bytes!("../../../../lampas-shader/tests/fixtures/dxil_uav_probe.dxil")
+                .to_vec(),
+            node_mask: 0,
+            cached_pso: Vec::new(),
+            flags: 0,
+        }));
+        let access = pipeline_access(&pipeline).expect("dxil pipeline access resolves");
+        assert!(access.complete);
+        assert!(
+            access
+                .writes
+                .contains(&Binding::new(BindingClass::UnorderedAccess, 0, 0))
+        );
+    }
+
+    #[test]
+    fn shader_access_refines_uav_table_writes_reads_and_unused_registers() {
+        let descriptors = uav_descriptors();
+        let root_blobs = BTreeMap::from([(5, range_root_signature(1, 3))]);
+        let mut access = AccessSet::complete(BTreeSet::new(), BTreeSet::new());
+        access
+            .writes
+            .insert(Binding::new(BindingClass::UnorderedAccess, 0, 0));
+        access
+            .reads
+            .insert(Binding::new(BindingClass::UnorderedAccess, 0, 1));
+        let pipeline_access = BTreeMap::from([(50, Some(access))]);
+        let commands = vec![
+            md::Command::SetPipelineState {
+                pipeline: Some(buffer(50)),
+            },
+            md::Command::SetComputeRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetComputeRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 0),
+            },
+            md::Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &pipeline_access,
+            &commands,
+        );
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(200), ResourceAccess::Write),
+                (buffer(201), ResourceAccess::Read),
+            ])
+        );
+    }
+
+    fn root_uav_signature() -> Vec<u8> {
+        let words: &[u32] = &[
+            1, 2, 24, 0, 0, 0, // header
+            4, 0, 48, // param 0: root UAV u0
+            4, 0, 56, // param 1: root UAV u1
+            0, 0, // u0 register/space
+            1, 0, // u1 register/space
+        ];
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn root_unordered_access_views_follow_shader_register_roles() {
+        let root_blobs = BTreeMap::from([(5, root_uav_signature())]);
+        let mut access = AccessSet::complete(BTreeSet::new(), BTreeSet::new());
+        access
+            .reads
+            .insert(Binding::new(BindingClass::UnorderedAccess, 0, 0));
+        access
+            .writes
+            .insert(Binding::new(BindingClass::UnorderedAccess, 0, 1));
+        let pipeline_access = BTreeMap::from([(50, Some(access))]);
+        let commands = vec![
+            md::Command::SetPipelineState {
+                pipeline: Some(buffer(50)),
+            },
+            md::Command::SetComputeRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetComputeRootBufferView {
+                root_parameter: 0,
+                kind: md::RootBufferViewKind::UnorderedAccess,
+                resource: buffer(300),
+                offset: 0,
+            },
+            md::Command::SetComputeRootBufferView {
+                root_parameter: 1,
+                kind: md::RootBufferViewKind::UnorderedAccess,
+                resource: buffer(301),
+                offset: 0,
+            },
+            md::Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        let accesses = collect_submission_accesses(
+            &BTreeMap::new(),
+            &root_blobs,
+            &BTreeMap::new(),
+            &pipeline_access,
+            &commands,
+        );
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(300), ResourceAccess::Read),
+                (buffer(301), ResourceAccess::Write),
             ])
         );
     }
@@ -611,8 +979,13 @@ mod tests {
             },
             draw(),
         ];
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert!(accesses.is_empty());
     }
 
@@ -628,6 +1001,7 @@ mod tests {
         ];
         let accesses = collect_submission_accesses(
             &descriptors,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &commands,
@@ -666,6 +1040,7 @@ mod tests {
             &descriptors,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &commands,
         );
         assert!(accesses.is_empty());
@@ -675,6 +1050,7 @@ mod tests {
             &descriptors,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &commands,
         );
         assert!(accesses.is_empty());
@@ -682,6 +1058,7 @@ mod tests {
         commands.push(draw());
         let accesses = collect_submission_accesses(
             &descriptors,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &commands,
@@ -730,8 +1107,13 @@ mod tests {
             md::Command::ClearState { pipeline: None },
             draw(),
         ];
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert!(accesses.is_empty());
     }
 
@@ -747,6 +1129,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &commands,
         );
         assert!(accesses.is_empty());
@@ -754,6 +1137,7 @@ mod tests {
         let mut commands = commands;
         commands.push(draw());
         let accesses = collect_submission_accesses(
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -795,8 +1179,13 @@ mod tests {
                 count_buffer_offset: 0,
             },
         ];
-        let accesses =
-            collect_submission_accesses(&descriptors, &root_blobs, &signatures, &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &root_blobs,
+            &signatures,
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([
@@ -841,6 +1230,7 @@ mod tests {
             &descriptors,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             &commands,
         );
         assert_eq!(
@@ -859,6 +1249,7 @@ mod tests {
             size: 64,
         }];
         let accesses = collect_submission_accesses(
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),

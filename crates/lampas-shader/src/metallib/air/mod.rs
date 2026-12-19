@@ -1,3 +1,4 @@
+mod access;
 #[doc(hidden)]
 pub mod bitwrite;
 mod build;
@@ -14,7 +15,7 @@ mod print;
 pub mod tess;
 
 use crate::error::Result;
-
+pub(crate) use access::access;
 pub use ir::Module;
 
 pub fn decode(data: &[u8]) -> Result<Module> {

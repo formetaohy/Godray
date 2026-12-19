@@ -12,6 +12,24 @@ pub struct ShaderAccess {
 }
 
 impl ShaderAccess {
+    pub fn from_access(access: &lampas_shader::access::AccessSet) -> Self {
+        let mut result = Self::default();
+        for binding in &access.writes {
+            match binding.class {
+                lampas_shader::access::BindingClass::Buffer => {
+                    result.writable_buffers.insert(binding.binding);
+                }
+                lampas_shader::access::BindingClass::Texture => {
+                    result.writable_textures.insert(binding.binding);
+                }
+                lampas_shader::access::BindingClass::ConstantBuffer
+                | lampas_shader::access::BindingClass::ShaderResource
+                | lampas_shader::access::BindingClass::UnorderedAccess => {}
+            }
+        }
+        result
+    }
+
     pub fn from_reflection(reflection: &Reflection) -> Self {
         let mut access = Self::default();
         for binding in &reflection.bindings {
@@ -35,18 +53,32 @@ pub fn shader_access(library: &md::Library, function: &md::Function) -> Option<S
     if library.metadata_only() {
         return None;
     }
-    let reflection = if library.source {
+    if library.source {
         let source = std::str::from_utf8(&library.data).ok()?;
         let options = crate::msl_compile_options(library);
-        lampas_shader::msl::reflection(source, &function.name, &options)
+        let reflection = lampas_shader::msl::reflection(source, &function.name, &options)
             .ok()
-            .flatten()?
-    } else {
-        lampas_shader::metallib::reflection(&library.data, &function.name)
-            .ok()
-            .flatten()?
-    };
-    Some(ShaderAccess::from_reflection(&reflection))
+            .flatten()?;
+        let access = lampas_shader::access::msl(source, &function.name, &options)
+            .filter(|access| access.complete);
+        return Some(
+            access
+                .as_ref()
+                .map(ShaderAccess::from_access)
+                .unwrap_or_else(|| ShaderAccess::from_reflection(&reflection)),
+        );
+    }
+    let reflection = lampas_shader::metallib::reflection(&library.data, &function.name)
+        .ok()
+        .flatten()?;
+    let access = lampas_shader::access::metallib(&library.data, &function.name)
+        .filter(|access| access.complete);
+    Some(
+        access
+            .as_ref()
+            .map(ShaderAccess::from_access)
+            .unwrap_or_else(|| ShaderAccess::from_reflection(&reflection)),
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -940,6 +972,33 @@ kernel void shade(
         };
         let access = shader_access(&library, &function).expect("shader reflection resolves");
         assert_eq!(access.writable_buffers, BTreeSet::from([0]));
+        assert!(access.writable_textures.is_empty());
+    }
+
+    #[test]
+    fn shader_access_tracks_msl_texture_write_methods() {
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void shade(texture2d<float, access::read_write> image [[texture(0)]], uint2 gid [[thread_position_in_grid]])
+{
+    image.write(float4(1.0), gid);
+}
+"#;
+        let library = md::Library {
+            source: true,
+            data: source.as_bytes().to_vec(),
+            library_type: md::LIBRARY_TYPE_EXECUTABLE,
+            install_name: None,
+            dynamic_libraries: Vec::new(),
+            compile_options: md::CompileOptions::default(),
+        };
+        let function = md::Function {
+            library: id(1),
+            name: "shade".to_owned(),
+        };
+        let access = shader_access(&library, &function).expect("shader reflection resolves");
+        assert!(access.writable_buffers.is_empty());
         assert_eq!(access.writable_textures, BTreeSet::from([0]));
     }
 

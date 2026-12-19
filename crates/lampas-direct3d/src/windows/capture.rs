@@ -438,6 +438,7 @@ struct State {
     root_signatures: BTreeMap<u32, usize>,
     root_signature_blobs: BTreeMap<u32, Vec<u8>>,
     command_signatures: BTreeMap<u32, md::CommandSignature>,
+    pipeline_access: BTreeMap<u32, Option<lampas_shader::access::AccessSet>>,
     state_objects: BTreeMap<u32, usize>,
     recorded_identifiers: BTreeSet<(u32, u8, String)>,
     descriptor_heaps: BTreeMap<u32, LiveDescriptorHeap>,
@@ -656,6 +657,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         root_signatures: BTreeMap::new(),
         root_signature_blobs: BTreeMap::new(),
         command_signatures: BTreeMap::new(),
+        pipeline_access: BTreeMap::new(),
         state_objects: BTreeMap::new(),
         recorded_identifiers: BTreeSet::new(),
         descriptor_heaps: BTreeMap::new(),
@@ -13190,7 +13192,7 @@ unsafe extern "system" fn queue_execute_command_lists(
             abort_capture(&message);
         }
         apply_descriptor_copies(&mut guard.descriptors, &commands);
-        let referenced = submission_references(&guard, &commands);
+        let referenced = submission_references(&mut guard, &commands);
         let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
         if let Err(message) = ensure_start_resources(&mut guard, &start_ids) {
             drop(guard);
@@ -13242,7 +13244,7 @@ unsafe extern "system" fn queue_execute_command_lists(
         abort_capture(&message);
     }
     apply_descriptor_copies(&mut guard.descriptors, &commands);
-    let referenced = submission_references(&guard, &commands);
+    let referenced = submission_references(&mut guard, &commands);
     let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
     if let Err(message) = ensure_start_resources(&mut guard, &start_ids) {
         drop(guard);
@@ -14156,14 +14158,36 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_pipeline_access(guard: &mut State, commands: &[md::Command]) {
+    let mut missing = BTreeSet::new();
+    for command in commands {
+        if let md::Command::SetPipelineState {
+            pipeline: Some(pipeline),
+        } = command
+        {
+            let raw = pipeline.raw();
+            if !guard.pipeline_access.contains_key(&raw) {
+                missing.insert(raw);
+            }
+        }
+    }
+    for raw in missing {
+        let access =
+            find_pipeline_record(&guard.records, raw).and_then(references::pipeline_access);
+        guard.pipeline_access.insert(raw, access);
+    }
+}
+
 fn submission_references(
-    guard: &State,
+    guard: &mut State,
     commands: &[md::Command],
 ) -> BTreeMap<ObjectId, lampas_model::ResourceAccess> {
+    ensure_pipeline_access(guard, commands);
     references::collect_submission_accesses(
         &guard.descriptors,
         &guard.root_signature_blobs,
         &guard.command_signatures,
+        &guard.pipeline_access,
         commands,
     )
     .into_iter()

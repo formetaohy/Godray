@@ -6651,6 +6651,34 @@ mod tests {
         words
     }
 
+    fn spirv_storage_buffer_read_only(group: u32, binding: u32) -> Vec<u32> {
+        fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+            let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+            words.extend_from_slice(operands);
+            words
+        }
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+        words.extend(inst(17, &[1]));
+        words.extend(inst(14, &[0, 1]));
+        words.extend(inst(15, &[5, 7, 0x6e69_616d, 0, 5]));
+        words.extend(inst(16, &[7, 17, 1, 1, 1]));
+        words.extend(inst(71, &[5, 34, group]));
+        words.extend(inst(71, &[5, 33, binding]));
+        words.extend(inst(19, &[1]));
+        words.extend(inst(33, &[2, 1]));
+        words.extend(inst(21, &[3, 32, 0]));
+        words.extend(inst(32, &[4, 12, 3]));
+        words.extend(inst(59, &[4, 5, 12]));
+        words.extend(inst(43, &[3, 6, 0]));
+        words.extend(inst(54, &[1, 7, 0, 2]));
+        words.extend(inst(248, &[8]));
+        words.extend(inst(65, &[4, 9, 5, 6]));
+        words.extend(inst(61, &[3, 10, 9]));
+        words.extend(inst(253, &[]));
+        words.extend(inst(56, &[]));
+        words
+    }
+
     fn spirv_untyped_heap_shader(write: bool) -> Vec<u32> {
         fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
             let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
@@ -6904,6 +6932,46 @@ mod tests {
         assert!(!state.conservative_shader_writes);
         tables().pending_write().remove(&object_id);
         tables().descriptor_sets.write().unwrap().remove(&set_id);
+    }
+
+    #[test]
+    fn read_only_shader_binding_is_excluded_from_write_targets() {
+        let target = ObjectId::from_raw(9_100_061);
+        let shader = ObjectId::from_raw(9_100_062);
+        let pipeline = ObjectId::from_raw(9_100_063);
+        insert_pending(
+            shader.raw(),
+            Object::Shader(Shader {
+                code: spirv_storage_buffer_read_only(0, 0),
+            }),
+        );
+        insert_pending(
+            pipeline.raw(),
+            Object::ComputePipeline(ComputePipeline {
+                layout: ObjectId::NONE,
+                stage: PipelineStage {
+                    stage: 0x20,
+                    module: shader,
+                    entry_point: "main".to_owned(),
+                    specialization: lampas_model::vulkan::Specialization::default(),
+                    mappings: Vec::new(),
+                    node: None,
+                },
+                flags: 0,
+                flags2: 0,
+                indirect: None,
+                subpass_shading: None,
+                binaries: Vec::new(),
+            }),
+        );
+        let mut state = RecordingState::new(ColorState::Absent);
+        state.bind_pipeline(1, pipeline);
+        state.push_descriptor_bindings(1, 0, &[binding_of(target)]);
+        state.note_shader_writes(1);
+        assert!(target_snapshot(&mut state).is_empty());
+        assert!(!state.conservative_shader_writes);
+        tables().pending_write().remove(&shader);
+        tables().pending_write().remove(&pipeline);
     }
 
     #[test]

@@ -7,11 +7,13 @@ pub mod signature;
 pub mod spdb;
 pub mod trace;
 
+mod access;
 mod checksum;
 mod mnemonics;
 mod operand;
 mod recover;
 
+pub(crate) use access::access;
 pub use checksum::dxbc_checksum;
 
 const OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY: u32 = 92;

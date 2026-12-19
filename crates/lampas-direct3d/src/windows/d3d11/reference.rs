@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lampas_core::ObjectId;
 use lampas_model::ResourceAccess;
 use lampas_model::direct3d11 as md;
+use lampas_shader::access::{AccessSet, Binding, BindingClass};
 
 fn push(out: &mut Vec<(ObjectId, ResourceAccess)>, resource: ObjectId, access: ResourceAccess) {
     if !resource.is_none() {
@@ -48,7 +49,7 @@ pub(super) fn command_accesses(command: &md::Command, out: &mut Vec<(ObjectId, R
             push_options(out, views, ResourceAccess::Read);
         }
         md::Command::SetUnorderedAccessViews { views, .. } => {
-            push_options(out, views, ResourceAccess::Write);
+            push_options(out, views, ResourceAccess::Read);
         }
         md::Command::SetRenderTargets {
             render_targets,
@@ -68,7 +69,7 @@ pub(super) fn command_accesses(command: &md::Command, out: &mut Vec<(ObjectId, R
             }
             push_option(out, *depth_stencil, ResourceAccess::Write);
             if let Some(views) = uavs {
-                push_options(out, views, ResourceAccess::Write);
+                push_options(out, views, ResourceAccess::Read);
             }
         }
         md::Command::ClearRenderTargetView { view, .. }
@@ -211,6 +212,167 @@ pub(super) fn command_accesses(command: &md::Command, out: &mut Vec<(ObjectId, R
     }
 }
 
+fn shader_access(shader: &md::Shader) -> Option<AccessSet> {
+    let access = lampas_shader::access::dxbc(&shader.bytecode)?;
+    access.complete.then_some(access)
+}
+
+#[derive(Default)]
+struct ShaderState {
+    stages: [Option<u32>; 6],
+    uavs: BTreeMap<u32, u32>,
+}
+
+struct ShaderWrites<'a> {
+    shaders: HashMap<u32, &'a md::Shader>,
+    lists: HashMap<u32, &'a md::CommandList>,
+    view_resources: &'a BTreeMap<u32, u32>,
+    cache: HashMap<u32, Option<AccessSet>>,
+    state: ShaderState,
+    out: BTreeSet<u32>,
+}
+
+impl ShaderWrites<'_> {
+    fn access(&mut self, shader: u32) -> &Option<AccessSet> {
+        if !self.cache.contains_key(&shader) {
+            let access = self
+                .shaders
+                .get(&shader)
+                .and_then(|shader| shader_access(shader));
+            self.cache.insert(shader, access);
+        }
+        self.cache.get(&shader).expect("shader access was cached")
+    }
+
+    fn mark_view(&mut self, view: u32) {
+        if let Some(resource) = self.view_resources.get(&view) {
+            self.out.insert(*resource);
+        }
+    }
+
+    fn mark_writes(&mut self, stage: md::ShaderStage) {
+        let Some(shader) = self.state.stages[stage.code() as usize] else {
+            return;
+        };
+        let Some(access) = self.access(shader).clone() else {
+            let views: Vec<u32> = self.state.uavs.values().copied().collect();
+            for view in views {
+                self.mark_view(view);
+            }
+            return;
+        };
+        let written: Vec<(u32, u32)> = self
+            .state
+            .uavs
+            .iter()
+            .filter(|(slot, _)| {
+                access
+                    .writes
+                    .contains(&Binding::new(BindingClass::UnorderedAccess, 0, **slot))
+            })
+            .map(|(slot, view)| (*slot, *view))
+            .collect();
+        for (_, view) in written {
+            self.mark_view(view);
+        }
+    }
+
+    fn run(&mut self, commands: &[md::Command], depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        for command in commands {
+            match command {
+                md::Command::SetShader { stage, shader, .. } => {
+                    self.state.stages[stage.code() as usize] = shader.map(ObjectId::raw);
+                }
+                md::Command::SetUnorderedAccessViews {
+                    start_slot, views, ..
+                } => {
+                    for (offset, view) in views.iter().enumerate() {
+                        let slot = start_slot.saturating_add(offset as u32);
+                        match view {
+                            Some(view) => {
+                                self.state.uavs.insert(slot, view.raw());
+                            }
+                            None => {
+                                self.state.uavs.remove(&slot);
+                            }
+                        }
+                    }
+                }
+                md::Command::SetRenderTargetsAndUnorderedAccessViews {
+                    uav_start_slot,
+                    uavs: Some(views),
+                    ..
+                } => {
+                    for (offset, view) in views.iter().enumerate() {
+                        let slot = uav_start_slot.saturating_add(offset as u32);
+                        match view {
+                            Some(view) => {
+                                self.state.uavs.insert(slot, view.raw());
+                            }
+                            None => {
+                                self.state.uavs.remove(&slot);
+                            }
+                        }
+                    }
+                }
+                md::Command::ClearState => self.state = ShaderState::default(),
+                md::Command::ExecuteCommandList { list, .. } => {
+                    if let Some(list) = self.lists.get(&list.raw()).copied() {
+                        let commands = list.commands.clone();
+                        self.run(&commands, depth + 1);
+                    }
+                }
+                md::Command::Draw { .. }
+                | md::Command::DrawIndexed { .. }
+                | md::Command::DrawInstanced { .. }
+                | md::Command::DrawIndexedInstanced { .. }
+                | md::Command::DrawAuto
+                | md::Command::DrawInstancedIndirect { .. }
+                | md::Command::DrawIndexedInstancedIndirect { .. } => {
+                    self.mark_writes(md::ShaderStage::Pixel);
+                }
+                md::Command::Dispatch { .. } | md::Command::DispatchIndirect { .. } => {
+                    self.mark_writes(md::ShaderStage::Compute);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn shader_writes(
+    records: &[md::Record],
+    commands: &[md::Command],
+    view_resources: &BTreeMap<u32, u32>,
+) -> BTreeSet<u32> {
+    let mut shaders = HashMap::new();
+    let mut lists = HashMap::new();
+    for record in records {
+        match record {
+            md::Record::Shader { id, shader } => {
+                shaders.insert(id.raw(), shader);
+            }
+            md::Record::CommandList { id, list } => {
+                lists.insert(id.raw(), list);
+            }
+            _ => {}
+        }
+    }
+    let mut collector = ShaderWrites {
+        shaders,
+        lists,
+        view_resources,
+        cache: HashMap::new(),
+        state: ShaderState::default(),
+        out: BTreeSet::new(),
+    };
+    collector.run(commands, 0);
+    collector.out
+}
+
 pub(super) fn command_list_accesses(
     records: &[md::Record],
     list: ObjectId,
@@ -291,6 +453,54 @@ mod tests {
                 (id(4), ResourceAccess::Write),
                 (id(5), ResourceAccess::Read),
             ]
+        );
+    }
+
+    #[test]
+    fn shader_writes_follow_written_uav_registers() {
+        let id = |value: u32| ObjectId::from_raw(value);
+        let records = vec![md::Record::Shader {
+            id: id(10),
+            shader: md::Shader {
+                stage: md::ShaderStage::Compute,
+                bytecode: include_bytes!(
+                    "../../../../lampas-shader/tests/fixtures/dxbc_uav_probe.cso"
+                )
+                .to_vec(),
+                stream_output: None,
+                class_linkage: None,
+            },
+        }];
+        let view_resources = BTreeMap::from([(100, 500), (101, 501)]);
+        let commands = vec![
+            md::Command::SetShader {
+                stage: md::ShaderStage::Compute,
+                shader: Some(id(10)),
+                class_instances: Vec::new(),
+            },
+            md::Command::SetUnorderedAccessViews {
+                start_slot: 0,
+                views: vec![Some(id(100)), Some(id(101))],
+                initial_counts: Vec::new(),
+            },
+            md::Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        assert_eq!(
+            shader_writes(&records, &commands, &view_resources),
+            BTreeSet::from([500])
+        );
+        let mut unbound = commands.clone();
+        unbound.insert(
+            1,
+            md::Command::SetUnorderedAccessViews {
+                start_slot: 1,
+                views: vec![None],
+                initial_counts: Vec::new(),
+            },
+        );
+        assert_eq!(
+            shader_writes(&records, &unbound, &view_resources),
+            BTreeSet::from([500])
         );
     }
 

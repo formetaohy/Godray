@@ -1,0 +1,602 @@
+use std::collections::{BTreeSet, HashMap};
+
+use rspirv::dr::Instruction;
+use rspirv::spirv::{Decoration, Op, StorageClass};
+
+use crate::rewrite::{DecorationIndex, TypeIndex, TypeNode, id_ref, load_compatible_module};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BindingClass {
+    ConstantBuffer,
+    ShaderResource,
+    UnorderedAccess,
+    Buffer,
+    Texture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Binding {
+    pub class: BindingClass,
+    pub space: u32,
+    pub binding: u32,
+}
+
+impl Binding {
+    pub const fn new(class: BindingClass, space: u32, binding: u32) -> Self {
+        Self {
+            class,
+            space,
+            binding,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessSet {
+    pub reads: BTreeSet<Binding>,
+    pub writes: BTreeSet<Binding>,
+    pub complete: bool,
+}
+
+impl AccessSet {
+    pub fn complete(reads: BTreeSet<Binding>, writes: BTreeSet<Binding>) -> Self {
+        Self {
+            reads,
+            writes,
+            complete: true,
+        }
+    }
+
+    pub fn unknown() -> Self {
+        Self::default()
+    }
+
+    pub fn writes_binding(&self, class: BindingClass, space: u32, binding: u32) -> Option<bool> {
+        if !self.complete {
+            return None;
+        }
+        Some(self.writes.contains(&Binding::new(class, space, binding)))
+    }
+
+    pub fn reads_binding(&self, class: BindingClass, space: u32, binding: u32) -> Option<bool> {
+        if !self.complete {
+            return None;
+        }
+        Some(self.reads.contains(&Binding::new(class, space, binding)))
+    }
+}
+
+pub fn spirv(words: &[u32]) -> Option<AccessSet> {
+    let module = load_compatible_module(words).ok()?;
+    let types = TypeIndex::collect(&module);
+    let decorations = DecorationIndex::collect(&module);
+    let mut variables: HashMap<u32, Binding> = HashMap::new();
+    for variable in types
+        .variables
+        .keys()
+        .chain(types.untyped_variables.keys())
+        .copied()
+    {
+        let (Some(space), Some(binding)) = (
+            decorations.lit(variable, Decoration::DescriptorSet),
+            decorations.lit(variable, Decoration::Binding),
+        ) else {
+            continue;
+        };
+        let storage = types.variable_storage(variable)?;
+        let pointee = types.variable_pointee(variable);
+        let class = classify_variable(&types, &decorations, storage, pointee)?;
+        variables.insert(variable, Binding::new(class, space, binding));
+    }
+    if variables.is_empty() {
+        return Some(AccessSet::complete(BTreeSet::new(), BTreeSet::new()));
+    }
+    if module.functions.is_empty() {
+        return Some(AccessSet::unknown());
+    }
+    let mut origins: HashMap<u32, BTreeSet<(u32, bool)>> = HashMap::new();
+    for variable in variables.keys() {
+        origins
+            .entry(*variable)
+            .or_default()
+            .insert((*variable, true));
+    }
+    let mut function_params: HashMap<u32, Vec<u32>> = HashMap::new();
+    for function in &module.functions {
+        let Some(definition) = &function.def else {
+            continue;
+        };
+        let Some(function_id) = definition.result_id else {
+            continue;
+        };
+        let params = function
+            .parameters
+            .iter()
+            .filter_map(|parameter| parameter.result_id)
+            .collect();
+        function_params.insert(function_id, params);
+    }
+    let mut returns: HashMap<u32, BTreeSet<(u32, bool)>> = HashMap::new();
+    let mut incomplete = false;
+    for _ in 0..128 {
+        let mut changed = false;
+        for instruction in &module.types_global_values {
+            changed |= propagate(
+                instruction,
+                None,
+                &function_params,
+                &mut origins,
+                &mut returns,
+            );
+        }
+        for function in &module.functions {
+            let function_id = function
+                .def
+                .as_ref()
+                .and_then(|definition| definition.result_id)
+                .unwrap_or(0);
+            for block in &function.blocks {
+                for instruction in &block.instructions {
+                    changed |= propagate(
+                        instruction,
+                        Some(function_id),
+                        &function_params,
+                        &mut origins,
+                        &mut returns,
+                    );
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut pointer_storage: HashMap<u32, StorageClass> = HashMap::new();
+    for (variable, storage) in &types.variables {
+        pointer_storage.insert(*variable, storage.1);
+    }
+    for (variable, entry) in &types.untyped_variables {
+        pointer_storage.insert(*variable, entry.storage);
+    }
+    for instruction in module.all_inst_iter() {
+        if let (Some(result), Some(result_type)) = (instruction.result_id, instruction.result_type)
+            && let Some(storage) = types.pointer_storage(result_type)
+        {
+            pointer_storage.insert(result, storage);
+        }
+    }
+    let mut reads = BTreeSet::new();
+    let mut writes = BTreeSet::new();
+    let mut instructions: Vec<&Instruction> = Vec::new();
+    instructions.extend(module.types_global_values.iter());
+    for function in &module.functions {
+        for block in &function.blocks {
+            instructions.extend(block.instructions.iter());
+        }
+    }
+    let record = |origins: &HashMap<u32, BTreeSet<(u32, bool)>>,
+                  id: u32,
+                  pointer_only: bool,
+                  target: &mut BTreeSet<Binding>| {
+        if let Some(entries) = origins.get(&id) {
+            for (variable, pointer) in entries {
+                if pointer_only && !*pointer {
+                    continue;
+                }
+                if let Some(binding) = variables.get(variable) {
+                    target.insert(*binding);
+                }
+            }
+        }
+    };
+    for instruction in instructions {
+        let opcode = instruction.class.opcode;
+        match opcode {
+            Op::Store => {
+                if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
+                    record(&origins, pointer, true, &mut writes);
+                    if origins.get(&pointer).is_none_or(BTreeSet::is_empty)
+                        && pointer_storage.get(&pointer).is_some_and(|storage| {
+                            matches!(
+                                storage,
+                                StorageClass::StorageBuffer
+                                    | StorageClass::Uniform
+                                    | StorageClass::UniformConstant
+                            )
+                        })
+                    {
+                        incomplete = true;
+                    }
+                }
+            }
+            Op::Load => {
+                if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
+                    let has_pointer = origins
+                        .get(&pointer)
+                        .is_some_and(|entries| entries.iter().any(|(_, pointer)| *pointer));
+                    if has_pointer {
+                        record(&origins, pointer, true, &mut reads);
+                    } else if pointer_storage.get(&pointer).is_some_and(|storage| {
+                        matches!(storage, StorageClass::StorageBuffer | StorageClass::Uniform)
+                    }) {
+                        incomplete = true;
+                    }
+                }
+            }
+            Op::ImageWrite => {
+                if let Some(image) = instruction.operands.first().and_then(id_ref) {
+                    record(&origins, image, false, &mut writes);
+                    if origins.get(&image).is_none_or(BTreeSet::is_empty) {
+                        incomplete = true;
+                    }
+                }
+            }
+            Op::ImageRead
+            | Op::ImageSparseRead
+            | Op::ImageSampleImplicitLod
+            | Op::ImageSampleExplicitLod
+            | Op::ImageSampleDrefImplicitLod
+            | Op::ImageSampleDrefExplicitLod
+            | Op::ImageSampleProjImplicitLod
+            | Op::ImageSampleProjExplicitLod
+            | Op::ImageSampleProjDrefImplicitLod
+            | Op::ImageSampleProjDrefExplicitLod
+            | Op::ImageFetch
+            | Op::ImageGather
+            | Op::ImageDrefGather
+            | Op::ImageSparseSampleImplicitLod
+            | Op::ImageSparseSampleExplicitLod
+            | Op::ImageSparseSampleDrefImplicitLod
+            | Op::ImageSparseSampleDrefExplicitLod
+            | Op::ImageSparseFetch
+            | Op::ImageSparseGather
+            | Op::ImageSparseDrefGather
+            | Op::ImageQuerySizeLod
+            | Op::ImageQuerySize
+            | Op::ImageQueryLod
+            | Op::ImageQueryLevels
+            | Op::ImageQuerySamples => {
+                if let Some(image) = instruction.operands.first().and_then(id_ref) {
+                    record(&origins, image, false, &mut reads);
+                }
+            }
+            Op::CopyMemory | Op::CopyMemorySized => {
+                if let Some(target) = instruction.operands.first().and_then(id_ref) {
+                    record(&origins, target, true, &mut writes);
+                }
+                if let Some(source) = instruction.operands.get(1).and_then(id_ref) {
+                    record(&origins, source, true, &mut reads);
+                }
+            }
+            Op::ArrayLength | Op::UntypedPrefetchKHR => {
+                if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
+                    record(&origins, pointer, true, &mut reads);
+                }
+            }
+            Op::UntypedArrayLengthKHR => {
+                if let Some(pointer) = instruction.operands.get(1).and_then(id_ref) {
+                    record(&origins, pointer, true, &mut reads);
+                }
+            }
+            opcode if is_atomic_opcode(opcode) => {
+                if let Some(pointer) = instruction.operands.first().and_then(id_ref) {
+                    if opcode == Op::AtomicLoad {
+                        record(&origins, pointer, true, &mut reads);
+                    } else {
+                        record(&origins, pointer, true, &mut writes);
+                    }
+                    if origins.get(&pointer).is_none_or(BTreeSet::is_empty)
+                        && pointer_storage.get(&pointer).is_some_and(|storage| {
+                            matches!(
+                                storage,
+                                StorageClass::StorageBuffer
+                                    | StorageClass::Uniform
+                                    | StorageClass::UniformConstant
+                            )
+                        })
+                    {
+                        incomplete = true;
+                    }
+                }
+            }
+            Op::SampledImage
+            | Op::AccessChain
+            | Op::InBoundsAccessChain
+            | Op::PtrAccessChain
+            | Op::InBoundsPtrAccessChain
+            | Op::UntypedAccessChainKHR
+            | Op::UntypedInBoundsAccessChainKHR
+            | Op::UntypedPtrAccessChainKHR
+            | Op::UntypedInBoundsPtrAccessChainKHR
+            | Op::CopyObject
+            | Op::Bitcast
+            | Op::Phi
+            | Op::Select
+            | Op::FunctionCall
+            | Op::ReturnValue
+            | Op::Return
+            | Op::BufferPointerEXT
+            | Op::UntypedImageTexelPointerEXT
+            | Op::Function
+            | Op::Label
+            | Op::Variable
+            | Op::Undef
+            | Op::Image
+            | Op::ImageTexelPointer => {}
+            _ => {
+                for id in instruction.operands.iter().filter_map(id_ref) {
+                    if origins
+                        .get(&id)
+                        .is_some_and(|entries| entries.iter().any(|(_, pointer)| *pointer))
+                    {
+                        incomplete = true;
+                    }
+                }
+            }
+        }
+    }
+    for instruction in module.types_global_values.iter() {
+        if let Some(result) = instruction.result_id
+            && let Some(result_type) = instruction.result_type
+            && let Some(storage) = types.pointer_storage(result_type)
+            && matches!(
+                storage,
+                StorageClass::StorageBuffer | StorageClass::Uniform | StorageClass::UniformConstant
+            )
+            && !matches!(instruction.class.opcode, Op::Variable | Op::Undef)
+            && origins.get(&result).is_none_or(BTreeSet::is_empty)
+        {
+            incomplete = true;
+        }
+    }
+    Some(AccessSet {
+        reads,
+        writes,
+        complete: !incomplete,
+    })
+}
+
+fn classify_variable(
+    types: &TypeIndex,
+    decorations: &DecorationIndex,
+    storage: StorageClass,
+    pointee: Option<u32>,
+) -> Option<BindingClass> {
+    match storage {
+        StorageClass::StorageBuffer => Some(BindingClass::UnorderedAccess),
+        StorageClass::Uniform => {
+            let layout = pointee.and_then(|ty| peel_array(types, ty));
+            if layout.is_some_and(|ty| decorations.has(ty, Decoration::BufferBlock)) {
+                Some(BindingClass::UnorderedAccess)
+            } else {
+                Some(BindingClass::ConstantBuffer)
+            }
+        }
+        StorageClass::UniformConstant => {
+            let ty = peel_array(types, pointee?)?;
+            match types.node(ty)? {
+                TypeNode::Image { sampled, .. } => Some(if *sampled == 2 {
+                    BindingClass::UnorderedAccess
+                } else {
+                    BindingClass::ShaderResource
+                }),
+                TypeNode::SampledImage { .. }
+                | TypeNode::Sampler
+                | TypeNode::AccelerationStructure => Some(BindingClass::ShaderResource),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn peel_array(types: &TypeIndex, mut ty: u32) -> Option<u32> {
+    for _ in 0..16 {
+        match types.node(ty)? {
+            TypeNode::Array { element, .. } => ty = *element,
+            TypeNode::RuntimeArray { element } => ty = *element,
+            _ => return Some(ty),
+        }
+    }
+    None
+}
+
+fn add_origins(
+    map: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
+    id: u32,
+    incoming: impl IntoIterator<Item = (u32, bool)>,
+) -> bool {
+    let entry = map.entry(id).or_default();
+    let before = entry.len();
+    entry.extend(incoming);
+    entry.len() != before
+}
+
+fn origins_of(origins: &HashMap<u32, BTreeSet<(u32, bool)>>, id: u32) -> Vec<(u32, bool)> {
+    origins
+        .get(&id)
+        .map(|entries| entries.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+fn propagate(
+    instruction: &Instruction,
+    current_function: Option<u32>,
+    function_params: &HashMap<u32, Vec<u32>>,
+    origins: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
+    returns: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
+) -> bool {
+    let opcode = instruction.class.opcode;
+    let Some(result_id) = instruction.result_id else {
+        if opcode == Op::ReturnValue
+            && let Some(function) = current_function
+            && let Some(value) = instruction.operands.first().and_then(id_ref)
+        {
+            let incoming = origins_of(origins, value);
+            return add_origins(returns, function, incoming);
+        }
+        return false;
+    };
+    match opcode {
+        Op::AccessChain
+        | Op::InBoundsAccessChain
+        | Op::PtrAccessChain
+        | Op::InBoundsPtrAccessChain => {
+            let Some(base) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let incoming = origins_of(origins, base);
+            add_origins(origins, result_id, incoming)
+        }
+        Op::UntypedAccessChainKHR
+        | Op::UntypedInBoundsAccessChainKHR
+        | Op::UntypedPtrAccessChainKHR
+        | Op::UntypedInBoundsPtrAccessChainKHR => {
+            let Some(base) = instruction.operands.get(1).and_then(id_ref) else {
+                return false;
+            };
+            let incoming = origins_of(origins, base);
+            add_origins(origins, result_id, incoming)
+        }
+        Op::CopyObject | Op::Bitcast | Op::BufferPointerEXT => {
+            let Some(source) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let incoming = origins_of(origins, source);
+            add_origins(origins, result_id, incoming)
+        }
+        Op::Phi => {
+            let incoming: Vec<(u32, bool)> = instruction
+                .operands
+                .iter()
+                .step_by(2)
+                .filter_map(id_ref)
+                .flat_map(|id| origins_of(origins, id))
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        Op::Select => {
+            let incoming: Vec<(u32, bool)> = instruction
+                .operands
+                .iter()
+                .skip(1)
+                .take(2)
+                .filter_map(id_ref)
+                .flat_map(|id| origins_of(origins, id))
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        Op::Load => {
+            let Some(pointer) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let incoming: Vec<(u32, bool)> = origins_of(origins, pointer)
+                .into_iter()
+                .map(|(variable, _)| (variable, false))
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        Op::SampledImage => {
+            let Some(image) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let incoming = origins_of(origins, image);
+            add_origins(origins, result_id, incoming)
+        }
+        Op::UntypedImageTexelPointerEXT | Op::ImageTexelPointer => {
+            let image_index = usize::from(opcode == Op::UntypedImageTexelPointerEXT) + 1;
+            let Some(image) = instruction.operands.get(image_index).and_then(id_ref) else {
+                return false;
+            };
+            let incoming: Vec<(u32, bool)> = origins_of(origins, image)
+                .into_iter()
+                .map(|(variable, _)| (variable, true))
+                .collect();
+            add_origins(origins, result_id, incoming)
+        }
+        Op::FunctionCall => {
+            let Some(function) = instruction.operands.first().and_then(id_ref) else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(returned) = returns.get(&function) {
+                let incoming: Vec<(u32, bool)> = returned.iter().copied().collect();
+                changed |= add_origins(origins, result_id, incoming);
+            }
+            if let Some(params) = function_params.get(&function) {
+                for (index, parameter) in params.iter().enumerate() {
+                    let Some(argument) = instruction.operands.get(index + 1).and_then(id_ref)
+                    else {
+                        continue;
+                    };
+                    let incoming = origins_of(origins, argument);
+                    changed |= add_origins(origins, *parameter, incoming);
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn commutative_atomic(opcode: Op) -> bool {
+    matches!(
+        opcode,
+        Op::AtomicIAdd
+            | Op::AtomicIIncrement
+            | Op::AtomicSMin
+            | Op::AtomicUMin
+            | Op::AtomicSMax
+            | Op::AtomicUMax
+            | Op::AtomicAnd
+            | Op::AtomicOr
+            | Op::AtomicXor
+    )
+}
+
+fn is_atomic_opcode(opcode: Op) -> bool {
+    commutative_atomic(opcode)
+        || matches!(
+            opcode,
+            Op::AtomicLoad
+                | Op::AtomicStore
+                | Op::AtomicExchange
+                | Op::AtomicCompareExchange
+                | Op::AtomicCompareExchangeWeak
+                | Op::AtomicIDecrement
+                | Op::AtomicISub
+                | Op::AtomicFlagTestAndSet
+                | Op::AtomicFlagClear
+        )
+}
+
+pub fn dxbc(code: &[u8]) -> Option<AccessSet> {
+    crate::dxbc::access(code)
+}
+
+pub fn dxil_ir(ir: &str) -> Option<AccessSet> {
+    crate::dxil::access(ir)
+}
+
+pub fn msl(
+    source: &str,
+    function: &str,
+    options: &crate::msl::CompileOptions,
+) -> Option<AccessSet> {
+    crate::msl::binding_access(source, function, options)
+}
+
+pub fn air(module: &crate::metallib::air::Module, function: &str) -> Option<AccessSet> {
+    crate::metallib::air::access(module, function)
+}
+
+pub fn metallib(data: &[u8], function: &str) -> Option<AccessSet> {
+    let library = crate::metallib::Library::parse(data).ok()?;
+    let entry = library
+        .functions
+        .iter()
+        .find(|entry| entry.name == function)?;
+    let bitcode = entry.bitcode.as_deref()?;
+    let module = crate::metallib::air::decode(bitcode).ok()?;
+    air(&module, function)
+}

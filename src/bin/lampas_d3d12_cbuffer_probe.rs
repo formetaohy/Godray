@@ -192,6 +192,54 @@ fn upload_buffer(
 }
 
 fn create_root_signature(device: &ID3D12Device, mode: &str) -> Result<ID3D12RootSignature, String> {
+    if mode == "readonly" {
+        let parameters = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 1,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: parameters.len() as u32,
+            pParameters: parameters.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error_blob: Option<ID3DBlob> = None;
+        unsafe {
+            D3D12SerializeRootSignature(
+                &desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                Some(&mut error_blob),
+            )
+        }
+        .map_err(|error| format!("root signature serialize: {error}"))?;
+        let blob = blob.ok_or_else(|| "root signature blob missing".to_owned())?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        return unsafe { device.CreateRootSignature(0, bytes) }
+            .map_err(|error| format!("root signature: {error}"));
+    }
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
         NumDescriptors: if mode == "unbounded" { u32::MAX } else { 2 },
@@ -273,6 +321,7 @@ fn load_shader(mode: &str) -> Result<Vec<u8>, String> {
     let file = match mode {
         "fixed" => "cbuffer_fixed_cs68.dxil",
         "unbounded" => "cbuffer_unbounded_cs68.dxil",
+        "readonly" => "readonly_uav_cs68.dxil",
         other => return Err(format!("unknown cbuffer array mode {other}")),
     };
     let path = directory.join(file);
@@ -353,6 +402,23 @@ fn run() -> Result<(), String> {
         "probe-output",
     )?;
     let output_address = unsafe { output.GetGPUVirtualAddress() };
+    let readonly = mode == "readonly";
+    let input = if readonly {
+        Some(create_buffer(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            16,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+            "readonly-input",
+        )?)
+    } else {
+        None
+    };
+    let input_address = input
+        .as_ref()
+        .map(|buffer| unsafe { buffer.GetGPUVirtualAddress() })
+        .unwrap_or(0);
     let heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -393,10 +459,10 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("fence: {error}"))?;
     let fence_event = unsafe { CreateEventW(None, false, false, None) }
         .map_err(|error| format!("event: {error}"))?;
+    let mut fence_value = 0u64;
     let limit = std::env::var("LAMPAS_PROBE_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
-    let mut fence_value = 0u64;
     let mut frames = 0u32;
     let result = (|| -> Result<(), String> {
         while KEEP_RUNNING.load(Ordering::SeqCst) {
@@ -410,9 +476,17 @@ fn run() -> Result<(), String> {
                 list.Reset(allocator, Some(&pipeline))
                     .map_err(|error| format!("list reset: {error}"))?;
                 list.SetComputeRootSignature(&root);
-                list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
-                list.SetComputeRootUnorderedAccessView(1, output_address);
+                if readonly {
+                    list.SetComputeRootUnorderedAccessView(0, input_address);
+                    list.SetComputeRootUnorderedAccessView(1, output_address);
+                } else {
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootDescriptorTable(
+                        0,
+                        heap.GetGPUDescriptorHandleForHeapStart(),
+                    );
+                    list.SetComputeRootUnorderedAccessView(1, output_address);
+                }
                 list.Dispatch(1, 1, 1);
                 list.Close()
                     .map_err(|error| format!("list close: {error}"))?;

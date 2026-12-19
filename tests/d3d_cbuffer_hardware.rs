@@ -123,6 +123,106 @@ fn run_ok(registry: &Path, arguments: &[&str], label: &str) -> String {
 }
 
 #[test]
+fn readonly_uav_capture_reuses_content_and_replays_hardware() {
+    let shaders = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("crates")
+        .join("lampas-shader")
+        .join("tests")
+        .join("fixtures");
+    let directory = TempDir::new("readonly");
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let target = match launch(&registry, "readonly-probe", &shaders, "readonly") {
+        Ok(target) => target,
+        Err(reason) if skip(&reason) => {
+            eprintln!("skipping Direct3D 12 readonly UAV hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("readonly UAV probe launch failed: {reason}"),
+    };
+    let capture_path = directory.path().join("readonly.lcap");
+    let capture_arg = capture_path.to_string_lossy().into_owned();
+    let output = lampas(
+        &registry,
+        &[
+            "capture",
+            "--target",
+            &target.name,
+            "--frames",
+            "2",
+            "--timeout",
+            "30",
+            "--out",
+            &capture_arg,
+        ],
+    );
+    if !output.status.success() {
+        let reason = format!(
+            "capture failed:\nstdout:{}\nstderr:{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        if skip(&reason) {
+            eprintln!("skipping Direct3D 12 readonly UAV hardware test: {reason}");
+            return;
+        }
+        panic!("readonly UAV capture failed: {reason}");
+    }
+    drop(target);
+    let capture =
+        lampas_direct3d::file::Capture::load(&capture_path, lampas_format::Verification::Complete)
+            .unwrap_or_else(|error| panic!("readonly capture load failed: {error}"));
+    let frames: Vec<u32> = capture.frame_indices().into_iter().take(2).collect();
+    assert_eq!(frames.len(), 2, "capture must hold two frames");
+    let resource_named = |name: &str| {
+        capture
+            .resources
+            .values()
+            .find(|resource| resource.name == name)
+            .map(|resource| resource.id)
+            .unwrap_or_else(|| panic!("capture holds no {name} resource"))
+    };
+    let input = resource_named("readonly-input");
+    let output = resource_named("probe-output");
+    for &frame in &frames {
+        assert!(
+            capture.content_reuses_start.contains(&(frame, input)),
+            "read-only UAV input was not reused in frame {frame}"
+        );
+        assert!(
+            !capture.content_reuses_start.contains(&(frame, output)),
+            "written UAV output was marked reused in frame {frame}"
+        );
+        assert!(
+            capture
+                .content(frame, output, ContentStage::End)
+                .is_some_and(|content| content.len() >= 4),
+            "frame {frame} lacks output content"
+        );
+    }
+    let stats = lampas_direct3d::file::content_capture_stats(&capture);
+    assert!(
+        stats.reused >= 2 && stats.reused_bytes > 0,
+        "readonly UAV capture must report reused content statistics: {stats:?}"
+    );
+    let replay = run_ok(
+        &registry,
+        &[
+            "replay",
+            &capture_arg,
+            "--frame",
+            &frames[0].to_string(),
+            "--validate",
+        ],
+        "readonly UAV replay",
+    );
+    assert!(
+        replay.contains("compare identical") && replay.contains("validation errors 0"),
+        "readonly UAV replay is not clean:\n{replay}"
+    );
+}
+
+#[test]
 fn constant_buffer_array_capture_reflection_constants_and_replay_hardware() {
     let shaders = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("crates")

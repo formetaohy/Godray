@@ -1,3 +1,4 @@
+mod access;
 pub mod bitcode;
 pub mod counts;
 pub mod meshout;
@@ -13,6 +14,8 @@ pub mod signature;
 pub mod state;
 pub mod text;
 pub mod trace;
+
+pub(crate) use access::access;
 
 pub fn is_dxil_container(code: &[u8]) -> bool {
     if code.len() < 32 || &code[..4] != b"DXBC" {

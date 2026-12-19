@@ -6247,6 +6247,12 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
         return Ok(None);
     };
     let frame = active.frame;
+    let mut writes = active.writes;
+    writes.extend(reference::shader_writes(
+        &guard.records,
+        &active.commands,
+        &guard.view_resources,
+    ));
     let debug_messages = collect_debug_messages(
         guard,
         Some(frame),
@@ -6260,7 +6266,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     let resources: Vec<(u32, usize, md::ResourceDesc)> = active
         .start
         .keys()
-        .filter(|id| active.writes.contains(id))
+        .filter(|id| writes.contains(id))
         .filter_map(|id| {
             guard
                 .resources
@@ -6276,7 +6282,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     for (id, data) in &active.start {
         stats.captured = stats.captured.saturating_add(1);
         stats.captured_bytes = stats.captured_bytes.saturating_add(data.len() as u64);
-        if !active.writes.contains(id) {
+        if !writes.contains(id) {
             stats.reused = stats.reused.saturating_add(1);
             stats.reused_bytes = stats.reused_bytes.saturating_add(data.len() as u64);
         }
@@ -6362,7 +6368,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
             resource: ObjectId::from_raw(id),
             data,
         });
-        if !active.writes.contains(&id) {
+        if !writes.contains(&id) {
             guard
                 .records
                 .push(md::Record::ContentReuse(lampas_model::ContentReuse {
