@@ -196,8 +196,12 @@ fn commands_classify_actions_and_expose_sbt_regions() {
     ];
     assert!(actions.iter().all(Command::is_action));
     let states = [
-        Command::EndRenderPass,
-        Command::EndRendering,
+        Command::EndRenderPass {
+            fragment_density_offsets: Vec::new(),
+        },
+        Command::EndRendering {
+            fragment_density_offsets: Vec::new(),
+        },
         Command::MarkerEnd,
         Command::BindPipeline {
             bind_point: 0,
@@ -206,6 +210,7 @@ fn commands_classify_actions_and_expose_sbt_regions() {
         Command::SetDeviceMask { mask: 1 },
         Command::NextSubpass {
             subpass_contents: 0,
+            fragment_density_offsets: Vec::new(),
         },
         Command::ConditionalRenderingEnd,
     ];
@@ -2129,4 +2134,53 @@ fn host_acceleration_events_round_trip() {
         reader.finish().unwrap();
         assert_eq!(decoded, event);
     }
+}
+
+#[test]
+fn render_pass_end_commands_decode_fragment_density_offsets() {
+    use lampas_model::vulkan::{Offset2D, command::put_fragment_density_offsets};
+
+    let offsets = vec![Offset2D { x: -8, y: 4 }, Offset2D { x: 12, y: -16 }];
+    let mut writer = Writer::new();
+    writer.u8(tag::NEXT_SUBPASS);
+    writer.u32(1);
+    put_fragment_density_offsets(&mut writer, &offsets).unwrap();
+    writer.u8(tag::END_RENDER_PASS);
+    put_fragment_density_offsets(&mut writer, &offsets).unwrap();
+    writer.u8(tag::END_RENDERING);
+    put_fragment_density_offsets(&mut writer, &offsets).unwrap();
+
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let next = Command::decode(&mut reader).unwrap();
+    let Command::NextSubpass {
+        subpass_contents,
+        fragment_density_offsets,
+    } = &next
+    else {
+        panic!("expected next subpass");
+    };
+    assert_eq!(*subpass_contents, 1);
+    assert_eq!(fragment_density_offsets, &offsets);
+    assert_eq!(next.to_string(), "NextSubpass(1) offsets=-8,4;12,-16");
+    let end_pass = Command::decode(&mut reader).unwrap();
+    assert!(matches!(
+        end_pass,
+        Command::EndRenderPass {
+            ref fragment_density_offsets
+        } if fragment_density_offsets == &offsets
+    ));
+    assert_eq!(end_pass.to_string(), "EndRenderPass offsets=-8,4;12,-16");
+    let end_rendering = Command::decode(&mut reader).unwrap();
+    assert!(matches!(
+        end_rendering,
+        Command::EndRendering {
+            ref fragment_density_offsets
+        } if fragment_density_offsets == &offsets
+    ));
+    assert_eq!(
+        end_rendering.to_string(),
+        "EndRendering offsets=-8,4;12,-16"
+    );
+    reader.finish().unwrap();
 }

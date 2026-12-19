@@ -2383,6 +2383,12 @@ pub fn begin_recording_shared(
                 rendering: rendering_inheritance(inheritance.p_next),
                 tile_shading: crate::translate::tile_shading(inheritance.p_next),
                 custom_resolve: crate::translate::custom_resolve(inheritance.p_next),
+                attachment_location: crate::translate::rendering_attachment_location(
+                    inheritance.p_next,
+                ),
+                input_attachment_index: crate::translate::rendering_input_attachment_index(
+                    inheritance.p_next,
+                ),
             }
         }),
     });

@@ -39,6 +39,12 @@ pub struct Rect {
     pub extent: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offset2D {
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Viewport {
     pub x: f32,
@@ -632,8 +638,11 @@ pub enum Command {
     },
     NextSubpass {
         subpass_contents: u32,
+        fragment_density_offsets: Vec<Offset2D>,
     },
-    EndRenderPass,
+    EndRenderPass {
+        fragment_density_offsets: Vec<Offset2D>,
+    },
     BeginRendering {
         flags: u32,
         layer_count: u32,
@@ -646,7 +655,9 @@ pub enum Command {
         density_map: Option<RateAttachment>,
         tile_shading: Option<RenderPassTileShading>,
     },
-    EndRendering,
+    EndRendering {
+        fragment_density_offsets: Vec<Offset2D>,
+    },
     BeginCustomResolve,
     BeginShaderInstrumentation {
         instrumentation: ObjectId,
@@ -1384,6 +1395,27 @@ fn get_rect(reader: &mut Reader<'_>) -> Result<Rect> {
         offset: get_ints(reader)?,
         extent: get_uints(reader)?,
     })
+}
+
+pub fn put_fragment_density_offsets(writer: &mut Writer, offsets: &[Offset2D]) -> Result<()> {
+    writer.count(offsets.len())?;
+    for offset in offsets {
+        writer.i32(offset.x);
+        writer.i32(offset.y);
+    }
+    Ok(())
+}
+
+fn get_fragment_density_offsets(reader: &mut Reader<'_>) -> Result<Vec<Offset2D>> {
+    let count = reader.count()?;
+    let mut offsets = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        offsets.push(Offset2D {
+            x: reader.i32()?,
+            y: reader.i32()?,
+        });
+    }
+    Ok(offsets)
 }
 
 pub fn put_viewport(writer: &mut Writer, viewport: &Viewport) {
@@ -2598,6 +2630,16 @@ impl Command {
                 |total, sample| total.saturating_add(heap_vec(&sample.locations)),
             ),
             Self::BeginRendering { colors, .. } => heap_vec(colors),
+            Self::NextSubpass {
+                fragment_density_offsets,
+                ..
+            }
+            | Self::EndRenderPass {
+                fragment_density_offsets,
+            }
+            | Self::EndRendering {
+                fragment_density_offsets,
+            } => heap_vec(fragment_density_offsets),
             Self::BindDescriptorSets {
                 sets,
                 dynamic_offsets,
@@ -2720,9 +2762,6 @@ impl Command {
             | Self::BindTileMemory { .. }
             | Self::BuildClusterAccelerationStructure { .. }
             | Self::BuildPartitionedAccelerationStructures { .. }
-            | Self::NextSubpass { .. }
-            | Self::EndRenderPass
-            | Self::EndRendering
             | Self::BeginCustomResolve
             | Self::BeginShaderInstrumentation { .. }
             | Self::EndShaderInstrumentation
@@ -2907,7 +2946,9 @@ impl Command {
                 attachments: get_vec(reader, get_object)?,
                 sample_locations: get_vec(reader, get_pass_locations)?,
             },
-            tag::END_RENDER_PASS => Self::EndRenderPass,
+            tag::END_RENDER_PASS => Self::EndRenderPass {
+                fragment_density_offsets: get_fragment_density_offsets(reader)?,
+            },
             tag::BEGIN_RENDERING => Self::BeginRendering {
                 flags: reader.u32()?,
                 layer_count: reader.u32()?,
@@ -2920,7 +2961,9 @@ impl Command {
                 density_map: get_optional_rate(reader)?,
                 tile_shading: get_optional_tile_shading(reader)?,
             },
-            tag::END_RENDERING => Self::EndRendering,
+            tag::END_RENDERING => Self::EndRendering {
+                fragment_density_offsets: get_fragment_density_offsets(reader)?,
+            },
             tag::BEGIN_CUSTOM_RESOLVE => Self::BeginCustomResolve,
             tag::BEGIN_SHADER_INSTRUMENTATION => Self::BeginShaderInstrumentation {
                 instrumentation: get_object(reader)?,
@@ -3059,6 +3102,7 @@ impl Command {
             },
             tag::NEXT_SUBPASS => Self::NextSubpass {
                 subpass_contents: reader.u32()?,
+                fragment_density_offsets: get_fragment_density_offsets(reader)?,
             },
             tag::RESOLVE_IMAGE => Self::ResolveImage {
                 source: get_object(reader)?,
@@ -3624,6 +3668,23 @@ impl Command {
     }
 }
 
+fn write_density_offsets(
+    formatter: &mut std::fmt::Formatter<'_>,
+    offsets: &[Offset2D],
+) -> std::fmt::Result {
+    if offsets.is_empty() {
+        return Ok(());
+    }
+    write!(formatter, " offsets=")?;
+    for (index, offset) in offsets.iter().enumerate() {
+        if index > 0 {
+            formatter.write_str(";")?;
+        }
+        write!(formatter, "{},{}", offset.x, offset.y)?;
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3647,10 +3708,19 @@ impl std::fmt::Display for Command {
                 }
                 Ok(())
             }
-            Self::NextSubpass { subpass_contents } => {
-                write!(formatter, "NextSubpass({subpass_contents})")
+            Self::NextSubpass {
+                subpass_contents,
+                fragment_density_offsets,
+            } => {
+                write!(formatter, "NextSubpass({subpass_contents})")?;
+                write_density_offsets(formatter, fragment_density_offsets)
             }
-            Self::EndRenderPass => formatter.write_str("EndRenderPass"),
+            Self::EndRenderPass {
+                fragment_density_offsets,
+            } => {
+                formatter.write_str("EndRenderPass")?;
+                write_density_offsets(formatter, fragment_density_offsets)
+            }
             Self::BeginRendering {
                 area,
                 colors,
@@ -3668,7 +3738,12 @@ impl std::fmt::Display for Command {
                 depth.is_some(),
                 stencil.is_some()
             ),
-            Self::EndRendering => formatter.write_str("EndRendering"),
+            Self::EndRendering {
+                fragment_density_offsets,
+            } => {
+                formatter.write_str("EndRendering")?;
+                write_density_offsets(formatter, fragment_density_offsets)
+            }
             Self::BeginCustomResolve => formatter.write_str("BeginCustomResolve"),
             Self::BeginShaderInstrumentation { instrumentation } => {
                 write!(formatter, "BeginShaderInstrumentation(#{instrumentation})")

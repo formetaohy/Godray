@@ -6,7 +6,11 @@ use crate::error::Result;
 use crate::vulkan::HostSerializedStructure;
 use crate::vulkan::RenderPassTileShading;
 use crate::vulkan::gpa::{GpaClockModeInfo, GpaDeviceClockInfo, MAX_GPA_RESULT_BYTES};
-use crate::vulkan::object::CustomResolve;
+use crate::vulkan::object::{
+    CustomResolve, RenderingAttachmentLocation, RenderingInputAttachmentIndex,
+    get_optional_rendering_attachment_location, get_optional_rendering_input_attachment_index,
+    put_optional_rendering_attachment_location, put_optional_rendering_input_attachment_index,
+};
 use crate::vulkan::video::VideoSessionParametersUpdate;
 
 fn put_option_object(writer: &mut Writer, value: Option<ObjectId>) {
@@ -63,6 +67,8 @@ pub struct RecordingInheritance {
     pub rendering: Option<RenderingInheritance>,
     pub tile_shading: Option<RenderPassTileShading>,
     pub custom_resolve: Option<CustomResolve>,
+    pub attachment_location: Option<RenderingAttachmentLocation>,
+    pub input_attachment_index: Option<RenderingInputAttachmentIndex>,
 }
 
 impl RecordingInheritance {
@@ -96,6 +102,11 @@ impl RecordingInheritance {
             }
             None => writer.bool(false),
         }
+        put_optional_rendering_attachment_location(writer, self.attachment_location.as_ref())?;
+        put_optional_rendering_input_attachment_index(
+            writer,
+            self.input_attachment_index.as_ref(),
+        )?;
         Ok(())
     }
 
@@ -125,6 +136,8 @@ impl RecordingInheritance {
             } else {
                 None
             },
+            attachment_location: get_optional_rendering_attachment_location(reader)?,
+            input_attachment_index: get_optional_rendering_input_attachment_index(reader)?,
         })
     }
 }

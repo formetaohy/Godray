@@ -1428,6 +1428,119 @@ fn get_custom_resolve(reader: &mut Reader<'_>) -> Result<Option<CustomResolve>> 
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderingAttachmentLocation {
+    pub color_attachment_count: u32,
+    pub color_attachment_locations: Vec<u32>,
+}
+
+impl RenderingAttachmentLocation {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.color_attachment_count);
+        put_vec(
+            writer,
+            &self.color_attachment_locations,
+            |writer, location| {
+                writer.u32(*location);
+                Ok(())
+            },
+        )
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            color_attachment_count: reader.u32()?,
+            color_attachment_locations: get_vec(reader, |reader| Ok(reader.u32()?))?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderingInputAttachmentIndex {
+    pub color_attachment_count: u32,
+    pub color_attachment_input_indices: Vec<u32>,
+    pub depth_input_attachment_index: Option<u32>,
+    pub stencil_input_attachment_index: Option<u32>,
+}
+
+impl RenderingInputAttachmentIndex {
+    pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.color_attachment_count);
+        put_vec(
+            writer,
+            &self.color_attachment_input_indices,
+            |writer, index| {
+                writer.u32(*index);
+                Ok(())
+            },
+        )?;
+        put_option_u32(writer, self.depth_input_attachment_index);
+        put_option_u32(writer, self.stencil_input_attachment_index);
+        Ok(())
+    }
+
+    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            color_attachment_count: reader.u32()?,
+            color_attachment_input_indices: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            depth_input_attachment_index: get_option_u32(reader)?,
+            stencil_input_attachment_index: get_option_u32(reader)?,
+        })
+    }
+}
+
+pub(crate) fn put_optional_rendering_attachment_location(
+    writer: &mut Writer,
+    value: Option<&RenderingAttachmentLocation>,
+) -> Result<()> {
+    match value {
+        Some(value) => {
+            writer.bool(true);
+            value.encode(writer)
+        }
+        None => {
+            writer.bool(false);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn get_optional_rendering_attachment_location(
+    reader: &mut Reader<'_>,
+) -> Result<Option<RenderingAttachmentLocation>> {
+    if reader.bool()? {
+        Ok(Some(RenderingAttachmentLocation::decode(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn put_optional_rendering_input_attachment_index(
+    writer: &mut Writer,
+    value: Option<&RenderingInputAttachmentIndex>,
+) -> Result<()> {
+    match value {
+        Some(value) => {
+            writer.bool(true);
+            value.encode(writer)
+        }
+        None => {
+            writer.bool(false);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn get_optional_rendering_input_attachment_index(
+    reader: &mut Reader<'_>,
+) -> Result<Option<RenderingInputAttachmentIndex>> {
+    if reader.bool()? {
+        Ok(Some(RenderingInputAttachmentIndex::decode(reader)?))
+    } else {
+        Ok(None)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubpassShadingPipeline {
     pub render_pass: ObjectId,
@@ -1580,6 +1693,8 @@ pub struct GraphicsPipeline {
     pub fragment_shading_rate_enum: Option<PipelineFragmentShadingRateEnum>,
     pub representative_fragment_test: Option<bool>,
     pub custom_resolve: Option<CustomResolve>,
+    pub attachment_location: Option<RenderingAttachmentLocation>,
+    pub input_attachment_index: Option<RenderingInputAttachmentIndex>,
     pub binaries: Vec<ObjectId>,
 }
 
@@ -1892,6 +2007,11 @@ impl GraphicsPipeline {
             None => writer.bool(false),
         }
         put_custom_resolve(writer, self.custom_resolve.as_ref())?;
+        put_optional_rendering_attachment_location(writer, self.attachment_location.as_ref())?;
+        put_optional_rendering_input_attachment_index(
+            writer,
+            self.input_attachment_index.as_ref(),
+        )?;
         put_vec(writer, &self.binaries, |writer, id| {
             writer.u32(id.raw());
             Ok(())
@@ -2147,6 +2267,8 @@ impl GraphicsPipeline {
             false => None,
         };
         let custom_resolve = get_custom_resolve(reader)?;
+        let attachment_location = get_optional_rendering_attachment_location(reader)?;
+        let input_attachment_index = get_optional_rendering_input_attachment_index(reader)?;
         let binaries = get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?;
         Ok(Self {
             layout,
@@ -2219,6 +2341,8 @@ impl GraphicsPipeline {
             fragment_shading_rate_enum,
             representative_fragment_test,
             custom_resolve,
+            attachment_location,
+            input_attachment_index,
             binaries,
         })
     }

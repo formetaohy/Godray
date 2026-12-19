@@ -3,10 +3,13 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::ClearValue;
 use lampas_model::codec::put_clear;
 use lampas_model::vulkan::command::{
-    put_attachment, put_object, put_optional_attachment, put_optional_rate,
-    put_optional_shading_rate, put_optional_tile_shading, put_pass_locations, put_rect, tag,
+    put_attachment, put_fragment_density_offsets, put_object, put_optional_attachment,
+    put_optional_rate, put_optional_shading_rate, put_optional_tile_shading, put_pass_locations,
+    put_rect, tag,
 };
-use lampas_model::vulkan::{Attachment, Object, PassSampleLocations, Rect, SampleLocation};
+use lampas_model::vulkan::{
+    Attachment, Object, Offset2D, PassSampleLocations, Rect, SampleLocation,
+};
 
 use crate::emit::{
     emit_command, framebuffer_views_shared, handle_of, stencil_range, view_range_shared,
@@ -249,12 +252,14 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
     });
 }
 
-pub fn end_rendering(entry: &crate::state::RecordingEntry) {
+pub fn end_rendering(entry: &crate::state::RecordingEntry, offsets: &[Offset2D]) {
     if !tables().capturing() {
         return;
     }
     emit_command(entry, |state, writer| {
         writer.u8(tag::END_RENDERING);
+        put_fragment_density_offsets(writer, offsets)
+            .expect("lampas fragment density offsets fit the capture format");
         state.colors = ColorState::Absent;
     });
 }
@@ -691,7 +696,11 @@ fn color_attachment_formats(
     }
 }
 
-pub fn next_subpass(entry: &crate::state::RecordingEntry, contents: vk::SubpassContents) {
+pub fn next_subpass(
+    entry: &crate::state::RecordingEntry,
+    contents: vk::SubpassContents,
+    offsets: &[Offset2D],
+) {
     if !tables().capturing() {
         return;
     }
@@ -699,18 +708,22 @@ pub fn next_subpass(entry: &crate::state::RecordingEntry, contents: vk::SubpassC
     emit_command(entry, |state, writer| {
         writer.u8(tag::NEXT_SUBPASS);
         writer.u32(contents);
+        put_fragment_density_offsets(writer, offsets)
+            .expect("lampas fragment density offsets fit the capture format");
         if let ColorState::RenderPass { subpass, .. } = &mut state.colors {
             *subpass = subpass.saturating_add(1);
         }
     });
 }
 
-pub fn end_render_pass(entry: &crate::state::RecordingEntry) {
+pub fn end_render_pass(entry: &crate::state::RecordingEntry, offsets: &[Offset2D]) {
     if !tables().capturing() {
         return;
     }
     emit_command(entry, |state, writer| {
         writer.u8(tag::END_RENDER_PASS);
+        put_fragment_density_offsets(writer, offsets)
+            .expect("lampas fragment density offsets fit the capture format");
         state.colors = ColorState::Absent;
         if let Some((framebuffer, render_pass, attachments)) = state.passes.pop() {
             let views = framebuffer_views_shared(framebuffer, &attachments);

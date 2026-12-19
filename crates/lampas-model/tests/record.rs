@@ -737,6 +737,16 @@ fn recording_inheritance_round_trips_tile_shading() {
                     depth_format: 126,
                     stencil_format: 127,
                 }),
+                attachment_location: Some(lampas_model::vulkan::RenderingAttachmentLocation {
+                    color_attachment_count: 2,
+                    color_attachment_locations: vec![1, 0],
+                }),
+                input_attachment_index: Some(lampas_model::vulkan::RenderingInputAttachmentIndex {
+                    color_attachment_count: 3,
+                    color_attachment_input_indices: vec![4, 5, u32::MAX],
+                    depth_input_attachment_index: Some(2),
+                    stencil_input_attachment_index: None,
+                }),
             }),
         },
     };

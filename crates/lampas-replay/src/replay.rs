@@ -2600,6 +2600,12 @@ impl Replayer {
         let recorded_custom_resolve = recorded
             .as_ref()
             .and_then(|recorded| recorded.custom_resolve.clone());
+        let recorded_attachment_location = recorded
+            .as_ref()
+            .and_then(|recorded| recorded.attachment_location.clone());
+        let recorded_input_attachment_index = recorded
+            .as_ref()
+            .and_then(|recorded| recorded.input_attachment_index.clone());
         let usage = begin.as_ref().map(|begin| begin.usage).unwrap_or(0);
         let key = recorded
             .as_ref()
@@ -2793,6 +2799,55 @@ impl Replayer {
             tile.p_next = inheritance.p_next;
             inheritance.p_next =
                 (tile as *const crate::address::RenderPassTileShadingCreateInfoQcom).cast();
+        }
+        let attachment_location_values: Vec<u32> = recorded_attachment_location
+            .as_ref()
+            .map(|location| location.color_attachment_locations.clone())
+            .unwrap_or_default();
+        let mut attachment_location_info = recorded_attachment_location.as_ref().map(|location| {
+            vk::RenderingAttachmentLocationInfoKHR {
+                color_attachment_count: location.color_attachment_count,
+                p_color_attachment_locations: if attachment_location_values.is_empty() {
+                    std::ptr::null()
+                } else {
+                    attachment_location_values.as_ptr()
+                },
+                ..Default::default()
+            }
+        });
+        if let Some(location) = attachment_location_info.as_mut() {
+            inheritance = inheritance.push_next(location);
+        }
+        let input_attachment_colors: Vec<u32> = recorded_input_attachment_index
+            .as_ref()
+            .map(|index| index.color_attachment_input_indices.clone())
+            .unwrap_or_default();
+        let input_attachment_depth = recorded_input_attachment_index
+            .as_ref()
+            .and_then(|index| index.depth_input_attachment_index);
+        let input_attachment_stencil = recorded_input_attachment_index
+            .as_ref()
+            .and_then(|index| index.stencil_input_attachment_index);
+        let mut input_attachment_index_info =
+            recorded_input_attachment_index.as_ref().map(|index| {
+                vk::RenderingInputAttachmentIndexInfoKHR {
+                    color_attachment_count: index.color_attachment_count,
+                    p_color_attachment_input_indices: if input_attachment_colors.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        input_attachment_colors.as_ptr()
+                    },
+                    p_depth_input_attachment_index: input_attachment_depth
+                        .as_ref()
+                        .map_or(std::ptr::null(), |value| value as *const u32),
+                    p_stencil_input_attachment_index: input_attachment_stencil
+                        .as_ref()
+                        .map_or(std::ptr::null(), |value| value as *const u32),
+                    ..Default::default()
+                }
+            });
+        if let Some(index) = input_attachment_index_info.as_mut() {
+            inheritance = inheritance.push_next(index);
         }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(flags)
@@ -3025,13 +3080,33 @@ impl Replayer {
             Command::BeginRenderPass { .. } => {
                 self.begin_render_pass(capture, buffer, command, passes)?;
             }
-            Command::NextSubpass { subpass_contents } => {
-                unsafe {
-                    self.realm().device.cmd_next_subpass(
-                        buffer,
-                        vk::SubpassContents::from_raw(*subpass_contents as i32),
-                    )
-                };
+            Command::NextSubpass {
+                subpass_contents,
+                fragment_density_offsets,
+            } => {
+                let contents = vk::SubpassContents::from_raw(*subpass_contents as i32);
+                if fragment_density_offsets.is_empty() {
+                    unsafe { self.realm().device.cmd_next_subpass(buffer, contents) };
+                } else {
+                    let Some(call) = self.realm().optional.cmd_next_subpass2 else {
+                        return Err(Error::MissingExtension("VK_KHR_create_renderpass2"));
+                    };
+                    let values = offset_values(fragment_density_offsets);
+                    let end_info = crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt {
+                        s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        fragment_density_offset_count: values.len() as u32,
+                        p_fragment_density_offsets: values.as_ptr(),
+                    };
+                    let subpass_end = vk::SubpassEndInfo {
+                        p_next: (&end_info
+                            as *const crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt)
+                            .cast(),
+                        ..Default::default()
+                    };
+                    let subpass_begin = vk::SubpassBeginInfo::default().contents(contents);
+                    unsafe { call(buffer, &subpass_begin, &subpass_end) };
+                }
                 if let Some(PassState::RenderPass {
                     subpass,
                     render_pass_id,
@@ -3046,8 +3121,30 @@ impl Replayer {
                     self.enter_subpass_layouts(capture, render_pass_id, &views, current);
                 }
             }
-            Command::EndRenderPass => {
-                unsafe { self.realm().device.cmd_end_render_pass(buffer) };
+            Command::EndRenderPass {
+                fragment_density_offsets,
+            } => {
+                if fragment_density_offsets.is_empty() {
+                    unsafe { self.realm().device.cmd_end_render_pass(buffer) };
+                } else {
+                    let Some(call) = self.realm().optional.cmd_end_render_pass2 else {
+                        return Err(Error::MissingExtension("VK_KHR_create_renderpass2"));
+                    };
+                    let values = offset_values(fragment_density_offsets);
+                    let end_info = crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt {
+                        s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        fragment_density_offset_count: values.len() as u32,
+                        p_fragment_density_offsets: values.as_ptr(),
+                    };
+                    let subpass_end = vk::SubpassEndInfo {
+                        p_next: (&end_info
+                            as *const crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt)
+                            .cast(),
+                        ..Default::default()
+                    };
+                    unsafe { call(buffer, &subpass_end) };
+                }
                 self.active_attachments.clear();
                 if let Some(state) = passes.pop() {
                     let mark = state.profile();
@@ -3083,8 +3180,32 @@ impl Replayer {
                     self.begin_rendering(buffer, command, passes)?;
                 }
             }
-            Command::EndRendering => {
-                unsafe { self.realm().device.cmd_end_rendering(buffer) };
+            Command::EndRendering {
+                fragment_density_offsets,
+            } => {
+                if fragment_density_offsets.is_empty() {
+                    unsafe { self.realm().device.cmd_end_rendering(buffer) };
+                } else {
+                    let Some(call) = self.realm().optional.cmd_end_rendering2 else {
+                        return Err(Error::MissingExtension(
+                            "VK_EXT_fragment_density_map_offset",
+                        ));
+                    };
+                    let values = offset_values(fragment_density_offsets);
+                    let offsets = crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt {
+                        s_type: crate::address::STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT,
+                        p_next: std::ptr::null(),
+                        fragment_density_offset_count: values.len() as u32,
+                        p_fragment_density_offsets: values.as_ptr(),
+                    };
+                    let end_info = crate::address::RenderingEndInfoKhr {
+                        s_type: crate::address::STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+                        p_next: (&offsets
+                            as *const crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt)
+                            .cast(),
+                    };
+                    unsafe { call(buffer, &end_info) };
+                }
                 let state = passes.pop();
                 if let Some(state) = state {
                     self.end_profile(buffer, state.profile());
@@ -11527,6 +11648,16 @@ fn optional_column(values: impl Iterator<Item = Option<u64>>) -> Result<Option<V
             "a vertex buffer binding mixed present and absent sizes or strides, which no Vulkan call can express",
         )),
     }
+}
+
+fn offset_values(offsets: &[lampas_model::vulkan::Offset2D]) -> Vec<vk::Offset2D> {
+    offsets
+        .iter()
+        .map(|offset| vk::Offset2D {
+            x: offset.x,
+            y: offset.y,
+        })
+        .collect()
 }
 
 fn rect(area: &lampas_model::vulkan::Rect) -> vk::Rect2D {

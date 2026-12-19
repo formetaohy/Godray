@@ -1116,6 +1116,44 @@ fn pipeline_static_lines(pipeline: &lampas_model::vulkan::GraphicsPipeline) -> V
             resolve.stencil_format
         ));
     }
+    if let Some(location) = &pipeline.attachment_location {
+        lines.push(format!(
+            "attachmentLocations count={} locations={}",
+            location.color_attachment_count,
+            if location.color_attachment_locations.is_empty() {
+                "-".to_owned()
+            } else {
+                location
+                    .color_attachment_locations
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        ));
+    }
+    if let Some(index) = &pipeline.input_attachment_index {
+        lines.push(format!(
+            "inputAttachmentIndices count={} color={} depth={} stencil={}",
+            index.color_attachment_count,
+            if index.color_attachment_input_indices.is_empty() {
+                "-".to_owned()
+            } else {
+                index
+                    .color_attachment_input_indices
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+            index
+                .depth_input_attachment_index
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            index
+                .stencil_input_attachment_index
+                .map_or_else(|| "-".to_owned(), |value| value.to_string())
+        ));
+    }
     lines
 }
 
@@ -1227,6 +1265,38 @@ pub fn pipelines(capture: &Capture) -> String {
                             .map(|binary| label(capture, *binary))
                             .collect::<Vec<_>>()
                             .join(",")
+                    ));
+                }
+                if let Some(location) = &pipeline.attachment_location {
+                    details.push_str(&format!(
+                        " attachmentLocations={}",
+                        if location.color_attachment_locations.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            location
+                                .color_attachment_locations
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                    ));
+                }
+                if let Some(index) = &pipeline.input_attachment_index {
+                    details.push_str(&format!(
+                        " inputAttachmentIndices={}/{:?}/{:?}",
+                        if index.color_attachment_input_indices.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            index
+                                .color_attachment_input_indices
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        },
+                        index.depth_input_attachment_index,
+                        index.stencil_input_attachment_index
                     ));
                 }
                 out.push_str(&format!(

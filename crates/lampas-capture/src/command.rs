@@ -189,7 +189,7 @@ pub unsafe extern "system" fn next_subpass(
         command_buffer,
         |next, entry| {
             unsafe { (next.cmd_next_subpass)(command_buffer, contents) };
-            crate::emit::render::next_subpass(entry, contents);
+            crate::emit::render::next_subpass(entry, contents, &[]);
         },
         || {},
     );
@@ -214,7 +214,12 @@ pub unsafe extern "system" fn next_subpass2(
             if !state::tables().capturing() {
                 return;
             }
-            crate::emit::render::next_subpass(entry, unsafe { (*subpass_info).contents });
+            let offsets = if end_info.is_null() {
+                Vec::new()
+            } else {
+                crate::translate::fragment_density_offsets(unsafe { (*end_info).p_next })
+            };
+            crate::emit::render::next_subpass(entry, unsafe { (*subpass_info).contents }, &offsets);
         },
         || {},
     );
@@ -225,7 +230,7 @@ pub unsafe extern "system" fn end_render_pass(command_buffer: vk::CommandBuffer)
         command_buffer,
         |next, entry| {
             unsafe { (next.cmd_end_render_pass)(command_buffer) };
-            crate::emit::render::end_render_pass(entry);
+            crate::emit::render::end_render_pass(entry, &[]);
         },
         || {},
     );
@@ -243,7 +248,12 @@ pub unsafe extern "system" fn end_render_pass2(
                 return;
             };
             unsafe { end(command_buffer, end_info) };
-            crate::emit::render::end_render_pass(entry);
+            let offsets = if end_info.is_null() {
+                Vec::new()
+            } else {
+                crate::translate::fragment_density_offsets(unsafe { (*end_info).p_next })
+            };
+            crate::emit::render::end_render_pass(entry, &offsets);
         },
         || {},
     );
@@ -312,7 +322,7 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
                 return;
             };
             unsafe { next_end(command_buffer) };
-            crate::emit::render::end_rendering(entry);
+            crate::emit::render::end_rendering(entry, &[]);
         },
         || {},
     );
@@ -320,7 +330,7 @@ pub unsafe extern "system" fn end_rendering(command_buffer: vk::CommandBuffer) {
 
 pub unsafe extern "system" fn end_rendering2(
     command_buffer: vk::CommandBuffer,
-    info: *const std::ffi::c_void,
+    info: *const crate::address::RenderingEndInfoKhr,
 ) {
     state::with_command_buffer(
         command_buffer,
@@ -331,7 +341,21 @@ pub unsafe extern "system" fn end_rendering2(
                 return;
             };
             unsafe { next_end(command_buffer, info) };
-            crate::emit::render::end_rendering(entry);
+            let offsets = if info.is_null() {
+                Vec::new()
+            } else {
+                let info = unsafe { &*info };
+                if info.s_type != crate::address::STRUCTURE_TYPE_RENDERING_END_INFO_KHR {
+                    state::warning_now(format!(
+                        "vkCmdEndRendering2KHR carried structure type {} instead of VkRenderingEndInfoKHR",
+                        info.s_type
+                    ));
+                    Vec::new()
+                } else {
+                    crate::translate::fragment_density_offsets(info.p_next)
+                }
+            };
+            crate::emit::render::end_rendering(entry, &offsets);
         },
         || {},
     );

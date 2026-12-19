@@ -231,6 +231,16 @@ pub type FnResetGpaSessionAmd =
 pub type FnCmdCopyGpaSessionResultsAmd =
     unsafe extern "system" fn(vk::CommandBuffer, lampas_model::vulkan::gpa::GpaSessionAmd);
 
+pub type FnCmdEndRendering2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const crate::address::RenderingEndInfoKhr);
+pub type FnCmdNextSubpass2 = for<'a, 'b> unsafe extern "system" fn(
+    vk::CommandBuffer,
+    *const vk::SubpassBeginInfo<'a>,
+    *const vk::SubpassEndInfo<'b>,
+);
+pub type FnCmdEndRenderPass2 =
+    for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::SubpassEndInfo<'a>);
+
 pub struct OptionalCommands {
     pub set_logic_op: Option<FnCmdSetLogicOp>,
     pub set_color_write_enable: Option<FnCmdSetColorWriteEnable>,
@@ -267,6 +277,9 @@ pub struct OptionalCommands {
     pub set_provoking_vertex_mode: Option<FnCmdSetProvokingVertexMode>,
     pub set_line_rasterization_mode: Option<FnCmdSetLineRasterizationMode>,
     pub set_sample_locations: Option<FnCmdSetSampleLocations>,
+    pub cmd_next_subpass2: Option<FnCmdNextSubpass2>,
+    pub cmd_end_render_pass2: Option<FnCmdEndRenderPass2>,
+    pub cmd_end_rendering2: Option<FnCmdEndRendering2>,
     pub set_rendering_attachment_locations: Option<FnCmdSetRenderingAttachmentLocations>,
     pub set_rendering_input_attachment_indices: Option<FnCmdSetRenderingInputAttachmentIndices>,
     pub set_depth_clamp_enable: Option<FnCmdSetBool>,

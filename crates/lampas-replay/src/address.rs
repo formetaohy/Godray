@@ -17,6 +17,8 @@ pub const STRUCTURE_TYPE_PER_TILE_END_INFO_QCOM: i32 = 1_000_309_004;
 pub const STRUCTURE_TYPE_DISPATCH_TILE_INFO_QCOM: i32 = 1_000_309_005;
 pub const STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM: i32 = 1_000_547_003;
 pub const STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI: i32 = 1_000_369_000;
+pub const STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT: i32 = 1_000_425_002;
+pub const STRUCTURE_TYPE_RENDERING_END_INFO_KHR: i32 = 1_000_619_003;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -222,6 +224,20 @@ pub struct TileMemoryBindInfoQcom {
     pub s_type: i32,
     pub p_next: *const c_void,
     pub memory: vk::DeviceMemory,
+}
+
+#[repr(C)]
+pub struct RenderPassFragmentDensityMapOffsetEndInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub fragment_density_offset_count: u32,
+    pub p_fragment_density_offsets: *const vk::Offset2D,
+}
+
+#[repr(C)]
+pub struct RenderingEndInfoKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
 }
 
 pub type FnCmdSetCheckpointNv = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);

@@ -3173,7 +3173,7 @@ impl<'a> Walker<'a> {
                     self.open_subpass_with(edges, syncs);
                 }
             }
-            Command::EndRenderPass => {
+            Command::EndRenderPass { .. } => {
                 let stores = self.store_edges_for_subpass(self.current_subpass);
                 self.extend_open_subpass_edges(stores);
                 let syncs = self.finish_pass_transitions();
@@ -3269,7 +3269,7 @@ impl<'a> Walker<'a> {
                 }
                 self.open_with(EventKind::Pass, label, edges);
             }
-            Command::EndRendering => {
+            Command::EndRendering { .. } => {
                 self.close(EventKind::Pass);
                 self.clear_pass();
             }

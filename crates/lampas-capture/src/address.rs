@@ -10,6 +10,8 @@ pub const STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI: i32 = 1_00
 pub const STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT: i32 = 1_000_318_013;
 pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 = 1_000_582_001;
 pub const STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO: i32 = 1_000_491_004;
+pub const STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT: i32 = 1_000_425_002;
+pub const STRUCTURE_TYPE_RENDERING_END_INFO_KHR: i32 = 1_000_619_003;
 
 pub type DepthClampMode = i32;
 
@@ -299,6 +301,20 @@ pub struct CustomResolveCreateInfoExt {
 
 pub type FnCmdBeginCustomResolve =
     unsafe extern "system" fn(vk::CommandBuffer, *const BeginCustomResolveInfoExt);
+
+#[repr(C)]
+pub struct RenderPassFragmentDensityMapOffsetEndInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub fragment_density_offset_count: u32,
+    pub p_fragment_density_offsets: *const vk::Offset2D,
+}
+
+#[repr(C)]
+pub struct RenderingEndInfoKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+}
 
 #[repr(C)]
 pub struct ConvertCooperativeVectorMatrixInfo {

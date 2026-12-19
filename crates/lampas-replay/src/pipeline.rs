@@ -2055,6 +2055,52 @@ pub(crate) fn compile_graphics(
     let mut library_flags = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(
         vk::GraphicsPipelineLibraryFlagsEXT::from_raw(pipeline.library_flags),
     );
+    let attachment_location_values: Vec<u32> = pipeline
+        .attachment_location
+        .as_ref()
+        .map(|location| location.color_attachment_locations.clone())
+        .unwrap_or_default();
+    let mut attachment_location_info = pipeline.attachment_location.as_ref().map(|location| {
+        vk::RenderingAttachmentLocationInfoKHR {
+            color_attachment_count: location.color_attachment_count,
+            p_color_attachment_locations: if attachment_location_values.is_empty() {
+                std::ptr::null()
+            } else {
+                attachment_location_values.as_ptr()
+            },
+            ..Default::default()
+        }
+    });
+    let input_attachment_colors: Vec<u32> = pipeline
+        .input_attachment_index
+        .as_ref()
+        .map(|index| index.color_attachment_input_indices.clone())
+        .unwrap_or_default();
+    let input_attachment_depth = pipeline
+        .input_attachment_index
+        .as_ref()
+        .and_then(|index| index.depth_input_attachment_index);
+    let input_attachment_stencil = pipeline
+        .input_attachment_index
+        .as_ref()
+        .and_then(|index| index.stencil_input_attachment_index);
+    let mut input_attachment_index_info = pipeline.input_attachment_index.as_ref().map(|index| {
+        vk::RenderingInputAttachmentIndexInfoKHR {
+            color_attachment_count: index.color_attachment_count,
+            p_color_attachment_input_indices: if input_attachment_colors.is_empty() {
+                std::ptr::null()
+            } else {
+                input_attachment_colors.as_ptr()
+            },
+            p_depth_input_attachment_index: input_attachment_depth
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value as *const u32),
+            p_stencil_input_attachment_index: input_attachment_stencil
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value as *const u32),
+            ..Default::default()
+        }
+    });
     let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(replay_pipeline_flags(pipeline.flags))
         .layout(layout)
@@ -2085,6 +2131,12 @@ pub(crate) fn compile_graphics(
     if let Some(resolve) = custom_resolve.as_mut() {
         resolve.p_next = info.p_next;
         info.p_next = (resolve as *const crate::address::CustomResolveCreateInfoExt).cast();
+    }
+    if let Some(location) = attachment_location_info.as_mut() {
+        info = info.push_next(location);
+    }
+    if let Some(index) = input_attachment_index_info.as_mut() {
+        info = info.push_next(index);
     }
     if !stages.is_empty() {
         info = info.stages(&stages);

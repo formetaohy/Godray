@@ -1297,7 +1297,8 @@ pub type FnCmdPushDescriptorSetWithTemplate2 = for<'a> unsafe extern "system" fn
 );
 pub type FnCmdPushConstants2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::PushConstantsInfoKHR<'a>);
-pub type FnCmdEndRendering2 = unsafe extern "system" fn(vk::CommandBuffer, *const c_void);
+pub type FnCmdEndRendering2 =
+    unsafe extern "system" fn(vk::CommandBuffer, *const crate::address::RenderingEndInfoKhr);
 pub type FnCmdBindDescriptorSets2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::BindDescriptorSetsInfoKHR<'a>);
 pub type FnCmdTraceRays = for<'a> unsafe extern "system" fn(

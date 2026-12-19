@@ -411,7 +411,9 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
                 attachments: Vec::new(),
                 sample_locations: Vec::new(),
             },
-            Command::EndRenderPass,
+            Command::EndRenderPass {
+                fragment_density_offsets: Vec::new(),
+            },
         ],
     );
     let frame = Frame::build(&capture, 0).unwrap();
@@ -2340,7 +2342,9 @@ fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
                 first_vertex: 0,
                 first_instance: 0,
             },
-            Command::EndRendering,
+            Command::EndRendering {
+                fragment_density_offsets: Vec::new(),
+            },
         ],
     );
     let frame = Frame::build(&capture, 0).unwrap();

@@ -1025,6 +1025,118 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
 }
 
 #[test]
+fn graphics_pipeline_round_trips_rendering_local_read_state() {
+    use lampas_model::vulkan::{
+        GraphicsPipeline, RenderingAttachmentLocation, RenderingInputAttachmentIndex,
+        StencilOpState,
+    };
+    let pipeline = GraphicsPipeline {
+        layout: ObjectId::from_raw(1),
+        stages: Vec::new(),
+        shader_groups: Vec::new(),
+        referenced_pipelines: Vec::new(),
+        render_pass: None,
+        subpass: 0,
+        rendering_color_formats: vec![37, 44],
+        rendering_depth_format: 0,
+        rendering_stencil_format: 0,
+        topology: 3,
+        primitive_restart: false,
+        patch_control_points: 0,
+        viewports: Vec::new(),
+        scissors: Vec::new(),
+        polygon_mode: 0,
+        cull_mode: 0,
+        front_face: 0,
+        line_width: 1.0,
+        depth_bias: [0.0; 3],
+        depth_bias_enable: false,
+        rasterizer_discard: false,
+        depth_clamp: false,
+        samples: 1,
+        sample_shading: false,
+        min_sample_shading: 0.0,
+        sample_mask: [0, 0],
+        alpha_to_coverage: false,
+        alpha_to_one: false,
+        depth_test: false,
+        depth_write: false,
+        depth_compare: 0,
+        depth_bounds_test: false,
+        depth_bounds: [0.0; 2],
+        stencil_test: false,
+        stencil_front: StencilOpState::default(),
+        stencil_back: StencilOpState::default(),
+        logic_op: 0,
+        logic_op_enable: false,
+        blend_constants: [0.0; 4],
+        color_attachments: Vec::new(),
+        dynamic_states: Vec::new(),
+        vertex_bindings: Vec::new(),
+        vertex_attributes: Vec::new(),
+        rendering_view_mask: 0,
+        provoking_vertex_mode: 0,
+        line_rasterization_mode: 0,
+        line_stipple_enable: false,
+        line_stipple_factor: 1,
+        line_stipple_pattern: 0,
+        flags: 0,
+        flags2: 0,
+        library_flags: 0,
+        states: 0,
+        libraries: Vec::new(),
+        depth_clip_enable: None,
+        conservative: None,
+        fragment_shading_rate: None,
+        sample_locations: None,
+        discard_rectangles: None,
+        viewport_w_scaling: None,
+        coarse_sample_order: None,
+        coverage: None,
+        rasterization_stream: None,
+        depth_clamp_control: None,
+        viewport_swizzle: None,
+        coverage_to_color: None,
+        shading_rate_image: None,
+        fragment_shading_rate_enum: None,
+        representative_fragment_test: None,
+        custom_resolve: None,
+        attachment_location: Some(RenderingAttachmentLocation {
+            color_attachment_count: 2,
+            color_attachment_locations: vec![1, 0],
+        }),
+        input_attachment_index: Some(RenderingInputAttachmentIndex {
+            color_attachment_count: 2,
+            color_attachment_input_indices: vec![u32::MAX, 3],
+            depth_input_attachment_index: Some(1),
+            stencil_input_attachment_index: None,
+        }),
+        binaries: Vec::new(),
+    };
+    let Object::GraphicsPipeline(decoded) =
+        round_trip_object(Object::GraphicsPipeline(Box::new(pipeline)))
+    else {
+        panic!("expected graphics pipeline object");
+    };
+    assert_eq!(
+        decoded.attachment_location,
+        Some(RenderingAttachmentLocation {
+            color_attachment_count: 2,
+            color_attachment_locations: vec![1, 0],
+        })
+    );
+    assert_eq!(
+        decoded.input_attachment_index,
+        Some(RenderingInputAttachmentIndex {
+            color_attachment_count: 2,
+            color_attachment_input_indices: vec![u32::MAX, 3],
+            depth_input_attachment_index: Some(1),
+            stencil_input_attachment_index: None,
+        })
+    );
+}
+
+#[test]
 fn pipeline_binary_and_shader_instrumentation_objects_round_trip() {
     let binary = Object::PipelineBinary(lampas_model::vulkan::PipelineBinary {
         key: vec![1, 2, 3, 4],

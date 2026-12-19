@@ -1077,6 +1077,9 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_provoking_vertex_mode: None,
         set_line_rasterization_mode: None,
         set_sample_locations: None,
+        cmd_next_subpass2: None,
+        cmd_end_render_pass2: None,
+        cmd_end_rendering2: None,
         set_rendering_attachment_locations: None,
         set_rendering_input_attachment_indices: None,
         set_depth_clamp_enable: None,
@@ -1298,6 +1301,15 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         c"vkCmdSetLineRasterizationModeEXT"
     );
     extended!(set_sample_locations, c"vkCmdSetSampleLocationsEXT");
+    optional.cmd_next_subpass2 = command_pointer(instance, handle, c"vkCmdNextSubpass2")
+        .or_else(|| command_pointer(instance, handle, c"vkCmdNextSubpass2KHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_end_render_pass2 = command_pointer(instance, handle, c"vkCmdEndRenderPass2")
+        .or_else(|| command_pointer(instance, handle, c"vkCmdEndRenderPass2KHR"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.cmd_end_rendering2 = command_pointer(instance, handle, c"vkCmdEndRendering2KHR")
+        .or_else(|| command_pointer(instance, handle, c"vkCmdEndRendering2EXT"))
+        .map(|pointer| unsafe { std::mem::transmute(pointer) });
     optional.set_rendering_attachment_locations =
         command_pointer(instance, handle, c"vkCmdSetRenderingAttachmentLocationsKHR")
             .or_else(|| command_pointer(instance, handle, c"vkCmdSetRenderingAttachmentLocations"))

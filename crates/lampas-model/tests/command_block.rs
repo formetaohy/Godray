@@ -21,6 +21,7 @@ fn encoded_block() -> Vec<u8> {
     });
     encoder.emit(|writer| {
         writer.u8(tag::END_RENDER_PASS);
+        writer.count(0).unwrap();
     });
     encoder.finish()
 }
@@ -73,7 +74,9 @@ fn encoder_and_decoder_round_trip_commands_with_counts_and_progress() {
     assert_eq!(decoder.remaining(), 1);
     assert!(matches!(
         decoder.next().unwrap().unwrap(),
-        Command::EndRenderPass
+        Command::EndRenderPass {
+            ref fragment_density_offsets
+        } if fragment_density_offsets.is_empty()
     ));
     assert_eq!(decoder.remaining(), 0);
     assert!(decoder.next().is_none());

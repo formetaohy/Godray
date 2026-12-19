@@ -981,6 +981,95 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
     }
 }
 
+pub(crate) fn fragment_density_offsets(
+    chain: *const std::ffi::c_void,
+) -> Vec<lampas_model::vulkan::Offset2D> {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt>(
+            chain,
+            crate::address::STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT,
+        )
+    }) else {
+        return Vec::new();
+    };
+    let info = unsafe { &*pointer };
+    if info.p_fragment_density_offsets.is_null() || info.fragment_density_offset_count == 0 {
+        return Vec::new();
+    }
+    unsafe {
+        std::slice::from_raw_parts(
+            info.p_fragment_density_offsets,
+            info.fragment_density_offset_count as usize,
+        )
+    }
+    .iter()
+    .map(|offset| lampas_model::vulkan::Offset2D {
+        x: offset.x,
+        y: offset.y,
+    })
+    .collect()
+}
+
+pub(crate) fn rendering_attachment_location(
+    chain: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::RenderingAttachmentLocation> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::RenderingAttachmentLocationInfoKHR<'_>>(
+            chain,
+            vk::StructureType::RENDERING_ATTACHMENT_LOCATION_INFO_KHR.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let locations =
+        if info.p_color_attachment_locations.is_null() || info.color_attachment_count == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_color_attachment_locations,
+                    info.color_attachment_count as usize,
+                )
+            }
+            .to_vec()
+        };
+    Some(lampas_model::vulkan::RenderingAttachmentLocation {
+        color_attachment_count: info.color_attachment_count,
+        color_attachment_locations: locations,
+    })
+}
+
+pub(crate) fn rendering_input_attachment_index(
+    chain: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::RenderingInputAttachmentIndex> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::RenderingInputAttachmentIndexInfoKHR<'_>>(
+            chain,
+            vk::StructureType::RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let indices =
+        if info.p_color_attachment_input_indices.is_null() || info.color_attachment_count == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    info.p_color_attachment_input_indices,
+                    info.color_attachment_count as usize,
+                )
+            }
+            .to_vec()
+        };
+    Some(lampas_model::vulkan::RenderingInputAttachmentIndex {
+        color_attachment_count: info.color_attachment_count,
+        color_attachment_input_indices: indices,
+        depth_input_attachment_index: unsafe { info.p_depth_input_attachment_index.as_ref() }
+            .copied(),
+        stencil_input_attachment_index: unsafe { info.p_stencil_input_attachment_index.as_ref() }
+            .copied(),
+    })
+}
+
 pub(crate) fn tile_shading(
     p_next: *const std::ffi::c_void,
 ) -> Option<lampas_model::vulkan::RenderPassTileShading> {
@@ -1959,6 +2048,8 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
             vk::StructureType::GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV.as_raw(),
             crate::address::STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT,
             crate::binary::STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+            vk::StructureType::RENDERING_ATTACHMENT_LOCATION_INFO_KHR.as_raw(),
+            vk::StructureType::RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR.as_raw(),
         ],
     );
     if let Some(rasterization) = unsafe { info.p_rasterization_state.as_ref() } {
@@ -2373,6 +2464,8 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
     }
     .map(|pointer| unsafe { &*pointer }.representative_fragment_test_enable != 0);
     let custom_resolve = custom_resolve(info.p_next);
+    let attachment_location = rendering_attachment_location(info.p_next);
+    let input_attachment_index = rendering_input_attachment_index(info.p_next);
     let (shader_groups, referenced_pipelines) = pipeline_shader_groups(info.p_next);
     GraphicsPipeline {
         layout: crate::state::object_id_of(
@@ -2448,6 +2541,8 @@ pub fn graphics_pipeline(info: &vk::GraphicsPipelineCreateInfo<'_>) -> GraphicsP
         fragment_shading_rate_enum,
         representative_fragment_test,
         custom_resolve,
+        attachment_location,
+        input_attachment_index,
         binaries: pipeline_binaries(info.p_next),
     }
 }
@@ -3864,5 +3959,89 @@ mod tests {
         assert_eq!(parsed[1].queue_count(), 2);
         assert_eq!(parsed[1].priorities, vec![0.5, 1.0]);
         assert_eq!(parsed[1].flags, 4);
+    }
+
+    #[test]
+    fn captures_rendering_local_read_and_fragment_density_offsets() {
+        let locations = [1u32, 0, u32::MAX];
+        let input_indices = [2u32, u32::MAX];
+        let depth_index = 3u32;
+        let stencil_index = 4u32;
+        let attachment_location = vk::RenderingAttachmentLocationInfoKHR {
+            color_attachment_count: locations.len() as u32,
+            p_color_attachment_locations: locations.as_ptr(),
+            ..Default::default()
+        };
+        let input_index = vk::RenderingInputAttachmentIndexInfoKHR {
+            p_next: (&attachment_location as *const vk::RenderingAttachmentLocationInfoKHR<'_>)
+                .cast(),
+            color_attachment_count: input_indices.len() as u32,
+            p_color_attachment_input_indices: input_indices.as_ptr(),
+            p_depth_input_attachment_index: &depth_index,
+            p_stencil_input_attachment_index: &stencil_index,
+            ..Default::default()
+        };
+        let pipeline = graphics_pipeline(&vk::GraphicsPipelineCreateInfo {
+            p_next: (&input_index as *const vk::RenderingInputAttachmentIndexInfoKHR<'_>).cast(),
+            ..Default::default()
+        });
+        assert_eq!(
+            pipeline.attachment_location,
+            Some(lampas_model::vulkan::RenderingAttachmentLocation {
+                color_attachment_count: 3,
+                color_attachment_locations: vec![1, 0, u32::MAX],
+            })
+        );
+        assert_eq!(
+            pipeline.input_attachment_index,
+            Some(lampas_model::vulkan::RenderingInputAttachmentIndex {
+                color_attachment_count: 2,
+                color_attachment_input_indices: vec![2, u32::MAX],
+                depth_input_attachment_index: Some(3),
+                stencil_input_attachment_index: Some(4),
+            })
+        );
+        let default_location = vk::RenderingAttachmentLocationInfoKHR {
+            color_attachment_count: 4,
+            ..Default::default()
+        };
+        let parsed = rendering_attachment_location(
+            (&default_location as *const vk::RenderingAttachmentLocationInfoKHR<'_>).cast(),
+        )
+        .expect("default locations");
+        assert_eq!(parsed.color_attachment_count, 4);
+        assert!(parsed.color_attachment_locations.is_empty());
+        let default_index = vk::RenderingInputAttachmentIndexInfoKHR {
+            color_attachment_count: 2,
+            ..Default::default()
+        };
+        let parsed = rendering_input_attachment_index(
+            (&default_index as *const vk::RenderingInputAttachmentIndexInfoKHR<'_>).cast(),
+        )
+        .expect("default indices");
+        assert_eq!(parsed.color_attachment_count, 2);
+        assert!(parsed.color_attachment_input_indices.is_empty());
+        assert_eq!(parsed.depth_input_attachment_index, None);
+        assert_eq!(parsed.stencil_input_attachment_index, None);
+
+        let offsets = [vk::Offset2D { x: -4, y: 8 }, vk::Offset2D { x: 16, y: -2 }];
+        let end = crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt {
+            s_type:
+                crate::address::STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT,
+            p_next: std::ptr::null(),
+            fragment_density_offset_count: offsets.len() as u32,
+            p_fragment_density_offsets: offsets.as_ptr(),
+        };
+        assert_eq!(
+            fragment_density_offsets(
+                (&end as *const crate::address::RenderPassFragmentDensityMapOffsetEndInfoExt)
+                    .cast()
+            ),
+            vec![
+                lampas_model::vulkan::Offset2D { x: -4, y: 8 },
+                lampas_model::vulkan::Offset2D { x: 16, y: -2 },
+            ]
+        );
+        assert!(fragment_density_offsets(std::ptr::null()).is_empty());
     }
 }
