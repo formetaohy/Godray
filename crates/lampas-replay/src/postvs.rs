@@ -590,6 +590,7 @@ pub fn extract_vertex(
         frame: Some(frame),
         variant: None,
         overrides: Default::default(),
+        state: Default::default(),
     };
     let mut contents: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let mut validation = None;

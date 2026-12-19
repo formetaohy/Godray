@@ -135,12 +135,13 @@ pub struct ReplayOutput {
     pub target: Option<ObjectId>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ReplayOptions {
     pub compare: bool,
     pub validate: bool,
     pub boundary: Option<u32>,
     pub target: Option<ObjectId>,
+    pub state: lampas_model::StateOverride,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

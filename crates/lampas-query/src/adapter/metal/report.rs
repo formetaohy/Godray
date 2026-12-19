@@ -1413,6 +1413,7 @@ pub fn history_text(
                 validate: true,
                 boundary: None,
                 target: None,
+                state: Default::default(),
             },
         )?;
         if let Some(validation) = output.comparison.validation {
@@ -1846,6 +1847,7 @@ pub fn geometry_text(
                 validate: true,
                 boundary: None,
                 target: None,
+                state: Default::default(),
             },
         )?;
         if let Some(validation) = output.comparison.validation {

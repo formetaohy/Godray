@@ -21,6 +21,7 @@ pub struct CompileTarget {
     pub nv_ray_tracing: ash::nv::ray_tracing::Device,
     pub data_graph: Option<crate::context::FnCreateDataGraphPipelinesArm>,
     pub execution_graph: Option<crate::context::FnCreateExecutionGraphPipelinesAmdx>,
+    pub state_override: lampas_model::StateOverride,
 }
 
 impl CompileTarget {
@@ -32,7 +33,13 @@ impl CompileTarget {
             nv_ray_tracing: context.nv_ray_tracing.clone(),
             data_graph: context.optional.create_data_graph_pipelines_arm,
             execution_graph: context.optional.create_execution_graph_pipelines_amdx,
+            state_override: lampas_model::StateOverride::default(),
         }
+    }
+
+    pub fn with_state_override(mut self, state_override: lampas_model::StateOverride) -> Self {
+        self.state_override = state_override;
+        self
     }
 }
 
@@ -1252,6 +1259,12 @@ pub(crate) fn compile_graphics(
     if pipeline.stages.is_empty() && !pipeline.links_libraries() && !pipeline.is_library() {
         return Err(Error::MissingShaderStages(id));
     }
+    let overridden_pipeline = (!target.state_override.is_empty()).then(|| {
+        let mut overridden = pipeline.clone();
+        overridden.apply_state_override(&target.state_override);
+        overridden
+    });
+    let pipeline = overridden_pipeline.as_ref().unwrap_or(pipeline);
     let binary_pipeline = !pipeline.binaries.is_empty();
     let entry_points: Vec<CString> = pipeline
         .stages

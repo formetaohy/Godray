@@ -41,6 +41,7 @@ pub struct Options {
     pub frame: Option<u32>,
     pub variant: Option<Variant>,
     pub overrides: crate::overrides::Overrides,
+    pub state: lampas_model::StateOverride,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +69,7 @@ impl Default for Options {
             frame: None,
             variant: None,
             overrides: crate::overrides::Overrides::default(),
+            state: lampas_model::StateOverride::default(),
         }
     }
 }
@@ -285,7 +287,7 @@ fn finish_replay(
         .target
         .or_else(|| options.boundary.and_then(|boundary| boundary.resource));
     let readback = replayer.readback(capture, frame, target)?;
-    let overrides_active = !options.overrides.is_empty();
+    let overrides_active = !options.overrides.is_empty() || !options.state.is_empty();
     if overrides_active && options.compare {
         replayer.warnings.push(
             "content comparison skipped because replay overrides replace captured data".to_owned(),
@@ -331,6 +333,14 @@ fn finish_replay(
         .map(|data| profile_report(&model, data));
     trace("report");
     let validation = validation_report(&replayer.federation);
+    let mut overrides = options.overrides.summary();
+    overrides.extend(
+        options
+            .state
+            .summary()
+            .into_iter()
+            .map(|line| format!("state {line}")),
+    );
     let report = Report {
         device: replayer.federation.name(),
         image: readback.image,
@@ -353,7 +363,7 @@ fn finish_replay(
         boundary: options.boundary.map(|boundary| boundary.event),
         validation,
         profile,
-        overrides: options.overrides.summary(),
+        overrides,
     };
     Ok(report)
 }
@@ -645,7 +655,8 @@ fn execute_core_with(
     if let Some(inputs) = pipeline_inputs {
         let grouped = crate::pipeline::split_by_realm(inputs, &scene, federation.realms.len())?;
         for (realm, inputs) in grouped {
-            let compile_target = crate::pipeline::CompileTarget::of(federation.realm(realm));
+            let compile_target = crate::pipeline::CompileTarget::of(federation.realm(realm))
+                .with_state_override(options.state.clone());
             compiling.push((
                 realm,
                 std::thread::spawn(move || {
@@ -745,6 +756,7 @@ fn execute_core_with(
 
         bound_layouts: HashMap::new(),
         bound_pipelines: HashMap::new(),
+        state_override: options.state.clone(),
         secondaries: Vec::new(),
         secondary: SecondaryStats::default(),
         multisample,
@@ -1123,6 +1135,7 @@ struct Replayer {
     warnings: Vec<String>,
     bound_layouts: HashMap<vk::CommandBuffer, vk::PipelineLayout>,
     bound_pipelines: HashMap<(vk::CommandBuffer, u32), ObjectId>,
+    state_override: lampas_model::StateOverride,
     secondaries: Vec<(u32, usize, vk::CommandBuffer)>,
     secondary: SecondaryStats,
     multisample: crate::multisample::MultisampleStats,
@@ -7764,7 +7777,7 @@ impl Replayer {
         state: DynamicState,
         ordinal: u32,
     ) -> Result<(), Error> {
-        let mut state = state;
+        let mut state = self.state_override.apply_vulkan_dynamic(state);
         if let Some(variant) = self.variant
             && ordinal >= variant.start
             && ordinal < variant.end

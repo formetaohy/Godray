@@ -381,6 +381,7 @@ fn run_pass(
         frame: Some(frame),
         variant: None,
         overrides: Default::default(),
+        state: Default::default(),
     };
     crate::replay::execute_instrumented(capture, &options, instrumentation, patch)
 }

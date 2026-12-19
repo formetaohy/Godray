@@ -339,6 +339,7 @@ pub fn constants_text(
                 boundary: Some(event.saturating_sub(1)),
                 readback: replay,
                 variant: None,
+                state: Default::default(),
             },
         )?;
         contents.extend(outcome.readback);

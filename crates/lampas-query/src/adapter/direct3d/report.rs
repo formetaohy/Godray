@@ -1685,6 +1685,7 @@ impl<'a> EventBuffers<'a> {
                 boundary: Some(self.event.saturating_sub(1)),
                 readback: replayed.clone(),
                 variant: None,
+                state: Default::default(),
             },
         )?;
         for (buffer, data) in outcome.readback {

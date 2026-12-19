@@ -423,6 +423,7 @@ pub fn constants_text(
                 frame: Some(frame_index),
                 variant: None,
                 overrides: Default::default(),
+                state: Default::default(),
             },
             &replay_ranges,
         )?;

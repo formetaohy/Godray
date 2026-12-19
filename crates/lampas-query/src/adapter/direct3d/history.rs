@@ -574,6 +574,7 @@ pub fn history_text(
                 boundary: Some(event),
                 readback: resources.to_vec(),
                 variant: None,
+                state: Default::default(),
             },
         )?;
         Ok(outcome.readback)
@@ -643,6 +644,7 @@ pub fn history_text(
                         event: entry.writer.event,
                         kind: kind.replay_kind(),
                     }),
+                    state: Default::default(),
                 },
             ) {
                 Ok(outcome) => outcome,
@@ -685,6 +687,7 @@ pub fn history_text(
                 boundary: None,
                 readback: Vec::new(),
                 variant: None,
+                state: Default::default(),
             },
         )?;
         if let Some(validation) = outcome.comparison.validation {

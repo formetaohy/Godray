@@ -104,6 +104,7 @@ pub struct ReplayOptions {
     pub boundary: Option<u32>,
     pub readback: Vec<ObjectId>,
     pub variant: Option<ReplayVariant>,
+    pub state: lampas_model::StateOverride,
 }
 
 #[derive(Clone, Debug, Default)]

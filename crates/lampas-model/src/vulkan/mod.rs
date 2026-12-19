@@ -22,6 +22,7 @@ pub mod push_bank;
 pub mod query;
 pub mod sparse;
 pub mod state;
+pub mod state_override;
 pub mod stats;
 pub mod submit;
 pub mod tensor;

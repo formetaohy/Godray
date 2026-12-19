@@ -1110,6 +1110,20 @@ impl ReplayState {
     }
 
     fn create(capture: &Capture, frame: u32, validate: bool) -> Result<Self, Error> {
+        Self::create_with_state(
+            capture,
+            frame,
+            validate,
+            &lampas_model::StateOverride::default(),
+        )
+    }
+
+    fn create_with_state(
+        capture: &Capture,
+        frame: u32,
+        validate: bool,
+        state_override: &lampas_model::StateOverride,
+    ) -> Result<Self, Error> {
         let runtime = crate::windows::runtime::select(
             capture.runtime.as_ref(),
             capture.info.as_ref().map(|info| info.executable.as_str()),
@@ -1325,6 +1339,8 @@ impl ReplayState {
                 &mut state,
                 capture.psdb_bindings.get(&id).copied().flatten(),
             )?;
+            let mut desc = model.desc.clone();
+            desc.apply_state_override(state_override);
             let built = {
                 let mut resolve_root = |root: ObjectId| -> *mut c_void {
                     state
@@ -1345,7 +1361,7 @@ impl ReplayState {
                         .map_or(std::ptr::null_mut(), Interface::as_raw)
                 };
                 state_object::BuiltStateObject::build(
-                    &model.desc,
+                    &desc,
                     &mut resolve_root,
                     &mut resolve_collection,
                     &mut resolve_session,
@@ -1457,6 +1473,8 @@ impl ReplayState {
                 .insert(id, unsafe { ID3D12MetaCommand::from_raw(raw) });
         }
         for (&id, desc) in &capture.pipelines {
+            let mut desc = desc.clone();
+            desc.apply_state_override(state_override);
             apply_default_psdb(
                 &mut state,
                 capture.psdb_bindings.get(&id).copied().flatten(),
@@ -1467,21 +1485,21 @@ impl ReplayState {
                     .get(&root)
                     .map_or(std::ptr::null_mut(), Interface::as_raw)
             });
-            let pipeline: ID3D12PipelineState = match desc {
+            let pipeline: ID3D12PipelineState = match &desc {
                 md::PipelineDesc::Graphics(_) => {
-                    let built = pipeline::BuiltGraphicsPipeline::build(desc, root_raw)
+                    let built = pipeline::BuiltGraphicsPipeline::build(&desc, root_raw)
                         .map_err(Error::Windows)?;
                     unsafe { state.device.CreateGraphicsPipelineState(&built.desc) }
                         .map_err(windows_error("CreateGraphicsPipelineState"))?
                 }
                 md::PipelineDesc::Compute(_) => {
-                    let built = pipeline::BuiltComputePipeline::build(desc, root_raw)
+                    let built = pipeline::BuiltComputePipeline::build(&desc, root_raw)
                         .map_err(Error::Windows)?;
                     unsafe { state.device.CreateComputePipelineState(&built.desc) }
                         .map_err(windows_error("CreateComputePipelineState"))?
                 }
                 md::PipelineDesc::Stream(_) => {
-                    create_stream_pipeline_from_description(&state, desc)?
+                    create_stream_pipeline_from_description(&state, &desc)?
                 }
             };
             state.pipelines.insert(id, pipeline);
@@ -10170,7 +10188,8 @@ pub fn replay(
         ));
     }
     let frame_ref = capture.check_replayable(frame)?;
-    let mut state = ReplayState::create(capture, frame, options.validate)?;
+    let mut state =
+        ReplayState::create_with_state(capture, frame, options.validate, &options.state)?;
     initialize_frame_state(&mut state, capture, frame)?;
     upload_start(&mut state, capture, frame)?;
     let requested: BTreeSet<ObjectId> = options.readback.iter().copied().collect();

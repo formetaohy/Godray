@@ -14,6 +14,7 @@ pub mod indirect;
 pub mod machine_learning;
 pub mod pipeline;
 pub mod resource;
+pub mod state_override;
 pub mod tensor;
 
 pub use acceleration::{

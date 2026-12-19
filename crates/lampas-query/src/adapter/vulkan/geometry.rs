@@ -1530,6 +1530,7 @@ pub fn geometry_text(
         frame: Some(frame_index),
         variant: None,
         overrides: Default::default(),
+        state: Default::default(),
     };
     let probe = lampas_replay::read_buffers(capture, &options(), plan.ranges())?;
     let mut validation = probe.validation;

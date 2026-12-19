@@ -824,6 +824,12 @@ enum Command {
             help = "Inject raw buffer or image content before a captured event executes; may be repeated"
         )]
         edit: Vec<String>,
+        #[arg(
+            long,
+            value_name = "STATE=VALUE",
+            help = "Override graphics pipeline state during replay: cull=none|front|back, depth-test=on|off, depth-write=on|off, depth-compare=never|less|equal|less-equal|greater|not-equal|greater-equal|always, stencil-test=on|off, blend=on|off or blend[SLOT]=on|off, write-mask=none|rgba|0..15 or write-mask[SLOT]=...; may be repeated"
+        )]
+        state: Vec<String>,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1745,9 +1751,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             shader,
             content,
             edit,
+            state,
             ..
         } => {
             let overrides = parse_overrides(&shader, &content, &edit)?;
+            let state_override = parse_state_overrides(&state)
+                .map_err(|message| Error::Replay(lampas_replay::Error::InvalidOverride(message)))?;
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let frame = session.frame(&capture, index)?;
@@ -1798,6 +1807,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 frame: Some(index),
                 variant: None,
                 overrides,
+                state: state_override,
             };
             let federation =
                 std::thread::scope(|scope| -> Result<lampas_replay::Federation, Error> {
@@ -1921,6 +1931,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     frame: Some(index),
                     variant: None,
                     overrides: Default::default(),
+                    state: Default::default(),
                 },
             )?;
             let mut out = report::profile(&profile);
@@ -2203,6 +2214,16 @@ pub(crate) fn parse_content_files(
         }
     }
     Ok(parsed.into_iter().collect())
+}
+
+pub(crate) fn parse_state_overrides(
+    specs: &[String],
+) -> Result<lampas_model::StateOverride, String> {
+    let mut state = lampas_model::StateOverride::default();
+    for spec in specs {
+        state.insert_spec(spec)?;
+    }
+    Ok(state)
 }
 
 fn parse_overrides(
@@ -2528,9 +2549,33 @@ mod tests {
             overrides.summary(),
             vec!["edit event 12 resource 7 bytes=2"]
         );
-        let error = parse_overrides(&[], &[], &[edit.clone(), edit]).unwrap_err();
-        assert!(error.to_string().contains("more than once"));
+        let overrides = parse_overrides(&[], &[], &[edit.clone(), edit]).unwrap_err();
+        assert!(overrides.to_string().contains("more than once"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parse_state_overrides_parses_reports_and_rejects_bad_specs() {
+        let state = parse_state_overrides(&[
+            "cull=back".to_owned(),
+            "depth-test=off".to_owned(),
+            "blend[1]=on".to_owned(),
+            "write-mask=0x5".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            state.summary(),
+            vec![
+                "cull=back",
+                "depth-test=off",
+                "blend[1]=on",
+                "write-mask=rb",
+            ]
+        );
+        let error = parse_state_overrides(&["cull=sideways".to_owned()]).unwrap_err();
+        assert!(error.contains("cull expects"));
+        let error = parse_state_overrides(&["unknown=on".to_owned()]).unwrap_err();
+        assert!(error.contains("unknown state override key"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod raytracing;
 pub mod resource;
 pub mod state_object;
 pub mod state_object_database;
+pub mod state_override;
 pub mod swapchain;
 pub mod video;
 pub mod workgraph;

@@ -87,6 +87,7 @@ pub fn trace(
         frame: Some(frame),
         variant: None,
         overrides: Default::default(),
+        state: Default::default(),
     };
     let output = crate::replay::execute_probed(capture, &options, &probe)?;
     let (records, truncated) = trace::decode_records(&points, &output.value, capacity)

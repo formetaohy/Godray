@@ -11,6 +11,7 @@ use crate::stage::ContentStage;
 pub mod command;
 pub mod pipeline;
 pub mod resource;
+pub mod state_override;
 pub mod video;
 pub mod view;
 

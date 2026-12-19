@@ -299,11 +299,14 @@ pub(crate) fn dispatch(
             shader,
             content,
             edit,
+            state,
             ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
+            let state_override =
+                crate::parse_state_overrides(state).map_err(FileError::InvalidOverride)?;
             let content_overrides = crate::parse_content_files(content)?;
             let has_overrides =
                 !shader.is_empty() || !content_overrides.is_empty() || !edit.is_empty();
@@ -375,7 +378,11 @@ pub(crate) fn dispatch(
                 }
                 (index, boundary, target)
             };
-            let mut override_lines = Vec::new();
+            let mut override_lines: Vec<String> = state_override
+                .summary()
+                .into_iter()
+                .map(|line| format!("override state {line}\n"))
+                .collect();
             if let Some(data) = loaded.as_mut() {
                 for spec in shader {
                     let (id, path) = crate::parse_id_file("--shader", spec)
@@ -418,6 +425,7 @@ pub(crate) fn dispatch(
                     validate: *validate,
                     boundary,
                     target,
+                    state: state_override,
                 },
             )?;
             if let Some(path) = out.as_ref() {

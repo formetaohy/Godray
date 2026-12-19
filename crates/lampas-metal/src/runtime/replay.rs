@@ -451,6 +451,24 @@ fn configure_stencil(stencil: &MTLStencilDescriptor, desc: &md::StencilDesc) {
     stencil.setWriteMask(desc.write_mask);
 }
 
+fn create_depth_stencil_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    desc: &md::DepthStencilDesc,
+) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>, file::Error> {
+    let descriptor = MTLDepthStencilDescriptor::new();
+    descriptor.setDepthCompareFunction(MTLCompareFunction(desc.depth_compare_function as usize));
+    descriptor.setDepthWriteEnabled(desc.depth_write_enabled);
+    let front = MTLStencilDescriptor::new();
+    configure_stencil(&front, &desc.front);
+    let back = MTLStencilDescriptor::new();
+    configure_stencil(&back, &desc.back);
+    descriptor.setFrontFaceStencil(Some(&front));
+    descriptor.setBackFaceStencil(Some(&back));
+    device
+        .newDepthStencilStateWithDescriptor(&descriptor)
+        .ok_or_else(|| metal("Metal depth stencil state creation returned no object".to_owned()))
+}
+
 fn build_vertex_descriptor(
     desc: &md::VertexDescriptorDesc,
 ) -> Result<Retained<MTLVertexDescriptor>, file::Error> {
@@ -1362,17 +1380,33 @@ struct Replay {
     color_attachment_maps: RefCell<Vec<Retained<MTLLogicalToPhysicalColorAttachmentMap>>>,
     pending_producer_barrier: RefCell<Vec<(u64, u64, u64)>>,
     preserve_store: Cell<bool>,
+    state_override: lampas_model::StateOverride,
+    default_depth_stencil_state: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
 }
 
 impl Replay {
     fn create(capture: &file::Capture, frame: u32) -> Result<Self, file::Error> {
-        Self::create_with_logging(capture, frame, false)
+        Self::create_with_logging(
+            capture,
+            frame,
+            false,
+            &lampas_model::StateOverride::default(),
+        )
+    }
+
+    fn create_with_state(
+        capture: &file::Capture,
+        frame: u32,
+        state_override: &lampas_model::StateOverride,
+    ) -> Result<Self, file::Error> {
+        Self::create_with_logging(capture, frame, false, state_override)
     }
 
     fn create_with_logging(
         capture: &file::Capture,
         frame: u32,
         enable_logging: bool,
+        state_override: &lampas_model::StateOverride,
     ) -> Result<Self, file::Error> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| metal("no Metal device is available for replay"))?;
@@ -1418,6 +1452,8 @@ impl Replay {
             color_attachment_maps: RefCell::new(Vec::new()),
             pending_producer_barrier: RefCell::new(Vec::new()),
             preserve_store: Cell::new(false),
+            state_override: state_override.clone(),
+            default_depth_stencil_state: None,
         };
         for &id in capture.libraries.keys() {
             if capture.libraries[&id].metadata_only() {
@@ -1955,25 +1991,30 @@ impl Replay {
             }
         }
         for (&id, desc) in &capture.depth_stencil_states {
-            let descriptor = MTLDepthStencilDescriptor::new();
-            descriptor
-                .setDepthCompareFunction(MTLCompareFunction(desc.depth_compare_function as usize));
-            descriptor.setDepthWriteEnabled(desc.depth_write_enabled);
-            let front = MTLStencilDescriptor::new();
-            configure_stencil(&front, &desc.front);
-            let back = MTLStencilDescriptor::new();
-            configure_stencil(&back, &desc.back);
-            descriptor.setFrontFaceStencil(Some(&front));
-            descriptor.setBackFaceStencil(Some(&back));
-            let created = device
-                .newDepthStencilStateWithDescriptor(&descriptor)
-                .ok_or_else(|| {
-                    metal(format!(
-                        "Metal could not recreate depth stencil state {}",
-                        id.raw()
-                    ))
-                })?;
+            let mut desc = *desc;
+            desc.apply_state_override(state_override);
+            let created = create_depth_stencil_state(&device, &desc).map_err(|error| {
+                metal(format!(
+                    "Metal could not recreate depth stencil state {}: {error}",
+                    id.raw()
+                ))
+            })?;
             replay.depth_stencil_states.insert(id, created);
+        }
+        if state_override.depth_test.is_some()
+            || state_override.depth_write.is_some()
+            || state_override.depth_compare.is_some()
+            || state_override.stencil_test.is_some()
+        {
+            let mut desc = md::DepthStencilDesc::default();
+            desc.apply_state_override(state_override);
+            replay.default_depth_stencil_state = Some(
+                create_depth_stencil_state(&device, &desc).map_err(|error| {
+                    metal(format!(
+                        "Metal could not recreate the overridden default depth stencil state: {error}"
+                    ))
+                })?,
+            );
         }
         for (&id, desc) in &capture.samplers {
             let descriptor = MTLSamplerDescriptor::new();
@@ -2614,6 +2655,9 @@ impl Replay {
         pipeline: &md::RenderPipelineDesc,
         override_function: Option<(TraceStage, &ProtocolObject<dyn MTLFunction>)>,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, file::Error> {
+        let mut overridden = pipeline.clone();
+        overridden.apply_state_override(&self.state_override);
+        let pipeline = &overridden;
         match pipeline {
             md::RenderPipelineDesc::Vertex(pipeline) => {
                 let descriptor =
@@ -3334,6 +3378,36 @@ impl Replay {
         }
     }
 
+    fn apply_mtl4_state_override(
+        attachments: &objc2_metal::MTL4RenderPipelineColorAttachmentDescriptorArray,
+        color_attachments: &[Option<md::ColorAttachmentDesc>],
+        state: &lampas_model::StateOverride,
+    ) {
+        if state.blend.is_empty() && state.write_mask.is_empty() {
+            return;
+        }
+        for (index, attachment) in color_attachments.iter().enumerate() {
+            if attachment.is_none() {
+                continue;
+            }
+            let descriptor_attachment = unsafe { attachments.objectAtIndexedSubscript(index) };
+            let slot = index as u32;
+            if let Some(enabled) = state.blend.resolved(slot) {
+                let blending = if enabled {
+                    md::BLEND_STATE_ENABLED
+                } else {
+                    md::BLEND_STATE_DISABLED
+                };
+                descriptor_attachment.setBlendingState(MTL4BlendState(blending as isize));
+            }
+            if let Some(mask) = state.write_mask.resolved(slot) {
+                descriptor_attachment.setWriteMask(MTLColorWriteMask(
+                    lampas_model::metal_color_write_mask(mask) as usize,
+                ));
+            }
+        }
+    }
+
     fn apply_mtl4_pipeline_linking(
         &self,
         linking: &md::PipelineLinkingDesc,
@@ -3389,6 +3463,9 @@ impl Replay {
         pipeline: &md::RenderPipelineDesc,
         linking: &md::PipelineLinkingDesc,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, file::Error> {
+        let mut overridden = pipeline.clone();
+        overridden.apply_state_override(&self.state_override);
+        let pipeline = &overridden;
         let md::PipelineLinkingDesc::DynamicRender {
             vertex_static,
             fragment_static,
@@ -3795,18 +3872,28 @@ impl Replay {
         let template = base_pipeline.newRenderPipelineDescriptorForSpecialization();
         let descriptor = raw_pointer(&*template);
         match base_desc {
-            md::RenderPipelineDesc::Vertex(_) => {
+            md::RenderPipelineDesc::Vertex(vertex) => {
                 let template = unsafe { &*(descriptor as *const MTL4RenderPipelineDescriptor) };
                 Self::apply_mtl4_color_specializations(
                     &template.colorAttachments(),
                     &specialization.color_attachments,
                 );
+                Self::apply_mtl4_state_override(
+                    &template.colorAttachments(),
+                    &vertex.color_attachments,
+                    &self.state_override,
+                );
             }
-            md::RenderPipelineDesc::Mesh(_) => {
+            md::RenderPipelineDesc::Mesh(mesh) => {
                 let template = unsafe { &*(descriptor as *const MTL4MeshRenderPipelineDescriptor) };
                 Self::apply_mtl4_color_specializations(
                     &template.colorAttachments(),
                     &specialization.color_attachments,
+                );
+                Self::apply_mtl4_state_override(
+                    &template.colorAttachments(),
+                    &mesh.color_attachments,
+                    &self.state_override,
                 );
             }
             md::RenderPipelineDesc::Tile(_) => {
@@ -6400,7 +6487,7 @@ impl Replay {
             md::IndirectRenderCommand::SetDepthStencilState(state) => {
                 let state = match state {
                     Some(id) => Some(self.depth_stencil(*id)?),
-                    None => None,
+                    None => self.default_depth_stencil_state.as_deref(),
                 };
                 command.setDepthStencilState(state);
             }
@@ -6415,7 +6502,8 @@ impl Replay {
                 command.setDepthClipMode(MTLDepthClipMode(*mode as usize));
             }
             md::IndirectRenderCommand::SetCullMode(mode) => {
-                command.setCullMode(MTLCullMode(*mode as usize));
+                let mode = self.state_override.cull.map_or(*mode, |cull| cull.metal());
+                command.setCullMode(MTLCullMode(mode as usize));
             }
             md::IndirectRenderCommand::SetFrontFacingWinding(winding) => {
                 command.setFrontFacingWinding(MTLWinding(*winding as usize));
@@ -7474,7 +7562,7 @@ impl Replay {
             (ReplayEncoder::Render(encoder), md::Command::SetDepthStencilState(state)) => {
                 let state = match state {
                     Some(id) => Some(self.depth_stencil(*id)?),
-                    None => None,
+                    None => self.default_depth_stencil_state.as_deref(),
                 };
                 encoder.setDepthStencilState(state);
             }
@@ -7482,7 +7570,8 @@ impl Replay {
                 encoder.setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
             }
             (ReplayEncoder::Render(encoder), md::Command::SetCullMode(mode)) => {
-                encoder.setCullMode(MTLCullMode(*mode as usize));
+                let mode = self.state_override.cull.map_or(*mode, |cull| cull.metal());
+                encoder.setCullMode(MTLCullMode(mode as usize));
             }
             (ReplayEncoder::Render(encoder), md::Command::SetFrontFacingWinding(winding)) => {
                 encoder.setFrontFacingWinding(MTLWinding(*winding as usize));
@@ -8795,6 +8884,12 @@ impl Replay {
                     let encoder = command_buffer
                         .renderCommandEncoderWithDescriptor(&descriptor)
                         .ok_or_else(|| metal("Metal replay could not create a render encoder"))?;
+                    if let Some(cull) = self.state_override.cull {
+                        encoder.setCullMode(MTLCullMode(cull.metal() as usize));
+                    }
+                    if let Some(state) = self.default_depth_stencil_state.as_deref() {
+                        encoder.setDepthStencilState(Some(state));
+                    }
                     let replay_encoder = ReplayEncoder::Render(encoder);
                     self.apply_pending_producer_barriers(&replay_encoder)?;
                     if let Some(profiler) = profiler
@@ -9203,7 +9298,7 @@ pub fn replay(
             target: options.target.or_else(|| capture.presented_image(frame)),
         });
     }
-    let replay = Replay::create(capture, frame)?;
+    let replay = Replay::create_with_state(capture, frame, &options.state)?;
     replay.upload(capture, frame)?;
     replay.apply_indirect_commands(capture, frame)?;
     replay.execute(capture, frame, &frame_data.commands, options.boundary)?;
@@ -9500,7 +9595,12 @@ pub fn shader_messages(
         .frames
         .get(&frame)
         .ok_or(file::Error::MissingFrame { frame })?;
-    let replay = Replay::create_with_logging(capture, frame, true)?;
+    let replay = Replay::create_with_logging(
+        capture,
+        frame,
+        true,
+        &lampas_model::StateOverride::default(),
+    )?;
     replay.prepare_messages(capture, plan)?;
     replay.upload(capture, frame)?;
     replay.apply_indirect_commands(capture, frame)?;

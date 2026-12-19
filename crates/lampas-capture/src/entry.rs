@@ -146,7 +146,10 @@ pub unsafe extern "system" fn get_device_proc_addr(
     let next = state::device_next(device)?;
     let next_pointer = unsafe { (next.get_device_proc_addr)(device, name) };
     next_pointer?;
-    crate::dispatch::device_entry(name).or(next_pointer)
+    if let Some(entry) = crate::dispatch::device_entry(name) {
+        return Some(entry);
+    }
+    crate::coverage::device_trap(unsafe { CStr::from_ptr(name) }.to_bytes()).or(next_pointer)
 }
 
 #[unsafe(export_name = "vkCreateInstance")]

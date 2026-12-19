@@ -246,6 +246,15 @@ enum StateHandle {
     Sampler(ID3D11SamplerState),
 }
 
+fn state_handle_raw(handle: &StateHandle) -> *mut std::ffi::c_void {
+    match handle {
+        StateHandle::Rasterizer(state) => Interface::as_raw(state),
+        StateHandle::DepthStencil(state) => Interface::as_raw(state),
+        StateHandle::Blend(state) => Interface::as_raw(state),
+        StateHandle::Sampler(state) => Interface::as_raw(state),
+    }
+}
+
 fn create_state_handle(
     device: &ID3D11Device,
     state: &md::StateObject,
@@ -624,6 +633,9 @@ pub(super) struct Scene {
     decoder_buffers: BTreeMap<(u32, i32), (*mut c_void, u32)>,
     info_queue: Option<ID3D11InfoQueue>,
     bound: BoundState,
+    override_rasterizer: Option<StateHandle>,
+    override_depth_stencil: Option<StateHandle>,
+    override_blend: Option<StateHandle>,
     variant_states: Vec<StateHandle>,
     pub(super) probe: Option<SceneProbe>,
     pub(super) hull_mirror: Option<SceneHullMirror>,
@@ -702,6 +714,9 @@ impl Scene {
             decoder_buffers: BTreeMap::new(),
             info_queue,
             bound: BoundState::default(),
+            override_rasterizer: None,
+            override_depth_stencil: None,
+            override_blend: None,
             variant_states: Vec::new(),
             probe: None,
             hull_mirror: None,
@@ -1357,6 +1372,73 @@ impl Scene {
                 windows_error(format!("Direct3D 11 state {}: {message}", id.raw()))
             })?;
             self.states.insert(id, handle);
+        }
+        Ok(())
+    }
+
+    fn apply_state_override(
+        &mut self,
+        capture: &Capture,
+        state: &lampas_model::StateOverride,
+    ) -> Result<(), Error> {
+        if state.is_empty() {
+            return Ok(());
+        }
+        for (&id, model) in &capture.states {
+            let mut patched = model.clone();
+            patched.apply_state_override(state);
+            if &patched == model {
+                continue;
+            }
+            let handle = create_state_handle(&self.device, &patched).map_err(|message| {
+                windows_error(format!(
+                    "Direct3D 11 overridden state {}: {message}",
+                    id.raw()
+                ))
+            })?;
+            self.states.insert(id, handle);
+        }
+        if state.cull.is_some() {
+            let mut desc = default_rasterizer_desc();
+            desc.apply_state_override(state);
+            self.override_rasterizer = Some(
+                create_state_handle(&self.device, &md::StateObject::Rasterizer(desc)).map_err(
+                    |message| {
+                        windows_error(format!(
+                            "Direct3D 11 overridden default rasterizer state: {message}"
+                        ))
+                    },
+                )?,
+            );
+        }
+        if state.depth_test.is_some()
+            || state.depth_write.is_some()
+            || state.depth_compare.is_some()
+            || state.stencil_test.is_some()
+        {
+            let mut desc = default_depth_stencil_desc();
+            desc.apply_state_override(state);
+            self.override_depth_stencil = Some(
+                create_state_handle(&self.device, &md::StateObject::DepthStencil(desc)).map_err(
+                    |message| {
+                        windows_error(format!(
+                            "Direct3D 11 overridden default depth stencil state: {message}"
+                        ))
+                    },
+                )?,
+            );
+        }
+        if !state.blend.is_empty() || !state.write_mask.is_empty() {
+            let mut desc = default_blend_desc();
+            desc.apply_state_override(state);
+            self.override_blend = Some(
+                create_state_handle(&self.device, &md::StateObject::Blend(Box::new(desc)))
+                    .map_err(|message| {
+                        windows_error(format!(
+                            "Direct3D 11 overridden default blend state: {message}"
+                        ))
+                    })?,
+            );
         }
         Ok(())
     }
@@ -4416,7 +4498,10 @@ impl Scene {
                 } => {
                     let raw = match state {
                         Some(id) => self.blend_raw(*id)?,
-                        None => std::ptr::null_mut(),
+                        None => match self.override_blend.as_ref() {
+                            Some(handle) => state_handle_raw(handle),
+                            None => std::ptr::null_mut(),
+                        },
                     };
                     unsafe {
                         (vtable.OMSetBlendState)(context_raw, raw, factor.as_ptr(), *sample_mask);
@@ -4425,7 +4510,10 @@ impl Scene {
                 md::Command::SetDepthStencilState { state, stencil_ref } => {
                     let raw = match state {
                         Some(id) => self.depth_stencil_state_raw(*id)?,
-                        None => std::ptr::null_mut(),
+                        None => match self.override_depth_stencil.as_ref() {
+                            Some(handle) => state_handle_raw(handle),
+                            None => std::ptr::null_mut(),
+                        },
                     };
                     unsafe {
                         (vtable.OMSetDepthStencilState)(context_raw, raw, *stencil_ref);
@@ -4434,7 +4522,10 @@ impl Scene {
                 md::Command::SetRasterizerState(state) => {
                     let raw = match state {
                         Some(id) => self.rasterizer_raw(*id)?,
-                        None => std::ptr::null_mut(),
+                        None => match self.override_rasterizer.as_ref() {
+                            Some(handle) => state_handle_raw(handle),
+                            None => std::ptr::null_mut(),
+                        },
                     };
                     unsafe { (vtable.RSSetState)(context_raw, raw) };
                 }
@@ -4956,7 +5047,32 @@ impl Scene {
                         );
                     }
                 }
-                md::Command::ClearState => unsafe { (vtable.ClearState)(context_raw) },
+                md::Command::ClearState => {
+                    unsafe { (vtable.ClearState)(context_raw) };
+                    if let Some(handle) = self.override_rasterizer.as_ref() {
+                        unsafe { (vtable.RSSetState)(context_raw, state_handle_raw(handle)) };
+                    }
+                    if let Some(handle) = self.override_depth_stencil.as_ref() {
+                        unsafe {
+                            (vtable.OMSetDepthStencilState)(
+                                context_raw,
+                                state_handle_raw(handle),
+                                0,
+                            )
+                        };
+                    }
+                    if let Some(handle) = self.override_blend.as_ref() {
+                        let factor = [1.0f32; 4];
+                        unsafe {
+                            (vtable.OMSetBlendState)(
+                                context_raw,
+                                state_handle_raw(handle),
+                                factor.as_ptr(),
+                                u32::MAX,
+                            )
+                        };
+                    }
+                }
                 md::Command::Flush => unsafe { (vtable.Flush)(context_raw) },
                 md::Command::SwapDeviceContextState { state, .. } => {
                     let state_raw = self.context_state_raw(*state)?;
@@ -5762,6 +5878,7 @@ pub fn replay(
     }
     let frame_entry = capture.check_replayable(frame)?;
     let mut scene = Scene::new(capture, options.validate)?;
+    scene.apply_state_override(capture, &options.state)?;
     scene.apply_initial_tile_mappings(capture, frame)?;
     scene.upload_start(capture, frame)?;
     let mut edits: EventEditMap<'_> = BTreeMap::new();

@@ -7,6 +7,7 @@ pub mod metal;
 pub mod profile;
 pub mod record;
 pub mod stage;
+pub mod state_override;
 pub mod vulkan;
 
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
@@ -16,4 +17,8 @@ pub use record::{
     CommandRun, Record,
 };
 pub use stage::ContentStage;
+pub use state_override::{
+    COLOR_MASK_ALL, COLOR_MASK_ALPHA, COLOR_MASK_BLUE, COLOR_MASK_GREEN, COLOR_MASK_RED, CompareOp,
+    FaceCull, SlotOverride, StateOverride, metal_color_write_mask,
+};
 pub use vulkan::names;

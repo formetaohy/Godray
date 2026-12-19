@@ -141,6 +141,7 @@ pub(crate) fn dispatch(
                         boundary: Some(*event),
                         readback: vec![resource],
                         variant: None,
+                        state: Default::default(),
                     },
                 )?;
                 if let Some(validation) = &outcome.comparison.validation
@@ -338,6 +339,7 @@ pub(crate) fn dispatch(
                         boundary: Some(*event),
                         readback: vec![resource],
                         variant: None,
+                        state: Default::default(),
                     },
                 )?;
                 if let Some(validation) = &outcome.comparison.validation
@@ -379,11 +381,14 @@ pub(crate) fn dispatch(
             shader,
             content,
             edit,
+            state,
             ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
+            let state_override = crate::parse_state_overrides(state)
+                .map_err(|message| Error::Direct3D(FileError::InvalidOverride(message)))?;
             let content_overrides = crate::parse_content_files(content)?;
             let has_overrides =
                 !shader.is_empty() || !content_overrides.is_empty() || !edit.is_empty();
@@ -449,7 +454,11 @@ pub(crate) fn dispatch(
                 }
                 (index, boundary, target)
             };
-            let mut override_lines = Vec::new();
+            let mut override_lines: Vec<String> = state_override
+                .summary()
+                .into_iter()
+                .map(|line| format!("override state {line}\n"))
+                .collect();
             if let Some(data) = loaded.as_mut() {
                 for spec in shader {
                     let (target, path) = crate::parse_target_file("--shader", spec)
@@ -494,6 +503,7 @@ pub(crate) fn dispatch(
                     boundary,
                     readback: target.into_iter().collect(),
                     variant: None,
+                    state: state_override,
                 },
             )?;
             let comparison = &outcome.comparison;
