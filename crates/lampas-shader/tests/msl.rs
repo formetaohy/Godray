@@ -930,3 +930,42 @@ fragment float4 shade(float4 pos [[position]], constant float4 &inactive [[buffe
     assert!(!instrumented.source.contains("inactive"));
     assert!(!instrumented.source.contains("MODE == 2"));
 }
+
+#[test]
+fn msl_reflection_marks_writable_texture_access() {
+    use lampas_shader::binding::BindingKind;
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void write_textures(
+    texture2d<float, access::read_write> target [[texture(0)]],
+    texture2d<float, access::write> mask [[texture(1)]],
+    texture2d<float, access::sample> source [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    float value = source.sample(sampler(filter::linear), float2(gid)).r;
+    target.write(float4(value), gid);
+    mask.write(float4(value), gid);
+}
+"#;
+    let reflection = lampas_shader::msl::reflection(
+        source,
+        "write_textures",
+        &lampas_shader::msl::CompileOptions::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(reflection.bindings.len(), 3);
+    assert_eq!(
+        reflection.bindings[0].kind,
+        BindingKind::StorageImage { read_only: false }
+    );
+    assert_eq!(
+        reflection.bindings[1].kind,
+        BindingKind::StorageImage { read_only: false }
+    );
+    assert!(matches!(
+        reflection.bindings[2].kind,
+        BindingKind::SampledImage { .. }
+    ));
+}

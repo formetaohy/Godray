@@ -204,11 +204,11 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             ..
         } => out.read(*buffer),
         md::Command::CopyTiles {
-            resource, buffer, ..
-        } => {
-            out.push(*resource);
-            out.push(*buffer);
-        }
+            resource,
+            buffer,
+            flags,
+            ..
+        } => push_tile_copy_access(*resource, *buffer, *flags, out),
         md::Command::EnhancedBarriers { barriers } => {
             for barrier in barriers {
                 match barrier {
@@ -367,8 +367,12 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
         },
         md::Command::ExecuteIndirectRtasOperations { operations, .. } => {
             for operation in operations {
-                for (address, _) in operation.addresses() {
-                    out.push(address.resource);
+                for (address, access) in operation.addresses() {
+                    match access {
+                        md::RtAsAccess::Read => out.read(address.resource),
+                        md::RtAsAccess::Write => out.write(address.resource),
+                        md::RtAsAccess::ReadWrite => out.push(address.resource),
+                    }
                 }
             }
         }
@@ -452,11 +456,11 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             }
         }
         md::Command::CopyTilesAsync {
-            resource, buffer, ..
-        } => {
-            out.push(*resource);
-            out.push(*buffer);
-        }
+            resource,
+            buffer,
+            flags,
+            ..
+        } => push_tile_copy_access(*resource, *buffer, *flags, out),
         md::Command::ResolveSubresourceRegionAsync {
             destination,
             source,
@@ -662,6 +666,33 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
         | md::Command::ClearBoundDepthStencilView { .. }
         | md::Command::ClearBoundRenderTargetViews { .. } => {}
         _ => {}
+    }
+}
+
+fn push_tile_copy_access(
+    resource: ObjectId,
+    buffer: ObjectId,
+    flags: u32,
+    out: &mut CommandReferences,
+) {
+    const LINEAR_BUFFER_TO_TILED: u32 = 2;
+    const TILED_TO_LINEAR_BUFFER: u32 = 4;
+    match (
+        flags & LINEAR_BUFFER_TO_TILED != 0,
+        flags & TILED_TO_LINEAR_BUFFER != 0,
+    ) {
+        (true, false) => {
+            out.read(buffer);
+            out.write(resource);
+        }
+        (false, true) => {
+            out.read(resource);
+            out.write(buffer);
+        }
+        _ => {
+            out.push(resource);
+            out.push(buffer);
+        }
     }
 }
 

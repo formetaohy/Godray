@@ -3990,9 +3990,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             let mut changed_tables = Vec::new();
             let mut changed = Vec::new();
             let mut writes = BTreeSet::new();
-            for command in &commands {
-                metadata::collect_command_write_ids(capturer, command, &mut writes);
-            }
+            metadata::collect_command_writes(capturer, &contents, &commands, &mut writes);
             if let Some(present) = present_texture {
                 writes.insert(present);
             }

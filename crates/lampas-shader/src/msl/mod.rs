@@ -2395,14 +2395,33 @@ pub fn reflection(
             }
         } else if let Some(attribute) = param_has(param, "texture") {
             let index = attribute.numbers.first().copied().unwrap_or(0);
-            bindings.push(ResourceBinding {
-                name: param.name.clone(),
-                kind: BindingKind::SampledImage {
+            let writable = param
+                .type_indices
+                .iter()
+                .enumerate()
+                .any(|(position, token_index)| {
+                    tokens[*token_index].text(source) == "access"
+                        && param
+                            .type_indices
+                            .get(position + 1)
+                            .is_some_and(|next| tokens[*next].text(source) == "::")
+                        && param.type_indices.get(position + 2).is_some_and(|value| {
+                            matches!(tokens[*value].text(source), "write" | "read_write")
+                        })
+                });
+            let kind = if writable {
+                BindingKind::StorageImage { read_only: false }
+            } else {
+                BindingKind::SampledImage {
                     depth: false,
                     arrayed: false,
                     multisampled: false,
                     combined: false,
-                },
+                }
+            };
+            bindings.push(ResourceBinding {
+                name: param.name.clone(),
+                kind,
                 register: index,
                 space: 0,
                 count: 1,

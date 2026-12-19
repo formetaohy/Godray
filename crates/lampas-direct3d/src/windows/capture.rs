@@ -437,6 +437,7 @@ struct State {
     resources: BTreeMap<u32, LiveResource>,
     root_signatures: BTreeMap<u32, usize>,
     root_signature_blobs: BTreeMap<u32, Vec<u8>>,
+    command_signatures: BTreeMap<u32, md::CommandSignature>,
     state_objects: BTreeMap<u32, usize>,
     recorded_identifiers: BTreeSet<(u32, u8, String)>,
     descriptor_heaps: BTreeMap<u32, LiveDescriptorHeap>,
@@ -654,6 +655,7 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         resources: BTreeMap::new(),
         root_signatures: BTreeMap::new(),
         root_signature_blobs: BTreeMap::new(),
+        command_signatures: BTreeMap::new(),
         state_objects: BTreeMap::new(),
         recorded_identifiers: BTreeSet::new(),
         descriptor_heaps: BTreeMap::new(),
@@ -8737,6 +8739,7 @@ unsafe extern "system" fn device_create_command_signature(
     let _ = root_id;
     let id = guard.next_id;
     guard.next_id += 1;
+    guard.command_signatures.insert(id, model.clone());
     guard.records.push(md::Record::CommandSignature {
         id: ObjectId::from_raw(id),
         signature: model,
@@ -14160,6 +14163,7 @@ fn submission_references(
     references::collect_submission_accesses(
         &guard.descriptors,
         &guard.root_signature_blobs,
+        &guard.command_signatures,
         commands,
     )
     .into_iter()

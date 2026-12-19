@@ -3284,9 +3284,7 @@ fn mtl4_commit(
             let mut changed_tables = Vec::new();
             let mut changed = Vec::new();
             let mut writes = BTreeSet::new();
-            for command in &commands {
-                metadata::collect_command_write_ids(capturer, command, &mut writes);
-            }
+            metadata::collect_command_writes(capturer, &contents, &commands, &mut writes);
             let active = capturer.frame_capture.get_or_insert_with(|| FrameCapture {
                 frame,
                 ..FrameCapture::default()

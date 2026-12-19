@@ -59,8 +59,9 @@ pub use resource::{
     INDIRECT_COMMAND_CONCURRENT_DISPATCH, INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS,
     IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC, LIBRARY_TYPE_EXECUTABLE, Library,
     PreprocessorMacro, PreprocessorMacroValue, ResidencySetDesc, ResidencySetState, ResourceDesc,
-    ResourceKind, TextureDesc, TextureViewDesc, TextureViewDescriptorDesc, TextureViewPoolDesc,
-    TextureViewSource, function_constant_data_size,
+    ResourceKind, TEXTURE_USAGE_RENDER_TARGET, TEXTURE_USAGE_SHADER_READ,
+    TEXTURE_USAGE_SHADER_WRITE, TextureDesc, TextureViewDesc, TextureViewDescriptorDesc,
+    TextureViewPoolDesc, TextureViewSource, function_constant_data_size,
 };
 pub use tensor::{
     MAX_TENSOR_RANK, TENSOR_DATA_TYPE_BFLOAT16, TENSOR_DATA_TYPE_FLOAT16, TENSOR_DATA_TYPE_FLOAT32,

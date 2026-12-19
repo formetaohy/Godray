@@ -63,6 +63,10 @@ impl BufferDesc {
     }
 }
 
+pub const TEXTURE_USAGE_SHADER_READ: u64 = 1;
+pub const TEXTURE_USAGE_SHADER_WRITE: u64 = 2;
+pub const TEXTURE_USAGE_RENDER_TARGET: u64 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureDesc {
     pub texture_type: u32,

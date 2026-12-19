@@ -78,6 +78,9 @@ fn add_descriptor_range(
     end: Option<u32>,
     out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
+    if end.is_some_and(|end| end <= start) {
+        return;
+    }
     let heap = reference.heap.raw();
     for (&(candidate_heap, index), descriptor) in
         descriptors.range((heap, start)..=(heap, u32::MAX))
@@ -123,178 +126,296 @@ fn add_table(
     base: md::DescriptorRef,
     out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
-    let mut expanded = false;
     if let Some(root) = root
         && let Some(signature) = roots.get(root)
         && let Some(parameter) = signature.parameters.get(parameter as usize)
         && let RootParameterBody::DescriptorTable { ranges } = &parameter.body
     {
         for range in ranges {
+            if range.range_type == 3 || range.count == 0 {
+                continue;
+            }
             let start = base.index.saturating_add(range.offset);
-            let end = start.checked_add(range.count);
+            let end = (range.count != u32::MAX).then(|| start.saturating_add(range.count));
             add_descriptor_range(descriptors, base, start, end, out);
         }
-        expanded = true;
+        return;
     }
-    if !expanded {
-        add_descriptor_range(descriptors, base, base.index, None, out);
+    add_descriptor_range(descriptors, base, base.index, None, out);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IndirectRoots {
+    graphics: bool,
+    compute: bool,
+}
+
+fn indirect_roots(
+    signatures: &BTreeMap<u32, md::CommandSignature>,
+    signature: ObjectId,
+) -> Option<IndirectRoots> {
+    let signature = signatures.get(&signature.raw())?;
+    let mut roots = IndirectRoots::default();
+    for argument in &signature.arguments {
+        match argument {
+            md::IndirectArgument::Draw
+            | md::IndirectArgument::DrawIndexed
+            | md::IndirectArgument::DispatchMesh => roots.graphics = true,
+            md::IndirectArgument::Dispatch | md::IndirectArgument::DispatchRays => {
+                roots.compute = true;
+            }
+            _ => {}
+        }
+    }
+    if !roots.graphics && !roots.compute && !signature.arguments.is_empty() {
+        roots = IndirectRoots {
+            graphics: true,
+            compute: true,
+        };
+    }
+    Some(roots)
+}
+
+#[derive(Default)]
+struct RootSlot {
+    root: Option<ObjectId>,
+    tables: BTreeMap<u32, md::DescriptorRef>,
+    views: BTreeMap<u32, (ObjectId, ResourceAccess)>,
+}
+
+impl RootSlot {
+    fn reset(&mut self) {
+        self.root = None;
+        self.tables.clear();
+        self.views.clear();
+    }
+
+    fn resolve(
+        &self,
+        descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+        roots: &mut RootCache<'_>,
+        out: &mut BTreeMap<ObjectId, ResourceAccess>,
+    ) {
+        for (&parameter, base) in &self.tables {
+            add_table(descriptors, roots, self.root, parameter, *base, out);
+        }
+        for &(resource, access) in self.views.values() {
+            insert_access(out, resource, access);
+        }
     }
 }
 
-fn is_draw_or_dispatch(command: &md::Command) -> bool {
+#[derive(Default)]
+struct BoundTargets {
+    render_targets: Vec<md::DescriptorRef>,
+    depth_stencil: Option<md::DescriptorRef>,
+}
+
+impl BoundTargets {
+    fn clear(&mut self) {
+        self.render_targets.clear();
+        self.depth_stencil = None;
+    }
+
+    fn write(
+        &self,
+        descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+        out: &mut BTreeMap<ObjectId, ResourceAccess>,
+    ) {
+        for target in &self.render_targets {
+            add_descriptor(descriptors, *target, out);
+        }
+        if let Some(depth) = self.depth_stencil {
+            add_descriptor(descriptors, depth, out);
+        }
+    }
+}
+
+fn root_view_access(kind: md::RootBufferViewKind) -> ResourceAccess {
+    match kind {
+        md::RootBufferViewKind::UnorderedAccess => ResourceAccess::Write,
+        md::RootBufferViewKind::ConstantBuffer | md::RootBufferViewKind::ShaderResource => {
+            ResourceAccess::Read
+        }
+    }
+}
+
+fn action_roots(
+    command: &md::Command,
+    signatures: &BTreeMap<u32, md::CommandSignature>,
+) -> Option<(bool, bool, bool)> {
+    match command {
+        md::Command::DrawInstanced { .. }
+        | md::Command::DrawIndexedInstanced { .. }
+        | md::Command::DispatchMesh { .. } => Some((true, false, true)),
+        md::Command::Dispatch { .. } | md::Command::DispatchRays { .. } => {
+            Some((false, true, false))
+        }
+        md::Command::DispatchGraph { .. } => Some((true, true, true)),
+        md::Command::ExecuteIndirect {
+            command_signature, ..
+        } => {
+            let roots = indirect_roots(signatures, *command_signature).unwrap_or(IndirectRoots {
+                graphics: true,
+                compute: true,
+            });
+            Some((roots.graphics, roots.compute, roots.graphics))
+        }
+        _ => None,
+    }
+}
+
+fn skip_direct_references(command: &md::Command) -> bool {
     matches!(
         command,
-        md::Command::DrawInstanced { .. }
-            | md::Command::DrawIndexedInstanced { .. }
-            | md::Command::Dispatch { .. }
-            | md::Command::DispatchMesh { .. }
-            | md::Command::DispatchRays { .. }
-            | md::Command::DispatchGraph { .. }
-            | md::Command::ExecuteIndirect { .. }
-            | md::Command::SetProgram { .. }
+        md::Command::SetGraphicsRootBufferView { .. }
+            | md::Command::SetComputeRootBufferView { .. }
     )
 }
 
 pub(super) fn collect_submission_accesses(
     descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
     root_blobs: &BTreeMap<u32, Vec<u8>>,
+    command_signatures: &BTreeMap<u32, md::CommandSignature>,
     commands: &[md::Command],
 ) -> BTreeMap<ObjectId, ResourceAccess> {
     let mut out = BTreeMap::new();
     let mut roots = RootCache::new(root_blobs);
-    let mut graphics_root = None;
-    let mut compute_root = None;
-    let mut graphics_tables: BTreeMap<u32, md::DescriptorRef> = BTreeMap::new();
-    let mut compute_tables: BTreeMap<u32, md::DescriptorRef> = BTreeMap::new();
-    let mut render_targets: Vec<md::DescriptorRef> = Vec::new();
-    let mut depth_stencil: Option<md::DescriptorRef> = None;
+    let mut graphics = RootSlot::default();
+    let mut compute = RootSlot::default();
+    let mut targets = BoundTargets::default();
     for command in commands {
-        let table_binding = matches!(
-            command,
-            md::Command::SetGraphicsRootDescriptorTable { .. }
-                | md::Command::SetComputeRootDescriptorTable { .. }
-        );
-        let mut references = md::CommandReferences::default();
-        md::collect_command_references(command, &mut references);
-        for (reference, access) in references.into_accesses() {
-            match reference {
-                md::CommandReference::Resource(resource) => {
+        if !skip_direct_references(command) {
+            let mut references = md::CommandReferences::default();
+            md::collect_command_references(command, &mut references);
+            for (reference, access) in references.into_accesses() {
+                if let md::CommandReference::Resource(resource) = reference {
                     insert_access(&mut out, resource, access);
                 }
-                md::CommandReference::Descriptor(descriptor) if !table_binding => {
-                    add_descriptor(descriptors, descriptor, &mut out);
-                }
-                md::CommandReference::Descriptor(_) => {}
             }
         }
         match command {
             md::Command::SetGraphicsRootSignature { root_signature } => {
-                graphics_root = *root_signature;
-                graphics_tables.clear();
+                graphics.reset();
+                graphics.root = *root_signature;
             }
             md::Command::SetComputeRootSignature { root_signature } => {
-                compute_root = *root_signature;
-                compute_tables.clear();
+                compute.reset();
+                compute.root = *root_signature;
             }
             md::Command::SetGraphicsRootDescriptorTable {
                 root_parameter,
                 base,
             } => {
-                graphics_tables.insert(*root_parameter, *base);
-                add_table(
-                    descriptors,
-                    &mut roots,
-                    graphics_root,
-                    *root_parameter,
-                    *base,
-                    &mut out,
-                );
+                graphics.tables.insert(*root_parameter, *base);
             }
             md::Command::SetComputeRootDescriptorTable {
                 root_parameter,
                 base,
             } => {
-                compute_tables.insert(*root_parameter, *base);
-                add_table(
-                    descriptors,
-                    &mut roots,
-                    compute_root,
-                    *root_parameter,
-                    *base,
-                    &mut out,
-                );
+                compute.tables.insert(*root_parameter, *base);
             }
-            md::Command::ClearState { .. } => {
-                graphics_root = None;
-                compute_root = None;
-                graphics_tables.clear();
-                compute_tables.clear();
-                render_targets.clear();
-                depth_stencil = None;
-            }
-            md::Command::SetStateObject { .. } => {
-                graphics_root = None;
-                compute_root = None;
-            }
-            md::Command::OMSetRenderTargets {
-                render_targets: targets,
-                depth_stencil: depth,
-            } => {
-                render_targets = targets.clone();
-                depth_stencil = *depth;
-            }
-            md::Command::BeginRenderPass {
-                render_targets: targets,
-                depth_stencil: depth,
+            md::Command::SetGraphicsRootBufferView {
+                root_parameter,
+                kind,
+                resource,
                 ..
             } => {
-                render_targets = targets.iter().map(|target| target.view).collect();
-                depth_stencil = depth.as_ref().map(|depth| depth.view);
+                if resource.is_none() {
+                    graphics.views.remove(root_parameter);
+                } else {
+                    graphics
+                        .views
+                        .insert(*root_parameter, (*resource, root_view_access(*kind)));
+                }
             }
-            md::Command::EndRenderPass => {
-                render_targets.clear();
-                depth_stencil = None;
+            md::Command::SetComputeRootBufferView {
+                root_parameter,
+                kind,
+                resource,
+                ..
+            } => {
+                if resource.is_none() {
+                    compute.views.remove(root_parameter);
+                } else {
+                    compute
+                        .views
+                        .insert(*root_parameter, (*resource, root_view_access(*kind)));
+                }
             }
-            md::Command::ClearBoundDepthStencilView { .. } => {
-                if let Some(depth) = depth_stencil {
+            md::Command::OMSetRenderTargets {
+                render_targets,
+                depth_stencil,
+            } => {
+                targets.render_targets = render_targets.clone();
+                targets.depth_stencil = *depth_stencil;
+            }
+            md::Command::ClearDepthStencilView { view, .. }
+            | md::Command::ClearRenderTargetView { view, .. } => {
+                add_descriptor(descriptors, *view, &mut out);
+            }
+            md::Command::ClearUnorderedAccessViewUint { gpu_view, .. }
+            | md::Command::ClearUnorderedAccessViewFloat { gpu_view, .. } => {
+                add_descriptor(descriptors, *gpu_view, &mut out);
+            }
+            md::Command::ClearState { .. } => {
+                graphics.reset();
+                compute.reset();
+                targets.clear();
+            }
+            md::Command::SetStateObject { .. } => {
+                graphics.reset();
+                compute.reset();
+            }
+            md::Command::BeginRenderPass {
+                render_targets,
+                depth_stencil,
+                ..
+            } => {
+                targets.render_targets = render_targets.iter().map(|target| target.view).collect();
+                targets.depth_stencil = depth_stencil.as_ref().map(|depth| depth.view);
+                for target in &targets.render_targets {
+                    add_descriptor(descriptors, *target, &mut out);
+                }
+                if let Some(depth) = targets.depth_stencil {
                     add_descriptor(descriptors, depth, &mut out);
                 }
             }
-            md::Command::ClearBoundRenderTargetViews { targets } => {
-                for target in targets {
-                    if let Some(reference) = render_targets.get(target.slot as usize) {
+            md::Command::EndRenderPass => targets.clear(),
+            md::Command::ClearBoundDepthStencilView { .. } => {
+                if let Some(depth) = targets.depth_stencil {
+                    add_descriptor(descriptors, depth, &mut out);
+                }
+            }
+            md::Command::ClearBoundRenderTargetViews { targets: clears } => {
+                for target in clears {
+                    if let Some(reference) = targets.render_targets.get(target.slot as usize) {
+                        add_descriptor(descriptors, *reference, &mut out);
+                    }
+                }
+            }
+            md::Command::DispatchGraph {
+                input: md::DispatchGraphInput::MlirProgram(bindings),
+            } => {
+                for binding in bindings {
+                    if let md::MlirProgramBindingValue::GpuDescriptor(reference) = &binding.value {
                         add_descriptor(descriptors, *reference, &mut out);
                     }
                 }
             }
             _ => {}
         }
-        if is_draw_or_dispatch(command) {
-            for (parameter, base) in &graphics_tables {
-                add_table(
-                    descriptors,
-                    &mut roots,
-                    graphics_root,
-                    *parameter,
-                    *base,
-                    &mut out,
-                );
+        if let Some((use_graphics, use_compute, write_targets)) =
+            action_roots(command, command_signatures)
+        {
+            if use_graphics {
+                graphics.resolve(descriptors, &mut roots, &mut out);
             }
-            for (parameter, base) in &compute_tables {
-                add_table(
-                    descriptors,
-                    &mut roots,
-                    compute_root,
-                    *parameter,
-                    *base,
-                    &mut out,
-                );
+            if use_compute {
+                compute.resolve(descriptors, &mut roots, &mut out);
             }
-            for target in &render_targets {
-                add_descriptor(descriptors, *target, &mut out);
-            }
-            if let Some(depth) = depth_stencil {
-                add_descriptor(descriptors, depth, &mut out);
+            if write_targets {
+                targets.write(descriptors, &mut out);
             }
         }
     }
@@ -311,33 +432,67 @@ mod tests {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
+    fn range_root_signature(range_type: u32, count: u32) -> Vec<u8> {
+        let words: &[u32] = &[
+            1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, range_type, count, 0, 0, 0,
+        ];
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
     fn buffer(id: u32) -> ObjectId {
         ObjectId::from_raw(id)
     }
 
+    fn reference(heap: u32, index: u32) -> md::DescriptorRef {
+        md::DescriptorRef {
+            heap: buffer(heap),
+            index,
+        }
+    }
+
     fn descriptors() -> BTreeMap<(u32, u32), md::Descriptor> {
-        [
-            (0, buffer(100)),
-            (1, buffer(101)),
-            (2, buffer(102)),
-            (3, buffer(103)),
-            (4, buffer(104)),
-        ]
-        .into_iter()
-        .map(|(index, resource)| {
-            (
-                (10, index),
-                md::Descriptor::ShaderResourceView {
-                    resource: Some(resource),
-                    desc: Some(md::SrvDesc {
-                        format: 0,
-                        component_mapping: 0,
-                        dimension: md::SrvDimension::Texture2DMs,
-                    }),
-                },
-            )
-        })
-        .collect()
+        [100, 101, 102, 103, 104]
+            .into_iter()
+            .enumerate()
+            .map(|(index, resource)| {
+                (
+                    (10, index as u32),
+                    md::Descriptor::ShaderResourceView {
+                        resource: Some(buffer(resource)),
+                        desc: Some(md::SrvDesc {
+                            format: 0,
+                            component_mapping: 0,
+                            dimension: md::SrvDimension::Texture2DMs,
+                        }),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn uav_descriptors() -> BTreeMap<(u32, u32), md::Descriptor> {
+        [(10, 0), (10, 1), (10, 2)]
+            .into_iter()
+            .map(|key| {
+                (
+                    key,
+                    md::Descriptor::UnorderedAccessView {
+                        resource: Some(buffer(200 + key.1)),
+                        counter_resource: None,
+                        desc: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn draw() -> md::Command {
+        md::Command::DrawInstanced {
+            vertex_count_per_instance: 3,
+            instance_count: 1,
+            start_vertex_location: 0,
+            start_instance_location: 0,
+        }
     }
 
     #[test]
@@ -350,13 +505,12 @@ mod tests {
             },
             md::Command::SetGraphicsRootDescriptorTable {
                 root_parameter: 0,
-                base: md::DescriptorRef {
-                    heap: buffer(10),
-                    index: 2,
-                },
+                base: reference(10, 2),
             },
+            draw(),
         ];
-        let accesses = collect_submission_accesses(&descriptors, &root_blobs, &commands);
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
         assert_eq!(
             accesses,
             BTreeMap::from([
@@ -367,16 +521,117 @@ mod tests {
     }
 
     #[test]
+    fn defers_descriptor_table_resolution_until_a_draw_uses_it() {
+        let descriptors = descriptors();
+        let root_blobs = BTreeMap::from([(5, table_root_signature())]);
+        let commands = vec![
+            md::Command::SetGraphicsRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetGraphicsRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 2),
+            },
+        ];
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        assert!(accesses.is_empty());
+
+        let mut commands = commands;
+        commands.push(draw());
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(103), ResourceAccess::Read),
+                (buffer(104), ResourceAccess::Read),
+            ])
+        );
+    }
+
+    #[test]
+    fn unused_uav_table_does_not_mark_writes() {
+        let descriptors = uav_descriptors();
+        let root_blobs = BTreeMap::from([(5, range_root_signature(1, 3))]);
+        let commands = vec![
+            md::Command::SetComputeRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetComputeRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 0),
+            },
+        ];
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        assert!(accesses.is_empty());
+
+        let mut commands = commands;
+        commands.push(md::Command::Dispatch { x: 1, y: 1, z: 1 });
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(200), ResourceAccess::Write),
+                (buffer(201), ResourceAccess::Write),
+                (buffer(202), ResourceAccess::Write),
+            ])
+        );
+    }
+
+    #[test]
+    fn sampler_ranges_do_not_expand_descriptors() {
+        let mut descriptors = descriptors();
+        descriptors.insert(
+            (10, 1),
+            md::Descriptor::Sampler(md::SamplerDesc {
+                filter: 0,
+                address_u: 0,
+                address_v: 0,
+                address_w: 0,
+                mip_lod_bias: 0.0,
+                max_anisotropy: 1,
+                comparison_func: 0,
+                border_color: md::SamplerBorderColor::Float([0.0; 4]),
+                min_lod: 0.0,
+                max_lod: 0.0,
+                flags: 0,
+            }),
+        );
+        let root_blobs = BTreeMap::from([(5, range_root_signature(3, 2))]);
+        let commands = vec![
+            md::Command::SetGraphicsRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetGraphicsRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 0),
+            },
+            draw(),
+        ];
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        assert!(accesses.is_empty());
+    }
+
+    #[test]
     fn falls_back_to_the_descriptor_heap_range_without_root_signature() {
         let descriptors = descriptors();
-        let commands = vec![md::Command::SetGraphicsRootDescriptorTable {
-            root_parameter: 0,
-            base: md::DescriptorRef {
-                heap: buffer(10),
-                index: 2,
+        let commands = vec![
+            md::Command::SetGraphicsRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 2),
             },
-        }];
-        let accesses = collect_submission_accesses(&descriptors, &BTreeMap::new(), &commands);
+            draw(),
+        ];
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([
@@ -388,7 +643,172 @@ mod tests {
     }
 
     #[test]
-    fn collects_bound_render_targets_and_clears_resolved_descriptors() {
+    fn bound_render_target_is_only_written_by_a_graphics_draw() {
+        let mut descriptors = descriptors();
+        descriptors.insert(
+            (10, 8),
+            md::Descriptor::RenderTargetView {
+                resource: Some(buffer(200)),
+                desc: Some(md::RtvDesc {
+                    format: 0,
+                    dimension: md::RtvDimension::Texture2D {
+                        mip_slice: 0,
+                        plane_slice: 0,
+                    },
+                }),
+            },
+        );
+        let mut commands = vec![md::Command::OMSetRenderTargets {
+            render_targets: vec![reference(10, 8)],
+            depth_stencil: None,
+        }];
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
+        assert!(accesses.is_empty());
+
+        commands.push(md::Command::Dispatch { x: 1, y: 1, z: 1 });
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
+        assert!(accesses.is_empty());
+
+        commands.push(draw());
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
+        assert_eq!(
+            accesses,
+            BTreeMap::from([(buffer(200), ResourceAccess::Write)])
+        );
+    }
+
+    #[test]
+    fn clears_resolved_descriptor_and_root_bindings() {
+        let mut descriptors = descriptors();
+        descriptors.insert(
+            (10, 8),
+            md::Descriptor::RenderTargetView {
+                resource: Some(buffer(200)),
+                desc: Some(md::RtvDesc {
+                    format: 0,
+                    dimension: md::RtvDimension::Texture2D {
+                        mip_slice: 0,
+                        plane_slice: 0,
+                    },
+                }),
+            },
+        );
+        let root_blobs = BTreeMap::from([(5, table_root_signature())]);
+        let commands = vec![
+            md::Command::SetGraphicsRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetGraphicsRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 2),
+            },
+            md::Command::SetGraphicsRootBufferView {
+                root_parameter: 0,
+                kind: md::RootBufferViewKind::UnorderedAccess,
+                resource: buffer(300),
+                offset: 0,
+            },
+            md::Command::OMSetRenderTargets {
+                render_targets: vec![reference(10, 8)],
+                depth_stencil: None,
+            },
+            md::Command::ClearState { pipeline: None },
+            draw(),
+        ];
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &BTreeMap::new(), &commands);
+        assert!(accesses.is_empty());
+    }
+
+    #[test]
+    fn root_unordered_access_view_is_written_only_when_a_draw_consumes_it() {
+        let commands = vec![md::Command::SetGraphicsRootBufferView {
+            root_parameter: 0,
+            kind: md::RootBufferViewKind::UnorderedAccess,
+            resource: buffer(300),
+            offset: 0,
+        }];
+        let accesses = collect_submission_accesses(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
+        assert!(accesses.is_empty());
+
+        let mut commands = commands;
+        commands.push(draw());
+        let accesses = collect_submission_accesses(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
+        assert_eq!(
+            accesses,
+            BTreeMap::from([(buffer(300), ResourceAccess::Write)])
+        );
+    }
+
+    #[test]
+    fn indirect_dispatch_resolves_compute_tables_without_touching_render_targets() {
+        let descriptors = uav_descriptors();
+        let root_blobs = BTreeMap::from([(5, range_root_signature(1, 2))]);
+        let signatures = BTreeMap::from([(
+            7,
+            md::CommandSignature {
+                root_signature: Some(buffer(5)),
+                byte_stride: 16,
+                node_mask: 0,
+                arguments: vec![md::IndirectArgument::Dispatch],
+            },
+        )]);
+        let commands = vec![
+            md::Command::SetComputeRootSignature {
+                root_signature: Some(buffer(5)),
+            },
+            md::Command::SetComputeRootDescriptorTable {
+                root_parameter: 0,
+                base: reference(10, 0),
+            },
+            md::Command::ExecuteIndirect {
+                command_signature: buffer(7),
+                max_command_count: 1,
+                argument_buffer: buffer(400),
+                argument_buffer_offset: 0,
+                count_buffer: None,
+                count_buffer_offset: 0,
+            },
+        ];
+        let accesses =
+            collect_submission_accesses(&descriptors, &root_blobs, &signatures, &commands);
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(200), ResourceAccess::Write),
+                (buffer(201), ResourceAccess::Write),
+                (buffer(400), ResourceAccess::Read),
+            ])
+        );
+    }
+
+    #[test]
+    fn bound_render_targets_are_cleared_by_clears_and_bound_clear_commands() {
         let mut descriptors = descriptors();
         descriptors.insert(
             (10, 8),
@@ -405,17 +825,8 @@ mod tests {
         );
         let commands = vec![
             md::Command::OMSetRenderTargets {
-                render_targets: vec![md::DescriptorRef {
-                    heap: buffer(10),
-                    index: 8,
-                }],
+                render_targets: vec![reference(10, 8)],
                 depth_stencil: None,
-            },
-            md::Command::DrawInstanced {
-                vertex_count_per_instance: 3,
-                instance_count: 1,
-                start_vertex_location: 0,
-                start_instance_location: 0,
             },
             md::Command::ClearBoundRenderTargetViews {
                 targets: vec![md::BoundRenderTargetClear {
@@ -424,8 +835,14 @@ mod tests {
                     regions: None,
                 }],
             },
+            md::Command::ClearState { pipeline: None },
         ];
-        let accesses = collect_submission_accesses(&descriptors, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([(buffer(200), ResourceAccess::Write)])
@@ -441,7 +858,12 @@ mod tests {
             source_offset: 0,
             size: 64,
         }];
-        let accesses = collect_submission_accesses(&BTreeMap::new(), &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &commands,
+        );
         assert_eq!(
             accesses,
             BTreeMap::from([

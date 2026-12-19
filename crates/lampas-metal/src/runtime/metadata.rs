@@ -369,192 +369,23 @@ fn resolve_view_resource(capturer: &Capturer, id: ObjectId) -> ObjectId {
     }
 }
 
-fn mark_write(capturer: &Capturer, out: &mut BTreeSet<ObjectId>, resource: ObjectId) {
-    if !resource.is_none() {
-        out.insert(resolve_view_resource(capturer, resource));
-    }
-}
-
-fn mark_table_write(capturer: &Capturer, out: &mut BTreeSet<ObjectId>, table: ObjectId) {
-    let Some(runtime) = capturer.argument_table_runtime.get(&table) else {
-        return;
-    };
-    for binding in runtime.buffers.values() {
-        match binding {
-            md::ArgumentBufferBinding::Cleared => {}
-            md::ArgumentBufferBinding::Resource { resource } => {
-                mark_write(capturer, out, *resource);
-            }
-            md::ArgumentBufferBinding::Address { buffer, .. } => {
-                mark_write(capturer, out, *buffer);
-            }
-        }
-    }
-    for texture in runtime.textures.values().flatten() {
-        mark_write(capturer, out, *texture);
-    }
-}
-
-pub fn collect_command_write_ids(
+pub fn collect_command_writes(
     capturer: &Capturer,
-    command: &md::Command,
+    contents: &BTreeMap<ObjectId, Vec<u8>>,
+    commands: &[md::Command],
     out: &mut BTreeSet<ObjectId>,
 ) {
-    match command {
-        md::Command::BeginRenderPass(desc) => {
-            for attachment in desc.color_attachments.iter().flatten() {
-                mark_write(capturer, out, attachment.texture);
-                if let Some(resolve) = attachment.resolve_texture {
-                    mark_write(capturer, out, resolve);
-                }
-            }
-            if let Some(attachment) = &desc.depth_attachment {
-                mark_write(capturer, out, attachment.texture);
-                if let Some(resolve) = attachment.resolve_texture {
-                    mark_write(capturer, out, resolve);
-                }
-            }
-            if let Some(attachment) = &desc.stencil_attachment {
-                mark_write(capturer, out, attachment.texture);
-                if let Some(resolve) = attachment.resolve_texture {
-                    mark_write(capturer, out, resolve);
-                }
-            }
-            if let Some(buffer) = desc.visibility_result_buffer {
-                mark_write(capturer, out, buffer);
-            }
-        }
-        md::Command::SetVertexBuffer {
-            resource: Some(resource),
-            ..
-        }
-        | md::Command::SetFragmentBuffer {
-            resource: Some(resource),
-            ..
-        }
-        | md::Command::SetObjectBuffer {
-            resource: Some(resource),
-            ..
-        }
-        | md::Command::SetMeshBuffer {
-            resource: Some(resource),
-            ..
-        }
-        | md::Command::SetTileBuffer {
-            resource: Some(resource),
-            ..
-        }
-        | md::Command::SetComputeBuffer {
-            resource: Some(resource),
-            ..
-        }
-        | md::Command::SetVertexTexture {
-            texture: Some(resource),
-            ..
-        }
-        | md::Command::SetFragmentTexture {
-            texture: Some(resource),
-            ..
-        }
-        | md::Command::SetObjectTexture {
-            texture: Some(resource),
-            ..
-        }
-        | md::Command::SetMeshTexture {
-            texture: Some(resource),
-            ..
-        }
-        | md::Command::SetTileTexture {
-            texture: Some(resource),
-            ..
-        }
-        | md::Command::SetComputeTexture {
-            texture: Some(resource),
-            ..
-        } => mark_write(capturer, out, *resource),
-        md::Command::SetRenderArgumentTable { table, .. } => {
-            mark_table_write(capturer, out, *table);
-        }
-        md::Command::SetComputeArgumentTable(Some(table))
-        | md::Command::SetMachineLearningArgumentTable(Some(table)) => {
-            mark_table_write(capturer, out, *table);
-        }
-        md::Command::SetArgumentTableState { state, .. } => {
-            for (_, binding) in &state.buffers {
-                match binding {
-                    md::ArgumentBufferBinding::Cleared => {}
-                    md::ArgumentBufferBinding::Resource { resource } => {
-                        mark_write(capturer, out, *resource);
-                    }
-                    md::ArgumentBufferBinding::Address { buffer, .. } => {
-                        mark_write(capturer, out, *buffer);
-                    }
-                }
-            }
-            for (_, texture) in &state.textures {
-                if let Some(texture) = texture {
-                    mark_write(capturer, out, *texture);
-                }
-            }
-        }
-        md::Command::CopyBufferToBuffer { destination, .. } => {
-            mark_write(capturer, out, *destination);
-        }
-        md::Command::FillBuffer { buffer, .. } => mark_write(capturer, out, *buffer),
-        md::Command::CopyTextureToTexture { destination, .. }
-        | md::Command::CopyTextureToBuffer { destination, .. }
-        | md::Command::CopyBufferToTexture { destination, .. }
-        | md::Command::CopyTextureWhole { destination, .. }
-        | md::Command::CopyTextureSlices { destination, .. } => {
-            mark_write(capturer, out, *destination);
-        }
-        md::Command::GenerateMipmaps { texture } => mark_write(capturer, out, *texture),
-        md::Command::CopyTensor { destination, .. } => mark_write(capturer, out, *destination),
-        md::Command::DispatchNetwork { intermediates_heap } => {
-            mark_write(capturer, out, *intermediates_heap);
-        }
-        md::Command::ExecuteIndirect { buffer, .. } => {
-            if let Some(slots) = capturer.indirect_commands.get(buffer) {
-                let mut resources = BTreeSet::new();
-                for commands in slots.values() {
-                    for command in commands {
-                        hook::collect_indirect_resources(command, &mut resources);
-                    }
-                }
-                for resource in resources {
-                    mark_write(capturer, out, resource);
-                }
-            }
-        }
-        md::Command::BuildAccelerationStructure {
-            destination,
-            scratch_buffer,
-            ..
-        } => {
-            mark_write(capturer, out, *destination);
-            mark_write(capturer, out, *scratch_buffer);
-        }
-        md::Command::RefitAccelerationStructure {
-            source,
-            destination,
-            scratch_buffer,
-            ..
-        } => {
-            mark_write(capturer, out, destination.unwrap_or(*source));
-            if let Some(scratch_buffer) = scratch_buffer {
-                mark_write(capturer, out, *scratch_buffer);
-            }
-        }
-        md::Command::CopyAccelerationStructure { destination, .. }
-        | md::Command::CopyAndCompactAccelerationStructure { destination, .. }
-        | md::Command::WriteCompactedAccelerationStructureSize {
-            buffer: destination,
-            ..
-        } => {
-            mark_write(capturer, out, *destination);
-        }
-        _ => {}
-    }
+    let context = crate::access::AccessContext {
+        resources: &capturer.resource_kinds,
+        functions: &capturer.function_access,
+        render_pipelines: &capturer.render_pipeline_descs,
+        compute_pipelines: &capturer.compute_pipeline_descs,
+        machine_learning_pipelines: &capturer.machine_learning_pipelines,
+        indirect_commands: &capturer.indirect_commands,
+        contents,
+        views: &capturer.texture_view_descs,
+    };
+    crate::access::collect_command_writes(&context, commands, out);
 }
 
 pub fn register_buffer(
@@ -885,6 +716,7 @@ pub fn register_machine_learning_pipeline(
     }
     let id = capturer.register_object(raw, ObjectKind::MachineLearningPipeline);
     retain(capturer, pointer);
+    capturer.machine_learning_pipelines.insert(id, desc.clone());
     capturer.record(md::Record::MachineLearningPipeline { id, desc });
     id
 }
@@ -2177,6 +2009,7 @@ pub fn register_library(
     };
     let id = capturer.register_object(raw, ObjectKind::Library);
     retain(capturer, pointer);
+    let record_index = capturer.records.len();
     capturer.record(md::Record::Library {
         id,
         library: md::Library {
@@ -2188,6 +2021,7 @@ pub fn register_library(
             compile_options,
         },
     });
+    capturer.library_records.insert(id, record_index);
     for name in names {
         register_function_name(capturer, id, name);
     }
@@ -2272,6 +2106,18 @@ pub fn mtl4_library_capture(
     }
 }
 
+fn function_access(
+    capturer: &Capturer,
+    library: ObjectId,
+    function: &md::Function,
+) -> Option<crate::access::ShaderAccess> {
+    let index = *capturer.library_records.get(&library)?;
+    let Some(md::Record::Library { library, .. }) = capturer.records.get(index) else {
+        return None;
+    };
+    crate::access::shader_access(library, function)
+}
+
 pub fn register_function_name(
     capturer: &mut Capturer,
     library: ObjectId,
@@ -2287,7 +2133,9 @@ pub fn register_function_name(
     let id = capturer.allocate();
     capturer.object_kinds.insert(id, ObjectKind::Function);
     let function = md::Function { library, name };
+    let access = function_access(capturer, library, &function);
     capturer.functions.insert(id, function.clone());
+    capturer.function_access.insert(id, access);
     capturer.record(md::Record::Function { id, function });
     id
 }
@@ -2329,7 +2177,9 @@ pub fn register_function(
     let id = capturer.register_object(raw, ObjectKind::Function);
     retain(capturer, pointer);
     let function = md::Function { library, name };
+    let access = function_access(capturer, library, &function);
     capturer.functions.insert(id, function.clone());
+    capturer.function_access.insert(id, access);
     capturer.record(md::Record::Function { id, function });
     id
 }
