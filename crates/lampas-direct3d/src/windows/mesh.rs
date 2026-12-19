@@ -148,10 +148,44 @@ impl MirrorStage {
 }
 
 #[derive(Clone, Debug)]
+pub struct GenericProgramExport {
+    pub export_name: String,
+    pub original_name: String,
+    pub stage: lampas_shader::trace::TraceStage,
+    pub owner: ObjectId,
+    pub subobject: usize,
+}
+
+impl From<d3d_trace::ExportCandidate> for GenericProgramExport {
+    fn from(candidate: d3d_trace::ExportCandidate) -> Self {
+        Self {
+            export_name: candidate.export_name,
+            original_name: candidate.original_name,
+            stage: candidate.stage,
+            owner: candidate.owner,
+            subobject: candidate.subobject,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum MeshTarget {
+    Pipeline {
+        pipeline: ObjectId,
+        root_signature: ObjectId,
+    },
+    GenericProgram {
+        state_object: ObjectId,
+        program_name: String,
+        target: GenericProgramExport,
+        vertex: GenericProgramExport,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct MeshPlan {
     pub event: u32,
-    pub pipeline: ObjectId,
-    pub root_signature: ObjectId,
+    pub target: MeshTarget,
     pub root_parameter: u32,
     pub vertex_count: u32,
     pub instance_count: u32,
@@ -394,25 +428,438 @@ pub fn scan_draw(
     }
 }
 
-fn scan_mesh_binding(
-    capture: &crate::file::Capture,
-    commands: &[&md::Command],
-    index: usize,
-) -> Result<(ObjectId, ObjectId), Error> {
-    match d3d_trace::scan_binding(
-        capture,
-        commands,
-        index,
-        lampas_shader::trace::TraceStage::Vertex,
-    )? {
-        ShaderBinding::Pipeline {
-            pipeline,
-            root_signature,
-        } => Ok((pipeline, root_signature)),
-        ShaderBinding::GenericProgram { .. } => Err(windows_error(
-            "Direct3D 12 mesh capture does not support generic programs; capture a pipeline-state draw",
-        )),
+#[derive(Clone)]
+struct StageShader {
+    bytes: Vec<u8>,
+    export: Option<String>,
+    label: String,
+}
+
+impl StageShader {
+    fn pipeline(bytes: &[u8], label: String) -> Self {
+        Self {
+            bytes: bytes.to_vec(),
+            export: None,
+            label,
+        }
     }
+
+    fn library(
+        capture: &crate::file::Capture,
+        candidate: &d3d_trace::ExportCandidate,
+        label: String,
+    ) -> Result<Self, Error> {
+        let library = capture
+            .state_objects
+            .get(&candidate.owner)
+            .and_then(|object| object.desc.subobjects.get(candidate.subobject))
+            .and_then(|subobject| match subobject {
+                md::StateSubobject::DxilLibrary { library, .. } => Some(library.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 12 state object {} library subobject {} is missing",
+                    candidate.owner.raw(),
+                    candidate.subobject
+                ))
+            })?;
+        Ok(Self {
+            bytes: library,
+            export: Some(candidate.original_name.clone()),
+            label,
+        })
+    }
+
+    fn is_dxil(&self) -> bool {
+        lampas_shader::dxil::is_dxil_container(&self.bytes)
+    }
+
+    fn is_dxbc(&self) -> bool {
+        lampas_shader::dxbc::is_container(&self.bytes)
+    }
+
+    fn ir(&self) -> Result<String, Error> {
+        super::dxc::disassemble_ir(&self.bytes).map_err(windows_error)
+    }
+}
+
+fn hull_metadata(
+    shader: &StageShader,
+    capability: &str,
+) -> Result<lampas_shader::output_mirror::HullStageInfo, Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let result = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::library_hull_stage_info(&ir, export),
+            None => lampas_shader::dxil::meshout::hull_stage_info(&ir),
+        };
+        return result.map_err(|error| {
+            windows_error(format!("{} {capability} metadata: {error}", shader.label))
+        });
+    }
+    if shader.is_dxbc() {
+        return lampas_shader::dxbc::meshstage::hull_stage_info(&shader.bytes).map_err(|error| {
+            windows_error(format!("{} {capability} metadata: {error}", shader.label))
+        });
+    }
+    Err(windows_error(format!(
+        "{} {capability} is not a DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+fn geometry_metadata(
+    shader: &StageShader,
+) -> Result<lampas_shader::output_mirror::GeometryStageInfo, Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let result = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::library_geometry_stage_info(&ir, export),
+            None => lampas_shader::dxil::meshout::geometry_stage_info(&ir),
+        };
+        return result.map_err(|error| {
+            windows_error(format!(
+                "{} geometry shader metadata: {error}",
+                shader.label
+            ))
+        });
+    }
+    if shader.is_dxbc() {
+        return lampas_shader::dxbc::meshstage::geometry_stage_info(&shader.bytes).map_err(
+            |error| {
+                windows_error(format!(
+                    "{} geometry shader metadata: {error}",
+                    shader.label
+                ))
+            },
+        );
+    }
+    Err(windows_error(format!(
+        "{} geometry shader is not a DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+fn domain_metadata(shader: &StageShader) -> Result<(u32, u32), Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let result = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::library_domain_stage_info(&ir, export),
+            None => lampas_shader::dxil::meshout::domain_stage_info(&ir),
+        };
+        let info = result.map_err(|error| {
+            windows_error(format!("{} domain shader metadata: {error}", shader.label))
+        })?;
+        return Ok((info.domain, info.input_control_points));
+    }
+    if shader.is_dxbc() {
+        let info =
+            lampas_shader::dxbc::meshstage::domain_stage_info(&shader.bytes).map_err(|error| {
+                windows_error(format!("{} domain shader metadata: {error}", shader.label))
+            })?;
+        return Ok((info.domain, info.input_control_points));
+    }
+    Err(windows_error(format!(
+        "{} domain shader is not a DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+struct OutputInstrumentation {
+    output: lampas_shader::dxil::meshout::OutputMirror,
+    bytecode: Vec<u8>,
+}
+
+fn instrument_output_stage(
+    shader: &StageShader,
+    mapping: lampas_shader::dxil::meshout::OutputMapping,
+    occupied: u32,
+    capability: &str,
+) -> Result<OutputInstrumentation, Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let instrumented = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::instrument_library_output(
+                &ir, export, mapping, occupied,
+            ),
+            None => lampas_shader::dxil::meshout::instrument_output(&ir, mapping, occupied),
+        }
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir)
+            .map_err(|error| windows_error(format!("{capability} assembly: {error}")))?;
+        return Ok(OutputInstrumentation {
+            output: instrumented.output,
+            bytecode,
+        });
+    }
+    if shader.is_dxbc() {
+        let instrumented = lampas_shader::dxbc::meshout::instrument_vertex_output(
+            &shader.bytes,
+            mapping,
+            occupied,
+        )
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        return Ok(OutputInstrumentation {
+            output: instrumented.output,
+            bytecode: instrumented.bytecode,
+        });
+    }
+    Err(windows_error(format!(
+        "{capability}: {} has no DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+fn instrument_hull_stage(
+    shader: &StageShader,
+    output_control_points: u32,
+    occupied: u32,
+    capability: &str,
+) -> Result<OutputInstrumentation, Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let instrumented = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::instrument_library_control_output(
+                &ir,
+                export,
+                output_control_points,
+                occupied,
+            ),
+            None => lampas_shader::dxil::meshout::instrument_control_output(
+                &ir,
+                output_control_points,
+                occupied,
+            ),
+        }
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir)
+            .map_err(|error| windows_error(format!("{capability} assembly: {error}")))?;
+        return Ok(OutputInstrumentation {
+            output: instrumented.output,
+            bytecode,
+        });
+    }
+    if shader.is_dxbc() {
+        let instrumented = lampas_shader::dxbc::meshstage::instrument_control_output(
+            &shader.bytes,
+            output_control_points,
+            occupied,
+        )
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        return Ok(OutputInstrumentation {
+            output: instrumented.output,
+            bytecode: instrumented.bytecode,
+        });
+    }
+    Err(windows_error(format!(
+        "{capability}: {} has no DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+struct GeometryInstrumentation {
+    output: lampas_shader::dxil::meshout::OutputMirror,
+    bytecode: Vec<u8>,
+    max_vertices: u32,
+    slot_count: u32,
+    data_offset: u32,
+    metadata_offset: u32,
+    metadata_bytes: u32,
+}
+
+fn instrument_geometry_stage(
+    shader: &StageShader,
+    addressing: lampas_shader::output_mirror::GeometryAddressing,
+    occupied: u32,
+    capability: &str,
+) -> Result<GeometryInstrumentation, Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let instrumented = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::instrument_library_geometry_output(
+                &ir, export, addressing, occupied,
+            ),
+            None => {
+                lampas_shader::dxil::meshout::instrument_geometry_output(&ir, addressing, occupied)
+            }
+        }
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir)
+            .map_err(|error| windows_error(format!("{capability} assembly: {error}")))?;
+        return Ok(GeometryInstrumentation {
+            output: instrumented.output,
+            bytecode,
+            max_vertices: instrumented.max_vertices,
+            slot_count: instrumented.slot_count,
+            data_offset: instrumented.data_offset,
+            metadata_offset: instrumented.metadata_offset,
+            metadata_bytes: instrumented.metadata_bytes,
+        });
+    }
+    if shader.is_dxbc() {
+        let instrumented = lampas_shader::dxbc::meshstage::instrument_geometry_output(
+            &shader.bytes,
+            addressing,
+            occupied,
+        )
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        return Ok(GeometryInstrumentation {
+            output: instrumented.output,
+            bytecode: instrumented.bytecode,
+            max_vertices: instrumented.max_vertices,
+            slot_count: instrumented.slot_count,
+            data_offset: instrumented.data_offset,
+            metadata_offset: instrumented.metadata_offset,
+            metadata_bytes: instrumented.metadata_bytes,
+        });
+    }
+    Err(windows_error(format!(
+        "{capability}: {} has no DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+struct DomainInstrumentation {
+    output: lampas_shader::dxil::meshout::OutputMirror,
+    bytecode: Vec<u8>,
+    data_offset: u32,
+    meta_offset: u32,
+    meta_stride: u32,
+    buffer_bytes: u64,
+}
+
+fn instrument_domain_stage(
+    shader: &StageShader,
+    capacity: u32,
+    occupied: u32,
+    capability: &str,
+) -> Result<DomainInstrumentation, Error> {
+    if shader.is_dxil() {
+        let ir = shader.ir()?;
+        let instrumented = match shader.export.as_deref() {
+            Some(export) => lampas_shader::dxil::meshout::instrument_library_domain_output(
+                &ir, export, capacity, occupied,
+            ),
+            None => lampas_shader::dxil::meshout::instrument_domain_output(&ir, capacity, occupied),
+        }
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        let bytecode = super::dxc::assemble_container(&instrumented.ir)
+            .map_err(|error| windows_error(format!("{capability} assembly: {error}")))?;
+        return Ok(DomainInstrumentation {
+            output: instrumented.output,
+            bytecode,
+            data_offset: instrumented.data_offset,
+            meta_offset: instrumented.meta_offset,
+            meta_stride: instrumented.meta_stride,
+            buffer_bytes: instrumented.buffer_bytes,
+        });
+    }
+    if shader.is_dxbc() {
+        let instrumented = lampas_shader::dxbc::meshstage::instrument_domain_output(
+            &shader.bytes,
+            capacity,
+            occupied,
+        )
+        .map_err(|error| windows_error(format!("{capability}: {error}")))?;
+        return Ok(DomainInstrumentation {
+            output: instrumented.output,
+            bytecode: instrumented.bytecode,
+            data_offset: instrumented.data_offset,
+            meta_offset: instrumented.meta_offset,
+            meta_stride: instrumented.meta_stride,
+            buffer_bytes: instrumented.buffer_bytes,
+        });
+    }
+    Err(windows_error(format!(
+        "{capability}: {} has no DXIL or DXBC container",
+        shader.label
+    )))
+}
+
+fn find_generic_program_subobjects(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+    depth: usize,
+) -> Result<Option<(ObjectId, Vec<u32>)>, Error> {
+    if depth > 16 {
+        return Err(windows_error(format!(
+            "Direct3D 12 state object {state_object} nests collections too deeply for mesh capture",
+            state_object = state_object.raw()
+        )));
+    }
+    let object = capture
+        .state_objects
+        .get(&state_object)
+        .ok_or(Error::MissingStateObject {
+            state_object: state_object.raw(),
+        })?;
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::GenericProgram {
+            program_name: name,
+            subobjects,
+            ..
+        } = subobject
+            && name == program_name
+        {
+            return Ok(Some((state_object, subobjects.clone())));
+        }
+    }
+    if let Some(base) = object.base
+        && let Some(found) =
+            find_generic_program_subobjects(capture, base, program_name, depth + 1)?
+    {
+        return Ok(Some(found));
+    }
+    for subobject in &object.desc.subobjects {
+        if let md::StateSubobject::ExistingCollection {
+            collection: Some(collection),
+            ..
+        } = subobject
+            && let Some(found) =
+                find_generic_program_subobjects(capture, *collection, program_name, depth + 1)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn generic_program_strip_cut(
+    capture: &crate::file::Capture,
+    state_object: ObjectId,
+    program_name: &str,
+) -> Result<u32, Error> {
+    let Some((owner, subobjects)) =
+        find_generic_program_subobjects(capture, state_object, program_name, 0)?
+    else {
+        return Ok(0);
+    };
+    let object = capture
+        .state_objects
+        .get(&owner)
+        .ok_or(Error::MissingStateObject {
+            state_object: owner.raw(),
+        })?;
+    for index in subobjects {
+        let Some(md::StateSubobject::Graphics(subobject)) =
+            object.desc.subobjects.get(index as usize)
+        else {
+            continue;
+        };
+        if let md::PipelineSubobject::IbStripCutValue(value) = subobject.as_ref() {
+            return Ok(*value);
+        }
+    }
+    Ok(0)
+}
+
+struct Shaders {
+    vs: StageShader,
+    hs: Option<StageShader>,
+    ds: Option<StageShader>,
+    gs: Option<StageShader>,
 }
 
 fn index_stream(
@@ -532,34 +979,172 @@ pub fn plan_mesh_capture(
         .ok()
         .filter(|index| *index < commands.len())
         .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
-    let (pipeline, root_signature) = scan_mesh_binding(capture, &commands, index)?;
-    let description = capture
-        .pipelines
-        .get(&pipeline)
-        .ok_or(Error::MissingPipeline {
-            pipeline: pipeline.raw(),
-        })?;
-    let Some(graphics) = description.graphics() else {
-        return Err(windows_error(format!(
-            "Direct3D 12 mesh capture of event {event} requires a graphics pipeline"
-        )));
+    let binding = d3d_trace::scan_binding(
+        capture,
+        &commands,
+        index,
+        lampas_shader::trace::TraceStage::Vertex,
+    )?;
+    let (target, root_parameter, occupied, strip_cut, shaders) = match binding {
+        ShaderBinding::Pipeline {
+            pipeline,
+            root_signature,
+        } => {
+            let description = capture
+                .pipelines
+                .get(&pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let Some(graphics) = description.graphics() else {
+                return Err(windows_error(format!(
+                    "Direct3D 12 mesh capture of event {event} requires a graphics pipeline"
+                )));
+            };
+            if graphics.vs.is_empty() {
+                return Err(windows_error(format!(
+                    "Direct3D 12 pipeline {} has no vertex shader for mesh capture",
+                    pipeline.raw()
+                )));
+            }
+            let root = capture.root_signatures.get(&root_signature).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature.raw(),
+                },
+            )?;
+            let blob = crate::windows::root_signature::resolve_root_signature_blob(root)
+                .map_err(windows_error)?;
+            let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&blob)?;
+            let label = format!("Direct3D 12 pipeline {}", pipeline.raw());
+            let shaders = Shaders {
+                vs: StageShader::pipeline(graphics.vs, format!("{label} vertex shader")),
+                hs: (!graphics.hs.is_empty())
+                    .then(|| StageShader::pipeline(graphics.hs, format!("{label} hull shader"))),
+                ds: (!graphics.ds.is_empty())
+                    .then(|| StageShader::pipeline(graphics.ds, format!("{label} domain shader"))),
+                gs: (!graphics.gs.is_empty()).then(|| {
+                    StageShader::pipeline(graphics.gs, format!("{label} geometry shader"))
+                }),
+            };
+            (
+                MeshTarget::Pipeline {
+                    pipeline,
+                    root_signature,
+                },
+                root_parameter,
+                occupied,
+                graphics.ib_strip_cut_value,
+                shaders,
+            )
+        }
+        ShaderBinding::GenericProgram {
+            state_object,
+            program_name,
+            ..
+        } => {
+            let object =
+                capture
+                    .state_objects
+                    .get(&state_object)
+                    .ok_or(Error::MissingStateObject {
+                        state_object: state_object.raw(),
+                    })?;
+            if object.desc.object_type != 4 {
+                return Err(windows_error(format!(
+                    "Direct3D 12 generic program {program_name:?} requires an executable state object, got state object {}",
+                    state_object.raw()
+                )));
+            }
+            let vertex = d3d_trace::find_generic_program_export(
+                capture,
+                state_object,
+                &program_name,
+                lampas_shader::trace::TraceStage::Vertex,
+            )?
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 12 generic program {program_name:?} has no vertex shader export"
+                ))
+            })?;
+            let hull = d3d_trace::find_generic_program_export(
+                capture,
+                state_object,
+                &program_name,
+                lampas_shader::trace::TraceStage::TessellationControl,
+            )?;
+            let domain = d3d_trace::find_generic_program_export(
+                capture,
+                state_object,
+                &program_name,
+                lampas_shader::trace::TraceStage::TessellationEvaluation,
+            )?;
+            let geometry = d3d_trace::find_generic_program_export(
+                capture,
+                state_object,
+                &program_name,
+                lampas_shader::trace::TraceStage::Geometry,
+            )?;
+            let target_candidate = if cage {
+                hull.clone().ok_or_else(|| {
+                    windows_error(
+                        "Direct3D 12 control cage export requires a hull shader in the pipeline",
+                    )
+                })?
+            } else if let Some(geometry) = &geometry {
+                geometry.clone()
+            } else if let Some(domain) = &domain {
+                domain.clone()
+            } else {
+                vertex.clone()
+            };
+            let context = d3d_trace::prepare_state_object_context(
+                capture,
+                state_object,
+                target_candidate.clone(),
+                "mesh capture",
+            )?;
+            let root_parameter = context.root_parameter;
+            let occupied = context.occupied_uav_slots;
+            let label = format!("Direct3D 12 generic program {program_name:?}");
+            let stage_shader = |candidate: &d3d_trace::ExportCandidate,
+                                capability: &str|
+             -> Result<StageShader, Error> {
+                StageShader::library(
+                    capture,
+                    candidate,
+                    format!("{label} {capability} export {:?}", candidate.export_name),
+                )
+            };
+            let shaders = Shaders {
+                vs: stage_shader(&vertex, "vertex shader")?,
+                hs: hull
+                    .as_ref()
+                    .map(|candidate| stage_shader(candidate, "hull shader"))
+                    .transpose()?,
+                ds: domain
+                    .as_ref()
+                    .map(|candidate| stage_shader(candidate, "domain shader"))
+                    .transpose()?,
+                gs: geometry
+                    .as_ref()
+                    .map(|candidate| stage_shader(candidate, "geometry shader"))
+                    .transpose()?,
+            };
+            let strip_cut = generic_program_strip_cut(capture, state_object, &program_name)?;
+            (
+                MeshTarget::GenericProgram {
+                    state_object,
+                    program_name,
+                    target: target_candidate.into(),
+                    vertex: vertex.into(),
+                },
+                root_parameter,
+                occupied,
+                strip_cut,
+                shaders,
+            )
+        }
     };
-    if graphics.vs.is_empty() {
-        return Err(windows_error(format!(
-            "Direct3D 12 pipeline {} has no vertex shader for mesh capture",
-            pipeline.raw()
-        )));
-    }
-    let root = capture
-        .root_signatures
-        .get(&root_signature)
-        .ok_or(Error::MissingRootSignature {
-            root_signature: root_signature.raw(),
-        })?;
-    let blob =
-        crate::windows::root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
-    let (root_parameter, occupied) = d3d_trace::inspect_root_signature(&blob)?;
-    let strip_cut = graphics.ib_strip_cut_value;
     let stream = if scan.indexed {
         index_stream(
             index_bytes,
@@ -612,82 +1197,13 @@ pub fn plan_mesh_capture(
             start_instance: scan.start_instance,
         }
     };
-    let pipeline_id = pipeline.raw();
-    let hull_metadata = |shader: &[u8],
-                         capability: &str|
-     -> Result<lampas_shader::output_mirror::HullStageInfo, Error> {
-        if lampas_shader::dxil::is_dxil_container(shader) {
-            let ir = super::dxc::disassemble_ir(shader).map_err(windows_error)?;
-            return lampas_shader::dxil::meshout::hull_stage_info(&ir).map_err(|error| {
-                windows_error(format!(
-                    "Direct3D 12 pipeline {pipeline_id} {capability} metadata: {error}"
-                ))
-            });
-        }
-        if lampas_shader::dxbc::is_container(shader) {
-            return lampas_shader::dxbc::meshstage::hull_stage_info(shader).map_err(|error| {
-                windows_error(format!(
-                    "Direct3D 12 pipeline {pipeline_id} {capability} metadata: {error}"
-                ))
-            });
-        }
-        Err(windows_error(format!(
-            "Direct3D 12 pipeline {pipeline_id} {capability} is not a DXIL or DXBC container"
-        )))
-    };
-    let geometry_metadata =
-        |shader: &[u8]| -> Result<lampas_shader::output_mirror::GeometryStageInfo, Error> {
-            if lampas_shader::dxil::is_dxil_container(shader) {
-                let ir = super::dxc::disassemble_ir(shader).map_err(windows_error)?;
-                return lampas_shader::dxil::meshout::geometry_stage_info(&ir).map_err(|error| {
-                    windows_error(format!(
-                        "Direct3D 12 pipeline {pipeline_id} geometry shader metadata: {error}"
-                    ))
-                });
-            }
-            if lampas_shader::dxbc::is_container(shader) {
-                return lampas_shader::dxbc::meshstage::geometry_stage_info(shader).map_err(
-                    |error| {
-                        windows_error(format!(
-                            "Direct3D 12 pipeline {pipeline_id} geometry shader metadata: {error}"
-                        ))
-                    },
-                );
-            }
-            Err(windows_error(format!(
-                "Direct3D 12 pipeline {pipeline_id} geometry shader is not a DXIL or DXBC container"
-            )))
-        };
-    let domain_metadata = |shader: &[u8]| -> Result<(u32, u32), Error> {
-        if lampas_shader::dxil::is_dxil_container(shader) {
-            let ir = super::dxc::disassemble_ir(shader).map_err(windows_error)?;
-            let info = lampas_shader::dxil::meshout::domain_stage_info(&ir).map_err(|error| {
-                windows_error(format!(
-                    "Direct3D 12 pipeline {pipeline_id} domain shader metadata: {error}"
-                ))
-            })?;
-            return Ok((info.domain, info.input_control_points));
-        }
-        if lampas_shader::dxbc::is_container(shader) {
-            let info =
-                lampas_shader::dxbc::meshstage::domain_stage_info(shader).map_err(|error| {
-                    windows_error(format!(
-                        "Direct3D 12 pipeline {pipeline_id} domain shader metadata: {error}"
-                    ))
-                })?;
-            return Ok((info.domain, info.input_control_points));
-        }
-        Err(windows_error(format!(
-            "Direct3D 12 pipeline {pipeline_id} domain shader is not a DXIL or DXBC container"
-        )))
-    };
     let (stage, bytecode, pass_bytes, instance_passes) = if cage {
-        if graphics.hs.is_empty() {
+        let Some(hs) = shaders.hs.as_ref() else {
             return Err(windows_error(
                 "Direct3D 12 control cage export requires a hull shader in the pipeline",
             ));
-        }
-        let info = hull_metadata(graphics.hs, "hull shader")?;
+        };
+        let info = hull_metadata(hs, "hull shader")?;
         if scan.topology < D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE {
             return Err(windows_error(
                 "Direct3D 12 control cage export requires patch list topology",
@@ -713,35 +1229,12 @@ pub fn plan_mesh_capture(
             ));
         }
         let output_control_points = info.output_control_points.max(1);
-        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(graphics.hs) {
-            let ir = super::dxc::disassemble_ir(graphics.hs).map_err(windows_error)?;
-            let instrumented = lampas_shader::dxil::meshout::instrument_control_output(
-                &ir,
-                output_control_points,
-                occupied,
-            )
-            .map_err(|error| {
-                windows_error(format!("Direct3D 12 control cage instrumentation: {error}"))
-            })?;
-            let bytecode =
-                super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-            (instrumented.output, bytecode)
-        } else if lampas_shader::dxbc::is_container(graphics.hs) {
-            let instrumented = lampas_shader::dxbc::meshstage::instrument_control_output(
-                graphics.hs,
-                output_control_points,
-                occupied,
-            )
-            .map_err(|error| {
-                windows_error(format!("Direct3D 12 control cage instrumentation: {error}"))
-            })?;
-            (instrumented.output, instrumented.bytecode)
-        } else {
-            return Err(windows_error(format!(
-                "Direct3D 12 pipeline {} hull shader is not a DXIL or DXBC container",
-                pipeline.raw()
-            )));
-        };
+        let OutputInstrumentation { output, bytecode } = instrument_hull_stage(
+            hs,
+            output_control_points,
+            occupied,
+            "Direct3D 12 control cage instrumentation",
+        )?;
         let stride = u64::from(output.stride);
         let slots = u64::from(patches) * u64::from(output_control_points);
         let per_pass = slots
@@ -758,15 +1251,15 @@ pub fn plan_mesh_capture(
             pass_bytes,
             true,
         )
-    } else if !graphics.gs.is_empty() {
-        let info = geometry_metadata(graphics.gs)?;
+    } else if let Some(gs) = shaders.gs.as_ref() {
+        let info = geometry_metadata(gs)?;
         let (addressing, ticketed, capacity) = if scan.topology >= D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE
         {
-            if graphics.hs.is_empty() {
+            let Some(hs) = shaders.hs.as_ref() else {
                 return Err(windows_error(
                     "Direct3D 12 geometry shader tessellation capture requires a hull shader",
                 ));
-            }
+            };
             let input_control_points = scan.topology - D3D_PRIMITIVE_TOPOLOGY_PATCH_BASE + 1;
             let elements = stream.len() as u32;
             if input_control_points == 0 || !elements.is_multiple_of(input_control_points) {
@@ -780,7 +1273,7 @@ pub fn plan_mesh_capture(
                     "Direct3D 12 geometry shader tessellation capture found no complete patch",
                 ));
             }
-            let hull = hull_metadata(graphics.hs, "hull shader")?;
+            let hull = hull_metadata(hs, "hull shader")?;
             let bound =
                 tessellation_primitive_bound(hull.domain, hull.max_tess_factor.clamp(1.0, 64.0));
             let capacity = u64::from(patches)
@@ -807,7 +1300,7 @@ pub fn plan_mesh_capture(
                 input_primitives,
             )
         };
-        let (
+        let GeometryInstrumentation {
             output,
             bytecode,
             max_vertices,
@@ -815,52 +1308,12 @@ pub fn plan_mesh_capture(
             data_offset,
             metadata_offset,
             metadata_bytes,
-        ) = if lampas_shader::dxil::is_dxil_container(graphics.gs) {
-            let ir = super::dxc::disassemble_ir(graphics.gs).map_err(windows_error)?;
-            let instrumented =
-                lampas_shader::dxil::meshout::instrument_geometry_output(&ir, addressing, occupied)
-                    .map_err(|error| {
-                        windows_error(format!(
-                            "Direct3D 12 geometry shader instrumentation: {error}"
-                        ))
-                    })?;
-            let bytecode =
-                super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-            (
-                instrumented.output,
-                bytecode,
-                instrumented.max_vertices,
-                instrumented.slot_count,
-                instrumented.data_offset,
-                instrumented.metadata_offset,
-                instrumented.metadata_bytes,
-            )
-        } else if lampas_shader::dxbc::is_container(graphics.gs) {
-            let instrumented = lampas_shader::dxbc::meshstage::instrument_geometry_output(
-                graphics.gs,
-                addressing,
-                occupied,
-            )
-            .map_err(|error| {
-                windows_error(format!(
-                    "Direct3D 12 geometry shader instrumentation: {error}"
-                ))
-            })?;
-            (
-                instrumented.output,
-                instrumented.bytecode,
-                instrumented.max_vertices,
-                instrumented.slot_count,
-                instrumented.data_offset,
-                instrumented.metadata_offset,
-                instrumented.metadata_bytes,
-            )
-        } else {
-            return Err(windows_error(format!(
-                "Direct3D 12 pipeline {} geometry shader is not a DXIL or DXBC container",
-                pipeline.raw()
-            )));
-        };
+        } = instrument_geometry_stage(
+            gs,
+            addressing,
+            occupied,
+            "Direct3D 12 geometry shader instrumentation",
+        )?;
         let per_pass = u64::from(slot_count)
             .checked_mul(u64::from(output.stride))
             .and_then(|bytes| {
@@ -884,14 +1337,14 @@ pub fn plan_mesh_capture(
             pass_bytes,
             true,
         )
-    } else if !graphics.ds.is_empty() {
-        if graphics.hs.is_empty() {
+    } else if let Some(ds) = shaders.ds.as_ref() {
+        let Some(hs) = shaders.hs.as_ref() else {
             return Err(windows_error(
                 "Direct3D 12 tessellation export requires a hull shader alongside the domain shader",
             ));
-        }
-        let hull = hull_metadata(graphics.hs, "hull shader")?;
-        let (domain_type, domain_input_control_points) = domain_metadata(graphics.ds)?;
+        };
+        let hull = hull_metadata(hs, "hull shader")?;
+        let (domain_type, domain_input_control_points) = domain_metadata(ds)?;
         if domain_type != hull.domain {
             return Err(windows_error(
                 "Direct3D 12 hull and domain shaders declare different tessellation domains",
@@ -940,51 +1393,19 @@ pub fn plan_mesh_capture(
                 "Direct3D 12 tessellation mirror capacity is empty",
             ));
         }
-        let (output, bytecode, data_offset, meta_offset, meta_stride, buffer_bytes) =
-            if lampas_shader::dxil::is_dxil_container(graphics.ds) {
-                let ir = super::dxc::disassemble_ir(graphics.ds).map_err(windows_error)?;
-                let instrumented =
-                    lampas_shader::dxil::meshout::instrument_domain_output(&ir, capacity, occupied)
-                        .map_err(|error| {
-                            windows_error(format!(
-                                "Direct3D 12 domain shader instrumentation: {error}"
-                            ))
-                        })?;
-                let bytecode =
-                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-                (
-                    instrumented.output,
-                    bytecode,
-                    instrumented.data_offset,
-                    instrumented.meta_offset,
-                    instrumented.meta_stride,
-                    instrumented.buffer_bytes,
-                )
-            } else if lampas_shader::dxbc::is_container(graphics.ds) {
-                let instrumented = lampas_shader::dxbc::meshstage::instrument_domain_output(
-                    graphics.ds,
-                    capacity,
-                    occupied,
-                )
-                .map_err(|error| {
-                    windows_error(format!(
-                        "Direct3D 12 domain shader instrumentation: {error}"
-                    ))
-                })?;
-                (
-                    instrumented.output,
-                    instrumented.bytecode,
-                    instrumented.data_offset,
-                    instrumented.meta_offset,
-                    instrumented.meta_stride,
-                    instrumented.buffer_bytes,
-                )
-            } else {
-                return Err(windows_error(format!(
-                    "Direct3D 12 pipeline {} domain shader is not a DXIL or DXBC container",
-                    pipeline.raw()
-                )));
-            };
+        let DomainInstrumentation {
+            output,
+            bytecode,
+            data_offset,
+            meta_offset,
+            meta_stride,
+            buffer_bytes,
+        } = instrument_domain_stage(
+            ds,
+            capacity,
+            occupied,
+            "Direct3D 12 domain shader instrumentation",
+        )?;
         let pass_bytes = align_up(buffer_bytes, PASS_ALIGNMENT)?;
         (
             MirrorStage::Domain {
@@ -1012,33 +1433,12 @@ pub fn plan_mesh_capture(
             vertex_base: low,
             instance_base: 0,
         };
-        let (output, bytecode) = if lampas_shader::dxil::is_dxil_container(graphics.vs) {
-            let ir = super::dxc::disassemble_ir(graphics.vs).map_err(windows_error)?;
-            let instrumented = lampas_shader::dxil::meshout::instrument_output(
-                &ir, mapping, occupied,
-            )
-            .map_err(|error| {
-                windows_error(format!("Direct3D 12 mesh capture instrumentation: {error}"))
-            })?;
-            let bytecode =
-                super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
-            (instrumented.output, bytecode)
-        } else if lampas_shader::dxbc::is_container(graphics.vs) {
-            let instrumented = lampas_shader::dxbc::meshout::instrument_vertex_output(
-                graphics.vs,
-                mapping,
-                occupied,
-            )
-            .map_err(|error| {
-                windows_error(format!("Direct3D 12 mesh capture instrumentation: {error}"))
-            })?;
-            (instrumented.output, instrumented.bytecode)
-        } else {
-            return Err(windows_error(format!(
-                "Direct3D 12 pipeline {} vertex shader is not a DXIL or DXBC container and cannot be instrumented",
-                pipeline.raw()
-            )));
-        };
+        let OutputInstrumentation { output, bytecode } = instrument_output_stage(
+            &shaders.vs,
+            mapping,
+            occupied,
+            "Direct3D 12 mesh capture instrumentation",
+        )?;
         let stride = u64::from(output.stride.max(16));
         let total_slots = u64::from(span)
             .checked_mul(u64::from(scan.instance_count))
@@ -1074,8 +1474,7 @@ pub fn plan_mesh_capture(
     }
     Ok(MeshPlan {
         event,
-        pipeline,
-        root_signature,
+        target,
         root_parameter,
         vertex_count: scan.vertex_count,
         instance_count: scan.instance_count,

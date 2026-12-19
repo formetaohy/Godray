@@ -208,15 +208,6 @@ pub fn resource_from_windows2(
             ));
         };
         let layout = windows.Layout.0 as u32;
-        if !heap.is_device_local()
-            && !(layout == lampas_model::direct3d::TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
-                && heap.is_cpu_accessible())
-        {
-            return Err(
-                "the captured program created a Direct3D 12 texture in a non-default heap, which this capture cannot record"
-                    .to_owned(),
-            );
-        }
         let layout_guid = if layout == lampas_model::direct3d::TEXTURE_LAYOUT_GUID {
             let guid = crate::windows::agility::guid_to_model(desc.layout_guid);
             if guid == [0u8; 16] {
@@ -609,17 +600,17 @@ mod tests {
             texture.layout = 0;
         }
         let windows = resource_to_windows(&desc);
-        assert!(
-            resource_from_windows(
-                &windows,
-                &heap_properties(cpu_heap),
-                D3D12_HEAP_FLAGS(0),
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                ResourcePlacement::Committed,
-            )
-            .is_err()
-        );
+        let parsed = resource_from_windows(
+            &windows,
+            &heap_properties(cpu_heap),
+            D3D12_HEAP_FLAGS(0),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            ResourcePlacement::Committed,
+        )
+        .unwrap();
+        assert_eq!(parsed.heap, cpu_heap);
+        assert_eq!(parsed.kind, desc.kind);
     }
 
     #[test]

@@ -7169,98 +7169,6 @@ fn standard_swizzle_canonical(layout: StandardSwizzle, pointer: usize) -> Result
     layout.unswizzle(bytes)
 }
 
-#[derive(Clone, Copy)]
-struct SubresourceGrid {
-    extent: [u32; 3],
-    element_bytes: u32,
-    block_width: u32,
-    block_height: u32,
-    row_bytes: u32,
-    rows: u32,
-}
-
-fn subresource_grid(desc: &md::ResourceDesc, subresource: u32) -> Result<SubresourceGrid, String> {
-    let md::ResourceKind::Texture(texture) = &desc.kind else {
-        return Err("Direct3D 12 subresource write targets a buffer".to_owned());
-    };
-    if desc.plane_count() != 1 {
-        return Err(
-            "Direct3D 12 WriteToSubresource does not support multiplanar or depth-stencil textures"
-                .to_owned(),
-        );
-    }
-    if texture.sample_count > 1 {
-        return Err(
-            "Direct3D 12 WriteToSubresource does not support multisampled textures".to_owned(),
-        );
-    }
-    let format = desc
-        .pixel_format()
-        .ok_or_else(|| "Direct3D 12 WriteToSubresource texture has no pixel format".to_owned())?;
-    if format.is_multiplanar() || format.is_depth() || format.combines_depth_stencil() {
-        return Err(format!(
-            "Direct3D 12 WriteToSubresource does not support {} textures",
-            format.name()
-        ));
-    }
-    let mips = u32::from(texture.mip_levels.max(1));
-    let width = u32::try_from(texture.width)
-        .map_err(|_| "Direct3D 12 texture width exceeds u32".to_owned())?;
-    let (mip, base_depth) = match texture.dimension {
-        md::TextureDimension::Texture3D => {
-            if subresource >= mips {
-                return Err(format!(
-                    "Direct3D 12 subresource {subresource} is outside {mips} mips"
-                ));
-            }
-            (subresource, u32::from(texture.depth_or_array_size.max(1)))
-        }
-        md::TextureDimension::Texture1D | md::TextureDimension::Texture2D => {
-            let layers = u32::from(texture.depth_or_array_size.max(1));
-            let layer = subresource / mips;
-            if layer >= layers {
-                return Err(format!(
-                    "Direct3D 12 subresource {subresource} exceeds array size {layers}"
-                ));
-            }
-            (subresource % mips, 1)
-        }
-    };
-    let extent = [
-        width.checked_shr(mip).unwrap_or(0).max(1),
-        texture.height.checked_shr(mip).unwrap_or(0).max(1),
-        base_depth.checked_shr(mip).unwrap_or(0).max(1),
-    ];
-    let block = format.block();
-    let block_width = block.width.max(1);
-    let block_height = block.height.max(1);
-    let chunks_x = extent[0].div_ceil(block_width);
-    let rows = extent[1].div_ceil(block_height);
-    let row_bytes = chunks_x
-        .checked_mul(block.bytes)
-        .ok_or_else(|| "Direct3D 12 texture row bytes overflow".to_owned())?;
-    Ok(SubresourceGrid {
-        extent,
-        element_bytes: block.bytes,
-        block_width,
-        block_height,
-        row_bytes,
-        rows,
-    })
-}
-
-fn checked_pitch(value: u32, minimum: u32, label: &str) -> Result<u32, String> {
-    if value == 0 {
-        return Ok(minimum);
-    }
-    if value < minimum {
-        return Err(format!(
-            "Direct3D 12 WriteToSubresource {label} {value} is smaller than {minimum}"
-        ));
-    }
-    Ok(value)
-}
-
 unsafe fn capture_write_to_subresource_data(
     desc: &md::ResourceDesc,
     subresource: u32,
@@ -7268,115 +7176,8 @@ unsafe fn capture_write_to_subresource_data(
     source: *const c_void,
     row_pitch: u32,
     depth_pitch: u32,
-) -> Result<(Option<md::Box3D>, u32, u32, Vec<u8>), String> {
-    if source.is_null() {
-        return Err("Direct3D 12 WriteToSubresource received null source data".to_owned());
-    }
-    let grid = subresource_grid(desc, subresource)?;
-    let source = source.cast::<u8>();
-    if let Some(bounds) = bounds {
-        if grid.block_width != 1 || grid.block_height != 1 {
-            return Err("Direct3D 12 WriteToSubresource sub-box capture does not support block-compressed textures".to_owned());
-        }
-        if bounds.left >= bounds.right
-            || bounds.top >= bounds.bottom
-            || bounds.front >= bounds.back
-            || bounds.right > grid.extent[0]
-            || bounds.bottom > grid.extent[1]
-            || bounds.back > grid.extent[2]
-        {
-            return Err(format!(
-                "Direct3D 12 WriteToSubresource received an invalid box {}..{} {}..{} {}..{} for extent {}x{}x{}",
-                bounds.left,
-                bounds.right,
-                bounds.top,
-                bounds.bottom,
-                bounds.front,
-                bounds.back,
-                grid.extent[0],
-                grid.extent[1],
-                grid.extent[2]
-            ));
-        }
-        let width = bounds.right - bounds.left;
-        let rows = bounds.bottom - bounds.top;
-        let depth = bounds.back - bounds.front;
-        let row_bytes = width
-            .checked_mul(grid.element_bytes)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource row size overflow".to_owned())?;
-        let row_pitch = checked_pitch(row_pitch, row_bytes, "row pitch")?;
-        let depth_pitch = if depth > 1 {
-            let minimum = row_pitch
-                .checked_mul(rows)
-                .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
-            checked_pitch(depth_pitch, minimum, "depth pitch")?
-        } else {
-            depth_pitch
-        };
-        let slice_bytes = (row_bytes as usize)
-            .checked_mul(rows as usize)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
-        let total = slice_bytes
-            .checked_mul(depth as usize)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
-        let mut data = vec![0u8; total];
-        for z in 0..depth {
-            for y in 0..rows {
-                let source_offset =
-                    (z as usize) * (depth_pitch as usize) + (y as usize) * (row_pitch as usize);
-                let destination = (z as usize * rows as usize + y as usize) * row_bytes as usize;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        source.add(source_offset),
-                        data.as_mut_ptr().add(destination),
-                        row_bytes as usize,
-                    );
-                }
-            }
-        }
-        let deepest = row_bytes
-            .checked_mul(rows)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
-        Ok((Some(*bounds), row_bytes, deepest, data))
-    } else {
-        let row_pitch = checked_pitch(row_pitch, grid.row_bytes, "row pitch")?;
-        let depth = grid.extent[2];
-        let depth_pitch = if depth > 1 {
-            let minimum = row_pitch
-                .checked_mul(grid.rows)
-                .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
-            checked_pitch(depth_pitch, minimum, "depth pitch")?
-        } else {
-            depth_pitch
-        };
-        let slice_bytes = (grid.row_bytes as usize)
-            .checked_mul(grid.rows as usize)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
-        let total = slice_bytes
-            .checked_mul(depth as usize)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource data size overflow".to_owned())?;
-        let mut data = vec![0u8; total];
-        for z in 0..depth {
-            for y in 0..grid.rows {
-                let source_offset =
-                    (z as usize) * (depth_pitch as usize) + (y as usize) * (row_pitch as usize);
-                let destination =
-                    (z as usize * grid.rows as usize + y as usize) * grid.row_bytes as usize;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        source.add(source_offset),
-                        data.as_mut_ptr().add(destination),
-                        grid.row_bytes as usize,
-                    );
-                }
-            }
-        }
-        let deepest = grid
-            .row_bytes
-            .checked_mul(grid.rows)
-            .ok_or_else(|| "Direct3D 12 WriteToSubresource depth pitch overflow".to_owned())?;
-        Ok((None, grid.row_bytes, deepest, data))
-    }
+) -> Result<Option<crate::subresource::CapturedWrite>, String> {
+    crate::subresource::capture_write(desc, subresource, bounds, source, row_pitch, depth_pitch)
 }
 
 fn record_mapped_texture_changes(
@@ -7829,21 +7630,40 @@ unsafe extern "system" fn resource_write_to_subresource(
             depth_pitch,
         )
     } {
-        Ok(captured) => captured,
+        Ok(Some(captured)) => captured,
+        Ok(None) => return result,
         Err(message) => {
             drop(guard);
             abort_capture(&message);
         }
     };
+    let shadow_update = guard
+        .resources
+        .get_mut(&wrapper.object_id)
+        .and_then(|resource| resource.mapped.get_mut(&subresource))
+        .and_then(|mapped| mapped.shadow.as_mut())
+        .map(|shadow| {
+            crate::subresource::mapped_swizzle_region(
+                &desc,
+                subresource,
+                captured.bounds.as_ref(),
+                &captured.data,
+                shadow,
+            )
+        });
+    if let Some(Err(message)) = shadow_update {
+        drop(guard);
+        abort_capture(&message);
+    }
     guard.records.push(md::Record::Submission {
         frame,
         submission: md::Submission::HostTextureWrite {
             resource: ObjectId::from_raw(wrapper.object_id),
             subresource,
-            destination_box: captured.0,
-            row_pitch: captured.1,
-            depth_pitch: captured.2,
-            data: captured.3,
+            destination_box: captured.bounds,
+            row_pitch: captured.row_pitch,
+            depth_pitch: captured.depth_pitch,
+            data: captured.data,
         },
     });
     result
@@ -15461,24 +15281,25 @@ mod tests {
     #[test]
     fn standard_swizzle_subresource_geometry_and_cpu_writes_map_to_canonical_rows() {
         let (desc, canonical_bytes) = standard_swizzle_texture_desc();
-        let grid = subresource_grid(&desc, 0).unwrap();
-        assert_eq!(grid.extent, [8, 4, 1]);
-        assert_eq!(grid.row_bytes, 32);
-        assert_eq!(grid.rows, 4);
-        let layout = standard_swizzle_layout_of(&desc, 0).unwrap().unwrap();
-        assert_eq!(layout.canonical_bytes() as usize, canonical_bytes);
-        assert_eq!(layout.row_bytes(), 32);
+        let layout = crate::subresource::layout(&desc, 0).unwrap();
+        assert_eq!(layout.extent, [8, 4, 1]);
+        assert_eq!(layout.row_bytes, 32);
+        assert_eq!(layout.rows, 4);
+        let swizzle = standard_swizzle_layout_of(&desc, 0).unwrap().unwrap();
+        assert_eq!(swizzle.canonical_bytes() as usize, canonical_bytes);
+        assert_eq!(swizzle.row_bytes(), 32);
         assert!(standard_swizzle_layout_of(&desc, 1).is_err());
 
         let linear: Vec<u8> = (0..canonical_bytes as u8).collect();
-        let (bounds, row_pitch, depth_pitch, captured) = unsafe {
+        let captured = unsafe {
             capture_write_to_subresource_data(&desc, 0, None, linear.as_ptr().cast(), 32, 128)
         }
+        .unwrap()
         .unwrap();
-        assert!(bounds.is_none());
-        assert_eq!(row_pitch, 32);
-        assert_eq!(depth_pitch, 128);
-        assert_eq!(captured, linear);
+        assert!(captured.bounds.is_none());
+        assert_eq!(captured.row_pitch, 32);
+        assert_eq!(captured.depth_pitch, 128);
+        assert_eq!(captured.data, linear);
 
         let mut box_source = [0u8; 32];
         for row in 0..2usize {
@@ -15493,7 +15314,7 @@ mod tests {
             bottom: 3,
             back: 1,
         };
-        let (captured_bounds, row_pitch, depth_pitch, captured) = unsafe {
+        let captured = unsafe {
             capture_write_to_subresource_data(
                 &desc,
                 0,
@@ -15503,11 +15324,33 @@ mod tests {
                 32,
             )
         }
+        .unwrap()
         .unwrap();
-        assert_eq!(captured_bounds, Some(bounds));
-        assert_eq!(row_pitch, 8);
-        assert_eq!(depth_pitch, 16);
-        assert_eq!(&captured[0..8], &box_source[0..8]);
-        assert_eq!(&captured[8..16], &box_source[16..24]);
+        assert_eq!(captured.bounds, Some(bounds));
+        assert_eq!(captured.row_pitch, 8);
+        assert_eq!(captured.depth_pitch, 16);
+        assert_eq!(&captured.data[0..8], &box_source[0..8]);
+        assert_eq!(&captured.data[8..16], &box_source[16..24]);
+        let mut canonical = linear.clone();
+        crate::subresource::mapped_swizzle_region(
+            &desc,
+            0,
+            Some(&bounds),
+            &captured.data,
+            &mut canonical,
+        )
+        .unwrap();
+        for row in 0..2usize {
+            let offset = 32 + 4 + row * 32;
+            assert_eq!(
+                &canonical[offset..offset + 8],
+                &captured.data[row * 8..row * 8 + 8]
+            );
+            assert_eq!(canonical[offset - 4..offset], linear[offset - 4..offset]);
+            assert_eq!(
+                canonical[offset + 8..offset + 28],
+                linear[offset + 8..offset + 28]
+            );
+        }
     }
 }

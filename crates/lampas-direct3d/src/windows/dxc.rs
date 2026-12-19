@@ -695,6 +695,54 @@ attributes #2 = { nounwind }
     }
 
     #[test]
+    fn instrumented_geometry_library_outputs_pass_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            return;
+        }
+        let Some(ir) = stage_fixture_ir("d3d_geometry_library_probe.ll") else {
+            return;
+        };
+        let vertex = lampas_shader::dxil::meshout::instrument_library_output(
+            &ir,
+            "vs_main",
+            lampas_shader::dxil::meshout::OutputMapping {
+                span: 4,
+                vertex_base: 1,
+                instance_base: 0,
+            },
+            0,
+        )
+        .expect("library vertex instrumentation");
+        super::assemble_container(&vertex.ir)
+            .expect("instrumented library vertex container must validate");
+        let geometry = lampas_shader::dxil::meshout::instrument_library_geometry_output(
+            &ir,
+            "gs_main",
+            lampas_shader::dxil::meshout::GeometryAddressing::Ticket { capacity: 12 },
+            0,
+        )
+        .expect("library geometry instrumentation");
+        super::assemble_container(&geometry.ir)
+            .expect("instrumented library geometry container must validate");
+        let hull =
+            lampas_shader::dxil::meshout::instrument_library_control_output(&ir, "hs_main", 4, 0)
+                .expect("library hull instrumentation");
+        super::assemble_container(&hull.ir)
+            .expect("instrumented library hull container must validate");
+        let domain =
+            lampas_shader::dxil::meshout::instrument_library_domain_output(&ir, "ds_main", 100, 0)
+                .expect("library domain instrumentation");
+        super::assemble_container(&domain.ir)
+            .expect("instrumented library domain container must validate");
+        let specialized =
+            lampas_shader::dxil::meshout::specialize_instance_id_library(&ir, "vs_main", 2)
+                .expect("library vertex specialization")
+                .expect("vertex export reads instance id");
+        super::assemble_container(&specialized)
+            .expect("specialized library vertex container must validate");
+    }
+
+    #[test]
     fn instrumented_library_counts_pass_validator() {
         if super::assemble_container(VERTEX_IR).is_err() {
             return;

@@ -757,13 +757,15 @@ impl ModuleText {
 
     pub(crate) fn ensure_stage_flags(&mut self, entry_node: u32, stage: TraceStage) -> Result<()> {
         let mut required = 1u64 << 4;
-        if matches!(
-            stage,
-            TraceStage::Vertex
-                | TraceStage::Geometry
-                | TraceStage::TessellationControl
-                | TraceStage::TessellationEvaluation
-        ) {
+        if !self.is_library()
+            && matches!(
+                stage,
+                TraceStage::Vertex
+                    | TraceStage::Geometry
+                    | TraceStage::TessellationControl
+                    | TraceStage::TessellationEvaluation
+            )
+        {
             required |= 1u64 << 16;
         }
         let (major, minor) = self.shader_model();

@@ -938,14 +938,6 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
     } else {
         None
     };
-    let list4: Option<ID3D12GraphicsCommandList4> = if history {
-        Some(
-            list.cast()
-                .map_err(|error| format!("command list4 (state object) unsupported: {error}"))?,
-        )
-    } else {
-        None
-    };
     let list6: ID3D12GraphicsCommandList6 = list
         .cast()
         .map_err(|error| format!("command list6 (mesh dispatch) unsupported: {error}"))?;
@@ -1002,10 +994,7 @@ fn run(mode: &str, directory: &std::path::Path) -> Result<(), String> {
                 bottom: HEIGHT as i32,
             };
             list.RSSetScissorRects(&[scissor]);
-            if let Some((state_object, identifier)) = &generic_program {
-                if let Some(list4) = &list4 {
-                    list4.SetPipelineState1(state_object);
-                }
+            if let Some((_state_object, identifier)) = &generic_program {
                 list.SetGraphicsRootSignature(&root);
                 let program = D3D12_SET_PROGRAM_DESC {
                     Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,

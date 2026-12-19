@@ -640,13 +640,15 @@ impl ModuleText {
         invocation: Invocation,
     ) -> Result<()> {
         let mut required = 1u64 << 4;
-        if matches!(
-            invocation,
-            Invocation::Vertex { .. }
-                | Invocation::Geometry { .. }
-                | Invocation::TessellationControl { .. }
-                | Invocation::TessellationEvaluation { .. }
-        ) {
+        if !self.is_library()
+            && matches!(
+                invocation,
+                Invocation::Vertex { .. }
+                    | Invocation::Geometry { .. }
+                    | Invocation::TessellationControl { .. }
+                    | Invocation::TessellationEvaluation { .. }
+            )
+        {
             required |= 1u64 << 16;
         }
         let (major, minor) = self.shader_model();

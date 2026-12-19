@@ -1114,9 +1114,11 @@ impl Capture {
         }
         if let md::Submission::HostTextureWrite {
             resource,
-            data,
+            subresource,
+            destination_box,
             row_pitch,
-            ..
+            depth_pitch,
+            data,
         } = submission
         {
             let entry = self.resource(*resource)?;
@@ -1131,12 +1133,20 @@ impl Capture {
                     resource.raw()
                 )));
             }
-            if *row_pitch == 0 || data.is_empty() {
-                return Err(Error::Windows(format!(
-                    "direct3d frame {frame} host texture write to resource {} has an empty or unpitched payload",
+            crate::subresource::validate_write(
+                &entry.resource,
+                *subresource,
+                destination_box.as_ref(),
+                *row_pitch,
+                *depth_pitch,
+                data,
+            )
+            .map_err(|message| {
+                Error::Windows(format!(
+                    "direct3d frame {frame} host texture write to resource {} subresource {subresource} is invalid: {message}",
                     resource.raw()
-                )));
-            }
+                ))
+            })?;
             return Ok(());
         }
         if let md::Submission::VideoEncoderCpuResolve {

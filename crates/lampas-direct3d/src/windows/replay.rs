@@ -486,6 +486,7 @@ struct TraceState {
     binding: TraceBinding,
 }
 
+#[derive(Clone)]
 enum MirrorBinding {
     Pipeline(ID3D12PipelineState),
     GenericProgram {
@@ -3724,7 +3725,9 @@ fn restore_graphics_state(
     list: &ID3D12GraphicsCommandList,
 ) -> Result<(), Error> {
     let graphics = state.graphics.clone();
-    if let Some(id) = graphics.state_object {
+    if let Some(id) = graphics.state_object
+        && state.state_object_types.get(&id).copied() == Some(3)
+    {
         let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
             Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
         })?;
@@ -4099,7 +4102,7 @@ impl TracedStateObjectBuilder<'_> {
         }
         let mut desc = model.desc;
         if let Some(patch) = self.patches.get(&id) {
-            if let Some(library) = &patch.library {
+            for library in &patch.libraries {
                 let subobject = desc.subobjects.get_mut(library.subobject).ok_or_else(|| {
                     Error::Windows(format!(
                         "Direct3D 12 state object {} has no subobject {} for shader trace",
@@ -4265,6 +4268,23 @@ fn build_traced_state_object(
 > {
     let root_signature =
         d3d_trace::create_root_signature_from_blob(&state.device, root_node_mask, root_blob)?;
+    let (bound, keep_alive) = build_traced_state_object_with_signature(
+        state,
+        capture,
+        state_object,
+        patches,
+        &root_signature,
+    )?;
+    Ok((bound, root_signature, keep_alive))
+}
+
+fn build_traced_state_object_with_signature(
+    state: &ReplayState,
+    capture: &Capture,
+    state_object: ObjectId,
+    patches: &BTreeMap<ObjectId, d3d_trace::StateObjectPatch>,
+    root_signature: &ID3D12RootSignature,
+) -> Result<(ID3D12StateObject, Vec<ID3D12StateObject>), Error> {
     let root_reference = patches.values().find_map(|patch| match &patch.root {
         Some(d3d_trace::RootSignaturePatch::Reference { root_signature }) => Some(*root_signature),
         _ => None,
@@ -4275,7 +4295,7 @@ fn build_traced_state_object(
         capture,
         patches,
         affected,
-        traced_root: root_reference.map(|id| (id, Interface::as_raw(&root_signature))),
+        traced_root: root_reference.map(|id| (id, Interface::as_raw(root_signature))),
         cache: BTreeMap::new(),
     };
     builder.build(state_object, 0)?;
@@ -4287,7 +4307,7 @@ fn build_traced_state_object(
     })?;
     let keep_alive = std::mem::take(&mut builder.cache).into_values().collect();
     drop(builder);
-    Ok((bound, root_signature, keep_alive))
+    Ok((bound, keep_alive))
 }
 
 fn prepare_trace(
@@ -4777,34 +4797,179 @@ fn create_mesh_mirror_pipeline(
     }
 }
 
+fn bind_mirror_generic_program(
+    list: &ID3D12GraphicsCommandList,
+    program_identifier: [u64; 4],
+) -> Result<(), Error> {
+    apply_generic_program(
+        list,
+        D3D12_PROGRAM_IDENTIFIER {
+            OpaqueData: program_identifier,
+        },
+    )
+}
+
+fn create_generic_program_mesh_bindings(
+    state: &ReplayState,
+    capture: &Capture,
+    plan: &crate::windows::mesh::MeshPlan,
+    state_object: ObjectId,
+    program_name: &str,
+    target: &crate::windows::mesh::GenericProgramExport,
+    vertex: &crate::windows::mesh::GenericProgramExport,
+    passes: &[md::Command],
+) -> Result<(ID3D12RootSignature, Vec<MirrorBinding>), Error> {
+    let target_candidate = d3d_trace::ExportCandidate {
+        export_name: target.export_name.clone(),
+        original_name: target.original_name.clone(),
+        stage: target.stage,
+        owner: target.owner,
+        subobject: target.subobject,
+    };
+    let context = d3d_trace::prepare_state_object_context(
+        capture,
+        state_object,
+        target_candidate,
+        "mesh capture",
+    )?;
+    let uav_slot = plan.stage.output().uav_slot;
+    let mut root_signature: Option<ID3D12RootSignature> = None;
+    let mut template: Option<MirrorBinding> = None;
+    let mut bindings = Vec::with_capacity(passes.len());
+    for index in 0..passes.len() {
+        let mut target_bytes = plan.bytecode.clone();
+        let mut extra_library: Option<(ObjectId, usize, Vec<u8>)> = None;
+        let mut specialized = false;
+        let per_instance = passes.len() > 1 && plan.stage.per_instance_passes();
+        if per_instance {
+            if vertex.owner == target.owner && vertex.subobject == target.subobject {
+                let ir = super::dxc::disassemble_ir(&target_bytes).map_err(|error| {
+                    Error::Windows(format!(
+                        "Direct3D 12 generic program vertex shader disassembly: {error}"
+                    ))
+                })?;
+                if let Some(ir) = lampas_shader::dxil::meshout::specialize_instance_id_library(
+                    &ir,
+                    &vertex.original_name,
+                    index as u32,
+                )
+                .map_err(|error| {
+                    Error::Windows(format!(
+                        "Direct3D 12 generic program vertex shader instance specialization: {error}"
+                    ))
+                })? {
+                    target_bytes = super::dxc::assemble_container(&ir).map_err(|error| {
+                        Error::Windows(format!(
+                            "Direct3D 12 generic program vertex shader assembly: {error}"
+                        ))
+                    })?;
+                    specialized = true;
+                }
+            } else {
+                let vertex_library = capture
+                    .state_objects
+                    .get(&vertex.owner)
+                    .and_then(|object| object.desc.subobjects.get(vertex.subobject))
+                    .and_then(|subobject| match subobject {
+                        md::StateSubobject::DxilLibrary { library, .. } => Some(library.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Error::Windows(format!(
+                            "Direct3D 12 state object {} library subobject {} is missing",
+                            vertex.owner.raw(),
+                            vertex.subobject
+                        ))
+                    })?;
+                let ir = super::dxc::disassemble_ir(&vertex_library).map_err(|error| {
+                    Error::Windows(format!(
+                        "Direct3D 12 generic program vertex shader disassembly: {error}"
+                    ))
+                })?;
+                if let Some(ir) = lampas_shader::dxil::meshout::specialize_instance_id_library(
+                    &ir,
+                    &vertex.original_name,
+                    index as u32,
+                )
+                .map_err(|error| {
+                    Error::Windows(format!(
+                        "Direct3D 12 generic program vertex shader instance specialization: {error}"
+                    ))
+                })? {
+                    let bytes = super::dxc::assemble_container(&ir).map_err(|error| {
+                        Error::Windows(format!(
+                            "Direct3D 12 generic program vertex shader assembly: {error}"
+                        ))
+                    })?;
+                    extra_library = Some((vertex.owner, vertex.subobject, bytes));
+                    specialized = true;
+                }
+            }
+        }
+        if per_instance
+            && !specialized
+            && let Some(existing) = &template
+        {
+            bindings.push(existing.clone());
+            continue;
+        }
+        let mut finalized =
+            d3d_trace::finalize_state_object_patches(&context, target_bytes, uav_slot)?;
+        if let Some((owner, subobject, bytes)) = extra_library {
+            finalized
+                .patches
+                .entry(owner)
+                .or_default()
+                .libraries
+                .push(d3d_trace::LibraryPatch { subobject, bytes });
+        }
+        let signature = match &root_signature {
+            Some(signature) => signature.clone(),
+            None => {
+                let signature = d3d_trace::create_root_signature_from_blob(
+                    &state.device,
+                    finalized.root_node_mask,
+                    &finalized.root_blob,
+                )?;
+                root_signature = Some(signature.clone());
+                signature
+            }
+        };
+        let (bound, keep_alive) = build_traced_state_object_with_signature(
+            state,
+            capture,
+            state_object,
+            &finalized.patches,
+            &signature,
+        )?;
+        let identifier = state_object_program_identifier(&bound, program_name)?;
+        let program_identifier: [u64; 4] = std::array::from_fn(|word| {
+            u64::from_le_bytes(
+                identifier[word * 8..(word + 1) * 8]
+                    .try_into()
+                    .expect("thirty-two byte program identifier"),
+            )
+        });
+        let binding = MirrorBinding::GenericProgram {
+            program_identifier,
+            _keep_alive: keep_alive,
+        };
+        if per_instance && !specialized && template.is_none() {
+            template = Some(binding.clone());
+        }
+        bindings.push(binding);
+    }
+    let root_signature = root_signature.ok_or_else(|| {
+        Error::Windows("Direct3D 12 generic program mesh capture has no draw pass".to_owned())
+    })?;
+    Ok((root_signature, bindings))
+}
+
 fn prepare_mesh_mirror(
     state: &mut ReplayState,
     capture: &Capture,
     plan: &crate::windows::mesh::MeshPlan,
 ) -> Result<(), Error> {
-    let root =
-        capture
-            .root_signatures
-            .get(&plan.root_signature)
-            .ok_or(Error::MissingRootSignature {
-                root_signature: plan.root_signature.raw(),
-            })?;
-    let blob = root_signature::resolve_root_signature_blob(root).map_err(Error::Windows)?;
-    let extended_blob = d3d_trace::materialize_root_signature(&blob, plan.stage.output().uav_slot)?;
-    let root_signature =
-        d3d_trace::create_root_signature_from_blob(&state.device, root.node_mask, &extended_blob)?;
-    let description = capture
-        .pipelines
-        .get(&plan.pipeline)
-        .ok_or(Error::MissingPipeline {
-            pipeline: plan.pipeline.raw(),
-        })?;
-    let Some(graphics) = description.graphics() else {
-        return Err(Error::Windows(format!(
-            "Direct3D 12 pipeline {} is not a graphics pipeline for mesh capture",
-            plan.pipeline.raw()
-        )));
-    };
     let passes = plan
         .draw
         .passes(plan.stage.per_instance_passes(), plan.instance_count);
@@ -4813,99 +4978,160 @@ fn prepare_mesh_mirror(
             "Direct3D 12 mesh capture has no draw pass".to_owned(),
         ));
     }
-    let root_raw = Interface::as_raw(&root_signature);
-    let mut pipelines = Vec::with_capacity(passes.len());
-    if matches!(plan.stage, crate::windows::mesh::MirrorStage::Vertex { .. }) {
-        let pipeline = create_mesh_mirror_pipeline(
-            state,
-            description,
-            root_raw,
-            &plan.stage,
-            plan.bytecode.clone(),
-            &plan.bytecode,
-        )?;
-        pipelines.push(pipeline);
-    } else if lampas_shader::dxil::is_dxil_container(graphics.vs) {
-        let vs_ir = super::dxc::disassemble_ir(graphics.vs).map_err(|error| {
-            Error::Windows(format!("Direct3D 12 vertex shader disassembly: {error}"))
-        })?;
-        let mut template: Option<ID3D12PipelineState> = None;
-        for index in 0..passes.len() {
-            let specialized_ir = if passes.len() > 1 {
-                lampas_shader::dxil::meshout::specialize_instance_id_ir(&vs_ir, index as u32)
-                    .map_err(|error| {
-                        Error::Windows(format!(
-                            "Direct3D 12 vertex shader instance specialization: {error}"
-                        ))
-                    })?
-            } else {
-                None
-            };
-            if specialized_ir.is_none()
-                && let Some(existing) = &template
-            {
-                pipelines.push(existing.clone());
-                continue;
-            }
-            let vs = match &specialized_ir {
-                Some(ir) => super::dxc::assemble_container(ir).map_err(|error| {
-                    Error::Windows(format!("Direct3D 12 vertex shader assembly: {error}"))
-                })?,
-                None => graphics.vs.to_vec(),
-            };
-            let pipeline = create_mesh_mirror_pipeline(
-                state,
-                description,
-                root_raw,
-                &plan.stage,
-                vs,
-                &plan.bytecode,
+    let (root_parameter, root_signature, bindings) = match &plan.target {
+        crate::windows::mesh::MeshTarget::Pipeline {
+            pipeline,
+            root_signature: root_signature_id,
+        } => {
+            let root = capture.root_signatures.get(root_signature_id).ok_or(
+                Error::MissingRootSignature {
+                    root_signature: root_signature_id.raw(),
+                },
             )?;
-            if specialized_ir.is_none() && template.is_none() {
-                template = Some(pipeline.clone());
-            }
-            pipelines.push(pipeline);
-        }
-    } else if lampas_shader::dxbc::is_container(graphics.vs) {
-        let mut template: Option<ID3D12PipelineState> = None;
-        for index in 0..passes.len() {
-            let specialized = if passes.len() > 1 {
-                lampas_shader::dxbc::meshstage::specialize_instance_id(graphics.vs, index as u32)
-                    .map_err(|error| {
-                        Error::Windows(format!(
-                            "Direct3D 12 vertex shader instance specialization: {error}"
-                        ))
-                    })?
-            } else {
-                None
-            };
-            if specialized.is_none()
-                && let Some(existing) = &template
-            {
-                pipelines.push(existing.clone());
-                continue;
-            }
-            let is_template = specialized.is_none();
-            let vs = specialized.unwrap_or_else(|| graphics.vs.to_vec());
-            let pipeline = create_mesh_mirror_pipeline(
-                state,
-                description,
-                root_raw,
-                &plan.stage,
-                vs,
-                &plan.bytecode,
+            let blob = root_signature::resolve_root_signature_blob(root).map_err(Error::Windows)?;
+            let extended_blob =
+                d3d_trace::materialize_root_signature(&blob, plan.stage.output().uav_slot)?;
+            let root_signature = d3d_trace::create_root_signature_from_blob(
+                &state.device,
+                root.node_mask,
+                &extended_blob,
             )?;
-            if is_template && template.is_none() {
-                template = Some(pipeline.clone());
+            let description = capture
+                .pipelines
+                .get(pipeline)
+                .ok_or(Error::MissingPipeline {
+                    pipeline: pipeline.raw(),
+                })?;
+            let Some(graphics) = description.graphics() else {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 pipeline {} is not a graphics pipeline for mesh capture",
+                    pipeline.raw()
+                )));
+            };
+            let root_raw = Interface::as_raw(&root_signature);
+            let mut pipelines = Vec::with_capacity(passes.len());
+            if matches!(plan.stage, crate::windows::mesh::MirrorStage::Vertex { .. }) {
+                let pipeline = create_mesh_mirror_pipeline(
+                    state,
+                    description,
+                    root_raw,
+                    &plan.stage,
+                    plan.bytecode.clone(),
+                    &plan.bytecode,
+                )?;
+                pipelines.push(pipeline);
+            } else if lampas_shader::dxil::is_dxil_container(graphics.vs) {
+                let vs_ir = super::dxc::disassemble_ir(graphics.vs).map_err(|error| {
+                    Error::Windows(format!("Direct3D 12 vertex shader disassembly: {error}"))
+                })?;
+                let mut template: Option<ID3D12PipelineState> = None;
+                for index in 0..passes.len() {
+                    let specialized_ir = if passes.len() > 1 {
+                        lampas_shader::dxil::meshout::specialize_instance_id_ir(
+                            &vs_ir,
+                            index as u32,
+                        )
+                        .map_err(|error| {
+                            Error::Windows(format!(
+                                "Direct3D 12 vertex shader instance specialization: {error}"
+                            ))
+                        })?
+                    } else {
+                        None
+                    };
+                    if specialized_ir.is_none()
+                        && let Some(existing) = &template
+                    {
+                        pipelines.push(existing.clone());
+                        continue;
+                    }
+                    let vs = match &specialized_ir {
+                        Some(ir) => super::dxc::assemble_container(ir).map_err(|error| {
+                            Error::Windows(format!("Direct3D 12 vertex shader assembly: {error}"))
+                        })?,
+                        None => graphics.vs.to_vec(),
+                    };
+                    let pipeline = create_mesh_mirror_pipeline(
+                        state,
+                        description,
+                        root_raw,
+                        &plan.stage,
+                        vs,
+                        &plan.bytecode,
+                    )?;
+                    if specialized_ir.is_none() && template.is_none() {
+                        template = Some(pipeline.clone());
+                    }
+                    pipelines.push(pipeline);
+                }
+            } else if lampas_shader::dxbc::is_container(graphics.vs) {
+                let mut template: Option<ID3D12PipelineState> = None;
+                for index in 0..passes.len() {
+                    let specialized = if passes.len() > 1 {
+                        lampas_shader::dxbc::meshstage::specialize_instance_id(
+                            graphics.vs,
+                            index as u32,
+                        )
+                        .map_err(|error| {
+                            Error::Windows(format!(
+                                "Direct3D 12 vertex shader instance specialization: {error}"
+                            ))
+                        })?
+                    } else {
+                        None
+                    };
+                    if specialized.is_none()
+                        && let Some(existing) = &template
+                    {
+                        pipelines.push(existing.clone());
+                        continue;
+                    }
+                    let is_template = specialized.is_none();
+                    let vs = specialized.unwrap_or_else(|| graphics.vs.to_vec());
+                    let pipeline = create_mesh_mirror_pipeline(
+                        state,
+                        description,
+                        root_raw,
+                        &plan.stage,
+                        vs,
+                        &plan.bytecode,
+                    )?;
+                    if is_template && template.is_none() {
+                        template = Some(pipeline.clone());
+                    }
+                    pipelines.push(pipeline);
+                }
+            } else {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 pipeline {} vertex shader is not a DXIL or DXBC container",
+                    pipeline.raw()
+                )));
             }
-            pipelines.push(pipeline);
+            (
+                plan.root_parameter,
+                root_signature,
+                pipelines.into_iter().map(MirrorBinding::Pipeline).collect(),
+            )
         }
-    } else {
-        return Err(Error::Windows(format!(
-            "Direct3D 12 pipeline {} vertex shader is not a DXIL or DXBC container",
-            plan.pipeline.raw()
-        )));
-    }
+        crate::windows::mesh::MeshTarget::GenericProgram {
+            state_object,
+            program_name,
+            target,
+            vertex,
+        } => {
+            let (root_signature, bindings) = create_generic_program_mesh_bindings(
+                state,
+                capture,
+                plan,
+                *state_object,
+                program_name,
+                target,
+                vertex,
+                &passes,
+            )?;
+            (plan.root_parameter, root_signature, bindings)
+        }
+    };
     let size = plan.buffer_bytes.max(1);
     let properties = resource::heap_properties(md::HeapType::Default);
     let desc = D3D12_RESOURCE_DESC {
@@ -4948,12 +5174,11 @@ fn prepare_mesh_mirror(
         Error::Windows("Direct3D 12 mesh mirror size does not fit this host".to_owned())
     })?;
     map_write(&upload, &vec![0u8; length])?;
-    let pipelines = pipelines.into_iter().map(MirrorBinding::Pipeline).collect();
     state.mesh = Some(MirrorState {
         event: plan.event,
-        root_parameter: plan.root_parameter,
+        root_parameter,
         root_signature,
-        bindings: pipelines,
+        bindings,
         buffer,
         upload,
         size,
@@ -4983,24 +5208,7 @@ fn apply_mesh_mirror(
             MirrorBinding::Pipeline(pipeline) => unsafe { list.SetPipelineState(pipeline) },
             MirrorBinding::GenericProgram {
                 program_identifier, ..
-            } => {
-                let list10: ID3D12GraphicsCommandList10 = list.cast().map_err(|error| {
-                    Error::Windows(format!("ID3D12GraphicsCommandList10 unavailable: {error}"))
-                })?;
-                let native = D3D12_SET_PROGRAM_DESC {
-                    Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
-                    Anonymous: D3D12_SET_PROGRAM_DESC_0 {
-                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
-                            ProgramIdentifier: D3D12_PROGRAM_IDENTIFIER {
-                                OpaqueData: *program_identifier,
-                            },
-                        },
-                    },
-                };
-                unsafe {
-                    list10.SetProgram(&native);
-                }
-            }
+            } => bind_mirror_generic_program(list, *program_identifier)?,
         }
     }
     unsafe { list.SetGraphicsRootSignature(&mirror.root_signature) };
@@ -5017,15 +5225,17 @@ fn record_mesh_passes(
 ) -> Result<(), Error> {
     let base = unsafe { mirror.buffer.GetGPUVirtualAddress() };
     for (index, draw) in mirror.passes.iter().enumerate() {
-        let pipeline = match mirror.bindings.get(index) {
-            Some(MirrorBinding::Pipeline(pipeline)) => pipeline,
-            _ => {
+        match mirror.bindings.get(index) {
+            Some(MirrorBinding::Pipeline(pipeline)) => unsafe { list.SetPipelineState(pipeline) },
+            Some(MirrorBinding::GenericProgram {
+                program_identifier, ..
+            }) => bind_mirror_generic_program(list, *program_identifier)?,
+            None => {
                 return Err(Error::Windows(
-                    "Direct3D 12 mesh mirror pipeline is missing".to_owned(),
+                    "Direct3D 12 mesh mirror binding is missing".to_owned(),
                 ));
             }
-        };
-        unsafe { list.SetPipelineState(pipeline) };
+        }
         let offset = u64::try_from(index)
             .unwrap_or(u64::MAX)
             .saturating_mul(mirror.pass_bytes);
@@ -6912,17 +7122,26 @@ fn record_command(
             state.graphics.pipeline = None;
             state.graphics.state_object = *state_object;
             state.graphics.program = None;
-            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
-                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
-            })?;
             match state_object {
-                Some(id) => {
+                Some(id) if state.state_object_types.get(id).copied() == Some(3) => {
+                    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                        Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+                    })?;
                     let object = state.state_object(*id)?;
                     unsafe { list4.SetPipelineState1(object) };
+                    state.bound_state_object = Some(*id);
                 }
-                None => unsafe { list4.SetPipelineState1(None::<&ID3D12StateObject>) },
+                Some(_) => {
+                    state.bound_state_object = None;
+                }
+                None => {
+                    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                        Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+                    })?;
+                    unsafe { list4.SetPipelineState1(None::<&ID3D12StateObject>) };
+                    state.bound_state_object = None;
+                }
             }
-            state.bound_state_object = *state_object;
         }
         md::Command::BuildRaytracingAccelerationStructure { build } => {
             let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
@@ -8946,12 +9165,6 @@ fn apply_history_variant(
     let bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         Error::Windows("Direct3D 12 variant program identifier is not 32 bytes".to_owned())
     })?;
-    if state.graphics.state_object == Some(state_object) {
-        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
-            Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
-        })?;
-        unsafe { list4.SetPipelineState1(&variant) };
-    }
     apply_generic_program(list, native_program_identifier(&bytes))?;
     state.keep_alive.push(Box::new(variant));
     Ok(true)
@@ -8962,18 +9175,20 @@ fn restore_history_variant(
     list: &ID3D12GraphicsCommandList,
 ) -> Result<(), Error> {
     if let Some(id) = state.graphics.state_object {
-        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
-            Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
-        })?;
-        let object = state.state_object(id)?;
-        unsafe { list4.SetPipelineState1(object) };
+        if state.state_object_types.get(&id).copied() == Some(3) {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|error| {
+                Error::Windows(format!("ID3D12GraphicsCommandList4 unavailable: {error}"))
+            })?;
+            let object = state.state_object(id)?;
+            unsafe { list4.SetPipelineState1(object) };
+        }
     } else if let Some(id) = state.graphics.pipeline {
         let pipeline = state
             .pipelines
             .get(&id)
             .ok_or(Error::MissingPipeline { pipeline: id.raw() })?;
         unsafe { list.SetPipelineState(pipeline) };
-    } else {
+    } else if state.graphics.program.is_none() {
         unsafe { list.SetPipelineState(None::<&ID3D12PipelineState>) };
     }
     if let Some(md::SetProgram::GenericPipeline { program_identifier }) =
@@ -9031,6 +9246,20 @@ fn apply_host_texture_write(
             resource.raw()
         )));
     }
+    crate::subresource::validate_write(
+        &entry.desc,
+        subresource,
+        destination_box,
+        row_pitch,
+        depth_pitch,
+        data,
+    )
+    .map_err(|message| {
+        Error::Windows(format!(
+            "host texture write to resource {} subresource {subresource} is invalid: {message}",
+            resource.raw()
+        ))
+    })?;
     let bounds = destination_box.map(|bounds| D3D12_BOX {
         left: bounds.left,
         top: bounds.top,
@@ -9040,13 +9269,24 @@ fn apply_host_texture_write(
         back: bounds.back,
     });
     unsafe {
-        entry.resource.WriteToSubresource(
+        entry
+            .resource
+            .Map(subresource, None, None)
+            .map_err(|error| {
+                Error::Windows(format!(
+                    "host texture write to resource {} subresource {subresource} map failed: {error}",
+                    resource.raw()
+                ))
+            })?;
+        let result = entry.resource.WriteToSubresource(
             subresource,
             bounds.as_ref().map(std::ptr::from_ref),
             data.as_ptr().cast(),
             row_pitch,
             depth_pitch,
-        )
+        );
+        entry.resource.Unmap(subresource, None);
+        result
     }
     .map_err(|error| {
         Error::Windows(format!(

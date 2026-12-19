@@ -185,7 +185,7 @@ fn create_shaders(device: &ID3D11Device, directory: &Path, mode: &str) -> Result
     } else {
         None
     };
-    let (hs, ds) = if mode == "tess" || mode == "tess_geometry" {
+    let (hs, ds) = if mode == "tess" || mode == "tess_geometry" || mode == "command_list_tess" {
         let hs_bytes = read_bytes(&directory.join("hs.cso"))?;
         let ds_bytes = read_bytes(&directory.join("ds.cso"))?;
         let mut hs: Option<ID3D11HullShader> = None;
@@ -404,7 +404,7 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
         MinDepth: 0.0,
         MaxDepth: 1.0,
     };
-    let deferred = if mode == "command_list" {
+    let deferred = if mode == "command_list" || mode == "command_list_tess" {
         let mut context: Option<ID3D11DeviceContext> = None;
         unsafe { device.CreateDeferredContext(0, Some(&mut context)) }
             .map_err(|error| format!("deferred context: {error}"))?;
@@ -446,11 +446,18 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
                 deferred.VSSetShader(&shaders.vs, None);
                 deferred.PSSetShader(&shaders.ps, None);
                 deferred.GSSetShader(None, None);
-                deferred.HSSetShader(None, None);
-                deferred.DSSetShader(None, None);
-                deferred.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                deferred.DrawInstanced(6, instances, 2, 1);
-                deferred.DrawInstanced(6, instances, 0, 0);
+                if mode == "command_list_tess" {
+                    deferred.HSSetShader(shaders.hs.as_ref().unwrap(), None);
+                    deferred.DSSetShader(shaders.ds.as_ref().unwrap(), None);
+                    deferred.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
+                    deferred.DrawInstanced(16, instances, 0, 0);
+                } else {
+                    deferred.HSSetShader(None, None);
+                    deferred.DSSetShader(None, None);
+                    deferred.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    deferred.DrawInstanced(6, instances, 2, 1);
+                    deferred.DrawInstanced(6, instances, 0, 0);
+                }
                 let mut list: Option<ID3D11CommandList> = None;
                 deferred
                     .FinishCommandList(false, Some(&mut list))

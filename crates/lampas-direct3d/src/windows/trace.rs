@@ -86,7 +86,7 @@ pub(super) enum TraceTarget {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct StateObjectPatch {
-    pub library: Option<LibraryPatch>,
+    pub libraries: Vec<LibraryPatch>,
     pub root: Option<RootSignaturePatch>,
 }
 
@@ -894,10 +894,14 @@ pub(super) fn finalize_state_object_patches(
         (owner, patch) => (*owner, patch.clone()),
     };
     let mut patches: BTreeMap<ObjectId, StateObjectPatch> = BTreeMap::new();
-    patches.entry(context.candidate.owner).or_default().library = Some(LibraryPatch {
-        subobject: context.candidate.subobject,
-        bytes: assembled,
-    });
+    patches
+        .entry(context.candidate.owner)
+        .or_default()
+        .libraries
+        .push(LibraryPatch {
+            subobject: context.candidate.subobject,
+            bytes: assembled,
+        });
     patches.entry(root_patch.0).or_default().root = Some(root_patch.1);
     Ok(StateObjectPatches {
         patches,

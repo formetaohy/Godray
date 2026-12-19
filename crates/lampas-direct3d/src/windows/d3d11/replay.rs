@@ -478,6 +478,11 @@ pub(super) struct SceneHullMirror {
     pub(super) event: usize,
 }
 
+pub(super) struct SceneVertexMirror {
+    pub(super) shader: ObjectId,
+    pub(super) alternate: ID3D11VertexShader,
+}
+
 struct SceneProfile {
     events: BTreeMap<u32, (ID3D11Query, ID3D11Query)>,
     disjoint: ID3D11Query,
@@ -622,6 +627,7 @@ pub(super) struct Scene {
     variant_states: Vec<StateHandle>,
     pub(super) probe: Option<SceneProbe>,
     pub(super) hull_mirror: Option<SceneHullMirror>,
+    pub(super) vertex_mirror: Option<SceneVertexMirror>,
     pub(super) statistics: Option<SceneStatistics>,
     profile: Option<SceneProfile>,
 }
@@ -699,6 +705,7 @@ impl Scene {
             variant_states: Vec::new(),
             probe: None,
             hull_mirror: None,
+            vertex_mirror: None,
             statistics: None,
             profile: None,
         };
@@ -4067,6 +4074,11 @@ impl Scene {
                                 && *id == hull.shader
                             {
                                 Interface::as_raw(&hull.alternate)
+                            } else if let Some(vertex) = self.vertex_mirror.as_ref()
+                                && *stage == md::ShaderStage::Vertex
+                                && *id == vertex.shader
+                            {
+                                Interface::as_raw(&vertex.alternate)
                             } else {
                                 self.shader_raw(*id, *stage)?
                             }

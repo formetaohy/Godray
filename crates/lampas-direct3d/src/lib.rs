@@ -3,6 +3,7 @@ pub mod debug;
 pub mod file;
 pub mod layout;
 pub mod standard_swizzle;
+pub mod subresource;
 pub mod windows;
 
 pub const LIBRARY_ENV: &str = "LAMPAS_DIRECT3D_LIBRARY";

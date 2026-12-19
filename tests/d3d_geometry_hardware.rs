@@ -184,6 +184,8 @@ fn compile_geometry_shaders(
     ] {
         if d3d11 || dxbc {
             compile_with_fxc(directory, FIXTURE, &format!("{target}_5_0"), entry, name)?;
+        } else if mode.starts_with("generic_") {
+            compile_with_dxc(directory, FIXTURE, &format!("{target}_6_8"), entry, name)?;
         } else {
             compile_with_dxc(directory, FIXTURE, &format!("{target}_6_0"), entry, name)?;
         }
@@ -271,6 +273,7 @@ fn skip_reason(error: &str) -> bool {
         || error.contains("DXGI")
         || error.contains("not running")
         || error.contains("mesh_shader unsupported")
+        || error.contains("generic program")
 }
 
 fn capture_frame(registry: &Path, name: &str, destination: &Path) -> Result<(), String> {
@@ -1015,5 +1018,144 @@ fn control_cage_parity_hardware() {
     assert_eq!(
         left.lines, right.lines,
         "Direct3D 11 hull output mirror and Direct3D 12 control cage must match byte for byte"
+    );
+}
+
+#[test]
+fn direct3d12_generic_program_mesh_parity_hardware() {
+    for mode in ["vertex", "geometry", "tess", "tess_geometry"] {
+        let pipeline =
+            match capture_api_format(&format!("generic-pipeline-{mode}"), mode, 2, false, false) {
+                Ok(capture) => capture,
+                Err(reason) if skip_reason(&reason) => {
+                    eprintln!("skipping Direct3D 12 generic program hardware test: {reason}");
+                    return;
+                }
+                Err(reason) => panic!("Direct3D 12 pipeline setup failed: {reason}"),
+            };
+        let generic_mode = format!("generic_{mode}");
+        let generic = match capture_api_format(
+            &format!("generic-program-{mode}"),
+            &generic_mode,
+            2,
+            false,
+            false,
+        ) {
+            Ok(capture) => capture,
+            Err(reason) if skip_reason(&reason) => {
+                eprintln!("skipping Direct3D 12 generic program hardware test: {reason}");
+                return;
+            }
+            Err(reason) => panic!("Direct3D 12 generic program setup failed: {reason}"),
+        };
+        for instance in 0..2 {
+            let left = exported(&pipeline, instance, false, &format!("pipeline-{mode}"));
+            let right = exported(&generic, instance, false, &format!("generic-{mode}"));
+            match mode {
+                "vertex" => assert_eq!(
+                    left.lines, right.lines,
+                    "generic program {mode} instance {instance} OBJ body must match the pipeline"
+                ),
+                "tess" => {
+                    assert_eq!(left.primitives.len(), 128);
+                    assert_eq!(right.primitives.len(), 128);
+                    assert_eq!(
+                        left.unique_vertices(),
+                        right.unique_vertices(),
+                        "generic program {mode} instance {instance} vertices must match the pipeline"
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        left.canonical_primitives(),
+                        right.canonical_primitives(),
+                        "generic program {mode} instance {instance} triangles must match the pipeline"
+                    );
+                    assert_eq!(
+                        left.unique_vertices(),
+                        right.unique_vertices(),
+                        "generic program {mode} instance {instance} vertices must match the pipeline"
+                    );
+                }
+            }
+        }
+    }
+    let pipeline = match capture_api_format("generic-pipeline-cage", "tess", 2, false, false) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 12 generic program cage hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 12 pipeline cage setup failed: {reason}"),
+    };
+    let generic = match capture_api_format("generic-program-cage", "generic_cage", 2, false, false)
+    {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 12 generic program cage hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 12 generic program cage setup failed: {reason}"),
+    };
+    let mut cages = Vec::new();
+    for instance in 0..2 {
+        let left = exported(&pipeline, instance, true, "pipeline-cage");
+        let right = exported(&generic, instance, true, "generic-cage");
+        assert_eq!(
+            left.lines, right.lines,
+            "generic program control cage instance {instance} must match the pipeline"
+        );
+        assert_eq!(right.vertices.len(), 16);
+        assert_eq!(right.primitives.len(), 16);
+        cages.push(right.lines);
+    }
+    assert_ne!(
+        cages[0], cages[1],
+        "instanced cage must honor SV_InstanceID"
+    );
+}
+
+#[test]
+fn direct3d11_command_list_instanced_cage_hardware() {
+    let tess = match capture_api_format("tess-instanced", "tess", 2, true, true) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11 instanced cage hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 instanced cage setup failed: {reason}"),
+    };
+    let command_list =
+        match capture_api_format("command-list-tess", "command_list_tess", 2, true, true) {
+            Ok(capture) => capture,
+            Err(reason) if skip_reason(&reason) => {
+                eprintln!("skipping Direct3D 11 command list cage hardware test: {reason}");
+                return;
+            }
+            Err(reason) => panic!("Direct3D 11 command list cage setup failed: {reason}"),
+        };
+    let mut cages = Vec::new();
+    for instance in 0..2 {
+        let left_cage = exported(&tess, instance, true, "d11-tess-cage");
+        let right_cage = exported(&command_list, instance, true, "d11-command-list-cage");
+        assert_eq!(left_cage.vertices.len(), 16);
+        assert_eq!(left_cage.primitives.len(), 16);
+        assert_eq!(
+            left_cage.lines, right_cage.lines,
+            "command list control cage instance {instance} must match the direct draw"
+        );
+        cages.push(right_cage.lines);
+        let left_mesh = exported(&tess, instance, false, "d11-tess-mesh");
+        let right_mesh = exported(&command_list, instance, false, "d11-command-list-mesh");
+        assert_eq!(
+            left_mesh.canonical_primitives(),
+            right_mesh.canonical_primitives(),
+            "command list tessellation instance {instance} must match the direct draw"
+        );
+        assert_eq!(left_mesh.unique_vertices(), right_mesh.unique_vertices());
+    }
+    assert_ne!(
+        cages[0], cages[1],
+        "instanced cage must honor SV_InstanceID"
     );
 }

@@ -54,8 +54,8 @@ pub use inject::spawn_captured;
 #[cfg(windows)]
 #[cfg(windows)]
 pub use mesh::{
-    MeshDrawPlan, MeshExtraction, MeshPlan, MeshShaderExtraction, MeshShaderPlan, MirrorStage,
-    TessellationPlan,
+    GenericProgramExport, MeshDrawPlan, MeshExtraction, MeshPlan, MeshShaderExtraction,
+    MeshShaderPlan, MeshTarget, MirrorStage, TessellationPlan,
 };
 #[cfg(windows)]
 pub use reflection::reflect_shader as reflect_d3d12_shader;

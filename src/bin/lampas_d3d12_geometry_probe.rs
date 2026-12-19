@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 
 static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -186,6 +186,7 @@ struct Shaders {
     hs: Vec<u8>,
     ds: Vec<u8>,
     cs: Vec<u8>,
+    libraries: Vec<Vec<u8>>,
 }
 
 fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
@@ -196,6 +197,28 @@ fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
         let path = directory.join(name);
         read_bytes(&path)
     };
+    if mode.starts_with("generic_") {
+        let names: &[&str] = match mode {
+            "generic_vertex" => &["vs.cso", "ps.cso"],
+            "generic_geometry" => &["vs.cso", "gs.cso", "ps.cso"],
+            "generic_tess" | "generic_cage" => &["vs.cso", "hs.cso", "ds.cso", "ps.cso"],
+            "generic_tess_geometry" => &["vs.cso", "hs.cso", "ds.cso", "gs.cso", "ps.cso"],
+            other => return Err(format!("unknown generic probe mode {other}")),
+        };
+        let libraries = names
+            .iter()
+            .map(|name| read_bytes(&directory.join(name)))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Shaders {
+            vs: Vec::new(),
+            ps: Vec::new(),
+            gs: Vec::new(),
+            hs: Vec::new(),
+            ds: Vec::new(),
+            cs: Vec::new(),
+            libraries,
+        });
+    }
     let geometry = mode == "geometry" || mode == "tess_geometry";
     let tessellation = mode == "tess" || mode == "tess_geometry";
     let compute = mode == "compute";
@@ -206,6 +229,7 @@ fn load_shaders(directory: &Path, mode: &str) -> Result<Shaders, String> {
         hs: optional("hs.cso", tessellation)?,
         ds: optional("ds.cso", tessellation)?,
         cs: optional("cs.cso", compute)?,
+        libraries: Vec::new(),
     })
 }
 
@@ -308,6 +332,169 @@ fn create_pipeline(
     };
     unsafe { device.CreateGraphicsPipelineState(&desc) }
         .map_err(|error| format!("pipeline: {error}"))
+}
+
+fn create_generic_program(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    libraries: &[Vec<u8>],
+    mode: &str,
+) -> Result<(ID3D12StateObject, D3D12_PROGRAM_IDENTIFIER), String> {
+    let device5: ID3D12Device5 = device
+        .cast()
+        .map_err(|error| format!("device5 (generic program) unsupported: {error}"))?;
+    let tessellation = matches!(
+        mode,
+        "generic_tess" | "generic_cage" | "generic_tess_geometry"
+    );
+    let export_names: Vec<&str> = match mode {
+        "generic_vertex" => vec!["vs_main", "ps_main"],
+        "generic_geometry" => vec!["vs_main", "gs_main", "ps_main"],
+        "generic_tess" | "generic_cage" => vec!["vs_main", "hs_main", "ds_main", "ps_main"],
+        "generic_tess_geometry" => vec!["vs_main", "hs_main", "ds_main", "gs_main", "ps_main"],
+        other => return Err(format!("unknown generic probe mode {other}")),
+    };
+    let program_name = wide("GeometryProgram");
+    let export_names: Vec<Vec<u16>> = export_names.into_iter().map(wide).collect();
+    let export_ptrs: Vec<PCWSTR> = export_names
+        .iter()
+        .map(|name| PCWSTR(name.as_ptr()))
+        .collect();
+    let global_root = D3D12_GLOBAL_ROOT_SIGNATURE {
+        pGlobalRootSignature: ManuallyDrop::new(Some(root.clone())),
+    };
+    let library_descs: Vec<D3D12_DXIL_LIBRARY_DESC> = libraries
+        .iter()
+        .map(|library| D3D12_DXIL_LIBRARY_DESC {
+            DXILLibrary: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: library.as_ptr().cast(),
+                BytecodeLength: library.len(),
+            },
+            NumExports: 0,
+            pExports: std::ptr::null(),
+        })
+        .collect();
+    let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+    formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let render_targets = D3D12_RT_FORMAT_ARRAY {
+        RTFormats: formats,
+        NumRenderTargets: 1,
+    };
+    let primitive_topology = if tessellation {
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
+    } else {
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    };
+    let rasterizer = D3D12_RASTERIZER_DESC {
+        FillMode: D3D12_FILL_MODE_SOLID,
+        CullMode: D3D12_CULL_MODE_NONE,
+        FrontCounterClockwise: windows::core::BOOL(0),
+        DepthBias: 0,
+        DepthBiasClamp: 0.0,
+        SlopeScaledDepthBias: 0.0,
+        DepthClipEnable: windows::core::BOOL(1),
+        MultisampleEnable: windows::core::BOOL(0),
+        AntialiasedLineEnable: windows::core::BOOL(0),
+        ForcedSampleCount: 0,
+        ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+    };
+    let mut blend = D3D12_BLEND_DESC::default();
+    for target in &mut blend.RenderTarget {
+        target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    }
+    let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
+        DepthEnable: windows::core::BOOL(0),
+        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+        DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        StencilEnable: windows::core::BOOL(0),
+        StencilReadMask: 0xff,
+        StencilWriteMask: 0xff,
+        FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+        BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+    };
+    let depth_format = DXGI_FORMAT_D32_FLOAT;
+    let sample_desc = DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
+    };
+    let mut subobjects = Vec::with_capacity(2 + library_descs.len() + 7 + 1);
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+        pDesc: std::ptr::from_ref(&global_root).cast(),
+    });
+    for library in &library_descs {
+        subobjects.push(D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+            pDesc: std::ptr::from_ref(library).cast(),
+        });
+    }
+    let render_targets_index = subobjects.len();
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+        pDesc: std::ptr::from_ref(&render_targets).cast(),
+    });
+    let graphics_start = subobjects.len();
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        pDesc: std::ptr::from_ref(&primitive_topology).cast(),
+    });
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_RASTERIZER,
+        pDesc: std::ptr::from_ref(&rasterizer).cast(),
+    });
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_BLEND,
+        pDesc: std::ptr::from_ref(&blend).cast(),
+    });
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+        pDesc: std::ptr::from_ref(&depth_stencil).cast(),
+    });
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+        pDesc: std::ptr::from_ref(&depth_format).cast(),
+    });
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+        pDesc: std::ptr::from_ref(&sample_desc).cast(),
+    });
+    let mut program_subobject_ptrs: Vec<*const D3D12_STATE_SUBOBJECT> =
+        Vec::with_capacity(graphics_start - render_targets_index);
+    program_subobject_ptrs.push(unsafe { subobjects.as_ptr().add(render_targets_index) });
+    for index in graphics_start..subobjects.len() {
+        program_subobject_ptrs.push(unsafe { subobjects.as_ptr().add(index) });
+    }
+    let program = D3D12_GENERIC_PROGRAM_DESC {
+        ProgramName: PCWSTR(program_name.as_ptr()),
+        NumExports: export_ptrs.len() as u32,
+        pExports: export_ptrs.as_ptr(),
+        NumSubobjects: program_subobject_ptrs.len() as u32,
+        ppSubobjects: program_subobject_ptrs.as_ptr(),
+    };
+    subobjects.push(D3D12_STATE_SUBOBJECT {
+        Type: D3D12_STATE_SUBOBJECT_TYPE_GENERIC_PROGRAM,
+        pDesc: std::ptr::from_ref(&program).cast(),
+    });
+    let desc = D3D12_STATE_OBJECT_DESC {
+        Type: D3D12_STATE_OBJECT_TYPE_EXECUTABLE,
+        NumSubobjects: subobjects.len() as u32,
+        pSubobjects: subobjects.as_ptr(),
+    };
+    let state_object: ID3D12StateObject = match unsafe { device5.CreateStateObject(&desc) } {
+        Ok(object) => object,
+        Err(error) => {
+            read_debug_messages(device);
+            return Err(format!("generic program state object failed: {error}"));
+        }
+    };
+    let properties: ID3D12StateObjectProperties1 = state_object
+        .cast()
+        .map_err(|error| format!("generic program properties: {error}"))?;
+    let identifier = unsafe { properties.GetProgramIdentifier(PCWSTR(program_name.as_ptr())) };
+    if identifier.OpaqueData.iter().all(|word| *word == 0) {
+        return Err("generic program unsupported: program identifier is empty".to_owned());
+    }
+    Ok((state_object, identifier))
 }
 
 fn wait_gpu(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
@@ -464,12 +651,27 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
         eprintln!("root signature");
     }
     let trace = std::env::var_os("LAMPAS_PROBE_TRACE").is_some();
-    let pipeline = match create_pipeline(&device, &root, &shaders, mode) {
-        Ok(pipeline) => pipeline,
-        Err(message) => {
-            read_debug_messages(&device);
-            return Err(message);
-        }
+    let generic_mode = mode.starts_with("generic_");
+    let pipeline = if generic_mode {
+        None
+    } else {
+        Some(match create_pipeline(&device, &root, &shaders, mode) {
+            Ok(pipeline) => pipeline,
+            Err(message) => {
+                read_debug_messages(&device);
+                return Err(message);
+            }
+        })
+    };
+    let generic_program = if generic_mode {
+        Some(create_generic_program(
+            &device,
+            &root,
+            &shaders.libraries,
+            mode,
+        )?)
+    } else {
+        None
     };
     let index_buffer = if mode == "strip" || mode == "indirect" {
         let indices: Vec<u16> = match mode {
@@ -523,9 +725,22 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
         eprintln!("allocators done");
     }
     let list: ID3D12GraphicsCommandList = unsafe {
-        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocators[0], &pipeline)
+        device.CreateCommandList(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &allocators[0],
+            pipeline.as_ref(),
+        )
     }
     .map_err(|error| format!("command list: {error}"))?;
+    let list10: Option<ID3D12GraphicsCommandList10> = if generic_program.is_some() {
+        Some(
+            list.cast()
+                .map_err(|error| format!("command list10: {error}"))?,
+        )
+    } else {
+        None
+    };
     if trace {
         eprintln!("list done");
     }
@@ -556,7 +771,7 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
             if trace {
                 eprintln!("allocator reset");
             }
-            list.Reset(allocator, &pipeline)
+            list.Reset(allocator, pipeline.as_ref())
                 .map_err(|error| format!("list reset: {error}"))?;
             if trace {
                 eprintln!("list reset");
@@ -588,11 +803,44 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
                 bottom: HEIGHT as i32,
             };
             list.RSSetScissorRects(&[scissor]);
-            list.SetPipelineState(&pipeline);
-            if mode == "compute" {
+            if let Some((_state_object, identifier)) = &generic_program {
+                let list10 = list10.as_ref().expect("generic command list10");
+                list.SetGraphicsRootSignature(&root);
+                let program = D3D12_SET_PROGRAM_DESC {
+                    Type: D3D12_PROGRAM_TYPE_GENERIC_PIPELINE,
+                    Anonymous: D3D12_SET_PROGRAM_DESC_0 {
+                        GenericPipeline: D3D12_SET_GENERIC_PIPELINE_DESC {
+                            ProgramIdentifier: *identifier,
+                        },
+                    },
+                };
+                list10.SetProgram(&program);
+                if trace {
+                    eprintln!("drawing generic");
+                }
+                match mode {
+                    "generic_vertex" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.DrawInstanced(6, instances, 2, 1);
+                    }
+                    "generic_geometry" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.DrawInstanced(6, instances, 1, 0);
+                    }
+                    "generic_tess" | "generic_cage" | "generic_tess_geometry" => {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
+                        list.DrawInstanced(16, instances, 0, 0);
+                    }
+                    other => return Err(format!("unknown probe mode {other}")),
+                }
+            } else if mode == "compute" {
+                let pipeline = pipeline.as_ref().expect("compute pipeline");
+                list.SetPipelineState(pipeline);
                 list.SetComputeRootSignature(&root);
                 list.Dispatch(2, 1, 1);
             } else {
+                let pipeline = pipeline.as_ref().expect("graphics pipeline");
+                list.SetPipelineState(pipeline);
                 list.SetGraphicsRootSignature(&root);
                 if trace {
                     eprintln!("drawing");

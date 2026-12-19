@@ -6,7 +6,9 @@ use lampas_shader::dxbc::signature::{StreamOutputLayout, stream_output_layout};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::core::{Interface, PCSTR};
 
-use super::replay::{Scene, SceneHullMirror, execute_frame, stream_output_vertices, windows_error};
+use super::replay::{
+    Scene, SceneHullMirror, SceneVertexMirror, execute_frame, stream_output_vertices, windows_error,
+};
 use crate::d3d11::Capture;
 use crate::file::Error;
 
@@ -793,14 +795,22 @@ fn run_pass(
 fn capture_hull_cage(
     capture: &Capture,
     frame: u32,
-    event: u32,
     validate: bool,
     commands: &[md::Command],
+    vs: ObjectId,
     hs: ObjectId,
     topology: u32,
     draw: ResolvedDraw,
     input_control_points: u32,
 ) -> Result<MeshCapture, Error> {
+    let vertex_shader = capture.shaders.get(&vs).ok_or_else(|| {
+        windows_error(format!(
+            "Direct3D 11 vertex shader {} is missing in capture",
+            vs.raw()
+        ))
+    })?;
+    let vertex_specialize =
+        draw.instances > 1 && lampas_shader::dxbc::reads_instance_id(&vertex_shader.bytecode);
     let shader = capture.shaders.get(&hs).ok_or_else(|| {
         windows_error(format!(
             "Direct3D 11 hull shader {} is missing in capture",
@@ -866,6 +876,44 @@ fn capture_hull_cage(
         })?;
         let alternate = alternate
             .ok_or_else(|| windows_error("Direct3D 11 created no instrumented hull shader"))?;
+        let mut alternate_vertex: Option<ID3D11VertexShader> = None;
+        if vertex_specialize {
+            let specialized = lampas_shader::dxbc::meshstage::specialize_instance_id(
+                &vertex_shader.bytecode,
+                instance,
+            )
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 vertex shader instance specialization: {error}"
+                ))
+            })?
+            .ok_or_else(|| {
+                windows_error(format!(
+                    "Direct3D 11 vertex shader {} reads SV_InstanceID but could not be specialized",
+                    vs.raw()
+                ))
+            })?;
+            let vertex_linkage = match vertex_shader.class_linkage {
+                Some(id) => Some(scene.class_linkage(id)?),
+                None => None,
+            };
+            let mut created: Option<ID3D11VertexShader> = None;
+            unsafe {
+                scene.device.CreateVertexShader(
+                    &specialized,
+                    vertex_linkage.as_ref(),
+                    Some(&mut created),
+                )
+            }
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 specialized vertex shader creation failed: {error}"
+                ))
+            })?;
+            alternate_vertex = Some(created.ok_or_else(|| {
+                windows_error("Direct3D 11 created no specialized vertex shader")
+            })?);
+        }
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: byte_count,
             Usage: D3D11_USAGE_DEFAULT,
@@ -907,7 +955,11 @@ fn capture_hull_cage(
             alternate,
             uav,
             slot: mirror.uav_slot,
-            event: event as usize,
+            event: commands.len(),
+        });
+        scene.vertex_mirror = alternate_vertex.map(|alternate| SceneVertexMirror {
+            shader: vs,
+            alternate,
         });
         let mut instance_commands = commands.to_vec();
         let target = instance_commands
@@ -1144,24 +1196,14 @@ fn capture_draw_mesh(
             ));
         }
         let input_control_points = topology - TOPOLOGY_CONTROL_POINT_PATCH_LIST_BASE + 1;
-        if instances > 1
-            && capture
-                .shaders
-                .get(&vs)
-                .is_some_and(|shader| lampas_shader::dxbc::reads_instance_id(&shader.bytecode))
-        {
-            return Err(windows_error(
-                "Direct3D 11 control cage export of instanced draws whose vertex shader reads SV_InstanceID is not supported",
-            ));
-        }
         let mut full_commands = prefix.to_vec();
         full_commands.push(resolved_target.clone());
         return capture_hull_cage(
             capture,
             frame,
-            event,
             validate,
             &full_commands,
+            vs,
             hs,
             topology,
             draw,

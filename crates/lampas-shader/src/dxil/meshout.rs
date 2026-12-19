@@ -15,6 +15,7 @@ pub use crate::output_mirror::{
     GEOMETRY_OVERFLOW_OFFSET, GeometryAddressing, GeometryStageInfo, HullStageInfo, OutputMapping,
     OutputMirror, PatchFactor, SignatureSlot,
 };
+use crate::trace::TraceStage;
 
 const COMPONENT_TYPE_I16: u32 = 2;
 const COMPONENT_TYPE_U16: u32 = 3;
@@ -299,34 +300,52 @@ pub fn instrument_output(
     mapping: OutputMapping,
     reserved_uav_slots: u32,
 ) -> Result<InstrumentedOutput> {
-    let lines: Vec<&str> = ir.lines().collect();
-    let start = lines
-        .iter()
-        .position(|line| line.starts_with("target datalayout"))
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.starts_with("target triple"))
-        })
-        .ok_or(Error::DxilMalformed("missing LLVM IR target section"))?;
-    let mut module = ModuleText::parse(&lines[start..])?;
-    if module.is_library() {
-        return Err(Error::DxilUnsupported(
-            "mesh output capture requires a vertex or domain shader entry point".to_owned(),
-        ));
-    }
-    let node = module
-        .entry_node_ids()?
-        .into_iter()
-        .next()
-        .ok_or(Error::DxilMalformed("missing entry point metadata"))?;
-    let entry = module
-        .entry_point_from_node(node)?
-        .ok_or(Error::DxilMalformed("missing entry point function"))?;
-    let profile = module.profile_name().unwrap_or_default();
-    if !matches!(profile.as_str(), "vs" | "ds") {
+    instrument_output_export(ir, None, mapping, reserved_uav_slots)
+}
+
+pub fn instrument_library_output(
+    ir: &str,
+    export: &str,
+    mapping: OutputMapping,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedOutput> {
+    instrument_output_export(ir, Some(export), mapping, reserved_uav_slots)
+}
+
+fn instrument_output_export(
+    ir: &str,
+    export: Option<&str>,
+    mapping: OutputMapping,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedOutput> {
+    let mut module = open_module(ir)?;
+    let library = module.is_library();
+    let (node, entry) = if library {
+        let export = export.ok_or(Error::DxilUnsupported(
+            "DXIL library output capture requires an export name".to_owned(),
+        ))?;
+        let entry = module.library_entry(export, TraceStage::Vertex)?;
+        (entry.node, entry)
+    } else {
+        let (node, entry) = single_entry(&module)?;
+        let profile = module.profile_name().unwrap_or_default();
+        if !matches!(profile.as_str(), "vs" | "ds") {
+            return Err(Error::DxilUnsupported(format!(
+                "mesh output capture does not support the {profile} shader profile"
+            )));
+        }
+        (node, entry)
+    };
+    let stage = module.entry_stage(&entry)?.ok_or_else(|| {
+        Error::DxilUnsupported("mesh output capture requires a vertex or domain shader".to_owned())
+    })?;
+    if !matches!(
+        stage,
+        TraceStage::Vertex | TraceStage::TessellationEvaluation
+    ) {
         return Err(Error::DxilUnsupported(format!(
-            "mesh output capture does not support the {profile} shader profile"
+            "mesh output capture does not support the {} shader stage",
+            stage.name()
         )));
     }
     let mut slots = output_signature(&module, node)?;
@@ -336,22 +355,13 @@ pub fn instrument_output(
         ));
     }
     let stride = layout(&mut slots)?;
-    let resource = module.add_trace_uav(node, reserved_uav_slots, false)?;
+    let resource = module.add_trace_uav(node, reserved_uav_slots, library)?;
     let (major, minor) = module.shader_model();
     let binding = major > 6 || (major == 6 && minor >= 6);
-    let handle = module.handle_access(&resource, binding, false)?;
+    let handle = module.handle_access(&resource, binding, library)?;
     module.ensure_type("%dx.types.Handle = type { i8* }");
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
-    module.ensure_entry_flags(
-        node,
-        (1 << 4)
-            | (1 << 16)
-            | if major > 6 || (major == 6 && minor >= 7) {
-                1 << 33
-            } else {
-                0
-            },
-    )?;
+    module.ensure_stage_flags(node, stage)?;
     module.ensure_declaration(
         "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)",
         "nounwind readnone",
@@ -551,6 +561,40 @@ fn single_entry(module: &ModuleText) -> Result<(u32, EntryPoint)> {
     Ok((node, entry))
 }
 
+fn entry_for(
+    module: &ModuleText,
+    export: Option<&str>,
+    stage: TraceStage,
+) -> Result<(u32, EntryPoint)> {
+    if module.is_library() {
+        let export = export.ok_or(Error::DxilUnsupported(format!(
+            "DXIL library {} capture requires an export name",
+            stage.name()
+        )))?;
+        let entry = module.library_entry(export, stage)?;
+        let node = entry.node;
+        return Ok((node, entry));
+    }
+    let (node, entry) = single_entry(module)?;
+    let actual = module.entry_stage(&entry)?;
+    if actual != Some(stage) {
+        return Err(Error::DxilUnsupported(format!(
+            "shader is a {} shader, not {}",
+            actual.map_or("unknown", |value| value.name()),
+            stage.name()
+        )));
+    }
+    if let Some(export) = export
+        && entry.export_name != export
+    {
+        return Err(Error::DxilUnsupported(format!(
+            "shader entry point is {} rather than {export}",
+            entry.export_name
+        )));
+    }
+    Ok((node, entry))
+}
+
 fn property_node(module: &ModuleText, entry_node: u32, tag: u32) -> Result<Option<u32>> {
     let fields = module.entry_fields(entry_node)?;
     let Some(properties) = fields.get(4).and_then(|token| reference_id(token)) else {
@@ -643,13 +687,16 @@ fn patch_factors(
 }
 
 pub fn geometry_stage_info(ir: &str) -> Result<GeometryStageInfo> {
+    geometry_stage_info_for(ir, None)
+}
+
+pub fn library_geometry_stage_info(ir: &str, export: &str) -> Result<GeometryStageInfo> {
+    geometry_stage_info_for(ir, Some(export))
+}
+
+fn geometry_stage_info_for(ir: &str, export: Option<&str>) -> Result<GeometryStageInfo> {
     let module = open_module(ir)?;
-    if module.profile_name().as_deref() != Some("gs") {
-        return Err(Error::DxilUnsupported(
-            "geometry shader stage metadata requires a gs profile".to_owned(),
-        ));
-    }
-    let (node, _) = single_entry(&module)?;
+    let (node, _) = entry_for(&module, export, TraceStage::Geometry)?;
     let node = property_node(&module, node, 1)?.ok_or(Error::DxilMalformed(
         "geometry shader has no geometry properties",
     ))?;
@@ -668,13 +715,16 @@ pub fn geometry_stage_info(ir: &str) -> Result<GeometryStageInfo> {
 }
 
 pub fn hull_stage_info(ir: &str) -> Result<HullStageInfo> {
+    hull_stage_info_for(ir, None)
+}
+
+pub fn library_hull_stage_info(ir: &str, export: &str) -> Result<HullStageInfo> {
+    hull_stage_info_for(ir, Some(export))
+}
+
+fn hull_stage_info_for(ir: &str, export: Option<&str>) -> Result<HullStageInfo> {
     let module = open_module(ir)?;
-    if module.profile_name().as_deref() != Some("hs") {
-        return Err(Error::DxilUnsupported(
-            "hull shader stage metadata requires an hs profile".to_owned(),
-        ));
-    }
-    let (node, _) = single_entry(&module)?;
+    let (node, _) = entry_for(&module, export, TraceStage::TessellationControl)?;
     let node = property_node(&module, node, 3)?
         .ok_or(Error::DxilMalformed("hull shader has no hull properties"))?;
     let operands = tuple_operands(module.node(node)?)?;
@@ -706,13 +756,16 @@ pub fn hull_stage_info(ir: &str) -> Result<HullStageInfo> {
 }
 
 pub fn domain_stage_info(ir: &str) -> Result<DomainStageInfo> {
+    domain_stage_info_for(ir, None)
+}
+
+pub fn library_domain_stage_info(ir: &str, export: &str) -> Result<DomainStageInfo> {
+    domain_stage_info_for(ir, Some(export))
+}
+
+fn domain_stage_info_for(ir: &str, export: Option<&str>) -> Result<DomainStageInfo> {
     let module = open_module(ir)?;
-    if module.profile_name().as_deref() != Some("ds") {
-        return Err(Error::DxilUnsupported(
-            "domain shader stage metadata requires a ds profile".to_owned(),
-        ));
-    }
-    let (node, _) = single_entry(&module)?;
+    let (node, _) = entry_for(&module, export, TraceStage::TessellationEvaluation)?;
     let property = property_node(&module, node, 2)?.ok_or(Error::DxilMalformed(
         "domain shader has no domain properties",
     ))?;
@@ -843,6 +896,7 @@ where
 fn begin_output_mirror(
     module: &mut ModuleText,
     node: u32,
+    stage: TraceStage,
     reserved_uav_slots: u32,
     capability: &str,
 ) -> Result<(TraceResource, Vec<String>, Vec<SignatureSlot>, u32)> {
@@ -853,22 +907,14 @@ fn begin_output_mirror(
         )));
     }
     let stride = layout(&mut slots)?;
-    let resource = module.add_trace_uav(node, reserved_uav_slots, false)?;
+    let library = module.is_library();
+    let resource = module.add_trace_uav(node, reserved_uav_slots, library)?;
     let (major, minor) = module.shader_model();
     let binding = major > 6 || (major == 6 && minor >= 6);
-    let handle = module.handle_access(&resource, binding, false)?;
+    let handle = module.handle_access(&resource, binding, library)?;
     module.ensure_type("%dx.types.Handle = type { i8* }");
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
-    module.ensure_entry_flags(
-        node,
-        (1 << 4)
-            | (1 << 16)
-            | if major > 6 || (major == 6 && minor >= 7) {
-                1 << 33
-            } else {
-                0
-            },
-    )?;
+    module.ensure_stage_flags(node, stage)?;
     module.ensure_declaration(
         "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
         "nounwind",
@@ -877,11 +923,35 @@ fn begin_output_mirror(
 }
 
 pub fn specialize_instance_id_ir(ir: &str, instance: u32) -> Result<Option<String>> {
+    specialize_instance_id_for(ir, None, instance)
+}
+
+pub fn specialize_instance_id_library(
+    ir: &str,
+    export: &str,
+    instance: u32,
+) -> Result<Option<String>> {
+    specialize_instance_id_for(ir, Some(export), instance)
+}
+
+fn specialize_instance_id_for(
+    ir: &str,
+    export: Option<&str>,
+    instance: u32,
+) -> Result<Option<String>> {
     let mut module = open_module(ir)?;
-    let (node, _) = single_entry(&module)?;
-    if module.profile_name().as_deref() != Some("vs") {
-        return Ok(None);
-    }
+    let node = if module.is_library() {
+        let export = export.ok_or(Error::DxilUnsupported(
+            "DXIL library instance specialization requires an export name".to_owned(),
+        ))?;
+        module.library_entry(export, TraceStage::Vertex)?.node
+    } else {
+        let (node, entry) = single_entry(&module)?;
+        if module.entry_stage(&entry)? != Some(TraceStage::Vertex) {
+            return Ok(None);
+        }
+        node
+    };
     let (_, elements) = module.signature_elements(node)?;
     let Some(element) = elements
         .iter()
@@ -917,20 +987,38 @@ pub fn instrument_control_output(
     output_control_points: u32,
     reserved_uav_slots: u32,
 ) -> Result<InstrumentedOutput> {
+    instrument_control_output_for(ir, None, output_control_points, reserved_uav_slots)
+}
+
+pub fn instrument_library_control_output(
+    ir: &str,
+    export: &str,
+    output_control_points: u32,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedOutput> {
+    instrument_control_output_for(ir, Some(export), output_control_points, reserved_uav_slots)
+}
+
+fn instrument_control_output_for(
+    ir: &str,
+    export: Option<&str>,
+    output_control_points: u32,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedOutput> {
     if output_control_points == 0 {
         return Err(Error::DxilUnsupported(
             "control cage instrumentation requires at least one output control point".to_owned(),
         ));
     }
     let mut module = open_module(ir)?;
-    let (node, entry) = single_entry(&module)?;
-    if module.profile_name().as_deref() != Some("hs") {
-        return Err(Error::DxilUnsupported(
-            "control cage instrumentation requires a hull shader".to_owned(),
-        ));
-    }
-    let (resource, handle, slots, stride) =
-        begin_output_mirror(&mut module, node, reserved_uav_slots, "hull shader")?;
+    let (node, entry) = entry_for(&module, export, TraceStage::TessellationControl)?;
+    let (resource, handle, slots, stride) = begin_output_mirror(
+        &mut module,
+        node,
+        TraceStage::TessellationControl,
+        reserved_uav_slots,
+        "hull shader",
+    )?;
     module.ensure_declaration(
         "declare i32 @dx.op.primitiveID.i32(i32)",
         "nounwind readnone",
@@ -993,7 +1081,25 @@ pub fn instrument_geometry_output(
     addressing: GeometryAddressing,
     reserved_uav_slots: u32,
 ) -> Result<InstrumentedGeometry> {
-    let info = geometry_stage_info(ir)?;
+    instrument_geometry_output_for(ir, None, addressing, reserved_uav_slots)
+}
+
+pub fn instrument_library_geometry_output(
+    ir: &str,
+    export: &str,
+    addressing: GeometryAddressing,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedGeometry> {
+    instrument_geometry_output_for(ir, Some(export), addressing, reserved_uav_slots)
+}
+
+fn instrument_geometry_output_for(
+    ir: &str,
+    export: Option<&str>,
+    addressing: GeometryAddressing,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedGeometry> {
+    let info = geometry_stage_info_for(ir, export)?;
     if info.max_vertex_count == 0 {
         return Err(Error::DxilUnsupported(
             "geometry shader declares no output vertex capacity".to_owned(),
@@ -1005,9 +1111,14 @@ pub fn instrument_geometry_output(
         ));
     }
     let mut module = open_module(ir)?;
-    let (node, entry) = single_entry(&module)?;
-    let (resource, handle, slots, stride) =
-        begin_output_mirror(&mut module, node, reserved_uav_slots, "geometry shader")?;
+    let (node, entry) = entry_for(&module, export, TraceStage::Geometry)?;
+    let (resource, handle, slots, stride) = begin_output_mirror(
+        &mut module,
+        node,
+        TraceStage::Geometry,
+        reserved_uav_slots,
+        "geometry shader",
+    )?;
     let (ticketed, capacity, data_offset) = match addressing {
         GeometryAddressing::Primitive { input_primitives } => {
             if input_primitives == 0 {
@@ -1192,16 +1303,39 @@ pub fn instrument_domain_output(
     capacity: u32,
     reserved_uav_slots: u32,
 ) -> Result<InstrumentedDomain> {
+    instrument_domain_output_for(ir, None, capacity, reserved_uav_slots)
+}
+
+pub fn instrument_library_domain_output(
+    ir: &str,
+    export: &str,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedDomain> {
+    instrument_domain_output_for(ir, Some(export), capacity, reserved_uav_slots)
+}
+
+fn instrument_domain_output_for(
+    ir: &str,
+    export: Option<&str>,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<InstrumentedDomain> {
     if capacity == 0 {
         return Err(Error::DxilUnsupported(
             "domain shader mirror capacity must be non-zero".to_owned(),
         ));
     }
-    let info = domain_stage_info(ir)?;
+    let info = domain_stage_info_for(ir, export)?;
     let mut module = open_module(ir)?;
-    let (node, entry) = single_entry(&module)?;
-    let (resource, handle, slots, stride) =
-        begin_output_mirror(&mut module, node, reserved_uav_slots, "domain shader")?;
+    let (node, entry) = entry_for(&module, export, TraceStage::TessellationEvaluation)?;
+    let (resource, handle, slots, stride) = begin_output_mirror(
+        &mut module,
+        node,
+        TraceStage::TessellationEvaluation,
+        reserved_uav_slots,
+        "domain shader",
+    )?;
     module.ensure_declaration(
         "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32)",
         "nounwind",
