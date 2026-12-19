@@ -50,6 +50,7 @@ pub mod ids {
     pub const OBJECT_CREATED: ChunkId = chunk_id(b"OBJC");
     pub const OBJECT_DESTROYED: ChunkId = chunk_id(b"OBJD");
     pub const OBJECT_NAMED: ChunkId = chunk_id(b"OBJN");
+    pub const ANNOTATION: ChunkId = chunk_id(b"ANNO");
     pub const OBJECT_MEMORY: ChunkId = chunk_id(b"OBJM");
     pub const BUFFER_ADDRESS: ChunkId = chunk_id(b"BADR");
     pub const IMAGE_VIEW_HANDLE: ChunkId = chunk_id(b"IVHK");
@@ -211,7 +212,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 168] = [
+    pub const KNOWN: [ChunkId; 169] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -221,6 +222,7 @@ pub mod ids {
         OBJECT_CREATED,
         OBJECT_DESTROYED,
         OBJECT_NAMED,
+        ANNOTATION,
         OBJECT_MEMORY,
         BUFFER_ADDRESS,
         IMAGE_VIEW_HANDLE,

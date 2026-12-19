@@ -210,6 +210,32 @@ fn session_caches_canonical_capture_and_frames_and_unload_removes_both() {
 }
 
 #[test]
+fn session_reloads_captures_and_frames_when_the_capture_file_changes() {
+    let dir = TempDir::new("mtime-cache");
+    let capture = dir.path().join("capture.lcap");
+    write_vulkan_capture(&capture);
+    let mut session = Session::default();
+    let first = session.load(&capture).unwrap();
+    let frame = session.frame(&capture, 1).unwrap();
+    assert!(first.borrow().warnings.is_empty());
+    let warning = Record::Warning("changed on disk".to_owned());
+    lampas_format::append_record(
+        &capture,
+        SectionKind::Objects,
+        warning.chunk_id(),
+        warning.category(),
+        &warning.encode().unwrap(),
+    )
+    .unwrap();
+    let second = session.load(&capture).unwrap();
+    assert!(!Rc::ptr_eq(&first, &second));
+    assert_eq!(second.borrow().warnings, vec!["changed on disk"]);
+    let rebuilt = session.frame(&capture, 1).unwrap();
+    assert!(!Rc::ptr_eq(&frame, &rebuilt));
+    assert_eq!(session.load(&capture).unwrap().borrow().warnings.len(), 1);
+}
+
+#[test]
 fn session_caches_direct3d_and_metal_captures_and_unload_removes_them() {
     let dir = TempDir::new("direct3d-metal-cache");
     let environment = lampas_core::CaptureEnvironment::current();

@@ -7,6 +7,7 @@ use lampas_format::{
     CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
 };
 use lampas_model::ContentStage;
+use lampas_model::annotation::Annotations;
 use lampas_model::direct3d as md;
 use thiserror::Error;
 
@@ -430,6 +431,7 @@ pub struct Capture {
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
+    pub annotations: Annotations,
     pub faults: Vec<md::D3dFaultReport>,
     pub debug_files: BTreeMap<String, Vec<u8>>,
     pub blockers: Vec<String>,
@@ -488,6 +490,7 @@ impl Capture {
             event_edits: BTreeMap::new(),
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
+            annotations: Annotations::default(),
             faults: Vec::new(),
             debug_files: BTreeMap::new(),
             blockers: Vec::new(),
@@ -506,7 +509,20 @@ impl Capture {
         let mut environment = None;
         let mut database_transactions: BTreeMap<ObjectId, bool> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
-            let record = md::Record::decode(chunk.id, &chunk.data)?;
+            if chunk.id == lampas_format::ids::ANNOTATION {
+                capture
+                    .annotations
+                    .apply(&lampas_model::AnnotationRecord::decode(&chunk.data)?);
+                continue;
+            }
+            let record = match md::Record::decode(chunk.id, &chunk.data) {
+                Ok(record) => record,
+                Err(lampas_model::Error::UnknownChunk(id)) => {
+                    capture.warnings.push(format!("skipped unknown chunk {id}"));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
                 md::Record::CaptureEnvironment(info) => environment = Some(info),
@@ -861,6 +877,13 @@ impl Capture {
                         }
                     }
                 }
+            }
+        }
+        for (object, name) in capture.annotations.renames() {
+            capture.names.insert(*object, name.clone());
+            if let Some(resource) = capture.resources.get_mut(object) {
+                resource.name = name.clone();
+                resource.resource.name = name.clone();
             }
         }
         let stats = reader.stats();

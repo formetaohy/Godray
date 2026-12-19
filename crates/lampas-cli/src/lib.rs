@@ -10,6 +10,7 @@ use thiserror::Error;
 mod adb;
 pub mod android;
 mod android_replay;
+mod annotations;
 pub mod calls;
 pub mod content;
 mod diff;
@@ -195,6 +196,8 @@ pub enum Error {
     StackSymbol { path: PathBuf, message: String },
     #[error("{0}")]
     Session(String),
+    #[error("{0}")]
+    Annotation(String),
     #[error("{0}")]
     Android(String),
     #[error(
@@ -1165,6 +1168,56 @@ enum Command {
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
+    #[command(about = "Persist bookmarks, notes and object renames in a capture")]
+    Annotate {
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Frame for a frame or event annotation; defaults to the last captured frame for events"
+        )]
+        frame: Option<u32>,
+        #[arg(long, conflicts_with = "resource", help = "Event id to annotate")]
+        event: Option<u32>,
+        #[arg(
+            long,
+            conflicts_with = "event",
+            help = "Resource id to annotate or rename"
+        )]
+        resource: Option<u32>,
+        #[arg(
+            long,
+            conflicts_with = "unbookmark",
+            help = "Mark the target as a bookmark"
+        )]
+        bookmark: bool,
+        #[arg(
+            long,
+            conflicts_with = "bookmark",
+            help = "Remove the bookmark from the target"
+        )]
+        unbookmark: bool,
+        #[arg(
+            long,
+            value_name = "TEXT",
+            help = "Set a note on the target; an empty string clears it"
+        )]
+        note: Option<String>,
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "resource",
+            help = "Rename the target resource"
+        )]
+        rename: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["bookmark", "unbookmark", "note", "rename"],
+            help = "Clear bookmarks and notes on the target"
+        )]
+        clear: bool,
+    },
+    #[command(about = "List persisted capture annotations, bookmarks, notes and renames")]
+    Annotations { capture: PathBuf },
     #[command(about = "Compare two captures")]
     Diff {
         #[command(flatten)]
@@ -1181,6 +1234,18 @@ enum Command {
         limit: usize,
         #[arg(long, help = "Exit with code 3 when the captures differ")]
         fail_on_difference: bool,
+        #[arg(
+            long,
+            conflicts_with = "frame",
+            help = "Frame to compare from the left capture; defaults to --frame"
+        )]
+        left_frame: Option<u32>,
+        #[arg(
+            long,
+            conflicts_with = "frame",
+            help = "Frame to compare from the right capture; defaults to --frame"
+        )]
+        right_frame: Option<u32>,
     },
     #[command(about = "Inspect or install the capture layer")]
     Layer {
@@ -1395,6 +1460,9 @@ pub(crate) fn finish_probe(
 }
 
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
+    if let Some(output) = annotations::dispatch(&command, session)? {
+        return Ok(output);
+    }
     let frame = command.frame();
     if let Some(output) = replay_target::dispatch(&command, frame)? {
         return Ok(output);
@@ -1981,8 +2049,21 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             content,
             limit,
             fail_on_difference,
+            left_frame,
+            right_frame,
             ..
-        } => diff::run(&left, &right, content, limit, fail_on_difference, frame)?,
+        } => diff::run(
+            &left,
+            &right,
+            left_frame.or(frame),
+            right_frame.or(frame),
+            content,
+            limit,
+            fail_on_difference,
+        )?,
+        Command::Annotations { .. } | Command::Annotate { .. } => {
+            unreachable!("annotations dispatch before backend adapters")
+        }
         Command::Layer { manifest } => {
             let executable = std::env::current_exe()?;
             let directory = executable

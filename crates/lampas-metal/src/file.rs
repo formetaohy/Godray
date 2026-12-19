@@ -6,6 +6,7 @@ use lampas_format::{
     CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
 };
 use lampas_model::ContentStage;
+use lampas_model::annotation::Annotations;
 use lampas_model::metal as md;
 use thiserror::Error;
 
@@ -94,6 +95,7 @@ pub struct Capture {
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
+    pub annotations: Annotations,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -141,6 +143,7 @@ impl Capture {
             event_edits: BTreeMap::new(),
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
+            annotations: Annotations::default(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -156,7 +159,20 @@ impl Capture {
         let mut environment = None;
         while let Some(chunk) = reader.next_metadata_chunk()? {
             capture.chunks += 1;
-            let record = md::Record::decode(chunk.id, &chunk.data)?;
+            if chunk.id == lampas_format::ids::ANNOTATION {
+                capture
+                    .annotations
+                    .apply(&lampas_model::AnnotationRecord::decode(&chunk.data)?);
+                continue;
+            }
+            let record = match md::Record::decode(chunk.id, &chunk.data) {
+                Ok(record) => record,
+                Err(lampas_model::Error::UnknownChunk(id)) => {
+                    capture.warnings.push(format!("skipped unknown chunk {id}"));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             match record {
                 md::Record::CaptureInfo(info) => capture.info = Some(info),
                 md::Record::CaptureEnvironment(info) => environment = Some(info),
@@ -465,6 +481,12 @@ impl Capture {
                 md::Record::ResidencySetResources { set, resources } => {
                     capture.residency_set_resources.insert(set, resources);
                 }
+            }
+        }
+        for (object, name) in capture.annotations.renames() {
+            capture.names.insert(*object, name.clone());
+            if let Some(resource) = capture.resources.get_mut(object) {
+                resource.resource.name = name.clone();
             }
         }
         let stats = reader.stats();

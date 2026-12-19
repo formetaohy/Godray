@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use lampas_core::{CallStack, CaptureEnvironment, GraphicsApi, ObjectId};
 use lampas_format::{CaptureReader, Verification};
 use lampas_model::Record;
+use lampas_model::annotation::Annotations;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, Acquire, CaptureInfo, CombinedImageSamplerIndex, Content,
     ContentSnapshot, ContentStage, CustomBorderColorEvent, DescriptorBinding,
@@ -384,6 +385,7 @@ pub struct Capture {
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub command_stacks: BTreeMap<(u32, u32), u32>,
+    pub annotations: Annotations,
     pub blockers: Vec<String>,
     command_cache: CommandCache,
     dynamic_layouts: DynamicLayoutCache,
@@ -755,6 +757,7 @@ impl Capture {
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
             command_stacks: BTreeMap::new(),
+            annotations: Annotations::default(),
             blockers: Vec::new(),
             command_cache: CommandCache::default(),
             dynamic_layouts: DynamicLayoutCache::default(),
@@ -1011,8 +1014,24 @@ impl Capture {
         let mut environment = None;
         let mut physical_device_index: BTreeMap<u32, usize> = BTreeMap::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
-            let Some(record) = decode_record(&chunk)? else {
+            if chunk.id == lampas_format::ids::ANNOTATION {
+                capture
+                    .annotations
+                    .apply(&lampas_model::AnnotationRecord::decode(&chunk.data)?);
                 continue;
+            }
+            let record = match Record::decode(chunk.id, &chunk.data) {
+                Ok(record) => record,
+                Err(lampas_model::Error::UnknownChunk(id)) => {
+                    capture.warnings.push(format!("skipped unknown chunk {id}"));
+                    continue;
+                }
+                Err(source) => {
+                    return Err(Error::Record {
+                        chunk: chunk.id,
+                        source,
+                    });
+                }
             };
             match record {
                 Record::CaptureInfo(info) => capture.info = Some(info),
@@ -1277,6 +1296,9 @@ impl Capture {
                     capture.command_stacks.insert((recording, command), stack);
                 }
             }
+        }
+        for (object, name) in capture.annotations.renames() {
+            capture.objects.rename(*object, name.clone());
         }
         let stats = reader.stats();
         capture.file_bytes = reader.file_len();

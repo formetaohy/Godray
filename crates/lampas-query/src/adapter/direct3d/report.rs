@@ -252,6 +252,72 @@ fn push_access(out: &mut Vec<(ObjectId, Access)>, resource: ObjectId, access: Ac
     }
 }
 
+fn command_graphics_state(capture: &Capture, state: &D3d12State, command: &md::Command) -> bool {
+    match command {
+        md::Command::DrawInstanced { .. }
+        | md::Command::DrawIndexedInstanced { .. }
+        | md::Command::DispatchMesh { .. } => true,
+        md::Command::DispatchRays { .. } | md::Command::Dispatch { .. } => false,
+        md::Command::DispatchGraph { .. } => state
+            .state_object
+            .is_some_and(|state_object| state_object_graphics_state(capture, state_object)),
+        md::Command::ExecuteIndirect {
+            command_signature, ..
+        } => capture
+            .command_signatures
+            .get(command_signature)
+            .and_then(|signature| {
+                if signature.arguments.iter().any(|argument| {
+                    matches!(
+                        argument,
+                        md::IndirectArgument::Draw
+                            | md::IndirectArgument::DrawIndexed
+                            | md::IndirectArgument::DispatchMesh
+                    )
+                }) {
+                    Some(true)
+                } else if signature.arguments.iter().any(|argument| {
+                    matches!(
+                        argument,
+                        md::IndirectArgument::Dispatch | md::IndirectArgument::DispatchRays
+                    )
+                }) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                state
+                    .pipeline
+                    .and_then(|id| capture.pipelines.get(&id))
+                    .map_or(state.state_object.is_some(), |pipeline| {
+                        !pipeline.compute_only()
+                    })
+            }),
+        _ => state
+            .pipeline
+            .and_then(|id| capture.pipelines.get(&id))
+            .map_or(state.state_object.is_some(), |pipeline| {
+                !pipeline.compute_only()
+            }),
+    }
+}
+
+fn push_binding_accesses(report: &crate::DrawReport, out: &mut Vec<(ObjectId, Access)>) {
+    for binding in &report.bindings {
+        let Some(resource) = binding.resource else {
+            continue;
+        };
+        let access = match binding.kind {
+            "uav" => Access::ReadWrite,
+            "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
+            _ => continue,
+        };
+        push_access(out, resource, access);
+    }
+}
+
 fn push_program_accesses(
     capture: &Capture,
     frame: u32,
@@ -274,27 +340,49 @@ fn push_program_accesses(
             .map(|(object, _)| object),
         _ => None,
     });
-    let Some(state_object) = state_object else {
-        return;
-    };
-    let graphics = match command {
-        md::Command::DrawInstanced { .. }
-        | md::Command::DrawIndexedInstanced { .. }
-        | md::Command::DispatchMesh { .. } => true,
-        md::Command::DispatchRays { .. } | md::Command::Dispatch { .. } => false,
-        md::Command::DispatchGraph { .. } => state_object_graphics_state(capture, state_object),
-        _ => state
-            .pipeline
-            .and_then(|id| capture.pipelines.get(&id))
-            .map_or(state.state_object.is_some(), |pipeline| {
-                !pipeline.compute_only()
-            }),
-    };
+    let graphics = command_graphics_state(capture, state, command);
     let global_signature = state
         .root_signature_blob(capture, graphics)
         .and_then(|blob| parse_root_signature(blob).ok());
     let search = DebugSearch::new(&capture.path, &capture.debug_files, &[]);
     let mut report = crate::DrawReport::new(frame, 0, String::new());
+    let Some(state_object) = state_object else {
+        let Some(pipeline_id) = state.pipeline else {
+            return;
+        };
+        let Some(pipeline) = capture.pipelines.get(&pipeline_id) else {
+            return;
+        };
+        let argument = root_argument_slot(state.arguments(graphics));
+        let scopes: Vec<BindingScope<'_>> = global_signature
+            .as_ref()
+            .map(|signature| BindingScope {
+                signature,
+                argument: &argument,
+                label: "root",
+            })
+            .into_iter()
+            .collect();
+        for (shader_stage, stage, _visibility, bytecode) in
+            super::constants::stage_for_pipeline(pipeline)
+        {
+            let Ok(Some(reflection)) = super::reflect_bytecode(bytecode, shader_stage, &search)
+            else {
+                continue;
+            };
+            d3d12_add_reflection_bindings_scoped(
+                state,
+                &scopes,
+                stage,
+                shader_stage,
+                &reflection,
+                None,
+                &mut report,
+            );
+        }
+        push_binding_accesses(&report, out);
+        return;
+    };
     if state_object_program_bindings(
         capture,
         frame,
@@ -309,17 +397,7 @@ fn push_program_accesses(
     {
         return;
     }
-    for binding in report.bindings {
-        let Some(resource) = binding.resource else {
-            continue;
-        };
-        let access = match binding.kind {
-            "uav" => Access::ReadWrite,
-            "cbuffer" | "srv" | "acceleration-structure" => Access::Read,
-            _ => continue,
-        };
-        push_access(out, resource, access);
-    }
+    push_binding_accesses(&report, out);
 }
 
 fn command_accesses(
@@ -442,13 +520,14 @@ fn command_accesses(
             count_buffer,
             ..
         } => {
-            out.push((*argument_buffer, Access::Read));
+            push_access(&mut out, *argument_buffer, Access::Read);
             if let Some(buffer) = count_buffer {
-                out.push((*buffer, Access::Read));
+                push_access(&mut out, *buffer, Access::Read);
             }
             if signature_issues_graphics_draw(capture, *command_signature) {
                 push_bound_target_writes(state, &mut out);
             }
+            indirect_argument_accesses(capture, frame, command, &mut out);
         }
         md::Command::SOSetTargets { targets, .. } => {
             for target in targets {
@@ -995,11 +1074,160 @@ fn command_accesses(
             | md::Command::Dispatch { .. }
             | md::Command::DispatchRays { .. }
             | md::Command::DispatchGraph { .. }
+            | md::Command::ExecuteIndirect { .. }
     ) || (state.state_object.is_some() && state.pipeline.is_none())
     {
         push_program_accesses(capture, frame, command, state, &mut out);
     }
     out
+}
+
+fn indirect_argument_size(argument: &md::IndirectArgument) -> Option<usize> {
+    match argument {
+        md::IndirectArgument::Draw => Some(16),
+        md::IndirectArgument::DrawIndexed => Some(20),
+        md::IndirectArgument::Dispatch | md::IndirectArgument::DispatchMesh => Some(12),
+        md::IndirectArgument::VertexBuffer { .. } | md::IndirectArgument::IndexBuffer => Some(16),
+        md::IndirectArgument::Constant { count, .. } => usize::try_from(count.checked_mul(4)?).ok(),
+        md::IndirectArgument::ConstantBufferView { .. }
+        | md::IndirectArgument::ShaderResourceView { .. }
+        | md::IndirectArgument::UnorderedAccessView { .. } => Some(8),
+        md::IndirectArgument::DispatchRays => Some(104),
+        md::IndirectArgument::IncrementingConstant { .. } => Some(4),
+    }
+}
+
+fn push_indirect_address_access(
+    capture: &Capture,
+    out: &mut Vec<(ObjectId, Access)>,
+    address: u64,
+    access: Access,
+) {
+    if address == 0 {
+        return;
+    }
+    if let Ok((resource, _)) = resolve_d3d12_buffer_address(capture, address) {
+        push_access(out, resource, access);
+    }
+}
+
+fn indirect_argument_accesses(
+    capture: &Capture,
+    frame: u32,
+    command: &md::Command,
+    out: &mut Vec<(ObjectId, Access)>,
+) {
+    let md::Command::ExecuteIndirect {
+        command_signature,
+        max_command_count,
+        argument_buffer,
+        argument_buffer_offset,
+        count_buffer,
+        count_buffer_offset,
+    } = command
+    else {
+        return;
+    };
+    let Some(signature) = capture.command_signatures.get(command_signature) else {
+        return;
+    };
+    let stride = usize::try_from(signature.byte_stride).unwrap_or(0);
+    if stride == 0 {
+        return;
+    }
+    let count = match count_buffer {
+        Some(buffer) => {
+            let Some(data) = capture
+                .content(frame, *buffer, ContentStage::End)
+                .or_else(|| capture.content(frame, *buffer, ContentStage::Start))
+            else {
+                return;
+            };
+            let Some(bytes) = usize::try_from(*count_buffer_offset)
+                .ok()
+                .and_then(|offset| data.get(offset..offset.checked_add(4)?))
+            else {
+                return;
+            };
+            u32::from_le_bytes(bytes.try_into().expect("four bytes")).min(*max_command_count)
+        }
+        None => *max_command_count,
+    };
+    if count == 0 {
+        return;
+    }
+    let Some(arguments) = capture
+        .content(frame, *argument_buffer, ContentStage::End)
+        .or_else(|| capture.content(frame, *argument_buffer, ContentStage::Start))
+    else {
+        return;
+    };
+    let Ok(base) = usize::try_from(*argument_buffer_offset) else {
+        return;
+    };
+    let Some(available) = arguments.len().saturating_sub(base).checked_div(stride) else {
+        return;
+    };
+    let count = count.min(u32::try_from(available).unwrap_or(u32::MAX));
+    if count == 0 {
+        return;
+    }
+    let mut offset = 0usize;
+    for argument in &signature.arguments {
+        let Some(size) = indirect_argument_size(argument) else {
+            return;
+        };
+        let Some(end_offset) = offset.checked_add(size) else {
+            return;
+        };
+        if end_offset > stride {
+            return;
+        }
+        for sub in 0..count {
+            let Some(record) = usize::try_from(sub)
+                .ok()
+                .and_then(|sub| sub.checked_mul(stride))
+                .and_then(|relative| base.checked_add(relative))
+            else {
+                return;
+            };
+            let Some(start) = record.checked_add(offset) else {
+                return;
+            };
+            let Some(end) = start.checked_add(size) else {
+                return;
+            };
+            let Some(bytes) = arguments.get(start..end) else {
+                return;
+            };
+            match argument {
+                md::IndirectArgument::VertexBuffer { .. }
+                | md::IndirectArgument::IndexBuffer
+                | md::IndirectArgument::ConstantBufferView { .. }
+                | md::IndirectArgument::ShaderResourceView { .. } => {
+                    let address = le_qword(bytes, 0);
+                    push_indirect_address_access(capture, out, address, Access::Read);
+                }
+                md::IndirectArgument::UnorderedAccessView { .. } => {
+                    let address = le_qword(bytes, 0);
+                    push_indirect_address_access(capture, out, address, Access::ReadWrite);
+                }
+                md::IndirectArgument::DispatchRays => {
+                    for range in [0usize, 16, 40, 64] {
+                        let address = le_qword(bytes, range);
+                        push_indirect_address_access(capture, out, address, Access::Read);
+                    }
+                }
+                md::IndirectArgument::Draw
+                | md::IndirectArgument::DrawIndexed
+                | md::IndirectArgument::Dispatch
+                | md::IndirectArgument::Constant { .. }
+                | md::IndirectArgument::DispatchMesh
+                | md::IndirectArgument::IncrementingConstant { .. } => {}
+            }
+        }
+        offset = end_offset;
+    }
 }
 
 fn signature_issues_graphics_draw(capture: &Capture, signature: ObjectId) -> bool {
@@ -3181,24 +3409,7 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             bottom: rect.bottom,
         })
         .collect();
-    let graphics = match command {
-        md::Command::DrawInstanced { .. }
-        | md::Command::DrawIndexedInstanced { .. }
-        | md::Command::DispatchMesh { .. } => true,
-        md::Command::Dispatch { .. } | md::Command::DispatchRays { .. } => false,
-        md::Command::DispatchGraph { .. } => match (&state.program, state.state_object) {
-            (Some(md::SetProgram::WorkGraph { .. }), Some(state_object)) => {
-                state_object_graphics_state(capture, state_object)
-            }
-            _ => false,
-        },
-        _ => state
-            .pipeline
-            .and_then(|id| capture.pipelines.get(&id))
-            .map_or(state.state_object.is_some(), |pipeline| {
-                !pipeline.compute_only()
-            }),
-    };
+    let graphics = command_graphics_state(capture, &state, command);
     let root_signature = state
         .root_signature_blob(capture, graphics)
         .and_then(|blob| parse_root_signature(blob).ok());
@@ -3644,6 +3855,74 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                 });
             }
         }
+    }
+    for (id, state_object) in &capture.state_objects {
+        let mut libraries = 0usize;
+        let mut exports = 0usize;
+        let mut hit_groups = 0usize;
+        let mut work_graphs = 0usize;
+        let mut generic_programs = 0usize;
+        for subobject in &state_object.desc.subobjects {
+            match subobject {
+                md::StateSubobject::DxilLibrary { exports: names, .. } => {
+                    libraries += 1;
+                    exports += names.len();
+                }
+                md::StateSubobject::HitGroup { .. } => hit_groups += 1,
+                md::StateSubobject::WorkGraph { .. } => work_graphs += 1,
+                md::StateSubobject::GenericProgram { .. }
+                | md::StateSubobject::PartialGraphicsProgram { .. } => generic_programs += 1,
+                _ => {}
+            }
+        }
+        let roots = if state_object.desc.roots.is_empty() {
+            "none".to_owned()
+        } else {
+            state_object
+                .desc
+                .roots
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        pipelines.push(PipelineInfo {
+            id: *id,
+            kind: "state-object".to_owned(),
+            fields: vec![
+                (
+                    "type".to_owned(),
+                    match state_object.desc.object_type {
+                        0 => "collection",
+                        1 => "raytracing",
+                        2 => "executable",
+                        4 => "workgraph",
+                        _ => "other",
+                    }
+                    .to_owned(),
+                ),
+                (
+                    "objectType".to_owned(),
+                    state_object.desc.object_type.to_string(),
+                ),
+                (
+                    "base".to_owned(),
+                    state_object
+                        .base
+                        .map_or_else(|| "none".to_owned(), |base| base.raw().to_string()),
+                ),
+                ("roots".to_owned(), roots),
+                (
+                    "subobjects".to_owned(),
+                    state_object.desc.subobjects.len().to_string(),
+                ),
+                ("libraries".to_owned(), libraries.to_string()),
+                ("exports".to_owned(), exports.to_string()),
+                ("hitGroups".to_owned(), hit_groups.to_string()),
+                ("workGraphs".to_owned(), work_graphs.to_string()),
+                ("programs".to_owned(), generic_programs.to_string()),
+            ],
+        });
     }
     pipelines
 }

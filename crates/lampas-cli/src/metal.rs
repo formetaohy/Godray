@@ -991,6 +991,8 @@ pub(crate) fn dispatch(
         | Command::Targets
         | Command::Stop { .. }
         | Command::Android { .. }
+        | Command::Annotate { .. }
+        | Command::Annotations { .. }
         | Command::Layer { .. }
         | Command::Session { .. }
         | Command::Init { .. }

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use clap::Parser;
 use lampas_format::Verification;
@@ -14,6 +15,22 @@ mod endpoint;
 
 pub use endpoint::SESSION_DIRECTORY_ENV;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self, crate::Error> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     captures: HashMap<PathBuf, Rc<RefCell<Capture>>>,
@@ -21,6 +38,7 @@ pub struct Session {
     direct3d: HashMap<PathBuf, Rc<lampas_direct3d::file::Capture>>,
     direct3d11: HashMap<PathBuf, Rc<lampas_direct3d::d3d11::Capture>>,
     metal: HashMap<PathBuf, Rc<lampas_metal::file::Capture>>,
+    stamps: HashMap<PathBuf, FileStamp>,
 }
 
 impl Session {
@@ -28,8 +46,26 @@ impl Session {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
-    pub fn load(&mut self, path: &Path) -> Result<Rc<RefCell<Capture>>, crate::Error> {
+    fn refresh(&mut self, path: &Path) -> Result<PathBuf, crate::Error> {
         let key = Self::key(path);
+        let stamp = FileStamp::read(path)?;
+        if self.stamps.get(&key).is_some_and(|cached| *cached != stamp) {
+            self.drop_cached(&key);
+        }
+        self.stamps.insert(key.clone(), stamp);
+        Ok(key)
+    }
+
+    fn drop_cached(&mut self, key: &Path) {
+        self.frames.retain(|(frame_key, _), _| frame_key != key);
+        self.captures.remove(key);
+        self.direct3d.remove(key);
+        self.direct3d11.remove(key);
+        self.metal.remove(key);
+    }
+
+    pub fn load(&mut self, path: &Path) -> Result<Rc<RefCell<Capture>>, crate::Error> {
+        let key = self.refresh(path)?;
         if !self.captures.contains_key(&key) {
             let capture = Capture::load_metadata(path)?;
             self.captures
@@ -43,7 +79,7 @@ impl Session {
     }
 
     pub fn frame(&mut self, path: &Path, index: u32) -> Result<Rc<Frame>, crate::Error> {
-        let key = Self::key(path);
+        let key = self.refresh(path)?;
         if !self.frames.contains_key(&(key.clone(), index)) {
             let entry = self.load(path)?;
             let frame = Frame::build(&entry.borrow(), index)?;
@@ -60,7 +96,7 @@ impl Session {
         &mut self,
         path: &Path,
     ) -> Result<Rc<lampas_direct3d::file::Capture>, crate::Error> {
-        let key = Self::key(path);
+        let key = self.refresh(path)?;
         if !self.direct3d.contains_key(&key) {
             let capture = lampas_direct3d::file::Capture::load(path, Verification::Complete)?;
             self.direct3d.insert(key.clone(), Rc::new(capture));
@@ -76,7 +112,7 @@ impl Session {
         &mut self,
         path: &Path,
     ) -> Result<Rc<lampas_direct3d::d3d11::Capture>, crate::Error> {
-        let key = Self::key(path);
+        let key = self.refresh(path)?;
         if !self.direct3d11.contains_key(&key) {
             let capture = lampas_direct3d::d3d11::Capture::load(path, Verification::Complete)?;
             self.direct3d11.insert(key.clone(), Rc::new(capture));
@@ -89,7 +125,7 @@ impl Session {
     }
 
     pub fn metal(&mut self, path: &Path) -> Result<Rc<lampas_metal::file::Capture>, crate::Error> {
-        let key = Self::key(path);
+        let key = self.refresh(path)?;
         if !self.metal.contains_key(&key) {
             let capture = lampas_metal::file::Capture::load(path, Verification::Complete)?;
             self.metal.insert(key.clone(), Rc::new(capture));
@@ -103,11 +139,13 @@ impl Session {
 
     pub fn unload(&mut self, path: &Path) -> bool {
         let key = Self::key(path);
-        self.frames.retain(|(frame_key, _), _| frame_key != &key);
-        let mut removed = self.captures.remove(&key).is_some();
-        removed |= self.direct3d.remove(&key).is_some();
-        removed |= self.direct3d11.remove(&key).is_some();
-        removed |= self.metal.remove(&key).is_some();
+        self.stamps.remove(&key);
+        let mut removed = self.frames.keys().any(|(frame_key, _)| frame_key == &key);
+        removed |= self.captures.contains_key(&key);
+        removed |= self.direct3d.contains_key(&key);
+        removed |= self.direct3d11.contains_key(&key);
+        removed |= self.metal.contains_key(&key);
+        self.drop_cached(&key);
         removed
     }
 

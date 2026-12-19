@@ -124,13 +124,14 @@ impl Side {
 pub(crate) fn run(
     left: &Path,
     right: &Path,
+    left_frame: Option<u32>,
+    right_frame: Option<u32>,
     content: bool,
     limit: usize,
     fail_on_difference: bool,
-    frame: Option<u32>,
 ) -> Result<String, Error> {
-    let left_side = Side::load(left, frame, content)?;
-    let right_side = Side::load(right, frame, content)?;
+    let left_side = Side::load(left, left_frame, content)?;
+    let right_side = Side::load(right, right_frame, content)?;
     if left_side.api != right_side.api {
         return Err(Error::DiffApi {
             left: left_side.api.name(),
@@ -148,7 +149,13 @@ pub(crate) fn run(
             divergences: limit.max(1),
         },
     );
-    let text = crate::report::diff(left, right, &difference);
+    let text = crate::report::diff(
+        left,
+        right,
+        left_side.digest.frame,
+        right_side.digest.frame,
+        &difference,
+    );
     if fail_on_difference && !difference.identical {
         return Err(Error::CapturesDiffer.with_output(text));
     }
