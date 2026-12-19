@@ -959,6 +959,30 @@ fn install_render_encoder(encoder: *mut AnyObject) {
         sel!(setFrontFacingWinding:),
         replacement_set_front_facing as *const () as usize,
     );
+    let _ = install_optional(
+        encoder,
+        "setDepthBias:slopeScale:clamp:",
+        sel!(setDepthBias:slopeScale:clamp:),
+        replacement_set_depth_bias as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setDepthClipMode:",
+        sel!(setDepthClipMode:),
+        replacement_set_depth_clip_mode as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setStencilReferenceValue:",
+        sel!(setStencilReferenceValue:),
+        replacement_set_stencil_reference as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setStencilFrontReferenceValue:backReferenceValue:",
+        sel!(setStencilFrontReferenceValue:backReferenceValue:),
+        replacement_set_stencil_front_back_reference as *const () as usize,
+    );
     let _ = install(
         encoder,
         "setTriangleFillMode:",
@@ -4729,6 +4753,89 @@ unsafe extern "C-unwind" fn replacement_set_blend_color(
             capturer,
             owner,
             md::Command::SetBlendColor([red, green, blue, alpha]),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_depth_bias(
+    this: *mut AnyObject,
+    sel: Sel,
+    depth_bias: f32,
+    slope_scale: f32,
+    clamp: f32,
+) {
+    let call = original!(
+        "setDepthBias:slopeScale:clamp:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32, f32, f32)
+    );
+    unsafe { call(this, sel, depth_bias, slope_scale, clamp) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_depth_clip_mode(
+    this: *mut AnyObject,
+    sel: Sel,
+    mode: usize,
+) {
+    let call = original!(
+        "setDepthClipMode:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, mode) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(capturer, owner, md::Command::SetDepthClipMode(mode as u32));
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_stencil_reference(
+    this: *mut AnyObject,
+    sel: Sel,
+    value: u32,
+) {
+    let call = original!(
+        "setStencilReferenceValue:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u32)
+    );
+    unsafe { call(this, sel, value) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetStencilReferenceValue(value),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_stencil_front_back_reference(
+    this: *mut AnyObject,
+    sel: Sel,
+    front: u32,
+    back: u32,
+) {
+    let call = original!(
+        "setStencilFrontReferenceValue:backReferenceValue:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, u32, u32)
+    );
+    unsafe { call(this, sel, front, back) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetStencilFrontBackReferenceValue { front, back },
         );
     });
 }

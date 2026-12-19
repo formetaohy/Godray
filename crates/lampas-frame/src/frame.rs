@@ -3193,6 +3193,7 @@ impl<'a> Walker<'a> {
                 shading_rate,
                 density_map,
                 tile_shading: _,
+                multisampled_render_to_single_sampled: _,
             } => {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;

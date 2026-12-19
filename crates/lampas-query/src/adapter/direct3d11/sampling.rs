@@ -10,13 +10,7 @@ use crate::adapter::io::d3d_error;
 use crate::adapter::selection::{AspectChoice, Selection};
 
 pub(crate) fn resource_format(kind: &md::ResourceKind) -> Option<PixelFormat> {
-    let code = match kind {
-        md::ResourceKind::Buffer(_) => return None,
-        md::ResourceKind::Texture1D(texture) => texture.format,
-        md::ResourceKind::Texture2D(texture) => texture.format,
-        md::ResourceKind::Texture3D(texture) => texture.format,
-    };
-    PixelFormat::from_dxgi_code(code)
+    kind.pixel_format()
 }
 
 pub fn sample_pixel(

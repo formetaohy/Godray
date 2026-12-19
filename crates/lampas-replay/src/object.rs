@@ -4562,6 +4562,16 @@ impl Scene {
         render_pass: &lampas_model::vulkan::RenderPass,
     ) -> Result<vk::RenderPass, Error> {
         if !context.render_pass2 {
+            if render_pass
+                .subpasses
+                .iter()
+                .any(|subpass| subpass.multisampled_render_to_single_sampled.is_some())
+            {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass uses multisampled render to single sampled, which needs a Vulkan 1.2 device"
+                        .to_owned(),
+                ));
+            }
             return self.create_render_pass_one(context, render_pass);
         }
         let mut stencil_layouts: Vec<Option<vk::AttachmentDescriptionStencilLayout<'_>>> =
@@ -4619,6 +4629,7 @@ impl Scene {
             resolves: Vec<vk::AttachmentReference2<'static>>,
             preserve: Vec<u32>,
             shading_rate: Option<(vk::AttachmentReference2<'static>, [u32; 2])>,
+            msaa: Option<lampas_model::vulkan::MultisampledRenderToSingleSampled>,
         }
         let builds: Vec<Build> = render_pass
             .subpasses
@@ -4681,6 +4692,7 @@ impl Scene {
                         rate.texel_size,
                     )
                 }),
+                msaa: subpass.multisampled_render_to_single_sampled,
             })
             .collect();
         let mut chains: Vec<Option<vk::SubpassDescriptionDepthStencilResolve<'_>>> = builds
@@ -4709,6 +4721,20 @@ impl Scene {
                 })
             })
             .collect();
+        let mut msaa_chains: Vec<Option<crate::address::MultisampledRenderToSingleSampledInfoExt>> =
+            builds
+                .iter()
+                .map(|build| {
+                    build.msaa.map(|info| {
+                        crate::address::MultisampledRenderToSingleSampledInfoExt {
+                            s_type: crate::address::STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT,
+                            p_next: std::ptr::null(),
+                            enable: u32::from(info.enabled),
+                            rasterization_samples: info.rasterization_samples as i32,
+                        }
+                    })
+                })
+                .collect();
         let mut descriptions: Vec<vk::SubpassDescription2<'_>> = builds
             .iter()
             .map(|build| vk::SubpassDescription2 {
@@ -4733,13 +4759,18 @@ impl Scene {
                 ..Default::default()
             })
             .collect();
-        for ((description, chain), rate_chain) in descriptions
+        for (((description, chain), rate_chain), msaa_chain) in descriptions
             .iter_mut()
             .zip(chains.iter_mut())
             .zip(rate_chains.iter_mut())
+            .zip(msaa_chains.iter_mut())
         {
             let mut head: *mut std::ffi::c_void = std::ptr::null_mut();
+            if let Some(msaa) = msaa_chain {
+                head = std::ptr::from_mut(msaa).cast();
+            }
             if let Some(rate) = rate_chain {
+                rate.p_next = head;
                 head = std::ptr::from_mut(rate).cast();
             }
             if let Some(chain) = chain {
@@ -4856,6 +4887,12 @@ impl Scene {
             if subpass.shading_rate.is_some() {
                 return Err(Error::UnsupportedCapture(
                     "the captured render pass reads a fragment shading rate attachment, which needs a Vulkan 1.2 device"
+                        .to_owned(),
+                ));
+            }
+            if subpass.multisampled_render_to_single_sampled.is_some() {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass uses multisampled render to single sampled, which needs a Vulkan 1.2 device"
                         .to_owned(),
                 ));
             }

@@ -3212,7 +3212,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             array_layers: template.array_layers,
             samples: 1,
             usage: template.usage,
-            flags: template.flags,
+            flags: lampas_model::vulkan::swapchain_image_flags(template.flags),
             tiling: vk::ImageTiling::OPTIMAL.as_raw() as u32,
             image_type: vk::ImageType::TYPE_2D.as_raw() as u32,
             sharing_mode: vk::SharingMode::EXCLUSIVE.as_raw() as u32,

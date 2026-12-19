@@ -24,9 +24,9 @@ pub use pipeline::{
     StreamOutputDeclaration, StreamOutputElement,
 };
 pub use resource::{
-    BufferDesc, ResourceDesc, ResourceKind, TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
-    TEXTURE_LAYOUT_ROW_MAJOR, TEXTURE_LAYOUT_UNDEFINED, Texture1DDesc, Texture2DDesc,
-    Texture3DDesc,
+    BIND_DEPTH_STENCIL, BufferDesc, ResourceDesc, ResourceKind,
+    TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, TEXTURE_LAYOUT_ROW_MAJOR, TEXTURE_LAYOUT_UNDEFINED,
+    Texture1DDesc, Texture2DDesc, Texture3DDesc,
 };
 pub use video::{
     EncryptedBlockInfo, Rational, VideoColor, VideoDecoderBuffer, VideoDecoderBuffer1,

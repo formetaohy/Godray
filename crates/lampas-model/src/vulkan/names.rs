@@ -713,6 +713,22 @@ pub fn image_create(value: u32) -> String {
     )
 }
 
+pub fn swapchain_create(value: u32) -> String {
+    combine(
+        &[
+            (1, "SPLIT_INSTANCE_BIND_REGIONS"),
+            (2, "PROTECTED"),
+            (4, "MUTABLE_FORMAT"),
+            (8, "DEFERRED_MEMORY_ALLOCATION"),
+            (0x40, "PRESENT_ID_2"),
+            (0x80, "PRESENT_WAIT_2"),
+            (0x100, "MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXT"),
+            (0x200, "PRESENT_TIMING_EXT"),
+        ],
+        value,
+    )
+}
+
 pub fn sample_count(value: u32) -> String {
     combine(
         &[

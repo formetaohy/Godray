@@ -12,6 +12,7 @@ pub const STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLAMP_CONTROL_CREATE_INFO: i32 
 pub const STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO: i32 = 1_000_491_004;
 pub const STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT: i32 = 1_000_425_002;
 pub const STRUCTURE_TYPE_RENDERING_END_INFO_KHR: i32 = 1_000_619_003;
+pub const STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT: i32 = 1_000_376_002;
 
 pub type DepthClampMode = i32;
 
@@ -336,6 +337,14 @@ pub struct ConvertCooperativeVectorMatrixInfo {
 
 pub type FnCmdConvertCooperativeVectorMatrix =
     unsafe extern "system" fn(vk::CommandBuffer, u32, *const ConvertCooperativeVectorMatrixInfo);
+
+#[repr(C)]
+pub struct MultisampledRenderToSingleSampledInfoExt {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub enable: vk::Bool32,
+    pub rasterization_samples: i32,
+}
 
 #[repr(C)]
 pub struct RenderPassTileShadingCreateInfoQcom {

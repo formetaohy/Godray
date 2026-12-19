@@ -566,6 +566,70 @@ fn standard_swizzle_supported(device: &ID3D12Device) -> bool {
         && options.StandardSwizzle64KBSupported.0 != 0
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DepthUavFeatureData {
+    supported: i32,
+    d32s8_interleaved: i32,
+}
+
+fn replay_depth_uav_support(device: &ID3D12Device) -> md::DepthUavSupport {
+    let mut data = DepthUavFeatureData::default();
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(81),
+            (&mut data as *mut DepthUavFeatureData).cast(),
+            std::mem::size_of::<DepthUavFeatureData>() as u32,
+        )
+    };
+    if result.is_err() {
+        return md::DepthUavSupport::default();
+    }
+    md::DepthUavSupport {
+        supported: data.supported != 0,
+        d32s8_interleaved: data.d32s8_interleaved != 0,
+    }
+}
+
+fn verify_depth_uav_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
+    let Some(captured) = capture.depth_uav else {
+        return Ok(());
+    };
+    if !captured.supported {
+        return Ok(());
+    }
+    let replay = replay_depth_uav_support(device);
+    if !replay.supported {
+        return Err(Error::Windows(
+            "replay device does not support Direct3D 12 UAVs of depth-stencil textures captured by this frame"
+                .to_owned(),
+        ));
+    }
+    let uses_d32s8 = capture.resources.values().any(|resource| {
+        resource.resource.supports_depth_uav()
+            && matches!(
+                resource.resource.pixel_format(),
+                Some(lampas_image::PixelFormat::D32SfloatS8Uint)
+            )
+    });
+    if uses_d32s8 && captured.d32s8_interleaved != replay.d32s8_interleaved {
+        return Err(Error::Windows(format!(
+            "capture used {} D32S8 depth-stencil layout, but the replay device uses {} layout",
+            if captured.d32s8_interleaved {
+                "interleaved"
+            } else {
+                "separate"
+            },
+            if replay.d32s8_interleaved {
+                "interleaved"
+            } else {
+                "separate"
+            }
+        )));
+    }
+    Ok(())
+}
+
 fn bytes_to_guid(bytes: [u8; 16]) -> windows::core::GUID {
     let mut guid = windows::core::GUID::default();
     unsafe {
@@ -1065,6 +1129,7 @@ impl ReplayState {
             .as_ref()
             .map_or(0xc000, |info| info.feature_level);
         let device = create_replay_device(factory.as_ref(), capture, feature)?;
+        verify_depth_uav_support(capture, &device)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {

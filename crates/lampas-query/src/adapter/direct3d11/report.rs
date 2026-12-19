@@ -809,17 +809,9 @@ fn apply_state_command(
             state.index_offset = *offset;
         }
         md::Command::SetPrimitiveTopology(topology) => state.topology = Some(*topology),
-        md::Command::SetShader {
-            stage,
-            shader,
-            class_instances,
-        } => {
+        md::Command::SetShader { stage, shader, .. } => {
             let slot = &mut state.shaders[stage_index(*stage)];
-            *slot = if class_instances.is_empty() {
-                *shader
-            } else {
-                class_instances.iter().flatten().next().copied().or(*shader)
-            };
+            *slot = *shader;
         }
         md::Command::SetConstantBuffers {
             stage,

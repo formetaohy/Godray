@@ -1335,6 +1335,9 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
             name: "Direct3D 12 adapter".to_owned(),
             adapter_luid,
         }));
+        guard
+            .records
+            .push(md::Record::DepthUavSupport(depth_uav_support(inner)));
         if let Some(runtime) = crate::windows::runtime::current_runtime() {
             guard.records.push(md::Record::Runtime(runtime));
         }
@@ -1585,6 +1588,34 @@ device_slots!(
     SetStablePowerState,
     GetResourceTiling,
 );
+
+const D3D12_FEATURE_UAV_OF_DEPTH_STENCIL: D3D12_FEATURE = D3D12_FEATURE(81);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DepthUavFeatureData {
+    supported: i32,
+    d32s8_interleaved: i32,
+}
+
+pub(crate) fn depth_uav_support(device: *mut c_void) -> md::DepthUavSupport {
+    let mut data = DepthUavFeatureData::default();
+    let result = unsafe {
+        (device_vtable(device).CheckFeatureSupport)(
+            device,
+            D3D12_FEATURE_UAV_OF_DEPTH_STENCIL,
+            (&mut data as *mut DepthUavFeatureData).cast(),
+            std::mem::size_of::<DepthUavFeatureData>() as u32,
+        )
+    };
+    if result.0 < 0 {
+        return md::DepthUavSupport::default();
+    }
+    md::DepthUavSupport {
+        supported: data.supported != 0,
+        d32s8_interleaved: data.d32s8_interleaved != 0,
+    }
+}
 
 unsafe fn device_vtable(inner: *mut c_void) -> &'static ID3D12Device_Vtbl {
     unsafe { &**(inner as *const *const ID3D12Device_Vtbl) }

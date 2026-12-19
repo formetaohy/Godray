@@ -1,6 +1,9 @@
 use lampas_core::binary::{Reader, Writer};
+use lampas_image::PixelFormat;
 
 use crate::error::{Error, Result};
+
+pub const BIND_DEPTH_STENCIL: u32 = 0x40;
 
 pub const TEXTURE_LAYOUT_UNDEFINED: u32 = 0;
 pub const TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
@@ -186,6 +189,16 @@ impl ResourceKind {
             Self::Texture2D(_) => "texture2d",
             Self::Texture3D(_) => "texture3d",
         }
+    }
+
+    pub fn pixel_format(&self) -> Option<PixelFormat> {
+        let (format, bind_flags) = match self {
+            Self::Buffer(_) => return None,
+            Self::Texture1D(texture) => (texture.format, texture.bind_flags),
+            Self::Texture2D(texture) => (texture.format, texture.bind_flags),
+            Self::Texture3D(texture) => (texture.format, texture.bind_flags),
+        };
+        PixelFormat::from_dxgi_resource_code(format, bind_flags & BIND_DEPTH_STENCIL != 0)
     }
 
     fn encode(&self, writer: &mut Writer) {

@@ -39,16 +39,8 @@ fn stage_index(stage: md::ShaderStage) -> usize {
 
 fn apply_command(capture: &Capture, state: &mut ConstantState, command: &md::Command, depth: u32) {
     match command {
-        md::Command::SetShader {
-            stage,
-            shader,
-            class_instances,
-        } => {
-            state.shaders[stage_index(*stage)] = if class_instances.is_empty() {
-                *shader
-            } else {
-                class_instances.iter().flatten().next().copied().or(*shader)
-            };
+        md::Command::SetShader { stage, shader, .. } => {
+            state.shaders[stage_index(*stage)] = *shader;
         }
         md::Command::SetConstantBuffers {
             stage,

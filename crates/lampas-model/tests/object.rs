@@ -989,6 +989,48 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
     };
     assert_eq!(decoded.subpasses[0].flags, 0x0c);
 
+    let samples = lampas_model::vulkan::MultisampledRenderToSingleSampled {
+        enabled: true,
+        rasterization_samples: 4,
+    };
+    let pass = lampas_model::vulkan::RenderPass {
+        flags: 0,
+        attachments: Vec::new(),
+        subpasses: vec![RenderPassSubpass {
+            multisampled_render_to_single_sampled: Some(samples),
+            ..Default::default()
+        }],
+        dependencies: Vec::new(),
+        correlation_masks: Vec::new(),
+        density_map: None,
+        tile_shading: None,
+    };
+    let Object::RenderPass(decoded) = round_trip_object(Object::RenderPass(pass)) else {
+        panic!("expected render pass object");
+    };
+    assert_eq!(
+        decoded.subpasses[0].multisampled_render_to_single_sampled,
+        Some(samples)
+    );
+
+    let swapchain = lampas_model::vulkan::Swapchain {
+        format: 44,
+        extent: [64, 32],
+        image_count: 2,
+        present_mode: 2,
+        present_timing: false,
+        flags: 0x100,
+    };
+    let Object::Swapchain(decoded) = round_trip_object(Object::Swapchain(swapchain)) else {
+        panic!("expected swapchain object");
+    };
+    assert_eq!(decoded.flags, 0x100);
+    assert_eq!(
+        lampas_model::vulkan::swapchain_image_flags(0x1 | 0x2 | 0x4 | 0x100),
+        0x1 | 0x800 | 0x8 | 0x40000
+    );
+    assert_eq!(lampas_model::vulkan::swapchain_image_flags(0x8 | 0x200), 0);
+
     let shader = ShaderObject {
         flags: 0,
         stage: 0x10,

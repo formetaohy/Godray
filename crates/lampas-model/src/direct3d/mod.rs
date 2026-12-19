@@ -65,9 +65,10 @@ pub use raytracing::{
     RtAsOperationPrebuildInfo, RtAsPartitionedTlasOperationData, TrianglesGeometry,
 };
 pub use resource::{
-    HeapDesc, HeapType, ProtectedSessionDesc, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, ResourceClear, ResourceDesc, ResourceKind,
-    ResourcePlacement, TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+    DepthUavSupport, HeapDesc, HeapType, ProtectedSessionDesc, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    ResourceClear, ResourceDesc, ResourceKind, ResourcePlacement,
+    TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     TEXTURE_LAYOUT_GUID, TextureDesc, TextureDimension,
 };
 pub use state_object::{
@@ -333,6 +334,7 @@ pub enum Record {
     },
     ApplicationIdentity(ApplicationIdentity),
     Runtime(RuntimeInfo),
+    DepthUavSupport(DepthUavSupport),
     StateObjectDatabase {
         id: ObjectId,
         path: String,
@@ -407,6 +409,7 @@ impl Record {
             Self::PsdbBinding { .. } => ids::D3D_PSDB_BINDING,
             Self::ApplicationIdentity(_) => ids::D3D_APPLICATION_IDENTITY,
             Self::Runtime(_) => ids::D3D_RUNTIME,
+            Self::DepthUavSupport(_) => ids::D3D_DEPTH_UAV,
             Self::StateObjectDatabase { .. } => ids::D3D_STATE_OBJECT_DATABASE,
             Self::StateObjectDatabaseOperation { .. } => ids::D3D_STATE_OBJECT_DATABASE_OPERATION,
             Self::StateObjectDatabaseCapture(_) => ids::D3D_STATE_OBJECT_DATABASE_CAPTURE,
@@ -616,6 +619,7 @@ impl Record {
             }
             Self::ApplicationIdentity(identity) => identity.encode(&mut writer)?,
             Self::Runtime(runtime) => runtime.encode(&mut writer)?,
+            Self::DepthUavSupport(support) => support.encode(&mut writer),
             Self::StateObjectDatabase { id, path, desc } => {
                 writer.u32(id.raw());
                 writer.string(path)?;
@@ -857,6 +861,8 @@ impl Record {
             Self::ApplicationIdentity(ApplicationIdentity::decode(&mut reader)?)
         } else if id == ids::D3D_RUNTIME {
             Self::Runtime(RuntimeInfo::decode(&mut reader)?)
+        } else if id == ids::D3D_DEPTH_UAV {
+            Self::DepthUavSupport(DepthUavSupport::decode(&mut reader)?)
         } else if id == ids::D3D_STATE_OBJECT_DATABASE {
             Self::StateObjectDatabase {
                 id: ObjectId::from_raw(reader.u32()?),

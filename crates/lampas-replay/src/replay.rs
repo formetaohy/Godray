@@ -6902,6 +6902,7 @@ impl Replayer {
             shading_rate,
             density_map,
             tile_shading,
+            multisampled_render_to_single_sampled,
         } = command
         else {
             unreachable!("dynamic rendering begin requires a begin rendering command");
@@ -7006,6 +7007,15 @@ impl Replayer {
                     height: tile.apron[1],
                 },
             });
+        let mut msaa_info = multisampled_render_to_single_sampled.map(|info| {
+            crate::address::MultisampledRenderToSingleSampledInfoExt {
+                s_type:
+                    crate::address::STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT,
+                p_next: std::ptr::null(),
+                enable: u32::from(info.enabled),
+                rasterization_samples: info.rasterization_samples as i32,
+            }
+        });
         let mut info = vk::RenderingInfo::default()
             .flags(vk::RenderingFlags::from_raw(*flags))
             .render_area(rect(area))
@@ -7029,6 +7039,11 @@ impl Replayer {
             info.p_next =
                 (tile as *const crate::address::RenderPassTileShadingCreateInfoQcom).cast();
         }
+        if let Some(msaa) = msaa_info.as_mut() {
+            msaa.p_next = info.p_next;
+            info.p_next =
+                (msaa as *const crate::address::MultisampledRenderToSingleSampledInfoExt).cast();
+        }
         unsafe { self.realm().device.cmd_begin_rendering(buffer, &info) };
         self.in_rendering = true;
         passes.push(self.dynamic_pass_state(*flags, *view_mask, command));
@@ -7041,6 +7056,7 @@ impl Replayer {
             colors,
             depth,
             stencil,
+            multisampled_render_to_single_sampled,
             ..
         } = command
         else {
@@ -7057,6 +7073,12 @@ impl Replayer {
                     .unwrap_or(vk::Format::UNDEFINED),
             );
             samples = samples.max(self.attachment_samples(attachment));
+        }
+        if let Some(info) = multisampled_render_to_single_sampled
+            && info.enabled
+            && info.rasterization_samples != 0
+        {
+            samples = vk::SampleCountFlags::from_raw(info.rasterization_samples);
         }
         let depth_format = depth
             .as_ref()

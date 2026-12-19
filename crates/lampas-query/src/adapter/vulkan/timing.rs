@@ -468,6 +468,7 @@ mod tests {
                 image_count: 2,
                 present_mode: 2,
                 present_timing: true,
+                flags: 0x200,
             }),
         );
         capture.frame_ops.push(FrameOp::Present(Present {

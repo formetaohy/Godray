@@ -1329,15 +1329,13 @@ fn default_aspect(format: PixelFormat) -> ImageAspect {
 type SelectedTexture<'a> = (&'a [u8], PixelFormat, ImageAspect, [u32; 3], u32);
 
 fn resource_format(kind: &md::ResourceKind) -> Result<PixelFormat, Error> {
-    let code = match kind {
-        md::ResourceKind::Buffer(_) => {
-            return Err(d3d_error("resource is a buffer and has no pixel format"));
-        }
-        md::ResourceKind::Texture1D(texture) => texture.format,
-        md::ResourceKind::Texture2D(texture) => texture.format,
-        md::ResourceKind::Texture3D(texture) => texture.format,
-    };
-    PixelFormat::from_dxgi_code(code).ok_or_else(|| {
+    kind.pixel_format().ok_or_else(|| {
+        let code = match kind {
+            md::ResourceKind::Buffer(_) => 0,
+            md::ResourceKind::Texture1D(texture) => texture.format,
+            md::ResourceKind::Texture2D(texture) => texture.format,
+            md::ResourceKind::Texture3D(texture) => texture.format,
+        };
         d3d_error(format!(
             "Direct3D 11 texture format 0x{code:x} has no pixel decoder"
         ))

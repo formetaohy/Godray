@@ -2717,6 +2717,27 @@ pub struct RenderPassSubpass {
     pub resolves: Vec<AttachmentReference>,
     pub preserve: Vec<u32>,
     pub shading_rate: Option<ShadingRateReference>,
+    pub multisampled_render_to_single_sampled: Option<MultisampledRenderToSingleSampled>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MultisampledRenderToSingleSampled {
+    pub enabled: bool,
+    pub rasterization_samples: u32,
+}
+
+impl MultisampledRenderToSingleSampled {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.bool(self.enabled);
+        writer.u32(self.rasterization_samples);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            enabled: reader.bool()?,
+            rasterization_samples: reader.u32()?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2792,6 +2813,13 @@ impl RenderPass {
                 }
                 None => writer.bool(false),
             }
+            match subpass.multisampled_render_to_single_sampled {
+                Some(samples) => {
+                    writer.bool(true);
+                    samples.encode(writer);
+                }
+                None => writer.bool(false),
+            }
             Ok(())
         })?;
         put_vec(writer, &self.dependencies, |writer, dependency| {
@@ -2855,6 +2883,11 @@ impl RenderPass {
                             reference: get_reference(reader)?,
                             texel_size: [reader.u32()?, reader.u32()?],
                         })
+                    } else {
+                        None
+                    },
+                    multisampled_render_to_single_sampled: if reader.bool()? {
+                        Some(MultisampledRenderToSingleSampled::decode(reader)?)
                     } else {
                         None
                     },
@@ -4722,6 +4755,32 @@ impl OpticalFlowSession {
     }
 }
 
+pub const SWAPCHAIN_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT_KHR: u32 = 0x0000_0001;
+pub const SWAPCHAIN_CREATE_PROTECTED_BIT_KHR: u32 = 0x0000_0002;
+pub const SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR: u32 = 0x0000_0004;
+pub const SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT: u32 = 0x0000_0100;
+pub const IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT: u32 = 0x0000_0001;
+pub const IMAGE_CREATE_MUTABLE_FORMAT_BIT: u32 = 0x0000_0008;
+pub const IMAGE_CREATE_PROTECTED_BIT: u32 = 0x0000_0800;
+pub const IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT: u32 = 0x0004_0000;
+
+pub fn swapchain_image_flags(flags: u32) -> u32 {
+    let mut image = 0u32;
+    if flags & SWAPCHAIN_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT_KHR != 0 {
+        image |= IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+    }
+    if flags & SWAPCHAIN_CREATE_PROTECTED_BIT_KHR != 0 {
+        image |= IMAGE_CREATE_PROTECTED_BIT;
+    }
+    if flags & SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR != 0 {
+        image |= IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
+    if flags & SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT != 0 {
+        image |= IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+    }
+    image
+}
+
 #[derive(Clone, Debug)]
 pub struct Swapchain {
     pub format: u32,
@@ -4729,6 +4788,7 @@ pub struct Swapchain {
     pub image_count: u32,
     pub present_mode: u32,
     pub present_timing: bool,
+    pub flags: u32,
 }
 
 impl Swapchain {
@@ -4739,6 +4799,7 @@ impl Swapchain {
         writer.u32(self.image_count);
         writer.u32(self.present_mode);
         writer.bool(self.present_timing);
+        writer.u32(self.flags);
         Ok(())
     }
 
@@ -4749,6 +4810,7 @@ impl Swapchain {
             image_count: reader.u32()?,
             present_mode: reader.u32()?,
             present_timing: reader.bool()?,
+            flags: reader.u32()?,
         })
     }
 }

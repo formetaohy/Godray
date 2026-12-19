@@ -145,6 +145,7 @@ pub mod ids {
     pub const D3D_VIDEO: ChunkId = chunk_id(b"D3VD");
     pub const D3D_FAULT: ChunkId = chunk_id(b"D3FT");
     pub const D3D_RUNTIME: ChunkId = chunk_id(b"D3RT");
+    pub const D3D_DEPTH_UAV: ChunkId = chunk_id(b"D3DU");
     pub const D3D11_CAPTURE_INFO: ChunkId = chunk_id(b"D1CI");
     pub const D3D11_DEVICE: ChunkId = chunk_id(b"D1DV");
     pub const D3D11_RESOURCE: ChunkId = chunk_id(b"D1DR");
@@ -210,7 +211,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 167] = [
+    pub const KNOWN: [ChunkId; 168] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -314,6 +315,7 @@ pub mod ids {
         D3D_VIDEO,
         D3D_FAULT,
         D3D_RUNTIME,
+        D3D_DEPTH_UAV,
         D3D11_CAPTURE_INFO,
         D3D11_DEVICE,
         D3D11_RESOURCE,

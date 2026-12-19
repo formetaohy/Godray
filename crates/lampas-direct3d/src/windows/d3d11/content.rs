@@ -1049,9 +1049,11 @@ pub(super) fn box_for_subresource(
     }
 }
 
-pub(super) fn format_row_bytes(format: u32, width: u32) -> Result<u32, String> {
-    let pixel = PixelFormat::from_dxgi_code(format)
-        .ok_or_else(|| format!("Direct3D 11 texture format 0x{format:x} has no pixel layout"))?;
+pub(super) fn format_row_bytes(kind: &md::ResourceKind, width: u32) -> Result<u32, String> {
+    let pixel = kind.pixel_format().ok_or_else(|| {
+        let format = format_of(kind).unwrap_or(0);
+        format!("Direct3D 11 texture format 0x{format:x} has no pixel layout")
+    })?;
     let block = pixel.block();
     width
         .div_ceil(block.width)
@@ -1059,9 +1061,11 @@ pub(super) fn format_row_bytes(format: u32, width: u32) -> Result<u32, String> {
         .ok_or_else(|| "Direct3D 11 row size overflow".to_owned())
 }
 
-pub(super) fn format_rows(format: u32, height: u32) -> Result<u32, String> {
-    let pixel = PixelFormat::from_dxgi_code(format)
-        .ok_or_else(|| format!("Direct3D 11 texture format 0x{format:x} has no pixel layout"))?;
+pub(super) fn format_rows(kind: &md::ResourceKind, height: u32) -> Result<u32, String> {
+    let pixel = kind.pixel_format().ok_or_else(|| {
+        let format = format_of(kind).unwrap_or(0);
+        format!("Direct3D 11 texture format 0x{format:x} has no pixel layout")
+    })?;
     let block = pixel.block();
     Ok(height.div_ceil(block.height))
 }
@@ -1122,10 +1126,9 @@ pub(super) unsafe fn apply_update(
             Ok(())
         }
         kind => {
-            let format = format_of(kind).expect("texture kind");
             let (rect, extent, _) = box_for_subresource(desc, subresource, destination_box)?;
-            let row_bytes = format_row_bytes(format, extent[0])?;
-            let rows = format_rows(format, extent[1])?;
+            let row_bytes = format_row_bytes(kind, extent[0])?;
+            let rows = format_rows(kind, extent[1])?;
             let expected = row_bytes as usize * rows as usize * extent[2] as usize;
             if data.len() != expected {
                 return Err(format!(

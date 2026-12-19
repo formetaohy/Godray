@@ -2328,6 +2328,7 @@ fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
                 shading_rate: None,
                 density_map: None,
                 tile_shading: None,
+                multisampled_render_to_single_sampled: None,
             },
             Command::Draw {
                 vertex_count: 3,

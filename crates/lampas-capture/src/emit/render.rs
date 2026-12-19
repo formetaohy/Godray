@@ -179,6 +179,7 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
         })
     });
     let tile_shading = crate::translate::tile_shading(info.p_next);
+    let multisampled = crate::translate::multisampled_render_to_single_sampled(info.p_next);
     let flags = info.flags.as_raw();
     let layer_count = info.layer_count;
     let view_mask = info.view_mask;
@@ -248,6 +249,13 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
             state.use_resource(image);
         }
         put_optional_tile_shading(writer, &tile_shading);
+        match multisampled {
+            Some(samples) => {
+                writer.bool(true);
+                samples.encode(writer);
+            }
+            None => writer.bool(false),
+        }
         state.colors = ColorState::Views(color_views);
     });
 }

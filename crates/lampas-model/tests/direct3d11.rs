@@ -1378,3 +1378,39 @@ fn direct3d11_fault_record_round_trips_removed_reason() {
     assert_eq!(decoded, md::Record::Fault(report));
     round_trip(md::Record::Fault(Default::default()));
 }
+
+#[test]
+fn direct3d11_typeless_depth_resources_decode_as_depth_formats() {
+    let texture = |format, bind_flags| {
+        md::ResourceKind::Texture2D(md::Texture2DDesc {
+            width: 8,
+            height: 8,
+            mip_levels: 1,
+            array_size: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 0,
+            bind_flags,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            layout: md::TEXTURE_LAYOUT_UNDEFINED,
+        })
+    };
+    assert_eq!(
+        texture(39, md::BIND_DEPTH_STENCIL).pixel_format(),
+        Some(lampas_image::PixelFormat::D32Sfloat)
+    );
+    assert_eq!(
+        texture(39, 0).pixel_format(),
+        Some(lampas_image::PixelFormat::R32Sfloat)
+    );
+    assert_eq!(
+        texture(53, md::BIND_DEPTH_STENCIL).pixel_format(),
+        Some(lampas_image::PixelFormat::D16Unorm)
+    );
+    assert_eq!(
+        texture(53, 0).pixel_format(),
+        Some(lampas_image::PixelFormat::R16Sfloat)
+    );
+}

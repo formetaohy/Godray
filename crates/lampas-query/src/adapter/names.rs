@@ -125,6 +125,11 @@ pub(crate) fn d3d_range_type(value: u32) -> String {
 }
 
 pub(crate) fn dxgi_format(value: u32) -> String {
+    match value {
+        21 => return "R32_FLOAT_X8X24_TYPELESS".to_owned(),
+        22 => return "X32_TYPELESS_G8X24_UINT".to_owned(),
+        _ => {}
+    }
     lampas_image::PixelFormat::from_dxgi_code(value).map_or_else(
         || format!("{value:#x}"),
         |format| format.bare_name().to_owned(),

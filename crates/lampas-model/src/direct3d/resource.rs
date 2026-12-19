@@ -405,9 +405,53 @@ pub struct ResourceDesc {
 }
 
 pub const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
+pub const RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 pub const RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x100;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DepthUavSupport {
+    pub supported: bool,
+    pub d32s8_interleaved: bool,
+}
+
+impl DepthUavSupport {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.bool(self.supported);
+        writer.bool(self.d32s8_interleaved);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            supported: reader.bool()?,
+            d32s8_interleaved: reader.bool()?,
+        })
+    }
+}
+
 impl ResourceDesc {
+    pub fn allows_unordered_access(&self) -> bool {
+        self.flags & RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0
+    }
+
+    pub fn is_depth_stencil(&self) -> bool {
+        self.flags & RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+            && self.pixel_format().is_some_and(|format| format.is_depth())
+    }
+
+    pub fn supports_depth_uav(&self) -> bool {
+        let ResourceKind::Texture(texture) = &self.kind else {
+            return false;
+        };
+        self.allows_unordered_access()
+            && self.is_depth_stencil()
+            && texture.sample_count <= 1
+            && texture.dimension != TextureDimension::Texture3D
+            && matches!(
+                self.pixel_format(),
+                Some(PixelFormat::D16Unorm | PixelFormat::D32Sfloat | PixelFormat::D32SfloatS8Uint)
+            )
+    }
+
     pub fn pixel_format(&self) -> Option<PixelFormat> {
         match &self.kind {
             ResourceKind::Buffer { .. } => None,

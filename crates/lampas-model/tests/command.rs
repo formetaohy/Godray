@@ -1373,6 +1373,12 @@ fn begin_rendering_round_trips_tile_shading() {
     lampas_model::vulkan::command::put_optional_shading_rate(&mut writer, &None);
     lampas_model::vulkan::command::put_optional_rate(&mut writer, &None);
     lampas_model::vulkan::command::put_optional_tile_shading(&mut writer, &tile);
+    let multisampled = lampas_model::vulkan::MultisampledRenderToSingleSampled {
+        enabled: true,
+        rasterization_samples: 4,
+    };
+    writer.bool(true);
+    multisampled.encode(&mut writer);
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
     let command = Command::decode(&mut reader).unwrap();
@@ -1388,9 +1394,15 @@ fn begin_rendering_round_trips_tile_shading() {
                 flags: 3,
                 apron: [16, 8]
             }),
+            multisampled_render_to_single_sampled: Some(samples),
             ..
-        }
+        } if samples == multisampled
     ));
+    assert!(
+        command
+            .to_string()
+            .contains("msaaToSingle enabled=true samples=4")
+    );
 }
 
 #[test]

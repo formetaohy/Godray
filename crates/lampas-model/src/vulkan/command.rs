@@ -7,6 +7,7 @@ use crate::codec::{
     put_ints, put_option_u64, put_uints, put_vec,
 };
 use crate::error::{Error, Result};
+use crate::vulkan::MultisampledRenderToSingleSampled;
 use crate::vulkan::RenderPassTileShading;
 use crate::vulkan::acceleration::{ClusterBuild, PartitionedBuild};
 use crate::vulkan::gpa::{GpaSampleBeginInfo, sample_type_name};
@@ -654,6 +655,7 @@ pub enum Command {
         shading_rate: Option<ShadingRateAttachment>,
         density_map: Option<RateAttachment>,
         tile_shading: Option<RenderPassTileShading>,
+        multisampled_render_to_single_sampled: Option<MultisampledRenderToSingleSampled>,
     },
     EndRendering {
         fragment_density_offsets: Vec<Offset2D>,
@@ -2960,6 +2962,11 @@ impl Command {
                 shading_rate: get_optional_shading_rate(reader)?,
                 density_map: get_optional_rate(reader)?,
                 tile_shading: get_optional_tile_shading(reader)?,
+                multisampled_render_to_single_sampled: if reader.bool()? {
+                    Some(MultisampledRenderToSingleSampled::decode(reader)?)
+                } else {
+                    None
+                },
             },
             tag::END_RENDERING => Self::EndRendering {
                 fragment_density_offsets: get_fragment_density_offsets(reader)?,
@@ -3726,18 +3733,29 @@ impl std::fmt::Display for Command {
                 colors,
                 depth,
                 stencil,
+                multisampled_render_to_single_sampled,
                 ..
-            } => write!(
-                formatter,
-                "BeginRendering({}x{} at {},{}, {} color, depth {}, stencil {})",
-                area.extent[0],
-                area.extent[1],
-                area.offset[0],
-                area.offset[1],
-                colors.len(),
-                depth.is_some(),
-                stencil.is_some()
-            ),
+            } => {
+                write!(
+                    formatter,
+                    "BeginRendering({}x{} at {},{}, {} color, depth {}, stencil {})",
+                    area.extent[0],
+                    area.extent[1],
+                    area.offset[0],
+                    area.offset[1],
+                    colors.len(),
+                    depth.is_some(),
+                    stencil.is_some()
+                )?;
+                if let Some(samples) = multisampled_render_to_single_sampled {
+                    write!(
+                        formatter,
+                        " msaaToSingle enabled={} samples={}",
+                        samples.enabled, samples.rasterization_samples
+                    )?;
+                }
+                Ok(())
+            }
             Self::EndRendering {
                 fragment_density_offsets,
             } => {

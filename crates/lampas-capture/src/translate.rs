@@ -851,6 +851,7 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
                     subpass.preserve_attachment_count,
                 ),
                 shading_rate: None,
+                multisampled_render_to_single_sampled: None,
             })
             .collect()
     };
@@ -926,6 +927,9 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
                     subpass.preserve_attachment_count,
                 ),
                 shading_rate: shading_rate_reference(subpass.p_next),
+                multisampled_render_to_single_sampled: multisampled_render_to_single_sampled(
+                    subpass.p_next,
+                ),
             })
             .collect()
     };
@@ -1067,6 +1071,22 @@ pub(crate) fn rendering_input_attachment_index(
             .copied(),
         stencil_input_attachment_index: unsafe { info.p_stencil_input_attachment_index.as_ref() }
             .copied(),
+    })
+}
+
+pub(crate) fn multisampled_render_to_single_sampled(
+    p_next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::MultisampledRenderToSingleSampled> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<crate::address::MultisampledRenderToSingleSampledInfoExt>(
+            p_next,
+            crate::address::STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT,
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    Some(lampas_model::vulkan::MultisampledRenderToSingleSampled {
+        enabled: info.enable != 0,
+        rasterization_samples: info.rasterization_samples as u32,
     })
 }
 
@@ -3483,6 +3503,7 @@ pub fn swapchain(info: &vk::SwapchainCreateInfoKHR<'_>) -> Swapchain {
         present_timing: lampas_model::vulkan::present_timing::present_timing_swapchain_flag(
             info.flags.as_raw(),
         ),
+        flags: info.flags.as_raw(),
     }
 }
 
@@ -4043,5 +4064,54 @@ mod tests {
             ]
         );
         assert!(fragment_density_offsets(std::ptr::null()).is_empty());
+    }
+
+    #[test]
+    fn captures_multisampled_render_to_single_sampled_and_swapchain_flags() {
+        let info = crate::address::MultisampledRenderToSingleSampledInfoExt {
+            s_type: crate::address::STRUCTURE_TYPE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT,
+            p_next: std::ptr::null(),
+            enable: 1,
+            rasterization_samples: 4,
+        };
+        assert_eq!(
+            multisampled_render_to_single_sampled(
+                (&info as *const crate::address::MultisampledRenderToSingleSampledInfoExt).cast()
+            ),
+            Some(lampas_model::vulkan::MultisampledRenderToSingleSampled {
+                enabled: true,
+                rasterization_samples: 4,
+            })
+        );
+        let subpass = vk::SubpassDescription2 {
+            p_next: (&info as *const crate::address::MultisampledRenderToSingleSampledInfoExt)
+                .cast(),
+            ..Default::default()
+        };
+        let create = vk::RenderPassCreateInfo2 {
+            subpass_count: 1,
+            p_subpasses: &subpass,
+            ..Default::default()
+        };
+        let pass = render_pass2(&create);
+        assert_eq!(
+            pass.subpasses[0].multisampled_render_to_single_sampled,
+            Some(lampas_model::vulkan::MultisampledRenderToSingleSampled {
+                enabled: true,
+                rasterization_samples: 4,
+            })
+        );
+        assert!(pass.subpasses[0].shading_rate.is_none());
+        let swapchain_info = vk::SwapchainCreateInfoKHR {
+            flags: vk::SwapchainCreateFlagsKHR::from_raw(0x100),
+            ..Default::default()
+        };
+        let parsed = swapchain(&swapchain_info);
+        assert_eq!(parsed.flags, 0x100);
+        assert!(!parsed.present_timing);
+        assert_eq!(
+            lampas_model::vulkan::swapchain_image_flags(parsed.flags),
+            0x40000
+        );
     }
 }

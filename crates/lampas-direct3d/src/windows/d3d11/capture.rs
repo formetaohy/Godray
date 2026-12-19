@@ -9534,10 +9534,9 @@ unsafe fn canonical_update_data(
                 }
                 return Ok(data);
             }
-            let format = content::format_of(kind).expect("texture kind");
             let (_, extent, _) = content::box_for_subresource(desc, subresource, destination_box)?;
-            let row_bytes = content::format_row_bytes(format, extent[0])?;
-            let rows = content::format_rows(format, extent[1])?;
+            let row_bytes = content::format_row_bytes(kind, extent[0])?;
+            let rows = content::format_rows(kind, extent[1])?;
             let depth = extent[2];
             let row_pitch = if source_row_pitch == 0 {
                 row_bytes

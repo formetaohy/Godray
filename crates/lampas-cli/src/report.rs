@@ -1145,7 +1145,7 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             }
         }
         Object::Swapchain(swapchain) => format!(
-            "size={}x{} format={} images={} present={}{}",
+            "size={}x{} format={} images={} present={}{}{}",
             swapchain.extent[0],
             swapchain.extent[1],
             names::format(swapchain.format).unwrap_or("?"),
@@ -1155,6 +1155,11 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 " presentTiming"
             } else {
                 ""
+            },
+            if swapchain.flags != 0 {
+                format!(" flags={}", names::swapchain_create(swapchain.flags))
+            } else {
+                String::new()
             }
         ),
         Object::CommandBuffer(command_buffer) => format!("level={}", command_buffer.level),

@@ -3834,3 +3834,87 @@ fn dred_fault_record_round_trips_breadcrumbs_and_page_fault_allocations() {
     let decoded = md::Record::decode(lampas_format::ids::D3D_FAULT, &bytes).unwrap();
     assert_eq!(decoded, md::Record::Fault(report));
 }
+
+#[test]
+fn direct3d_depth_uav_capability_and_resource_rules_round_trip() {
+    let capabilities = md::DepthUavSupport {
+        supported: true,
+        d32s8_interleaved: true,
+    };
+    let record = md::Record::DepthUavSupport(capabilities);
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D_DEPTH_UAV);
+    let bytes = record.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(lampas_format::ids::D3D_DEPTH_UAV, &bytes).unwrap(),
+        record
+    );
+
+    let depth = |format, sample_count, dimension, flags| md::ResourceDesc {
+        name: String::new(),
+        heap: md::HeapType::Default,
+        heap_flags: 0,
+        alignment: 0,
+        flags,
+        initial_state: 0,
+        initial_layout: None,
+        castable_formats: Vec::new(),
+        clear: None,
+        kind: md::ResourceKind::Texture(md::TextureDesc {
+            dimension,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count,
+            sample_quality: 0,
+            layout: 0,
+            layout_guid: None,
+            sampler_feedback_mip_region: [0, 0, 0],
+        }),
+        placement: md::ResourcePlacement::Committed,
+    };
+    let both = md::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | md::RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(md::ResourceDesc::supports_depth_uav(&depth(
+        39,
+        1,
+        md::TextureDimension::Texture2D,
+        both
+    )));
+    assert!(md::ResourceDesc::supports_depth_uav(&depth(
+        53,
+        1,
+        md::TextureDimension::Texture1D,
+        both
+    )));
+    assert!(md::ResourceDesc::supports_depth_uav(&depth(
+        19,
+        1,
+        md::TextureDimension::Texture2D,
+        both
+    )));
+    assert!(!md::ResourceDesc::supports_depth_uav(&depth(
+        19,
+        1,
+        md::TextureDimension::Texture2D,
+        md::RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    )));
+    assert!(!md::ResourceDesc::supports_depth_uav(&depth(
+        19,
+        4,
+        md::TextureDimension::Texture2D,
+        both
+    )));
+    assert!(!md::ResourceDesc::supports_depth_uav(&depth(
+        19,
+        1,
+        md::TextureDimension::Texture3D,
+        both
+    )));
+    assert!(!md::ResourceDesc::supports_depth_uav(&depth(
+        45,
+        1,
+        md::TextureDimension::Texture2D,
+        both
+    )));
+}

@@ -395,6 +395,7 @@ pub struct Capture {
     pub environment: CaptureEnvironment,
     pub device: Option<md::DeviceInfo>,
     pub runtime: Option<md::RuntimeInfo>,
+    pub depth_uav: Option<md::DepthUavSupport>,
     pub application_identity: Option<md::ApplicationIdentity>,
     pub state_object_databases: BTreeMap<ObjectId, StateObjectDatabase>,
     pub state_object_database_capture: Option<md::StateObjectDatabaseCapture>,
@@ -452,6 +453,7 @@ impl Capture {
             environment: CaptureEnvironment::current(),
             device: None,
             runtime: None,
+            depth_uav: None,
             application_identity: None,
             state_object_databases: BTreeMap::new(),
             state_object_database_capture: None,
@@ -510,6 +512,7 @@ impl Capture {
                 md::Record::CaptureEnvironment(info) => environment = Some(info),
                 md::Record::Device(info) => capture.device = Some(info),
                 md::Record::Runtime(runtime) => capture.runtime = Some(runtime),
+                md::Record::DepthUavSupport(support) => capture.depth_uav = Some(support),
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
                 }
@@ -891,6 +894,10 @@ impl Capture {
                     heap: reference.heap.raw(),
                 });
             }
+        }
+        for descriptor in capture.descriptors.values() {
+            capture.require_descriptor_content(descriptor)?;
+            capture.validate_depth_uav_descriptor(descriptor)?;
         }
         for resource in capture.resources.values() {
             if let md::ResourcePlacement::Placed { heap, .. } = resource.resource.placement {
@@ -2633,6 +2640,89 @@ impl Capture {
         Ok(())
     }
 
+    fn validate_depth_uav_descriptor(&self, descriptor: &md::Descriptor) -> Result<(), Error> {
+        let md::Descriptor::UnorderedAccessView {
+            resource: Some(resource),
+            desc: Some(desc),
+            ..
+        } = descriptor
+        else {
+            return Ok(());
+        };
+        let Some(entry) = self.resources.get(resource) else {
+            return Ok(());
+        };
+        if !entry.resource.is_depth_stencil() {
+            return Ok(());
+        }
+        if !entry.resource.supports_depth_uav() {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor creates a UAV of depth-stencil resource {} that lacks the required flags or supported format",
+                resource.raw()
+            )));
+        }
+        let Some(capabilities) = self.depth_uav else {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor creates a UAV of depth-stencil resource {}, but the capture does not record depth UAV support",
+                resource.raw()
+            )));
+        };
+        if !capabilities.supported {
+            return Err(Error::Windows(format!(
+                "direct3d descriptor creates a UAV of depth-stencil resource {}, but the captured device does not support depth UAVs",
+                resource.raw()
+            )));
+        }
+        let plane = match &desc.dimension {
+            md::UavDimension::Texture1D { .. } | md::UavDimension::Texture1DArray { .. } => 0,
+            md::UavDimension::Texture2D { plane_slice, .. }
+            | md::UavDimension::Texture2DArray { plane_slice, .. } => *plane_slice,
+            _ => {
+                return Err(Error::Windows(format!(
+                    "direct3d descriptor creates an unsupported UAV dimension for depth-stencil resource {}",
+                    resource.raw()
+                )));
+            }
+        };
+        if matches!(
+            entry.resource.pixel_format(),
+            Some(lampas_image::PixelFormat::D32SfloatS8Uint)
+        ) {
+            if capabilities.d32s8_interleaved {
+                if plane != 0 || desc.format != 17 {
+                    return Err(Error::Windows(format!(
+                        "direct3d interleaved D32S8 depth-stencil resource {} requires an R32G32_UINT UAV on plane 0",
+                        resource.raw()
+                    )));
+                }
+            } else {
+                let expected = match plane {
+                    0 => 21,
+                    1 => 22,
+                    _ => {
+                        return Err(Error::Windows(format!(
+                            "direct3d depth-stencil resource {} has only two planes, not plane {plane}",
+                            resource.raw()
+                        )));
+                    }
+                };
+                if desc.format != expected {
+                    return Err(Error::Windows(format!(
+                        "direct3d separate D32S8 depth-stencil resource {} plane {plane} requires UAV format {expected:#x}, not {:#x}",
+                        resource.raw(),
+                        desc.format
+                    )));
+                }
+            }
+        } else if plane != 0 {
+            return Err(Error::Windows(format!(
+                "direct3d depth-stencil resource {} has one UAV plane, not plane {plane}",
+                resource.raw()
+            )));
+        }
+        Ok(())
+    }
+
     fn require_descriptor_content(&self, descriptor: &md::Descriptor) -> Result<(), Error> {
         match descriptor {
             md::Descriptor::ConstantBufferView { buffer, .. } => {
@@ -3082,6 +3172,22 @@ pub fn summary(capture: &Capture) -> String {
     if let Some(runtime) = &capture.runtime {
         let _ = writeln!(out, "runtimeSdkVersion {}\n", runtime.sdk_version);
     }
+    if let Some(depth) = capture.depth_uav {
+        let _ = writeln!(
+            out,
+            "depthUav {} d32s8Layout {}\n",
+            if depth.supported {
+                "supported"
+            } else {
+                "unsupported"
+            },
+            if depth.d32s8_interleaved {
+                "interleaved"
+            } else {
+                "separate"
+            }
+        );
+    }
     let database_operations: usize = capture
         .state_object_databases
         .values()
@@ -3164,6 +3270,22 @@ pub fn validate_text(capture: &Capture) -> String {
     );
     if let Some(runtime) = &capture.runtime {
         let _ = writeln!(out, "runtimeSdkVersion {}\n", runtime.sdk_version);
+    }
+    if let Some(depth) = capture.depth_uav {
+        let _ = writeln!(
+            out,
+            "depthUav {} d32s8Layout {}\n",
+            if depth.supported {
+                "supported"
+            } else {
+                "unsupported"
+            },
+            if depth.d32s8_interleaved {
+                "interleaved"
+            } else {
+                "separate"
+            }
+        );
     }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "rootSignatures {}\n", capture.root_signatures.len());
