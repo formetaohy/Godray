@@ -271,7 +271,7 @@ fn direct3d11_capture_file_reuses_start_content_and_reports_stats() {
         "{text}"
     );
     assert!(
-        text.contains("contentDedup blocks=1 rawBytes=160 storedBytes=160 savedBytes=0"),
+        text.contains("contentDedup blocks=1 references=1 reusedBlocks=0 rawBytes=160 storedBytes=160 savedBytes=0"),
         "{text}"
     );
     let validated = d3d11::validate_text(&capture);
@@ -282,7 +282,7 @@ fn direct3d11_capture_file_reuses_start_content_and_reports_stats() {
         "{validated}"
     );
     assert!(
-        validated.contains("contentDedup blocks=1 rawBytes=160 storedBytes=160 savedBytes=0"),
+        validated.contains("contentDedup blocks=1 references=1 reusedBlocks=0 rawBytes=160 storedBytes=160 savedBytes=0"),
         "{validated}"
     );
     let mut invalid = records;

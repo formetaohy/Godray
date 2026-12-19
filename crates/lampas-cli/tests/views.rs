@@ -262,10 +262,54 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert!(
         validate_text
             .text
-            .contains("contentDedup blocks=1 rawBytes=64 storedBytes=64 savedBytes=0"),
+            .contains("contentDedup blocks=1 references=1 reusedBlocks=0 rawBytes=64 storedBytes=64 savedBytes=0"),
         "{}",
         validate_text.text
     );
+
+    let resources = run_command(format!("resources {path} --json"));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    let parsed: serde_json::Value = serde_json::from_str(&resources.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["resources"][0]["id"], 1);
+    assert_eq!(parsed["resources"][0]["kind"], "buffer");
+    assert!(parsed["resources"][0]["pixel"].is_null());
+
+    let used = run_command(format!("resources {path} --kind buffer --json"));
+    let parsed: serde_json::Value = serde_json::from_str(&used.text).unwrap();
+    assert_eq!(parsed["resources"].as_array().unwrap().len(), 1);
+    let texture = run_command(format!("resources {path} --kind texture --json"));
+    let parsed: serde_json::Value = serde_json::from_str(&texture.text).unwrap();
+    assert_eq!(parsed["resources"].as_array().unwrap().len(), 0);
+
+    let usage = run_command(format!("usage {path} 1 --json"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    let parsed: serde_json::Value = serde_json::from_str(&usage.text).unwrap();
+    assert_eq!(parsed["resource"]["id"], 1);
+    assert_eq!(parsed["resource"]["kind"], "buffer");
+    let rows = parsed["rows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["event"].as_u64().is_some()));
+    assert!(rows.iter().any(|row| row["access"] == "write"));
+    assert!(rows[0]["command"].as_str().is_some());
+
+    let draw = run_command(format!("draw {path} 2 --json"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    let parsed: serde_json::Value = serde_json::from_str(&draw.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 2);
+    assert!(parsed["command"].as_str().unwrap().contains("draw"));
+    assert_eq!(parsed["render_targets"][0]["resource"], 1);
+    assert!(parsed["depth"].is_null());
+    assert_eq!(parsed["resources"][0], 1);
+
+    let timing = run_command(format!("timing {path} --json"));
+    assert_eq!(timing.code, 0, "{}", timing.text);
+    let parsed: serde_json::Value = serde_json::from_str(&timing.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["timestamp_frequency"], 0);
+    assert_eq!(parsed["total_nanoseconds"], 0.0);
+    assert!(parsed["spans"].as_array().unwrap().is_empty());
 }
 
 #[test]

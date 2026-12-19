@@ -673,6 +673,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -709,9 +710,13 @@ pub(crate) fn dispatch(
                             messages: validation.messages.join("\n"),
                         });
                     }
-                    Ok(Some(lampas_query::adapter::direct3d::instrumentation_text(
-                        index, &report,
-                    )))
+                    Ok(Some(if *json {
+                        crate::views::json(&lampas_query::adapter::direct3d::instrumentation_view(
+                            index, &report,
+                        ))?
+                    } else {
+                        lampas_query::adapter::direct3d::instrumentation_text(index, &report)
+                    }))
                 }
                 (Some(event), Some(stage)) => {
                     let trace_stage = direct3d_trace_stage(*stage)?;
@@ -721,6 +726,11 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
+                    if *json && values_requested {
+                        return Err(Error::JsonUnsupported {
+                            command: "instrumentation value trace",
+                        });
+                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -750,6 +760,12 @@ pub(crate) fn dispatch(
                         export.as_deref(),
                         *validate,
                     )?;
+                    if *json {
+                        let view = lampas_query::adapter::direct3d::shader_instrumentation_view(
+                            index, *event, &report,
+                        );
+                        return Ok(Some(crate::views::json(&view)?));
+                    }
                     let mut text = lampas_query::adapter::direct3d::shader_instrumentation_text(
                         index, *event, &report,
                     );
@@ -998,6 +1014,7 @@ pub(crate) fn dispatch(
             layer,
             events,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -1005,18 +1022,34 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d::history_text(
-                &data,
-                index,
-                *x,
-                *y,
-                *resource,
-                (*aspect).into(),
-                *mip,
-                *layer,
-                *events,
-                *validate,
-            )?))
+            let output = if *json {
+                lampas_query::adapter::direct3d::history_json(
+                    &data,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            } else {
+                lampas_query::adapter::direct3d::history_text(
+                    &data,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            };
+            Ok(Some(output))
         }
         Command::Messages {
             capture,
@@ -1119,6 +1152,7 @@ pub(crate) fn dispatch(
             event,
             stage,
             debug,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -1126,13 +1160,18 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d::constants_text(
+            let report = lampas_query::adapter::direct3d::constants_report(
                 &data,
                 index,
                 *event,
                 stage.map(crate::search::trace_stage),
                 &debug.pdb_dir,
-            )?))
+            )?;
+            Ok(Some(if *json {
+                crate::views::json(&report)?
+            } else {
+                lampas_query::constants::constants_text(&report)
+            }))
         }
         Command::Minimize { .. } | Command::Diff { .. } => Ok(None),
         Command::Launch { .. }

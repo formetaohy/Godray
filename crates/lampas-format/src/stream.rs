@@ -23,6 +23,9 @@ pub struct StreamStats {
     pub dedup_blocks: u64,
     pub dedup_raw_bytes: u64,
     pub dedup_stored_bytes: u64,
+    pub dedup_references: u64,
+    pub dedup_reused_blocks: u64,
+    pub dedup_reused_bytes: u64,
 }
 
 impl StreamStats {
@@ -48,7 +51,18 @@ impl StreamStats {
         self.dedup_stored_bytes = self.dedup_stored_bytes.saturating_add(stored);
     }
 
+    pub fn account_dedup_reference(&mut self, bytes: u64, reused: bool) {
+        self.dedup_references = self.dedup_references.saturating_add(1);
+        if reused {
+            self.dedup_reused_blocks = self.dedup_reused_blocks.saturating_add(1);
+            self.dedup_reused_bytes = self.dedup_reused_bytes.saturating_add(bytes);
+        }
+    }
+
     pub fn dedup_saved_bytes(&self, content_bytes: u64) -> u64 {
+        if self.dedup_references > 0 {
+            return self.dedup_reused_bytes;
+        }
         if self.dedup_blocks == 0 {
             return 0;
         }
@@ -57,8 +71,10 @@ impl StreamStats {
 
     pub fn dedup_summary(&self, content_bytes: u64) -> String {
         format!(
-            "blocks={} rawBytes={} storedBytes={} savedBytes={}",
+            "blocks={} references={} reusedBlocks={} rawBytes={} storedBytes={} savedBytes={}",
             self.dedup_blocks,
+            self.dedup_references,
+            self.dedup_reused_blocks,
             self.dedup_raw_bytes,
             self.dedup_stored_bytes,
             self.dedup_saved_bytes(content_bytes)
@@ -81,6 +97,13 @@ impl StreamStats {
         self.dedup_stored_bytes = self
             .dedup_stored_bytes
             .saturating_add(other.dedup_stored_bytes);
+        self.dedup_references = self.dedup_references.saturating_add(other.dedup_references);
+        self.dedup_reused_blocks = self
+            .dedup_reused_blocks
+            .saturating_add(other.dedup_reused_blocks);
+        self.dedup_reused_bytes = self
+            .dedup_reused_bytes
+            .saturating_add(other.dedup_reused_bytes);
     }
 }
 

@@ -1557,6 +1557,9 @@ pub struct Validation {
     pub dedup_blocks: u64,
     pub dedup_raw_bytes: u64,
     pub dedup_stored_bytes: u64,
+    pub dedup_references: u64,
+    pub dedup_reused_blocks: u64,
+    pub dedup_reused_bytes: u64,
     pub events: usize,
     pub submissions: usize,
     pub presents: usize,
@@ -1585,6 +1588,9 @@ impl Validation {
             dedup_blocks: stats.stream.dedup_blocks,
             dedup_raw_bytes: stats.stream.dedup_raw_bytes,
             dedup_stored_bytes: stats.stream.dedup_stored_bytes,
+            dedup_references: stats.stream.dedup_references,
+            dedup_reused_blocks: stats.stream.dedup_reused_blocks,
+            dedup_reused_bytes: stats.stream.dedup_reused_bytes,
             events: frame.events.len(),
             submissions: capture
                 .frame_ops
@@ -1632,11 +1638,15 @@ pub fn validate(validation: &Validation, path: &Path) -> String {
         validation.content_capture.summary()
     ));
     out.push_str(&format!(
-        "contentDedup blocks={} rawBytes={} storedBytes={} savedBytes={}\n",
+        "contentDedup blocks={} references={} reusedBlocks={} rawBytes={} storedBytes={} savedBytes={}\n",
         validation.dedup_blocks,
+        validation.dedup_references,
+        validation.dedup_reused_blocks,
         validation.dedup_raw_bytes,
         validation.dedup_stored_bytes,
-        if validation.dedup_blocks == 0 {
+        if validation.dedup_references > 0 {
+            validation.dedup_reused_bytes
+        } else if validation.dedup_blocks == 0 {
             0
         } else {
             validation

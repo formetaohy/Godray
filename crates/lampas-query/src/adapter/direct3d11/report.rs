@@ -44,6 +44,24 @@ pub fn shader_instrumentation_text(
     out
 }
 
+pub fn shader_instrumentation_view(
+    frame: u32,
+    event: u32,
+    report: &lampas_direct3d::windows::D3D11ShaderInstrumentationReport,
+) -> crate::view::ShaderInstrumentationView {
+    crate::view::ShaderInstrumentationView::new(
+        frame,
+        event,
+        report.stage.name(),
+        None,
+        Some(report.shader.raw()),
+        false,
+        None,
+        &report.layout,
+        &report.counters,
+    )
+}
+
 fn d3d_error(message: impl Into<String>) -> Error {
     Error::Direct3D(FileError::Windows(message.into()))
 }
@@ -1574,7 +1592,7 @@ fn d3d11_add_reflection_bindings(
     }
 }
 
-pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let (state, command) = d3d11_state(capture, frame, event)?;
     let mut report = crate::DrawReport::new(
         frame,
@@ -1779,6 +1797,11 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         .map(|access| access.resource.raw())
         .collect();
     report.resources = unique.into_iter().map(ObjectId::from_raw).collect();
+    Ok(report)
+}
+
+pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+    let report = draw_report(capture, frame, event)?;
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 

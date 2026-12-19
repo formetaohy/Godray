@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 use lampas_image::PixelFormat;
+use serde::{Serialize, Serializer};
 
 use crate::history::QueryError;
 
@@ -25,6 +26,12 @@ impl Access {
 
     pub const fn is_write(self) -> bool {
         matches!(self, Self::Write | Self::ReadWrite)
+    }
+}
+
+impl Serialize for Access {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
     }
 }
 
@@ -232,9 +239,11 @@ impl Event {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PixelInfo {
+    #[serde(skip)]
     pub format: PixelFormat,
+    #[serde(rename = "format")]
     pub format_name: String,
     pub extent: [u32; 3],
     pub mip_levels: u32,
@@ -242,8 +251,9 @@ pub struct PixelInfo {
     pub samples: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ResourceInfo {
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub id: ObjectId,
     pub kind: String,
     pub name: String,
@@ -301,14 +311,15 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct UsageRow {
     pub event: u32,
+    pub kind: &'static str,
     pub access: Access,
     pub command: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Usage {
     pub resource: ResourceInfo,
     pub rows: Vec<UsageRow>,
@@ -328,6 +339,7 @@ pub fn usage(frame: &Frame, resource: ObjectId) -> Result<Usage, QueryError> {
             }
             rows.push(UsageRow {
                 event: event.id,
+                kind: event.kind.name(),
                 access: access.access,
                 command: event.label.clone(),
             });
@@ -339,14 +351,16 @@ pub fn usage(frame: &Frame, resource: ObjectId) -> Result<Usage, QueryError> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PipelineInfo {
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub id: ObjectId,
     pub kind: String,
+    #[serde(serialize_with = "crate::serde_support::map_pairs")]
     pub fields: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SubmissionInfo {
     pub sequence: u64,
     pub kind: String,
@@ -354,29 +368,32 @@ pub struct SubmissionInfo {
     pub detail: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AttachmentReport {
     pub label: String,
+    #[serde(serialize_with = "crate::serde_support::option_object_id")]
     pub resource: Option<ObjectId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct VertexStream {
     pub binding: u32,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub resource: ObjectId,
     pub offset: u64,
     pub size: Option<u64>,
     pub stride: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct IndexStream {
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub resource: ObjectId,
     pub offset: u64,
     pub format: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RasterizerStateReport {
     pub fill: String,
     pub cull: String,
@@ -392,7 +409,7 @@ pub struct RasterizerStateReport {
     pub conservative: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BlendTargetReport {
     pub index: u32,
     pub enabled: bool,
@@ -407,7 +424,7 @@ pub struct BlendTargetReport {
     pub logic_op: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BlendStateReport {
     pub alpha_to_coverage: bool,
     pub independent: Option<bool>,
@@ -415,7 +432,7 @@ pub struct BlendStateReport {
     pub targets: Vec<BlendTargetReport>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct StencilFaceReport {
     pub fail: String,
     pub pass: String,
@@ -423,7 +440,7 @@ pub struct StencilFaceReport {
     pub compare: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DepthStencilStateReport {
     pub depth_test: bool,
     pub depth_write: bool,
@@ -436,7 +453,7 @@ pub struct DepthStencilStateReport {
     pub back: StencilFaceReport,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct ViewportStateReport {
     pub x: f64,
     pub y: f64,
@@ -446,7 +463,7 @@ pub struct ViewportStateReport {
     pub max_depth: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct ScissorStateReport {
     pub left: i32,
     pub top: i32,
@@ -454,7 +471,7 @@ pub struct ScissorStateReport {
     pub bottom: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RootParameterReport {
     pub index: u32,
     pub visibility: String,
@@ -462,27 +479,30 @@ pub struct RootParameterReport {
     pub detail: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BindingReport {
     pub stage: &'static str,
     pub kind: &'static str,
     pub set: u32,
     pub binding: u32,
     pub name: String,
+    #[serde(serialize_with = "crate::serde_support::option_object_id")]
     pub resource: Option<ObjectId>,
     pub offset: u64,
     pub size: Option<u64>,
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct DrawReport {
     pub frame: u32,
     pub event: u32,
     pub command: String,
+    #[serde(serialize_with = "crate::serde_support::option_object_id")]
     pub pipeline: Option<ObjectId>,
     pub pipeline_kind: Option<String>,
     pub pipeline_detail: Option<String>,
+    #[serde(serialize_with = "crate::serde_support::option_object_id")]
     pub state_object: Option<ObjectId>,
     pub facts: Vec<String>,
     pub render_targets: Vec<AttachmentReport>,
@@ -502,7 +522,16 @@ pub struct DrawReport {
     pub root_parameters: Vec<RootParameterReport>,
     pub bindings: Vec<BindingReport>,
     pub extra: Vec<String>,
+    #[serde(serialize_with = "serialize_object_ids")]
     pub resources: Vec<ObjectId>,
+}
+
+fn serialize_object_ids<S: Serializer>(
+    value: &[ObjectId],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let values: Vec<u32> = value.iter().map(|id| id.raw()).collect();
+    values.serialize(serializer)
 }
 
 impl DrawReport {

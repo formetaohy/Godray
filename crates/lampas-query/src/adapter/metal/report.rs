@@ -1230,7 +1230,7 @@ pub fn event_image(capture: &Capture, frame: u32, event: u32) -> Result<Option<O
         .or(state.stencil_target))
 }
 
-pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let (state, command) = metal_state(capture, frame, event)?;
     let mut report = crate::DrawReport::new(
         frame,
@@ -1488,6 +1488,11 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         .map(|access| access.resource.raw())
         .collect();
     report.resources = unique.into_iter().map(ObjectId::from_raw).collect();
+    Ok(report)
+}
+
+pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+    let report = draw_report(capture, frame, event)?;
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
@@ -1502,6 +1507,62 @@ pub fn history_text(
     layer: u32,
     events_limit: usize,
     validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        false,
+    )
+}
+
+pub fn history_json(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_output(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+    json: bool,
 ) -> Result<String, Error> {
     let resource = match id {
         Some(id) => ObjectId::from_raw(id),
@@ -1585,7 +1646,11 @@ pub fn history_text(
             .notes
             .push(format!("replay probe unavailable: {error}"));
     }
-    let mut out = crate::adapter::query_report::history_text(&history);
+    let mut out = if json {
+        crate::serde_support::pretty_json(&history)?
+    } else {
+        crate::adapter::query_report::history_text(&history)
+    };
     if validate {
         let output = lampas_metal::replay(
             capture,
@@ -1599,10 +1664,12 @@ pub fn history_text(
             },
         )?;
         if let Some(validation) = output.comparison.validation {
-            use std::fmt::Write as _;
-            let _ = writeln!(out, "validation errors {}", validation.errors);
-            for message in &validation.messages {
-                let _ = writeln!(out, "validation {message}");
+            if !json {
+                use std::fmt::Write as _;
+                let _ = writeln!(out, "validation errors {}", validation.errors);
+                for message in &validation.messages {
+                    let _ = writeln!(out, "validation {message}");
+                }
             }
             if validation.errors > 0 {
                 return Err(Error::MetalValidation {
@@ -3012,6 +3079,24 @@ pub fn shader_instrumentation_text(
     );
     crate::adapter::query_report::shader_counters_text(&mut out, &report.layout, &report.counters);
     out
+}
+
+pub fn shader_instrumentation_view(
+    frame: u32,
+    event: u32,
+    report: &lampas_metal::instrumentation::InstrumentationReport,
+) -> crate::view::ShaderInstrumentationView {
+    crate::view::ShaderInstrumentationView::new(
+        frame,
+        event,
+        report.stage.name(),
+        Some(report.pipeline.raw()),
+        Some(report.shader.raw()),
+        false,
+        None,
+        &report.layout,
+        &report.counters,
+    )
 }
 
 pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {

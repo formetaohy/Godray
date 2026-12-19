@@ -1784,6 +1784,32 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
     );
     let timing = run_command(format!("timing {quoted_capture}"));
     assert!(timing.text.contains("timing 0"), "{}", timing.text);
+
+    let draw_json = run_command(format!("draw {quoted_capture} 4 --json"));
+    assert_eq!(draw_json.code, 0, "{}", draw_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&draw_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 4);
+    assert_eq!(parsed["pipeline"], 6);
+    assert_eq!(parsed["pipeline_kind"], "pipeline-render");
+    assert_eq!(parsed["render_targets"][0]["resource"], 3);
+    assert_eq!(parsed["vertex_buffers"][0]["resource"], 1);
+    assert!(parsed["resources"].is_array());
+
+    let history_json = run_command(format!("history {quoted_capture} 1 0 --json"));
+    assert_eq!(history_json.code, 0, "{}", history_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&history_json.text).unwrap();
+    assert_eq!(parsed["image"], 3);
+    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
+    assert_eq!(parsed["aspect"], "color");
+    assert_eq!(parsed["writers"][0]["event"], 1);
+    assert_eq!(parsed["writers"][0]["kind"], "render-pass");
+
+    let timing_json = run_command(format!("timing {quoted_capture} --json"));
+    assert_eq!(timing_json.code, 0, "{}", timing_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&timing_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["timestamp_frequency"], 0);
 }
 
 #[test]

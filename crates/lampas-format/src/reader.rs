@@ -237,6 +237,7 @@ struct DedupFacts {
     index_offset: Option<u64>,
     index_stored_len: u32,
     entries: std::collections::HashMap<[u8; 16], u64>,
+    referenced: std::collections::HashSet<[u8; 16]>,
     cache: std::collections::HashMap<[u8; 16], std::sync::Arc<Vec<u8>>>,
     cache_bytes: u64,
 }
@@ -667,12 +668,18 @@ impl CaptureReader {
         Ok(())
     }
 
+    fn note_dedup_reference(&mut self, key: &[u8; 16], bytes: u64) {
+        let reused = !self.dedup.referenced.insert(*key);
+        self.stats.account_dedup_reference(bytes, reused);
+    }
+
     pub fn read_block(&mut self, key: &[u8; 16]) -> Result<std::sync::Arc<Vec<u8>>, Error> {
         if !self.finished {
             return Err(Error::UnverifiedAccess);
         }
-        if let Some(cached) = self.dedup.cache.get(key) {
-            return Ok(std::sync::Arc::clone(cached));
+        if let Some(cached) = self.dedup.cache.get(key).cloned() {
+            self.note_dedup_reference(key, cached.len() as u64);
+            return Ok(cached);
         }
         let Some(&offset) = self.dedup.entries.get(key) else {
             return Err(Error::DedupOffset {
@@ -709,6 +716,7 @@ impl CaptureReader {
         }
         let data: Vec<u8> = data.to_vec();
         let shared = std::sync::Arc::new(data);
+        self.note_dedup_reference(key, shared.len() as u64);
         if self.dedup.cache_bytes + shared.len() as u64 <= DEDUP_CACHE_LIMIT_BYTES {
             self.dedup.cache_bytes += shared.len() as u64;
             self.dedup

@@ -3,13 +3,143 @@ use std::path::Path;
 use lampas_core::{GraphicsApi, ObjectId};
 use lampas_format::Verification;
 use lampas_frame::diff::{
-    Catalog, ContentDigest, ContentSlot, EventDigest, FrameDigest, Limits, ResourceDigest,
+    Catalog, ContentDigest, ContentDivergence, ContentSlot, Difference, EventDigest,
+    EventDivergence, FieldDifference, FrameDigest, Limits, ResourceDigest, ResourceDivergence,
     ResourceKey, content_digest,
 };
 use lampas_model::ContentStage;
 use lampas_model::direct3d as d3d12;
+use serde::Serialize;
 
 use crate::Error;
+
+#[derive(Serialize)]
+struct FieldDifferenceView {
+    field: String,
+    left: String,
+    right: String,
+}
+
+impl From<&FieldDifference> for FieldDifferenceView {
+    fn from(value: &FieldDifference) -> Self {
+        Self {
+            field: value.field.clone(),
+            left: value.left.clone(),
+            right: value.right.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EventDivergenceView {
+    index: usize,
+    left: String,
+    right: String,
+    fields: Vec<FieldDifferenceView>,
+}
+
+impl From<&EventDivergence> for EventDivergenceView {
+    fn from(value: &EventDivergence) -> Self {
+        Self {
+            index: value.index,
+            left: value.left.clone(),
+            right: value.right.clone(),
+            fields: value.fields.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ResourceDivergenceView {
+    key: String,
+    fields: Vec<FieldDifferenceView>,
+}
+
+impl From<&ResourceDivergence> for ResourceDivergenceView {
+    fn from(value: &ResourceDivergence) -> Self {
+        Self {
+            key: value.key.clone(),
+            fields: value.fields.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FirstDifferenceView {
+    offset: u64,
+    left: u8,
+    right: u8,
+}
+
+#[derive(Serialize)]
+struct ContentDivergenceView {
+    key: String,
+    stage: &'static str,
+    slot: Option<String>,
+    left: String,
+    right: String,
+    first_difference: Option<FirstDifferenceView>,
+}
+
+impl From<&ContentDivergence> for ContentDivergenceView {
+    fn from(value: &ContentDivergence) -> Self {
+        Self {
+            key: value.key.clone(),
+            stage: value.stage,
+            slot: value.slot.clone(),
+            left: value.left.clone(),
+            right: value.right.clone(),
+            first_difference: value.first_difference.map(|(offset, left, right)| {
+                FirstDifferenceView {
+                    offset,
+                    left,
+                    right,
+                }
+            }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DiffView {
+    identical: bool,
+    left_frame: u32,
+    right_frame: u32,
+    events: [usize; 2],
+    resources: [usize; 2],
+    operations: [usize; 2],
+    structure: Vec<String>,
+    first_event: Option<EventDivergenceView>,
+    event_count: usize,
+    resource_divergences: Vec<ResourceDivergenceView>,
+    resource_count: usize,
+    content_divergences: Vec<ContentDivergenceView>,
+    content_count: usize,
+    only_left: Vec<String>,
+    only_right: Vec<String>,
+}
+
+impl From<&Difference> for DiffView {
+    fn from(value: &Difference) -> Self {
+        Self {
+            identical: value.identical,
+            left_frame: value.left_frame,
+            right_frame: value.right_frame,
+            events: [value.events.0, value.events.1],
+            resources: [value.resources.0, value.resources.1],
+            operations: [value.operations.0, value.operations.1],
+            structure: value.structure.clone(),
+            first_event: value.first_event.as_ref().map(Into::into),
+            event_count: value.event_count,
+            resource_divergences: value.resource_divergences.iter().map(Into::into).collect(),
+            resource_count: value.resource_count,
+            content_divergences: value.content_divergences.iter().map(Into::into).collect(),
+            content_count: value.content_count,
+            only_left: value.only_left.clone(),
+            only_right: value.only_right.clone(),
+        }
+    }
+}
 
 enum Loaded {
     D3D12(Box<lampas_direct3d::file::Capture>),
@@ -123,6 +253,7 @@ pub(crate) fn run(
     content: bool,
     limit: usize,
     fail_on_difference: bool,
+    json: bool,
 ) -> Result<String, Error> {
     let left_side = Side::load(left, left_frame, content)?;
     let right_side = Side::load(right, right_frame, content)?;
@@ -143,13 +274,17 @@ pub(crate) fn run(
             divergences: limit.max(1),
         },
     );
-    let text = crate::report::diff(
-        left,
-        right,
-        left_side.digest.frame,
-        right_side.digest.frame,
-        &difference,
-    );
+    let text = if json {
+        crate::views::json(&DiffView::from(&difference))?
+    } else {
+        crate::report::diff(
+            left,
+            right,
+            left_side.digest.frame,
+            right_side.digest.frame,
+            &difference,
+        )
+    };
     if fail_on_difference && !difference.identical {
         return Err(Error::CapturesDiffer.with_output(text));
     }

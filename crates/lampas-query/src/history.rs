@@ -1,8 +1,11 @@
 use lampas_core::ObjectId;
 use lampas_image::{ClearValue, ImageAspect, TexelWindow};
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
 use thiserror::Error;
 
 use crate::frame::Frame;
+use crate::serde_support::HexBytes;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HistoryRequest {
@@ -14,7 +17,7 @@ pub struct HistoryRequest {
     pub aspect: ImageAspect,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HistoryWriter {
     pub event: u32,
     pub kind: &'static str,
@@ -46,10 +49,25 @@ impl HistoryOutcome {
     }
 }
 
+impl Serialize for HistoryOutcome {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryResolution {
     Exact,
     Unknown,
+}
+
+impl Serialize for HistoryResolution {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Exact => "exact",
+            Self::Unknown => "unknown",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,7 +104,17 @@ impl HistoryReading {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+impl Serialize for HistoryReading {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("HistoryReading", 3)?;
+        state.serialize_field("value", &self.value)?;
+        state.serialize_field("channels", &self.channels)?;
+        state.serialize_field("bytes", &HexBytes(self.bytes()))?;
+        state.end()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HistorySnapshot {
     pub value: Option<HistoryReading>,
     pub samples: Vec<HistoryReading>,
@@ -94,7 +122,7 @@ pub struct HistorySnapshot {
     pub stencil: Vec<HistoryReading>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct HistorySampleChange {
     pub samples: u32,
     pub written: u64,
@@ -107,13 +135,13 @@ impl HistorySampleChange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct HistoryVariantResult {
     pub name: &'static str,
     pub wrote: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HistoryTests {
     pub depth_test: bool,
     pub depth_write: bool,
@@ -137,7 +165,7 @@ pub struct HistoryTests {
     pub scissor_known: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HistoryEntry {
     pub writer: HistoryWriter,
     pub carries_value: bool,
@@ -149,14 +177,16 @@ pub struct HistoryEntry {
     pub change: HistorySampleChange,
     pub blockers: Vec<&'static str>,
     pub blocked_by: Vec<&'static str>,
+    #[serde(serialize_with = "crate::serde_support::option_clear_value")]
     pub clear: Option<ClearValue>,
     pub resolution: HistoryResolution,
     pub tests: Option<HistoryTests>,
     pub variants: Vec<HistoryVariantResult>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct History {
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub image: ObjectId,
     pub format: String,
     pub extent: [u32; 3],
@@ -164,6 +194,7 @@ pub struct History {
     pub y: u32,
     pub mip_level: u32,
     pub array_layer: u32,
+    #[serde(serialize_with = "crate::serde_support::image_aspect")]
     pub aspect: ImageAspect,
     pub samples: u32,
     pub writers: Vec<HistoryWriter>,
@@ -174,6 +205,7 @@ pub struct History {
     pub first_change: Option<usize>,
     pub truncated: bool,
     pub notes: Vec<String>,
+    #[serde(serialize_with = "crate::serde_support::option_texel_window")]
     pub window: Option<TexelWindow>,
 }
 

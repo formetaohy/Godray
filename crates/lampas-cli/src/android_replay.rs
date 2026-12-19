@@ -354,6 +354,7 @@ impl Plan {
                 layer,
                 events,
                 validate,
+                json,
                 ..
             } => {
                 builder.arg("history");
@@ -371,6 +372,7 @@ impl Plan {
                 builder.arg("--events");
                 builder.arg(events.to_string());
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
             }
             crate::Command::Trace {
                 event,
@@ -449,7 +451,9 @@ impl Plan {
                 builder.arg(limit.to_string());
                 builder.flag(*validate, "--validate");
             }
-            crate::Command::Constants { event, stage, .. } => {
+            crate::Command::Constants {
+                event, stage, json, ..
+            } => {
                 builder.arg("constants");
                 builder.arg(capture_remote);
                 builder.arg(event.to_string());
@@ -458,6 +462,7 @@ impl Plan {
                     builder.arg("--stage");
                     builder.arg(shader_trace_arg_name(*stage));
                 }
+                builder.flag(*json, "--json");
             }
             crate::Command::Content {
                 resource,
@@ -547,6 +552,7 @@ impl Plan {
                 export,
                 records,
                 validate,
+                json,
                 ..
             } => {
                 builder.arg("instrumentation");
@@ -580,6 +586,7 @@ impl Plan {
                 builder.arg("--records");
                 builder.arg(records.to_string());
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
             }
             crate::Command::Minimize {
                 out,
@@ -2090,6 +2097,7 @@ mod tests {
                     "--events",
                     "7",
                     "--validate",
+                    "--json",
                 ],
                 "history",
             ),
@@ -2132,6 +2140,7 @@ mod tests {
                     "8",
                     "--stage",
                     "vertex",
+                    "--json",
                 ],
                 "constants",
             ),
@@ -2203,6 +2212,7 @@ mod tests {
                     "--records",
                     "16",
                     "--validate",
+                    "--json",
                 ],
                 "instrumentation",
             ),
@@ -2258,6 +2268,13 @@ mod tests {
             );
             assert_eq!(plan.uploads.len(), 1);
             assert_eq!(plan.uploads[0].host, capture);
+            let wants_json = arguments.contains(&"--json");
+            assert_eq!(
+                plan.arguments.iter().any(|argument| argument == "--json"),
+                wants_json,
+                "{name}: {:?}",
+                plan.arguments
+            );
         }
         let parsed = command(&[
             "lampas",

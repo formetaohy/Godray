@@ -326,6 +326,17 @@ pub fn constants_text(
     stage_filter: Option<ShaderStage>,
     pdb_dirs: &[PathBuf],
 ) -> Result<String, Error> {
+    let report = constants_report(capture, frame, event, stage_filter, pdb_dirs)?;
+    Ok(crate::constants::constants_text(&report))
+}
+
+pub fn constants_report(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+    pdb_dirs: &[PathBuf],
+) -> Result<Constants, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Direct3D(
         lampas_direct3d::file::Error::MissingFrame { frame },
     ))?;
@@ -351,7 +362,7 @@ pub fn constants_text(
                 node_local_root_arguments_table,
                 ..
             }) => {
-                return work_graph_constants_text(
+                return work_graph_constants_report(
                     capture,
                     frame,
                     event,
@@ -371,7 +382,7 @@ pub fn constants_text(
         }
     }
     if let Some(state_object) = state.state_object {
-        return state_object_constants_text(
+        return state_object_constants_report(
             capture,
             frame,
             event,
@@ -383,11 +394,11 @@ pub fn constants_text(
         );
     }
     let Some(pipeline_id) = state.pipeline else {
-        return Ok(crate::constants::constants_text(&Constants {
+        return Ok(Constants {
             frame,
             event,
             bindings: Vec::new(),
-        }));
+        });
     };
     let Some(pipeline) = capture.pipelines.get(&pipeline_id) else {
         return Err(Error::Direct3D(
@@ -652,11 +663,11 @@ pub fn constants_text(
         &resolved,
         &mut bindings,
     )?;
-    Ok(crate::constants::constants_text(&Constants {
+    Ok(Constants {
         frame,
         event,
         bindings,
-    }))
+    })
 }
 
 fn load_resource_contents(
@@ -991,8 +1002,7 @@ fn emit_state_bindings(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn work_graph_constants_text(
+fn work_graph_constants_report(
     capture: &Capture,
     frame: u32,
     event: u32,
@@ -1001,7 +1011,7 @@ fn work_graph_constants_text(
     node_local_root_arguments_table: Option<md::BufferRangeStride>,
     stage_filter: Option<ShaderStage>,
     search: &DebugSearch,
-) -> Result<String, Error> {
+) -> Result<Constants, Error> {
     let written = written_before(capture, frame, event);
     let program = work_graph_program(
         capture,
@@ -1074,14 +1084,14 @@ fn work_graph_constants_text(
         &resolved,
         &mut bindings,
     )?;
-    Ok(crate::constants::constants_text(&Constants {
+    Ok(Constants {
         frame,
         event,
         bindings,
-    }))
+    })
 }
 
-fn state_object_constants_text(
+fn state_object_constants_report(
     capture: &Capture,
     frame: u32,
     event: u32,
@@ -1090,7 +1100,7 @@ fn state_object_constants_text(
     state: &D3d12State,
     stage_filter: Option<ShaderStage>,
     search: &DebugSearch,
-) -> Result<String, Error> {
+) -> Result<Constants, Error> {
     let object = capture
         .state_objects
         .get(&state_object)
@@ -1189,11 +1199,11 @@ fn state_object_constants_text(
             &resolved,
             &mut bindings,
         )?;
-        return Ok(crate::constants::constants_text(&Constants {
+        return Ok(Constants {
             frame,
             event,
             bindings,
-        }));
+        });
     }
     let mut bindings = Vec::new();
     let mut identifiers: BTreeMap<Vec<u8>, String> = BTreeMap::new();
@@ -1387,9 +1397,9 @@ fn state_object_constants_text(
         &resolved,
         &mut bindings,
     )?;
-    Ok(crate::constants::constants_text(&Constants {
+    Ok(Constants {
         frame,
         event,
         bindings,
-    }))
+    })
 }

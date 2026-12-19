@@ -3,6 +3,7 @@ use std::io::Write;
 
 pub const LONG_DISTANCE_MIN_BYTES: usize = 1 << 20;
 pub const WINDOW_LOG: u32 = 27;
+const SAMPLE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policy {
@@ -88,6 +89,7 @@ impl Category {
 
 struct Compressor {
     category: Category,
+    level: i32,
     long_distance: bool,
     window_log: u32,
     inner: zstd::bulk::Compressor<'static>,
@@ -109,15 +111,18 @@ pub fn window_log_for(payload_len: usize) -> u32 {
 
 fn with_compressor<T>(
     category: Category,
+    level: i32,
     long_distance: bool,
     window_log: u32,
     apply: impl FnOnce(&mut zstd::bulk::Compressor<'static>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     COMPRESSORS.with(|slot| {
         let mut compressors = slot.borrow_mut();
-        let position = compressors
-            .iter()
-            .position(|entry| entry.category == category && entry.long_distance == long_distance);
+        let position = compressors.iter().position(|entry| {
+            entry.category == category
+                && entry.level == level
+                && entry.long_distance == long_distance
+        });
         let index = match position {
             Some(index) => {
                 let entry = &mut compressors[index];
@@ -128,7 +133,7 @@ fn with_compressor<T>(
                 index
             }
             None => {
-                let mut inner = zstd::bulk::Compressor::new(category.policy().level)?;
+                let mut inner = zstd::bulk::Compressor::new(level)?;
                 inner.include_checksum(false)?;
                 if long_distance {
                     inner.long_distance_matching(true)?;
@@ -136,6 +141,7 @@ fn with_compressor<T>(
                 }
                 compressors.push(Compressor {
                     category,
+                    level,
                     long_distance,
                     window_log,
                     inner,
@@ -147,27 +153,122 @@ fn with_compressor<T>(
     })
 }
 
-pub fn compress(category: Category, payload: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-    let policy = category.policy();
-    if payload.len() < policy.threshold {
+fn append_range(parts: &[&[u8]], start: usize, len: usize, out: &mut Vec<u8>) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let mut offset = 0usize;
+    for part in parts {
+        let part_end = offset.saturating_add(part.len());
+        if part_end > start && offset < end {
+            let from = start.saturating_sub(offset).min(part.len());
+            let to = (end - offset).min(part.len());
+            if to > from {
+                out.extend_from_slice(&part[from..to]);
+            }
+        }
+        if part_end >= end {
+            break;
+        }
+        offset = part_end;
+    }
+}
+
+fn sample_parts(parts: &[&[u8]], total: usize) -> Vec<u8> {
+    let mut sample = Vec::with_capacity(SAMPLE_BYTES.min(total));
+    if total == 0 {
+        return sample;
+    }
+    let take = SAMPLE_BYTES.min(total);
+    if total <= take {
+        append_range(parts, 0, total, &mut sample);
+        return sample;
+    }
+    let chunk = take / 3;
+    let tail = take - 2 * chunk;
+    append_range(parts, 0, chunk, &mut sample);
+    append_range(
+        parts,
+        (total / 2).saturating_sub(chunk / 2),
+        chunk,
+        &mut sample,
+    );
+    append_range(parts, total.saturating_sub(tail), tail, &mut sample);
+    sample
+}
+
+fn sample_ratio(parts: &[&[u8]], total: usize) -> std::io::Result<Option<f32>> {
+    let sample = sample_parts(parts, total);
+    if sample.is_empty() {
         return Ok(None);
     }
-    let long_distance = policy.long_distance && payload.len() >= LONG_DISTANCE_MIN_BYTES;
+    let compressed = zstd::bulk::compress(&sample, 1)?;
+    if compressed.len() >= sample.len() {
+        return Ok(None);
+    }
+    Ok(Some(compressed.len() as f32 / sample.len() as f32))
+}
+
+fn adaptive_level(category: Category, total: usize, ratio: f32) -> i32 {
+    match category {
+        Category::Metadata => 6,
+        Category::Command => {
+            if total >= 64 * 1024 {
+                5
+            } else {
+                6
+            }
+        }
+        Category::Geometry => {
+            if total >= LONG_DISTANCE_MIN_BYTES {
+                3
+            } else {
+                5
+            }
+        }
+        Category::Texture => {
+            if total >= LONG_DISTANCE_MIN_BYTES && ratio <= 0.25 {
+                1
+            } else {
+                5
+            }
+        }
+    }
+}
+
+fn plan(category: Category, parts: &[&[u8]], total: usize) -> std::io::Result<Option<(i32, bool)>> {
+    let policy = category.policy();
+    if total < policy.threshold {
+        return Ok(None);
+    }
+    let Some(ratio) = sample_ratio(parts, total)? else {
+        return Ok(None);
+    };
+    let long_distance = policy.long_distance && total >= LONG_DISTANCE_MIN_BYTES;
+    Ok(Some((
+        adaptive_level(category, total, ratio),
+        long_distance,
+    )))
+}
+
+pub fn compress(category: Category, payload: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    let Some((level, long_distance)) = plan(category, &[payload], payload.len())? else {
+        return Ok(None);
+    };
     let window_log = window_log_for(payload.len());
-    let compressed = with_compressor(category, long_distance, window_log, |inner| {
+    let compressed = with_compressor(category, level, long_distance, window_log, |inner| {
         inner.compress(payload)
     })?;
     Ok((compressed.len() < payload.len()).then_some(compressed))
 }
 
 pub fn compress_parts(category: Category, parts: &[&[u8]]) -> std::io::Result<Option<Vec<u8>>> {
-    let policy = category.policy();
     let total = parts.iter().map(|part| part.len()).sum::<usize>();
-    if total < policy.threshold {
+    let Some((level, long_distance)) = plan(category, parts, total)? else {
         return Ok(None);
-    }
-    let long_distance = policy.long_distance && total >= LONG_DISTANCE_MIN_BYTES;
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), policy.level)?;
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level)?;
     encoder.include_checksum(false)?;
     if long_distance {
         encoder.long_distance_matching(true)?;

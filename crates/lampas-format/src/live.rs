@@ -238,6 +238,13 @@ impl ContentStream {
             u64::from(stored_len),
             compressed.is_some(),
         );
+        content.stats.account_dedup(
+            u64::from(raw_len.saturating_sub(16)),
+            u64::from(stored_len.saturating_sub(16)),
+        );
+        content
+            .stats
+            .account_dedup_reference(data_len as u64, false);
         if content.seen.insert(key) {
             content.dedup.push((key, offset));
         }
@@ -352,6 +359,18 @@ impl Core {
             encoded.stored,
             encoded.compressed,
         );
+        let reused = encoded
+            .dedup_key
+            .is_some_and(|key| content.seen.contains(&key));
+        if encoded.dedup_key.is_some() {
+            content.stats.account_dedup(
+                encoded.raw.saturating_sub(16),
+                encoded.stored.saturating_sub(16),
+            );
+            content
+                .stats
+                .account_dedup_reference(encoded.raw.saturating_sub(16), reused);
+        }
         if let Some(key) = encoded.dedup_key
             && content.seen.insert(key)
         {

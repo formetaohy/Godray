@@ -1,26 +1,30 @@
 use lampas_core::ObjectId;
+use serde::Serialize;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TimestampSample {
     pub event: u32,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub heap: ObjectId,
     pub query: u32,
     pub ticks: u64,
     pub nanoseconds: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct QueryValues {
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub heap: ObjectId,
     pub query_type: u32,
     pub counters: u32,
     pub values: Vec<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TimingSpan {
     pub event: u32,
     pub label: String,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub pool: ObjectId,
     pub depth: u32,
     pub begin: u32,
@@ -29,34 +33,38 @@ pub struct TimingSpan {
     pub nanoseconds: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TimingPoint {
     pub event: u32,
     pub label: String,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub pool: ObjectId,
     pub query: u32,
     pub nanoseconds: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TimingCounter {
     pub event: u32,
     pub label: String,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub pool: ObjectId,
     pub query: u32,
     pub depth: u32,
+    #[serde(serialize_with = "crate::serde_support::map_pairs")]
     pub statistics: Vec<(String, u64)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TimingMarker {
     pub event: u32,
     pub label: String,
+    #[serde(serialize_with = "crate::serde_support::object_id")]
     pub pool: ObjectId,
     pub query: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TimingInfo {
     pub device: Option<u32>,
     pub period_nanoseconds: Option<f32>,

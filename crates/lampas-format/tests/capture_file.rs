@@ -137,6 +137,29 @@ fn mutate_directory_chunks(pristine: &[u8], declared: u64, path: &Path) {
 }
 
 #[test]
+fn dedup_block_references_report_reuse_and_saved_bytes() {
+    let scratch = Scratch::new("dedup-refs");
+    let fixture = build_fixture(&scratch);
+    write_fixture(&fixture);
+
+    let mut reader = CaptureReader::open(&fixture.path, Verification::Complete).unwrap();
+    while reader.next_metadata_chunk().unwrap().is_some() {}
+    let key = xxhash_rust::xxh3::xxh3_128(b"shared-block").to_le_bytes();
+    assert_eq!(reader.read_block(&key).unwrap().as_slice(), b"shared-block");
+    assert_eq!(reader.read_block(&key).unwrap().as_slice(), b"shared-block");
+    assert_eq!(reader.read_block(&key).unwrap().as_slice(), b"shared-block");
+    let stats = reader.stats();
+    assert_eq!(stats.stream.dedup_references, 3);
+    assert_eq!(stats.stream.dedup_reused_blocks, 2);
+    assert_eq!(stats.stream.dedup_reused_bytes, 24);
+    assert_eq!(stats.stream.dedup_saved_bytes(100), 24);
+    assert_eq!(
+        stats.stream.dedup_summary(100),
+        "blocks=1 references=3 reusedBlocks=2 rawBytes=12 storedBytes=12 savedBytes=24"
+    );
+}
+
+#[test]
 fn write_and_read_round_trip_preserves_chunks_stats_and_owned_output() {
     let scratch = Scratch::new("roundtrip");
     let fixture = build_fixture(&scratch);

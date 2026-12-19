@@ -2,6 +2,8 @@ use std::fmt::Write as _;
 
 use lampas_core::ObjectId;
 use lampas_shader::LayoutType;
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
 
 use crate::adapter::format::quote;
 
@@ -24,6 +26,12 @@ impl ConstantKind {
     }
 }
 
+impl Serialize for ConstantKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstantBinding {
     pub stage: String,
@@ -43,7 +51,65 @@ pub struct ConstantBinding {
 
 impl Eq for ConstantBinding {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize)]
+struct ConstantValueView {
+    path: String,
+    offset: u32,
+    #[serde(rename = "type")]
+    type_name: String,
+    value: String,
+    inferred: bool,
+    node: Option<String>,
+}
+
+fn value_views(binding: &ConstantBinding) -> Vec<ConstantValueView> {
+    let (Some(bytes), Some(layout)) = (&binding.bytes, &binding.layout) else {
+        return Vec::new();
+    };
+    if let LayoutType::Struct { members, .. } = layout {
+        return members
+            .iter()
+            .map(|member| ConstantValueView {
+                path: member.name.clone(),
+                offset: member.offset,
+                type_name: member.ty.type_name(),
+                value: member.ty.decode_at(bytes, member.offset).render(),
+                inferred: member.origin.is_inferred(),
+                node: binding.node.clone(),
+            })
+            .collect();
+    }
+    vec![ConstantValueView {
+        path: "value".to_owned(),
+        offset: 0,
+        type_name: layout.type_name(),
+        value: layout.decode(bytes).render(),
+        inferred: false,
+        node: binding.node.clone(),
+    }]
+}
+
+impl Serialize for ConstantBinding {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let values = value_views(self);
+        let mut state = serializer.serialize_struct("ConstantBinding", 13)?;
+        state.serialize_field("stage", &self.stage)?;
+        state.serialize_field("node", &self.node)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("set", &self.set)?;
+        state.serialize_field("binding", &self.binding)?;
+        state.serialize_field("bank", &self.bank)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("resource", &self.resource.map(|resource| resource.raw()))?;
+        state.serialize_field("offset", &self.offset)?;
+        state.serialize_field("size", &self.size)?;
+        state.serialize_field("issue", &self.issue)?;
+        state.serialize_field("values", &values)?;
+        state.end()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Constants {
     pub frame: u32,
     pub event: u32,

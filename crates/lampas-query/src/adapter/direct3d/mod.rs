@@ -16,11 +16,11 @@ pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
 pub use acceleration::acceleration_text;
-pub use constants::constants_text;
+pub use constants::{constants_report, constants_text};
 pub use database::databases_text;
 pub use fault::debug_messages_text;
 pub use fault::fault_report_text;
-pub use history::history_text;
+pub use history::{history_json, history_text};
 pub(crate) use input::vertex_input_lines;
 pub use marker::{decode_marker, marker_description, marker_detail};
 pub use model::{

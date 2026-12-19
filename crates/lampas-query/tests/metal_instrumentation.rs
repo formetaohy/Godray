@@ -1,6 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_metal::instrumentation::InstrumentationReport;
-use lampas_query::adapter::metal::shader_instrumentation_text;
+use lampas_query::adapter::metal::{shader_instrumentation_text, shader_instrumentation_view};
 use lampas_shader::counts::{Block, Counters, Instruction, Plan};
 use lampas_shader::trace::TraceStage;
 
@@ -53,4 +53,13 @@ fn metal_shader_instrumentation_text_lists_blocks_and_counts() {
     assert!(text.contains("block index=0 count=12 firstInstruction=0 instructions=2"));
     assert!(text.contains("block index=1 count=3 firstInstruction=2 instructions=1"));
     assert!(text.contains("instruction index=2 block=1 count=3 text=\"x = 1.0;\""));
+    let view = serde_json::to_value(shader_instrumentation_view(1, 5, &report)).unwrap();
+    assert_eq!(view["frame"], 1);
+    assert_eq!(view["event"], 5);
+    assert_eq!(view["stage"], "fragment");
+    assert_eq!(view["pipeline"], 7);
+    assert_eq!(view["shader"], 3);
+    assert_eq!(view["shader_object"], false);
+    assert_eq!(view["blocks"][1]["count"], 3);
+    assert_eq!(view["instructions"][2]["block"], 1);
 }

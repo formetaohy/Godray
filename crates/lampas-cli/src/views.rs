@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use lampas_core::GraphicsApi;
 use lampas_format::RawFile;
-use lampas_query::view::{EventsView, FramesView, PassesView};
+use lampas_query::view::{EventsView, FramesView, PassesView, ResourcesView, TimingView};
+use lampas_query::{DrawReport, Frame as QueryFrame, ResourceInfo, Usage};
 use serde::Serialize;
 
 use crate::{Command, Error, select_frame};
@@ -139,6 +141,8 @@ impl From<lampas_model::ContentCaptureStats> for ContentCaptureView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct ContentDedupView {
     blocks: u64,
+    references: u64,
+    reused_blocks: u64,
     raw_bytes: u64,
     stored_bytes: u64,
     saved_bytes: u64,
@@ -148,6 +152,8 @@ impl ContentDedupView {
     fn new(stats: lampas_format::StreamStats, content_bytes: u64) -> Self {
         Self {
             blocks: stats.dedup_blocks,
+            references: stats.dedup_references,
+            reused_blocks: stats.dedup_reused_blocks,
             raw_bytes: stats.dedup_raw_bytes,
             stored_bytes: stats.dedup_stored_bytes,
             saved_bytes: stats.dedup_saved_bytes(content_bytes),
@@ -472,7 +478,211 @@ fn validate_view(
     })
 }
 
-fn json<T: serde::Serialize>(value: &T) -> Result<String, Error> {
+fn query_frame(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<(GraphicsApi, u32, QueryFrame), Error> {
+    let api = capture_api(capture)?;
+    match api {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            let query = lampas_query::adapter::vulkan::query_frame(&data, &model);
+            Ok((api, index, query))
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            let query = lampas_query::adapter::direct3d::query_frame(&data, index);
+            Ok((api, index, query))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+            Ok((api, index, query))
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            let query = lampas_query::adapter::metal::query_frame(&data, index);
+            Ok((api, index, query))
+        }
+    }
+}
+
+fn normalize_resource_kind(kind: &str) -> String {
+    let lower = kind.to_lowercase().replace(' ', "-");
+    if lower == "image" || lower.starts_with("texture") {
+        "texture".to_owned()
+    } else if lower == "image_view" || lower == "image-view" {
+        "texture-view".to_owned()
+    } else {
+        lower
+    }
+}
+
+fn kind_matches(filter: &str, kind: &str) -> bool {
+    let filter = filter.to_lowercase();
+    match filter.as_str() {
+        "image" | "texture" => kind == "texture" || kind == "texture-view",
+        "buffer" => kind == "buffer",
+        other => kind == other || kind.contains(other),
+    }
+}
+
+fn resources_view(
+    capture: &Path,
+    frame: Option<u32>,
+    kind: Option<&str>,
+    event: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<ResourcesView, Error> {
+    let (_, index, query) = query_frame(capture, frame, session)?;
+    let allowed: Option<BTreeSet<lampas_core::ObjectId>> = match event {
+        Some(event) if event != 0 => {
+            let selected = query
+                .events
+                .iter()
+                .find(|candidate| candidate.id == event)
+                .ok_or_else(|| Error::MissingEvent {
+                    path: capture.to_path_buf(),
+                    event,
+                })?;
+            Some(
+                selected
+                    .accesses
+                    .iter()
+                    .map(|access| access.resource)
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
+    let resources = query
+        .resources
+        .values()
+        .filter(|resource| {
+            kind.is_none_or(|filter| kind_matches(filter, &normalize_resource_kind(&resource.kind)))
+        })
+        .filter(|resource| {
+            allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&resource.id))
+        })
+        .map(|resource| ResourceInfo {
+            kind: normalize_resource_kind(&resource.kind),
+            ..resource.clone()
+        })
+        .collect();
+    Ok(ResourcesView {
+        frame: index,
+        resources,
+    })
+}
+
+fn usage_view(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<Usage, Error> {
+    let (_, _, query) = query_frame(capture, frame, session)?;
+    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
+        Error::MissingResource {
+            path: capture.to_path_buf(),
+            resource,
+        }
+    })
+}
+
+fn timing_view(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<TimingView, Error> {
+    let api = capture_api(capture)?;
+    let (index, timing) = match api {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            (
+                index,
+                lampas_query::adapter::vulkan::timing::timing(&data, &model),
+            )
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            (index, lampas_query::adapter::direct3d::timing(&data, index))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            (
+                index,
+                lampas_query::adapter::direct3d11::timing(&data, index),
+            )
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            (index, lampas_query::adapter::metal::timing(&data, index))
+        }
+    };
+    Ok(TimingView::new(index, timing))
+}
+
+fn draw_view(
+    capture: &Path,
+    frame: Option<u32>,
+    event: u32,
+    session: &mut crate::session::Session,
+) -> Result<DrawReport, Error> {
+    let api = capture_api(capture)?;
+    match api {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            lampas_query::adapter::vulkan::draw_report(&data, &model, event).ok_or_else(|| {
+                Error::MissingEvent {
+                    path: capture.to_path_buf(),
+                    event,
+                }
+            })
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(lampas_query::adapter::direct3d::draw_report(
+                &data, index, event,
+            )?)
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(lampas_query::adapter::direct3d11::draw_report(
+                &data, index, event,
+            )?)
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(lampas_query::adapter::metal::draw_report(
+                &data, index, event,
+            )?)
+        }
+    }
+}
+
+pub(crate) fn json<T: serde::Serialize>(value: &T) -> Result<String, Error> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     Ok(text)
@@ -536,6 +746,42 @@ pub(crate) fn dispatch(
             json: emit_json,
         } if *emit_json => {
             let view = validate_view(capture, session)?;
+            Ok(Some(json(&view)?))
+        }
+        Command::Resources {
+            capture,
+            kind,
+            event,
+            json: emit_json,
+            ..
+        } if *emit_json => {
+            let view = resources_view(capture, frame, kind.as_deref(), *event, session)?;
+            Ok(Some(json(&view)?))
+        }
+        Command::Usage {
+            capture,
+            resource,
+            json: emit_json,
+            ..
+        } if *emit_json => {
+            let view = usage_view(capture, frame, *resource, session)?;
+            Ok(Some(json(&view)?))
+        }
+        Command::Draw {
+            capture,
+            event,
+            json: emit_json,
+            ..
+        } if *emit_json => {
+            let view = draw_view(capture, frame, *event, session)?;
+            Ok(Some(json(&view)?))
+        }
+        Command::Timing {
+            capture,
+            json: emit_json,
+            ..
+        } if *emit_json => {
+            let view = timing_view(capture, frame, session)?;
             Ok(Some(json(&view)?))
         }
         _ => Ok(None),

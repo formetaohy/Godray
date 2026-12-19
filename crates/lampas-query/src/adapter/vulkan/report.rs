@@ -1989,6 +1989,290 @@ pub fn draw_text(capture: &Capture, frame: &Frame, event: u32) -> Option<String>
     self::event(capture, frame, event)
 }
 
+fn descriptor_kind_name(kind: lampas_model::vulkan::DescriptorKind) -> &'static str {
+    use lampas_model::vulkan::DescriptorKind;
+    match kind {
+        DescriptorKind::Sampler => "sampler",
+        DescriptorKind::CombinedImageSampler => "combined-image-sampler",
+        DescriptorKind::SampledImage => "sampled-image",
+        DescriptorKind::StorageImage => "storage-image",
+        DescriptorKind::UniformTexelBuffer => "uniform-texel-buffer",
+        DescriptorKind::StorageTexelBuffer => "storage-texel-buffer",
+        DescriptorKind::UniformBuffer => "uniform-buffer",
+        DescriptorKind::StorageBuffer => "storage-buffer",
+        DescriptorKind::UniformBufferDynamic => "uniform-buffer-dynamic",
+        DescriptorKind::StorageBufferDynamic => "storage-buffer-dynamic",
+        DescriptorKind::InputAttachment => "input-attachment",
+        DescriptorKind::InlineUniformBlock => "inline-uniform-block",
+        DescriptorKind::AccelerationStructure => "acceleration-structure",
+        DescriptorKind::PartitionedAccelerationStructure => "partitioned-acceleration-structure",
+        DescriptorKind::Mutable => "mutable",
+        DescriptorKind::Tensor => "tensor",
+        DescriptorKind::AccelerationStructureNv => "acceleration-structure-nv",
+    }
+}
+
+pub fn draw_report(capture: &Capture, frame: &Frame, event_id: u32) -> Option<crate::DrawReport> {
+    use crate::{
+        AttachmentReport, BindingReport, BlendStateReport, BlendTargetReport,
+        DepthStencilStateReport, IndexStream, RasterizerStateReport, ScissorStateReport,
+        StencilFaceReport, VertexStream, ViewportStateReport,
+    };
+    let event = frame
+        .events
+        .iter()
+        .find(|candidate| candidate.id.raw() == event_id)?;
+    let mut report = crate::DrawReport::new(frame.frame, event_id, event.label.clone());
+    report.pipeline = event.pipeline;
+    if let Some(pipeline_id) = event.pipeline
+        && let Some(entry) = capture.objects.get(pipeline_id)
+    {
+        report.pipeline_kind = Some(
+            match &entry.object {
+                Object::GraphicsPipeline(_) => "pipeline-graphics",
+                Object::ComputePipeline(_) => "pipeline-compute",
+                Object::RayTracingPipeline(_) => "pipeline-ray-tracing",
+                Object::ExecutionGraphPipeline(_) => "pipeline-execution-graph",
+                Object::DataGraphPipeline(_) => "pipeline-data-graph",
+                _ => "pipeline-other",
+            }
+            .to_owned(),
+        );
+        report.pipeline_detail = Some(label(capture, pipeline_id));
+    }
+    report.render_targets = event
+        .attachments
+        .iter()
+        .filter(|attachment| {
+            attachment
+                .usage
+                .contains(lampas_frame::AttachmentUsage::COLOR)
+        })
+        .map(|attachment| AttachmentReport {
+            label: label(capture, attachment.image),
+            resource: Some(attachment.image),
+        })
+        .collect();
+    if report.render_targets.is_empty() {
+        report.render_targets = event
+            .targets
+            .iter()
+            .map(|image| AttachmentReport {
+                label: label(capture, *image),
+                resource: Some(*image),
+            })
+            .collect();
+    }
+    report.depth = event
+        .attachments
+        .iter()
+        .find(|attachment| {
+            attachment
+                .usage
+                .contains(lampas_frame::AttachmentUsage::DEPTH_STENCIL)
+        })
+        .map(|attachment| AttachmentReport {
+            label: label(capture, attachment.image),
+            resource: Some(attachment.image),
+        })
+        .or_else(|| {
+            event.depth_target.map(|image| AttachmentReport {
+                label: label(capture, image),
+                resource: Some(image),
+            })
+        });
+    if let Some(state) = event.state.as_ref() {
+        report.viewports = state.viewports.len();
+        report.scissors = state.scissors.len();
+        report.viewport_rects = state
+            .viewports
+            .iter()
+            .map(|viewport| ViewportStateReport {
+                x: f64::from(viewport.x),
+                y: f64::from(viewport.y),
+                width: f64::from(viewport.width),
+                height: f64::from(viewport.height),
+                min_depth: f64::from(viewport.min_depth),
+                max_depth: f64::from(viewport.max_depth),
+            })
+            .collect();
+        report.scissor_rects = state
+            .scissors
+            .iter()
+            .map(|scissor| ScissorStateReport {
+                left: scissor.offset[0],
+                top: scissor.offset[1],
+                right: scissor.offset[0].saturating_add(scissor.extent[0] as i32),
+                bottom: scissor.offset[1].saturating_add(scissor.extent[1] as i32),
+            })
+            .collect();
+        let pipeline_bindings = event
+            .pipeline
+            .and_then(|pipeline| capture.objects.get(pipeline))
+            .and_then(|entry| match &entry.object {
+                Object::GraphicsPipeline(pipeline) => Some(pipeline.vertex_bindings.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        report.vertex_buffers = state
+            .vertex_buffers
+            .iter()
+            .map(|binding| VertexStream {
+                binding: binding.binding,
+                resource: binding.buffer,
+                offset: binding.offset,
+                size: binding.size,
+                stride: binding
+                    .stride
+                    .or_else(|| {
+                        pipeline_bindings
+                            .iter()
+                            .find(|candidate| candidate.binding == binding.binding)
+                            .map(|candidate| u64::from(candidate.stride))
+                    })
+                    .unwrap_or(0),
+            })
+            .collect();
+        report.index_buffer = state.index_buffer.as_ref().map(|index| IndexStream {
+            resource: index.buffer,
+            offset: index.offset,
+            format: index.index_type,
+        });
+    }
+    if let Some(Object::GraphicsPipeline(pipeline)) = event
+        .pipeline
+        .and_then(|pipeline| capture.objects.get(pipeline))
+        .map(|entry| &entry.object)
+    {
+        report.topology = Some(pipeline.topology);
+        report.rasterizer = Some(RasterizerStateReport {
+            fill: names::polygon_mode(pipeline.polygon_mode)
+                .unwrap_or("?")
+                .to_owned(),
+            cull: names::cull_mode(pipeline.cull_mode),
+            front_ccw: pipeline.front_face == 1,
+            depth_bias: if pipeline.depth_bias_enable {
+                f64::from(pipeline.depth_bias[0])
+            } else {
+                0.0
+            },
+            depth_bias_clamp: Some(f64::from(pipeline.depth_bias[1])),
+            slope_scaled_depth_bias: Some(f64::from(pipeline.depth_bias[2])),
+            depth_clip: Some(pipeline.depth_clip_enable.unwrap_or(!pipeline.depth_clamp)),
+            scissor: None,
+            multisample: None,
+            antialiased_line: None,
+            forced_samples: 0,
+            conservative: 0,
+        });
+        report.blend = Some(BlendStateReport {
+            alpha_to_coverage: pipeline.alpha_to_coverage,
+            independent: None,
+            sample_mask: Some(pipeline.sample_mask[0]),
+            targets: pipeline
+                .color_attachments
+                .iter()
+                .enumerate()
+                .map(|(index, target)| BlendTargetReport {
+                    index: index as u32,
+                    enabled: target.blend_enable,
+                    logic_op_enabled: pipeline.logic_op_enable,
+                    src_color: names::blend_factor(target.source_color)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    dst_color: names::blend_factor(target.destination_color)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    color_op: names::blend_op(target.color_op).unwrap_or("?").to_owned(),
+                    src_alpha: names::blend_factor(target.source_alpha)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    dst_alpha: names::blend_factor(target.destination_alpha)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    alpha_op: names::blend_op(target.alpha_op).unwrap_or("?").to_owned(),
+                    write_mask: u64::from(target.write_mask),
+                    logic_op: names::logic_op(pipeline.logic_op).unwrap_or("?").to_owned(),
+                })
+                .collect(),
+        });
+        let face = |state: &StencilOpState| StencilFaceReport {
+            fail: names::stencil_op(state.fail_op).unwrap_or("?").to_owned(),
+            pass: names::stencil_op(state.pass_op).unwrap_or("?").to_owned(),
+            zfail: names::stencil_op(state.depth_fail_op)
+                .unwrap_or("?")
+                .to_owned(),
+            compare: names::compare_op(state.compare_op)
+                .unwrap_or("?")
+                .to_owned(),
+        };
+        report.depth_stencil = Some(DepthStencilStateReport {
+            depth_test: pipeline.depth_test,
+            depth_write: pipeline.depth_write,
+            depth_compare: names::compare_op(pipeline.depth_compare)
+                .unwrap_or("?")
+                .to_owned(),
+            depth_bounds_test: Some(pipeline.depth_bounds_test),
+            stencil_test: pipeline.stencil_test,
+            stencil_read_mask: pipeline.stencil_front.compare_mask as u8,
+            stencil_write_mask: pipeline.stencil_front.write_mask as u8,
+            front: face(&pipeline.stencil_front),
+            back: face(&pipeline.stencil_back),
+        });
+    }
+    report.bindings = event
+        .descriptors(capture)
+        .into_iter()
+        .map(|binding| BindingReport {
+            stage: "",
+            kind: descriptor_kind_name(binding.kind),
+            set: binding.slot,
+            binding: binding.binding,
+            name: binding.label,
+            resource: binding.resource,
+            offset: binding.offset,
+            size: binding.size,
+            detail: Some(format!(
+                "arrayIndex={} view={} secondary={}",
+                binding.array_index,
+                binding
+                    .view
+                    .map(|view| label(capture, view))
+                    .unwrap_or_else(|| "-".to_owned()),
+                binding
+                    .secondary
+                    .map(|secondary| label(capture, secondary))
+                    .unwrap_or_else(|| "-".to_owned())
+            )),
+        })
+        .collect();
+    let mut resources = std::collections::BTreeSet::new();
+    for edge in &event.edges {
+        resources.insert(edge.resource);
+    }
+    for point in &event.syncs {
+        resources.insert(point.resource);
+    }
+    for target in &event.targets {
+        resources.insert(*target);
+    }
+    for attachment in &event.attachments {
+        resources.insert(attachment.image);
+    }
+    if let Some(depth) = event.depth_target {
+        resources.insert(depth);
+    }
+    for binding in &report.bindings {
+        if let Some(resource) = binding.resource {
+            resources.insert(resource);
+        }
+    }
+    resources.remove(&lampas_core::ObjectId::NONE);
+    report.resources = resources.into_iter().collect();
+    report.facts.push(format!("query={:?}", event.kind.name()));
+    Some(report)
+}
+
 pub fn usage_text(
     capture: &Capture,
     path: &Path,
@@ -2066,6 +2350,63 @@ pub fn instrumentation(capture: &Capture) -> String {
 
 pub fn instrumentation_text(capture: &Capture) -> String {
     instrumentation(capture)
+}
+
+pub fn instrumentation_view(capture: &Capture, frame: u32) -> crate::view::InstrumentationView {
+    use crate::view::{
+        InstrumentationMetricView, InstrumentationObjectView, InstrumentationValueBlockView,
+        InstrumentationValueView, InstrumentationView,
+    };
+    let mut objects = Vec::new();
+    for entry in capture.objects.iter() {
+        if let Object::ShaderInstrumentation(instrumentation) = &entry.object {
+            objects.push(InstrumentationObjectView {
+                id: entry.id.raw(),
+                metric_count: instrumentation.metric_count,
+                metrics: instrumentation
+                    .metrics
+                    .iter()
+                    .enumerate()
+                    .map(|(index, metric)| InstrumentationMetricView {
+                        index,
+                        name: metric.name.clone(),
+                        description: metric.description.clone(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    let values = capture
+        .shader_instrumentation_values
+        .iter()
+        .enumerate()
+        .map(|(index, values)| InstrumentationValueView {
+            index,
+            instrumentation: values.instrumentation.raw(),
+            result: crate::adapter::vulkan::fault::result_name(values.result).to_owned(),
+            flags: values.flags,
+            metric_count: values.metric_count,
+            blocks: values
+                .blocks
+                .iter()
+                .map(|block| InstrumentationValueBlockView {
+                    result_index: block.result_index,
+                    result_sub_index: block.result_sub_index,
+                    stages: names::shader_stage(block.stages),
+                    basic_block_index: block.basic_block_index,
+                    counters: block.counters.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    InstrumentationView {
+        frame,
+        metrics: Vec::new(),
+        events: Vec::new(),
+        objects,
+        values,
+        validation: None,
+    }
 }
 
 pub fn shader_instrumentation_text(
@@ -2156,5 +2497,86 @@ mod tests {
         ));
         let empty = instrumentation(&Capture::blank(GraphicsApi::Vulkan));
         assert_eq!(empty, "instrumentation 0\nvalues 0\n");
+    }
+
+    #[test]
+    fn draw_report_summarizes_neutral_vulkan_event_and_attachments() {
+        use lampas_core::EventId;
+        use lampas_frame::{AttachmentUsage, EventAttachment, EventKind};
+        use lampas_image::ClearValue;
+
+        let capture = Capture::blank(GraphicsApi::Vulkan);
+        let image = ObjectId::from_raw(4);
+        let event = lampas_frame::Event {
+            id: EventId::from_raw(2),
+            parent: None,
+            depth: 0,
+            kind: EventKind::Draw,
+            label: "draw indexed".to_owned(),
+            queue: 0,
+            submission: 1,
+            command: None,
+            pipeline: None,
+            bind_point: 0,
+            targets: vec![image],
+            depth_target: None,
+            attachments: vec![EventAttachment {
+                index: 0,
+                color_index: Some(0),
+                view: ObjectId::from_raw(5),
+                image,
+                subresource: None,
+                resolve: None,
+                resolve_subresource: None,
+                resolve_mode: None,
+                format: None,
+                usage: AttachmentUsage::COLOR,
+                layout: 0,
+                initial_layout: 0,
+                final_layout: 0,
+                load_op: 0,
+                store_op: 0,
+                stencil_load_op: 0,
+                stencil_store_op: 0,
+                clear: ClearValue::ZERO,
+                first_use: 0,
+                last_use: 0,
+                resolve_use: None,
+            }],
+            render_area: [0; 4],
+            view_mask: 0,
+            layer_count: 1,
+            edges: Vec::new(),
+            syncs: Vec::new(),
+            flows: Vec::new(),
+            state: None,
+            query: None,
+            draw: None,
+            pass: None,
+            render_pass: None,
+            device_event: None,
+            optical_flow_regions: None,
+            command_end: 0,
+            close_command_end: 0,
+            in_secondary: false,
+        };
+        let frame = lampas_frame::Frame {
+            frame: 3,
+            events: vec![event],
+            roots: Vec::new(),
+            draws: vec![0],
+            queues: Vec::new(),
+            warnings: Vec::new(),
+            unordered: Vec::new(),
+            address_patches: Vec::new(),
+        };
+        let report = super::draw_report(&capture, &frame, 2).expect("draw report");
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["frame"], 3);
+        assert_eq!(value["event"], 2);
+        assert_eq!(value["command"], "draw indexed");
+        assert_eq!(value["render_targets"][0]["resource"], 4);
+        assert_eq!(value["resources"], serde_json::json!([4]));
+        assert!(value["pipeline"].is_null());
     }
 }

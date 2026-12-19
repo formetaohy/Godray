@@ -31,9 +31,13 @@ fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
         dedup_blocks: u64::MAX,
         dedup_raw_bytes: u64::MAX,
         dedup_stored_bytes: u64::MAX,
+        dedup_references: u64::MAX,
+        dedup_reused_blocks: u64::MAX,
+        dedup_reused_bytes: u64::MAX,
     };
     saturated.account(Category::Command, 1, 1, true);
     saturated.account_dedup(1, 1);
+    saturated.account_dedup_reference(1, true);
     assert_eq!(saturated.chunks, u32::MAX);
     assert_eq!(saturated.raw_bytes, u64::MAX);
     assert_eq!(saturated.stored_bytes, u64::MAX);
@@ -42,14 +46,19 @@ fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
     assert_eq!(saturated.dedup_blocks, u64::MAX);
     assert_eq!(saturated.dedup_raw_bytes, u64::MAX);
     assert_eq!(saturated.dedup_stored_bytes, u64::MAX);
+    assert_eq!(saturated.dedup_references, u64::MAX);
+    assert_eq!(saturated.dedup_reused_blocks, u64::MAX);
+    assert_eq!(saturated.dedup_reused_bytes, u64::MAX);
 
     let mut left = StreamStats::default();
     left.account(Category::Texture, 30, 20, true);
     left.account_dedup(12, 8);
+    left.account_dedup_reference(12, false);
     let mut right = StreamStats::default();
     right.account(Category::Texture, 10, 5, false);
     right.account(Category::Metadata, 2, 2, false);
     right.account_dedup(4, 2);
+    right.account_dedup_reference(4, true);
     left.merge(&right);
     assert_eq!(left.chunks, 3);
     assert_eq!(left.raw_bytes, 42);
@@ -60,6 +69,14 @@ fn stream_stats_account_merge_saturate_and_report_capture_ratio() {
     assert_eq!(left.dedup_blocks, 2);
     assert_eq!(left.dedup_raw_bytes, 16);
     assert_eq!(left.dedup_stored_bytes, 10);
+    assert_eq!(left.dedup_references, 2);
+    assert_eq!(left.dedup_reused_blocks, 1);
+    assert_eq!(left.dedup_reused_bytes, 4);
+    assert_eq!(left.dedup_saved_bytes(1_000), 4);
+    assert_eq!(
+        left.dedup_summary(1_000),
+        "blocks=2 references=2 reusedBlocks=1 rawBytes=16 storedBytes=10 savedBytes=4"
+    );
 
     let capture = CaptureStats {
         api: GraphicsApi::Vulkan,

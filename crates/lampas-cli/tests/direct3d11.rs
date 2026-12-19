@@ -1575,6 +1575,26 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
     );
     let timing = run_command(format!("timing {quoted_capture}"));
     assert!(timing.text.contains("timing 0"), "{}", timing.text);
+
+    let history_json = run_command(format!("history {quoted_capture} 1 0 --json"));
+    assert_eq!(history_json.code, 0, "{}", history_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&history_json.text).unwrap();
+    assert_eq!(parsed["image"], 4);
+    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
+    assert_eq!(parsed["extent"], serde_json::json!([2, 2, 1]));
+    assert_eq!(parsed["x"], 1);
+    assert_eq!(parsed["y"], 0);
+    assert_eq!(parsed["aspect"], "color");
+    assert_eq!(parsed["writers"][0]["event"], 9);
+    assert_eq!(parsed["writers"][0]["kind"], "draw");
+    assert!(parsed["entries"].as_array().unwrap().len() >= 2);
+    assert!(parsed["entries"][0]["writer"]["event"].as_u64().is_some());
+
+    let timing_json = run_command(format!("timing {quoted_capture} --json"));
+    assert_eq!(timing_json.code, 0, "{}", timing_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&timing_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["timestamp_frequency"], 0);
 }
 
 #[test]
@@ -1699,6 +1719,26 @@ fn direct3d11_diff_compares_captures_and_content() {
             .contains("content buffer#0 end resource firstByte=0 left=0x01 right=0x02"),
         "{}",
         different.text
+    );
+    let json = run_command(format!(
+        "diff {} {} --content --json",
+        quoted(&left),
+        quoted(&right)
+    ));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["left_frame"], 1);
+    assert_eq!(parsed["right_frame"], 1);
+    assert_eq!(parsed["content_count"], 1);
+    assert_eq!(parsed["content_divergences"][0]["stage"], "end");
+    assert_eq!(
+        parsed["content_divergences"][0]["first_difference"]["left"],
+        1
+    );
+    assert_eq!(
+        parsed["content_divergences"][0]["first_difference"]["right"],
+        2
     );
     let failing = run_command(format!(
         "diff {} {} --content --fail-on-difference",
@@ -2665,6 +2705,33 @@ fn direct3d11_draw_reports_states_and_reflected_bindings() {
             draw.text
         );
     }
+
+    let draw_json = run_command(format!("draw {quoted_capture} 10 --json"));
+    assert_eq!(draw_json.code, 0, "{}", draw_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&draw_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 10);
+    assert!(parsed["pipeline"].is_null());
+    assert_eq!(parsed["stencil_ref"], 9);
+    assert_eq!(
+        parsed["blend_factor"],
+        serde_json::json!([0.5, 0.25, 0.125, 1.0])
+    );
+    assert_eq!(parsed["rasterizer"]["fill"], "WIREFRAME");
+    assert_eq!(parsed["rasterizer"]["cull"], "FRONT");
+    assert_eq!(parsed["blend"]["targets"][0]["write_mask"], 7);
+    assert_eq!(parsed["depth_stencil"]["depth_compare"], "LESS_OR_EQUAL");
+    assert_eq!(parsed["bindings"][0]["kind"], "cbuffer");
+    assert_eq!(parsed["bindings"][0]["resource"], 1);
+
+    let constants = run_command(format!("constants {quoted_capture} 10 --json"));
+    assert_eq!(constants.code, 0, "{}", constants.text);
+    let parsed: serde_json::Value = serde_json::from_str(&constants.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 10);
+    assert_eq!(parsed["bindings"][0]["kind"], "constantBuffer");
+    assert_eq!(parsed["bindings"][0]["resource"], 1);
+    assert!(parsed["bindings"][0]["values"].is_array());
 }
 
 #[test]

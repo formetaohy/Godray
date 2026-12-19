@@ -173,6 +173,17 @@ pub fn constants_text(
     stage_filter: Option<ShaderStage>,
     pdb_dirs: &[PathBuf],
 ) -> Result<String, Error> {
+    let constants = constants_report(capture, frame, event, stage_filter, pdb_dirs)?;
+    Ok(crate::constants::constants_text(&constants))
+}
+
+pub fn constants_report(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+    pdb_dirs: &[PathBuf],
+) -> Result<Constants, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Direct3D(
         lampas_direct3d::file::Error::MissingFrame { frame },
     ))?;
@@ -358,10 +369,9 @@ pub fn constants_text(
             bindings[binding_index].bytes = Some(bytes.to_vec());
         }
     }
-    let constants = Constants {
+    Ok(Constants {
         frame,
         event,
         bindings,
-    };
-    Ok(crate::constants::constants_text(&constants))
+    })
 }

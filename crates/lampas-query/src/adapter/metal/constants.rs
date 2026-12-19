@@ -193,6 +193,16 @@ pub fn constants_text(
     event: u32,
     stage_filter: Option<ShaderStage>,
 ) -> Result<String, Error> {
+    let constants = constants_report(capture, frame, event, stage_filter)?;
+    Ok(crate::constants::constants_text(&constants))
+}
+
+pub fn constants_report(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+) -> Result<Constants, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Metal(
         lampas_metal::file::Error::MissingFrame { frame },
     ))?;
@@ -489,9 +499,9 @@ pub fn constants_text(
             bindings[binding_index].bytes = Some(bytes.to_vec());
         }
     }
-    Ok(crate::constants::constants_text(&Constants {
+    Ok(Constants {
         frame,
         event,
         bindings,
-    }))
+    })
 }

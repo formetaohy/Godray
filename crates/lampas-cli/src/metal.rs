@@ -570,6 +570,7 @@ pub(crate) fn dispatch(
             capture,
             event,
             stage,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -577,12 +578,17 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::metal::constants_text(
+            let report = lampas_query::adapter::metal::constants_report(
                 &data,
                 index,
                 *event,
                 stage.map(crate::search::trace_stage),
-            )?))
+            )?;
+            Ok(Some(if *json {
+                crate::views::json(&report)?
+            } else {
+                lampas_query::constants::constants_text(&report)
+            }))
         }
         Command::Draw { capture, event, .. } => {
             if !is_metal(capture)? {
@@ -650,6 +656,7 @@ pub(crate) fn dispatch(
             layer,
             events,
             validate,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -657,18 +664,34 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::metal::history_text(
-                &data,
-                index,
-                *x,
-                *y,
-                *resource,
-                (*aspect).into(),
-                *mip,
-                *layer,
-                *events,
-                *validate,
-            )?))
+            let output = if *json {
+                lampas_query::adapter::metal::history_json(
+                    &data,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            } else {
+                lampas_query::adapter::metal::history_text(
+                    &data,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            };
+            Ok(Some(output))
         }
         Command::Pipelines { capture } => {
             if !is_metal(capture)? {
@@ -692,6 +715,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -735,6 +759,11 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
+                    if *json && values_requested {
+                        return Err(Error::JsonUnsupported {
+                            command: "instrumentation value trace",
+                        });
+                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -779,6 +808,18 @@ pub(crate) fn dispatch(
                         trace_stage,
                         *validate,
                     )?;
+                    if *json {
+                        let mut view = lampas_query::adapter::metal::shader_instrumentation_view(
+                            index, *event, &report,
+                        );
+                        if let Some(validation) = validation {
+                            view = view.with_validation(Some(lampas_query::view::ValidationView {
+                                errors: validation.errors,
+                                messages: validation.messages,
+                            }));
+                        }
+                        return Ok(Some(crate::views::json(&view)?));
+                    }
                     let mut text = lampas_query::adapter::metal::shader_instrumentation_text(
                         index, *event, &report,
                     );

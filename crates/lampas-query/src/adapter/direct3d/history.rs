@@ -502,6 +502,62 @@ pub fn history_text(
     events_limit: usize,
     validate: bool,
 ) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        false,
+    )
+}
+
+pub fn history_json(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_output(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+    json: bool,
+) -> Result<String, Error> {
     let resource = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -676,7 +732,11 @@ pub fn history_text(
         history::apply_variant_result(&mut history.entries[index], results);
         tested = tested.saturating_add(1);
     }
-    let mut out = crate::adapter::query_report::history_text(&history);
+    let mut out = if json {
+        crate::serde_support::pretty_json(&history)?
+    } else {
+        crate::adapter::query_report::history_text(&history)
+    };
     if validate {
         let outcome = lampas_direct3d::windows::replay(
             capture,
@@ -691,10 +751,12 @@ pub fn history_text(
             },
         )?;
         if let Some(validation) = outcome.comparison.validation {
-            use std::fmt::Write as _;
-            let _ = writeln!(out, "validation errors {}", validation.errors);
-            for message in &validation.messages {
-                let _ = writeln!(out, "validation {message}");
+            if !json {
+                use std::fmt::Write as _;
+                let _ = writeln!(out, "validation errors {}", validation.errors);
+                for message in &validation.messages {
+                    let _ = writeln!(out, "validation {message}");
+                }
             }
             if validation.errors > 0 {
                 return Err(Error::Direct3DValidation {

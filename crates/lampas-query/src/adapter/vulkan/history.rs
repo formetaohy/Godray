@@ -158,6 +158,66 @@ pub fn history_text(
     events_limit: usize,
     validate: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
+    history_output(
+        capture,
+        path,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        false,
+    )
+}
+
+pub fn history_json(
+    capture: &mut Capture,
+    path: &Path,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
+    history_output(
+        capture,
+        path,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_output(
+    capture: &mut Capture,
+    path: &Path,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+    json: bool,
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
     let image = match id {
         Some(id) => ObjectId::from_raw(id),
         None => capture
@@ -190,8 +250,13 @@ pub fn history_text(
         },
     )?;
     let history = convert(&report.history);
+    let value = if json {
+        crate::serde_support::pretty_json(&history)?
+    } else {
+        crate::adapter::query_report::history_text(&history)
+    };
     Ok(lampas_replay::ProbeResult {
-        value: crate::adapter::query_report::history_text(&history),
+        value,
         validation: report.validation,
     })
 }

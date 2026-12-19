@@ -5,6 +5,7 @@ pub mod frame;
 pub mod geometry;
 pub mod history;
 pub mod reflection;
+mod serde_support;
 pub mod statistics;
 pub mod timing;
 pub mod view;

@@ -837,6 +837,9 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
         format!("instrumentation {quoted}"),
         format!("summary {quoted} --json"),
         format!("validate {quoted} --json"),
+        format!("instrumentation {quoted} --json"),
+        format!("resources {quoted} --json"),
+        format!("timing {quoted} --json"),
     ]);
     assert_eq!(replies[0].code, 0, "{}", replies[0].text);
     for expected in [
@@ -845,7 +848,7 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
         "shaderInstrumentation numMetrics=1 perBasicBlock=true described=1",
         "instrumentationMetric index=0 name=cycles description=\"shader cycles\"",
         "contentCapture captured=2 capturedBytes=64 skipped=1 skippedBytes=8 reused=1 reusedBytes=32",
-        "contentDedup blocks=0 rawBytes=0 storedBytes=0 savedBytes=0",
+        "contentDedup blocks=0 references=0 reusedBlocks=0 rawBytes=0 storedBytes=0 savedBytes=0",
     ] {
         assert!(
             replies[0].text.contains(expected),
@@ -890,6 +893,42 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
     assert_eq!(validate["content_capture"]["captured"], 2);
     assert_eq!(validate["content_capture"]["skipped_bytes"], 8);
     assert_eq!(validate["content_dedup"]["blocks"], 0);
+    assert!(validate["content_dedup"].get("references").is_some());
+    assert!(validate["content_dedup"].get("reused_blocks").is_some());
+
+    let instrumentation: serde_json::Value = serde_json::from_str(&replies[5].text).unwrap();
+    assert_eq!(replies[5].code, 0, "{}", replies[5].text);
+    assert_eq!(instrumentation["frame"], 1);
+    assert_eq!(instrumentation["objects"][0]["id"], 11);
+    assert_eq!(instrumentation["objects"][0]["metric_count"], 1);
+    assert_eq!(
+        instrumentation["objects"][0]["metrics"][0]["name"],
+        "cycles"
+    );
+    assert_eq!(instrumentation["values"][0]["instrumentation"], 11);
+    assert_eq!(instrumentation["values"][0]["result"], "incomplete");
+    assert_eq!(instrumentation["values"][0]["flags"], 1);
+    assert_eq!(instrumentation["values"][0]["blocks"][0]["result_index"], 1);
+    assert_eq!(
+        instrumentation["values"][0]["blocks"][0]["counters"],
+        serde_json::json!([99])
+    );
+
+    let resources: serde_json::Value = serde_json::from_str(&replies[6].text).unwrap();
+    assert_eq!(replies[6].code, 0, "{}", replies[6].text);
+    assert_eq!(resources["frame"], 1);
+    assert!(
+        resources["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|resource| resource["id"] == 11 && resource["kind"] == "shader_instrumentation")
+    );
+
+    let timing: serde_json::Value = serde_json::from_str(&replies[7].text).unwrap();
+    assert_eq!(replies[7].code, 0, "{}", replies[7].text);
+    assert_eq!(timing["frame"], 1);
+    assert_eq!(timing["timestamp_frequency"], 0);
 }
 
 #[test]

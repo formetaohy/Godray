@@ -27,6 +27,9 @@ fn validation() -> Validation {
         dedup_blocks: 0,
         dedup_raw_bytes: 0,
         dedup_stored_bytes: 0,
+        dedup_references: 0,
+        dedup_reused_blocks: 0,
+        dedup_reused_bytes: 0,
         events: 0,
         submissions: 0,
         presents: 0,
@@ -99,7 +102,7 @@ compressed 5
 resources 9
 content 3 2KiB
 contentCapture captured=0 capturedBytes=0 skipped=0 skippedBytes=0 reused=0 reusedBytes=0
-contentDedup blocks=0 rawBytes=0 storedBytes=0 savedBytes=0
+contentDedup blocks=0 references=0 reusedBlocks=0 rawBytes=0 storedBytes=0 savedBytes=0
 events 7
 submits 11 presents 2
 warnings 4

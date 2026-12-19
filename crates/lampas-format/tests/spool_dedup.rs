@@ -102,6 +102,15 @@ fn content_dedup_skips_repeated_blocks_across_resources() {
     assert_eq!(first.len(), 2);
     assert_eq!(spool.chunk_count(), 2);
     assert_eq!(spool.dedup_index().len(), 2);
+    let stats = spool.stats();
+    assert_eq!(stats.dedup_blocks, 2);
+    assert_eq!(stats.dedup_references, 4);
+    assert_eq!(stats.dedup_reused_blocks, 2);
+    assert_eq!(stats.dedup_reused_bytes, data.len() as u64);
+    assert_eq!(
+        stats.dedup_saved_bytes(data.len() as u64 * 2),
+        data.len() as u64
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 

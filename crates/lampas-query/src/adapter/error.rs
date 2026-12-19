@@ -34,6 +34,8 @@ pub enum Error {
     Direct3D(#[from] lampas_direct3d::file::Error),
     #[error("{0}")]
     Metal(#[from] lampas_metal::file::Error),
+    #[error("json encoding failure: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("{0}")]
     Image(#[from] lampas_image::Error),
     #[error("io: {0}")]

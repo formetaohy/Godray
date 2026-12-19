@@ -692,6 +692,7 @@ pub(crate) fn dispatch(
             event,
             stage,
             debug,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -699,13 +700,18 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d11::constants_text(
+            let report = lampas_query::adapter::direct3d11::constants_report(
                 &data,
                 index,
                 *event,
                 stage.map(crate::search::trace_stage),
                 &debug.pdb_dir,
-            )?))
+            )?;
+            Ok(Some(if *json {
+                crate::views::json(&report)?
+            } else {
+                lampas_query::constants::constants_text(&report)
+            }))
         }
         Command::Draw { capture, event, .. } => {
             if !is_direct3d11(capture)? {
@@ -741,6 +747,7 @@ pub(crate) fn dispatch(
             layer,
             events,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -748,18 +755,34 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d11::history_text(
-                &data,
-                index,
-                *x,
-                *y,
-                *resource,
-                (*aspect).into(),
-                *mip,
-                *layer,
-                *events,
-                *validate,
-            )?))
+            let output = if *json {
+                lampas_query::adapter::direct3d11::history_json(
+                    &data,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            } else {
+                lampas_query::adapter::direct3d11::history_text(
+                    &data,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            };
+            Ok(Some(output))
         }
         Command::Geometry {
             capture,
@@ -817,6 +840,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -853,9 +877,15 @@ pub(crate) fn dispatch(
                             messages: validation.messages.join("\n"),
                         });
                     }
-                    Ok(Some(
-                        lampas_query::adapter::direct3d11::instrumentation_text(index, &report),
-                    ))
+                    Ok(Some(if *json {
+                        crate::views::json(
+                            &lampas_query::adapter::direct3d11::instrumentation_view(
+                                index, &report,
+                            ),
+                        )?
+                    } else {
+                        lampas_query::adapter::direct3d11::instrumentation_text(index, &report)
+                    }))
                 }
                 (Some(event), Some(stage)) => {
                     if export.is_some() {
@@ -871,6 +901,11 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
+                    if *json && values_requested {
+                        return Err(Error::JsonUnsupported {
+                            command: "instrumentation value trace",
+                        });
+                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -899,6 +934,12 @@ pub(crate) fn dispatch(
                         shader_stage,
                         *validate,
                     )?;
+                    if *json {
+                        let view = lampas_query::adapter::direct3d11::shader_instrumentation_view(
+                            index, *event, &report,
+                        );
+                        return Ok(Some(crate::views::json(&view)?));
+                    }
                     let mut text = lampas_query::adapter::direct3d11::shader_instrumentation_text(
                         index, *event, &report,
                     );

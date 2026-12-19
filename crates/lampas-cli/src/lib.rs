@@ -626,6 +626,8 @@ enum Command {
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Show captured GPU device fault reports and shader abort messages")]
     Fault { capture: PathBuf },
@@ -664,6 +666,8 @@ enum Command {
         kind: Option<String>,
         #[arg(long, help = "Only list resources read or written by this event")]
         event: Option<u32>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Show which events read or write a resource")]
     Usage {
@@ -672,6 +676,8 @@ enum Command {
         capture: PathBuf,
         #[arg(help = "Resource id from the resources listing")]
         resource: u32,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Export captured buffer or image content")]
     Content {
@@ -934,6 +940,8 @@ enum Command {
         events: usize,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1080,6 +1088,8 @@ enum Command {
         event: u32,
         #[arg(long, value_enum, help = "Only show constants for this shader stage")]
         stage: Option<ShaderTraceArg>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
         #[command(flatten)]
@@ -1156,6 +1166,8 @@ enum Command {
         records: u32,
         #[arg(long, help = "Enable the validation layer during instrumentation")]
         validate: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1176,6 +1188,8 @@ enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Shrink a capture to the smallest frame that still satisfies an oracle")]
     Minimize {
@@ -1286,6 +1300,8 @@ enum Command {
             help = "Frame to compare from the right capture; defaults to --frame"
         )]
         right_frame: Option<u32>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Inspect or install the capture layer")]
     Layer {
@@ -1494,6 +1510,17 @@ pub(crate) fn finish_probe(
     validation: Option<&lampas_replay::ValidationReport>,
 ) -> Result<String, Error> {
     let errors = report::validation(&mut text, validation);
+    if errors > 0 {
+        return Err(Error::ReplayValidation { count: errors }.with_output(text));
+    }
+    Ok(text)
+}
+
+pub(crate) fn finish_probe_json(
+    text: String,
+    validation: Option<&lampas_replay::ValidationReport>,
+) -> Result<String, Error> {
+    let errors = validation.map_or(0, lampas_replay::ValidationReport::errors);
     if errors > 0 {
         return Err(Error::ReplayValidation { count: errors }.with_output(text));
     }
@@ -2102,6 +2129,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             fail_on_difference,
             left_frame,
             right_frame,
+            json,
             ..
         } => diff::run(
             &left,
@@ -2111,6 +2139,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             content,
             limit,
             fail_on_difference,
+            json,
         )?,
         Command::Annotations { .. } | Command::Annotate { .. } => {
             unreachable!("annotations dispatch before backend adapters")

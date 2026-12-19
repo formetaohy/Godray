@@ -205,6 +205,18 @@ pub fn constants_text(
     event_id: u32,
     stage_filter: Option<ShaderStage>,
 ) -> Result<String, Error> {
+    let constants = constants_report(capture, path, model, frame_index, event_id, stage_filter)?;
+    Ok(crate::constants::constants_text(&constants))
+}
+
+pub fn constants_report(
+    capture: &mut Capture,
+    path: &Path,
+    model: &Frame,
+    frame_index: u32,
+    event_id: u32,
+    stage_filter: Option<ShaderStage>,
+) -> Result<Constants, Error> {
     let event = model
         .events
         .iter()
@@ -473,12 +485,11 @@ pub fn constants_text(
             binding.issue = Some("buffer content is unavailable in the capture".to_owned());
         }
     }
-    let constants = Constants {
+    Ok(Constants {
         frame: frame_index,
         event: event_id,
         bindings,
-    };
-    Ok(crate::constants::constants_text(&constants))
+    })
 }
 
 #[cfg(test)]

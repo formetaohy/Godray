@@ -1,6 +1,6 @@
 use lampas_core::ObjectId;
 use lampas_direct3d::windows::D3D11ShaderInstrumentationReport;
-use lampas_query::adapter::direct3d11::shader_instrumentation_text;
+use lampas_query::adapter::direct3d11::{shader_instrumentation_text, shader_instrumentation_view};
 use lampas_shader::counts::{Block, Counters, Instruction, Plan};
 use lampas_shader::trace::TraceStage;
 
@@ -56,4 +56,13 @@ fn direct3d11_shader_instrumentation_text_lists_blocks_and_instruction_counts() 
     assert!(text.contains("instruction index=0 block=0 count=18 text=\"if @4\""));
     assert!(text.contains("instruction index=1 block=1 count=9 text=\"mov r0.x\""));
     assert!(text.contains("instruction index=2 block=1 count=9 text=\"ret @12\""));
+    let view = serde_json::to_value(shader_instrumentation_view(1, 9, &report)).unwrap();
+    assert_eq!(view["frame"], 1);
+    assert_eq!(view["event"], 9);
+    assert_eq!(view["stage"], "vertex");
+    assert!(view["pipeline"].is_null());
+    assert_eq!(view["shader"], 5);
+    assert_eq!(view["shader_object"], false);
+    assert_eq!(view["blocks"][0]["count"], 18);
+    assert_eq!(view["instructions"][0]["text"], "if @4");
 }

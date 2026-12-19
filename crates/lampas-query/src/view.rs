@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
-use crate::{DrawParameters, Event, EventKind, Frame};
+use crate::{DrawParameters, Event, EventKind, Frame, ResourceInfo, TimingInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DrawView {
@@ -255,6 +257,178 @@ impl PassView {
 pub struct PassesView {
     pub frame: u32,
     pub passes: Vec<PassView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResourcesView {
+    pub frame: u32,
+    pub resources: Vec<ResourceInfo>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TimingView {
+    pub frame: u32,
+    #[serde(flatten)]
+    pub timing: TimingInfo,
+    pub total_nanoseconds: f64,
+}
+
+impl TimingView {
+    pub fn new(frame: u32, timing: Option<TimingInfo>) -> Self {
+        let timing = timing.unwrap_or_default();
+        let total_nanoseconds = timing.total_nanoseconds();
+        Self {
+            frame,
+            timing,
+            total_nanoseconds,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ValidationView {
+    pub errors: usize,
+    pub messages: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CounterBlockView {
+    pub index: u32,
+    pub count: u64,
+    pub first_instruction: u32,
+    pub instructions: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CounterInstructionView {
+    pub index: u32,
+    pub block: u32,
+    pub count: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ShaderInstrumentationView {
+    pub frame: u32,
+    pub event: u32,
+    pub stage: String,
+    pub pipeline: Option<u32>,
+    pub shader: Option<u32>,
+    pub shader_object: bool,
+    pub group: Option<u32>,
+    pub blocks: Vec<CounterBlockView>,
+    pub instructions: Vec<CounterInstructionView>,
+    pub validation: Option<ValidationView>,
+}
+
+impl ShaderInstrumentationView {
+    pub fn new(
+        frame: u32,
+        event: u32,
+        stage: &'static str,
+        pipeline: Option<u32>,
+        shader: Option<u32>,
+        shader_object: bool,
+        group: Option<u32>,
+        layout: &lampas_shader::counts::Plan,
+        counters: &lampas_shader::counts::Counters,
+    ) -> Self {
+        let blocks = layout
+            .blocks
+            .iter()
+            .map(|block| CounterBlockView {
+                index: block.index,
+                count: counters
+                    .blocks
+                    .get(block.index as usize)
+                    .copied()
+                    .unwrap_or_default(),
+                first_instruction: block.first_instruction,
+                instructions: block.instruction_count,
+            })
+            .collect();
+        let instructions = layout
+            .instructions
+            .iter()
+            .map(|instruction| CounterInstructionView {
+                index: instruction.index,
+                block: instruction.block,
+                count: counters
+                    .instructions
+                    .get(instruction.index as usize)
+                    .copied()
+                    .unwrap_or_default(),
+                text: instruction.text.clone(),
+            })
+            .collect();
+        Self {
+            frame,
+            event,
+            stage: stage.to_owned(),
+            pipeline,
+            shader,
+            shader_object,
+            group,
+            blocks,
+            instructions,
+            validation: None,
+        }
+    }
+
+    pub fn with_validation(mut self, validation: Option<ValidationView>) -> Self {
+        self.validation = validation;
+        self
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentationMetricView {
+    pub index: usize,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentationEventView {
+    pub event: u32,
+    pub kind: String,
+    pub metrics: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentationObjectView {
+    pub id: u32,
+    pub metric_count: u32,
+    pub metrics: Vec<InstrumentationMetricView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentationValueBlockView {
+    pub result_index: u32,
+    pub result_sub_index: u32,
+    pub stages: String,
+    pub basic_block_index: u32,
+    pub counters: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentationValueView {
+    pub index: usize,
+    pub instrumentation: u32,
+    pub result: String,
+    pub flags: u32,
+    pub metric_count: u32,
+    pub blocks: Vec<InstrumentationValueBlockView>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct InstrumentationView {
+    pub frame: u32,
+    pub metrics: Vec<InstrumentationMetricView>,
+    pub events: Vec<InstrumentationEventView>,
+    pub objects: Vec<InstrumentationObjectView>,
+    pub values: Vec<InstrumentationValueView>,
+    pub validation: Option<ValidationView>,
 }
 
 pub fn frames_text(view: &FramesView) -> String {

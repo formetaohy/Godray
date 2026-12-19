@@ -3170,7 +3170,7 @@ fn d3d12_state(capture: &Capture, frame: u32, event: u32) -> Result<D3d12State, 
     D3d12State::state_at(capture, frame, event)
 }
 
-pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::DrawReport, Error> {
     let state = d3d12_state(capture, frame, event)?;
     let command = frame_commands(capture, frame)[event as usize - 1];
     let mut report = crate::DrawReport::new(
@@ -3510,6 +3510,11 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
     let resources = crate::adapter::direct3d::command_resources(capture, frame, command);
     let unique: BTreeSet<u32> = resources.iter().map(|resource| resource.raw()).collect();
     report.resources = unique.into_iter().map(ObjectId::from_raw).collect();
+    Ok(report)
+}
+
+pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+    let report = draw_report(capture, frame, event)?;
     Ok(crate::adapter::query_report::draw_text(&report))
 }
 
@@ -4323,6 +4328,75 @@ pub fn instrumentation_text(frame: u32, report: &InstrumentationReport) -> Strin
         }
     }
     out
+}
+
+pub fn instrumentation_view(
+    frame: u32,
+    report: &InstrumentationReport,
+) -> crate::view::InstrumentationView {
+    use crate::view::{
+        InstrumentationEventView, InstrumentationMetricView, InstrumentationView, ValidationView,
+    };
+    use std::collections::BTreeMap;
+    let metrics = INSTRUMENTATION_METRICS
+        .iter()
+        .enumerate()
+        .map(|(index, (name, description))| InstrumentationMetricView {
+            index,
+            name: (*name).to_owned(),
+            description: (*description).to_owned(),
+        })
+        .collect();
+    let events = report
+        .events
+        .iter()
+        .map(|event| {
+            let values: BTreeMap<String, u64> = INSTRUMENTATION_METRICS
+                .iter()
+                .enumerate()
+                .map(|(index, (name, _))| {
+                    (
+                        (*name).to_owned(),
+                        event.metrics.get(index).copied().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            InstrumentationEventView {
+                event: event.event,
+                kind: event.kind.to_owned(),
+                metrics: values,
+            }
+        })
+        .collect();
+    InstrumentationView {
+        frame,
+        metrics,
+        events,
+        objects: Vec::new(),
+        values: Vec::new(),
+        validation: report.validation.as_ref().map(|validation| ValidationView {
+            errors: validation.errors,
+            messages: validation.messages.clone(),
+        }),
+    }
+}
+
+pub fn shader_instrumentation_view(
+    frame: u32,
+    event: u32,
+    report: &lampas_direct3d::windows::ShaderInstrumentationReport,
+) -> crate::view::ShaderInstrumentationView {
+    crate::view::ShaderInstrumentationView::new(
+        frame,
+        event,
+        report.stage.name(),
+        Some(report.pipeline.raw()),
+        None,
+        false,
+        None,
+        &report.layout,
+        &report.counters,
+    )
 }
 
 pub fn profile_text(capture: &Capture, frame: u32, profile: &Profile) -> String {

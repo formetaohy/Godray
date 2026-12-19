@@ -373,6 +373,7 @@ pub(crate) fn dispatch(
             layer,
             events,
             validate,
+            json,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -381,28 +382,46 @@ pub(crate) fn dispatch(
             let entry = session.load(capture)?;
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let mut data = entry.borrow_mut();
-            let result = lampas_query::adapter::vulkan::history_text(
-                &mut data,
-                capture,
-                index,
-                *x,
-                *y,
-                *resource,
-                (*aspect).into(),
-                *mip,
-                *layer,
-                *events,
-                *validate,
-            )?;
-            Ok(Some(crate::finish_probe(
-                result.value,
-                result.validation.as_ref(),
-            )?))
+            let result = if *json {
+                lampas_query::adapter::vulkan::history_json(
+                    &mut data,
+                    capture,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            } else {
+                lampas_query::adapter::vulkan::history_text(
+                    &mut data,
+                    capture,
+                    index,
+                    *x,
+                    *y,
+                    *resource,
+                    (*aspect).into(),
+                    *mip,
+                    *layer,
+                    *events,
+                    *validate,
+                )?
+            };
+            Ok(Some(if *json {
+                crate::finish_probe_json(result.value, result.validation.as_ref())?
+            } else {
+                crate::finish_probe(result.value, result.validation.as_ref())?
+            }))
         }
         Command::Constants {
             capture,
             event,
             stage,
+            json,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -412,14 +431,19 @@ pub(crate) fn dispatch(
             let index = select_frame(&entry.borrow(), capture, frame)?;
             let model = session.frame(capture, index)?;
             let mut data = entry.borrow_mut();
-            Ok(Some(lampas_query::adapter::vulkan::constants_text(
+            let report = lampas_query::adapter::vulkan::constants_report(
                 &mut data,
                 capture,
                 &model,
                 index,
                 *event,
                 stage.map(crate::search::trace_stage),
-            )?))
+            )?;
+            Ok(Some(if *json {
+                crate::views::json(&report)?
+            } else {
+                lampas_query::constants::constants_text(&report)
+            }))
         }
         Command::Messages {
             capture,
@@ -552,6 +576,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_vulkan(capture)? {
@@ -574,6 +599,12 @@ pub(crate) fn dispatch(
                     }
                     let entry = session.load(capture)?;
                     let data = entry.borrow();
+                    if *json {
+                        let index = data.selected_frame(frame).unwrap_or(0);
+                        let view =
+                            lampas_query::adapter::vulkan::instrumentation_view(&data, index);
+                        return Ok(Some(crate::views::json(&view)?));
+                    }
                     Ok(Some(lampas_query::adapter::vulkan::instrumentation_text(
                         &data,
                     )))
@@ -591,6 +622,11 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
+                    if *json && values_requested {
+                        return Err(Error::JsonUnsupported {
+                            command: "instrumentation value trace",
+                        });
+                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -624,6 +660,30 @@ pub(crate) fn dispatch(
                         *group,
                         *validate,
                     )?;
+                    if *json {
+                        let mut view = lampas_query::view::ShaderInstrumentationView::new(
+                            index,
+                            *event,
+                            report.stage.name(),
+                            Some(report.pipeline.raw()),
+                            Some(report.shader.raw()),
+                            report.shader_object,
+                            report.group,
+                            &report.plan,
+                            &report.counters,
+                        );
+                        if let Some(validation) = report.validation.as_ref() {
+                            view = view.with_validation(Some(lampas_query::view::ValidationView {
+                                errors: validation.errors(),
+                                messages: validation.messages.clone(),
+                            }));
+                        }
+                        let text = crate::views::json(&view)?;
+                        return Ok(Some(crate::finish_probe_json(
+                            text,
+                            report.validation.as_ref(),
+                        )?));
+                    }
                     let mut text = lampas_query::adapter::vulkan::shader_instrumentation_text(
                         index,
                         *event,

@@ -3986,6 +3986,34 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         "{}",
         second.text
     );
+
+    let draw_json = run_command(format!("draw {quoted_capture} 9 --json"));
+    assert_eq!(draw_json.code, 0, "{}", draw_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&draw_json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 9);
+    assert_eq!(parsed["pipeline"], 10);
+    assert_eq!(parsed["pipeline_kind"], "pipeline-graphics");
+    assert_eq!(parsed["stencil_ref"], 9);
+    assert_eq!(parsed["root_parameters"][0]["kind"], "table");
+    assert_eq!(parsed["bindings"][0]["kind"], "cbuffer");
+    assert_eq!(parsed["bindings"][0]["resource"], 1);
+    assert_eq!(parsed["rasterizer"]["fill"], "WIREFRAME");
+    assert_eq!(parsed["depth_stencil"]["depth_compare"], "LESS_OR_EQUAL");
+
+    let constants = run_command(format!("constants {quoted_capture} 9 --json"));
+    assert_eq!(constants.code, 0, "{}", constants.text);
+    let parsed: serde_json::Value = serde_json::from_str(&constants.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 9);
+    assert_eq!(parsed["bindings"][0]["kind"], "constantBuffer");
+    assert!(parsed["bindings"][0]["values"].is_array());
+
+    let timing = run_command(format!("timing {quoted_capture} --json"));
+    assert_eq!(timing.code, 0, "{}", timing.text);
+    let parsed: serde_json::Value = serde_json::from_str(&timing.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["timestamp_frequency"], 0);
 }
 
 #[test]

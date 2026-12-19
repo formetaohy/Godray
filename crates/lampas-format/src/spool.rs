@@ -391,6 +391,8 @@ impl ChunkSpool {
     ) -> Result<bool, Error> {
         self.ensure_healthy()?;
         if self.dedup_seen.contains(&block.key()) {
+            self.stats
+                .account_dedup_reference(block.data.len() as u64, true);
             return Ok(false);
         }
         let encoded = Self::encode_dedup_block(category, block)?;
@@ -462,9 +464,20 @@ impl ChunkSpool {
 
     pub fn append_encoded(&mut self, encoded: Encoded) -> Result<(), Error> {
         let dedup = encoded.dedup_key.map(|key| (key, self.len()));
+        let reused = encoded
+            .dedup_key
+            .is_some_and(|key| self.dedup_seen.contains(&key));
         self.append(&encoded.bytes)?;
         if let Some((key, offset)) = dedup {
             self.register_dedup(key, offset);
+            self.stats.account_dedup(
+                encoded.raw.saturating_sub(DEDUP_KEY_BYTES as u64),
+                encoded.stored.saturating_sub(DEDUP_KEY_BYTES as u64),
+            );
+            self.stats.account_dedup_reference(
+                encoded.raw.saturating_sub(DEDUP_KEY_BYTES as u64),
+                reused,
+            );
         }
         self.chunks = self
             .chunks
