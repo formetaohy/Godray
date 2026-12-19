@@ -2252,6 +2252,17 @@ pub struct DeviceNext {
         Option<crate::present_timing::FnGetSwapchainTimeDomainProperties>,
     pub get_past_presentation_timing_ext:
         Option<crate::present_timing::FnGetPastPresentationTiming>,
+    pub cmd_set_compute_occupancy_priority_nv:
+        Option<crate::scheduling::FnCmdSetComputeOccupancyPriorityNv>,
+    pub cmd_set_dispatch_parameters_arm: Option<crate::scheduling::FnCmdSetDispatchParametersArm>,
+    pub set_latency_sleep_mode_nv: Option<crate::latency::FnSetLatencySleepModeNv>,
+    pub latency_sleep_nv: Option<crate::latency::FnLatencySleepNv>,
+    pub set_latency_marker_nv: Option<crate::latency::FnSetLatencyMarkerNv>,
+    pub get_latency_timings_nv: Option<crate::latency::FnGetLatencyTimingsNv>,
+    pub queue_notify_out_of_band_nv: Option<crate::latency::FnQueueNotifyOutOfBandNv>,
+    pub wait_for_present_khr: Option<crate::latency::FnWaitForPresentKhr>,
+    pub wait_for_present2_khr: Option<crate::latency::FnWaitForPresent2Khr>,
+    pub anti_lag_update_amd: Option<crate::latency::FnAntiLagUpdateAmd>,
     pub get_device_proc_addr: GetDeviceProcAddr,
     pub get_calibrated_timestamps: Option<FnGetCalibratedTimestamps>,
     pub get_image_subresource_layout: Option<FnGetImageSubresourceLayout>,
@@ -3171,6 +3182,18 @@ impl DeviceNext {
                     c"vkGetSwapchainTimeDomainPropertiesEXT"
                 ),
                 get_past_presentation_timing_ext: load_optional!(c"vkGetPastPresentationTimingEXT"),
+                cmd_set_compute_occupancy_priority_nv: load_optional!(
+                    c"vkCmdSetComputeOccupancyPriorityNV"
+                ),
+                cmd_set_dispatch_parameters_arm: load_optional!(c"vkCmdSetDispatchParametersARM"),
+                set_latency_sleep_mode_nv: load_optional!(c"vkSetLatencySleepModeNV"),
+                latency_sleep_nv: load_optional!(c"vkLatencySleepNV"),
+                set_latency_marker_nv: load_optional!(c"vkSetLatencyMarkerNV"),
+                get_latency_timings_nv: load_optional!(c"vkGetLatencyTimingsNV"),
+                queue_notify_out_of_band_nv: load_optional!(c"vkQueueNotifyOutOfBandNV"),
+                wait_for_present_khr: load_optional!(c"vkWaitForPresentKHR"),
+                wait_for_present2_khr: load_optional!(c"vkWaitForPresent2KHR"),
+                anti_lag_update_amd: load_optional!(c"vkAntiLagUpdateAMD"),
                 get_device_proc_addr,
             }
         }

@@ -44,6 +44,15 @@ fn dynamic_states_round_trip_and_reject_invalid_values() {
         DynamicState::ShadingRateImageEnable(true),
         DynamicState::RepresentativeFragmentTestEnable(true),
         DynamicState::AttachmentFeedbackLoopEnable(0xF),
+        DynamicState::ComputeOccupancyPriority {
+            priority: 0.75,
+            throttling: 0.5,
+        },
+        DynamicState::DispatchParameters {
+            work_group_batch_size: 4,
+            max_queued_work_group_batches: 2,
+            max_warps_per_shader_core: 8,
+        },
         DynamicState::FragmentShadingRateEnum {
             rate: 8,
             combiner_ops: [0, 1],

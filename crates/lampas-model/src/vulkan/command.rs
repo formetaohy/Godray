@@ -2572,7 +2572,9 @@ impl DynamicState {
             | Self::ShadingRateImageEnable(_)
             | Self::FragmentShadingRateEnum { .. }
             | Self::RepresentativeFragmentTestEnable(_)
-            | Self::AttachmentFeedbackLoopEnable(_) => 0,
+            | Self::AttachmentFeedbackLoopEnable(_)
+            | Self::ComputeOccupancyPriority { .. }
+            | Self::DispatchParameters { .. } => 0,
         };
         (std::mem::size_of::<Self>() as u64).saturating_add(heap)
     }

@@ -13,6 +13,28 @@ pub struct SamplerCustomBorderColorIndexCreateInfo {
     pub index: u32,
 }
 
+#[repr(C)]
+pub struct ComputeOccupancyPriorityParameters {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub occupancy_priority: f32,
+    pub occupancy_throttling: f32,
+}
+
+#[repr(C)]
+pub struct DispatchParameters {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub work_group_batch_size: u32,
+    pub max_queued_work_group_batches: u32,
+    pub max_warps_per_shader_core: u32,
+}
+
+pub type FnCmdSetComputeOccupancyPriorityNv =
+    unsafe extern "system" fn(vk::CommandBuffer, *const ComputeOccupancyPriorityParameters);
+pub type FnCmdSetDispatchParametersArm =
+    unsafe extern "system" fn(vk::CommandBuffer, *const DispatchParameters);
+
 pub fn image_layout(raw: u32) -> vk::ImageLayout {
     match vk::ImageLayout::from_raw(raw as i32) {
         vk::ImageLayout::PRESENT_SRC_KHR | vk::ImageLayout::SHARED_PRESENT_KHR => {
@@ -305,6 +327,8 @@ pub struct OptionalCommands {
     pub set_fragment_shading_rate_enum: Option<FnCmdSetFragmentShadingRateEnum>,
     pub set_representative_fragment_test_enable: Option<FnCmdSetBool>,
     pub set_attachment_feedback_loop_enable: Option<FnCmdSetUint>,
+    pub set_compute_occupancy_priority: Option<FnCmdSetComputeOccupancyPriorityNv>,
+    pub set_dispatch_parameters: Option<FnCmdSetDispatchParametersArm>,
     pub set_depth_clamp_range: Option<crate::address::FnCmdSetDepthClampRange>,
     pub create_micromap: Option<vk::PFN_vkCreateMicromapEXT>,
     pub destroy_micromap: Option<vk::PFN_vkDestroyMicromapEXT>,

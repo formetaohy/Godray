@@ -866,6 +866,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetAttachmentFeedbackLoopEnableEXT" => {
             entry(crate::command::set_attachment_feedback_loop_enable as *const ())
         }
+        b"vkCmdSetComputeOccupancyPriorityNV" => {
+            entry(crate::scheduling::set_compute_occupancy_priority as *const ())
+        }
+        b"vkCmdSetDispatchParametersARM" => {
+            entry(crate::scheduling::set_dispatch_parameters as *const ())
+        }
         b"vkCmdBindShadingRateImageNV" => {
             entry(crate::command::bind_shading_rate_image as *const ())
         }
@@ -967,6 +973,14 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
             entry(crate::wait::wait_semaphores as *const ())
         }
         b"vkQueuePresentKHR" => entry(crate::queue::present as *const ()),
+        b"vkSetLatencySleepModeNV" => entry(crate::latency::set_latency_sleep_mode as *const ()),
+        b"vkLatencySleepNV" => entry(crate::latency::latency_sleep as *const ()),
+        b"vkSetLatencyMarkerNV" => entry(crate::latency::set_latency_marker as *const ()),
+        b"vkGetLatencyTimingsNV" => entry(crate::latency::get_latency_timings as *const ()),
+        b"vkQueueNotifyOutOfBandNV" => entry(crate::latency::queue_notify_out_of_band as *const ()),
+        b"vkWaitForPresentKHR" => entry(crate::latency::wait_for_present as *const ()),
+        b"vkWaitForPresent2KHR" => entry(crate::latency::wait_for_present2 as *const ()),
+        b"vkAntiLagUpdateAMD" => entry(crate::latency::anti_lag_update as *const ()),
         b"vkSetDebugUtilsObjectNameEXT" => {
             entry(crate::object::set_debug_utils_object_name as *const ())
         }

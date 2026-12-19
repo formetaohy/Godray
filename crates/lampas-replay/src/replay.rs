@@ -7944,6 +7944,42 @@ impl Replayer {
                     };
                     set(buffer, value);
                 }
+                DynamicState::ComputeOccupancyPriority {
+                    priority,
+                    throttling,
+                } => {
+                    let Some(set) = self.realm().optional.set_compute_occupancy_priority else {
+                        return Err(Error::MissingExtension(
+                            "VK_NV_compute_occupancy_priority, which the capture sets compute occupancy priority with",
+                        ));
+                    };
+                    let parameters = crate::context::ComputeOccupancyPriorityParameters {
+                        s_type: 1_000_645_000,
+                        p_next: std::ptr::null(),
+                        occupancy_priority: priority,
+                        occupancy_throttling: throttling,
+                    };
+                    set(buffer, &parameters);
+                }
+                DynamicState::DispatchParameters {
+                    work_group_batch_size,
+                    max_queued_work_group_batches,
+                    max_warps_per_shader_core,
+                } => {
+                    let Some(set) = self.realm().optional.set_dispatch_parameters else {
+                        return Err(Error::MissingExtension(
+                            "VK_ARM_scheduling_controls, which the capture sets dispatch parameters with",
+                        ));
+                    };
+                    let parameters = crate::context::DispatchParameters {
+                        s_type: 1_000_417_003,
+                        p_next: std::ptr::null(),
+                        work_group_batch_size,
+                        max_queued_work_group_batches,
+                        max_warps_per_shader_core,
+                    };
+                    set(buffer, &parameters);
+                }
             }
         }
         Ok(())

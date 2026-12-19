@@ -1028,6 +1028,30 @@ pub fn set_attachment_feedback_loop_enable(
     });
 }
 
+pub fn set_compute_occupancy_priority(
+    entry: &crate::state::RecordingEntry,
+    priority: f32,
+    throttling: f32,
+) {
+    emit_scalar(entry, DynamicKind::ComputeOccupancyPriority, |writer| {
+        writer.f32(priority);
+        writer.f32(throttling);
+    });
+}
+
+pub fn set_dispatch_parameters(
+    entry: &crate::state::RecordingEntry,
+    work_group_batch_size: u32,
+    max_queued_work_group_batches: u32,
+    max_warps_per_shader_core: u32,
+) {
+    emit_scalar(entry, DynamicKind::DispatchParameters, |writer| {
+        writer.u32(work_group_batch_size);
+        writer.u32(max_queued_work_group_batches);
+        writer.u32(max_warps_per_shader_core);
+    });
+}
+
 pub fn bind_shading_rate_image(
     entry: &crate::state::RecordingEntry,
     view: lampas_core::ObjectId,

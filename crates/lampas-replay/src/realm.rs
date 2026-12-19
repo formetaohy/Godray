@@ -1074,6 +1074,8 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_fragment_shading_rate_enum: None,
         set_representative_fragment_test_enable: None,
         set_attachment_feedback_loop_enable: None,
+        set_compute_occupancy_priority: None,
+        set_dispatch_parameters: None,
         set_depth_clamp_range: None,
         create_micromap: None,
         destroy_micromap: None,
@@ -1391,6 +1393,11 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         set_attachment_feedback_loop_enable,
         c"vkCmdSetAttachmentFeedbackLoopEnableEXT"
     );
+    extended!(
+        set_compute_occupancy_priority,
+        c"vkCmdSetComputeOccupancyPriorityNV"
+    );
+    extended!(set_dispatch_parameters, c"vkCmdSetDispatchParametersARM");
     extended!(set_depth_clamp_range, c"vkCmdSetDepthClampRangeEXT");
     optional.set_viewport_with_count =
         command_pointer(instance, handle, c"vkCmdSetViewportWithCount")

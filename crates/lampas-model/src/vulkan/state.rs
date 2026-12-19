@@ -160,6 +160,8 @@ pub enum DynamicKind {
     FragmentShadingRateEnum,
     RepresentativeFragmentTestEnable,
     AttachmentFeedbackLoopEnable,
+    ComputeOccupancyPriority,
+    DispatchParameters,
 }
 
 impl DynamicKind {
@@ -237,6 +239,8 @@ impl DynamicKind {
             Self::RepresentativeFragmentTestEnable => 69,
             Self::AttachmentFeedbackLoopEnable => 70,
             Self::PrimitiveRestartIndex => 71,
+            Self::ComputeOccupancyPriority => 72,
+            Self::DispatchParameters => 73,
         }
     }
 
@@ -311,7 +315,9 @@ impl DynamicKind {
             Self::FragmentShadingRateEnum => Some(1_000_226_000),
             Self::RepresentativeFragmentTestEnable => Some(1_000_455_031),
             Self::AttachmentFeedbackLoopEnable => Some(1_000_524_000),
-            Self::PrimitiveRestartIndex => None,
+            Self::PrimitiveRestartIndex
+            | Self::ComputeOccupancyPriority
+            | Self::DispatchParameters => None,
         }
     }
 
@@ -389,6 +395,8 @@ impl DynamicKind {
             Self::RepresentativeFragmentTestEnable => "representative fragment test enable",
             Self::AttachmentFeedbackLoopEnable => "attachment feedback loop enable",
             Self::PrimitiveRestartIndex => "primitive restart index",
+            Self::ComputeOccupancyPriority => "compute occupancy priority",
+            Self::DispatchParameters => "dispatch parameters",
         }
     }
 }
@@ -556,6 +564,15 @@ pub enum DynamicState {
     },
     RepresentativeFragmentTestEnable(bool),
     AttachmentFeedbackLoopEnable(u32),
+    ComputeOccupancyPriority {
+        priority: f32,
+        throttling: f32,
+    },
+    DispatchParameters {
+        work_group_batch_size: u32,
+        max_queued_work_group_batches: u32,
+        max_warps_per_shader_core: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -697,6 +714,8 @@ impl DynamicState {
                 DynamicKind::RepresentativeFragmentTestEnable
             }
             Self::AttachmentFeedbackLoopEnable(_) => DynamicKind::AttachmentFeedbackLoopEnable,
+            Self::ComputeOccupancyPriority { .. } => DynamicKind::ComputeOccupancyPriority,
+            Self::DispatchParameters { .. } => DynamicKind::DispatchParameters,
         }
     }
 
@@ -1050,6 +1069,24 @@ impl DynamicState {
             Self::PrimitiveRestartIndex(value) => {
                 writer.u8(state_tag(self.kind()));
                 writer.u32(*value);
+            }
+            Self::ComputeOccupancyPriority {
+                priority,
+                throttling,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.f32(*priority);
+                writer.f32(*throttling);
+            }
+            Self::DispatchParameters {
+                work_group_batch_size,
+                max_queued_work_group_batches,
+                max_warps_per_shader_core,
+            } => {
+                writer.u8(state_tag(self.kind()));
+                writer.u32(*work_group_batch_size);
+                writer.u32(*max_queued_work_group_batches);
+                writer.u32(*max_warps_per_shader_core);
             }
         }
         Ok(())
@@ -1411,6 +1448,15 @@ impl DynamicState {
             69 => Self::RepresentativeFragmentTestEnable(reader.bool()?),
             70 => Self::AttachmentFeedbackLoopEnable(reader.u32()?),
             71 => Self::PrimitiveRestartIndex(reader.u32()?),
+            72 => Self::ComputeOccupancyPriority {
+                priority: reader.f32()?,
+                throttling: reader.f32()?,
+            },
+            73 => Self::DispatchParameters {
+                work_group_batch_size: reader.u32()?,
+                max_queued_work_group_batches: reader.u32()?,
+                max_warps_per_shader_core: reader.u32()?,
+            },
             value => {
                 return Err(Error::UnknownTag {
                     kind: "dynamic state",

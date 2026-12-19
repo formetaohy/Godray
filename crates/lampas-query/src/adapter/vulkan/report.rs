@@ -331,6 +331,20 @@ fn state_name(state: DynamicState) -> (&'static str, String) {
         DynamicState::AttachmentFeedbackLoopEnable(value) => {
             ("feedbackLoop", format!("{value:#x}"))
         }
+        DynamicState::ComputeOccupancyPriority {
+            priority,
+            throttling,
+        } => ("occupancyPriority", format!("{priority}/{throttling}")),
+        DynamicState::DispatchParameters {
+            work_group_batch_size,
+            max_queued_work_group_batches,
+            max_warps_per_shader_core,
+        } => (
+            "dispatchParameters",
+            format!(
+                "{work_group_batch_size}/{max_queued_work_group_batches}/{max_warps_per_shader_core}"
+            ),
+        ),
     }
 }
 

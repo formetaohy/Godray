@@ -1,7 +1,10 @@
 use crate::{TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan};
 use lampas_frame::{Capture, Frame, FrameOp};
 use lampas_model::vulkan::PresentTimingRequest;
-use lampas_model::vulkan::present_timing::PresentTimingEvent;
+use lampas_model::vulkan::present_timing::{
+    PresentTimingEvent, anti_lag_mode_name, anti_lag_stage_name, latency_marker_name,
+    out_of_band_queue_name,
+};
 
 use crate::adapter::format::{decimal, quote, short};
 
@@ -136,6 +139,117 @@ fn present_timing_text(capture: &Capture, frame: &Frame) -> String {
                         if stages.is_empty() { "-" } else { &stages }
                     ));
                 }
+            }
+            PresentTimingEvent::LatencySleepMode {
+                swapchain,
+                low_latency_mode,
+                low_latency_boost,
+                minimum_interval_us,
+            } => {
+                out.push_str(&format!(
+                    "latency-mode swapchain=#{} low-latency={} boost={} interval-us={minimum_interval_us}\n",
+                    swapchain.raw(),
+                    low_latency_mode,
+                    low_latency_boost
+                ));
+            }
+            PresentTimingEvent::LatencySleep {
+                swapchain,
+                semaphore,
+                value,
+                result,
+            } => {
+                out.push_str(&format!(
+                    "latency-sleep swapchain=#{} semaphore=#{} value={value} result={}\n",
+                    swapchain.raw(),
+                    semaphore.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result)
+                ));
+            }
+            PresentTimingEvent::LatencyMarker {
+                swapchain,
+                present_id,
+                marker,
+            } => {
+                out.push_str(&format!(
+                    "latency-marker swapchain=#{} present-id={present_id} marker={}\n",
+                    swapchain.raw(),
+                    latency_marker_name(*marker)
+                ));
+            }
+            PresentTimingEvent::LatencyTimings {
+                swapchain,
+                queried,
+                count,
+                timings,
+            } => {
+                out.push_str(&format!(
+                    "latency-timings swapchain=#{} queried={} count={count} entries={}\n",
+                    swapchain.raw(),
+                    queried,
+                    timings.len()
+                ));
+                for timing in timings {
+                    out.push_str(&format!(
+                        "latency-timing present-id={} input={} sim-start={} sim-end={} render-submit-start={} render-submit-end={} present-start={} present-end={} driver-start={} driver-end={} os-queue-start={} os-queue-end={} gpu-start={} gpu-end={}\n",
+                        timing.present_id,
+                        timing.input_sample_time_us,
+                        timing.sim_start_time_us,
+                        timing.sim_end_time_us,
+                        timing.render_submit_start_time_us,
+                        timing.render_submit_end_time_us,
+                        timing.present_start_time_us,
+                        timing.present_end_time_us,
+                        timing.driver_start_time_us,
+                        timing.driver_end_time_us,
+                        timing.os_render_queue_start_time_us,
+                        timing.os_render_queue_end_time_us,
+                        timing.gpu_render_start_time_us,
+                        timing.gpu_render_end_time_us
+                    ));
+                }
+            }
+            PresentTimingEvent::OutOfBandQueue { queue, queue_type } => {
+                out.push_str(&format!(
+                    "latency-out-of-band queue={queue} type={}\n",
+                    out_of_band_queue_name(*queue_type)
+                ));
+            }
+            PresentTimingEvent::PresentWait {
+                swapchain,
+                present_id,
+                timeout,
+                result,
+            } => {
+                out.push_str(&format!(
+                    "present-wait swapchain=#{} present-id={present_id} timeout={timeout} result={}\n",
+                    swapchain.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result)
+                ));
+            }
+            PresentTimingEvent::PresentWait2 {
+                swapchain,
+                present_id,
+                timeout,
+                result,
+            } => {
+                out.push_str(&format!(
+                    "present-wait2 swapchain=#{} present-id={present_id} timeout={timeout} result={}\n",
+                    swapchain.raw(),
+                    crate::adapter::vulkan::fault::result_name(*result)
+                ));
+            }
+            PresentTimingEvent::AntiLag {
+                mode,
+                max_fps,
+                stage,
+                frame_index,
+            } => {
+                out.push_str(&format!(
+                    "anti-lag mode={} max-fps={max_fps} stage={} frame={frame_index}\n",
+                    anti_lag_mode_name(*mode),
+                    anti_lag_stage_name(*stage)
+                ));
             }
         }
     }
@@ -334,7 +448,7 @@ mod tests {
     use lampas_core::{GraphicsApi, ObjectId};
     use lampas_frame::Capture;
     use lampas_model::vulkan::present_timing::{
-        PastPresentationTiming, PresentStageTime, TimeDomainEntry,
+        LatencyTimingFrame, PastPresentationTiming, PresentStageTime, TimeDomainEntry,
     };
     use lampas_model::vulkan::{
         Object, Present, PresentSwapchain, PresentTimingRequest, Swapchain,
@@ -420,6 +534,72 @@ mod tests {
                     report_complete: true,
                 }],
             });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::LatencySleepMode {
+                swapchain,
+                low_latency_mode: true,
+                low_latency_boost: false,
+                minimum_interval_us: 1000,
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::LatencyMarker {
+                swapchain,
+                present_id: 4,
+                marker: 0,
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::LatencyTimings {
+                swapchain,
+                queried: true,
+                count: 1,
+                timings: vec![LatencyTimingFrame {
+                    present_id: 4,
+                    input_sample_time_us: 10,
+                    sim_start_time_us: 20,
+                    sim_end_time_us: 30,
+                    render_submit_start_time_us: 40,
+                    render_submit_end_time_us: 50,
+                    present_start_time_us: 60,
+                    present_end_time_us: 70,
+                    driver_start_time_us: 80,
+                    driver_end_time_us: 90,
+                    os_render_queue_start_time_us: 100,
+                    os_render_queue_end_time_us: 110,
+                    gpu_render_start_time_us: 120,
+                    gpu_render_end_time_us: 130,
+                }],
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::OutOfBandQueue {
+                queue: 1,
+                queue_type: 1,
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::PresentWait {
+                swapchain,
+                present_id: 4,
+                timeout: 1000,
+                result: 0,
+            });
+        capture
+            .present_timing
+            .push(PresentTimingEvent::PresentWait2 {
+                swapchain,
+                present_id: 4,
+                timeout: 2000,
+                result: 2,
+            });
+        capture.present_timing.push(PresentTimingEvent::AntiLag {
+            mode: 1,
+            max_fps: 60,
+            stage: Some(0),
+            frame_index: 7,
+        });
         let frame = Frame::build(&capture, 1).unwrap();
         let text = timing_text(&capture, &frame);
         assert!(text.contains(
@@ -438,6 +618,24 @@ mod tests {
         assert!(text.contains(
             "present-result swapchain=#3 present-id=4 target=100 complete=true domain=1000208000 domain-id=1 stages=0x1:500"
         ));
+        assert!(
+            text.contains(
+                "latency-mode swapchain=#3 low-latency=true boost=false interval-us=1000"
+            )
+        );
+        assert!(text.contains("latency-marker swapchain=#3 present-id=4 marker=simulation-start"));
+        assert!(text.contains("latency-timings swapchain=#3 queried=true count=1 entries=1"));
+        assert!(text.contains(
+            "latency-timing present-id=4 input=10 sim-start=20 sim-end=30 render-submit-start=40 render-submit-end=50 present-start=60 present-end=70 driver-start=80 driver-end=90 os-queue-start=100 os-queue-end=110 gpu-start=120 gpu-end=130"
+        ));
+        assert!(text.contains("latency-out-of-band queue=1 type=present"));
+        assert!(
+            text.contains("present-wait swapchain=#3 present-id=4 timeout=1000 result=success")
+        );
+        assert!(
+            text.contains("present-wait2 swapchain=#3 present-id=4 timeout=2000 result=timeout")
+        );
+        assert!(text.contains("anti-lag mode=on max-fps=60 stage=input frame=7"));
         let mut empty = Capture::blank(GraphicsApi::Vulkan);
         empty.frames.push(1);
         let empty_frame = Frame::build(&empty, 1).unwrap();

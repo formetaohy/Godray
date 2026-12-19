@@ -207,6 +207,8 @@ fn replay_ignored_device_extension(name: &str) -> bool {
             | "VK_EXT_full_screen_exclusive"
             | "VK_EXT_display_control"
             | "VK_EXT_hdr_metadata"
+            | "VK_NV_low_latency2"
+            | "VK_NV_low_latency"
             | "VK_NV_present_metering"
             | "VK_GOOGLE_display_timing"
             | "VK_EXT_astc_decode_mode"
