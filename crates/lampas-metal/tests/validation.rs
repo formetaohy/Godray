@@ -77,6 +77,7 @@ fn render_pass() -> md::RenderPassDesc {
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
         encoder_options: 0,
+        support_color_attachment_mapping: false,
     }
 }
 
@@ -232,6 +233,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -457,6 +459,7 @@ fn metal_replay_validation_reports_state_and_resource_errors() {
                 default_raster_sample_count: 0,
                 visibility_result_buffer: None,
                 encoder_options: 0,
+                support_color_attachment_mapping: false,
             }),
             md::Command::EndEncoding,
         ],
@@ -469,6 +472,7 @@ fn metal_replay_validation_reports_state_and_resource_errors() {
             md::Command::BeginRenderPass(md::RenderPassDesc {
                 visibility_result_buffer: None,
                 encoder_options: 0,
+                support_color_attachment_mapping: false,
                 ..render_pass()
             }),
             md::Command::SetVisibilityResultMode { mode: 1, offset: 4 },
@@ -937,4 +941,131 @@ fn metal_replay_validation_accepts_machine_learning_frame() {
     commands.remove(0);
     let report = errors_for(&mut capture, commands);
     assert_error(&report, "is not valid inside the current command encoder");
+}
+
+#[test]
+fn metal_replay_validation_checks_metal4_attachment_views_and_barriers() {
+    let dir = TempDir::new("metal4");
+    let mut capture = load(&dir);
+    capture.texture_views.insert(
+        id(80),
+        md::TextureViewDesc {
+            pool: id(81),
+            index: 0,
+            source: md::TextureViewSource::Texture {
+                texture: id(2),
+                descriptor: None,
+            },
+        },
+    );
+    let mut mapping_pass = render_pass();
+    mapping_pass.support_color_attachment_mapping = true;
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(mapping_pass),
+            md::Command::SetRenderPipelineState(Some(id(12))),
+            md::Command::SetColorAttachmentMap(Some(md::ColorAttachmentMapping {
+                physical: [1, 0, 2, 3, 4, 5, 6, 7],
+            })),
+            md::Command::SetColorAttachmentMap(None),
+            md::Command::SetColorStoreAction {
+                action: 1,
+                index: 0,
+            },
+            md::Command::SetDepthStoreAction(1),
+            md::Command::SetStencilStoreAction(1),
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_CONSUMER,
+                after_stages: md::BARRIER_ALL_STAGES,
+                before_stages: md::BARRIER_KNOWN_STAGES,
+                visibility: 3,
+            }),
+            md::Command::SetArgumentTableState {
+                table: id(24),
+                state: md::ArgumentTableState {
+                    buffers: Vec::new(),
+                    textures: vec![(0, Some(id(80)))],
+                    samplers: Vec::new(),
+                },
+            },
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_PRODUCER,
+                after_stages: 1 << 0,
+                before_stages: 1 << 27,
+                visibility: 1,
+            }),
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_ENCODER,
+                after_stages: 1 << 1,
+                before_stages: 1 << 4,
+                visibility: 0,
+            }),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_eq!(report.errors, 0, "{report:?}");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass()),
+            md::Command::SetColorAttachmentMap(Some(md::ColorAttachmentMapping::IDENTITY)),
+            md::Command::SetColorAttachmentMap(Some(md::ColorAttachmentMapping {
+                physical: [8, 1, 2, 3, 4, 5, 6, 7],
+            })),
+            md::Command::SetColorStoreAction {
+                action: 6,
+                index: 8,
+            },
+            md::Command::SetDepthStoreAction(6),
+            md::Command::SetStencilStoreAction(6),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "color attachment map requires a render pass with supportColorAttachmentMapping",
+    );
+    assert_error(&report, "color attachment map exceeds 8 attachments");
+    assert_error(&report, "color store action 6 is invalid");
+    assert_error(&report, "color store action index 8 exceeds 8 attachments");
+    assert_error(&report, "depth or stencil store action 6 is invalid");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_CONSUMER,
+                after_stages: 1,
+                before_stages: 1,
+                visibility: 0,
+            }),
+            md::Command::BeginCompute,
+            md::Command::Barrier(md::Barrier {
+                kind: 3,
+                after_stages: 0,
+                before_stages: 1 << 25,
+                visibility: 4,
+            }),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "barrier is not valid outside a command encoder");
+    assert_error(&report, "barrier kind 3 is invalid");
+    assert_error(&report, "barrier visibility options 0x4 are invalid");
+    assert_error(&report, "barrier stages 0x0->0x2000000 are invalid");
+
+    let report = errors_for(
+        &mut capture,
+        vec![md::Command::SetArgumentTableState {
+            table: id(24),
+            state: md::ArgumentTableState {
+                buffers: Vec::new(),
+                textures: vec![(0, Some(id(999)))],
+                samplers: Vec::new(),
+            },
+        }],
+    );
+    assert_error(&report, "argument table texture references resource 999");
 }

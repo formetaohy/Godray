@@ -235,6 +235,7 @@ mod tests {
                 default_raster_sample_count: 0,
                 visibility_result_buffer: None,
                 encoder_options: 0,
+                support_color_attachment_mapping: false,
             })),
             Some(ProfileCommand::PassBegin)
         );

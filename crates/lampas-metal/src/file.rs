@@ -84,6 +84,10 @@ pub struct Capture {
     pub argument_tables: BTreeMap<ObjectId, md::ArgumentTableDesc>,
     pub machine_learning_pipelines: BTreeMap<ObjectId, md::MachineLearningPipelineDesc>,
     pub heap_placements: BTreeMap<ObjectId, md::HeapPlacement>,
+    pub texture_view_pools: BTreeMap<ObjectId, md::TextureViewPoolDesc>,
+    pub texture_views: BTreeMap<ObjectId, md::TextureViewDesc>,
+    pub residency_sets: BTreeMap<ObjectId, md::ResidencySetDesc>,
+    pub residency_set_resources: BTreeMap<ObjectId, Vec<ObjectId>>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub shader_overrides: BTreeSet<ObjectId>,
@@ -127,6 +131,10 @@ impl Capture {
             argument_tables: BTreeMap::new(),
             machine_learning_pipelines: BTreeMap::new(),
             heap_placements: BTreeMap::new(),
+            texture_view_pools: BTreeMap::new(),
+            texture_views: BTreeMap::new(),
+            residency_sets: BTreeMap::new(),
+            residency_set_resources: BTreeMap::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
@@ -434,6 +442,28 @@ impl Capture {
                             id: resource.raw(),
                         });
                     }
+                }
+                md::Record::TextureViewPool { id, desc } => {
+                    if capture.texture_view_pools.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "texture view pool",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::TextureView { id, desc } => {
+                    capture.texture_views.insert(id, desc);
+                }
+                md::Record::ResidencySet { id, desc } => {
+                    if capture.residency_sets.insert(id, desc).is_some() {
+                        return Err(Error::DuplicateObject {
+                            kind: "residency set",
+                            id: id.raw(),
+                        });
+                    }
+                }
+                md::Record::ResidencySetResources { set, resources } => {
+                    capture.residency_set_resources.insert(set, resources);
                 }
             }
         }
@@ -922,6 +952,14 @@ impl Capture {
                     if let Some(fragment) = pipeline.fragment_function {
                         self.require_function(fragment, "fragment function")?;
                     }
+                    if pipeline.color_attachment_mapping_state
+                        > md::COLOR_ATTACHMENT_MAPPING_INHERITED
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal render pipeline color attachment mapping state {} is invalid",
+                            pipeline.color_attachment_mapping_state
+                        )));
+                    }
                     if let Some(descriptor) = &pipeline.vertex_descriptor {
                         if descriptor.attributes.len() > 31 || descriptor.layouts.len() > 31 {
                             return Err(Error::Metal(
@@ -950,6 +988,14 @@ impl Capture {
                 md::RenderPipelineDesc::Mesh(pipeline) => {
                     if let Some(object) = pipeline.object_function {
                         self.require_function(object, "object function")?;
+                    }
+                    if pipeline.color_attachment_mapping_state
+                        > md::COLOR_ATTACHMENT_MAPPING_INHERITED
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal render pipeline color attachment mapping state {} is invalid",
+                            pipeline.color_attachment_mapping_state
+                        )));
                     }
                     if let Some(mesh) = pipeline.mesh_function {
                         self.require_function(mesh, "mesh function")?;
@@ -1119,6 +1165,173 @@ impl Capture {
                         "metal heap placement is attached to resource {resource} of kind {}",
                         entry.resource.kind.kind_name()
                     )));
+                }
+            }
+        }
+        let valid_allocation = |id: ObjectId| -> bool {
+            matches!(
+                self.resources.get(&id).map(|entry| &entry.resource.kind),
+                Some(
+                    md::ResourceKind::Buffer(_)
+                        | md::ResourceKind::Texture(_)
+                        | md::ResourceKind::IndirectCommandBuffer(_)
+                        | md::ResourceKind::AccelerationStructure(_)
+                        | md::ResourceKind::VisibleFunctionTable(_)
+                        | md::ResourceKind::IntersectionFunctionTable(_)
+                        | md::ResourceKind::Tensor(_)
+                        | md::ResourceKind::Heap(_)
+                )
+            )
+        };
+        for (&id, pool) in &self.texture_view_pools {
+            if pool.resource_view_count > 1_000_000 {
+                return Err(Error::Metal(format!(
+                    "metal texture view pool #{id} declares {} views, which exceeds 1000000",
+                    pool.resource_view_count
+                )));
+            }
+        }
+        let mut view_slots = BTreeSet::new();
+        for (&id, view) in &self.texture_views {
+            let pool = self
+                .texture_view_pools
+                .get(&view.pool)
+                .ok_or(Error::MissingObject {
+                    kind: "texture view pool",
+                    id: view.pool.raw(),
+                })?;
+            if view.index >= pool.resource_view_count {
+                return Err(Error::Metal(format!(
+                    "metal texture view #{id} uses slot {} beyond pool #{} with {} views",
+                    view.index,
+                    view.pool.raw(),
+                    pool.resource_view_count
+                )));
+            }
+            if !view_slots.insert((view.pool, view.index)) {
+                return Err(Error::Metal(format!(
+                    "metal texture view #{id} duplicates slot {} in pool #{}",
+                    view.index,
+                    view.pool.raw()
+                )));
+            }
+            match &view.source {
+                md::TextureViewSource::Texture {
+                    texture,
+                    descriptor,
+                } => {
+                    let entry = self.require_texture(*texture)?;
+                    if let md::ResourceKind::Texture(source) = &entry.resource.kind
+                        && let Some(descriptor) = descriptor
+                    {
+                        if descriptor.texture_type > 9 {
+                            return Err(Error::Metal(format!(
+                                "metal texture view #{id} has unsupported texture type {}",
+                                descriptor.texture_type
+                            )));
+                        }
+                        if descriptor.level_length == 0 || descriptor.slice_length == 0 {
+                            return Err(Error::Metal(format!(
+                                "metal texture view #{id} has an empty level or slice range"
+                            )));
+                        }
+                        if descriptor
+                            .level_location
+                            .checked_add(descriptor.level_length)
+                            .is_none_or(|end| end > source.mipmap_level_count.max(1))
+                        {
+                            return Err(Error::Metal(format!(
+                                "metal texture view #{id} level range {}+{} exceeds {} mip levels of texture #{}",
+                                descriptor.level_location,
+                                descriptor.level_length,
+                                source.mipmap_level_count.max(1),
+                                texture.raw()
+                            )));
+                        }
+                        let slice_limit = match source.texture_type {
+                            5 => 6,
+                            6 => source.array_length.max(1).saturating_mul(6),
+                            7 => source.depth.max(1),
+                            _ => source.array_length.max(1),
+                        };
+                        if descriptor
+                            .slice_location
+                            .checked_add(descriptor.slice_length)
+                            .is_none_or(|end| end > slice_limit)
+                        {
+                            return Err(Error::Metal(format!(
+                                "metal texture view #{id} slice range {}+{} exceeds {slice_limit} slices of texture #{}",
+                                descriptor.slice_location,
+                                descriptor.slice_length,
+                                texture.raw()
+                            )));
+                        }
+                        if descriptor.swizzle.iter().any(|value| *value > 5) {
+                            return Err(Error::Metal(format!(
+                                "metal texture view #{id} has an invalid swizzle component"
+                            )));
+                        }
+                    }
+                }
+                md::TextureViewSource::Buffer {
+                    buffer,
+                    descriptor,
+                    offset,
+                    bytes_per_row,
+                } => {
+                    let length = self.buffer_length(*buffer)?;
+                    if *offset > length {
+                        return Err(Error::Metal(format!(
+                            "metal texture view #{id} buffer offset {offset} exceeds buffer #{} length {length}",
+                            buffer.raw()
+                        )));
+                    }
+                    if *bytes_per_row == 0 {
+                        return Err(Error::Metal(format!(
+                            "metal texture view #{id} buffer view has zero bytesPerRow"
+                        )));
+                    }
+                    if descriptor.texture_type > 9 {
+                        return Err(Error::Metal(format!(
+                            "metal texture view #{id} buffer view has unsupported texture type {}",
+                            descriptor.texture_type
+                        )));
+                    }
+                    if descriptor.width == 0
+                        || descriptor.height == 0
+                        || descriptor.depth == 0
+                        || descriptor.mipmap_level_count == 0
+                        || descriptor.sample_count == 0
+                        || descriptor.array_length == 0
+                    {
+                        return Err(Error::Metal(format!(
+                            "metal texture view #{id} buffer view has a zero descriptor dimension"
+                        )));
+                    }
+                }
+            }
+        }
+        for (&set, desc) in &self.residency_sets {
+            if desc.initial_capacity > 1_000_000 {
+                return Err(Error::Metal(format!(
+                    "metal residency set #{set} initial capacity {} exceeds 1000000",
+                    desc.initial_capacity
+                )));
+            }
+        }
+        for (&set, resources) in &self.residency_set_resources {
+            if !self.residency_sets.contains_key(&set) {
+                return Err(Error::MissingObject {
+                    kind: "residency set",
+                    id: set.raw(),
+                });
+            }
+            for &resource in resources {
+                if !valid_allocation(resource) {
+                    return Err(Error::MissingObject {
+                        kind: "residency allocation",
+                        id: resource.raw(),
+                    });
                 }
             }
         }
@@ -1815,8 +2028,19 @@ impl Capture {
                             desc.max_texture_bind_count
                         )));
                     }
-                    if let Some(texture) = texture {
-                        self.require_texture(*texture)?;
+                    if let Some(texture) = texture
+                        && !matches!(
+                            self.resources
+                                .get(texture)
+                                .map(|entry| &entry.resource.kind),
+                            Some(md::ResourceKind::Texture(_))
+                        )
+                        && !self.texture_views.contains_key(texture)
+                    {
+                        return Err(Error::MissingObject {
+                            kind: "texture",
+                            id: texture.raw(),
+                        });
                     }
                 }
                 for (index, sampler) in &state.samplers {
@@ -2039,6 +2263,62 @@ impl Capture {
                         kind: "argument table",
                         id: table.raw(),
                     });
+                }
+            }
+            md::Command::SetColorAttachmentMap(None) => {}
+            md::Command::SetColorAttachmentMap(Some(mapping)) => {
+                if mapping
+                    .physical
+                    .iter()
+                    .any(|value| *value as usize >= md::MAX_COLOR_ATTACHMENTS)
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} color attachment map exceeds {} attachments",
+                        md::MAX_COLOR_ATTACHMENTS
+                    )));
+                }
+            }
+            md::Command::SetColorStoreAction { action, index } => {
+                if *action > 5 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} color store action {action} is invalid"
+                    )));
+                }
+                if *index as usize >= md::MAX_COLOR_ATTACHMENTS {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} color store action index {index} exceeds {} attachments",
+                        md::MAX_COLOR_ATTACHMENTS
+                    )));
+                }
+            }
+            md::Command::SetDepthStoreAction(action)
+            | md::Command::SetStencilStoreAction(action) => {
+                if *action > 5 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} depth or stencil store action {action} is invalid"
+                    )));
+                }
+            }
+            md::Command::Barrier(barrier) => {
+                if barrier.kind > md::BARRIER_ENCODER {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} barrier kind {} is invalid",
+                        barrier.kind
+                    )));
+                }
+                if barrier.visibility & !0x3 != 0 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} barrier visibility options 0x{:x} are invalid",
+                        barrier.visibility
+                    )));
+                }
+                if !md::barrier_stages_valid(barrier.after_stages)
+                    || !md::barrier_stages_valid(barrier.before_stages)
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} barrier stages 0x{:x}->0x{:x} are invalid",
+                        barrier.after_stages, barrier.before_stages
+                    )));
                 }
             }
             md::Command::DispatchNetwork { intermediates_heap } => {
@@ -3349,6 +3629,13 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "heapPlacements {}\n", capture.heap_placements.len());
     let _ = writeln!(
         out,
+        "textureViewPools {}\n",
+        capture.texture_view_pools.len()
+    );
+    let _ = writeln!(out, "textureViews {}\n", capture.texture_views.len());
+    let _ = writeln!(out, "residencySets {}\n", capture.residency_sets.len());
+    let _ = writeln!(
+        out,
         "depthStencilStates {}\n",
         capture.depth_stencil_states.len()
     );
@@ -3420,6 +3707,13 @@ pub fn validate_text(capture: &Capture) -> String {
         capture.machine_learning_pipelines.len()
     );
     let _ = writeln!(out, "heapPlacements {}\n", capture.heap_placements.len());
+    let _ = writeln!(
+        out,
+        "textureViewPools {}\n",
+        capture.texture_view_pools.len()
+    );
+    let _ = writeln!(out, "textureViews {}\n", capture.texture_views.len());
+    let _ = writeln!(out, "residencySets {}\n", capture.residency_sets.len());
     let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
     let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());

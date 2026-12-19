@@ -44,6 +44,9 @@ pub enum ObjectKind {
     Tensor,
     Heap,
     MachineLearningPipeline,
+    TextureView,
+    TextureViewPool,
+    ResidencySet,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,6 +148,11 @@ pub struct Capturer {
     pub mtl4_bindings: BTreeMap<usize, Mtl4EncoderBindings>,
     pub function_table_states: BTreeMap<ObjectId, md::FunctionTableState>,
     pub snapshot_queue: usize,
+    pub texture_view_pools: BTreeMap<ObjectId, md::TextureViewPoolDesc>,
+    pub texture_view_slots: BTreeMap<(ObjectId, u32), ObjectId>,
+    pub texture_view_descs: BTreeMap<ObjectId, md::TextureViewDesc>,
+    pub texture_view_ids: BTreeMap<u64, ObjectId>,
+    pub residency_sets: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
 }
 
 fn failure_path(destination: &Path) -> PathBuf {
@@ -209,6 +217,11 @@ impl Capturer {
             mtl4_bindings: BTreeMap::new(),
             function_table_states: BTreeMap::new(),
             snapshot_queue: 0,
+            texture_view_pools: BTreeMap::new(),
+            texture_view_slots: BTreeMap::new(),
+            texture_view_descs: BTreeMap::new(),
+            texture_view_ids: BTreeMap::new(),
+            residency_sets: BTreeMap::new(),
         }))
     }
 

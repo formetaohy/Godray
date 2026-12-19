@@ -65,6 +65,18 @@ pub(super) fn install_device(device: *mut AnyObject) {
         sel!(newCompilerWithDescriptor:error:),
         replacement_new_compiler as *const () as usize,
     );
+    let _ = hook::install_optional(
+        device,
+        "newTextureViewPoolWithDescriptor:error:",
+        sel!(newTextureViewPoolWithDescriptor:error:),
+        replacement_new_texture_view_pool as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        device,
+        "newResidencySetWithDescriptor:error:",
+        sel!(newResidencySetWithDescriptor:error:),
+        replacement_new_residency_set as *const () as usize,
+    );
 }
 
 unsafe extern "C-unwind" fn replacement_new_mtl4_queue(
@@ -174,6 +186,641 @@ unsafe extern "C-unwind" fn replacement_new_compiler(
         install_compiler(result);
     }
     result
+}
+
+unsafe extern "C-unwind" fn replacement_new_texture_view_pool(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newTextureViewPoolWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let desc = if descriptor.is_null() {
+                md::TextureViewPoolDesc {
+                    resource_view_count: 0,
+                }
+            } else {
+                metadata::texture_view_pool_descriptor_desc(descriptor)
+            };
+            metadata::register_texture_view_pool(capturer, result, desc);
+        });
+        hook::install_label(result);
+        install_texture_view_pool(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_residency_set(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = orig!(
+        "newResidencySetWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            let initial_capacity = if descriptor.is_null() {
+                0
+            } else {
+                metadata::call_return_usize(descriptor, sel!(initialCapacity)).unwrap_or(0) as u64
+            };
+            metadata::register_residency_set(
+                capturer,
+                result,
+                md::ResidencySetDesc { initial_capacity },
+            );
+        });
+        hook::install_label(result);
+        install_residency_set(result);
+    }
+    result
+}
+
+fn install_texture_view_pool(pool: *mut AnyObject) {
+    let _ = hook::install_optional(
+        pool,
+        "setTextureView:atIndex:",
+        sel!(setTextureView:atIndex:),
+        replacement_texture_view_pool_texture as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        pool,
+        "setTextureView:descriptor:atIndex:",
+        sel!(setTextureView:descriptor:atIndex:),
+        replacement_texture_view_pool_texture_descriptor as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        pool,
+        "setTextureViewFromBuffer:descriptor:offset:bytesPerRow:atIndex:",
+        sel!(setTextureViewFromBuffer:descriptor:offset:bytesPerRow:atIndex:),
+        replacement_texture_view_pool_buffer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        pool,
+        "copyResourceViewsFromPool:sourceRange:destinationIndex:",
+        sel!(copyResourceViewsFromPool:sourceRange:destinationIndex:),
+        replacement_texture_view_pool_copy as *const () as usize,
+    );
+}
+
+fn register_pool_texture_view(
+    capturer: &mut Capturer,
+    pool_pointer: *mut AnyObject,
+    index: usize,
+    source: md::TextureViewSource,
+    result: MTLResourceID,
+) {
+    let Some(pool) = capturer.lookup(pool_pointer as usize, ObjectKind::TextureViewPool) else {
+        capturer.note_blocker("Metal texture view pool was not created through a captured call");
+        return;
+    };
+    let Ok(index) = u32::try_from(index) else {
+        capturer.note_blocker("Metal texture view pool slot index exceeds u32");
+        return;
+    };
+    if let Some(existing) = capturer.texture_view_pools.get(&pool)
+        && index >= existing.resource_view_count
+    {
+        capturer.note_blocker(format!(
+            "Metal texture view pool #{pool} set slot {index} outside its {} slots",
+            existing.resource_view_count
+        ));
+        return;
+    }
+    metadata::register_texture_view(
+        capturer,
+        pool,
+        index,
+        source,
+        metadata::resource_id_raw(result),
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_texture_view_pool_texture(
+    this: *mut AnyObject,
+    sel: Sel,
+    texture: *mut AnyObject,
+    index: usize,
+) -> MTLResourceID {
+    let call = orig!(
+        "setTextureView:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, usize) -> MTLResourceID
+    );
+    let result = unsafe { call(this, sel, texture, index) };
+    state::observe(|capturer| {
+        if texture.is_null() {
+            capturer.note_blocker("Metal texture view pool received a null texture");
+            return;
+        }
+        let texture_id = metadata::register_texture(capturer, texture);
+        register_pool_texture_view(
+            capturer,
+            this,
+            index,
+            md::TextureViewSource::Texture {
+                texture: texture_id,
+                descriptor: None,
+            },
+            result,
+        );
+    });
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_texture_view_pool_texture_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    texture: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    index: usize,
+) -> MTLResourceID {
+    let call = orig!(
+        "setTextureView:descriptor:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            usize,
+        ) -> MTLResourceID
+    );
+    let result = unsafe { call(this, sel, texture, descriptor, index) };
+    state::observe(|capturer| {
+        if texture.is_null() {
+            capturer.note_blocker("Metal texture view pool received a null texture");
+            return;
+        }
+        let descriptor = if descriptor.is_null() {
+            None
+        } else {
+            Some(metadata::texture_view_descriptor_desc(descriptor))
+        };
+        let texture_id = metadata::register_texture(capturer, texture);
+        register_pool_texture_view(
+            capturer,
+            this,
+            index,
+            md::TextureViewSource::Texture {
+                texture: texture_id,
+                descriptor,
+            },
+            result,
+        );
+    });
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_texture_view_pool_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    buffer: *mut AnyObject,
+    descriptor: *mut AnyObject,
+    offset: usize,
+    bytes_per_row: usize,
+    index: usize,
+) -> MTLResourceID {
+    let call = orig!(
+        "setTextureViewFromBuffer:descriptor:offset:bytesPerRow:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+        ) -> MTLResourceID
+    );
+    let result = unsafe { call(this, sel, buffer, descriptor, offset, bytes_per_row, index) };
+    state::observe(|capturer| {
+        if buffer.is_null() || descriptor.is_null() {
+            capturer.note_blocker(
+                "Metal texture view pool received a null buffer or descriptor for a buffer view",
+            );
+            return;
+        }
+        let buffer_desc = metadata::buffer_desc(buffer);
+        let buffer_id =
+            metadata::register_buffer(capturer, buffer, buffer_desc.length, buffer_desc.options);
+        let texture_desc = metadata::texture_descriptor_desc(descriptor);
+        register_pool_texture_view(
+            capturer,
+            this,
+            index,
+            md::TextureViewSource::Buffer {
+                buffer: buffer_id,
+                descriptor: texture_desc,
+                offset: offset as u64,
+                bytes_per_row: bytes_per_row as u64,
+            },
+            result,
+        );
+    });
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_texture_view_pool_copy(
+    this: *mut AnyObject,
+    sel: Sel,
+    source_pool: *mut AnyObject,
+    source_range: NSRange,
+    destination_index: usize,
+) -> MTLResourceID {
+    let call = orig!(
+        "copyResourceViewsFromPool:sourceRange:destinationIndex:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            NSRange,
+            usize,
+        ) -> MTLResourceID
+    );
+    let result = unsafe { call(this, sel, source_pool, source_range, destination_index) };
+    state::observe(|capturer| {
+        let Some(pool) = capturer.lookup(this as usize, ObjectKind::TextureViewPool) else {
+            capturer
+                .note_blocker("Metal texture view pool was not created through a captured call");
+            return;
+        };
+        let Some(source) = capturer.lookup(source_pool as usize, ObjectKind::TextureViewPool)
+        else {
+            capturer.note_blocker(
+                "Metal texture view pool copied views from an uncaptured source pool",
+            );
+            return;
+        };
+        if let Some(existing) = capturer.texture_view_pools.get(&source)
+            && source_range
+                .location
+                .checked_add(source_range.length)
+                .is_none_or(|end| end > existing.resource_view_count as usize)
+        {
+            capturer.note_blocker(format!(
+                "Metal texture view pool copied range {}..+{} outside source pool #{} with {} slots",
+                source_range.location,
+                source_range.length,
+                source,
+                existing.resource_view_count
+            ));
+            return;
+        }
+        let base = metadata::resource_id_raw(result);
+        for offset in 0..source_range.length {
+            let Some(source_index) = source_range
+                .location
+                .checked_add(offset)
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                capturer.note_blocker("Metal texture view pool copy source index exceeds u32");
+                break;
+            };
+            let Some(desc) = metadata::texture_view_desc_for_slot(capturer, source, source_index)
+            else {
+                capturer.note_blocker(format!(
+                    "Metal texture view pool #{source} copied uncaptured view slot {source_index}"
+                ));
+                break;
+            };
+            let Some(destination_index) = destination_index
+                .checked_add(offset)
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                capturer.note_blocker("Metal texture view pool copy destination index exceeds u32");
+                break;
+            };
+            metadata::register_texture_view(
+                capturer,
+                pool,
+                destination_index,
+                desc.source,
+                base.wrapping_add(offset as u64),
+            );
+        }
+    });
+    result
+}
+
+fn install_residency_set(set: *mut AnyObject) {
+    let _ = hook::install_optional(
+        set,
+        "addAllocation:",
+        sel!(addAllocation:),
+        replacement_residency_add_allocation as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        set,
+        "addAllocations:count:",
+        sel!(addAllocations:count:),
+        replacement_residency_add_allocations as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        set,
+        "removeAllocation:",
+        sel!(removeAllocation:),
+        replacement_residency_remove_allocation as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        set,
+        "removeAllocations:count:",
+        sel!(removeAllocations:count:),
+        replacement_residency_remove_allocations as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        set,
+        "removeAllAllocations",
+        sel!(removeAllAllocations),
+        replacement_residency_remove_all as *const () as usize,
+    );
+}
+
+fn residency_set_id(capturer: &Capturer, pointer: *mut AnyObject) -> Option<ObjectId> {
+    capturer.lookup(pointer as usize, ObjectKind::ResidencySet)
+}
+
+unsafe extern "C-unwind" fn replacement_residency_add_allocation(
+    this: *mut AnyObject,
+    sel: Sel,
+    allocation: *mut AnyObject,
+) {
+    let call = orig!(
+        "addAllocation:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, allocation) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        match metadata::residency_allocation(capturer, allocation) {
+            Some(resource) => {
+                capturer
+                    .residency_sets
+                    .entry(set)
+                    .or_default()
+                    .insert(resource);
+                metadata::record_residency_set(capturer, set);
+            }
+            None => capturer
+                .note_blocker("Metal residency set added an allocation the capture does not hold"),
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_residency_add_allocations(
+    this: *mut AnyObject,
+    sel: Sel,
+    allocations: *const *mut AnyObject,
+    count: usize,
+) {
+    let call = orig!(
+        "addAllocations:count:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, allocations, count) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        let mut changed = false;
+        if !allocations.is_null() && count > 0 {
+            for &allocation in unsafe { std::slice::from_raw_parts(allocations, count) } {
+                match metadata::residency_allocation(capturer, allocation) {
+                    Some(resource) => {
+                        changed |= capturer
+                            .residency_sets
+                            .entry(set)
+                            .or_default()
+                            .insert(resource);
+                    }
+                    None => capturer.note_blocker(
+                        "Metal residency set added an allocation the capture does not hold",
+                    ),
+                }
+            }
+        }
+        if changed {
+            metadata::record_residency_set(capturer, set);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_residency_remove_allocation(
+    this: *mut AnyObject,
+    sel: Sel,
+    allocation: *mut AnyObject,
+) {
+    let call = orig!(
+        "removeAllocation:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, allocation) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        if let Some(resource) = metadata::residency_allocation(capturer, allocation)
+            && capturer
+                .residency_sets
+                .entry(set)
+                .or_default()
+                .remove(&resource)
+        {
+            metadata::record_residency_set(capturer, set);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_residency_remove_allocations(
+    this: *mut AnyObject,
+    sel: Sel,
+    allocations: *const *mut AnyObject,
+    count: usize,
+) {
+    let call = orig!(
+        "removeAllocations:count:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, allocations, count) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        let mut changed = false;
+        if !allocations.is_null() && count > 0 {
+            for &allocation in unsafe { std::slice::from_raw_parts(allocations, count) } {
+                if let Some(resource) = metadata::residency_allocation(capturer, allocation)
+                    && capturer
+                        .residency_sets
+                        .entry(set)
+                        .or_default()
+                        .remove(&resource)
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            metadata::record_residency_set(capturer, set);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_residency_remove_all(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "removeAllAllocations",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        if let Some(resources) = capturer.residency_sets.get_mut(&set)
+            && !resources.is_empty()
+        {
+            resources.clear();
+            metadata::record_residency_set(capturer, set);
+        }
+    });
+}
+
+fn install_mtl4_barrier_hooks(encoder: *mut AnyObject) {
+    let _ = hook::install_optional(
+        encoder,
+        "barrierAfterQueueStages:beforeStages:visibilityOptions:",
+        sel!(barrierAfterQueueStages:beforeStages:visibilityOptions:),
+        replacement_mtl4_barrier_consumer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "barrierAfterStages:beforeQueueStages:visibilityOptions:",
+        sel!(barrierAfterStages:beforeQueueStages:visibilityOptions:),
+        replacement_mtl4_barrier_producer as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        encoder,
+        "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:",
+        sel!(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+        replacement_mtl4_barrier_encoder as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_barrier_consumer(
+    this: *mut AnyObject,
+    sel: Sel,
+    after_stages: usize,
+    before_stages: usize,
+    visibility: usize,
+) {
+    let call = orig!(
+        "barrierAfterQueueStages:beforeStages:visibilityOptions:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, after_stages, before_stages, visibility) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_CONSUMER,
+                after_stages: after_stages as u64,
+                before_stages: before_stages as u64,
+                visibility: visibility as u64,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_barrier_producer(
+    this: *mut AnyObject,
+    sel: Sel,
+    after_stages: usize,
+    before_queue_stages: usize,
+    visibility: usize,
+) {
+    let call = orig!(
+        "barrierAfterStages:beforeQueueStages:visibilityOptions:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, after_stages, before_queue_stages, visibility) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_PRODUCER,
+                after_stages: after_stages as u64,
+                before_stages: before_queue_stages as u64,
+                visibility: visibility as u64,
+            }),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_mtl4_barrier_encoder(
+    this: *mut AnyObject,
+    sel: Sel,
+    after_stages: usize,
+    before_stages: usize,
+    visibility: usize,
+) {
+    let call = orig!(
+        "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize, usize)
+    );
+    unsafe { call(this, sel, after_stages, before_stages, visibility) };
+    hook::with_encoder(this, |capturer, owner| {
+        hook::push_encoder_command(
+            capturer,
+            owner,
+            md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_ENCODER,
+                after_stages: after_stages as u64,
+                before_stages: before_stages as u64,
+                visibility: visibility as u64,
+            }),
+        );
+    });
 }
 
 fn install_queue(queue: *mut AnyObject) {
@@ -822,7 +1469,7 @@ unsafe extern "C-unwind" fn replacement_argument_texture(
             None
         } else {
             match metadata::resolve_resource_id(capturer, raw) {
-                Some((texture, ObjectKind::Texture)) => Some(texture),
+                Some((texture, ObjectKind::Texture | ObjectKind::TextureView)) => Some(texture),
                 Some(_) => {
                     capturer.note_blocker(format!(
                         "Metal 4 argument table #{table} bound texture id 0x{raw:x} which is not a texture"
@@ -2387,7 +3034,7 @@ fn mtl4_commit(
         }
         let mut ids = BTreeSet::new();
         for command in &commands {
-            hook::collect_resource_ids(command, &mut ids);
+            metadata::collect_command_resource_ids(capturer, command, &mut ids);
         }
         let mut indirect_commands = Vec::new();
         for command in &commands {
@@ -2824,6 +3471,8 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
 
 fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
     hook::install_debug_groups(encoder);
+    install_mtl4_barrier_hooks(encoder);
+    hook::install_render_attachment_hooks(encoder);
     let _ = hook::install_optional(
         encoder,
         "endEncoding",
@@ -3008,6 +3657,7 @@ fn install_mtl4_render_encoder(encoder: *mut AnyObject) {
 
 fn install_mtl4_machine_learning_encoder(encoder: *mut AnyObject) {
     hook::install_debug_groups(encoder);
+    install_mtl4_barrier_hooks(encoder);
     let _ = hook::install_optional(
         encoder,
         "endEncoding",
@@ -3036,6 +3686,7 @@ fn install_mtl4_machine_learning_encoder(encoder: *mut AnyObject) {
 
 fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
     hook::install_debug_groups(encoder);
+    install_mtl4_barrier_hooks(encoder);
     let _ = hook::install_optional(
         encoder,
         "endEncoding",

@@ -181,7 +181,11 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
                     }
                     for (_, texture) in &state.textures {
                         if let Some(texture) = texture {
-                            push_access(&mut accesses, *texture, Access::Read);
+                            push_access(
+                                &mut accesses,
+                                view_resource(capture, *texture),
+                                Access::Read,
+                            );
                         }
                     }
                 }
@@ -292,6 +296,16 @@ fn event_kind(command: &md::Command) -> EventKind {
         md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => EventKind::Marker,
         _ => EventKind::Other,
     }
+}
+
+fn view_resource(capture: &Capture, id: ObjectId) -> ObjectId {
+    capture
+        .texture_views
+        .get(&id)
+        .map_or(id, |view| match &view.source {
+            md::TextureViewSource::Texture { texture, .. } => *texture,
+            md::TextureViewSource::Buffer { buffer, .. } => *buffer,
+        })
 }
 
 fn push_access(out: &mut Vec<ResourceAccess>, resource: ObjectId, access: Access) {
@@ -609,7 +623,7 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
             }
             for (_, texture) in &state.textures {
                 if let Some(texture) = texture {
-                    push_access(&mut out, *texture, Access::Read);
+                    push_access(&mut out, view_resource(capture, *texture), Access::Read);
                 }
             }
         }

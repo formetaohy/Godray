@@ -128,6 +128,82 @@ impl RenderPassAttachment {
 
 pub const RENDER_ENCODER_OPTION_SUSPENDING: u32 = 1 << 0;
 pub const RENDER_ENCODER_OPTION_RESUMING: u32 = 1 << 1;
+pub const COLOR_ATTACHMENT_MAPPING_IDENTITY: u32 = 0;
+pub const COLOR_ATTACHMENT_MAPPING_INHERITED: u32 = 1;
+pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+pub const BARRIER_CONSUMER: u8 = 0;
+pub const BARRIER_PRODUCER: u8 = 1;
+pub const BARRIER_ENCODER: u8 = 2;
+pub const BARRIER_KNOWN_STAGES: u64 = (1 << 0)
+    | (1 << 1)
+    | (1 << 2)
+    | (1 << 3)
+    | (1 << 4)
+    | (1 << 26)
+    | (1 << 27)
+    | (1 << 28)
+    | (1 << 29)
+    | (1 << 30);
+pub const BARRIER_ALL_STAGES: u64 = i64::MAX as u64;
+
+pub fn barrier_stages_valid(stages: u64) -> bool {
+    stages != 0 && (stages == BARRIER_ALL_STAGES || stages & !BARRIER_KNOWN_STAGES == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorAttachmentMapping {
+    pub physical: [u32; MAX_COLOR_ATTACHMENTS],
+}
+
+impl ColorAttachmentMapping {
+    pub const IDENTITY: Self = Self {
+        physical: [0, 1, 2, 3, 4, 5, 6, 7],
+    };
+
+    fn encode(&self, writer: &mut Writer) {
+        for value in self.physical {
+            writer.u32(value);
+        }
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let mut physical = [0u32; MAX_COLOR_ATTACHMENTS];
+        for value in &mut physical {
+            *value = reader.u32()?;
+        }
+        Ok(Self { physical })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Barrier {
+    pub kind: u8,
+    pub after_stages: u64,
+    pub before_stages: u64,
+    pub visibility: u64,
+}
+
+impl Barrier {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u8(self.kind);
+        writer.u64(self.after_stages);
+        writer.u64(self.before_stages);
+        writer.u64(self.visibility);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let kind = reader.u8()?;
+        if kind > BARRIER_ENCODER {
+            return Err(unknown_tag("metal barrier kind", kind));
+        }
+        Ok(Self {
+            kind,
+            after_stages: reader.u64()?,
+            before_stages: reader.u64()?,
+            visibility: reader.u64()?,
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderPassDesc {
@@ -140,6 +216,7 @@ pub struct RenderPassDesc {
     pub render_target_array_length: u32,
     pub default_raster_sample_count: u32,
     pub encoder_options: u32,
+    pub support_color_attachment_mapping: bool,
 }
 
 impl RenderPassDesc {
@@ -160,6 +237,7 @@ impl RenderPassDesc {
             && self.render_target_height == other.render_target_height
             && self.render_target_array_length == other.render_target_array_length
             && self.default_raster_sample_count == other.default_raster_sample_count
+            && self.support_color_attachment_mapping == other.support_color_attachment_mapping
     }
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
@@ -193,6 +271,7 @@ impl RenderPassDesc {
         writer.u32(self.render_target_array_length);
         writer.u32(self.default_raster_sample_count);
         writer.u32(self.encoder_options);
+        writer.bool(self.support_color_attachment_mapping);
         Ok(())
     }
 
@@ -226,6 +305,7 @@ impl RenderPassDesc {
             render_target_array_length: reader.u32()?,
             default_raster_sample_count: reader.u32()?,
             encoder_options: reader.u32()?,
+            support_color_attachment_mapping: reader.bool()?,
         })
     }
 }
@@ -587,6 +667,14 @@ pub enum Command {
         destination_origin: Vec<u64>,
         destination_dimensions: Vec<u64>,
     },
+    SetColorAttachmentMap(Option<ColorAttachmentMapping>),
+    SetColorStoreAction {
+        action: u32,
+        index: u32,
+    },
+    SetDepthStoreAction(u32),
+    SetStencilStoreAction(u32),
+    Barrier(Barrier),
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
@@ -1191,6 +1279,33 @@ impl Command {
                 put_rank_values(writer, destination_origin)?;
                 put_rank_values(writer, destination_dimensions)?;
             }
+            Self::SetColorAttachmentMap(mapping) => {
+                writer.u8(85);
+                match mapping {
+                    Some(mapping) => {
+                        writer.bool(true);
+                        mapping.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::SetColorStoreAction { action, index } => {
+                writer.u8(86);
+                writer.u32(*action);
+                writer.u32(*index);
+            }
+            Self::SetDepthStoreAction(action) => {
+                writer.u8(87);
+                writer.u32(*action);
+            }
+            Self::SetStencilStoreAction(action) => {
+                writer.u8(88);
+                writer.u32(*action);
+            }
+            Self::Barrier(barrier) => {
+                writer.u8(89);
+                barrier.encode(writer);
+            }
         }
         Ok(())
     }
@@ -1534,6 +1649,18 @@ impl Command {
                 destination_origin: get_rank_values(reader)?,
                 destination_dimensions: get_rank_values(reader)?,
             },
+            85 => Self::SetColorAttachmentMap(if reader.bool()? {
+                Some(ColorAttachmentMapping::decode(reader)?)
+            } else {
+                None
+            }),
+            86 => Self::SetColorStoreAction {
+                action: reader.u32()?,
+                index: reader.u32()?,
+            },
+            87 => Self::SetDepthStoreAction(reader.u32()?),
+            88 => Self::SetStencilStoreAction(reader.u32()?),
+            89 => Self::Barrier(Barrier::decode(reader)?),
             value => return Err(unknown_tag("metal command", value)),
         };
         Ok(command)

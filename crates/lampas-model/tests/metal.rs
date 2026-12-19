@@ -50,6 +50,7 @@ fn sample_command(index: usize) -> md::Command {
             default_raster_sample_count: 0,
             visibility_result_buffer: Some(id(1)),
             encoder_options: 0,
+            support_color_attachment_mapping: false,
         }),
         1 => md::Command::BeginCompute,
         2 => md::Command::BeginBlit,
@@ -275,12 +276,28 @@ fn sample_command(index: usize) -> md::Command {
             index: 7,
             table: Some(id(25)),
         },
+        55 => md::Command::SetColorAttachmentMap(Some(md::ColorAttachmentMapping {
+            physical: [1, 0, 2, 3, 4, 5, 6, 7],
+        })),
+        56 => md::Command::SetColorAttachmentMap(None),
+        57 => md::Command::SetColorStoreAction {
+            action: 1,
+            index: 3,
+        },
+        58 => md::Command::SetDepthStoreAction(2),
+        59 => md::Command::SetStencilStoreAction(0),
+        60 => md::Command::Barrier(md::Barrier {
+            kind: md::BARRIER_CONSUMER,
+            after_stages: md::BARRIER_KNOWN_STAGES,
+            before_stages: md::BARRIER_ALL_STAGES,
+            visibility: 3,
+        }),
         _ => unreachable!("sample command index out of range"),
     }
 }
 
 fn records() -> Vec<md::Record> {
-    let commands = (0..55).map(sample_command).collect();
+    let commands = (0..61).map(sample_command).collect();
     vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -443,6 +460,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 1,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -530,6 +548,66 @@ fn records() -> Vec<md::Record> {
                 opaque_triangles: [(0, 1)].into_iter().collect(),
                 opaque_curves: [(1, 2)].into_iter().collect(),
             },
+        },
+        md::Record::TextureViewPool {
+            id: id(80),
+            desc: md::TextureViewPoolDesc {
+                resource_view_count: 4,
+            },
+        },
+        md::Record::TextureView {
+            id: id(81),
+            desc: md::TextureViewDesc {
+                pool: id(80),
+                index: 1,
+                source: md::TextureViewSource::Texture {
+                    texture: id(2),
+                    descriptor: Some(md::TextureViewDescriptorDesc {
+                        pixel_format: 70,
+                        texture_type: 2,
+                        level_location: 0,
+                        level_length: 1,
+                        slice_location: 0,
+                        slice_length: 1,
+                        swizzle: [0, 1, 2, 3],
+                        min_lod_bits: 0.5f32.to_bits(),
+                    }),
+                },
+            },
+        },
+        md::Record::TextureView {
+            id: id(82),
+            desc: md::TextureViewDesc {
+                pool: id(80),
+                index: 2,
+                source: md::TextureViewSource::Buffer {
+                    buffer: id(1),
+                    descriptor: md::TextureDesc {
+                        texture_type: 2,
+                        pixel_format: 70,
+                        width: 2,
+                        height: 2,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        usage: 1,
+                        options: 0,
+                    },
+                    offset: 0,
+                    bytes_per_row: 8,
+                },
+            },
+        },
+        md::Record::ResidencySet {
+            id: id(83),
+            desc: md::ResidencySetDesc {
+                initial_capacity: 4,
+            },
+        },
+        md::Record::ResidencySetResources {
+            set: id(83),
+            resources: vec![id(1), id(2)],
         },
         md::Record::FrameBegin(1),
         md::Record::Commands { frame: 1, commands },
@@ -1345,6 +1423,7 @@ fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
             alpha_to_one_enabled: true,
             rasterization_enabled: false,
             support_indirect_command_buffers: true,
+            color_attachment_mapping_state: 0,
             payload_memory_length: 1024,
             max_total_threads_per_object_threadgroup: 32,
             max_total_threads_per_mesh_threadgroup: 64,
@@ -1555,6 +1634,7 @@ fn metal_dynamic_libraries_and_pipeline_specialization_round_trip() {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
+        color_attachment_mapping_state: 0,
         tessellation: None,
     });
     base.apply_specialization(&md::RenderPipelineSpecialization {

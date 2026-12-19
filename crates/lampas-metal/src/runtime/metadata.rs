@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_model::metal as md;
@@ -39,8 +39,9 @@ use objc2_metal::{
     MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
     MTLRenderPipelineFunctionsDescriptor, MTLResource, MTLResourceID, MTLSamplerDescriptor,
     MTLSamplerState, MTLStencilDescriptor, MTLTensor, MTLTensorDataType, MTLTensorDescriptor,
-    MTLTensorExtents, MTLTexture, MTLTileRenderPipelineColorAttachmentDescriptorArray,
-    MTLTileRenderPipelineDescriptor, MTLVertexDescriptor, MTLVisibleFunctionTableDescriptor,
+    MTLTensorExtents, MTLTexture, MTLTextureDescriptor, MTLTextureViewDescriptor,
+    MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
+    MTLVertexDescriptor, MTLVisibleFunctionTableDescriptor,
 };
 
 use super::hook;
@@ -136,6 +137,215 @@ pub fn texture_desc(pointer: *mut AnyObject) -> md::TextureDesc {
         array_length: texture.arrayLength() as u32,
         usage: texture.usage().0 as u64,
         options: texture.resourceOptions().0 as u64,
+    }
+}
+
+pub fn texture_descriptor_desc(pointer: *mut AnyObject) -> md::TextureDesc {
+    let descriptor = unsafe { &*(pointer as *const MTLTextureDescriptor) };
+    md::TextureDesc {
+        texture_type: descriptor.textureType().0 as u32,
+        pixel_format: descriptor.pixelFormat().0 as u32,
+        width: descriptor.width() as u32,
+        height: descriptor.height() as u32,
+        depth: descriptor.depth() as u32,
+        mipmap_level_count: descriptor.mipmapLevelCount() as u32,
+        sample_count: descriptor.sampleCount() as u32,
+        array_length: descriptor.arrayLength() as u32,
+        usage: descriptor.usage().0 as u64,
+        options: descriptor.resourceOptions().0 as u64,
+    }
+}
+
+pub fn texture_view_descriptor_desc(pointer: *mut AnyObject) -> md::TextureViewDescriptorDesc {
+    let descriptor = unsafe { &*(pointer as *const MTLTextureViewDescriptor) };
+    let levels = descriptor.levelRange();
+    let slices = descriptor.sliceRange();
+    let swizzle = descriptor.swizzle();
+    md::TextureViewDescriptorDesc {
+        pixel_format: descriptor.pixelFormat().0 as u32,
+        texture_type: descriptor.textureType().0 as u32,
+        level_location: levels.location as u32,
+        level_length: levels.length as u32,
+        slice_location: slices.location as u32,
+        slice_length: slices.length as u32,
+        swizzle: [
+            swizzle.red.0,
+            swizzle.green.0,
+            swizzle.blue.0,
+            swizzle.alpha.0,
+        ],
+        min_lod_bits: call_return_f32(pointer, sel!(minLOD)).map_or(0, f32::to_bits),
+    }
+}
+
+pub fn texture_view_pool_descriptor_desc(pointer: *mut AnyObject) -> md::TextureViewPoolDesc {
+    md::TextureViewPoolDesc {
+        resource_view_count: call_return_usize(pointer, sel!(resourceViewCount)).unwrap_or(0)
+            as u32,
+    }
+}
+
+pub fn register_texture_view_pool(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::TextureViewPoolDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::TextureViewPool) {
+        return id;
+    }
+    let id = capturer.register_object(raw, ObjectKind::TextureViewPool);
+    retain(capturer, pointer);
+    capturer.texture_view_pools.insert(id, desc);
+    capturer.record(md::Record::TextureViewPool { id, desc });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn register_texture_view(
+    capturer: &mut Capturer,
+    pool: ObjectId,
+    index: u32,
+    source: md::TextureViewSource,
+    raw_resource_id: u64,
+) -> ObjectId {
+    let id = match capturer.texture_view_slots.get(&(pool, index)) {
+        Some(id) => *id,
+        None => {
+            let id = capturer.allocate();
+            capturer.object_kinds.insert(id, ObjectKind::TextureView);
+            capturer.texture_view_slots.insert((pool, index), id);
+            id
+        }
+    };
+    let desc = md::TextureViewDesc {
+        pool,
+        index,
+        source,
+    };
+    capturer.texture_view_descs.insert(id, desc.clone());
+    if raw_resource_id != 0 {
+        capturer.texture_view_ids.insert(raw_resource_id, id);
+    }
+    capturer.record(md::Record::TextureView { id, desc });
+    id
+}
+
+pub fn texture_view_desc_for_slot(
+    capturer: &Capturer,
+    pool: ObjectId,
+    index: u32,
+) -> Option<md::TextureViewDesc> {
+    let id = *capturer.texture_view_slots.get(&(pool, index))?;
+    capturer.texture_view_descs.get(&id).cloned()
+}
+
+fn call_arg_return_usize(pointer: *mut AnyObject, selector: Sel, argument: usize) -> Option<usize> {
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    let method = object.class().instance_method(selector)?;
+    let imp = method.implementation();
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize) -> usize =
+        unsafe { std::mem::transmute(imp) };
+    Some(unsafe { call(pointer, selector, argument) })
+}
+
+pub fn color_attachment_mapping(
+    pointer: *mut AnyObject,
+) -> Result<Option<md::ColorAttachmentMapping>, String> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    let selector = sel!(getPhysicalIndexForLogicalIndex:);
+    let mut physical = [0u32; md::MAX_COLOR_ATTACHMENTS];
+    for (logical, slot) in physical.iter_mut().enumerate() {
+        let value = call_arg_return_usize(pointer, selector, logical).ok_or_else(|| {
+            "Metal color attachment map lacks getPhysicalIndexForLogicalIndex:".to_owned()
+        })?;
+        if value >= md::MAX_COLOR_ATTACHMENTS {
+            return Err(format!(
+                "Metal color attachment map maps logical index {logical} to physical index {value}, which exceeds {}",
+                md::MAX_COLOR_ATTACHMENTS
+            ));
+        }
+        *slot = value as u32;
+    }
+    Ok(Some(md::ColorAttachmentMapping { physical }))
+}
+
+pub fn residency_allocation(capturer: &Capturer, pointer: *mut AnyObject) -> Option<ObjectId> {
+    if pointer.is_null() {
+        return None;
+    }
+    let (id, kind) = *capturer.objects.get(&(pointer as usize))?;
+    matches!(
+        kind,
+        ObjectKind::Buffer
+            | ObjectKind::Texture
+            | ObjectKind::IndirectCommandBuffer
+            | ObjectKind::AccelerationStructure
+            | ObjectKind::VisibleFunctionTable
+            | ObjectKind::IntersectionFunctionTable
+            | ObjectKind::Tensor
+            | ObjectKind::Heap
+    )
+    .then_some(id)
+}
+
+pub fn register_residency_set(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    desc: md::ResidencySetDesc,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::ResidencySet) {
+        return id;
+    }
+    let id = capturer.register_object(raw, ObjectKind::ResidencySet);
+    retain(capturer, pointer);
+    capturer
+        .residency_sets
+        .insert(id, std::collections::BTreeSet::new());
+    capturer.record(md::Record::ResidencySet { id, desc });
+    let stack = capturer.capture_stack();
+    if stack != 0 {
+        capturer.record(md::Record::ResourceStack {
+            resource: id,
+            stack,
+        });
+    }
+    id
+}
+
+pub fn record_residency_set(capturer: &mut Capturer, set: ObjectId) {
+    let Some(resources) = capturer.residency_sets.get(&set) else {
+        return;
+    };
+    let resources = resources.iter().copied().collect();
+    capturer.record(md::Record::ResidencySetResources { set, resources });
+}
+
+pub fn collect_command_resource_ids(
+    capturer: &Capturer,
+    command: &md::Command,
+    out: &mut BTreeSet<ObjectId>,
+) {
+    let mut ids = BTreeSet::new();
+    hook::collect_resource_ids(command, &mut ids);
+    for id in ids {
+        if let Some(view) = capturer.texture_view_descs.get(&id) {
+            out.insert(match &view.source {
+                md::TextureViewSource::Texture { texture, .. } => *texture,
+                md::TextureViewSource::Buffer { buffer, .. } => *buffer,
+            });
+        } else {
+            out.insert(id);
+        }
     }
 }
 
@@ -2723,6 +2933,7 @@ pub fn render_pipeline_desc(
         rasterization_enabled: descriptor.isRasterizationEnabled(),
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
+        color_attachment_mapping_state: 0,
         tessellation,
     }))
 }
@@ -2769,6 +2980,7 @@ pub fn mesh_render_pipeline_desc(
         alpha_to_one_enabled: descriptor.isAlphaToOneEnabled(),
         rasterization_enabled: descriptor.isRasterizationEnabled(),
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
+        color_attachment_mapping_state: 0,
         payload_memory_length: descriptor.payloadMemoryLength() as u32,
         max_total_threads_per_object_threadgroup: descriptor.maxTotalThreadsPerObjectThreadgroup()
             as u32,
@@ -2913,6 +3125,7 @@ pub fn render_pass_desc(capturer: &mut Capturer, pointer: *mut AnyObject) -> md:
         descriptor.renderTargetHeight() as u32,
         0,
         0,
+        selector_flag(pointer, sel!(supportColorAttachmentMapping)),
     )
 }
 
@@ -2927,6 +3140,7 @@ fn pass_attachments(
     render_target_height: u32,
     render_target_array_length: u32,
     default_raster_sample_count: u32,
+    support_color_attachment_mapping: bool,
 ) -> md::RenderPassDesc {
     let mut color_attachments = Vec::with_capacity(8);
     for index in 0..8usize {
@@ -2948,6 +3162,7 @@ fn pass_attachments(
         render_target_array_length,
         default_raster_sample_count,
         encoder_options: 0,
+        support_color_attachment_mapping,
     }
 }
 
@@ -2975,6 +3190,7 @@ pub fn mtl4_render_pass_desc(
         descriptor.renderTargetHeight() as u32,
         descriptor.renderTargetArrayLength() as u32,
         descriptor.defaultRasterSampleCount() as u32,
+        selector_flag(pointer, sel!(supportColorAttachmentMapping)),
     )
 }
 
@@ -3068,6 +3284,9 @@ pub fn buffer_address(pointer: *mut AnyObject) -> u64 {
 }
 
 pub fn resolve_resource_id(capturer: &Capturer, raw: u64) -> Option<(ObjectId, ObjectKind)> {
+    if let Some(&id) = capturer.texture_view_ids.get(&raw) {
+        return Some((id, ObjectKind::TextureView));
+    }
     for (&pointer, &(id, kind)) in &capturer.objects {
         let value = match kind {
             ObjectKind::Buffer => buffer_resource_id(pointer as *mut AnyObject),
@@ -3114,6 +3333,15 @@ pub fn call_return_usize(pointer: *mut AnyObject, sel: Sel) -> Option<usize> {
     let method = object.class().instance_method(sel)?;
     let imp = method.implementation();
     let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize =
+        unsafe { std::mem::transmute(imp) };
+    Some(unsafe { call(pointer, sel) })
+}
+
+fn call_return_f32(pointer: *mut AnyObject, sel: Sel) -> Option<f32> {
+    let object = unsafe { &*(pointer as *const AnyObject) };
+    let method = object.class().instance_method(sel)?;
+    let imp = method.implementation();
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> f32 =
         unsafe { std::mem::transmute(imp) };
     Some(unsafe { call(pointer, sel) })
 }
@@ -3901,6 +4129,7 @@ pub fn mtl4_render_pipeline_desc(
         input_primitive_topology: descriptor.inputPrimitiveTopology().0 as u32,
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers()
             == MTL4IndirectCommandBufferSupportState::Enabled,
+        color_attachment_mapping_state: descriptor.colorAttachmentMappingState().0 as u32,
         tessellation: None,
     }))
 }
@@ -3939,6 +4168,7 @@ fn mtl4_mesh_render_pipeline_desc(
         rasterization_enabled: descriptor.isRasterizationEnabled(),
         support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers()
             == MTL4IndirectCommandBufferSupportState::Enabled,
+        color_attachment_mapping_state: descriptor.colorAttachmentMappingState().0 as u32,
         payload_memory_length: descriptor.payloadMemoryLength() as u32,
         max_total_threads_per_object_threadgroup: descriptor.maxTotalThreadsPerObjectThreadgroup()
             as u32,

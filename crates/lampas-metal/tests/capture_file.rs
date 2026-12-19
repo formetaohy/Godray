@@ -159,6 +159,7 @@ fn records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -182,6 +183,66 @@ fn records() -> Vec<md::Record> {
                 compare_function: 0,
                 support_argument_buffers: false,
             },
+        },
+        md::Record::TextureViewPool {
+            id: id(200),
+            desc: md::TextureViewPoolDesc {
+                resource_view_count: 4,
+            },
+        },
+        md::Record::TextureView {
+            id: id(201),
+            desc: md::TextureViewDesc {
+                pool: id(200),
+                index: 0,
+                source: md::TextureViewSource::Texture {
+                    texture: id(2),
+                    descriptor: Some(md::TextureViewDescriptorDesc {
+                        pixel_format: 70,
+                        texture_type: layout::TEXTURE_TYPE_2D,
+                        level_location: 1,
+                        level_length: 1,
+                        slice_location: 0,
+                        slice_length: 1,
+                        swizzle: [0, 1, 2, 3],
+                        min_lod_bits: 0.5f32.to_bits(),
+                    }),
+                },
+            },
+        },
+        md::Record::TextureView {
+            id: id(202),
+            desc: md::TextureViewDesc {
+                pool: id(200),
+                index: 1,
+                source: md::TextureViewSource::Buffer {
+                    buffer: id(1),
+                    descriptor: md::TextureDesc {
+                        texture_type: layout::TEXTURE_TYPE_2D,
+                        pixel_format: 70,
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                        mipmap_level_count: 1,
+                        sample_count: 1,
+                        array_length: 1,
+                        usage: 1,
+                        options: 0,
+                    },
+                    offset: 0,
+                    bytes_per_row: 4,
+                },
+            },
+        },
+        md::Record::ResidencySet {
+            id: id(203),
+            desc: md::ResidencySetDesc {
+                initial_capacity: 4,
+            },
+        },
+        md::Record::ResidencySetResources {
+            set: id(203),
+            resources: vec![id(1), id(2)],
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -211,6 +272,7 @@ fn records() -> Vec<md::Record> {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetVertexBytes {
@@ -284,13 +346,24 @@ fn metal_capture_file_round_trips_and_validates() {
         &[1u8; 8]
     );
     assert_eq!(capture.frames[&1].commands.len(), 7);
+    assert_eq!(capture.texture_view_pools.len(), 1);
+    assert_eq!(capture.texture_views.len(), 2);
+    assert_eq!(capture.residency_sets.len(), 1);
+    assert_eq!(
+        capture.residency_set_resources[&id(203)],
+        vec![id(1), id(2)]
+    );
     let summary = file::summary(&capture);
     assert!(summary.contains("graphics Metal"));
     assert!(summary.contains("resources 2"));
+    assert!(summary.contains("textureViewPools 1"));
+    assert!(summary.contains("textureViews 2"));
+    assert!(summary.contains("residencySets 1"));
     assert!(summary.contains("frame 1 present image 2"));
     let validation = file::validate_text(&capture);
     assert!(validation.contains("api Metal"));
     assert!(validation.contains("valid "));
+    assert!(validation.contains("textureViewPools 1"));
 
     let mut capture = capture;
     capture
@@ -312,6 +385,208 @@ fn metal_capture_file_round_trips_and_validates() {
         .override_start_content(9, id(1), vec![9; 8])
         .unwrap_err();
     assert!(error.to_string().contains("frame 9"), "{error}");
+}
+
+#[test]
+fn metal_capture_validates_metal4_attachment_views_barriers_and_store_actions() {
+    let dir = TempDir::new("metal4-views");
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete)
+    };
+    let mut attachment_records = records();
+    for record in &mut attachment_records {
+        if let md::Record::Commands { commands, .. } = record
+            && let Some(md::Command::BeginRenderPass(pass)) = commands.first_mut()
+        {
+            pass.support_color_attachment_mapping = true;
+            commands.insert(
+                2,
+                md::Command::SetColorAttachmentMap(Some(md::ColorAttachmentMapping {
+                    physical: [1, 0, 2, 3, 4, 5, 6, 7],
+                })),
+            );
+            commands.insert(3, md::Command::SetColorAttachmentMap(None));
+            commands.insert(
+                4,
+                md::Command::SetColorStoreAction {
+                    action: 1,
+                    index: 0,
+                },
+            );
+            commands.insert(5, md::Command::SetDepthStoreAction(2));
+            commands.insert(6, md::Command::SetStencilStoreAction(0));
+            commands.insert(
+                7,
+                md::Command::Barrier(md::Barrier {
+                    kind: md::BARRIER_CONSUMER,
+                    after_stages: md::BARRIER_KNOWN_STAGES,
+                    before_stages: md::BARRIER_ALL_STAGES,
+                    visibility: 3,
+                }),
+            );
+            commands.insert(
+                8,
+                md::Command::Barrier(md::Barrier {
+                    kind: md::BARRIER_PRODUCER,
+                    after_stages: 1 << 1,
+                    before_stages: 1 << 27,
+                    visibility: 1,
+                }),
+            );
+            commands.insert(
+                9,
+                md::Command::Barrier(md::Barrier {
+                    kind: md::BARRIER_ENCODER,
+                    after_stages: 1 << 0,
+                    before_stages: 1 << 4,
+                    visibility: 0,
+                }),
+            );
+            break;
+        }
+    }
+    let path = dir.path().join("attachment.lcap");
+    file::write(&path, &attachment_records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_metal::validation::validate_frame(&capture, 1, None);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert!(file::validate_text(&capture).contains("valid "));
+
+    let mut missing_pool = records();
+    for record in &mut missing_pool {
+        if let md::Record::TextureView { desc, .. } = record
+            && desc.pool == id(200)
+        {
+            desc.pool = id(999);
+            break;
+        }
+    }
+    let error = write_and_load("missing-pool.lcap", missing_pool).unwrap_err();
+    assert!(
+        matches!(error, file::Error::MissingObject { kind: "texture view pool", id } if id == 999),
+        "{error}"
+    );
+
+    let mut out_of_range = records();
+    for record in &mut out_of_range {
+        if let md::Record::TextureView { desc, .. } = record
+            && desc.pool == id(200)
+        {
+            desc.index = 4;
+            break;
+        }
+    }
+    let error = write_and_load("slot.lcap", out_of_range).unwrap_err();
+    assert!(error.to_string().contains("beyond pool"), "{error}");
+
+    let mut bad_levels = records();
+    for record in &mut bad_levels {
+        if let md::Record::TextureView { desc, .. } = record
+            && let md::TextureViewSource::Texture {
+                descriptor: Some(descriptor),
+                ..
+            } = &mut desc.source
+        {
+            descriptor.level_location = 1;
+            descriptor.level_length = 2;
+            break;
+        }
+    }
+    let error = write_and_load("levels.lcap", bad_levels).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds 2 mip levels"),
+        "{error}"
+    );
+
+    let mut bad_swizzle = records();
+    for record in &mut bad_swizzle {
+        if let md::Record::TextureView { desc, .. } = record
+            && let md::TextureViewSource::Texture {
+                descriptor: Some(descriptor),
+                ..
+            } = &mut desc.source
+        {
+            descriptor.swizzle[2] = 6;
+            break;
+        }
+    }
+    let error = write_and_load("swizzle.lcap", bad_swizzle).unwrap_err();
+    assert!(error.to_string().contains("swizzle"), "{error}");
+
+    let mut bad_buffer = records();
+    for record in &mut bad_buffer {
+        if let md::Record::TextureView { desc, .. } = record
+            && let md::TextureViewSource::Buffer {
+                offset,
+                bytes_per_row,
+                descriptor,
+                ..
+            } = &mut desc.source
+        {
+            *offset = 9;
+            *bytes_per_row = 0;
+            descriptor.texture_type = 10;
+            break;
+        }
+    }
+    let error = write_and_load("buffer.lcap", bad_buffer).unwrap_err();
+    assert!(error.to_string().contains("offset 9 exceeds"), "{error}");
+
+    let mut bad_residency = records();
+    for record in &mut bad_residency {
+        if let md::Record::ResidencySetResources { resources, .. } = record {
+            *resources = vec![id(200)];
+            break;
+        }
+    }
+    let error = write_and_load("residency.lcap", bad_residency).unwrap_err();
+    assert!(
+        matches!(error, file::Error::MissingObject { kind: "residency allocation", id } if id == 200),
+        "{error}"
+    );
+
+    let mut bad_map = records();
+    for record in &mut bad_map {
+        if let md::Record::Commands { commands, .. } = record
+            && let Some(md::Command::BeginRenderPass(pass)) = commands.first_mut()
+        {
+            pass.support_color_attachment_mapping = true;
+            commands.insert(
+                1,
+                md::Command::SetColorAttachmentMap(Some(md::ColorAttachmentMapping {
+                    physical: [8, 1, 2, 3, 4, 5, 6, 7],
+                })),
+            );
+            break;
+        }
+    }
+    let error = write_and_load("map.lcap", bad_map).unwrap_err();
+    assert!(
+        error.to_string().contains("color attachment map exceeds"),
+        "{error}"
+    );
+
+    let mut bad_barrier = records();
+    for record in &mut bad_barrier {
+        if let md::Record::Commands { commands, .. } = record
+            && let Some(md::Command::EndEncoding) = commands.last()
+        {
+            commands.insert(
+                commands.len() - 1,
+                md::Command::Barrier(md::Barrier {
+                    kind: md::BARRIER_CONSUMER,
+                    after_stages: 1 << 25,
+                    before_stages: 1,
+                    visibility: 0,
+                }),
+            );
+            break;
+        }
+    }
+    let error = write_and_load("barrier.lcap", bad_barrier).unwrap_err();
+    assert!(error.to_string().contains("barrier stages"), "{error}");
 }
 
 fn binary_linking_records() -> Vec<md::Record> {
@@ -853,6 +1128,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -884,6 +1160,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::ExecuteIndirect {
                     buffer: id(2),
@@ -1607,6 +1884,7 @@ fn mesh_tile_records() -> Vec<md::Record> {
                 alpha_to_one_enabled: false,
                 rasterization_enabled: true,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 payload_memory_length: 64,
                 max_total_threads_per_object_threadgroup: 32,
                 max_total_threads_per_mesh_threadgroup: 64,
@@ -1656,6 +1934,7 @@ fn mesh_tile_records() -> Vec<md::Record> {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(20))),
                 md::Command::SetObjectBuffer {
@@ -2135,6 +2414,7 @@ fn function_table_render_pass() -> md::RenderPassDesc {
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
         encoder_options: 0,
+        support_color_attachment_mapping: false,
     }
 }
 

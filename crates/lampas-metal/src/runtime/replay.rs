@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -14,7 +14,8 @@ use lampas_shader::message::{
 use lampas_shader::trace::{RECORD_BYTES, TraceStage};
 use objc2::AllocAnyThread;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::sel;
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSObject, NSRange, NSString,
     NSURL,
@@ -25,24 +26,26 @@ use objc2_metal::{
     MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4Compiler,
     MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
     MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState, MTL4LibraryFunctionDescriptor,
-    MTL4MachineLearningCommandEncoder, MTL4MachineLearningPipelineDescriptor,
-    MTL4MachineLearningPipelineState, MTL4MeshRenderPipelineDescriptor,
-    MTL4PipelineStageDynamicLinkingDescriptor, MTL4RenderPipelineBinaryFunctionsDescriptor,
-    MTL4RenderPipelineDescriptor, MTL4RenderPipelineDynamicLinkingDescriptor,
-    MTL4SpecializedFunctionDescriptor, MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor,
-    MTL4TileRenderPipelineDescriptor, MTLAccelerationStructure,
+    MTL4LogicalToPhysicalColorAttachmentMappingState, MTL4MachineLearningCommandEncoder,
+    MTL4MachineLearningPipelineDescriptor, MTL4MachineLearningPipelineState,
+    MTL4MeshRenderPipelineDescriptor, MTL4PipelineStageDynamicLinkingDescriptor,
+    MTL4RenderPipelineBinaryFunctionsDescriptor, MTL4RenderPipelineDescriptor,
+    MTL4RenderPipelineDynamicLinkingDescriptor, MTL4SpecializedFunctionDescriptor,
+    MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor, MTL4TileRenderPipelineDescriptor,
+    MTL4VisibilityOptions, MTLAccelerationStructure,
     MTLAccelerationStructureBoundingBoxGeometryDescriptor, MTLAccelerationStructureCommandEncoder,
     MTLAccelerationStructureDescriptor, MTLAccelerationStructureGeometryDescriptor,
     MTLAccelerationStructureInstanceDescriptorType,
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor, MTLAccelerationStructureRefitOptions,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLAccelerationStructureUsage,
-    MTLAttributeFormat, MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer,
-    MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompareFunction, MTLCompileOptions, MTLComputeCommandEncoder,
-    MTLComputePipelineDescriptor, MTLComputePipelineState, MTLCounterErrorValue,
-    MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint,
-    MTLCounterSet, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
+    MTLAllocation, MTLAttributeFormat, MTLBarrierScope, MTLBlendFactor, MTLBlendOperation,
+    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLCounterErrorValue, MTLCounterSampleBuffer,
+    MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint, MTLCounterSet,
+    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDepthClipMode,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDynamicLibrary, MTLEvent,
     MTLFunction, MTLFunctionConstantValues, MTLFunctionDescriptor, MTLFunctionHandle,
     MTLFunctionOptions, MTLFunctionStitchingAttributeAlwaysInline,
@@ -53,19 +56,22 @@ use objc2_metal::{
     MTLInstanceAccelerationStructureDescriptor, MTLIntersectionFunctionDescriptor,
     MTLIntersectionFunctionSignature, MTLIntersectionFunctionTable,
     MTLIntersectionFunctionTableDescriptor, MTLLanguageVersion, MTLLibrary, MTLLibraryType,
-    MTLLinkedFunctions, MTLLoadAction, MTLMatrixLayout, MTLMeshRenderPipelineDescriptor,
-    MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin, MTLPipelineOption, MTLPixelFormat,
-    MTLPrimitiveAccelerationStructureDescriptor, MTLPrimitiveTopologyClass, MTLPrimitiveType,
-    MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResourceID,
-    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode, MTLSamplerState,
-    MTLScissorRect, MTLSharedEvent, MTLSize, MTLSparsePageSize, MTLStencilDescriptor,
-    MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTensor, MTLTensorDataType,
-    MTLTensorDescriptor, MTLTensorExtents, MTLTensorUsage, MTLTessellationControlPointIndexType,
-    MTLTessellationFactorFormat, MTLTessellationFactorStepFunction, MTLTessellationPartitionMode,
-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLLinkedFunctions, MTLLoadAction, MTLLogicalToPhysicalColorAttachmentMap, MTLMatrixLayout,
+    MTLMeshRenderPipelineDescriptor, MTLMotionBorderMode, MTLMotionKeyframeData, MTLOrigin,
+    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveAccelerationStructureDescriptor,
+    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineState,
+    MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceID, MTLResourceOptions,
+    MTLResourceViewPoolDescriptor, MTLSamplerAddressMode, MTLSamplerBorderColor,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode,
+    MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSize, MTLSparsePageSize, MTLStages,
+    MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTensor,
+    MTLTensorDataType, MTLTensorDescriptor, MTLTensorExtents, MTLTensorUsage,
+    MTLTessellationControlPointIndexType, MTLTessellationFactorFormat,
+    MTLTessellationFactorStepFunction, MTLTessellationPartitionMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
+    MTLTextureUsage, MTLTextureViewDescriptor, MTLTextureViewPool,
     MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
     MTLTransformType, MTLTriangleFillMode, MTLVertexAttributeDescriptor,
     MTLVertexBufferLayoutDescriptor, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
@@ -310,6 +316,19 @@ fn raw_pointer<T: ?Sized>(value: &T) -> *mut objc2::runtime::AnyObject {
     value as *const T as *mut objc2::runtime::AnyObject
 }
 
+fn set_raw_f32(object: *mut AnyObject, selector: Sel, value: f32) -> Result<(), file::Error> {
+    let reference = unsafe { &*object };
+    let method = reference
+        .class()
+        .instance_method(selector)
+        .ok_or_else(|| metal("Metal object lacks a required float selector"))?;
+    let imp = method.implementation();
+    let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, f32) =
+        unsafe { std::mem::transmute(imp) };
+    unsafe { call(object, selector, value) };
+    Ok(())
+}
+
 fn temp_path() -> std::path::PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -317,6 +336,61 @@ fn temp_path() -> std::path::PathBuf {
         "lampas-metal-library-{}-{sequence}.metallib",
         std::process::id()
     ))
+}
+
+fn build_view_texture_descriptor(desc: &md::TextureDesc) -> Retained<MTLTextureDescriptor> {
+    let descriptor = MTLTextureDescriptor::new();
+    descriptor.setTextureType(MTLTextureType(desc.texture_type as usize));
+    descriptor.setPixelFormat(MTLPixelFormat(desc.pixel_format as usize));
+    unsafe {
+        descriptor.setWidth(desc.width.max(1) as usize);
+        descriptor.setHeight(desc.height.max(1) as usize);
+        descriptor.setDepth(desc.depth.max(1) as usize);
+        descriptor.setMipmapLevelCount(desc.mipmap_level_count.max(1) as usize);
+        descriptor.setSampleCount(desc.sample_count.max(1) as usize);
+        descriptor.setArrayLength(desc.array_length.max(1) as usize);
+    }
+    descriptor.setResourceOptions(MTLResourceOptions(desc.options as usize));
+    descriptor.setUsage(MTLTextureUsage(desc.usage as usize));
+    descriptor
+}
+
+fn build_metal_texture_view_descriptor(
+    desc: &md::TextureViewDescriptorDesc,
+) -> Result<Retained<MTLTextureViewDescriptor>, file::Error> {
+    let descriptor = MTLTextureViewDescriptor::new();
+    descriptor.setPixelFormat(MTLPixelFormat(desc.pixel_format as usize));
+    descriptor.setTextureType(MTLTextureType(desc.texture_type as usize));
+    unsafe {
+        descriptor.setLevelRange(NSRange {
+            location: desc.level_location as usize,
+            length: desc.level_length as usize,
+        });
+        descriptor.setSliceRange(NSRange {
+            location: desc.slice_location as usize,
+            length: desc.slice_length as usize,
+        });
+    }
+    descriptor.setSwizzle(MTLTextureSwizzleChannels {
+        red: MTLTextureSwizzle(desc.swizzle[0]),
+        green: MTLTextureSwizzle(desc.swizzle[1]),
+        blue: MTLTextureSwizzle(desc.swizzle[2]),
+        alpha: MTLTextureSwizzle(desc.swizzle[3]),
+    });
+    if desc.min_lod_bits != 0 {
+        if !super::metadata::has_selector(raw_pointer(&*descriptor), "setMinLOD:", sel!(setMinLOD:))
+        {
+            return Err(metal(
+                "Metal replay device lacks texture view minLOD support",
+            ));
+        }
+        set_raw_f32(
+            raw_pointer(&*descriptor),
+            sel!(setMinLOD:),
+            f32::from_bits(desc.min_lod_bits),
+        )?;
+    }
+    Ok(descriptor)
 }
 
 fn create_indirect_command_buffer(
@@ -1085,6 +1159,10 @@ fn is_encoder_setup(command: &md::Command) -> bool {
             | md::Command::SetThreadgroupMemoryLength { .. }
             | md::Command::SetObjectThreadgroupMemoryLength { .. }
             | md::Command::SetRenderThreadgroupMemoryLength { .. }
+            | md::Command::SetColorAttachmentMap(_)
+            | md::Command::SetColorStoreAction { .. }
+            | md::Command::SetDepthStoreAction(_)
+            | md::Command::SetStencilStoreAction(_)
             | md::Command::PushDebugGroup { .. }
             | md::Command::PopDebugGroup
     )
@@ -1277,6 +1355,13 @@ struct Replay {
     meshstage_mirror: RefCell<Option<MeshStageMirrorState>>,
     traced_indirect: RefCell<Option<TracedIndirect>>,
     patched_buffers: RefCell<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+    texture_view_pools: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTextureViewPool>>>,
+    texture_view_textures: BTreeMap<ObjectId, Retained<ProtocolObject<dyn MTLTexture>>>,
+    texture_view_resource_ids: BTreeMap<ObjectId, u64>,
+    residency_sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    color_attachment_maps: RefCell<Vec<Retained<MTLLogicalToPhysicalColorAttachmentMap>>>,
+    pending_producer_barrier: RefCell<Vec<(u64, u64, u64)>>,
+    preserve_store: Cell<bool>,
 }
 
 impl Replay {
@@ -1326,6 +1411,13 @@ impl Replay {
             meshstage_mirror: RefCell::new(None),
             traced_indirect: RefCell::new(None),
             patched_buffers: RefCell::new(Vec::new()),
+            texture_view_pools: BTreeMap::new(),
+            texture_view_textures: BTreeMap::new(),
+            texture_view_resource_ids: BTreeMap::new(),
+            residency_sets: Vec::new(),
+            color_attachment_maps: RefCell::new(Vec::new()),
+            pending_producer_barrier: RefCell::new(Vec::new()),
+            preserve_store: Cell::new(false),
         };
         for &id in capture.libraries.keys() {
             if capture.libraries[&id].metadata_only() {
@@ -1855,6 +1947,8 @@ impl Replay {
                 _ => {}
             }
         }
+        replay.create_texture_views(capture)?;
+        replay.create_residency_sets(capture)?;
         if let Some(frame_data) = capture.frames.get(&frame) {
             for (&id, state) in &frame_data.function_tables {
                 replay.apply_function_table_state(capture, id, state)?;
@@ -1905,6 +1999,209 @@ impl Replay {
             replay.samplers.insert(id, created);
         }
         Ok(replay)
+    }
+
+    fn create_texture_views(&mut self, capture: &file::Capture) -> Result<(), file::Error> {
+        if !capture.texture_view_pools.is_empty()
+            && !super::metadata::has_selector(
+                raw_pointer(&*self.device),
+                "newTextureViewPoolWithDescriptor:error:",
+                sel!(newTextureViewPoolWithDescriptor:error:),
+            )
+        {
+            return Err(metal("Metal replay device lacks texture view pool support"));
+        }
+        for (&id, desc) in &capture.texture_view_pools {
+            let descriptor = MTLResourceViewPoolDescriptor::new();
+            unsafe {
+                descriptor.setResourceViewCount(index(
+                    u64::from(desc.resource_view_count),
+                    "texture view pool count",
+                )?);
+            }
+            let pool = self
+                .device
+                .newTextureViewPoolWithDescriptor_error(&descriptor)
+                .map_err(|error| {
+                    metal(format!(
+                        "Metal texture view pool {} could not be recreated: {}",
+                        id.raw(),
+                        ns_error(&error)
+                    ))
+                })?;
+            self.texture_view_pools.insert(id, pool);
+        }
+        for (&id, view) in &capture.texture_views {
+            let pool = self.texture_view_pools.get(&view.pool).ok_or_else(|| {
+                metal(format!(
+                    "Metal texture view {} references missing pool {}",
+                    id.raw(),
+                    view.pool.raw()
+                ))
+            })?;
+            let slot = index(u64::from(view.index), "texture view slot")?;
+            let (raw, legacy): (u64, Retained<ProtocolObject<dyn MTLTexture>>) = match &view.source
+            {
+                md::TextureViewSource::Texture {
+                    texture,
+                    descriptor,
+                } => {
+                    let source = self.texture(*texture)?;
+                    match descriptor {
+                        Some(descriptor) => {
+                            let descriptor = build_metal_texture_view_descriptor(descriptor)?;
+                            let resource = unsafe {
+                                pool.setTextureView_descriptor_atIndex(source, &descriptor, slot)
+                            };
+                            let legacy = source
+                                .newTextureViewWithDescriptor(&descriptor)
+                                .ok_or_else(|| {
+                                    metal(format!(
+                                        "Metal texture view {} could not create a legacy texture view",
+                                        id.raw()
+                                    ))
+                                })?;
+                            (super::metadata::resource_id_raw(resource), legacy)
+                        }
+                        None => {
+                            let resource = unsafe { pool.setTextureView_atIndex(source, slot) };
+                            let legacy = self.textures.get(texture).cloned().ok_or_else(|| {
+                                metal(format!("Metal replay has no texture {}", texture.raw()))
+                            })?;
+                            (super::metadata::resource_id_raw(resource), legacy)
+                        }
+                    }
+                }
+                md::TextureViewSource::Buffer {
+                    buffer,
+                    descriptor,
+                    offset,
+                    bytes_per_row,
+                } => {
+                    let source = self.buffer(*buffer)?;
+                    let descriptor = build_view_texture_descriptor(descriptor);
+                    let offset = index(*offset, "texture view buffer offset")?;
+                    let bytes_per_row = index(*bytes_per_row, "texture view buffer bytes per row")?;
+                    let resource = unsafe {
+                        pool.setTextureViewFromBuffer_descriptor_offset_bytesPerRow_atIndex(
+                            source,
+                            &descriptor,
+                            offset,
+                            bytes_per_row,
+                            slot,
+                        )
+                    };
+                    let legacy = source
+                        .newTextureWithDescriptor_offset_bytesPerRow(
+                            &descriptor,
+                            offset,
+                            bytes_per_row,
+                        )
+                        .ok_or_else(|| {
+                            metal(format!(
+                                "Metal texture view {} could not create a legacy buffer texture view",
+                                id.raw()
+                            ))
+                        })?;
+                    (super::metadata::resource_id_raw(resource), legacy)
+                }
+            };
+            self.texture_view_resource_ids.insert(id, raw);
+            self.texture_view_textures.insert(id, legacy);
+        }
+        Ok(())
+    }
+
+    fn residency_allocation<'a>(
+        &'a self,
+        capture: &file::Capture,
+        id: ObjectId,
+    ) -> Result<&'a ProtocolObject<dyn MTLAllocation>, file::Error> {
+        let entry = capture.resource(id)?;
+        let raw = match &entry.resource.kind {
+            md::ResourceKind::Buffer(_) => raw_pointer(self.buffer(id)?),
+            md::ResourceKind::Texture(_) => raw_pointer(self.texture(id)?),
+            md::ResourceKind::IndirectCommandBuffer(_) => {
+                raw_pointer(self.indirect_buffers.get(&id).ok_or_else(|| {
+                    metal(format!("Metal replay has no indirect buffer {}", id.raw()))
+                })?)
+            }
+            md::ResourceKind::AccelerationStructure(_) => {
+                raw_pointer(self.acceleration_structures.get(&id).ok_or_else(|| {
+                    metal(format!(
+                        "Metal replay has no acceleration structure {}",
+                        id.raw()
+                    ))
+                })?)
+            }
+            md::ResourceKind::VisibleFunctionTable(_) => {
+                raw_pointer(self.visible_tables.get(&id).ok_or_else(|| {
+                    metal(format!("Metal replay has no visible table {}", id.raw()))
+                })?)
+            }
+            md::ResourceKind::IntersectionFunctionTable(_) => {
+                raw_pointer(self.intersection_tables.get(&id).ok_or_else(|| {
+                    metal(format!(
+                        "Metal replay has no intersection table {}",
+                        id.raw()
+                    ))
+                })?)
+            }
+            md::ResourceKind::Tensor(_) => raw_pointer(self.tensor(id)?),
+            md::ResourceKind::Heap(_) => raw_pointer(self.heap(id)?),
+        };
+        Ok(unsafe { &*(raw as *const ProtocolObject<dyn MTLAllocation>) })
+    }
+
+    fn create_residency_sets(&mut self, capture: &file::Capture) -> Result<(), file::Error> {
+        if capture.residency_sets.is_empty() {
+            return Ok(());
+        }
+        if !super::metadata::has_selector(
+            raw_pointer(&*self.device),
+            "newResidencySetWithDescriptor:error:",
+            sel!(newResidencySetWithDescriptor:error:),
+        ) {
+            return Err(metal("Metal replay device lacks residency set support"));
+        }
+        if !super::metadata::has_selector(
+            raw_pointer(&*self.queue),
+            "addResidencySet:",
+            sel!(addResidencySet:),
+        ) {
+            return Err(metal(
+                "Metal replay command queue lacks residency set support",
+            ));
+        }
+        let device = self.device.clone();
+        for (&id, desc) in &capture.residency_sets {
+            let descriptor = MTLResidencySetDescriptor::new();
+            unsafe {
+                descriptor
+                    .setInitialCapacity(index(desc.initial_capacity, "residency set capacity")?);
+            }
+            let set = device
+                .newResidencySetWithDescriptor_error(&descriptor)
+                .map_err(|error| {
+                    metal(format!(
+                        "Metal residency set {} could not be recreated: {}",
+                        id.raw(),
+                        ns_error(&error)
+                    ))
+                })?;
+            if let Some(resources) = capture.residency_set_resources.get(&id) {
+                for &resource in resources {
+                    let allocation = self.residency_allocation(capture, resource)?;
+                    set.addAllocation(allocation);
+                }
+            }
+            set.commit();
+            self.residency_sets.push(set);
+        }
+        for set in &self.residency_sets {
+            self.queue.addResidencySet(set);
+        }
+        Ok(())
     }
 
     fn create_function_handle(
@@ -3163,6 +3460,11 @@ impl Replay {
                         MTL4IndirectCommandBufferSupportState::Disabled
                     },
                 );
+                descriptor.setColorAttachmentMappingState(
+                    MTL4LogicalToPhysicalColorAttachmentMappingState(
+                        pipeline.color_attachment_mapping_state as isize,
+                    ),
+                );
                 descriptor.setSupportVertexBinaryLinking(*support_vertex_binary_linking);
                 descriptor.setSupportFragmentBinaryLinking(*support_fragment_binary_linking);
                 if let Some(stage) = vertex_static {
@@ -3246,6 +3548,11 @@ impl Replay {
                     } else {
                         MTL4IndirectCommandBufferSupportState::Disabled
                     },
+                );
+                descriptor.setColorAttachmentMappingState(
+                    MTL4LogicalToPhysicalColorAttachmentMappingState(
+                        pipeline.color_attachment_mapping_state as isize,
+                    ),
                 );
                 descriptor.setPayloadMemoryLength(pipeline.payload_memory_length as usize);
                 descriptor.setMaxTotalThreadsPerObjectThreadgroup(
@@ -4718,6 +5025,16 @@ impl Replay {
             .ok_or_else(|| metal(format!("Metal replay has no texture {}", id.raw())))
     }
 
+    fn binding_texture(
+        &self,
+        id: ObjectId,
+    ) -> Result<&ProtocolObject<dyn MTLTexture>, file::Error> {
+        if let Some(texture) = self.texture_view_textures.get(&id) {
+            return Ok(&**texture);
+        }
+        self.texture(id)
+    }
+
     fn heap(&self, id: ObjectId) -> Result<&ProtocolObject<dyn MTLHeap>, file::Error> {
         self.heaps
             .get(&id)
@@ -4756,6 +5073,9 @@ impl Replay {
             .device
             .newMTL4CommandQueue()
             .ok_or_else(|| metal("Metal replay could not create a Metal 4 command queue"))?;
+        for set in &self.residency_sets {
+            queue.addResidencySet(set);
+        }
         *slot = Some(queue.clone());
         Ok(queue)
     }
@@ -4849,7 +5169,10 @@ impl Replay {
         }
         for (index, texture) in &state.textures {
             let resource_id = match texture {
-                Some(id) => self.texture(*id)?.gpuResourceID(),
+                Some(id) => match self.texture_view_resource_ids.get(id) {
+                    Some(raw) => resource_id_from_raw(*raw),
+                    None => self.texture(*id)?.gpuResourceID(),
+                },
                 None => resource_id_from_raw(0),
             };
             unsafe {
@@ -6351,6 +6674,18 @@ impl Replay {
         if pass.render_target_array_length > 0 {
             descriptor.setRenderTargetArrayLength(pass.render_target_array_length as usize);
         }
+        if pass.support_color_attachment_mapping {
+            if !super::metadata::has_selector(
+                raw_pointer(&*descriptor),
+                "setSupportColorAttachmentMapping:",
+                sel!(setSupportColorAttachmentMapping:),
+            ) {
+                return Err(metal(
+                    "Metal replay device lacks render pass color attachment mapping support",
+                ));
+            }
+            descriptor.setSupportColorAttachmentMapping(true);
+        }
         Ok(descriptor)
     }
 
@@ -6496,7 +6831,7 @@ impl Replay {
             }
             for (index, texture) in &state.textures {
                 let texture = match texture {
-                    Some(id) => Some(self.texture(*id)?),
+                    Some(id) => Some(self.binding_texture(*id)?),
                     None => None,
                 };
                 let index = *index as usize;
@@ -6615,7 +6950,7 @@ impl Replay {
         }
         for (index, texture) in &state.textures {
             let texture = match texture {
-                Some(id) => Some(self.texture(*id)?),
+                Some(id) => Some(self.binding_texture(*id)?),
                 None => None,
             };
             unsafe {
@@ -6630,6 +6965,77 @@ impl Replay {
             unsafe {
                 encoder.setSamplerState_atIndex(sampler, *index as usize);
             }
+        }
+        Ok(())
+    }
+
+    fn store_action(&self, action: u32) -> MTLStoreAction {
+        if self.preserve_store.get() {
+            MTLStoreAction::Store
+        } else {
+            MTLStoreAction(action as usize)
+        }
+    }
+
+    fn consumer_barrier(
+        &self,
+        encoder: &ReplayEncoder,
+        after_stages: u64,
+        before_stages: u64,
+    ) -> Result<(), file::Error> {
+        let pointer = match encoder {
+            ReplayEncoder::Render(encoder) => raw_pointer(&**encoder),
+            ReplayEncoder::Compute(encoder) => raw_pointer(&**encoder),
+            ReplayEncoder::Blit(encoder) => raw_pointer(&**encoder),
+            ReplayEncoder::Acceleration(encoder) => raw_pointer(&**encoder),
+        };
+        if !super::metadata::has_selector(
+            pointer,
+            "barrierAfterQueueStages:beforeStages:",
+            sel!(barrierAfterQueueStages:beforeStages:),
+        ) {
+            return Err(metal(
+                "Metal replay encoder lacks queue stage barrier support",
+            ));
+        }
+        let after = MTLStages(after_stages as usize);
+        let before = MTLStages(before_stages as usize);
+        match encoder {
+            ReplayEncoder::Render(encoder) => {
+                encoder.barrierAfterQueueStages_beforeStages(after, before);
+            }
+            ReplayEncoder::Compute(encoder) => {
+                encoder.barrierAfterQueueStages_beforeStages(after, before);
+            }
+            ReplayEncoder::Blit(encoder) => {
+                encoder.barrierAfterQueueStages_beforeStages(after, before);
+            }
+            ReplayEncoder::Acceleration(encoder) => {
+                encoder.barrierAfterQueueStages_beforeStages(after, before);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_pending_producer_barriers(&self, encoder: &ReplayEncoder) -> Result<(), file::Error> {
+        let pending = std::mem::take(&mut *self.pending_producer_barrier.borrow_mut());
+        for (after_stages, before_stages, _) in pending {
+            self.consumer_barrier(encoder, after_stages, before_stages)?;
+        }
+        Ok(())
+    }
+
+    fn apply_pending_producer_barriers_mtl4(
+        &self,
+        encoder: &ProtocolObject<dyn MTL4MachineLearningCommandEncoder>,
+    ) -> Result<(), file::Error> {
+        let pending = std::mem::take(&mut *self.pending_producer_barrier.borrow_mut());
+        for (after_stages, before_stages, visibility) in pending {
+            encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                MTLStages(after_stages as usize),
+                MTLStages(before_stages as usize),
+                MTL4VisibilityOptions(visibility as usize),
+            );
         }
         Ok(())
     }
@@ -7742,6 +8148,74 @@ impl Replay {
                     }
                 }
             }
+            (ReplayEncoder::Render(encoder), md::Command::SetColorAttachmentMap(mapping)) => {
+                match mapping {
+                    Some(mapping) => {
+                        if !super::metadata::has_selector(
+                            raw_pointer(&**encoder),
+                            "setColorAttachmentMap:",
+                            sel!(setColorAttachmentMap:),
+                        ) {
+                            return Err(metal(
+                                "Metal replay device lacks render encoder color attachment mapping support",
+                            ));
+                        }
+                        let map = MTLLogicalToPhysicalColorAttachmentMap::new();
+                        for (logical, &physical) in mapping.physical.iter().enumerate() {
+                            unsafe {
+                                map.setPhysicalIndex_forLogicalIndex(physical as usize, logical);
+                            }
+                        }
+                        encoder.setColorAttachmentMap(Some(&map));
+                        self.color_attachment_maps.borrow_mut().push(map);
+                    }
+                    None => encoder.setColorAttachmentMap(None),
+                }
+            }
+            (
+                ReplayEncoder::Render(encoder),
+                md::Command::SetColorStoreAction { action, index },
+            ) => unsafe {
+                encoder.setColorStoreAction_atIndex(self.store_action(*action), *index as usize);
+            },
+            (ReplayEncoder::Render(encoder), md::Command::SetDepthStoreAction(action)) => {
+                encoder.setDepthStoreAction(self.store_action(*action));
+            }
+            (ReplayEncoder::Render(encoder), md::Command::SetStencilStoreAction(action)) => {
+                encoder.setStencilStoreAction(self.store_action(*action));
+            }
+            (_, md::Command::Barrier(barrier)) => match barrier.kind {
+                md::BARRIER_PRODUCER => {
+                    self.pending_producer_barrier.borrow_mut().push((
+                        barrier.after_stages,
+                        barrier.before_stages,
+                        barrier.visibility,
+                    ));
+                }
+                md::BARRIER_CONSUMER => {
+                    self.consumer_barrier(encoder, barrier.after_stages, barrier.before_stages)?;
+                }
+                md::BARRIER_ENCODER => match encoder {
+                    ReplayEncoder::Render(encoder) => {
+                        encoder.memoryBarrierWithScope_afterStages_beforeStages(
+                            MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
+                            MTLRenderStages(barrier.after_stages as usize),
+                            MTLRenderStages(barrier.before_stages as usize),
+                        );
+                    }
+                    ReplayEncoder::Compute(encoder) => {
+                        encoder.memoryBarrierWithScope(
+                            MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
+                        );
+                    }
+                    ReplayEncoder::Blit(_) | ReplayEncoder::Acceleration(_) => {}
+                },
+                value => {
+                    return Err(metal(format!(
+                        "Metal replay encountered an invalid barrier kind {value}"
+                    )));
+                }
+            },
             (_, md::Command::PushDebugGroup { .. }) | (_, md::Command::PopDebugGroup) => {}
             _ => {
                 return Err(metal(
@@ -8131,6 +8605,7 @@ impl Replay {
                         .any(|candidate| *candidate > index && *candidate <= *end_index);
                     match kind {
                         EncoderKind::Render(pass) => {
+                            self.preserve_store.set(preserve_store);
                             let descriptor =
                                 self.render_pass_descriptor(pass.as_ref(), true, preserve_store)?;
                             let encoder = command_buffer
@@ -8138,36 +8613,32 @@ impl Replay {
                                 .ok_or_else(|| {
                                     metal("Metal replay could not resume a render encoder")
                                 })?;
+                            let replay_encoder = ReplayEncoder::Render(encoder);
+                            self.apply_pending_producer_barriers(&replay_encoder)?;
                             for setup in history {
-                                self.apply_command(
-                                    capture,
-                                    &ReplayEncoder::Render(encoder.clone()),
-                                    setup,
-                                    None,
-                                )?;
+                                self.apply_command(capture, &replay_encoder, setup, None)?;
                             }
-                            current = Some(ReplayEncoder::Render(encoder));
+                            current = Some(replay_encoder);
                         }
                         EncoderKind::Compute => {
                             let encoder =
                                 command_buffer.computeCommandEncoder().ok_or_else(|| {
                                     metal("Metal replay could not resume a compute encoder")
                                 })?;
+                            let replay_encoder = ReplayEncoder::Compute(encoder);
+                            self.apply_pending_producer_barriers(&replay_encoder)?;
                             for setup in history {
-                                self.apply_command(
-                                    capture,
-                                    &ReplayEncoder::Compute(encoder.clone()),
-                                    setup,
-                                    None,
-                                )?;
+                                self.apply_command(capture, &replay_encoder, setup, None)?;
                             }
-                            current = Some(ReplayEncoder::Compute(encoder));
+                            current = Some(replay_encoder);
                         }
                         EncoderKind::Blit => {
                             let encoder = command_buffer.blitCommandEncoder().ok_or_else(|| {
                                 metal("Metal replay could not resume a blit encoder")
                             })?;
-                            current = Some(ReplayEncoder::Blit(encoder));
+                            let replay_encoder = ReplayEncoder::Blit(encoder);
+                            self.apply_pending_producer_barriers(&replay_encoder)?;
+                            current = Some(replay_encoder);
                         }
                         EncoderKind::Acceleration => {
                             let encoder = command_buffer
@@ -8177,7 +8648,9 @@ impl Replay {
                                         "Metal replay could not resume an acceleration structure encoder",
                                     )
                                 })?;
-                            current = Some(ReplayEncoder::Acceleration(encoder));
+                            let replay_encoder = ReplayEncoder::Acceleration(encoder);
+                            self.apply_pending_producer_barriers(&replay_encoder)?;
+                            current = Some(replay_encoder);
                         }
                     }
                 }
@@ -8213,6 +8686,40 @@ impl Replay {
                         state.encoder.setArgumentTable(&argument_table);
                         state.encoder.dispatchNetworkWithIntermediatesHeap(heap);
                         state.argument_tables.push(argument_table);
+                    }
+                    md::Command::Barrier(barrier) => {
+                        let state = ml.as_ref().expect("machine learning encoder is active");
+                        let after = MTLStages(barrier.after_stages as usize);
+                        let before = MTLStages(barrier.before_stages as usize);
+                        let visibility = MTL4VisibilityOptions(barrier.visibility as usize);
+                        match barrier.kind {
+                            md::BARRIER_CONSUMER => {
+                                state
+                                    .encoder
+                                    .barrierAfterQueueStages_beforeStages_visibilityOptions(
+                                        after, before, visibility,
+                                    );
+                            }
+                            md::BARRIER_PRODUCER => {
+                                state
+                                    .encoder
+                                    .barrierAfterStages_beforeQueueStages_visibilityOptions(
+                                        after, before, visibility,
+                                    );
+                            }
+                            md::BARRIER_ENCODER => {
+                                state
+                                    .encoder
+                                    .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                                        after, before, visibility,
+                                    );
+                            }
+                            value => {
+                                return Err(metal(format!(
+                                    "Metal replay encountered an invalid barrier kind {value}"
+                                )));
+                            }
+                        }
                     }
                     md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => {}
                     md::Command::EndEncoding => {
@@ -8283,11 +8790,13 @@ impl Replay {
                         || edit_indices
                             .iter()
                             .any(|candidate| *candidate > index && *candidate <= end_index);
+                    self.preserve_store.set(preserve_store);
                     let descriptor = self.render_pass_descriptor(pass, false, preserve_store)?;
                     let encoder = command_buffer
                         .renderCommandEncoderWithDescriptor(&descriptor)
                         .ok_or_else(|| metal("Metal replay could not create a render encoder"))?;
                     let replay_encoder = ReplayEncoder::Render(encoder);
+                    self.apply_pending_producer_barriers(&replay_encoder)?;
                     if let Some(profiler) = profiler
                         && let Some(write) = profiler.writes.get(&event)
                         && let Some(before) = write.before
@@ -8310,8 +8819,10 @@ impl Replay {
                     let encoder = command_buffer
                         .computeCommandEncoder()
                         .ok_or_else(|| metal("Metal replay could not create a compute encoder"))?;
+                    let replay_encoder = ReplayEncoder::Compute(encoder);
+                    self.apply_pending_producer_barriers(&replay_encoder)?;
                     let end_index = encoder_end(index);
-                    current = Some(ReplayEncoder::Compute(encoder));
+                    current = Some(replay_encoder);
                     context = Some((EncoderKind::Compute, Vec::new(), end_index));
                     dirty = true;
                     continue;
@@ -8323,8 +8834,10 @@ impl Replay {
                     let encoder = command_buffer
                         .blitCommandEncoder()
                         .ok_or_else(|| metal("Metal replay could not create a blit encoder"))?;
+                    let replay_encoder = ReplayEncoder::Blit(encoder);
+                    self.apply_pending_producer_barriers(&replay_encoder)?;
                     let end_index = encoder_end(index);
-                    current = Some(ReplayEncoder::Blit(encoder));
+                    current = Some(replay_encoder);
                     context = Some((EncoderKind::Blit, Vec::new(), end_index));
                     dirty = true;
                     continue;
@@ -8338,8 +8851,10 @@ impl Replay {
                         .ok_or_else(|| {
                             metal("Metal replay could not create an acceleration structure encoder")
                         })?;
+                    let replay_encoder = ReplayEncoder::Acceleration(encoder);
+                    self.apply_pending_producer_barriers(&replay_encoder)?;
                     let end_index = encoder_end(index);
-                    current = Some(ReplayEncoder::Acceleration(encoder));
+                    current = Some(replay_encoder);
                     context = Some((EncoderKind::Acceleration, Vec::new(), end_index));
                     dirty = true;
                     continue;
@@ -8367,6 +8882,7 @@ impl Replay {
                         .ok_or_else(|| {
                             metal("Metal replay could not create a machine learning encoder")
                         })?;
+                    self.apply_pending_producer_barriers_mtl4(&encoder)?;
                     ml = Some(MlReplayEncoder {
                         _allocator: allocator,
                         command_buffer: ml_command_buffer,
@@ -8429,17 +8945,14 @@ impl Replay {
                 let encoder = command_buffer
                     .computeCommandEncoder()
                     .ok_or_else(|| metal("Metal replay could not resume a compute encoder"))?;
+                let replay_encoder = ReplayEncoder::Compute(encoder);
+                self.apply_pending_producer_barriers(&replay_encoder)?;
                 if let Some((_, history, _)) = context.as_ref() {
                     for setup in history {
-                        self.apply_command(
-                            capture,
-                            &ReplayEncoder::Compute(encoder.clone()),
-                            setup,
-                            None,
-                        )?;
+                        self.apply_command(capture, &replay_encoder, setup, None)?;
                     }
                 }
-                current = Some(ReplayEncoder::Compute(encoder));
+                current = Some(replay_encoder);
                 dirty = true;
                 continue;
             }
@@ -8464,17 +8977,14 @@ impl Replay {
                 let encoder = command_buffer
                     .computeCommandEncoder()
                     .ok_or_else(|| metal("Metal replay could not resume a compute encoder"))?;
+                let replay_encoder = ReplayEncoder::Compute(encoder);
+                self.apply_pending_producer_barriers(&replay_encoder)?;
                 if let Some((_, history, _)) = context.as_ref() {
                     for setup in history {
-                        self.apply_command(
-                            capture,
-                            &ReplayEncoder::Compute(encoder.clone()),
-                            setup,
-                            None,
-                        )?;
+                        self.apply_command(capture, &replay_encoder, setup, None)?;
                     }
                 }
-                current = Some(ReplayEncoder::Compute(encoder));
+                current = Some(replay_encoder);
                 dirty = true;
                 continue;
             }

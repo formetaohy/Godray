@@ -390,6 +390,7 @@ pub struct VertexPipelineDesc {
     pub rasterization_enabled: bool,
     pub input_primitive_topology: u32,
     pub support_indirect_command_buffers: bool,
+    pub color_attachment_mapping_state: u32,
     pub tessellation: Option<TessellationDesc>,
 }
 
@@ -412,6 +413,7 @@ impl VertexPipelineDesc {
         writer.bool(self.rasterization_enabled);
         writer.u32(self.input_primitive_topology);
         writer.bool(self.support_indirect_command_buffers);
+        writer.u32(self.color_attachment_mapping_state);
         match &self.tessellation {
             Some(tessellation) => {
                 writer.bool(true);
@@ -446,6 +448,7 @@ impl VertexPipelineDesc {
         let rasterization_enabled = reader.bool()?;
         let input_primitive_topology = reader.u32()?;
         let support_indirect_command_buffers = reader.bool()?;
+        let color_attachment_mapping_state = reader.u32()?;
         let tessellation = if reader.bool()? {
             Some(TessellationDesc {
                 patch_type: reader.u32()?,
@@ -473,6 +476,7 @@ impl VertexPipelineDesc {
             rasterization_enabled,
             input_primitive_topology,
             support_indirect_command_buffers,
+            color_attachment_mapping_state,
             tessellation,
         })
     }
@@ -491,6 +495,7 @@ pub struct MeshPipelineDesc {
     pub alpha_to_one_enabled: bool,
     pub rasterization_enabled: bool,
     pub support_indirect_command_buffers: bool,
+    pub color_attachment_mapping_state: u32,
     pub payload_memory_length: u32,
     pub max_total_threads_per_object_threadgroup: u32,
     pub max_total_threads_per_mesh_threadgroup: u32,
@@ -514,6 +519,7 @@ impl MeshPipelineDesc {
         writer.bool(self.alpha_to_one_enabled);
         writer.bool(self.rasterization_enabled);
         writer.bool(self.support_indirect_command_buffers);
+        writer.u32(self.color_attachment_mapping_state);
         writer.u32(self.payload_memory_length);
         writer.u32(self.max_total_threads_per_object_threadgroup);
         writer.u32(self.max_total_threads_per_mesh_threadgroup);
@@ -538,6 +544,7 @@ impl MeshPipelineDesc {
             alpha_to_one_enabled: reader.bool()?,
             rasterization_enabled: reader.bool()?,
             support_indirect_command_buffers: reader.bool()?,
+            color_attachment_mapping_state: reader.u32()?,
             payload_memory_length: reader.u32()?,
             max_total_threads_per_object_threadgroup: reader.u32()?,
             max_total_threads_per_mesh_threadgroup: reader.u32()?,

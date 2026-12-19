@@ -97,6 +97,7 @@ fn write_capture_with(
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: true,
+        color_attachment_mapping_state: 0,
         tessellation: Some(md::TessellationDesc {
             patch_type: 0,
             patch_control_point_count: Some(control_points),

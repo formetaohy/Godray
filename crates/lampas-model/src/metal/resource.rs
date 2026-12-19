@@ -193,6 +193,177 @@ impl IndirectCommandBufferDesc {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureViewPoolDesc {
+    pub resource_view_count: u32,
+}
+
+impl TextureViewPoolDesc {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.resource_view_count);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            resource_view_count: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureViewDescriptorDesc {
+    pub pixel_format: u32,
+    pub texture_type: u32,
+    pub level_location: u32,
+    pub level_length: u32,
+    pub slice_location: u32,
+    pub slice_length: u32,
+    pub swizzle: [u8; 4],
+    pub min_lod_bits: u32,
+}
+
+impl TextureViewDescriptorDesc {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.pixel_format);
+        writer.u32(self.texture_type);
+        writer.u32(self.level_location);
+        writer.u32(self.level_length);
+        writer.u32(self.slice_location);
+        writer.u32(self.slice_length);
+        writer.bytes(&self.swizzle);
+        writer.u32(self.min_lod_bits);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let pixel_format = reader.u32()?;
+        let texture_type = reader.u32()?;
+        let level_location = reader.u32()?;
+        let level_length = reader.u32()?;
+        let slice_location = reader.u32()?;
+        let slice_length = reader.u32()?;
+        let swizzle = reader.slice(4)?;
+        let min_lod_bits = reader.u32()?;
+        Ok(Self {
+            pixel_format,
+            texture_type,
+            level_location,
+            level_length,
+            slice_location,
+            slice_length,
+            swizzle: [swizzle[0], swizzle[1], swizzle[2], swizzle[3]],
+            min_lod_bits,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextureViewSource {
+    Texture {
+        texture: ObjectId,
+        descriptor: Option<TextureViewDescriptorDesc>,
+    },
+    Buffer {
+        buffer: ObjectId,
+        descriptor: TextureDesc,
+        offset: u64,
+        bytes_per_row: u64,
+    },
+}
+
+impl TextureViewSource {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self {
+            Self::Texture {
+                texture,
+                descriptor,
+            } => {
+                writer.u8(0);
+                writer.u32(texture.raw());
+                match descriptor {
+                    Some(descriptor) => {
+                        writer.bool(true);
+                        descriptor.encode(writer);
+                    }
+                    None => writer.bool(false),
+                }
+            }
+            Self::Buffer {
+                buffer,
+                descriptor,
+                offset,
+                bytes_per_row,
+            } => {
+                writer.u8(1);
+                writer.u32(buffer.raw());
+                descriptor.encode(writer);
+                writer.u64(*offset);
+                writer.u64(*bytes_per_row);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        match reader.u8()? {
+            0 => Ok(Self::Texture {
+                texture: ObjectId::from_raw(reader.u32()?),
+                descriptor: if reader.bool()? {
+                    Some(TextureViewDescriptorDesc::decode(reader)?)
+                } else {
+                    None
+                },
+            }),
+            1 => Ok(Self::Buffer {
+                buffer: ObjectId::from_raw(reader.u32()?),
+                descriptor: TextureDesc::decode(reader)?,
+                offset: reader.u64()?,
+                bytes_per_row: reader.u64()?,
+            }),
+            value => Err(unknown_tag("metal texture view source", value)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureViewDesc {
+    pub pool: ObjectId,
+    pub index: u32,
+    pub source: TextureViewSource,
+}
+
+impl TextureViewDesc {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.pool.raw());
+        writer.u32(self.index);
+        self.source.encode(writer)
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            pool: ObjectId::from_raw(reader.u32()?),
+            index: reader.u32()?,
+            source: TextureViewSource::decode(reader)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencySetDesc {
+    pub initial_capacity: u64,
+}
+
+impl ResidencySetDesc {
+    pub fn encode(&self, writer: &mut Writer) {
+        writer.u64(self.initial_capacity);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            initial_capacity: reader.u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArgumentTableDesc {
     pub max_buffer_bind_count: u32,

@@ -451,6 +451,13 @@ impl Validator<'_> {
         }
     }
 
+    fn validate_texture_like_id(&mut self, event: u32, id: ObjectId, what: &str) {
+        if self.capture.texture_views.contains_key(&id) {
+            return;
+        }
+        self.validate_texture_id(event, id, what);
+    }
+
     fn validate_sampler_id(&mut self, event: u32, id: ObjectId, what: &str) {
         if !self.capture.samplers.contains_key(&id) {
             self.error(
@@ -1986,7 +1993,7 @@ impl Validator<'_> {
                         );
                     }
                     if let Some(id) = texture {
-                        self.validate_texture_id(event, *id, "argument table texture");
+                        self.validate_texture_like_id(event, *id, "argument table texture");
                     }
                 }
                 for (index, sampler) in &state.samplers {
@@ -2005,6 +2012,88 @@ impl Validator<'_> {
                     }
                 }
                 self.argument_states.insert(*table, state.clone());
+            }
+            md::Command::SetColorAttachmentMap(mapping) => {
+                if self.require_encoder(event, Encoder::Render, "set-color-attachment-map")
+                    && let Some(mapping) = mapping
+                {
+                    if mapping
+                        .physical
+                        .iter()
+                        .any(|value| *value as usize >= md::MAX_COLOR_ATTACHMENTS)
+                    {
+                        self.error(
+                            event,
+                            format!(
+                                "color attachment map exceeds {} attachments",
+                                md::MAX_COLOR_ATTACHMENTS
+                            ),
+                        );
+                    }
+                    if self
+                        .render_pass
+                        .as_ref()
+                        .is_some_and(|pass| !pass.support_color_attachment_mapping)
+                    {
+                        self.error(
+                            event,
+                            "color attachment map requires a render pass with supportColorAttachmentMapping",
+                        );
+                    }
+                }
+            }
+            md::Command::SetColorStoreAction { action, index } => {
+                if self.require_encoder(event, Encoder::Render, "set-color-store-action") {
+                    if *action > 5 {
+                        self.error(event, format!("color store action {action} is invalid"));
+                    }
+                    if *index as usize >= md::MAX_COLOR_ATTACHMENTS {
+                        self.error(
+                            event,
+                            format!(
+                                "color store action index {index} exceeds {} attachments",
+                                md::MAX_COLOR_ATTACHMENTS
+                            ),
+                        );
+                    }
+                }
+            }
+            md::Command::SetDepthStoreAction(action)
+            | md::Command::SetStencilStoreAction(action) => {
+                if self.require_encoder(event, Encoder::Render, "set-store-action") && *action > 5 {
+                    self.error(
+                        event,
+                        format!("depth or stencil store action {action} is invalid"),
+                    );
+                }
+            }
+            md::Command::Barrier(barrier) => {
+                if self.encoder == Encoder::None {
+                    self.error(event, "barrier is not valid outside a command encoder");
+                }
+                if barrier.kind > md::BARRIER_ENCODER {
+                    self.error(event, format!("barrier kind {} is invalid", barrier.kind));
+                }
+                if barrier.visibility & !0x3 != 0 {
+                    self.error(
+                        event,
+                        format!(
+                            "barrier visibility options 0x{:x} are invalid",
+                            barrier.visibility
+                        ),
+                    );
+                }
+                if !md::barrier_stages_valid(barrier.after_stages)
+                    || !md::barrier_stages_valid(barrier.before_stages)
+                {
+                    self.error(
+                        event,
+                        format!(
+                            "barrier stages 0x{:x}->0x{:x} are invalid",
+                            barrier.after_stages, barrier.before_stages
+                        ),
+                    );
+                }
             }
             md::Command::SetDepthBias { .. }
             | md::Command::SetDepthClipMode(_)

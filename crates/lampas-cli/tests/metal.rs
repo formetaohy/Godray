@@ -167,6 +167,7 @@ fn capture_records() -> Vec<md::Record> {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -198,6 +199,7 @@ fn capture_records() -> Vec<md::Record> {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetFragmentBuffer {
@@ -720,6 +722,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -751,6 +754,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(7))),
                 md::Command::SetFragmentBuffer {
@@ -988,6 +992,7 @@ fragment float4 fs(float4 p [[position]]) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -1019,6 +1024,7 @@ fragment float4 fs(float4 p [[position]]) {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::DrawPrimitives(md::DrawArguments {
@@ -1577,6 +1583,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -1608,6 +1615,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::SetVertexBuffer {
@@ -1805,6 +1813,7 @@ fn metal_timing_decodes_gpu_spans_and_visibility_queries() {
                     stencil_attachment: None,
                     visibility_result_buffer: Some(id(10)),
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                     render_target_width: 0,
                     render_target_height: 0,
                     render_target_array_length: 0,
@@ -2652,6 +2661,7 @@ fn write_mtl4_capture(path: &Path) {
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: true,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -2721,6 +2731,7 @@ fn write_mtl4_capture(path: &Path) {
                     default_raster_sample_count: 1,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetRenderArgumentTable {
@@ -2981,6 +2992,7 @@ fn metal_metadata_library_and_suspended_pass_reports_fall_back_cleanly() {
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
         encoder_options,
+        support_color_attachment_mapping: false,
     };
     let records = vec![
         md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),

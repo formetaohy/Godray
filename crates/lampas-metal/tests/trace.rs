@@ -97,6 +97,7 @@ fn write_capture(path: &Path, source: bool) {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
+        color_attachment_mapping_state: 0,
         tessellation: None,
     });
     let data = if source {
@@ -203,6 +204,7 @@ fn write_capture(path: &Path, source: bool) {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetVertexBuffer {
@@ -528,6 +530,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
         rasterization_enabled: true,
         input_primitive_topology: 0,
         support_indirect_command_buffers: false,
+        color_attachment_mapping_state: 0,
         tessellation: None,
     });
     let source = "vertex float4 vs() { float x = 1.0; return float4(x); }";
@@ -581,6 +584,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
                     encoder_options: 0,
+                    support_color_attachment_mapping: false,
                 }),
                 md::Command::DrawPrimitives(md::DrawArguments {
                     primitive_type: 3,
@@ -711,6 +715,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
         encoder_options: 0,
+        support_color_attachment_mapping: false,
     };
     let draw = || {
         md::IndirectRenderCommand::DrawPrimitives(md::DrawArguments {
@@ -837,6 +842,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
                 rasterization_enabled: true,
                 input_primitive_topology: 0,
                 support_indirect_command_buffers: true,
+                color_attachment_mapping_state: 0,
                 tessellation: None,
             }),
         },
@@ -854,6 +860,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
                 alpha_to_one_enabled: false,
                 rasterization_enabled: true,
                 support_indirect_command_buffers: false,
+                color_attachment_mapping_state: 0,
                 payload_memory_length: 64,
                 max_total_threads_per_object_threadgroup: 32,
                 max_total_threads_per_mesh_threadgroup: 64,

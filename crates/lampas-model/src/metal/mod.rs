@@ -23,8 +23,11 @@ pub use acceleration::{
 };
 pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
-    Command, DrawArguments, DrawIndexedArguments, IndirectRange, RENDER_ENCODER_OPTION_RESUMING,
-    RENDER_ENCODER_OPTION_SUSPENDING, RenderPassAttachment, RenderPassDesc, ScissorRect, Viewport,
+    BARRIER_ALL_STAGES, BARRIER_CONSUMER, BARRIER_ENCODER, BARRIER_KNOWN_STAGES, BARRIER_PRODUCER,
+    Barrier, COLOR_ATTACHMENT_MAPPING_IDENTITY, COLOR_ATTACHMENT_MAPPING_INHERITED,
+    ColorAttachmentMapping, Command, DrawArguments, DrawIndexedArguments, IndirectRange,
+    MAX_COLOR_ATTACHMENTS, RENDER_ENCODER_OPTION_RESUMING, RENDER_ENCODER_OPTION_SUSPENDING,
+    RenderPassAttachment, RenderPassDesc, ScissorRect, Viewport, barrier_stages_valid,
 };
 pub use function::{
     FunctionBufferBinding, FunctionHandle, FunctionTableDesc, FunctionTableState,
@@ -54,8 +57,9 @@ pub use resource::{
     FunctionDescriptor, FunctionGraph, FunctionNode, FunctionNodeArgument, HeapDesc, HeapPlacement,
     INDIRECT_COMMAND_CONCURRENT_DISPATCH, INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS,
     IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC, LIBRARY_TYPE_EXECUTABLE, Library,
-    PreprocessorMacro, PreprocessorMacroValue, ResourceDesc, ResourceKind, TextureDesc,
-    function_constant_data_size,
+    PreprocessorMacro, PreprocessorMacroValue, ResidencySetDesc, ResourceDesc, ResourceKind,
+    TextureDesc, TextureViewDesc, TextureViewDescriptorDesc, TextureViewPoolDesc,
+    TextureViewSource, function_constant_data_size,
 };
 pub use tensor::{
     MAX_TENSOR_RANK, TENSOR_DATA_TYPE_BFLOAT16, TENSOR_DATA_TYPE_FLOAT16, TENSOR_DATA_TYPE_FLOAT32,
@@ -259,6 +263,22 @@ pub enum Record {
         heap: ObjectId,
         offset: Option<u64>,
     },
+    TextureViewPool {
+        id: ObjectId,
+        desc: TextureViewPoolDesc,
+    },
+    TextureView {
+        id: ObjectId,
+        desc: TextureViewDesc,
+    },
+    ResidencySet {
+        id: ObjectId,
+        desc: ResidencySetDesc,
+    },
+    ResidencySetResources {
+        set: ObjectId,
+        resources: Vec<ObjectId>,
+    },
 }
 
 impl Record {
@@ -297,6 +317,10 @@ impl Record {
             Self::FunctionTableState { .. } => ids::METAL_FUNCTION_TABLE_STATE,
             Self::MachineLearningPipeline { .. } => ids::METAL_MACHINE_LEARNING_PIPELINE,
             Self::HeapPlacement { .. } => ids::METAL_HEAP_PLACEMENT,
+            Self::TextureViewPool { .. } => ids::METAL_TEXTURE_VIEW_POOL,
+            Self::TextureView { .. } => ids::METAL_TEXTURE_VIEW,
+            Self::ResidencySet { .. } => ids::METAL_RESIDENCY_SET,
+            Self::ResidencySetResources { .. } => ids::METAL_RESIDENCY_SET_RESOURCES,
         }
     }
 
@@ -465,6 +489,25 @@ impl Record {
                         writer.u64(*offset);
                     }
                     None => writer.bool(false),
+                }
+            }
+            Self::TextureViewPool { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::TextureView { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer)?;
+            }
+            Self::ResidencySet { id, desc } => {
+                writer.u32(id.raw());
+                desc.encode(&mut writer);
+            }
+            Self::ResidencySetResources { set, resources } => {
+                writer.u32(set.raw());
+                writer.count(resources.len())?;
+                for resource in resources {
+                    writer.u32(resource.raw());
                 }
             }
         }
@@ -641,6 +684,29 @@ impl Record {
                     None
                 },
             }
+        } else if id == ids::METAL_TEXTURE_VIEW_POOL {
+            Self::TextureViewPool {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: TextureViewPoolDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_TEXTURE_VIEW {
+            Self::TextureView {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: TextureViewDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_RESIDENCY_SET {
+            Self::ResidencySet {
+                id: ObjectId::from_raw(reader.u32()?),
+                desc: ResidencySetDesc::decode(&mut reader)?,
+            }
+        } else if id == ids::METAL_RESIDENCY_SET_RESOURCES {
+            let set = ObjectId::from_raw(reader.u32()?);
+            let count = reader.count()?;
+            let mut resources = Vec::with_capacity(count.min(1 << 16));
+            for _ in 0..count {
+                resources.push(ObjectId::from_raw(reader.u32()?));
+            }
+            Self::ResidencySetResources { set, resources }
         } else {
             return Err(Error::UnknownChunk(id));
         };

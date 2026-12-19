@@ -191,6 +191,10 @@ pub mod ids {
     pub const METAL_FUNCTION_TABLE_STATE: ChunkId = chunk_id(b"MTFT");
     pub const METAL_MACHINE_LEARNING_PIPELINE: ChunkId = chunk_id(b"MTML");
     pub const METAL_HEAP_PLACEMENT: ChunkId = chunk_id(b"MTHP");
+    pub const METAL_TEXTURE_VIEW_POOL: ChunkId = chunk_id(b"MTPV");
+    pub const METAL_TEXTURE_VIEW: ChunkId = chunk_id(b"MTTV");
+    pub const METAL_RESIDENCY_SET: ChunkId = chunk_id(b"MTRZ");
+    pub const METAL_RESIDENCY_SET_RESOURCES: ChunkId = chunk_id(b"MTRA");
     pub const METAL_FRAME_BEGIN: ChunkId = chunk_id(b"MTFB");
     pub const METAL_FRAME_END: ChunkId = chunk_id(b"MTFE");
     pub const METAL_COMMANDS: ChunkId = chunk_id(b"MTCM");
@@ -206,7 +210,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 163] = [
+    pub const KNOWN: [ChunkId; 167] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -356,6 +360,10 @@ pub mod ids {
         METAL_FUNCTION_TABLE_STATE,
         METAL_MACHINE_LEARNING_PIPELINE,
         METAL_HEAP_PLACEMENT,
+        METAL_TEXTURE_VIEW_POOL,
+        METAL_TEXTURE_VIEW,
+        METAL_RESIDENCY_SET,
+        METAL_RESIDENCY_SET_RESOURCES,
         METAL_FRAME_BEGIN,
         METAL_FRAME_END,
         METAL_COMMANDS,

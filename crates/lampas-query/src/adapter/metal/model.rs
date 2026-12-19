@@ -495,6 +495,27 @@ pub fn command_description(command: &md::Command) -> String {
             format_extents(destination_origin),
             format_extents(destination_dimensions)
         ),
+        md::Command::SetColorAttachmentMap(mapping) => match mapping {
+            Some(mapping) => format!(
+                "color-attachment-map {}",
+                mapping
+                    .physical
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            None => "color-attachment-map none".to_owned(),
+        },
+        md::Command::SetColorStoreAction { action, index } => {
+            format!("color-store-action {action} {index}")
+        }
+        md::Command::SetDepthStoreAction(action) => format!("depth-store-action {action}"),
+        md::Command::SetStencilStoreAction(action) => format!("stencil-store-action {action}"),
+        md::Command::Barrier(barrier) => format!(
+            "barrier kind {} stages 0x{:x}->0x{:x} visibility 0x{:x}",
+            barrier.kind, barrier.after_stages, barrier.before_stages, barrier.visibility
+        ),
     }
 }
 
@@ -525,6 +546,25 @@ mod tests {
         assert_eq!(
             command_description(&md::Command::PopDebugGroup),
             "pop-debug-group"
+        );
+        assert_eq!(
+            command_description(&md::Command::SetColorAttachmentMap(Some(
+                md::ColorAttachmentMapping::IDENTITY
+            ))),
+            "color-attachment-map 0,1,2,3,4,5,6,7"
+        );
+        assert_eq!(
+            command_description(&md::Command::SetDepthStoreAction(1)),
+            "depth-store-action 1"
+        );
+        assert_eq!(
+            command_description(&md::Command::Barrier(md::Barrier {
+                kind: md::BARRIER_CONSUMER,
+                after_stages: 1,
+                before_stages: 1 << 27,
+                visibility: 3,
+            })),
+            "barrier kind 0 stages 0x1->0x8000000 visibility 0x3"
         );
     }
 }

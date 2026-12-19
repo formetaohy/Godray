@@ -350,6 +350,8 @@ unsafe extern "C-unwind" fn replacement_set_label(
                 | ObjectKind::AccelerationStructure
                 | ObjectKind::VisibleFunctionTable
                 | ObjectKind::IntersectionFunctionTable
+                | ObjectKind::TextureViewPool
+                | ObjectKind::ResidencySet
         ) {
             capturer.record(md::Record::ObjectNamed { id, name: text });
         }
@@ -587,8 +589,122 @@ unsafe extern "C-unwind" fn replacement_pop_debug_group(this: *mut AnyObject, se
     });
 }
 
+pub(super) fn install_render_attachment_hooks(encoder: *mut AnyObject) {
+    let _ = install_optional(
+        encoder,
+        "setColorAttachmentMap:",
+        sel!(setColorAttachmentMap:),
+        replacement_set_color_attachment_map as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setColorStoreAction:atIndex:",
+        sel!(setColorStoreAction:atIndex:),
+        replacement_set_color_store_action as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setDepthStoreAction:",
+        sel!(setDepthStoreAction:),
+        replacement_set_depth_store_action as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "setStencilStoreAction:",
+        sel!(setStencilStoreAction:),
+        replacement_set_stencil_store_action as *const () as usize,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_set_color_attachment_map(
+    this: *mut AnyObject,
+    sel: Sel,
+    mapping: *mut AnyObject,
+) {
+    let call = original!(
+        "setColorAttachmentMap:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, mapping) };
+    with_encoder(
+        this,
+        |capturer, owner| match metadata::color_attachment_mapping(mapping) {
+            Ok(mapping) => {
+                push_encoder_command(capturer, owner, md::Command::SetColorAttachmentMap(mapping))
+            }
+            Err(message) => capturer.note_blocker(message),
+        },
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_set_color_store_action(
+    this: *mut AnyObject,
+    sel: Sel,
+    action: usize,
+    index: usize,
+) {
+    let call = original!(
+        "setColorStoreAction:atIndex:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize, usize)
+    );
+    unsafe { call(this, sel, action, index) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetColorStoreAction {
+                action: action as u32,
+                index: index as u32,
+            },
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_depth_store_action(
+    this: *mut AnyObject,
+    sel: Sel,
+    action: usize,
+) {
+    let call = original!(
+        "setDepthStoreAction:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, action) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetDepthStoreAction(action as u32),
+        );
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_set_stencil_store_action(
+    this: *mut AnyObject,
+    sel: Sel,
+    action: usize,
+) {
+    let call = original!(
+        "setStencilStoreAction:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, usize)
+    );
+    unsafe { call(this, sel, action) };
+    with_encoder(this, |capturer, owner| {
+        push_encoder_command(
+            capturer,
+            owner,
+            md::Command::SetStencilStoreAction(action as u32),
+        );
+    });
+}
+
 fn install_render_encoder(encoder: *mut AnyObject) {
     install_debug_groups(encoder);
+    install_render_attachment_hooks(encoder);
     let _ = install(
         encoder,
         "setRenderPipelineState:",
@@ -3522,7 +3638,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         }
         let mut ids = BTreeSet::new();
         for command in &pending.commands {
-            collect_resource_ids(command, &mut ids);
+            metadata::collect_command_resource_ids(capturer, command, &mut ids);
         }
         let mut indirect_commands = Vec::new();
         for command in &pending.commands {

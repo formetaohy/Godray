@@ -94,6 +94,7 @@ fn pipeline() -> md::RenderPipelineDesc {
         alpha_to_one_enabled: false,
         rasterization_enabled: true,
         support_indirect_command_buffers: true,
+        color_attachment_mapping_state: 0,
         payload_memory_length: 16,
         max_total_threads_per_object_threadgroup: 4,
         max_total_threads_per_mesh_threadgroup: 4,
@@ -116,6 +117,7 @@ fn render_pass() -> md::RenderPassDesc {
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
         encoder_options: 0,
+        support_color_attachment_mapping: false,
     }
 }
 
