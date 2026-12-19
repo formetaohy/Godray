@@ -31,10 +31,42 @@ impl Binding {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BindingSpan {
+    pub class: BindingClass,
+    pub space: u32,
+    pub lower: u32,
+    pub upper: u32,
+}
+
+impl BindingSpan {
+    pub const fn new(class: BindingClass, space: u32, lower: u32, upper: u32) -> Self {
+        Self {
+            class,
+            space,
+            lower,
+            upper,
+        }
+    }
+
+    pub const fn contains(&self, class: BindingClass, space: u32, binding: u32) -> bool {
+        matches!(
+            (self.class, class),
+            (BindingClass::UnorderedAccess, BindingClass::UnorderedAccess)
+                | (BindingClass::ConstantBuffer, BindingClass::ConstantBuffer)
+                | (BindingClass::ShaderResource, BindingClass::ShaderResource)
+        ) && self.space == space
+            && binding >= self.lower
+            && binding <= self.upper
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccessSet {
     pub reads: BTreeSet<Binding>,
     pub writes: BTreeSet<Binding>,
+    pub read_ranges: BTreeSet<BindingSpan>,
+    pub write_ranges: BTreeSet<BindingSpan>,
     pub complete: bool,
 }
 
@@ -59,6 +91,8 @@ impl AccessSet {
         Self {
             reads,
             writes,
+            read_ranges: BTreeSet::new(),
+            write_ranges: BTreeSet::new(),
             complete: true,
         }
     }
@@ -71,24 +105,32 @@ impl AccessSet {
         if !self.complete {
             return None;
         }
-        Some(self.writes.contains(&Binding::new(class, space, binding)))
+        Some(
+            self.writes.contains(&Binding::new(class, space, binding))
+                || self
+                    .write_ranges
+                    .iter()
+                    .any(|range| range.contains(class, space, binding)),
+        )
     }
 
     pub fn reads_binding(&self, class: BindingClass, space: u32, binding: u32) -> Option<bool> {
         if !self.complete {
             return None;
         }
-        Some(self.reads.contains(&Binding::new(class, space, binding)))
+        Some(
+            self.reads.contains(&Binding::new(class, space, binding))
+                || self
+                    .read_ranges
+                    .iter()
+                    .any(|range| range.contains(class, space, binding)),
+        )
     }
 
     pub fn access(&self, class: BindingClass, space: u32, binding: u32) -> Option<BindingAccess> {
-        if !self.complete {
-            return None;
-        }
-        let key = Binding::new(class, space, binding);
         Some(BindingAccess::from_bools(
-            self.reads.contains(&key),
-            self.writes.contains(&key),
+            self.reads_binding(class, space, binding)?,
+            self.writes_binding(class, space, binding)?,
         ))
     }
 
@@ -97,10 +139,21 @@ impl AccessSet {
             return None;
         }
         let matches = |entry: &Binding| entry.space == space && entry.binding == binding;
+        let range_matches = |range: &BindingSpan| {
+            range.space == space && binding >= range.lower && binding <= range.upper
+        };
         Some(BindingAccess::from_bools(
-            self.reads.iter().any(matches),
-            self.writes.iter().any(matches),
+            self.reads.iter().any(matches) || self.read_ranges.iter().any(range_matches),
+            self.writes.iter().any(matches) || self.write_ranges.iter().any(range_matches),
         ))
+    }
+
+    pub fn push_read_range(&mut self, range: BindingSpan) {
+        self.read_ranges.insert(range);
+    }
+
+    pub fn push_write_range(&mut self, range: BindingSpan) {
+        self.write_ranges.insert(range);
     }
 }
 
@@ -390,6 +443,8 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
     Some(AccessSet {
         reads,
         writes,
+        read_ranges: BTreeSet::new(),
+        write_ranges: BTreeSet::new(),
         complete: !incomplete,
     })
 }

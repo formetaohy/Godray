@@ -36,6 +36,14 @@ use lampas_shader::ShaderStage;
 use lampas_shader::dxbc::reflect::Reflection;
 
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
+    query_frame_with_access(capture, frame, &BTreeMap::new())
+}
+
+pub fn query_frame_with_access(
+    capture: &Capture,
+    frame: u32,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
         events: Vec::new(),
@@ -100,7 +108,31 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     };
     let mut state = D3d12State::new(capture, frame);
     for (index, command) in entry.commands().enumerate() {
-        let accesses = command_accesses(capture, frame, command, &state)
+        let event_id = index as u32 + 1;
+        let mut raw_accesses = command_accesses(capture, frame, command, &state);
+        let mut dynamic = Vec::new();
+        if matches!(
+            command,
+            md::Command::DrawInstanced { .. }
+                | md::Command::DrawIndexedInstanced { .. }
+                | md::Command::DispatchMesh { .. }
+                | md::Command::Dispatch { .. }
+                | md::Command::DispatchRays { .. }
+                | md::Command::DispatchGraph { .. }
+                | md::Command::ExecuteIndirect { .. }
+        ) || (state.state_object.is_some() && state.pipeline.is_none())
+        {
+            push_program_accesses(
+                capture,
+                frame,
+                command,
+                &state,
+                traces.get(&event_id),
+                &mut raw_accesses,
+                &mut dynamic,
+            );
+        }
+        let accesses = raw_accesses
             .into_iter()
             .map(|(resource, access)| ResourceAccess { resource, access })
             .collect();
@@ -111,12 +143,13 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             _ => state.pipeline.or(state.state_object),
         };
         let mut event = Event::new(
-            index as u32 + 1,
+            event_id,
             event_kind(command),
             crate::adapter::direct3d::command_description(command),
         )
         .with_accesses(accesses)
         .with_pipeline(pipeline);
+        event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
         }
@@ -259,7 +292,11 @@ fn push_access(out: &mut Vec<(ObjectId, Access)>, resource: ObjectId, access: Ac
     }
 }
 
-fn command_graphics_state(capture: &Capture, state: &D3d12State, command: &md::Command) -> bool {
+pub(crate) fn command_graphics_state(
+    capture: &Capture,
+    state: &D3d12State,
+    command: &md::Command,
+) -> bool {
     match command {
         md::Command::DrawInstanced { .. }
         | md::Command::DrawIndexedInstanced { .. }
@@ -336,7 +373,9 @@ fn push_program_accesses(
     frame: u32,
     command: &md::Command,
     state: &D3d12State,
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
     out: &mut Vec<(ObjectId, Access)>,
+    dynamic_out: &mut Vec<crate::ResourceDynamicAccess>,
 ) {
     if matches!(state.program, Some(md::SetProgram::MlirProgram { .. })) {
         return;
@@ -394,6 +433,21 @@ fn push_program_accesses(
                 access.as_ref(),
                 &mut report,
             );
+        }
+        if let Some(dynamic) = dynamic {
+            let mapped = super::access::map_event_access(capture, command, state, dynamic);
+            if !mapped.stages.is_empty() {
+                report.bindings.retain(|binding| {
+                    stage_from_report_name(binding.stage)
+                        .is_none_or(|stage| !mapped.stages.contains(&stage))
+                });
+                push_binding_accesses(&report, out);
+                for (resource, detail) in mapped.resources {
+                    push_access(out, resource, detail.access);
+                    dynamic_out.push(detail);
+                }
+                return;
+            }
         }
         push_binding_accesses(&report, out);
         return;
@@ -1076,20 +1130,30 @@ fn command_accesses(
         }
         _ => {}
     }
-    if matches!(
-        command,
-        md::Command::DrawInstanced { .. }
-            | md::Command::DrawIndexedInstanced { .. }
-            | md::Command::DispatchMesh { .. }
-            | md::Command::Dispatch { .. }
-            | md::Command::DispatchRays { .. }
-            | md::Command::DispatchGraph { .. }
-            | md::Command::ExecuteIndirect { .. }
-    ) || (state.state_object.is_some() && state.pipeline.is_none())
-    {
-        push_program_accesses(capture, frame, command, state, &mut out);
-    }
     out
+}
+
+fn stage_from_report_name(name: &str) -> Option<ShaderStage> {
+    Some(match name {
+        "vs" | "vertex" => ShaderStage::Vertex,
+        "hs" | "tessellation-control" => ShaderStage::TessellationControl,
+        "ds" | "tessellation-evaluation" => ShaderStage::TessellationEvaluation,
+        "gs" | "geometry" => ShaderStage::Geometry,
+        "ps" | "fragment" => ShaderStage::Fragment,
+        "cs" | "compute" => ShaderStage::Compute,
+        "as" | "task" => ShaderStage::Task,
+        "ms" | "mesh" => ShaderStage::Mesh,
+        "ray-generation" => ShaderStage::RayGeneration,
+        "intersection" => ShaderStage::Intersection,
+        "any-hit" => ShaderStage::AnyHit,
+        "closest-hit" => ShaderStage::ClosestHit,
+        "miss" => ShaderStage::Miss,
+        "callable" => ShaderStage::Callable,
+        "object" => ShaderStage::Object,
+        "tile" => ShaderStage::Tile,
+        "node" => ShaderStage::Node,
+        _ => return None,
+    })
 }
 
 fn indirect_argument_size(argument: &md::IndirectArgument) -> Option<usize> {
@@ -2225,7 +2289,7 @@ fn d3d12_root_kind_matches(kind: RootDescriptorKind, binding: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn d3d12_binding_slot(
+pub(crate) fn d3d12_binding_slot(
     state: &D3d12State,
     scopes: &[BindingScope<'_>],
     visibility: u32,
@@ -2400,7 +2464,7 @@ fn d3d12_binding_slot(
     None
 }
 
-fn d3d12_stage_visibility(stage: ShaderStage) -> u32 {
+pub(crate) fn d3d12_stage_visibility(stage: ShaderStage) -> u32 {
     match stage {
         ShaderStage::Vertex => 1,
         ShaderStage::TessellationControl => 2,

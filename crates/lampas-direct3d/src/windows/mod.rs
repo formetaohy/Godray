@@ -62,8 +62,8 @@ pub use reflection::reflect_shader as reflect_d3d12_shader;
 #[cfg(windows)]
 pub use replay::{
     Comparison, Profile, ProfilePhase, ShaderInstrumentationReport, ValidationReport,
-    instrumentation, mesh_capture, mesh_shader_capture, messages, profile, replay,
-    shader_instrumentation, shader_trace,
+    dynamic_access, dynamic_access_frame, instrumentation, mesh_capture, mesh_shader_capture,
+    messages, profile, replay, shader_instrumentation, shader_trace,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
@@ -370,6 +370,34 @@ pub fn shader_trace(
 ) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
     Err(crate::file::Error::Windows(
         "Direct3D 12 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn dynamic_access(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _event: u32,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<lampas_shader::access_trace::DynamicAccess, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 dynamic shader access tracing is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn dynamic_access_frame(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<
+    std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+    crate::file::Error,
+> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 dynamic shader access tracing is only available on Windows".to_owned(),
     ))
 }
 

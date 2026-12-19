@@ -329,6 +329,7 @@ pub fn probe(
             access.stages.push(StageAccess {
                 stage,
                 bindings: Vec::new(),
+                heaps: Vec::new(),
                 addresses: Vec::new(),
                 unresolved: false,
                 truncated: access.truncated,

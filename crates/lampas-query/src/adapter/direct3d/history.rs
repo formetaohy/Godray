@@ -514,6 +514,7 @@ pub fn history_text(
         events_limit,
         validate,
         false,
+        false,
     )
 }
 
@@ -540,6 +541,65 @@ pub fn history_json(
         layer,
         events_limit,
         validate,
+        false,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn history_text_dynamic(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn history_json_dynamic(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
         true,
     )
 }
@@ -556,6 +616,7 @@ fn history_output(
     layer: u32,
     events_limit: usize,
     validate: bool,
+    dynamic: bool,
     json: bool,
 ) -> Result<String, Error> {
     let resource = match id {
@@ -570,7 +631,12 @@ fn history_output(
             resource: resource.raw(),
         });
     }
-    let query = crate::adapter::direct3d::query_frame(capture, frame);
+    let query = if dynamic {
+        let traces = crate::adapter::direct3d::access::probe_frame(capture, frame)?;
+        crate::adapter::direct3d::query_frame_with_access(capture, frame, &traces)
+    } else {
+        crate::adapter::direct3d::query_frame(capture, frame)
+    };
     let request = HistoryRequest {
         image: resource,
         x,
@@ -731,6 +797,26 @@ fn history_output(
         }
         history::apply_variant_result(&mut history.entries[index], results);
         tested = tested.saturating_add(1);
+    }
+    if dynamic {
+        for writer in &mut history.writers {
+            if let Some(detail) = query
+                .event(writer.event)
+                .and_then(|event| event.dynamic_access(resource))
+            {
+                writer.elements = detail.elements.clone();
+                writer.ranges = detail.ranges.clone();
+            }
+        }
+        for entry in &mut history.entries {
+            if let Some(detail) = query
+                .event(entry.writer.event)
+                .and_then(|event| event.dynamic_access(resource))
+            {
+                entry.writer.elements = detail.elements.clone();
+                entry.writer.ranges = detail.ranges.clone();
+            }
+        }
     }
     let mut out = if json {
         crate::serde_support::pretty_json(&history)?

@@ -619,12 +619,35 @@ fn resources_view(
     })
 }
 
-fn require_vulkan_dynamic(capture: &Path) -> Result<(), Error> {
-    let api = capture_api(capture)?;
-    match api {
-        GraphicsApi::Vulkan => Ok(()),
+enum DynamicApi {
+    Vulkan,
+    Direct3D12,
+}
+
+fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
+    match capture_api(capture)? {
+        GraphicsApi::Vulkan => Ok(DynamicApi::Vulkan),
+        GraphicsApi::Direct3D12 => Ok(DynamicApi::Direct3D12),
         api => Err(Error::DynamicAccessUnsupported { api: api.name() }),
     }
+}
+
+fn direct3d12_usage(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::Usage, Error> {
+    let data = session.direct3d(capture)?;
+    let index = data.select_frame(frame)?;
+    let traces = lampas_query::adapter::direct3d::access::probe_frame(&data, index)?;
+    let query = lampas_query::adapter::direct3d::query_frame_with_access(&data, index, &traces);
+    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
+        Error::MissingResource {
+            path: capture.to_path_buf(),
+            resource,
+        }
+    })
 }
 
 fn dynamic_usage_text(
@@ -633,20 +656,27 @@ fn dynamic_usage_text(
     resource: u32,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
-    require_vulkan_dynamic(capture)?;
-    let entry = session.load(capture)?;
-    let index = select_frame(&entry.borrow(), capture, frame)?;
-    let model = session.frame(capture, index)?;
-    let mut data = entry.borrow_mut();
-    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-    let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
-    Ok(lampas_query::adapter::vulkan::usage_text_dynamic(
-        &data,
-        capture,
-        &model,
-        lampas_core::ObjectId::from_raw(resource),
-        &traces,
-    )?)
+    match dynamic_api(capture)? {
+        DynamicApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+            let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+            Ok(lampas_query::adapter::vulkan::usage_text_dynamic(
+                &data,
+                capture,
+                &model,
+                lampas_core::ObjectId::from_raw(resource),
+                &traces,
+            )?)
+        }
+        DynamicApi::Direct3D12 => {
+            let usage = direct3d12_usage(capture, frame, resource, session)?;
+            Ok(lampas_query::adapter::query_report::usage_text(&usage))
+        }
+    }
 }
 
 fn dynamic_usage_json(
@@ -655,22 +685,28 @@ fn dynamic_usage_json(
     resource: u32,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
-    require_vulkan_dynamic(capture)?;
-    let entry = session.load(capture)?;
-    let index = select_frame(&entry.borrow(), capture, frame)?;
-    let model = session.frame(capture, index)?;
-    let mut data = entry.borrow_mut();
-    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-    let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
-    let query = lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces);
-    let usage =
-        lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
-            Error::MissingResource {
-                path: capture.to_path_buf(),
-                resource,
-            }
-        })?;
-    json(&usage)
+    match dynamic_api(capture)? {
+        DynamicApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+            let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+            let query =
+                lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces);
+            let usage = lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource))
+                .map_err(|_| Error::MissingResource {
+                    path: capture.to_path_buf(),
+                    resource,
+                })?;
+            json(&usage)
+        }
+        DynamicApi::Direct3D12 => {
+            let usage = direct3d12_usage(capture, frame, resource, session)?;
+            json(&usage)
+        }
+    }
 }
 
 fn dynamic_constants(
@@ -681,26 +717,48 @@ fn dynamic_constants(
     emit_json: bool,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
-    require_vulkan_dynamic(capture)?;
-    let entry = session.load(capture)?;
-    let index = select_frame(&entry.borrow(), capture, frame)?;
-    let model = session.frame(capture, index)?;
-    let mut data = entry.borrow_mut();
-    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-    let dynamic = lampas_query::adapter::vulkan::probe_event(&data, index, event)?;
-    let report = lampas_query::adapter::vulkan::constants_report_with_dynamic(
-        &mut data,
-        capture,
-        &model,
-        index,
-        event,
-        stage,
-        Some(&dynamic),
-    )?;
-    if emit_json {
-        json(&report)
-    } else {
-        Ok(lampas_query::constants::constants_text(&report))
+    match dynamic_api(capture)? {
+        DynamicApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let mut data = entry.borrow_mut();
+            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+            let dynamic = lampas_query::adapter::vulkan::probe_event(&data, index, event)?;
+            let report = lampas_query::adapter::vulkan::constants_report_with_dynamic(
+                &mut data,
+                capture,
+                &model,
+                index,
+                event,
+                stage,
+                Some(&dynamic),
+            )?;
+            if emit_json {
+                json(&report)
+            } else {
+                Ok(lampas_query::constants::constants_text(&report))
+            }
+        }
+        DynamicApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            let dynamic =
+                lampas_query::adapter::direct3d::access::probe_event(&data, index, event)?;
+            let report = lampas_query::adapter::direct3d::constants_report_with_dynamic(
+                &data,
+                index,
+                event,
+                stage,
+                &[],
+                Some(&dynamic),
+            )?;
+            if emit_json {
+                json(&report)
+            } else {
+                Ok(lampas_query::constants::constants_text(&report))
+            }
+        }
     }
 }
 
@@ -719,46 +777,80 @@ fn dynamic_history(
     emit_json: bool,
     session: &mut crate::session::Session,
 ) -> Result<String, Error> {
-    require_vulkan_dynamic(capture)?;
-    let entry = session.load(capture)?;
-    let index = select_frame(&entry.borrow(), capture, frame)?;
-    let mut data = entry.borrow_mut();
-    data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-    let result = if emit_json {
-        lampas_query::adapter::vulkan::history_json(
-            &mut data,
-            capture,
-            index,
-            x,
-            y,
-            resource,
-            aspect,
-            mip,
-            layer,
-            events_limit,
-            validate,
-            true,
-        )?
-    } else {
-        lampas_query::adapter::vulkan::history_text(
-            &mut data,
-            capture,
-            index,
-            x,
-            y,
-            resource,
-            aspect,
-            mip,
-            layer,
-            events_limit,
-            validate,
-            true,
-        )?
-    };
-    if emit_json {
-        crate::finish_probe_json(result.value, result.validation.as_ref())
-    } else {
-        crate::finish_probe(result.value, result.validation.as_ref())
+    match dynamic_api(capture)? {
+        DynamicApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let mut data = entry.borrow_mut();
+            data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+            let result = if emit_json {
+                lampas_query::adapter::vulkan::history_json(
+                    &mut data,
+                    capture,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                    true,
+                )?
+            } else {
+                lampas_query::adapter::vulkan::history_text(
+                    &mut data,
+                    capture,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                    true,
+                )?
+            };
+            if emit_json {
+                crate::finish_probe_json(result.value, result.validation.as_ref())
+            } else {
+                crate::finish_probe(result.value, result.validation.as_ref())
+            }
+        }
+        DynamicApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            if emit_json {
+                Ok(lampas_query::adapter::direct3d::history_json_dynamic(
+                    &data,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                )?)
+            } else {
+                Ok(lampas_query::adapter::direct3d::history_text_dynamic(
+                    &data,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                )?)
+            }
+        }
     }
 }
 
@@ -787,14 +879,23 @@ fn flow_view(
     session: &mut crate::session::Session,
 ) -> Result<lampas_query::Flow, Error> {
     let query = if dynamic {
-        require_vulkan_dynamic(capture)?;
-        let entry = session.load(capture)?;
-        let index = select_frame(&entry.borrow(), capture, frame)?;
-        let model = session.frame(capture, index)?;
-        let mut data = entry.borrow_mut();
-        data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
-        let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
-        lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces)
+        match dynamic_api(capture)? {
+            DynamicApi::Vulkan => {
+                let entry = session.load(capture)?;
+                let index = select_frame(&entry.borrow(), capture, frame)?;
+                let model = session.frame(capture, index)?;
+                let mut data = entry.borrow_mut();
+                data.attach_content(capture, |frame_id, _, _| frame_id == index)?;
+                let traces = lampas_query::adapter::vulkan::probe_frame(&data, index, &model)?;
+                lampas_query::adapter::vulkan::query_frame_with_access(&data, &model, &traces)
+            }
+            DynamicApi::Direct3D12 => {
+                let data = session.direct3d(capture)?;
+                let index = data.select_frame(frame)?;
+                let traces = lampas_query::adapter::direct3d::access::probe_frame(&data, index)?;
+                lampas_query::adapter::direct3d::query_frame_with_access(&data, index, &traces)
+            }
+        }
     } else {
         query_frame(capture, frame, session)?.2
     };

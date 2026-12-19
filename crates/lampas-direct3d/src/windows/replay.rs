@@ -4771,12 +4771,11 @@ fn prepare_trace(
     let length = usize::try_from(size).map_err(|_| {
         Error::Windows("Direct3D 12 trace buffer size does not fit this host".to_owned())
     })?;
-    let mut initial =
-        if plan.instrumented.counts.is_some() || !plan.instrumented.message_sites.is_empty() {
-            vec![0u8; length]
-        } else {
-            vec![0xffu8; length]
-        };
+    let mut initial = if plan.instrumented.zero_initialized {
+        vec![0u8; length]
+    } else {
+        vec![0xffu8; length]
+    };
     if let Some(offset) = plan.instrumented.counter_offset {
         let start = usize::try_from(offset).map_err(|_| {
             Error::Windows("Direct3D 12 trace counter offset does not fit this host".to_owned())
@@ -10504,6 +10503,187 @@ pub fn messages(
         capacity,
         truncated,
     })
+}
+
+fn access_event_stages(command: &md::Command) -> Vec<TraceStage> {
+    match command {
+        md::Command::DrawInstanced { .. } | md::Command::DrawIndexedInstanced { .. } => vec![
+            TraceStage::Vertex,
+            TraceStage::TessellationControl,
+            TraceStage::TessellationEvaluation,
+            TraceStage::Geometry,
+            TraceStage::Fragment,
+        ],
+        md::Command::Dispatch { .. } => vec![TraceStage::Compute],
+        md::Command::DispatchMesh { .. } => vec![TraceStage::Task, TraceStage::Mesh],
+        md::Command::ExecuteIndirect { .. } => vec![
+            TraceStage::Vertex,
+            TraceStage::TessellationControl,
+            TraceStage::TessellationEvaluation,
+            TraceStage::Geometry,
+            TraceStage::Fragment,
+            TraceStage::Compute,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn validate_access_stage(
+    stage: &mut lampas_shader::access_trace::StageAccess,
+    static_access: Option<&lampas_shader::access::AccessSet>,
+) {
+    if stage.unresolved {
+        return;
+    }
+    let Some(access) = static_access.filter(|access| access.complete) else {
+        stage.unresolved = true;
+        return;
+    };
+    for entry in &stage.bindings {
+        let Some(register) = entry.binding.binding.checked_add(entry.element) else {
+            stage.unresolved = true;
+            return;
+        };
+        let Some(role) = access.access(entry.binding.class, entry.binding.space, register) else {
+            stage.unresolved = true;
+            return;
+        };
+        if (entry.access.read && !role.read) || (entry.access.write && !role.write) {
+            stage.unresolved = true;
+            return;
+        }
+    }
+}
+
+pub fn dynamic_access(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    capacity: u32,
+) -> Result<lampas_shader::access_trace::DynamicAccess, Error> {
+    if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
+        return Err(Error::Windows(format!(
+            "shader access trace capacity {capacity} is outside 1..={}",
+            lampas_shader::access_trace::MAX_CAPACITY
+        )));
+    }
+    let frame_ref = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(Error::Windows(
+            "Direct3D 12 dynamic access trace event ids start at 1".to_owned(),
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_ref.commands().collect();
+    let Some(command) = commands.get(event as usize - 1) else {
+        return Err(Error::Windows(format!(
+            "Direct3D 12 frame {frame} has no event {event}"
+        )));
+    };
+    let stages = access_event_stages(command);
+    if stages.is_empty() {
+        return Ok(lampas_shader::access_trace::DynamicAccess::default());
+    }
+    let mut result = lampas_shader::access_trace::DynamicAccess::default();
+    for stage in stages {
+        let Some(plan) = d3d_trace::plan_access(capture, frame, event, stage, capacity)? else {
+            continue;
+        };
+        let d3d_trace::AccessPlan {
+            trace,
+            unresolved,
+            static_access,
+            ..
+        } = plan;
+        let Some(trace) = trace else {
+            let mut stage_access = lampas_shader::access_trace::StageAccess {
+                stage: stage.shader_stage(),
+                bindings: Vec::new(),
+                heaps: Vec::new(),
+                addresses: Vec::new(),
+                unresolved,
+                truncated: false,
+            };
+            validate_access_stage(&mut stage_access, static_access.as_ref());
+            result.stages.push(stage_access);
+            continue;
+        };
+        let mut state = ReplayState::create(capture, frame, validate)?;
+        initialize_frame_state(&mut state, capture, frame)?;
+        prepare_trace(&mut state, capture, &trace)?;
+        upload_start(&mut state, capture, frame)?;
+        run_commands_until(&mut state, capture, frame, frame_ref, Some(event), None)?;
+        let bytes = read_trace(&mut state)?;
+        if let Some(info) = &state.info_queue {
+            let report = collect_validation(info)?;
+            if report.errors > 0 {
+                return Err(Error::Windows(format!(
+                    "Direct3D 12 dynamic access trace raised {} validation error(s): {}",
+                    report.errors,
+                    report.messages.join("\n")
+                )));
+            }
+        }
+        let decoded =
+            lampas_shader::access_trace::decode_records(&bytes, capacity).map_err(|error| {
+                Error::Windows(format!(
+                    "Direct3D 12 dynamic access trace decoding: {error}"
+                ))
+            })?;
+        let shader_stage = stage.shader_stage();
+        let mut stage_access = decoded
+            .stages
+            .into_iter()
+            .find(|entry| entry.stage == shader_stage)
+            .unwrap_or(lampas_shader::access_trace::StageAccess {
+                stage: shader_stage,
+                bindings: Vec::new(),
+                heaps: Vec::new(),
+                addresses: Vec::new(),
+                unresolved: false,
+                truncated: false,
+            });
+        stage_access.unresolved |= unresolved || decoded.truncated;
+        stage_access.truncated |= decoded.truncated;
+        validate_access_stage(&mut stage_access, static_access.as_ref());
+        result.total = result.total.saturating_add(decoded.total);
+        result.truncated |= decoded.truncated;
+        result.stages.push(stage_access);
+    }
+    result.stages.sort_by_key(|entry| entry.stage.vulkan_flag());
+    Ok(result)
+}
+
+pub fn dynamic_access_frame(
+    capture: &Capture,
+    frame: u32,
+    validate: bool,
+    capacity: u32,
+) -> Result<std::collections::BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>, Error> {
+    let frame_ref = capture.check_replayable(frame)?;
+    let events: Vec<u32> = frame_ref
+        .commands()
+        .enumerate()
+        .filter(|(_, command)| {
+            matches!(
+                command,
+                md::Command::DrawInstanced { .. }
+                    | md::Command::DrawIndexedInstanced { .. }
+                    | md::Command::Dispatch { .. }
+                    | md::Command::DispatchMesh { .. }
+                    | md::Command::ExecuteIndirect { .. }
+            )
+        })
+        .map(|(index, _)| index as u32 + 1)
+        .collect();
+    let mut traces = std::collections::BTreeMap::new();
+    for event in events {
+        let trace = dynamic_access(capture, frame, event, validate, capacity)?;
+        if !trace.stages.is_empty() {
+            traces.insert(event, trace);
+        }
+    }
+    Ok(traces)
 }
 
 fn plan_profile(

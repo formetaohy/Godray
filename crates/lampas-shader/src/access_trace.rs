@@ -16,8 +16,9 @@ pub const RECORD_BYTES: u32 = 32;
 pub const RECORD_WORDS: u32 = RECORD_BYTES / 4;
 pub const MAX_CAPACITY: u32 = 1 << 16;
 
-const KIND_BINDING: u32 = 1;
+pub(crate) const KIND_BINDING: u32 = 1;
 const KIND_ADDRESS: u32 = 2;
+pub(crate) const KIND_HEAP: u32 = 3;
 const ACCESS_READ: u32 = 1;
 const ACCESS_WRITE: u32 = 2;
 const UNKNOWN_ELEMENT: u32 = u32::MAX;
@@ -27,6 +28,12 @@ const TYPE_DEPTH_LIMIT: u32 = 24;
 pub struct BindingElementAccess {
     pub binding: Binding,
     pub element: u32,
+    pub access: BindingAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeapElementAccess {
+    pub index: u32,
     pub access: BindingAccess,
 }
 
@@ -41,6 +48,7 @@ pub struct AddressAccess {
 pub struct StageAccess {
     pub stage: ShaderStage,
     pub bindings: Vec<BindingElementAccess>,
+    pub heaps: Vec<HeapElementAccess>,
     pub addresses: Vec<AddressAccess>,
     pub unresolved: bool,
     pub truncated: bool,
@@ -150,7 +158,7 @@ enum Emission {
     },
 }
 
-fn stage_code(stage: ShaderStage) -> u32 {
+pub(crate) fn stage_code(stage: ShaderStage) -> u32 {
     match stage {
         ShaderStage::Vertex => 1,
         ShaderStage::TessellationControl => 2,
@@ -195,7 +203,7 @@ fn stage_from_code(code: u32) -> Option<ShaderStage> {
     })
 }
 
-fn class_code(class: BindingClass) -> u32 {
+pub(crate) fn class_code(class: BindingClass) -> u32 {
     match class {
         BindingClass::ConstantBuffer => 1,
         BindingClass::ShaderResource => 2,
@@ -216,7 +224,7 @@ fn class_from_code(code: u32) -> Option<BindingClass> {
     })
 }
 
-fn access_flags(access: BindingAccess) -> u32 {
+pub(crate) fn access_flags(access: BindingAccess) -> u32 {
     (u32::from(access.read) * ACCESS_READ) | (u32::from(access.write) * ACCESS_WRITE)
 }
 
@@ -1479,6 +1487,7 @@ pub fn decode_records(bytes: &[u8], capacity: u32) -> Result<DynamicAccess> {
     type StageRecords = (
         BTreeMap<(Binding, u32), BindingAccess>,
         BTreeSet<AddressAccess>,
+        BTreeMap<u32, BindingAccess>,
     );
     let mut staged: BTreeMap<u32, StageRecords> = BTreeMap::new();
     let mut unresolved: BTreeMap<u32, bool> = BTreeMap::new();
@@ -1525,11 +1534,27 @@ pub fn decode_records(bytes: &[u8], capacity: u32) -> Result<DynamicAccess> {
                     });
                 }
             }
+            KIND_HEAP => {
+                let index = read_u32(bytes, base + 24);
+                if index == UNKNOWN_ELEMENT {
+                    unresolved.insert(stage, true);
+                }
+                if access.read || access.write {
+                    entry
+                        .2
+                        .entry(index)
+                        .and_modify(|existing| {
+                            existing.read |= access.read;
+                            existing.write |= access.write;
+                        })
+                        .or_insert(access);
+                }
+            }
             _ => return Err(Error::AccessTraceRecord { slot, kind }),
         }
     }
     let mut stages = Vec::new();
-    for (stage, (bindings, addresses)) in staged {
+    for (stage, (bindings, addresses, heaps)) in staged {
         let Some(stage) = stage_from_code(stage) else {
             continue;
         };
@@ -1541,10 +1566,15 @@ pub fn decode_records(bytes: &[u8], capacity: u32) -> Result<DynamicAccess> {
                 access,
             })
             .collect();
+        let heaps = heaps
+            .into_iter()
+            .map(|(index, access)| HeapElementAccess { index, access })
+            .collect();
         let addresses = coalesce_addresses(addresses);
         stages.push(StageAccess {
             stage,
             bindings,
+            heaps,
             addresses,
             unresolved: unresolved.get(&stage_code(stage)).copied().unwrap_or(false),
             truncated,

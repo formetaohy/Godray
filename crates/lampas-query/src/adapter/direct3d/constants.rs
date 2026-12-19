@@ -341,6 +341,17 @@ pub fn constants_report(
     stage_filter: Option<ShaderStage>,
     pdb_dirs: &[PathBuf],
 ) -> Result<Constants, Error> {
+    constants_report_with_dynamic(capture, frame, event, stage_filter, pdb_dirs, None)
+}
+
+pub fn constants_report_with_dynamic(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+    pdb_dirs: &[PathBuf],
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
+) -> Result<Constants, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Direct3D(
         lampas_direct3d::file::Error::MissingFrame { frame },
     ))?;
@@ -676,6 +687,52 @@ pub fn constants_report(
         &stage_access,
         lampas_shader::access::BindingClass::ConstantBuffer,
     );
+    let mut elements = Vec::new();
+    if let Some(dynamic) = dynamic {
+        for binding in &mut bindings {
+            if !matches!(
+                binding.kind,
+                ConstantKind::ConstantBuffer | ConstantKind::RootConstants
+            ) {
+                continue;
+            }
+            let (Some(set), Some(slot)) = (binding.set, binding.binding) else {
+                continue;
+            };
+            let Some(shader_stage) = super::access::stage_by_name(&binding.stage) else {
+                continue;
+            };
+            let Some(stage_access) = super::access::validated_stage(dynamic, shader_stage) else {
+                continue;
+            };
+            let role = stage_access.bindings.iter().find(|entry| {
+                entry.binding.class == lampas_shader::access::BindingClass::ConstantBuffer
+                    && entry.binding.space == set
+                    && entry.binding.binding.checked_add(entry.element) == Some(slot)
+            });
+            binding.access = Some(
+                role.map(|entry| crate::BindingAccess::from_shader(entry.access))
+                    .unwrap_or(crate::BindingAccess::Unused),
+            );
+        }
+        for stage_access in &dynamic.stages {
+            if !stage_access.complete() {
+                continue;
+            }
+            for entry in &stage_access.bindings {
+                if entry.binding.class != lampas_shader::access::BindingClass::ConstantBuffer {
+                    continue;
+                }
+                elements.push(crate::constants::ConstantElementAccess {
+                    stage: stage_access.stage.name().to_owned(),
+                    set: entry.binding.space,
+                    binding: entry.binding.binding,
+                    element: entry.element,
+                    access: crate::BindingAccess::from_shader(entry.access),
+                });
+            }
+        }
+    }
     resolve_bound_buffers(
         capture,
         frame,
@@ -689,7 +746,7 @@ pub fn constants_report(
         frame,
         event,
         bindings,
-        elements: Vec::new(),
+        elements,
     })
 }
 

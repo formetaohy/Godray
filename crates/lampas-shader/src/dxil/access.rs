@@ -1,16 +1,16 @@
 use std::collections::{BTreeSet, HashMap};
 
-use crate::access::{AccessSet, Binding, BindingClass};
+use crate::access::{AccessSet, Binding, BindingClass, BindingSpan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
-    class: BindingClass,
-    space: u32,
-    lower: u32,
-    upper: u32,
+pub(crate) struct Range {
+    pub(crate) class: BindingClass,
+    pub(crate) space: u32,
+    pub(crate) lower: u32,
+    pub(crate) upper: u32,
 }
 
-fn class_of(code: u8) -> BindingClass {
+pub(crate) fn class_of(code: u8) -> BindingClass {
     match code {
         1 => BindingClass::UnorderedAccess,
         2 => BindingClass::ConstantBuffer,
@@ -18,7 +18,7 @@ fn class_of(code: u8) -> BindingClass {
     }
 }
 
-fn is_write_intrinsic(name: &str) -> bool {
+pub(crate) fn is_write_intrinsic(name: &str) -> bool {
     matches!(
         name,
         "bufferStore"
@@ -125,7 +125,7 @@ fn parse_resource_id(field: &str) -> Option<u32> {
     u32::try_from(value).ok()
 }
 
-fn parse_resources(ir: &str) -> HashMap<(u8, u32), Range> {
+pub(crate) fn parse_resources(ir: &str) -> HashMap<(u8, u32), Range> {
     let nodes = metadata_nodes(ir);
     let mut result = HashMap::new();
     let resources = ir.lines().find_map(|line| {
@@ -241,7 +241,7 @@ fn handle_pointers(text: &str) -> Vec<String> {
     names
 }
 
-fn call_parts(line: &str) -> Option<(&str, Vec<String>)> {
+pub(crate) fn call_parts(line: &str) -> Option<(&str, Vec<String>)> {
     let callee_start = line.find("@dx.op.")?;
     let after = &line[callee_start + "@dx.op.".len()..];
     let open = after.find('(')?;
@@ -327,12 +327,19 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         .collect();
     let mut origins: HashMap<String, Range> = HashMap::new();
     let mut pointer_origins: HashMap<String, Range> = HashMap::new();
+    let mut opaque: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _ in 0..8 {
         let mut changed = false;
         for line in &lines {
             let Some(result) = definition(line) else {
                 continue;
             };
+            if line.contains("@dx.op.createHandleFromHeap(") {
+                if opaque.insert(result) {
+                    changed = true;
+                }
+                continue;
+            }
             let range = if line.contains("@dx.op.createHandleFromBinding(") {
                 parse_origin(line)
             } else if line.contains("@dx.op.createHandle(") {
@@ -340,6 +347,10 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
             } else if line.contains("@dx.op.annotateHandle(") {
                 call_parts(line).and_then(|(_, args)| {
                     let handle = handle_variables(args.get(1)?).first()?.clone();
+                    if opaque.contains(&handle) {
+                        opaque.insert(result.clone());
+                        return None;
+                    }
                     origins.get(&handle).copied()
                 })
             } else if line.contains(" = load ") && line.contains("%dx.types.Handle") {
@@ -381,6 +392,8 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
     }
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
+    let mut read_ranges = BTreeSet::new();
+    let mut write_ranges = BTreeSet::new();
     let mut complete = true;
     for line in &lines {
         if !line.contains("call ") || !line.contains("@dx.op.") {
@@ -401,14 +414,22 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         }
         let write = is_write_intrinsic(name);
         for handle in handles {
+            if opaque.contains(&handle) {
+                continue;
+            }
             let Some(range) = origins.get(&handle).copied() else {
                 if write {
                     complete = false;
                 }
                 continue;
             };
-            if range.upper.saturating_sub(range.lower) > 4096 || range.upper == u32::MAX {
-                complete = false;
+            let span = BindingSpan::new(range.class, range.space, range.lower, range.upper);
+            if range.upper == u32::MAX || range.upper.saturating_sub(range.lower) > 4096 {
+                if write {
+                    write_ranges.insert(span);
+                } else {
+                    read_ranges.insert(span);
+                }
                 continue;
             }
             for register in range.lower..=range.upper {
@@ -424,6 +445,8 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
     Some(AccessSet {
         reads,
         writes,
+        read_ranges,
+        write_ranges,
         complete,
     })
 }

@@ -1,4 +1,5 @@
 pub mod acceleration;
+pub mod access;
 pub mod constants;
 pub mod database;
 pub mod fault;
@@ -16,10 +17,10 @@ pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
 pub use acceleration::{acceleration_json, acceleration_text};
-pub use constants::{constants_report, constants_text};
+pub use constants::{constants_report, constants_report_with_dynamic, constants_text};
 pub use database::{databases_text, databases_view};
 pub use fault::{debug_messages_text, fault_report_text, fault_view};
-pub use history::{history_json, history_text};
+pub use history::{history_json, history_json_dynamic, history_text, history_text_dynamic};
 pub(crate) use input::vertex_input_lines;
 pub use marker::{decode_marker, marker_description, marker_detail};
 pub use model::{

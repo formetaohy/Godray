@@ -1,4 +1,5 @@
 mod access;
+pub mod access_trace;
 pub mod bitcode;
 pub mod counts;
 pub mod meshout;

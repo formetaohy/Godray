@@ -659,6 +659,63 @@ attributes #2 = { nounwind }
     }
 
     #[test]
+    fn instrumented_access_trace_ir_passes_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/d3d_access_probe.dxil");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let ir = super::disassemble_ir(&bytes).expect("access probe disassembly");
+        let instrumented = lampas_shader::dxil::access_trace::instrument(
+            &ir,
+            lampas_shader::trace::TraceStage::Compute,
+            16,
+            0,
+        )
+        .expect("access instrumentation");
+        assert_eq!(instrumented.sites, 5);
+        assert!(!instrumented.unresolved);
+        assert!(instrumented.uav_slot < 8);
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented access container must validate");
+    }
+
+    #[test]
+    fn instrumented_heap_access_trace_ir_passes_validator() {
+        if super::assemble_container(VERTEX_IR).is_err() {
+            panic!("dxcompiler unavailable for validation");
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/d3d_access_heap_probe.dxil");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let ir = super::disassemble_ir(&bytes).expect("heap access probe disassembly");
+        let access = lampas_shader::access::dxil_ir(&ir).expect("heap static access");
+        assert!(access.complete);
+        assert!(
+            access
+                .access(lampas_shader::access::BindingClass::UnorderedAccess, 0, 0)
+                .is_some_and(|role| role.read)
+        );
+        let instrumented = lampas_shader::dxil::access_trace::instrument(
+            &ir,
+            lampas_shader::trace::TraceStage::Compute,
+            16,
+            0,
+        )
+        .expect("heap access instrumentation");
+        assert_eq!(instrumented.sites, 2);
+        assert!(!instrumented.unresolved);
+        assert!(instrumented.ir.contains("@dx.op.createHandleFromHeap"));
+        super::assemble_container(&instrumented.ir)
+            .expect("instrumented heap access container must validate");
+    }
+
+    #[test]
     fn instrumented_message_ir_passes_validator() {
         if super::assemble_container(VERTEX_IR).is_err() {
             panic!("dxcompiler unavailable for validation");

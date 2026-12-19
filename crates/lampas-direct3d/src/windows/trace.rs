@@ -28,6 +28,9 @@ pub(super) struct TracedShader {
     pub buffer_bytes: u64,
     pub counter_offset: Option<u64>,
     pub counts: Option<lampas_shader::counts::Plan>,
+    pub access_sites: usize,
+    pub access_unresolved: bool,
+    pub zero_initialized: bool,
 }
 
 pub(super) struct TracePlan {
@@ -726,6 +729,9 @@ enum PlanMode {
         site_base: u32,
         capacity: u32,
     },
+    Access {
+        capacity: u32,
+    },
 }
 
 impl PlanMode {
@@ -734,6 +740,7 @@ impl PlanMode {
             Self::Trace { .. } => "shader trace",
             Self::Counts => "shader instrumentation",
             Self::Messages { .. } => "shader messages",
+            Self::Access { .. } => "dynamic access trace",
         }
     }
 
@@ -744,7 +751,7 @@ impl PlanMode {
                 capacity,
             } => (Some(invocation), capacity),
             Self::Counts => (None, 0),
-            Self::Messages { capacity, .. } => (None, capacity),
+            Self::Messages { capacity, .. } | Self::Access { capacity } => (None, capacity),
         }
     }
 
@@ -753,6 +760,7 @@ impl PlanMode {
             Self::Trace { .. } => "Direct3D 12 shader trace instrumentation",
             Self::Counts => "Direct3D 12 shader instrumentation",
             Self::Messages { .. } => "Direct3D 12 shader messages instrumentation",
+            Self::Access { .. } => "Direct3D 12 dynamic access instrumentation",
         }
     }
 }
@@ -1364,6 +1372,9 @@ fn prepare_state_object_data(
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: Some(instrumented.counter_offset),
                     counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: false,
                 },
             )
         }
@@ -1386,6 +1397,9 @@ fn prepare_state_object_data(
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: None,
                     counts: Some(instrumented.plan),
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
                 },
             )
         }
@@ -1417,6 +1431,9 @@ fn prepare_state_object_data(
                         buffer_bytes: 0,
                         counter_offset: None,
                         counts: None,
+                        access_sites: 0,
+                        access_unresolved: false,
+                        zero_initialized: false,
                     },
                 });
             };
@@ -1431,6 +1448,55 @@ fn prepare_state_object_data(
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: None,
                     counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
+                },
+            )
+        }
+        PlanMode::Access { capacity } => {
+            let instrumented = lampas_shader::dxil::access_trace::instrument_library(
+                &ir,
+                &context.candidate.original_name,
+                stage,
+                capacity,
+                context.occupied_uav_slots,
+            )
+            .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+            if instrumented.sites == 0 {
+                return Ok(StateObjectTraceData {
+                    patches: BTreeMap::new(),
+                    root_blob: context.root_blob,
+                    root_node_mask: context.root_node_mask,
+                    root_parameter: 0,
+                    instrumented: TracedShader {
+                        bytecode: Vec::new(),
+                        points: Vec::new(),
+                        message_sites: Vec::new(),
+                        uav_slot: 0,
+                        buffer_bytes: 0,
+                        counter_offset: None,
+                        counts: None,
+                        access_sites: 0,
+                        access_unresolved: instrumented.unresolved,
+                        zero_initialized: false,
+                    },
+                });
+            }
+            (
+                instrumented.ir,
+                instrumented.uav_slot,
+                TracedShader {
+                    bytecode: Vec::new(),
+                    points: Vec::new(),
+                    message_sites: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                    access_sites: instrumented.sites,
+                    access_unresolved: instrumented.unresolved,
+                    zero_initialized: true,
                 },
             )
         }
@@ -1643,7 +1709,7 @@ fn plan_instrumented(
         })?;
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
-    let instrumented = instrument_pipeline_shader(&bytecode, occupied, mode)?;
+    let instrumented = instrument_pipeline_shader(stage, &bytecode, occupied, mode)?;
     let (invocation, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
@@ -1661,6 +1727,7 @@ fn plan_instrumented(
 }
 
 fn instrument_pipeline_shader(
+    stage: TraceStage,
     bytecode: &[u8],
     occupied: u32,
     mode: PlanMode,
@@ -1687,6 +1754,9 @@ fn instrument_pipeline_shader(
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: Some(instrumented.counter_offset),
                     counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: false,
                 })
             }
             PlanMode::Counts => {
@@ -1702,6 +1772,9 @@ fn instrument_pipeline_shader(
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: None,
                     counts: Some(instrumented.plan),
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
                 })
             }
             PlanMode::Messages {
@@ -1722,6 +1795,9 @@ fn instrument_pipeline_shader(
                         buffer_bytes: 0,
                         counter_offset: None,
                         counts: None,
+                        access_sites: 0,
+                        access_unresolved: false,
+                        zero_initialized: false,
                     });
                 };
                 let assembled =
@@ -1734,6 +1810,43 @@ fn instrument_pipeline_shader(
                     buffer_bytes: instrumented.buffer_bytes,
                     counter_offset: None,
                     counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
+                })
+            }
+            PlanMode::Access { capacity } => {
+                let instrumented = lampas_shader::dxil::access_trace::instrument(
+                    &ir, stage, capacity, occupied,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
+                if instrumented.sites == 0 {
+                    return Ok(TracedShader {
+                        bytecode: bytecode.to_vec(),
+                        points: Vec::new(),
+                        message_sites: Vec::new(),
+                        uav_slot: 0,
+                        buffer_bytes: 0,
+                        counter_offset: None,
+                        counts: None,
+                        access_sites: 0,
+                        access_unresolved: instrumented.unresolved,
+                        zero_initialized: false,
+                    });
+                }
+                let assembled =
+                    super::dxc::assemble_container(&instrumented.ir).map_err(windows_error)?;
+                Ok(TracedShader {
+                    bytecode: assembled,
+                    points: Vec::new(),
+                    message_sites: Vec::new(),
+                    uav_slot: instrumented.uav_slot,
+                    buffer_bytes: instrumented.buffer_bytes,
+                    counter_offset: None,
+                    counts: None,
+                    access_sites: instrumented.sites,
+                    access_unresolved: instrumented.unresolved,
+                    zero_initialized: true,
                 })
             }
         }
@@ -1757,6 +1870,9 @@ fn instrument_pipeline_shader(
                         * u64::from(lampas_shader::dxbc::trace::RECORD_BYTES),
                     counter_offset: None,
                     counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: false,
                 })
             }
             PlanMode::Counts => {
@@ -1773,6 +1889,9 @@ fn instrument_pipeline_shader(
                     buffer_bytes,
                     counter_offset: None,
                     counts: Some(instrumented.plan),
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
                 })
             }
             PlanMode::Messages {
@@ -1797,6 +1916,9 @@ fn instrument_pipeline_shader(
                         buffer_bytes: 0,
                         counter_offset: None,
                         counts: None,
+                        access_sites: 0,
+                        access_unresolved: false,
+                        zero_initialized: false,
                     });
                 };
                 Ok(TracedShader {
@@ -1808,8 +1930,14 @@ fn instrument_pipeline_shader(
                         + u64::from(capacity) * u64::from(MESSAGE_RECORD_BYTES),
                     counter_offset: None,
                     counts: None,
+                    access_sites: 0,
+                    access_unresolved: false,
+                    zero_initialized: true,
                 })
             }
+            PlanMode::Access { .. } => Err(windows_error(
+                "Direct3D 12 dynamic access tracing requires DXIL shader bytecode",
+            )),
         }
     }
 }
@@ -1844,6 +1972,107 @@ pub(super) fn plan_counts(
     export: Option<&str>,
 ) -> Result<TracePlan, Error> {
     plan_instrumented(capture, frame, event, stage, export, PlanMode::Counts)
+}
+
+pub(super) struct AccessPlan {
+    pub trace: Option<TracePlan>,
+    pub unresolved: bool,
+    pub static_access: Option<lampas_shader::access::AccessSet>,
+}
+
+pub(super) fn plan_access(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    capacity: u32,
+) -> Result<Option<AccessPlan>, Error> {
+    if capacity == 0 || capacity > lampas_shader::access_trace::MAX_CAPACITY {
+        return Err(windows_error(format!(
+            "shader access trace capacity {capacity} is outside 1..={}",
+            lampas_shader::access_trace::MAX_CAPACITY
+        )));
+    }
+    let frame_entry = capture.check_replayable(frame)?;
+    if event == 0 {
+        return Err(windows_error(
+            "Direct3D 12 dynamic access trace event ids start at 1",
+        ));
+    }
+    let commands: Vec<&md::Command> = frame_entry.commands().collect();
+    let index = usize::try_from(event - 1)
+        .ok()
+        .filter(|index| *index < commands.len())
+        .ok_or_else(|| windows_error(format!("Direct3D 12 frame {frame} has no event {event}")))?;
+    let mut pipeline = None;
+    let mut state_object = false;
+    let mut program = false;
+    for command in &commands[..index] {
+        match command {
+            md::Command::SetPipelineState { pipeline: value } => {
+                pipeline = *value;
+                state_object = false;
+                program = false;
+            }
+            md::Command::SetStateObject { .. } => {
+                pipeline = None;
+                state_object = true;
+            }
+            md::Command::SetProgram { .. } => program = true,
+            md::Command::ClearState { pipeline: value } => {
+                pipeline = *value;
+                state_object = false;
+                program = false;
+            }
+            _ => {}
+        }
+    }
+    if state_object || program || pipeline.is_none() {
+        return Ok(None);
+    }
+    let (pipeline, _) =
+        match scan_binding_mode(capture, &commands, index, stage, "dynamic access trace")? {
+            ShaderBinding::GenericProgram { .. } => return Ok(None),
+            ShaderBinding::Pipeline {
+                pipeline,
+                root_signature,
+            } => (pipeline, root_signature),
+        };
+    let Some(pipeline_desc) = capture.pipelines.get(&pipeline) else {
+        return Err(Error::MissingPipeline {
+            pipeline: pipeline.raw(),
+        });
+    };
+    let bytecode = match pipeline_desc {
+        md::PipelineDesc::Graphics(graphics) if is_graphics_stage(stage) => {
+            graphics_stage_shader(graphics, stage)
+        }
+        md::PipelineDesc::Compute(compute) if stage == TraceStage::Compute => &compute.cs,
+        md::PipelineDesc::Stream(stream) => match stream_stage_shader(stream, stage) {
+            Some(bytecode) => bytecode,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if bytecode.is_empty() || !lampas_shader::dxil::is_dxil_container(bytecode) {
+        return Ok(None);
+    }
+    let plan = plan_instrumented(
+        capture,
+        frame,
+        event,
+        stage,
+        None,
+        PlanMode::Access { capacity },
+    )?;
+    let unresolved = plan.instrumented.access_unresolved;
+    let trace = (plan.instrumented.access_sites > 0 && !unresolved).then_some(plan);
+    let static_access = super::shader_access(bytecode);
+    Ok(Some(AccessPlan {
+        trace,
+        unresolved,
+        static_access,
+    }))
 }
 
 pub(super) struct MessagePlan {
@@ -2265,6 +2494,7 @@ pub(super) fn plan_messages(
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
     let instrumented = instrument_pipeline_shader(
+        stage,
         bytecode,
         occupied,
         PlanMode::Messages {

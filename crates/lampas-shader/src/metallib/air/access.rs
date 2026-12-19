@@ -179,6 +179,8 @@ pub(crate) fn access(module: &Module, function: &str) -> Option<AccessSet> {
     Some(AccessSet {
         reads,
         writes,
+        read_ranges: BTreeSet::new(),
+        write_ranges: BTreeSet::new(),
         complete: !incomplete,
     })
 }

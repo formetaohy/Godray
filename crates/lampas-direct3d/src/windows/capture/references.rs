@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lampas_core::ObjectId;
 use lampas_model::ResourceAccess;
 use lampas_model::direct3d as md;
-use lampas_shader::access::{AccessSet, Binding, BindingClass};
+use lampas_shader::access::{AccessSet, BindingClass};
 
 use crate::windows::root_signature::{RootParameterBody, RootSignatureDesc, parse_root_signature};
 
@@ -116,6 +116,8 @@ fn pipeline_shader_codes(pipeline: &md::PipelineDesc) -> Vec<&[u8]> {
 pub(super) fn pipeline_access(pipeline: &md::PipelineDesc) -> Option<AccessSet> {
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
+    let mut read_ranges = BTreeSet::new();
+    let mut write_ranges = BTreeSet::new();
     let mut any = false;
     for code in pipeline_shader_codes(pipeline) {
         any = true;
@@ -125,8 +127,16 @@ pub(super) fn pipeline_access(pipeline: &md::PipelineDesc) -> Option<AccessSet> 
         }
         reads.extend(access.reads);
         writes.extend(access.writes);
+        read_ranges.extend(access.read_ranges);
+        write_ranges.extend(access.write_ranges);
     }
-    any.then(|| AccessSet::complete(reads, writes))
+    any.then_some(AccessSet {
+        reads,
+        writes,
+        read_ranges,
+        write_ranges,
+        complete: true,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,10 +160,12 @@ fn uav_role(
     else {
         return UavRole::Unknown;
     };
-    let key = Binding::new(BindingClass::UnorderedAccess, space, register);
-    if access.writes.contains(&key) {
+    let Some(role) = access.access(BindingClass::UnorderedAccess, space, register) else {
+        return UavRole::Unknown;
+    };
+    if role.write {
         UavRole::Write
-    } else if access.reads.contains(&key) {
+    } else if role.read {
         UavRole::Read
     } else {
         UavRole::Unused
@@ -614,6 +626,7 @@ pub(super) fn collect_submission_accesses(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lampas_shader::access::Binding;
 
     fn table_root_signature() -> Vec<u8> {
         let words: &[u32] = &[1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 2, 2, 0, 0, 1];

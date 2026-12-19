@@ -84,6 +84,8 @@ pub(crate) fn access(code: &[u8]) -> Option<AccessSet> {
     Some(AccessSet {
         reads,
         writes,
+        read_ranges: BTreeSet::new(),
+        write_ranges: BTreeSet::new(),
         complete,
     })
 }

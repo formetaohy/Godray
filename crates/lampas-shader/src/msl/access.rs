@@ -204,6 +204,8 @@ pub(crate) fn binding_access(
     Some(AccessSet {
         reads,
         writes,
+        read_ranges: BTreeSet::new(),
+        write_ranges: BTreeSet::new(),
         complete,
     })
 }
