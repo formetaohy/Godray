@@ -642,6 +642,7 @@ struct D3d11DrawState {
     index_offset: u32,
     topology: Option<u32>,
     shaders: [Option<ObjectId>; 6],
+    class_instances: [Vec<Option<ObjectId>>; 6],
     constant_buffers: [BTreeMap<u32, D3d11ConstantBuffer>; 6],
     shader_resources: [BTreeMap<u32, ObjectId>; 6],
     samplers: [BTreeMap<u32, Option<ObjectId>>; 6],
@@ -671,6 +672,7 @@ impl Default for D3d11DrawState {
             index_offset: 0,
             topology: None,
             shaders: [None; 6],
+            class_instances: std::array::from_fn(|_| Vec::new()),
             constant_buffers: std::array::from_fn(|_| BTreeMap::new()),
             shader_resources: std::array::from_fn(|_| BTreeMap::new()),
             samplers: std::array::from_fn(|_| BTreeMap::new()),
@@ -809,9 +811,14 @@ fn apply_state_command(
             state.index_offset = *offset;
         }
         md::Command::SetPrimitiveTopology(topology) => state.topology = Some(*topology),
-        md::Command::SetShader { stage, shader, .. } => {
-            let slot = &mut state.shaders[stage_index(*stage)];
-            *slot = *shader;
+        md::Command::SetShader {
+            stage,
+            shader,
+            class_instances,
+        } => {
+            let index = stage_index(*stage);
+            state.shaders[index] = *shader;
+            state.class_instances[index] = class_instances.clone();
         }
         md::Command::SetConstantBuffers {
             stage,
@@ -1529,6 +1536,53 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
         };
         d3d11_add_reflection_bindings(capture, &state, *stage, &reflection, &mut report);
     }
+    for stage in stages {
+        let index = stage_index(*stage);
+        for (binding, instance) in state.class_instances[index].iter().enumerate() {
+            let (name, detail) = match instance.and_then(|id| {
+                capture
+                    .class_instances
+                    .get(&id)
+                    .map(|(linkage, desc)| (id, *linkage, desc))
+            }) {
+                Some((id, linkage, desc)) => {
+                    let detail = match desc {
+                        md::ClassInstanceDesc::Named { index, .. } => {
+                            format!(
+                                "instance={} linkage={} named-index={index}",
+                                id.raw(),
+                                linkage.raw()
+                            )
+                        }
+                        md::ClassInstanceDesc::Created {
+                            constant_buffer_offset,
+                            constant_vector_offset,
+                            texture_offset,
+                            sampler_offset,
+                            ..
+                        } => format!(
+                            "instance={} linkage={} cb={constant_buffer_offset} cv={constant_vector_offset} texture={texture_offset} sampler={sampler_offset}",
+                            id.raw(),
+                            linkage.raw()
+                        ),
+                    };
+                    (desc_name(desc).to_owned(), Some(detail))
+                }
+                None => ("-".to_owned(), None),
+            };
+            report.bindings.push(BindingReport {
+                stage: stage.name(),
+                kind: "class-instance",
+                set: 0,
+                binding: binding as u32,
+                name,
+                resource: None,
+                offset: 0,
+                size: None,
+                detail,
+            });
+        }
+    }
     if let Some(Some(resource)) = state.index_buffer {
         report.index_buffer = Some(IndexStream {
             resource,
@@ -2122,6 +2176,13 @@ fn read_words(
 
 pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     let mut pipelines = Vec::new();
+    for &id in &capture.class_linkages {
+        pipelines.push(PipelineInfo {
+            id,
+            kind: "class-linkage".to_owned(),
+            fields: Vec::new(),
+        });
+    }
     for (id, shader) in &capture.shaders {
         let mut fields = vec![
             ("stage".to_owned(), shader.stage.name().to_owned()),
@@ -2139,7 +2200,46 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
             fields,
         });
     }
+    for (id, (linkage, desc)) in &capture.class_instances {
+        let mut fields = vec![
+            ("linkage".to_owned(), linkage.raw().to_string()),
+            (
+                "name".to_owned(),
+                crate::adapter::format::quote(desc_name(desc)),
+            ),
+        ];
+        match desc {
+            md::ClassInstanceDesc::Named { index, .. } => {
+                fields.push(("index".to_owned(), index.to_string()));
+            }
+            md::ClassInstanceDesc::Created {
+                constant_buffer_offset,
+                constant_vector_offset,
+                texture_offset,
+                sampler_offset,
+                ..
+            } => {
+                fields.push(("cbOffset".to_owned(), constant_buffer_offset.to_string()));
+                fields.push(("cvOffset".to_owned(), constant_vector_offset.to_string()));
+                fields.push(("textureOffset".to_owned(), texture_offset.to_string()));
+                fields.push(("samplerOffset".to_owned(), sampler_offset.to_string()));
+            }
+        }
+        pipelines.push(PipelineInfo {
+            id: *id,
+            kind: "class-instance".to_owned(),
+            fields,
+        });
+    }
     pipelines
+}
+
+fn desc_name(desc: &md::ClassInstanceDesc) -> &str {
+    match desc {
+        md::ClassInstanceDesc::Named { name, .. } | md::ClassInstanceDesc::Created { name, .. } => {
+            name
+        }
+    }
 }
 
 pub fn pipelines_text(capture: &Capture) -> String {

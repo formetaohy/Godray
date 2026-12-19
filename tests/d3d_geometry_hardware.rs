@@ -1116,6 +1116,49 @@ fn direct3d12_generic_program_mesh_parity_hardware() {
 }
 
 #[test]
+fn direct3d11_user_defined_annotation_markers_hardware() {
+    let capture = match capture_api_format("markers", "markers", 1, true, true) {
+        Ok(capture) => capture,
+        Err(reason) if skip_reason(&reason) => {
+            eprintln!("skipping Direct3D 11 annotation hardware test: {reason}");
+            return;
+        }
+        Err(reason) => panic!("Direct3D 11 annotation setup failed: {reason}"),
+    };
+    let capture_arg = capture.capture.to_string_lossy().into_owned();
+    let events = lampas(&capture.registry, &["events", &capture_arg]);
+    let listing = text(&events.stdout);
+    assert!(
+        events.status.success(),
+        "annotation events failed:\nstdout:{listing}\nstderr:{}",
+        text(&events.stderr)
+    );
+    for expected in [
+        "begin-event \"frame pass\" 0",
+        "marker \"before draw\" 0",
+        "marker \"after draw\" 0",
+        "end-event",
+        "draw-instanced",
+    ] {
+        assert!(
+            listing.contains(expected),
+            "missing {expected:?} in:\n{listing}"
+        );
+    }
+    let draws = lampas(&capture.registry, &["events", &capture_arg, "--draws"]);
+    let drawing = text(&draws.stdout);
+    assert!(draws.status.success(), "{drawing}");
+    assert!(drawing.contains("draw-instanced"), "{drawing}");
+    assert!(!drawing.contains("begin-event"), "{drawing}");
+    let replay = lampas(&capture.registry, &["replay", &capture_arg, "--validate"]);
+    let outcome = text(&replay.stdout) + &text(&replay.stderr);
+    assert!(
+        replay.status.success(),
+        "annotation replay failed:\n{outcome}"
+    );
+}
+
+#[test]
 fn direct3d11_command_list_instanced_cage_hardware() {
     let tess = match capture_api_format("tess-instanced", "tess", 2, true, true) {
         Ok(capture) => capture,

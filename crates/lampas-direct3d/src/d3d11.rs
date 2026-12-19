@@ -425,8 +425,72 @@ impl Capture {
             capture.validate_tile_operation(operation)?;
         }
         capture.validate_video()?;
+        capture.validate_class_linkages()?;
         capture.environment = environment.ok_or(Error::MissingEnvironment)?;
         Ok(capture)
+    }
+
+    fn validate_class_linkages(&self) -> Result<(), Error> {
+        for (linkage, _) in self.class_instances.values() {
+            if !self.class_linkages.contains(linkage) {
+                return Err(Error::MissingObject {
+                    kind: "class linkage",
+                    id: linkage.raw(),
+                });
+            }
+        }
+        for shader in self.shaders.values() {
+            if let Some(linkage) = shader.class_linkage
+                && !self.class_linkages.contains(&linkage)
+            {
+                return Err(Error::MissingObject {
+                    kind: "class linkage",
+                    id: linkage.raw(),
+                });
+            }
+        }
+        let commands = self
+            .frames
+            .values()
+            .flat_map(|frame| frame.commands.iter())
+            .chain(
+                self.command_lists
+                    .values()
+                    .flat_map(|list| list.commands.iter()),
+            );
+        for command in commands {
+            let md::Command::SetShader {
+                stage,
+                shader,
+                class_instances,
+            } = command
+            else {
+                continue;
+            };
+            let linkage = shader
+                .and_then(|id| self.shaders.get(&id))
+                .and_then(|shader| shader.class_linkage);
+            for instance in class_instances.iter().flatten() {
+                let Some((instance_linkage, _)) = self.class_instances.get(instance) else {
+                    return Err(Error::MissingObject {
+                        kind: "class instance",
+                        id: instance.raw(),
+                    });
+                };
+                if let Some(linkage) = linkage
+                    && *instance_linkage != linkage
+                {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 11 {} shader class instance {} uses linkage {} instead of {}",
+                        stage.name(),
+                        instance.raw(),
+                        instance_linkage.raw(),
+                        linkage.raw()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_video(&self) -> Result<(), Error> {
@@ -756,6 +820,8 @@ pub fn summary(capture: &Capture) -> String {
     }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "shaders {}\n", capture.shaders.len());
+    let _ = writeln!(out, "classLinkages {}\n", capture.class_linkages.len());
+    let _ = writeln!(out, "classInstances {}\n", capture.class_instances.len());
     let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
     let _ = writeln!(out, "views {}\n", capture.views.len());
     let _ = writeln!(out, "states {}\n", capture.states.len());
@@ -808,6 +874,8 @@ pub fn validate_text(capture: &Capture) -> String {
     );
     let _ = writeln!(out, "resources {}\n", capture.resources.len());
     let _ = writeln!(out, "shaders {}\n", capture.shaders.len());
+    let _ = writeln!(out, "classLinkages {}\n", capture.class_linkages.len());
+    let _ = writeln!(out, "classInstances {}\n", capture.class_instances.len());
     let _ = writeln!(out, "inputLayouts {}\n", capture.input_layouts.len());
     let _ = writeln!(out, "views {}\n", capture.views.len());
     let _ = writeln!(out, "states {}\n", capture.states.len());

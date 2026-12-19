@@ -1,3 +1,4 @@
+use lampas_direct3d::d3d11::Capture;
 use lampas_model::direct3d11 as md;
 
 fn format_f32(value: f32) -> String {
@@ -9,6 +10,46 @@ fn describe_box(rect: &lampas_model::direct3d::Box3D) -> String {
         "{}..{}x{}..{}x{}..{}",
         rect.left, rect.right, rect.top, rect.bottom, rect.front, rect.back
     )
+}
+
+pub fn visit_expanded<'a>(
+    capture: &'a Capture,
+    command: &'a md::Command,
+    depth: u32,
+    sink: &mut impl FnMut(u32, &'a md::Command),
+) {
+    sink(depth, command);
+    if let md::Command::ExecuteCommandList { list, .. } = command
+        && depth < 8
+        && let Some(definition) = capture.command_lists.get(list)
+    {
+        for inner in &definition.commands {
+            visit_expanded(capture, inner, depth + 1, sink);
+        }
+    }
+}
+
+pub fn is_draw_command(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::Draw { .. }
+            | md::Command::DrawIndexed { .. }
+            | md::Command::DrawInstanced { .. }
+            | md::Command::DrawIndexedInstanced { .. }
+            | md::Command::DrawAuto
+            | md::Command::DrawInstancedIndirect { .. }
+            | md::Command::DrawIndexedInstancedIndirect { .. }
+            | md::Command::Dispatch { .. }
+            | md::Command::DispatchIndirect { .. }
+    )
+}
+
+pub fn command_contains_draw(capture: &Capture, command: &md::Command) -> bool {
+    let mut found = false;
+    visit_expanded(capture, command, 0, &mut |_, current| {
+        found |= is_draw_command(current);
+    });
+    found
 }
 
 pub fn command_description(command: &md::Command) -> String {

@@ -10,7 +10,9 @@ use lampas_model::direct3d11 as md;
 
 use crate::content::{AspectChoice, Exported, ExportedSet, Selection};
 use crate::{Command, ContentStageArg, Error};
-use lampas_query::adapter::direct3d11::command_description;
+use lampas_query::adapter::direct3d11::{
+    command_contains_draw, command_description, visit_expanded,
+};
 
 fn is_direct3d11(path: &Path) -> Result<bool, Error> {
     let file = lampas_format::RawFile::open(path)?;
@@ -1118,21 +1120,6 @@ fn shaders_text(
     Ok(out)
 }
 
-fn is_draw(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::Draw { .. }
-            | md::Command::DrawIndexed { .. }
-            | md::Command::DrawInstanced { .. }
-            | md::Command::DrawIndexedInstanced { .. }
-            | md::Command::DrawAuto
-            | md::Command::DrawInstancedIndirect { .. }
-            | md::Command::DrawIndexedInstancedIndirect { .. }
-            | md::Command::Dispatch { .. }
-            | md::Command::DispatchIndirect { .. }
-    )
-}
-
 fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -1143,7 +1130,7 @@ fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<
         .unwrap_or_default();
     let mut written = 0usize;
     for (index, command) in commands.iter().enumerate() {
-        if draws && !is_draw(command) {
+        if draws && !command_contains_draw(capture, command) {
             continue;
         }
         if limit.is_some_and(|limit| written >= limit) {
@@ -1162,10 +1149,22 @@ fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<
 fn calls_text(capture: &d3d11::Capture, frame: u32) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("seq queue depth call\n");
+    let mut count = 0usize;
     if let Some(entry) = capture.frames.get(&frame) {
         for (index, command) in entry.commands.iter().enumerate() {
-            let _ = writeln!(out, "{} q0 0 {}", index + 1, command_description(command));
+            let sequence = index + 1;
+            visit_expanded(capture, command, 0, &mut |depth, current| {
+                let _ = writeln!(
+                    out,
+                    "{sequence} q0 {depth} {}",
+                    command_description(current)
+                );
+                count += 1;
+            });
         }
+    }
+    if count == 0 {
+        out.push_str("calls 0\n");
     }
     out
 }

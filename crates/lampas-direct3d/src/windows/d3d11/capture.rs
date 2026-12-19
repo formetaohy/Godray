@@ -175,6 +175,7 @@ enum Kind {
     DxgiKeyedMutex,
     ClassLinkage,
     ClassInstance,
+    UserDefinedAnnotation,
     VideoDevice,
     VideoContext,
     VideoDecoder,
@@ -223,6 +224,7 @@ impl Kind {
             Self::DxgiKeyedMutex => "DXGI keyed mutex",
             Self::ClassLinkage => "class linkage",
             Self::ClassInstance => "class instance",
+            Self::UserDefinedAnnotation => "user defined annotation",
             Self::VideoDevice => "video device",
             Self::VideoContext => "video context",
             Self::VideoDecoder => "video decoder",
@@ -250,6 +252,7 @@ struct Wrapper {
     inner: *mut c_void,
     refs: AtomicU32,
     object_id: u32,
+    owner: usize,
     interfaces: Vec<GUID>,
     _storage: Box<[usize]>,
 }
@@ -1144,6 +1147,7 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         ],
         Kind::ClassLinkage => vec![unknown, ID3D11DeviceChild::IID, ID3D11ClassLinkage::IID],
         Kind::ClassInstance => vec![unknown, ID3D11DeviceChild::IID, ID3D11ClassInstance::IID],
+        Kind::UserDefinedAnnotation => vec![unknown, ID3DUserDefinedAnnotation::IID],
         Kind::VideoDevice => vec![
             unknown,
             ID3D11VideoDevice::IID,
@@ -1209,8 +1213,21 @@ unsafe fn wrap_object(
     object_id: u32,
     table: Vec<usize>,
 ) -> *mut c_void {
+    unsafe { wrap_object_with_owner(inner, kind, object_id, table, 0) }
+}
+
+unsafe fn wrap_object_with_owner(
+    inner: *mut c_void,
+    kind: Kind,
+    object_id: u32,
+    table: Vec<usize>,
+    owner: usize,
+) -> *mut c_void {
     let mut table = table;
-    if !matches!(kind, Kind::Device | Kind::Swapchain) {
+    if !matches!(
+        kind,
+        Kind::Device | Kind::Swapchain | Kind::UserDefinedAnnotation
+    ) {
         table[std::mem::offset_of!(ID3D11DeviceChild_Vtbl, SetPrivateData) / 8] =
             object_set_private_data as *const () as usize;
     }
@@ -1226,6 +1243,7 @@ unsafe fn wrap_object(
         inner,
         refs: AtomicU32::new(1),
         object_id,
+        owner,
         interfaces,
         _storage: storage,
     });
@@ -1403,6 +1421,27 @@ unsafe extern "system" fn wrapper_query_interface(
         }
         let wrapped =
             unsafe { wrap_object(raw, Kind::VideoContext, 0, table_for(Kind::VideoContext)) };
+        unsafe { *output = wrapped };
+        return HRESULT(0);
+    }
+    if wrapper.kind == Kind::Context && *iid == ID3DUserDefinedAnnotation::IID {
+        let raw = unsafe { raw_query_interface_iid(wrapper.inner, iid) };
+        if raw.is_null() {
+            return HRESULT(-2147467262);
+        }
+        if state().finished {
+            unsafe { *output = raw };
+            return HRESULT(0);
+        }
+        let wrapped = unsafe {
+            wrap_object_with_owner(
+                raw,
+                Kind::UserDefinedAnnotation,
+                0,
+                table_for(Kind::UserDefinedAnnotation),
+                this as usize,
+            )
+        };
         unsafe { *output = wrapped };
         return HRESULT(0);
     }
@@ -5339,6 +5378,7 @@ fn table_for(kind: Kind) -> Vec<usize> {
         Kind::ClassInstance => {
             forward_all_table(std::mem::size_of::<ID3D11ClassInstance_Vtbl>() / 8)
         }
+        Kind::UserDefinedAnnotation => user_defined_annotation_table(),
         Kind::VideoDevice => video_device_table(),
         Kind::VideoContext => video_context_table(),
         Kind::VideoDecoder => forward_all_table(std::mem::size_of::<ID3D11VideoDecoder_Vtbl>() / 8),
@@ -7023,6 +7063,88 @@ unsafe fn resolve_linkage(
     }
     let (inner, id) = resolve_object(linkage, "class linkage")?;
     Ok((Some(inner as *mut c_void), Some(ObjectId::from_raw(id))))
+}
+
+fn user_defined_annotation_table() -> Vec<usize> {
+    let slots = std::mem::size_of::<ID3DUserDefinedAnnotation_Vtbl>() / 8;
+    let mut table = (0..slots).map(forwarder).collect::<Vec<_>>();
+    table[std::mem::offset_of!(ID3DUserDefinedAnnotation_Vtbl, BeginEvent) / 8] =
+        annotation_begin_event as *const () as usize;
+    table[std::mem::offset_of!(ID3DUserDefinedAnnotation_Vtbl, EndEvent) / 8] =
+        annotation_end_event as *const () as usize;
+    table[std::mem::offset_of!(ID3DUserDefinedAnnotation_Vtbl, SetMarker) / 8] =
+        annotation_set_marker as *const () as usize;
+    table[std::mem::offset_of!(ID3DUserDefinedAnnotation_Vtbl, GetStatus) / 8] =
+        annotation_get_status as *const () as usize;
+    set_common(&mut table);
+    table
+}
+
+fn annotation_owner(wrapper: &Wrapper) -> Option<&'static Wrapper> {
+    if wrapper.owner == 0 {
+        None
+    } else {
+        Some(unsafe { wrapper_from(wrapper.owner as *mut c_void) })
+    }
+}
+
+unsafe extern "system" fn annotation_begin_event(this: *mut c_void, name: PCWSTR) -> i32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3DUserDefinedAnnotation_Vtbl) };
+    if state().finished {
+        return unsafe { (vtable.BeginEvent)(wrapper.inner, name) };
+    }
+    let owner = annotation_owner(wrapper);
+    if let Some(owner) = owner {
+        prepare_context(owner);
+    }
+    let result = unsafe { (vtable.BeginEvent)(wrapper.inner, name) };
+    if let Some(owner) = owner {
+        let label = wide_string(name);
+        append_context_command(owner, md::Command::BeginEvent { label, data: 0 });
+    }
+    result
+}
+
+unsafe extern "system" fn annotation_end_event(this: *mut c_void) -> i32 {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3DUserDefinedAnnotation_Vtbl) };
+    if state().finished {
+        return unsafe { (vtable.EndEvent)(wrapper.inner) };
+    }
+    let owner = annotation_owner(wrapper);
+    if let Some(owner) = owner {
+        prepare_context(owner);
+    }
+    let result = unsafe { (vtable.EndEvent)(wrapper.inner) };
+    if let Some(owner) = owner {
+        append_context_command(owner, md::Command::EndEvent);
+    }
+    result
+}
+
+unsafe extern "system" fn annotation_set_marker(this: *mut c_void, name: PCWSTR) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3DUserDefinedAnnotation_Vtbl) };
+    if state().finished {
+        unsafe { (vtable.SetMarker)(wrapper.inner, name) };
+        return;
+    }
+    let owner = annotation_owner(wrapper);
+    if let Some(owner) = owner {
+        prepare_context(owner);
+    }
+    unsafe { (vtable.SetMarker)(wrapper.inner, name) };
+    if let Some(owner) = owner {
+        let label = wide_string(name);
+        append_context_command(owner, md::Command::SetMarker { label, data: 0 });
+    }
+}
+
+unsafe extern "system" fn annotation_get_status(this: *mut c_void) -> BOOL {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3DUserDefinedAnnotation_Vtbl) };
+    unsafe { (vtable.GetStatus)(wrapper.inner) }
 }
 
 fn class_linkage_table() -> Vec<usize> {

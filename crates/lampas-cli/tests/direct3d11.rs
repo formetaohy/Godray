@@ -6,6 +6,7 @@ use lampas_cli::session::{END_SENTINEL, run_session};
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11;
 use lampas_direct3d::layout::msaa_layout11;
+use lampas_format::Verification;
 use lampas_model::ContentStage;
 use lampas_model::direct3d11 as md;
 
@@ -2662,4 +2663,173 @@ fn direct3d11_draw_reports_states_and_reflected_bindings() {
             draw.text
         );
     }
+}
+
+#[test]
+fn direct3d11_reports_class_linkage_instances_and_command_list_events() {
+    let dir = TempDir::new("linkage");
+    let capture = dir.path().join("linkage.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 1,
+            feature_level: 0xb000,
+        }),
+        md::Record::ClassLinkage { id: id(10) },
+        md::Record::ClassInstance {
+            id: id(11),
+            linkage: id(10),
+            desc: md::ClassInstanceDesc::Named {
+                name: "Material".to_owned(),
+                index: 0,
+            },
+        },
+        md::Record::Shader {
+            id: id(6),
+            shader: md::Shader {
+                stage: md::ShaderStage::Vertex,
+                bytecode: vec![1, 2],
+                stream_output: None,
+                class_linkage: Some(id(10)),
+            },
+        },
+        md::Record::Shader {
+            id: id(7),
+            shader: md::Shader {
+                stage: md::ShaderStage::Pixel,
+                bytecode: vec![3],
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::CommandList {
+            id: id(20),
+            list: md::CommandList {
+                origin: 0,
+                restore_state: false,
+                commands: vec![md::Command::Draw {
+                    vertex_count: 4,
+                    start_vertex: 0,
+                }],
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Vertex,
+                    shader: Some(id(6)),
+                    class_instances: vec![Some(id(11))],
+                },
+                md::Command::SetShader {
+                    stage: md::ShaderStage::Pixel,
+                    shader: Some(id(7)),
+                    class_instances: Vec::new(),
+                },
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+                md::Command::ExecuteCommandList {
+                    list: id(20),
+                    restore_state: false,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let summary = run_command(format!("summary {quoted_capture}"));
+    assert_eq!(summary.code, 0, "{}", summary.text);
+    assert!(summary.text.contains("classLinkages 1"), "{}", summary.text);
+    assert!(
+        summary.text.contains("classInstances 1"),
+        "{}",
+        summary.text
+    );
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(validate.text.contains("classLinkages 1"));
+    assert!(validate.text.contains("classInstances 1"));
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert_eq!(pipelines.code, 0, "{}", pipelines.text);
+    for expected in [
+        "10 class-linkage",
+        "11 class-instance linkage=10 name=Material index=0",
+        "6 shader stage=vs bytes=2 linkage=10",
+    ] {
+        assert!(
+            pipelines.text.contains(expected),
+            "missing {expected:?} in {}",
+            pipelines.text
+        );
+    }
+    let draw = run_command(format!("draw {quoted_capture} 3"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    assert!(
+        draw.text.contains(
+            "binding stage=vs kind=class-instance set=0 binding=0 resource=- offset=0 name=Material instance=11 linkage=10 named-index=0"
+        ),
+        "{}",
+        draw.text
+    );
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    assert!(
+        events.text.contains("vs 6 classInstances 1"),
+        "{}",
+        events.text
+    );
+    let draws = run_command(format!("events {quoted_capture} --draws"));
+    assert_eq!(draws.code, 0, "{}", draws.text);
+    assert!(
+        draws.text.contains("event 3 draw vertices 3"),
+        "{}",
+        draws.text
+    );
+    assert!(
+        draws
+            .text
+            .contains("event 4 execute-command-list 20 restore false"),
+        "{}",
+        draws.text
+    );
+    assert!(draws.text.contains("events 2"), "{}", draws.text);
+    let calls = run_command(format!("events {quoted_capture} --calls"));
+    assert_eq!(calls.code, 0, "{}", calls.text);
+    assert!(
+        calls
+            .text
+            .contains("4 q0 0 execute-command-list 20 restore false"),
+        "{}",
+        calls.text
+    );
+    assert!(
+        calls.text.contains("4 q0 1 draw vertices 4 first 0"),
+        "{}",
+        calls.text
+    );
+}
+
+#[test]
+fn direct3d11_rejects_class_instances_with_missing_linkage() {
+    let dir = TempDir::new("missing-linkage");
+    let capture = dir.path().join("missing.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::ClassInstance {
+            id: id(11),
+            linkage: id(10),
+            desc: md::ClassInstanceDesc::Named {
+                name: "Material".to_owned(),
+                index: 0,
+            },
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let error = d3d11::Capture::load(&capture, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("class linkage 10"), "{error}");
 }

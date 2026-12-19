@@ -538,6 +538,20 @@ fn run(mode: &str, directory: &Path) -> Result<(), String> {
                         context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(36));
                         context.DrawInstanced(16, instances, 0, 0);
                     }
+                    "markers" => {
+                        let annotation: ID3DUserDefinedAnnotation =
+                            windows::core::Interface::cast(&context)
+                                .map_err(|error| format!("annotation: {error}"))?;
+                        let begin = wide("frame pass");
+                        let before = wide("before draw");
+                        let after = wide("after draw");
+                        let _ = annotation.BeginEvent(windows::core::PCWSTR(begin.as_ptr()));
+                        annotation.SetMarker(windows::core::PCWSTR(before.as_ptr()));
+                        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context.DrawInstanced(6, instances, 2, 1);
+                        annotation.SetMarker(windows::core::PCWSTR(after.as_ptr()));
+                        let _ = annotation.EndEvent();
+                    }
                     other => return Err(format!("unknown probe mode {other}")),
                 }
             }
