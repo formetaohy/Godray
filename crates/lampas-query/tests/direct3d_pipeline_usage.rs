@@ -379,7 +379,7 @@ fn pipelines_report_state_objects_alongside_stream_pipelines() {
         state_object: md::StateObject {
             base: None,
             desc: md::StateObjectDesc {
-                object_type: 1,
+                object_type: 3,
                 roots: vec![0],
                 subobjects: vec![
                     md::StateSubobject::DxilLibrary {

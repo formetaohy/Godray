@@ -4137,9 +4137,8 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                     "type".to_owned(),
                     match state_object.desc.object_type {
                         0 => "collection",
-                        1 => "raytracing",
-                        2 => "executable",
-                        4 => "workgraph",
+                        3 => "raytracing",
+                        4 => "executable",
                         _ => "other",
                     }
                     .to_owned(),

@@ -340,6 +340,11 @@ unsafe extern "system" {
 }
 
 pub unsafe fn get_interface(clsid: &GUID, iid: &GUID, output: *mut *mut c_void) -> HRESULT {
+    if *clsid != CLSID_SDK_CONFIGURATION
+        && let Some(function) = crate::windows::runtime::selected_get_interface()
+    {
+        return unsafe { function(clsid, iid, output) };
+    }
     unsafe { D3D12GetInterface(clsid, iid, output) }
 }
 

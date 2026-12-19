@@ -594,6 +594,36 @@ fn replay_depth_uav_support(device: &ID3D12Device) -> md::DepthUavSupport {
     }
 }
 
+fn depth_uav_view_formats(
+    format: lampas_image::PixelFormat,
+    interleaved: bool,
+) -> Option<Vec<u32>> {
+    match format {
+        lampas_image::PixelFormat::D32Sfloat => Some(vec![41]),
+        lampas_image::PixelFormat::D16Unorm => Some(vec![56]),
+        lampas_image::PixelFormat::D32SfloatS8Uint => {
+            Some(if interleaved { vec![17] } else { vec![21, 22] })
+        }
+        _ => None,
+    }
+}
+
+fn replay_format_supports_uav(device: &ID3D12Device, format: u32) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    };
+    let required = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+    result.is_ok() && support.Support2.0 & required == required
+}
+
 fn verify_depth_uav_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
     let Some(captured) = capture.depth_uav else {
         return Ok(());
@@ -629,6 +659,25 @@ fn verify_depth_uav_support(capture: &Capture, device: &ID3D12Device) -> Result<
                 "separate"
             }
         )));
+    }
+    for resource in capture.resources.values() {
+        if !resource.resource.supports_depth_uav() {
+            continue;
+        }
+        let Some(format) = resource.resource.pixel_format() else {
+            continue;
+        };
+        let Some(formats) = depth_uav_view_formats(format, captured.d32s8_interleaved) else {
+            continue;
+        };
+        for view_format in formats {
+            if !replay_format_supports_uav(device, view_format) {
+                return Err(Error::Windows(format!(
+                    "replay device does not support Direct3D 12 depth-stencil UAV view format 0x{view_format:x} required by captured resource {}",
+                    resource.id.raw()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -1132,6 +1181,9 @@ impl ReplayState {
             capture.info.as_ref().map(|info| info.executable.as_str()),
         )
         .map_err(Error::Windows)?;
+        if let Some(runtime) = runtime.as_ref() {
+            crate::windows::runtime::activate(runtime).map_err(Error::Windows)?;
+        }
         let factory = runtime
             .as_ref()
             .map(|runtime| agility::DeviceFactory::create(runtime.sdk_version, &runtime.directory))
@@ -11334,6 +11386,31 @@ mod tests {
         let mut data = 0x2000u64.to_le_bytes().to_vec();
         relocation.inverse(&mut data, 0);
         assert_eq!(u64::from_le_bytes(data.try_into().unwrap()), 0x1000);
+    }
+
+    #[test]
+    fn depth_uav_view_formats_cover_supported_depth_formats() {
+        use lampas_image::PixelFormat;
+        assert_eq!(
+            super::depth_uav_view_formats(PixelFormat::D32Sfloat, false),
+            Some(vec![41])
+        );
+        assert_eq!(
+            super::depth_uav_view_formats(PixelFormat::D16Unorm, true),
+            Some(vec![56])
+        );
+        assert_eq!(
+            super::depth_uav_view_formats(PixelFormat::D32SfloatS8Uint, false),
+            Some(vec![21, 22])
+        );
+        assert_eq!(
+            super::depth_uav_view_formats(PixelFormat::D32SfloatS8Uint, true),
+            Some(vec![17])
+        );
+        assert_eq!(
+            super::depth_uav_view_formats(PixelFormat::D24UnormS8Uint, false),
+            None
+        );
     }
 
     #[test]

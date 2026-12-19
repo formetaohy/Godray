@@ -72,19 +72,26 @@ fn compile_shader(directory: &Path) -> Result<(), String> {
         .join("tests")
         .join("fixtures")
         .join("d3d_depth_uav_probe.hlsl");
-    let output = directory.join("depth_uav_float.dxil");
-    let result = Command::new(dxc)
-        .arg("-T")
-        .arg("cs_6_6")
-        .arg("-E")
-        .arg("main")
-        .arg(&source)
-        .arg("-Fo")
-        .arg(&output)
-        .output()
-        .map_err(|error| format!("dxc launch failed: {error}"))?;
-    if !result.status.success() {
-        return Err(format!("dxc failed: {}", text(&result.stderr)));
+    for (output, define) in [
+        ("depth_uav_float.dxil", None),
+        ("depth_uav_stencil.dxil", Some("STENCIL_PLANE")),
+        ("depth_uav_uint2.dxil", Some("DEPTH_UINT2")),
+    ] {
+        let path = directory.join(output);
+        let mut command = Command::new(&dxc);
+        command.arg("-T").arg("cs_6_6").arg("-E").arg("main");
+        if let Some(define) = define {
+            command.arg(format!("-D{define}"));
+        }
+        let result = command
+            .arg(&source)
+            .arg("-Fo")
+            .arg(&path)
+            .output()
+            .map_err(|error| format!("dxc launch failed: {error}"))?;
+        if !result.status.success() {
+            return Err(format!("dxc failed: {}", text(&result.stderr)));
+        }
     }
     Ok(())
 }
@@ -282,6 +289,11 @@ fn depth_uav_capture_replay_content_and_query_hardware() {
     };
     let depth32 = resource_named("depth-uav-float");
     let depth16 = resource_named("depth-uav-16");
+    let depth_stencil = capture
+        .resources
+        .values()
+        .find(|resource| resource.name == "depth-uav-d32s8")
+        .map(|resource| resource.id);
     for resource in [depth32, depth16] {
         let desc = &capture.resources[&resource].resource;
         assert!(
@@ -291,6 +303,25 @@ fn depth_uav_capture_replay_content_and_query_hardware() {
         );
         assert!(desc.is_depth_stencil());
         assert!(desc.allows_unordered_access());
+    }
+    if let Some(depth_stencil) = depth_stencil {
+        let desc = &capture.resources[&depth_stencil].resource;
+        assert!(
+            desc.supports_depth_uav(),
+            "resource #{} must identify as a depth UAV texture",
+            depth_stencil.raw()
+        );
+        assert!(desc.is_depth_stencil());
+        assert!(desc.allows_unordered_access());
+        assert_eq!(
+            desc.plane_count(),
+            2,
+            "D32S8 depth-stencil resource must expose depth and stencil planes"
+        );
+    } else {
+        eprintln!(
+            "skipping D32S8 depth UAV assertions: the device does not support D32S8 plane UAVs"
+        );
     }
     assert!(
         capture.descriptors.values().any(|descriptor| {
@@ -318,9 +349,54 @@ fn depth_uav_capture_replay_content_and_query_hardware() {
         }),
         "capture lacks the R16_UNORM depth UAV"
     );
+    if let Some(depth_stencil) = depth_stencil
+        && capabilities.d32s8_interleaved
+    {
+        assert!(
+            capture.descriptors.values().any(|descriptor| {
+                matches!(
+                    descriptor,
+                    md::Descriptor::UnorderedAccessView {
+                        resource: Some(id),
+                        desc: Some(desc),
+                        ..
+                    } if *id == depth_stencil
+                        && desc.format == 17
+                        && matches!(
+                            desc.dimension,
+                            md::UavDimension::Texture2D { plane_slice: 0, .. }
+                        )
+                )
+            }),
+            "capture lacks the interleaved R32G32_UINT D32S8 depth UAV"
+        );
+    } else if let Some(depth_stencil) = depth_stencil {
+        for (format, plane) in [(21u32, 0u32), (22u32, 1u32)] {
+            assert!(
+                capture.descriptors.values().any(|descriptor| {
+                    matches!(
+                        descriptor,
+                        md::Descriptor::UnorderedAccessView {
+                            resource: Some(id),
+                            desc: Some(desc),
+                            ..
+                        } if *id == depth_stencil
+                            && desc.format == format
+                            && matches!(
+                                desc.dimension,
+                                md::UavDimension::Texture2D { plane_slice, .. }
+                                    if plane_slice == plane
+                            )
+                    )
+                }),
+                "capture lacks the separate D32S8 plane {plane} UAV format {format}"
+            );
+        }
+    }
 
     let mut depth32_event = None;
     let mut depth16_event = None;
+    let mut depth_stencil_event = None;
     for &frame in &frames {
         let commands: Vec<&md::Command> = capture
             .frames
@@ -348,6 +424,11 @@ fn depth_uav_capture_replay_content_and_query_hardware() {
                     Some(md::Descriptor::UnorderedAccessView {
                         resource: Some(id), ..
                     }) if *id == depth16 => depth16_event = Some(index as u32 + 2),
+                    Some(md::Descriptor::UnorderedAccessView {
+                        resource: Some(id), ..
+                    }) if depth_stencil == Some(*id) => {
+                        depth_stencil_event = Some(index as u32 + 2)
+                    }
                     _ => {}
                 }
             }
@@ -389,9 +470,54 @@ fn depth_uav_capture_replay_content_and_query_hardware() {
             capture.content(frame, depth32, ContentStage::End),
             "frame {frame} depth UAV write must change captured content"
         );
+
+        if let Some(depth_stencil) = depth_stencil {
+            let d32s8_content = capture
+                .content(frame, depth_stencil, ContentStage::End)
+                .expect("captured D32S8 end content");
+            assert_eq!(
+                d32s8_content.len(),
+                8 * 8 * 4 + 8 * 8,
+                "frame {frame} D32S8 content must hold depth and stencil planes"
+            );
+            let depth_values = f32_values(&d32s8_content[..8 * 8 * 4]);
+            let depth_base = depth_values[0];
+            for (index, value) in depth_values.iter().enumerate() {
+                let expected = depth_base + index as f32 / 256.0;
+                assert!(
+                    (value - expected).abs() <= 1.0e-5,
+                    "frame {frame} D32S8 depth texel {index}: {value} != {expected}"
+                );
+            }
+            assert!(
+                (1.0 / 256.0..=1.0 / 256.0 + 0.6 + 1.0e-5).contains(&depth_base),
+                "frame {frame} D32S8 depth base {depth_base} is outside shader range"
+            );
+            let stencil = &d32s8_content[8 * 8 * 4..];
+            assert_eq!(stencil.len(), 8 * 8);
+            let stencil_base = u32::from(stencil[0]);
+            for (index, value) in stencil.iter().enumerate() {
+                let expected = (stencil_base + index as u32 * 3) & 0xff;
+                assert_eq!(
+                    u32::from(*value),
+                    expected,
+                    "frame {frame} D32S8 stencil texel {index}"
+                );
+            }
+            assert_ne!(
+                capture.content(frame, depth_stencil, ContentStage::Start),
+                capture.content(frame, depth_stencil, ContentStage::End),
+                "frame {frame} D32S8 UAV write must change captured content"
+            );
+        }
     }
     let depth32_event = depth32_event.expect("capture holds a depth32 UAV dispatch");
     let depth16_event = depth16_event.expect("capture holds a depth16 UAV dispatch");
+    let depth_stencil_event = if depth_stencil.is_some() {
+        Some(depth_stencil_event.expect("capture holds a D32S8 UAV dispatch"))
+    } else {
+        None
+    };
 
     let summary = run_ok(
         &registry,
@@ -481,6 +607,122 @@ fn depth_uav_capture_replay_content_and_query_hardware() {
         stats.contains("format=VK_FORMAT_D16_UNORM") && stats.contains("nonzero=64"),
         "stats omit the depth16 values:\n{stats}"
     );
+    if let Some(depth_stencil) = depth_stencil {
+        let depth_stencil_arg = depth_stencil.raw().to_string();
+        let depth_stencil_event = depth_stencil_event.expect("capture holds a D32S8 UAV dispatch");
+        let stats = run_ok(
+            &registry,
+            &runtime,
+            &[
+                "stats",
+                &capture_arg,
+                "--frame",
+                &frame_arg,
+                "--resource",
+                &depth_stencil_arg,
+                "--aspect",
+                "depth",
+            ],
+            "D32S8 depth stats",
+        );
+        assert!(
+            stats.contains("aspect=depth") && stats.contains("channel depth"),
+            "stats omit the D32S8 depth channel:\n{stats}"
+        );
+        let stats = run_ok(
+            &registry,
+            &runtime,
+            &[
+                "stats",
+                &capture_arg,
+                "--frame",
+                &frame_arg,
+                "--resource",
+                &depth_stencil_arg,
+                "--aspect",
+                "stencil",
+            ],
+            "D32S8 stencil stats",
+        );
+        assert!(
+            stats.contains("aspect=stencil") && stats.contains("channel stencil"),
+            "stats omit the D32S8 stencil channel:\n{stats}"
+        );
+        let draw = run_ok(
+            &registry,
+            &runtime,
+            &[
+                "draw",
+                &capture_arg,
+                "--frame",
+                &frame_arg,
+                &depth_stencil_event.to_string(),
+            ],
+            "D32S8 UAV draw report",
+        );
+        assert!(
+            draw.contains("binding stage=cs kind=uav"),
+            "draw report omits the D32S8 UAV binding:\n{draw}"
+        );
+        let raw = directory.path().join("d32s8-event.raw");
+        let raw_arg = raw.to_string_lossy().into_owned();
+        run_ok(
+            &registry,
+            &runtime,
+            &[
+                "content",
+                &capture_arg,
+                "--frame",
+                &frame_arg,
+                "--resource",
+                &depth_stencil_arg,
+                "--event",
+                &depth_stencil_event.to_string(),
+                "--out",
+                &raw_arg,
+                "--force",
+            ],
+            "D32S8 event content",
+        );
+        let d32s8_end = capture
+            .content(frames[0], depth_stencil, ContentStage::End)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&raw).expect("D32S8 event content file"),
+            d32s8_end,
+            "D32S8 content after its dispatch must match captured end content"
+        );
+        for (aspect, expected, name) in [
+            ("depth", &d32s8_end[..8 * 8 * 4], "d32s8-depth.raw"),
+            ("stencil", &d32s8_end[8 * 8 * 4..], "d32s8-stencil.raw"),
+        ] {
+            let path = directory.path().join(name);
+            let path_arg = path.to_string_lossy().into_owned();
+            run_ok(
+                &registry,
+                &runtime,
+                &[
+                    "content",
+                    &capture_arg,
+                    "--frame",
+                    &frame_arg,
+                    "--resource",
+                    &depth_stencil_arg,
+                    "--aspect",
+                    aspect,
+                    "--out",
+                    &path_arg,
+                    "--force",
+                ],
+                &format!("D32S8 {aspect} content export"),
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("D32S8 aspect export file"),
+                expected,
+                "D32S8 {aspect} export must contain the captured plane bytes"
+            );
+        }
+    }
     let raw = directory.path().join("depth32-event.raw");
     let raw_arg = raw.to_string_lossy().into_owned();
     run_ok(

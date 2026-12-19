@@ -14033,6 +14033,16 @@ fn compact_records(guard: &mut State) {
     live_ids.extend(guard.meta_commands.keys().copied());
     live_ids.extend(guard.shader_cache_sessions.keys().copied());
     live_ids.extend(guard.dxgi.swapchains.keys().copied());
+    let dropped_databases: BTreeSet<u32> = guard
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            md::Record::StateObjectDatabase { id, .. } if !live_ids.contains(&id.raw()) => {
+                Some(id.raw())
+            }
+            _ => None,
+        })
+        .collect();
     guard.records.retain(|record| match record {
         md::Record::Resource { id, .. }
         | md::Record::RootSignature { id, .. }
@@ -14051,6 +14061,54 @@ fn compact_records(guard: &mut State) {
         | md::Record::Video { id, .. }
         | md::Record::StateObjectDatabase { id, .. }
         | md::Record::ObjectNamed { id, .. } => live_ids.contains(&id.raw()),
+        md::Record::StateObjectDatabaseOperation {
+            database,
+            operation,
+        } => {
+            if dropped_databases.contains(&database.raw()) {
+                return false;
+            }
+            let state_object_live = |state_object: &md::StateObjectDesc| {
+                state_object
+                    .subobjects
+                    .iter()
+                    .all(|subobject| match subobject {
+                        md::StateSubobject::GlobalRootSignature {
+                            root_signature: Some(root),
+                        }
+                        | md::StateSubobject::LocalRootSignature {
+                            root_signature: Some(root),
+                        } => live_ids.contains(&root.raw()),
+                        md::StateSubobject::ExistingCollection {
+                            collection: Some(collection),
+                            ..
+                        } => live_ids.contains(&collection.raw()),
+                        md::StateSubobject::Psdb {
+                            session: Some(session),
+                            ..
+                        } => live_ids.contains(&session.raw()),
+                        _ => true,
+                    })
+            };
+            match operation {
+                md::StateObjectDatabaseOperation::StoreStateObjectDesc { state_object, .. } => {
+                    state_object_live(state_object)
+                }
+                md::StateObjectDatabaseOperation::StoreStateObjectDesc1 {
+                    state_object,
+                    created_object,
+                    grow_from_object,
+                    ..
+                } => {
+                    state_object_live(state_object)
+                        && created_object
+                            .iter()
+                            .chain(grow_from_object.iter())
+                            .all(|object| live_ids.contains(&object.raw()))
+                }
+                _ => true,
+            }
+        }
         md::Record::BufferAddress { resource, .. } | md::Record::ResourceStack { resource, .. } => {
             live_ids.contains(&resource.raw())
         }

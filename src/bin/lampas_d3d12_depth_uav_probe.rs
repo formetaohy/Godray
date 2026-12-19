@@ -37,6 +37,11 @@ const DXGI_FORMAT_R32_FLOAT: DXGI_FORMAT = DXGI_FORMAT(41);
 const DXGI_FORMAT_R16_TYPELESS: DXGI_FORMAT = DXGI_FORMAT(53);
 const DXGI_FORMAT_D16_UNORM: DXGI_FORMAT = DXGI_FORMAT(55);
 const DXGI_FORMAT_R16_UNORM: DXGI_FORMAT = DXGI_FORMAT(56);
+const DXGI_FORMAT_R32G8X24_TYPELESS: DXGI_FORMAT = DXGI_FORMAT(19);
+const DXGI_FORMAT_D32_FLOAT_S8X24_UINT: DXGI_FORMAT = DXGI_FORMAT(20);
+const DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: DXGI_FORMAT = DXGI_FORMAT(21);
+const DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: DXGI_FORMAT = DXGI_FORMAT(22);
+const DXGI_FORMAT_R32G32_UINT: DXGI_FORMAT = DXGI_FORMAT(17);
 
 #[link(name = "d3d12")]
 unsafe extern "system" {
@@ -265,7 +270,7 @@ struct DepthUavFeatureData {
     d32s8_interleaved: i32,
 }
 
-fn depth_uav_support(device: &ID3D12Device) -> Result<(), String> {
+fn depth_uav_support(device: &ID3D12Device) -> Result<DepthUavFeatureData, String> {
     let mut data = DepthUavFeatureData::default();
     let result = unsafe {
         device.CheckFeatureSupport(
@@ -282,7 +287,7 @@ fn depth_uav_support(device: &ID3D12Device) -> Result<(), String> {
             "depth uav unsupported: device reports UAVOfDepthStencilSupported false".to_owned(),
         );
     }
-    Ok(())
+    Ok(data)
 }
 
 fn depth_texture(
@@ -324,6 +329,31 @@ fn depth_texture(
     let resource = resource.ok_or_else(|| format!("{name} texture missing"))?;
     set_name(&resource, name);
     Ok(resource)
+}
+
+fn format_supports_uav(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    };
+    let required = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+    result.is_ok() && support.Support2.0 & required == required
+}
+
+fn d32s8_supports_uav(device: &ID3D12Device, interleaved: bool) -> bool {
+    if interleaved {
+        format_supports_uav(device, DXGI_FORMAT_R32G32_UINT)
+    } else {
+        format_supports_uav(device, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+            && format_supports_uav(device, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+    }
 }
 
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
@@ -432,6 +462,20 @@ fn barrier(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
+    subresource_barrier(
+        resource,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        before,
+        after,
+    )
+}
+
+fn subresource_barrier(
+    resource: &ID3D12Resource,
+    subresource: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -440,7 +484,7 @@ fn barrier(
                 pResource: ManuallyDrop::new(Some(resource.clone())),
                 StateBefore: before,
                 StateAfter: after,
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
             }),
         },
     }
@@ -489,7 +533,9 @@ fn run() -> Result<(), String> {
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;
     let device = create_runtime_device()?;
-    depth_uav_support(&device)?;
+    let feature = depth_uav_support(&device)?;
+    let interleaved = feature.d32s8_interleaved != 0;
+    let d32s8_supported = d32s8_supports_uav(&device, interleaved);
 
     let queue: ID3D12CommandQueue =
         unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }
@@ -545,14 +591,40 @@ fn run() -> Result<(), String> {
     let shader = load_shader("depth_uav_float.dxil")?;
     let root = create_root_signature(&device)?;
     let pipeline = create_pipeline(&device, &root, &shader, "depth-float")?;
+    let stencil_pipeline = if d32s8_supported && !interleaved {
+        let shader = load_shader("depth_uav_stencil.dxil")?;
+        Some(create_pipeline(&device, &root, &shader, "depth-stencil")?)
+    } else {
+        None
+    };
+    let interleaved_pipeline = if d32s8_supported && interleaved {
+        let shader = load_shader("depth_uav_uint2.dxil")?;
+        Some(create_pipeline(
+            &device,
+            &root,
+            &shader,
+            "depth-interleaved",
+        )?)
+    } else {
+        None
+    };
 
     let depth32 = depth_texture(&device, DXGI_FORMAT_R32_TYPELESS, "depth-uav-float")?;
     let depth16 = depth_texture(&device, DXGI_FORMAT_R16_TYPELESS, "depth-uav-16")?;
+    let depth_stencil = if d32s8_supported {
+        Some(depth_texture(
+            &device,
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            "depth-uav-d32s8",
+        )?)
+    } else {
+        None
+    };
 
     let dsv_heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-            NumDescriptors: 2,
+            NumDescriptors: if depth_stencil.is_some() { 3 } else { 2 },
             ..Default::default()
         })
     }
@@ -560,13 +632,14 @@ fn run() -> Result<(), String> {
     let dsv_size =
         unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) };
     let dsv_base = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
-    for (index, (resource, format)) in [
+    let mut dsv_resources: Vec<(&ID3D12Resource, DXGI_FORMAT)> = vec![
         (&depth32, DXGI_FORMAT_D32_FLOAT),
         (&depth16, DXGI_FORMAT_D16_UNORM),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    if let Some(depth_stencil) = depth_stencil.as_ref() {
+        dsv_resources.push((depth_stencil, DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
+    }
+    for (index, (resource, format)) in dsv_resources.into_iter().enumerate() {
         let desc = dsv_desc(format);
         unsafe {
             device.CreateDepthStencilView(
@@ -577,10 +650,22 @@ fn run() -> Result<(), String> {
         };
     }
 
+    let mut uav_descriptors: Vec<(&ID3D12Resource, DXGI_FORMAT, u32)> = vec![
+        (&depth32, DXGI_FORMAT_R32_FLOAT, 0),
+        (&depth16, DXGI_FORMAT_R16_UNORM, 0),
+    ];
+    if let Some(depth_stencil) = depth_stencil.as_ref() {
+        if interleaved {
+            uav_descriptors.push((depth_stencil, DXGI_FORMAT_R32G32_UINT, 0));
+        } else {
+            uav_descriptors.push((depth_stencil, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0));
+            uav_descriptors.push((depth_stencil, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1));
+        }
+    }
     let uav_heap: ID3D12DescriptorHeap = unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 2,
+            NumDescriptors: uav_descriptors.len() as u32,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })
@@ -590,21 +675,17 @@ fn run() -> Result<(), String> {
         unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     let uav_cpu = unsafe { uav_heap.GetCPUDescriptorHandleForHeapStart() };
     let uav_gpu = unsafe { uav_heap.GetGPUDescriptorHandleForHeapStart() };
-    for (index, resource, format) in [
-        (0u32, &depth32, DXGI_FORMAT_R32_FLOAT),
-        (1u32, &depth16, DXGI_FORMAT_R16_UNORM),
-    ] {
-        let desc = uav_desc(format, 0);
+    for (index, (resource, format, plane)) in uav_descriptors.into_iter().enumerate() {
+        let desc = uav_desc(format, plane);
         unsafe {
             device.CreateUnorderedAccessView(
                 resource,
                 None,
                 Some(&desc),
-                add_cpu(uav_cpu, index, uav_size),
+                add_cpu(uav_cpu, index as u32, uav_size),
             )
         };
     }
-
     let allocators: Vec<ID3D12CommandAllocator> = (0..FRAMES)
         .map(|_| {
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
@@ -682,6 +763,72 @@ fn run() -> Result<(), String> {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_DEPTH_WRITE,
                     )]);
+                }
+                if let Some(depth_stencil) = depth_stencil.as_ref() {
+                    list.ClearDepthStencilView(
+                        add_cpu(dsv_base, 2, dsv_size),
+                        D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                        0.25,
+                        0,
+                        None,
+                    );
+                    list.ResourceBarrier(&[
+                        subresource_barrier(
+                            depth_stencil,
+                            0,
+                            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                        subresource_barrier(
+                            depth_stencil,
+                            1,
+                            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                    ]);
+                    if let Some(interleaved_pipeline) = interleaved_pipeline.as_ref() {
+                        dispatch(
+                            &list,
+                            interleaved_pipeline,
+                            uav_gpu,
+                            uav_size,
+                            2,
+                            [WIDTH, HEIGHT, 0, frames],
+                        );
+                    } else {
+                        dispatch(
+                            &list,
+                            &pipeline,
+                            uav_gpu,
+                            uav_size,
+                            2,
+                            [WIDTH, HEIGHT, 0, frames],
+                        );
+                        dispatch(
+                            &list,
+                            stencil_pipeline
+                                .as_ref()
+                                .expect("separate D32S8 stencil pipeline exists"),
+                            uav_gpu,
+                            uav_size,
+                            3,
+                            [WIDTH, HEIGHT, 0, frames],
+                        );
+                    }
+                    list.ResourceBarrier(&[
+                        subresource_barrier(
+                            depth_stencil,
+                            0,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        ),
+                        subresource_barrier(
+                            depth_stencil,
+                            1,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        ),
+                    ]);
                 }
                 list.Close()
                     .map_err(|error| format!("list close: {error}"))?;

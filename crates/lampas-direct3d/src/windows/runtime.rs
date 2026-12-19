@@ -1,12 +1,64 @@
 use std::collections::BTreeSet;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use lampas_model::direct3d::RuntimeInfo;
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
-use windows::core::{s, w};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
+};
+use windows::core::{GUID, HRESULT, PCWSTR, s, w};
 
 pub const RUNTIME_ENV: &str = "LAMPAS_D3D12_RUNTIME";
+
+type GetInterfaceFunction =
+    unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+
+struct SelectedCore {
+    directory: String,
+    get_interface: GetInterfaceFunction,
+}
+
+static SELECTED_CORE: Mutex<Option<SelectedCore>> = Mutex::new(None);
+
+pub fn activate(selected: &SelectedRuntime) -> Result<(), String> {
+    let mut guard = SELECTED_CORE
+        .lock()
+        .map_err(|_| "selected Direct3D 12 runtime lock is poisoned".to_owned())?;
+    if guard
+        .as_ref()
+        .is_some_and(|core| core.directory.eq_ignore_ascii_case(&selected.directory))
+    {
+        return Ok(());
+    }
+    let path = PathBuf::from(&selected.directory).join("D3D12Core.dll");
+    let wide = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+        .map_err(|error| format!("loading Direct3D 12 runtime {}: {error}", path.display()))?;
+    let function = unsafe { GetProcAddress(module, s!("D3D12GetInterface")) }.ok_or_else(|| {
+        format!(
+            "Direct3D 12 runtime {} does not export D3D12GetInterface",
+            path.display()
+        )
+    })?;
+    let get_interface: GetInterfaceFunction = unsafe { std::mem::transmute(function) };
+    *guard = Some(SelectedCore {
+        directory: selected.directory.clone(),
+        get_interface,
+    });
+    Ok(())
+}
+
+pub(crate) fn selected_get_interface() -> Option<GetInterfaceFunction> {
+    SELECTED_CORE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|core| core.get_interface))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedRuntime {

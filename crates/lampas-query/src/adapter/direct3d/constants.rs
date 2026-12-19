@@ -1197,7 +1197,7 @@ fn state_object_constants_report(
     let graph = state_graph(capture, state_object, search)?;
     let exports: Vec<_> = graph.exports.values().cloned().collect();
     let is_raytracing =
-        object.desc.object_type == 1 || matches!(command, md::Command::DispatchRays { .. });
+        object.desc.object_type == 3 || matches!(command, md::Command::DispatchRays { .. });
     if !is_raytracing {
         let Some(md::SetProgram::GenericPipeline { program_identifier }) = &state.program else {
             return Err(Error::UnsupportedQuery(format!(

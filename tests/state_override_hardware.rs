@@ -498,6 +498,18 @@ fn direct3d_state_object_override_pixels_hardware() {
         &["validate", &capture_arg],
         "capture validation",
     );
+    let pipelines = run_ok(
+        &registry,
+        Some(&runtime),
+        &["pipelines", &capture_arg],
+        "Direct3D 12 pipeline listing",
+    );
+    assert!(
+        pipelines.lines().any(|line| line.contains(" state-object ")
+            && line.contains("programs=1")
+            && line.contains("libraries=2")),
+        "pipeline listing omits the captured generic program state objects:\n{pipelines}"
+    );
     verify_state_pixels(&capture, directory.path(), true, |arguments| {
         run_ok(&registry, Some(&runtime), arguments, "Direct3D 12 replay")
     });

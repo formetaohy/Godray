@@ -12,12 +12,28 @@ use crate::windows::agility;
 use crate::windows::translate::{pipeline, state_object};
 
 pub(super) struct ReplayDatabase {
-    _handle: agility::StateObjectDatabase,
+    handle: Option<agility::StateObjectDatabase>,
     path: PathBuf,
+}
+
+impl ReplayDatabase {
+    fn new(handle: agility::StateObjectDatabase, path: PathBuf) -> Self {
+        Self {
+            handle: Some(handle),
+            path,
+        }
+    }
+
+    fn handle(&self) -> &agility::StateObjectDatabase {
+        self.handle
+            .as_ref()
+            .expect("replay state object database handle is live")
+    }
 }
 
 impl Drop for ReplayDatabase {
     fn drop(&mut self) {
+        drop(self.handle.take());
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -290,16 +306,11 @@ pub(super) fn create(state: &mut ReplayState, capture: &Capture) -> Result<(), E
                 .create_database(&path_text, database.desc.flags)
                 .map_err(Error::Windows)?
         };
+        let stored = ReplayDatabase::new(handle, path);
         for operation in &database.operations {
-            apply_operation(&handle, state, operation)?;
+            apply_operation(stored.handle(), state, operation)?;
         }
-        databases.insert(
-            id,
-            ReplayDatabase {
-                _handle: handle,
-                path,
-            },
-        );
+        databases.insert(id, stored);
     }
     state.state_object_databases = databases;
     Ok(())
