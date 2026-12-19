@@ -634,6 +634,37 @@ fn usage_view(
     })
 }
 
+fn flow_view(
+    capture: &Path,
+    frame: Option<u32>,
+    event: Option<u32>,
+    resource: Option<u32>,
+    depth: u32,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::Flow, Error> {
+    let (_, _, query) = query_frame(capture, frame, session)?;
+    let outcome = match (event, resource) {
+        (Some(event), None) => lampas_query::flow(&query, event, depth),
+        (None, Some(resource)) => {
+            lampas_query::flow_resource(&query, lampas_core::ObjectId::from_raw(resource), depth)
+        }
+        _ => unreachable!("flow requires exactly one of event or resource"),
+    };
+    outcome.map_err(|error| match error {
+        lampas_query::FlowError::MissingEvent(event) => Error::MissingEvent {
+            path: capture.to_path_buf(),
+            event,
+        },
+        lampas_query::FlowError::MissingResource(resource) => Error::MissingResource {
+            path: capture.to_path_buf(),
+            resource: resource.raw(),
+        },
+        lampas_query::FlowError::NoWriter(resource) => Error::FlowNoWriter {
+            resource: resource.raw(),
+        },
+    })
+}
+
 fn timing_view(
     capture: &Path,
     frame: Option<u32>,
@@ -827,6 +858,21 @@ pub(crate) fn dispatch(
         } if *emit_json => {
             let view = usage_view(capture, frame, *resource, session)?;
             Ok(Some(json(&view)?))
+        }
+        Command::Flow {
+            capture,
+            event,
+            resource,
+            depth,
+            json: emit_json,
+            ..
+        } => {
+            let view = flow_view(capture, frame, *event, *resource, *depth, session)?;
+            if *emit_json {
+                Ok(Some(json(&view)?))
+            } else {
+                Ok(Some(lampas_query::adapter::query_report::flow_text(&view)))
+            }
         }
         Command::Draw {
             capture,

@@ -440,3 +440,130 @@ fn direct3d11_fault_output_includes_debug_messages_and_context() {
     );
     assert!(parsed["contexts"][0]["depth"].is_null());
 }
+
+fn write_flow_capture(path: &Path) {
+    let buffer = || md::ResourceDesc {
+        kind: md::ResourceKind::Buffer(md::BufferDesc {
+            byte_width: 64,
+            usage: 0,
+            bind_flags: 0,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            structure_byte_stride: 0,
+        }),
+        initial: None,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: buffer(),
+        },
+        md::Record::Resource {
+            id: id(2),
+            resource: buffer(),
+        },
+        md::Record::View {
+            id: id(10),
+            view: md::View {
+                resource: id(1),
+                kind: md::ViewKind::RenderTarget,
+                desc: md::ViewDesc::default(),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::ClearRenderTargetView {
+                    view: id(10),
+                    color: [0.0; 4],
+                },
+                md::Command::CopyResource {
+                    destination: id(2),
+                    source: id(1),
+                },
+                md::Command::CopyResource {
+                    destination: id(1),
+                    source: id(2),
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d11_flow_traces_producers_and_consumers() {
+    let directory = TempDir::new("flow");
+    let capture = directory.path().join("capture.lcap");
+    write_flow_capture(&capture);
+    let path = quoted(&capture);
+
+    let text = run_command(format!("flow {path} 3"));
+    assert_eq!(text.code, 0, "{}", text.text);
+    assert!(
+        text.text.contains("flow frame=1 event=3 kind=copy"),
+        "{}",
+        text.text
+    );
+    assert!(text.text.contains("upstream 2"), "{}", text.text);
+    assert!(
+        text.text
+            .contains("edge from=2 to=3 depth=1 resource=2 kind=buffer name=- access=read"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("edge from=1 to=2 depth=2 resource=1 kind=buffer name=- access=read"),
+        "{}",
+        text.text
+    );
+    assert!(text.text.contains("downstream 0"), "{}", text.text);
+
+    let json = run_command(format!("flow {path} 2 --depth 1 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["event"], 2);
+    assert_eq!(parsed["kind"], "copy");
+    assert_eq!(parsed["upstream"][0]["from"], 1);
+    assert_eq!(parsed["upstream"][0]["to"], 2);
+    assert_eq!(parsed["upstream"][0]["depth"], 1);
+    assert_eq!(parsed["upstream"][0]["resource"], 1);
+    assert_eq!(parsed["upstream"][0]["access"], "read");
+    assert_eq!(parsed["downstream"][0]["from"], 2);
+    assert_eq!(parsed["downstream"][0]["to"], 3);
+    assert_eq!(parsed["downstream"][0]["resource"], 2);
+
+    let limited = run_command(format!("flow {path} 3 --depth 1 --json"));
+    let parsed: serde_json::Value = serde_json::from_str(&limited.text).unwrap();
+    assert_eq!(parsed["upstream"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["upstream"][0]["from"], 2);
+
+    let missing = run_command(format!("flow {path} 99"));
+    assert_eq!(missing.code, 1);
+    assert!(missing.text.contains("has no event 99"), "{}", missing.text);
+
+    let by_resource = run_command(format!("flow {path} --resource 2 --json"));
+    assert_eq!(by_resource.code, 0, "{}", by_resource.text);
+    let parsed: serde_json::Value = serde_json::from_str(&by_resource.text).unwrap();
+    assert_eq!(parsed["event"], 2);
+    assert_eq!(parsed["upstream"][0]["from"], 1);
+    assert_eq!(parsed["downstream"][0]["to"], 3);
+
+    let unknown = run_command(format!("flow {path} --resource 99"));
+    assert_eq!(unknown.code, 1);
+    assert!(
+        unknown.text.contains("has no resource 99"),
+        "{}",
+        unknown.text
+    );
+}

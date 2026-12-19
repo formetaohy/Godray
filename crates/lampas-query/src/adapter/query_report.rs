@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use crate::geometry;
 use crate::{
-    DrawReport, History, PipelineInfo, Statistics, StatisticsData, SubmissionInfo, TimingInfo,
-    Usage,
+    DrawReport, Flow, FlowEdge, History, PipelineInfo, Statistics, StatisticsData, SubmissionInfo,
+    TimingInfo, Usage,
 };
 use lampas_image::ImageAspect;
 use lampas_model::profile::GpuProfile;
@@ -71,6 +71,44 @@ pub fn gpu_profile_text(profile: &GpuProfile) -> String {
                 .unwrap_or_else(|| "-".to_owned()),
             quote(&span.label)
         );
+    }
+    out
+}
+
+fn flow_edge_text(out: &mut String, edge: &FlowEdge) {
+    let name = if edge.name.is_empty() {
+        "-".to_owned()
+    } else {
+        quote(&edge.name)
+    };
+    let _ = writeln!(
+        out,
+        "edge from={} to={} depth={} resource={} kind={} name={} access={}",
+        edge.from,
+        edge.to,
+        edge.depth,
+        edge.resource.raw(),
+        edge.kind,
+        name,
+        edge.access.name()
+    );
+}
+
+pub fn flow_text(flow: &Flow) -> String {
+    let mut out = format!(
+        "flow frame={} event={} kind={} command={}\n",
+        flow.frame,
+        flow.event,
+        flow.kind,
+        quote(&flow.command)
+    );
+    let _ = writeln!(out, "upstream {}", flow.upstream.len());
+    for edge in &flow.upstream {
+        flow_edge_text(&mut out, edge);
+    }
+    let _ = writeln!(out, "downstream {}", flow.downstream.len());
+    for edge in &flow.downstream {
+        flow_edge_text(&mut out, edge);
     }
     out
 }

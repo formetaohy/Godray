@@ -1,6 +1,7 @@
 pub mod acceleration;
 pub mod adapter;
 pub mod constants;
+pub mod flow;
 pub mod frame;
 pub mod geometry;
 pub mod history;
@@ -11,6 +12,7 @@ pub mod timing;
 pub mod view;
 
 pub use adapter::{AspectChoice, Selection};
+pub use flow::{Flow, FlowEdge, FlowError, flow, flow_resource};
 pub use frame::{
     Access, AttachmentReport, BindingAccess, BindingReport, BlendStateReport, BlendTargetReport,
     DepthStencilStateReport, DrawParameters, DrawReport, Event, EventKind, Frame, IndexStream,

@@ -149,6 +149,8 @@ pub enum Error {
     NoFrames { path: PathBuf },
     #[error("event {event} has no target; pass --image")]
     MissingEventTarget { event: u32 },
+    #[error("resource {resource} has no writer in the frame")]
+    FlowNoWriter { resource: u32 },
     #[error("{path} has no resource {resource}")]
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replay raised {count} Vulkan validation error(s)")]
@@ -680,6 +682,33 @@ enum Command {
         capture: PathBuf,
         #[arg(help = "Resource id from the resources listing")]
         resource: u32,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "Trace resource dependencies into and out of one event")]
+    Flow {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            help = "Event id from the events listing",
+            required_unless_present = "resource",
+            conflicts_with = "resource"
+        )]
+        event: Option<u32>,
+        #[arg(
+            long,
+            help = "Resource id to trace from its last writer",
+            required_unless_present = "event",
+            conflicts_with = "event"
+        )]
+        resource: Option<u32>,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Maximum dependency hops to follow in each direction"
+        )]
+        depth: u32,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -1381,6 +1410,7 @@ impl Command {
             | Self::Stack { frame, .. }
             | Self::Resources { frame, .. }
             | Self::Usage { frame, .. }
+            | Self::Flow { frame, .. }
             | Self::Content { frame, .. }
             | Self::Stats { frame, .. }
             | Self::Replay { frame, .. }
@@ -2034,6 +2064,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         }
         Command::Draw { .. }
         | Command::Usage { .. }
+        | Command::Flow { .. }
         | Command::Fault { .. }
         | Command::Stack { .. }
         | Command::Messages { .. }
