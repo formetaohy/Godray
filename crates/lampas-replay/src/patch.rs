@@ -1372,7 +1372,11 @@ fn declare_positions(
 
 fn acceleration_structure_kind(capture: &Capture, structure: ObjectId) -> Option<u32> {
     match capture.objects.get(structure).map(|entry| &entry.object) {
-        Some(Object::AccelerationStructure(structure)) => Some(structure.kind),
+        Some(Object::AccelerationStructure(structure)) => Some(match structure.kind {
+            0 => ACCELERATION_STRUCTURE_TOP_LEVEL,
+            1 => ACCELERATION_STRUCTURE_BOTTOM_LEVEL,
+            _ => ACCELERATION_STRUCTURE_GENERIC,
+        }),
         _ => None,
     }
 }

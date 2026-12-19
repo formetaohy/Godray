@@ -183,6 +183,29 @@ pub struct AccelerationStructureCreateInfo2 {
 }
 
 #[repr(C)]
+pub struct AccelerationStructureGeometryMicromapDataKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub usage_counts_count: u32,
+    pub p_usage_counts: *const vk::MicromapUsageEXT,
+    pub pp_usage_counts: *const *const vk::MicromapUsageEXT,
+    pub data: vk::DeviceAddress,
+    pub triangle_array: vk::DeviceAddress,
+    pub triangle_array_stride: vk::DeviceSize,
+}
+
+#[repr(C)]
+pub struct AccelerationStructureTrianglesOpacityMicromapKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub index_type: i32,
+    pub index_buffer: vk::DeviceAddress,
+    pub index_stride: vk::DeviceSize,
+    pub base_triangle: u32,
+    pub micromap: vk::AccelerationStructureKHR,
+}
+
+#[repr(C)]
 pub struct BindTransformFeedbackBuffer2Info {
     pub s_type: i32,
     pub p_next: *const c_void,

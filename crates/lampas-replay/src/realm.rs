@@ -1086,6 +1086,7 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         cmd_bind_pipeline_shader_group_nv: None,
         build_micromaps: None,
         get_micromap_build_sizes: None,
+        create_acceleration_structure2: None,
         create_optical_flow_session: None,
         destroy_optical_flow_session: None,
         bind_optical_flow_session_image: None,
@@ -1454,6 +1455,9 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     optional.get_micromap_build_sizes =
         command_pointer(instance, handle, c"vkGetMicromapBuildSizesEXT")
             .or_else(|| command_pointer(instance, handle, c"vkGetMicromapBuildSizesKHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) });
+    optional.create_acceleration_structure2 =
+        command_pointer(instance, handle, c"vkCreateAccelerationStructure2KHR")
             .map(|pointer| unsafe { std::mem::transmute(pointer) });
     extended!(create_optical_flow_session, c"vkCreateOpticalFlowSessionNV");
     extended!(

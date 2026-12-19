@@ -4272,10 +4272,12 @@ impl<'a> Walker<'a> {
                         } = geometry
                             && !micromap.micromap.is_none()
                         {
-                            edges.push(
-                                ResourceEdge::read(micromap.micromap)
-                                    .detailed(crate::access::AS_BUILD_MICROMAP_READ_DETAIL),
-                            );
+                            let detail = if micromap.khr {
+                                crate::access::AS_BUILD_READ_DETAIL
+                            } else {
+                                crate::access::AS_BUILD_MICROMAP_READ_DETAIL
+                            };
+                            edges.push(ResourceEdge::read(micromap.micromap).detailed(detail));
                         }
                     }
                     if let Some((indirect, _)) = build.ranges.indirect()
@@ -8122,6 +8124,15 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<BufferSlice> {
         BuildGeometry::Instances { instances, .. } => (!instances.buffer.is_none())
             .then_some(*instances)
             .into_iter()
+            .collect(),
+        BuildGeometry::Micromap {
+            data,
+            triangle_array,
+            ..
+        } => [data, triangle_array]
+            .into_iter()
+            .filter(|slice| !slice.buffer.is_none())
+            .copied()
             .collect(),
     }
 }

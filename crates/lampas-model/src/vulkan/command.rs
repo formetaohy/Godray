@@ -396,6 +396,7 @@ pub struct MicromapGeometry {
     pub index_stride: u64,
     pub base_triangle: u32,
     pub usage_counts: Vec<MicromapUsageCount>,
+    pub khr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +434,13 @@ pub enum BuildGeometry {
         flags: u32,
         instances: BufferSlice,
         array_of_pointers: bool,
+    },
+    Micromap {
+        flags: u32,
+        usage_counts: Vec<MicromapUsageCount>,
+        data: BufferSlice,
+        triangle_array: BufferSlice,
+        triangle_stride: u64,
     },
 }
 
@@ -2018,6 +2026,7 @@ fn put_micromap_geometry(writer: &mut Writer, geometry: &MicromapGeometry) -> Re
     put_optional_slice(writer, &geometry.index_buffer);
     writer.u64(geometry.index_stride);
     writer.u32(geometry.base_triangle);
+    writer.bool(geometry.khr);
     put_micromap_usage_counts(writer, &geometry.usage_counts)
 }
 
@@ -2028,6 +2037,7 @@ fn get_micromap_geometry(reader: &mut Reader<'_>) -> Result<MicromapGeometry> {
         index_buffer: get_optional_slice(reader)?,
         index_stride: reader.u64()?,
         base_triangle: reader.u32()?,
+        khr: reader.bool()?,
         usage_counts: get_micromap_usage_counts(reader)?,
     })
 }
@@ -2109,6 +2119,20 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) -> Result<()>
             put_buffer_slice(writer, instances);
             writer.bool(*array_of_pointers);
         }
+        BuildGeometry::Micromap {
+            flags,
+            usage_counts,
+            data,
+            triangle_array,
+            triangle_stride,
+        } => {
+            writer.u8(3);
+            writer.u32(*flags);
+            put_micromap_usage_counts(writer, usage_counts)?;
+            put_buffer_slice(writer, data);
+            put_buffer_slice(writer, triangle_array);
+            writer.u64(*triangle_stride);
+        }
     }
     Ok(())
 }
@@ -2138,6 +2162,13 @@ pub(crate) fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
             flags: reader.u32()?,
             instances: get_buffer_slice(reader)?,
             array_of_pointers: reader.bool()?,
+        },
+        3 => BuildGeometry::Micromap {
+            flags: reader.u32()?,
+            usage_counts: get_micromap_usage_counts(reader)?,
+            data: get_buffer_slice(reader)?,
+            triangle_array: get_buffer_slice(reader)?,
+            triangle_stride: reader.u64()?,
         },
         value => {
             return Err(Error::UnknownTag {
@@ -2431,6 +2462,9 @@ impl AccelerationStructureBuild {
                     micromap: Some(micromap),
                     ..
                 } => total.saturating_add(heap_vec(&micromap.usage_counts)),
+                BuildGeometry::Micromap { usage_counts, .. } => {
+                    total.saturating_add(heap_vec(usage_counts))
+                }
                 _ => total,
             },
         )

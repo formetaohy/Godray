@@ -8147,17 +8147,7 @@ impl Replayer {
                 build.flags,
             ))
             .geometries(&geometries);
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe {
-            self.realm()
-                .acceleration
-                .get_acceleration_structure_build_sizes(
-                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                    &info,
-                    &counts,
-                    &mut sizes,
-                )
-        };
+        let sizes = acceleration_structure_sizes(self.realm(), kind, &info, &counts);
         let temporary = self.scene.temporary_acceleration_structure(
             self.federation.realm(self.recording_realm),
             self.recording_realm,
@@ -11677,6 +11667,42 @@ fn latest_query_results(
     latest
 }
 
+pub(crate) fn acceleration_structure_sizes(
+    context: &Context,
+    kind: vk::AccelerationStructureTypeKHR,
+    info: &vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
+    counts: &[u32],
+) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
+    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    if kind.as_raw()
+        == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+            as i32
+    {
+        unsafe {
+            (context
+                .acceleration
+                .fp()
+                .get_acceleration_structure_build_sizes_khr)(
+                context.device.handle(),
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                info,
+                std::ptr::null(),
+                &mut sizes,
+            )
+        };
+    } else {
+        unsafe {
+            context.acceleration.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                info,
+                counts,
+                &mut sizes,
+            )
+        };
+    }
+    sizes
+}
+
 pub(crate) fn trace(message: &str) {
     static TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -11809,35 +11835,52 @@ fn record_acceleration_build(
     if source != vk::AccelerationStructureKHR::null() {
         info = info.src_acceleration_structure(source);
     }
-    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-    unsafe {
-        context.acceleration.get_acceleration_structure_build_sizes(
-            vk::AccelerationStructureBuildTypeKHR::DEVICE,
-            &info,
-            &counts,
-            &mut sizes,
-        )
-    };
+    let sizes = acceleration_structure_sizes(context, kind, &info, &counts);
     let address = scene.scratch_allocate(realm, sizes.build_scratch_size)?;
     info = info.scratch_data(vk::DeviceOrHostAddressKHR {
         device_address: address,
     });
     match &build.ranges {
         BuildRanges::Direct(ranges) => {
-            let ranges = ranges.iter().map(range_info).collect::<Vec<_>>();
-            let ranges = [ranges.as_slice()];
-            unsafe {
-                context.acceleration.cmd_build_acceleration_structures(
-                    buffer,
-                    std::slice::from_ref(&info),
-                    &ranges,
-                )
-            };
+            if kind.as_raw()
+                == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+                    as i32
+            {
+                let ranges: [*const vk::AccelerationStructureBuildRangeInfoKHR; 1] =
+                    [std::ptr::null()];
+                unsafe {
+                    (context.acceleration.fp().cmd_build_acceleration_structures_khr)(
+                        buffer,
+                        1,
+                        std::ptr::from_ref(&info),
+                        ranges.as_ptr(),
+                    );
+                }
+            } else {
+                let ranges = ranges.iter().map(range_info).collect::<Vec<_>>();
+                let ranges = [ranges.as_slice()];
+                unsafe {
+                    context.acceleration.cmd_build_acceleration_structures(
+                        buffer,
+                        std::slice::from_ref(&info),
+                        &ranges,
+                    )
+                };
+            }
         }
         BuildRanges::Indirect {
             indirect,
             max_primitive_counts,
         } => {
+            if kind.as_raw()
+                == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+                    as i32
+            {
+                return Err(Error::UnsupportedCapture(format!(
+                    "opacity micromap acceleration structure #{} cannot be built indirectly",
+                    build.destination
+                )));
+            }
             if indirect.geometry_count as usize != build.geometries.len()
                 || max_primitive_counts.len() != build.geometries.len()
             {
@@ -11985,15 +12028,8 @@ pub(crate) fn build_scratch_size(
             build.mode as i32,
         ))
         .geometries(&geometries);
-    let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-    unsafe {
-        context.acceleration.get_acceleration_structure_build_sizes(
-            vk::AccelerationStructureBuildTypeKHR::DEVICE,
-            &info,
-            &counts,
-            &mut sizes,
-        )
-    };
+    let kind = vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32);
+    let sizes = acceleration_structure_sizes(context, kind, &info, &counts);
     Ok(crate::object::scratch_align(
         sizes.build_scratch_size.max(1),
     ))

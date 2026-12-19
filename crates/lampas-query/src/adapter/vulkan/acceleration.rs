@@ -20,6 +20,7 @@ use crate::adapter::acceleration::Selection;
 const ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL: u32 = 0;
 const ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 1;
 const ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX: u32 = 1_000_648_000;
+const ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR: u32 = 1_000_623_000;
 const INDEX_TYPE_UINT16: u32 = 0;
 const INDEX_TYPE_UINT32: u32 = 1;
 const INDEX_TYPE_NONE: u32 = 1_000_165_000;
@@ -155,6 +156,9 @@ fn structure_kind(capture: &Capture, build: &AccelerationStructureBuild) -> Stru
             ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL => return StructureKind::TopLevel,
             ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX => return StructureKind::MidLevel,
             ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL => return StructureKind::BottomLevel,
+            ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR => {
+                return StructureKind::OpacityMicromap;
+            }
             _ => {}
         }
     }
@@ -516,7 +520,13 @@ mod tests {
     #[test]
     fn classifies_captured_acceleration_structure_kinds() {
         let mut capture = FrameCapture::blank(GraphicsApi::Vulkan);
-        for (raw, kind) in [(1u32, 0u32), (2, 1), (3, 1_000_648_000), (4, 2)] {
+        for (raw, kind) in [
+            (1u32, 0u32),
+            (2, 1),
+            (3, 1_000_648_000),
+            (4, 2),
+            (5, 1_000_623_000),
+        ] {
             capture.objects.insert(
                 ObjectId::from_raw(raw),
                 None,
@@ -553,6 +563,10 @@ mod tests {
         assert_eq!(
             structure_kind(&capture, &build(4)),
             StructureKind::BottomLevel
+        );
+        assert_eq!(
+            structure_kind(&capture, &build(5)),
+            StructureKind::OpacityMicromap
         );
     }
 
@@ -662,6 +676,7 @@ mod tests {
                                 index_stride: 4,
                                 base_triangle: 2,
                                 usage_counts: Vec::new(),
+                                khr: false,
                             }),
                         }],
                         ranges: BuildRanges::Direct(vec![BuildRange {
@@ -731,6 +746,181 @@ mod tests {
         );
         assert!(
             report.contains("geometry 0 omm-triangles flags 1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("geometry 0 omm indices 2@0 index-format U32_UINT base 2 array 3@0"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn vulkan_scene_reports_khr_opacity_micromap_acceleration_structures() {
+        let mut capture = FrameCapture::blank(GraphicsApi::Vulkan);
+        for (raw, size) in [(1u32, 36u64), (2, 4)] {
+            capture
+                .objects
+                .insert(ObjectId::from_raw(raw), None, String::new(), buffer(size));
+        }
+        for (raw, kind, address) in [(3u32, 1_000_623_000u32, 0x8000u64), (4, 1, 0x9000)] {
+            capture.objects.insert(
+                ObjectId::from_raw(raw),
+                None,
+                String::new(),
+                Object::AccelerationStructure(AccelerationStructure {
+                    kind,
+                    flags: 0,
+                    size: 1024,
+                    device_address: address,
+                    backing: None,
+                    backing_offset: 0,
+                    nv: None,
+                }),
+            );
+        }
+        let resource = ObjectId::from_raw(1);
+        let mut entry = lampas_frame::capture::ResourceContent::default();
+        entry.insert(ContentSnapshot {
+            stage: lampas_model::ContentStage::End,
+            layouts: Vec::new(),
+            content: Content::Buffer {
+                buffer: resource,
+                data: floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            },
+            completeness: Completeness::complete(),
+        });
+        capture.contents.insert((0, resource), entry);
+        let recording = 2u32;
+        capture.seed_commands(
+            recording,
+            ObjectId::from_raw(100),
+            vec![
+                Command::BuildAccelerationStructures {
+                    builds: vec![mv::AccelerationStructureBuild {
+                        destination: ObjectId::from_raw(3),
+                        source: None,
+                        flags: 1,
+                        mode: 0,
+                        geometries: vec![BuildGeometry::Micromap {
+                            flags: 0,
+                            usage_counts: vec![mv::MicromapUsageCount {
+                                format: 1,
+                                count: 1,
+                                subdivision_level: 0,
+                            }],
+                            data: VulkanSlice {
+                                buffer: ObjectId::from_raw(1),
+                                offset: 0,
+                            },
+                            triangle_array: VulkanSlice {
+                                buffer: ObjectId::from_raw(2),
+                                offset: 0,
+                            },
+                            triangle_stride: 8,
+                        }],
+                        ranges: BuildRanges::Direct(vec![BuildRange::default()]),
+                        scratch: VulkanSlice {
+                            buffer: ObjectId::NONE,
+                            offset: 0,
+                        },
+                    }],
+                },
+                Command::BuildAccelerationStructures {
+                    builds: vec![mv::AccelerationStructureBuild {
+                        destination: ObjectId::from_raw(4),
+                        source: None,
+                        flags: 1,
+                        mode: 0,
+                        geometries: vec![BuildGeometry::Triangles {
+                            flags: 0,
+                            vertex: VulkanSlice {
+                                buffer: ObjectId::from_raw(1),
+                                offset: 0,
+                            },
+                            vertex_format: 106,
+                            vertex_stride: 12,
+                            max_vertex: 2,
+                            index: None,
+                            index_type: INDEX_TYPE_NONE,
+                            transform: None,
+                            micromap: Some(MicromapGeometry {
+                                micromap: ObjectId::from_raw(3),
+                                index_type: INDEX_TYPE_UINT32,
+                                index_buffer: Some(VulkanSlice {
+                                    buffer: ObjectId::from_raw(2),
+                                    offset: 0,
+                                }),
+                                index_stride: 4,
+                                base_triangle: 2,
+                                usage_counts: Vec::new(),
+                                khr: true,
+                            }),
+                        }],
+                        ranges: BuildRanges::Direct(vec![BuildRange {
+                            primitive_count: 1,
+                            primitive_offset: 0,
+                            first_vertex: 0,
+                            transform_offset: 0,
+                        }]),
+                        scratch: VulkanSlice {
+                            buffer: ObjectId::NONE,
+                            offset: 0,
+                        },
+                    }],
+                },
+            ],
+        );
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: vec![Recording {
+                buffer: ObjectId::from_raw(100),
+                recording,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+        }));
+        let frame = Frame::build(&capture, 0).unwrap();
+        let scene = scene(&capture, &frame).unwrap();
+        assert_eq!(scene.structures.len(), 2);
+        let micromap = &scene.structures[0];
+        assert_eq!(micromap.kind, StructureKind::OpacityMicromap);
+        assert_eq!(micromap.event, 1);
+        assert!(micromap.geometries.is_empty());
+        assert_eq!(micromap.flags, 1);
+        let bottom = &scene.structures[1];
+        assert_eq!(bottom.kind, StructureKind::BottomLevel);
+        assert_eq!(bottom.event, 2);
+        let crate::acceleration::Geometry::Triangles(triangles) = &bottom.geometries[0] else {
+            panic!("expected triangles");
+        };
+        assert_eq!(
+            triangles.omm,
+            Some(OmmLinkage {
+                index: Some(IndexBuffer {
+                    slice: BufferSlice {
+                        buffer: ObjectId::from_raw(2),
+                        offset: 0,
+                    },
+                    format: IndexFormat::U32,
+                }),
+                index_format: INDEX_TYPE_UINT32,
+                base_location: 2,
+                array: Some(BufferSlice {
+                    buffer: ObjectId::from_raw(3),
+                    offset: 0,
+                }),
+            })
+        );
+        let report = crate::adapter::acceleration::report(&scene, Selection::default());
+        assert!(
+            report.contains(
+                "structure 3 offset 0 kind opacity-micromap flags 1 event 1 geometries 0 instances 0 primitives 0"
+            ),
             "{report}"
         );
         assert!(

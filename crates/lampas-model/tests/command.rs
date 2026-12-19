@@ -534,6 +534,7 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
             }),
             index_stride: 4,
             base_triangle: 7,
+            khr: false,
             usage_counts: vec![MicromapUsageCount {
                 format: 1,
                 count: 2,
@@ -1927,4 +1928,126 @@ fn trace_rays_nv_round_trips_sbt_regions_and_reports_dispatch() {
         ObjectId::from_raw(4)
     );
     assert_eq!(command.to_string(), "TraceRays(8, 4, 1, raygen #1)");
+}
+
+#[test]
+fn khr_opacity_micromap_geometries_round_trip() {
+    let build = AccelerationStructureBuild {
+        destination: ObjectId::from_raw(61),
+        source: None,
+        flags: 1,
+        mode: 0,
+        geometries: vec![
+            BuildGeometry::Triangles {
+                flags: 0,
+                vertex: BufferSlice {
+                    buffer: ObjectId::from_raw(62),
+                    offset: 0,
+                },
+                vertex_format: 106,
+                vertex_stride: 12,
+                max_vertex: 2,
+                index: None,
+                index_type: 1_000_165_000,
+                transform: None,
+                micromap: Some(MicromapGeometry {
+                    micromap: ObjectId::from_raw(63),
+                    index_type: 1,
+                    index_buffer: Some(BufferSlice {
+                        buffer: ObjectId::from_raw(64),
+                        offset: 4,
+                    }),
+                    index_stride: 4,
+                    base_triangle: 9,
+                    usage_counts: Vec::new(),
+                    khr: true,
+                }),
+            },
+            BuildGeometry::Micromap {
+                flags: 0,
+                usage_counts: vec![MicromapUsageCount {
+                    format: 1,
+                    count: 1,
+                    subdivision_level: 0,
+                }],
+                data: BufferSlice {
+                    buffer: ObjectId::from_raw(65),
+                    offset: 0,
+                },
+                triangle_array: BufferSlice {
+                    buffer: ObjectId::from_raw(66),
+                    offset: 8,
+                },
+                triangle_stride: 8,
+            },
+        ],
+        ranges: BuildRanges::Direct(vec![BuildRange::default(), BuildRange::default()]),
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(67),
+            offset: 0,
+        },
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BUILD_ACCELERATION_STRUCTURES);
+    writer.count(1).unwrap();
+    writer.u32(build.destination.raw());
+    writer.bool(false);
+    writer.u32(build.flags);
+    writer.u32(build.mode);
+    writer.count(build.geometries.len()).unwrap();
+    for geometry in &build.geometries {
+        lampas_model::vulkan::command::put_geometry(&mut writer, geometry).unwrap();
+    }
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &build.scratch);
+    lampas_model::vulkan::command::put_build_ranges(&mut writer, &build.ranges).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::BuildAccelerationStructures { builds } = command else {
+        panic!("unexpected command {command:?}");
+    };
+    let decoded = &builds[0];
+    assert_eq!(decoded.geometries.len(), 2);
+    let BuildGeometry::Triangles { micromap, .. } = &decoded.geometries[0] else {
+        panic!("expected triangles geometry");
+    };
+    let micromap = micromap.as_ref().expect("KHR micromap survives");
+    assert_eq!(micromap.micromap, ObjectId::from_raw(63));
+    assert!(micromap.khr);
+    assert_eq!(micromap.base_triangle, 9);
+    assert_eq!(
+        micromap.index_buffer,
+        Some(BufferSlice {
+            buffer: ObjectId::from_raw(64),
+            offset: 4,
+        })
+    );
+    let BuildGeometry::Micromap {
+        flags,
+        usage_counts,
+        data,
+        triangle_array,
+        triangle_stride,
+    } = &decoded.geometries[1]
+    else {
+        panic!("expected micromap geometry");
+    };
+    assert_eq!(*flags, 0);
+    assert_eq!(usage_counts[0].count, 1);
+    assert_eq!(
+        *data,
+        BufferSlice {
+            buffer: ObjectId::from_raw(65),
+            offset: 0,
+        }
+    );
+    assert_eq!(
+        *triangle_array,
+        BufferSlice {
+            buffer: ObjectId::from_raw(66),
+            offset: 8,
+        }
+    );
+    assert_eq!(*triangle_stride, 8);
 }

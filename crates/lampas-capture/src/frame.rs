@@ -2267,6 +2267,17 @@ pub(crate) fn collect_geometry_resources(
                 used.push(instances.buffer);
             }
         }
+        BuildGeometry::Micromap {
+            data,
+            triangle_array,
+            ..
+        } => {
+            for slice in [data, triangle_array] {
+                if !slice.buffer.is_none() {
+                    used.push(slice.buffer);
+                }
+            }
+        }
     }
 }
 

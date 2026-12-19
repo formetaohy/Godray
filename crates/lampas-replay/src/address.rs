@@ -41,6 +41,46 @@ pub struct DeviceAddressRange {
 }
 
 #[repr(C)]
+pub struct AccelerationStructureCreateInfo2 {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub create_flags: vk::AccelerationStructureCreateFlagsKHR,
+    pub address_range: DeviceAddressRange,
+    pub address_flags: u32,
+    pub ty: vk::AccelerationStructureTypeKHR,
+}
+
+pub type FnCreateAccelerationStructure2 = unsafe extern "system" fn(
+    vk::Device,
+    *const AccelerationStructureCreateInfo2,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::AccelerationStructureKHR,
+) -> vk::Result;
+
+#[repr(C)]
+pub struct AccelerationStructureGeometryMicromapDataKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub usage_counts_count: u32,
+    pub p_usage_counts: *const vk::MicromapUsageEXT,
+    pub pp_usage_counts: *const *const vk::MicromapUsageEXT,
+    pub data: vk::DeviceAddress,
+    pub triangle_array: vk::DeviceAddress,
+    pub triangle_array_stride: vk::DeviceSize,
+}
+
+#[repr(C)]
+pub struct AccelerationStructureTrianglesOpacityMicromapKhr {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub index_type: i32,
+    pub index_buffer: vk::DeviceAddress,
+    pub index_stride: vk::DeviceSize,
+    pub base_triangle: u32,
+    pub micromap: vk::AccelerationStructureKHR,
+}
+
+#[repr(C)]
 pub struct DeviceMemoryCopy {
     pub s_type: i32,
     pub p_next: *const c_void,

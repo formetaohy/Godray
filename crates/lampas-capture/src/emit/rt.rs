@@ -64,23 +64,79 @@ fn sbt_region(region: *const vk::StridedDeviceAddressRegionKHR) -> SbtRegion {
 fn micromap_geometry(
     triangles: &vk::AccelerationStructureGeometryTrianglesDataKHR<'_>,
 ) -> Option<lampas_model::vulkan::MicromapGeometry> {
-    let pointer = unsafe {
-        crate::ffi::chain_find::<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'_>>(
-            triangles.p_next,
-            vk::StructureType::ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT.as_raw(),
-        )
-    }?;
+    let khr_type = lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR;
+    let ext_type =
+        vk::StructureType::ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT.as_raw();
+    let mut has_khr = false;
+    let mut has_ext = false;
     unsafe {
         crate::ffi::chain_each(triangles.p_next, |kind| {
-            if kind
-                != vk::StructureType::ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT.as_raw()
-            {
+            if kind == khr_type {
+                has_khr = true;
+            } else if kind == ext_type {
+                has_ext = true;
+            } else {
                 state::blocker_now(format!(
                     "an acceleration structure triangle geometry carried pNext structure {kind}, which lampas does not model"
                 ));
             }
         });
     }
+    if has_khr && has_ext {
+        state::blocker_now(
+            "an acceleration structure triangle geometry carried both KHR and EXT opacity micromap structures"
+                .to_owned(),
+        );
+        return None;
+    }
+    if has_khr {
+        let pointer = unsafe {
+            crate::ffi::chain_find::<crate::address::AccelerationStructureTrianglesOpacityMicromapKhr>(
+                triangles.p_next,
+                khr_type,
+            )
+        }?;
+        let micromap = unsafe { &*pointer };
+        if !micromap.p_next.is_null() {
+            state::blocker_now(
+                "an acceleration structure opacity micromap carried pNext structures, which lampas does not model"
+                    .to_owned(),
+            );
+        }
+        let id = if micromap.micromap.is_null() {
+            ObjectId::NONE
+        } else {
+            let id = state::object_id_of(
+                ObjectKind::AccelerationStructure,
+                handle_of(micromap.micromap),
+            );
+            if id.is_none() {
+                state::blocker_now(
+                    "an acceleration structure geometry referenced a micromap acceleration structure the capture never created"
+                        .to_owned(),
+                );
+            }
+            id
+        };
+        return Some(lampas_model::vulkan::MicromapGeometry {
+            micromap: id,
+            index_type: micromap.index_type as u32,
+            index_buffer: buffer_slice(
+                micromap.index_buffer,
+                "acceleration structure micromap indices",
+            ),
+            index_stride: micromap.index_stride,
+            base_triangle: micromap.base_triangle,
+            usage_counts: Vec::new(),
+            khr: true,
+        });
+    }
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'_>>(
+            triangles.p_next,
+            ext_type,
+        )
+    }?;
     let micromap = unsafe { &*pointer };
     if !micromap.p_next.is_null() {
         state::blocker_now(
@@ -110,11 +166,84 @@ fn micromap_geometry(
             micromap.p_usage_counts,
             micromap.pp_usage_counts,
         ),
+        khr: false,
+    })
+}
+
+fn micromap_build_geometry(
+    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
+) -> Option<BuildGeometry> {
+    let data_type = lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR;
+    let mut has_data = false;
+    unsafe {
+        crate::ffi::chain_each(geometry.p_next, |kind| {
+            if kind == data_type {
+                has_data = true;
+            } else {
+                state::blocker_now(format!(
+                    "an acceleration structure micromap geometry carried pNext structure {kind}, which lampas does not model"
+                ));
+            }
+        });
+    }
+    if !has_data {
+        state::blocker_now(
+            "an acceleration structure micromap geometry carried no VkAccelerationStructureGeometryMicromapDataKHR structure"
+                .to_owned(),
+        );
+        return None;
+    }
+    let pointer = unsafe {
+        crate::ffi::chain_find::<crate::address::AccelerationStructureGeometryMicromapDataKhr>(
+            geometry.p_next,
+            data_type,
+        )
+    }?;
+    let data = unsafe { &*pointer };
+    if !data.p_next.is_null() {
+        state::blocker_now(
+            "a micromap geometry data structure carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
+    Some(BuildGeometry::Micromap {
+        flags: geometry.flags.as_raw(),
+        usage_counts: crate::emit::micromap::micromap_usages(
+            data.usage_counts_count,
+            data.p_usage_counts,
+            data.pp_usage_counts,
+        ),
+        data: buffer_slice(data.data, "acceleration structure micromap data").unwrap_or(
+            BufferSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+        ),
+        triangle_array: buffer_slice(
+            data.triangle_array,
+            "acceleration structure micromap triangles",
+        )
+        .unwrap_or(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        }),
+        triangle_stride: data.triangle_array_stride,
     })
 }
 
 fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option<BuildGeometry> {
     let flags = geometry.flags.as_raw();
+    if geometry.geometry_type.as_raw()
+        == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_MICROMAP_KHR as i32
+    {
+        return micromap_build_geometry(geometry);
+    }
+    if !geometry.p_next.is_null() {
+        state::blocker_now(
+            "an acceleration structure geometry carried pNext structures, which lampas does not model"
+                .to_owned(),
+        );
+    }
     Some(match geometry.geometry_type {
         vk::GeometryTypeKHR::TRIANGLES => {
             let triangles = unsafe { geometry.geometry.triangles };
@@ -220,12 +349,6 @@ fn acceleration_structure_build(
         .iter()
         .filter_map(|geometry| {
             let geometry = unsafe { geometry.as_ref() }?;
-            if !geometry.p_next.is_null() {
-                state::blocker_now(
-                    "an acceleration structure geometry carried pNext structures, which lampas does not model"
-                        .to_owned(),
-                );
-            }
             build_geometry(geometry)
         })
         .collect();
@@ -385,7 +508,12 @@ pub fn build_acceleration_structures(
                 .copied()
                 .unwrap_or(std::ptr::null());
             let mut build = acceleration_structure_build(info);
-            let ranges = if range.is_null() {
+            let ranges = if info.ty.as_raw()
+                == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+                    as i32
+            {
+                vec![BuildRange::default(); info.geometry_count as usize]
+            } else if range.is_null() {
                 state::blocker_now(
                     "a vkCmdBuildAccelerationStructuresKHR build omitted its range info, so the build cannot be replayed"
                         .to_owned(),
@@ -447,6 +575,16 @@ pub fn build_acceleration_structures_indirect(
     let counts = unsafe { std::slice::from_raw_parts(counts, build_count as usize) };
     let mut builds = Vec::with_capacity(infos.len());
     for (index, info) in infos.iter().enumerate() {
+        if info.ty.as_raw()
+            == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+                as i32
+        {
+            state::blocker_now(
+                "vkCmdBuildAccelerationStructuresIndirectKHR cannot build opacity micromaps"
+                    .to_owned(),
+            );
+            return;
+        }
         let mut build = acceleration_structure_build(info);
         let address = addresses[index];
         let count = counts[index];

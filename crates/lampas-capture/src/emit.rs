@@ -376,5 +376,16 @@ pub fn note_geometry_resources(
                 state.use_resource(instances.buffer);
             }
         }
+        lampas_model::vulkan::BuildGeometry::Micromap {
+            data,
+            triangle_array,
+            ..
+        } => {
+            for slice in [data, triangle_array] {
+                if !slice.buffer.is_none() {
+                    state.use_resource(slice.buffer);
+                }
+            }
+        }
     }
 }

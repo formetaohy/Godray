@@ -697,6 +697,7 @@ pub fn acceleration_dependencies(
                 )
             };
             for (index, geometry) in build.geometries.iter().enumerate() {
+                add_micromap_dependency(*structure, geometry, needed);
                 let BuildGeometry::Instances { .. } = geometry else {
                     continue;
                 };
@@ -729,6 +730,7 @@ pub fn acceleration_dependencies(
             )
         };
         for (index, geometry) in build.geometries.iter().enumerate() {
+            add_micromap_dependency(build.destination, geometry, needed);
             let BuildGeometry::Instances { .. } = geometry else {
                 continue;
             };
@@ -745,6 +747,23 @@ pub fn acceleration_dependencies(
         }
     }
     Ok(dependencies)
+}
+
+fn add_micromap_dependency(
+    destination: ObjectId,
+    geometry: &BuildGeometry,
+    needed: &mut BTreeSet<ObjectId>,
+) {
+    let BuildGeometry::Triangles {
+        micromap: Some(micromap),
+        ..
+    } = geometry
+    else {
+        return;
+    };
+    if micromap.khr && !micromap.micromap.is_none() && micromap.micromap != destination {
+        needed.insert(micromap.micromap);
+    }
 }
 
 #[cfg(test)]

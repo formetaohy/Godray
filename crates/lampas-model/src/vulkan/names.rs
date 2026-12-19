@@ -742,6 +742,7 @@ pub fn acceleration_structure_type(value: u32) -> Option<&'static str> {
         0 => Some("TOP_LEVEL"),
         1 => Some("BOTTOM_LEVEL"),
         2 => Some("GENERIC"),
+        1_000_623_000 => Some("OPACITY_MICROMAP"),
         1_000_648_000 => Some("MID_LEVEL"),
         _ => None,
     }
@@ -759,6 +760,7 @@ pub fn acceleration_structure_geometry(value: u32) -> Option<&'static str> {
         0 => Some("TRIANGLES"),
         1 => Some("AABBS"),
         2 => Some("INSTANCES"),
+        1_000_623_000 => Some("MICROMAP"),
         _ => None,
     }
 }

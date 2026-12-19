@@ -551,6 +551,11 @@ pub struct Scene {
     pub execution_graph_nodes: HashMap<ObjectId, HashMap<u32, u32>>,
     pub micromap_pnext:
         std::cell::RefCell<Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>>,
+    pub micromap_khr_pnext: std::cell::RefCell<
+        Vec<Box<crate::address::AccelerationStructureTrianglesOpacityMicromapKhr>>,
+    >,
+    pub micromap_data:
+        std::cell::RefCell<Vec<Box<crate::address::AccelerationStructureGeometryMicromapDataKhr>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
@@ -790,6 +795,8 @@ impl Scene {
             execution_graph_pipelines: HashMap::new(),
             execution_graph_nodes: HashMap::new(),
             micromap_pnext: std::cell::RefCell::new(Vec::new()),
+            micromap_khr_pnext: std::cell::RefCell::new(Vec::new()),
+            micromap_data: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
@@ -2208,7 +2215,36 @@ impl Scene {
     pub fn create_micromap_pnext(
         &self,
         micromap: &lampas_model::vulkan::MicromapGeometry,
-    ) -> Result<*mut vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>, Error> {
+    ) -> Result<*const std::ffi::c_void, Error> {
+        if micromap.khr {
+            let handle = if micromap.micromap.is_none() {
+                vk::AccelerationStructureKHR::null()
+            } else {
+                self.acceleration_structure(micromap.micromap)?.handle
+            };
+            let index = micromap
+                .index_buffer
+                .map(|slice| self.slice_address(&slice))
+                .transpose()?
+                .unwrap_or(0);
+            let info = crate::address::AccelerationStructureTrianglesOpacityMicromapKhr {
+                s_type: lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR,
+                p_next: std::ptr::null(),
+                index_type: micromap.index_type as i32,
+                index_buffer: index,
+                index_stride: micromap.index_stride,
+                base_triangle: micromap.base_triangle,
+                micromap: handle,
+            };
+            let mut storage = self.micromap_khr_pnext.borrow_mut();
+            storage.push(Box::new(info));
+            let pointer: *mut crate::address::AccelerationStructureTrianglesOpacityMicromapKhr =
+                storage
+                    .last_mut()
+                    .expect("micromap KHR pNext was just pushed")
+                    .as_mut();
+            return Ok(pointer.cast_const().cast());
+        }
         let handle = self.micromap(micromap.micromap)?.handle;
         let usage_counts: Vec<vk::MicromapUsageEXT> = micromap
             .usage_counts
@@ -2243,11 +2279,11 @@ impl Scene {
         }
         let mut storage = self.micromap_pnext.borrow_mut();
         storage.push(Box::new(info));
-        let pointer = storage
+        let pointer: *mut vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static> = storage
             .last_mut()
             .expect("micromap pNext was just pushed")
             .as_mut();
-        Ok(pointer as *mut _)
+        Ok(pointer.cast_const().cast())
     }
 
     fn create_acceleration_structure(
@@ -2261,7 +2297,7 @@ impl Scene {
             return self.create_nv_acceleration_structure(context, id, structure, nv);
         }
         let size = match structure.size {
-            0 => self.acceleration_structure_size(capture, id)?,
+            0 => self.acceleration_structure_size(context, capture, id)?,
             size => size,
         };
         let resources = self.allocate_acceleration_structure(
@@ -2372,6 +2408,7 @@ impl Scene {
                     );
                 }
                 lampas_model::vulkan::BuildGeometry::Instances { .. } => {}
+                lampas_model::vulkan::BuildGeometry::Micromap { .. } => {}
             }
         }
         Ok(result)
@@ -2549,6 +2586,18 @@ impl Scene {
         flags: vk::AccelerationStructureCreateFlagsKHR,
         size: u64,
     ) -> Result<AccelerationStructureResources, Error> {
+        let opacity_micromap = kind.as_raw()
+            == lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR
+                as i32;
+        let create2 = if opacity_micromap {
+            Some(context.optional.create_acceleration_structure2.ok_or(
+                Error::MissingExtension(
+                    "VK_KHR_device_address_commands, which the capture creates an opacity micromap acceleration structure with",
+                ),
+            )?)
+        } else {
+            None
+        };
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let info = vk::BufferCreateInfo::default().size(size).usage(usage);
@@ -2567,21 +2616,52 @@ impl Scene {
         check("vkBindBufferMemory", unsafe {
             context.device.bind_buffer_memory(buffer, memory, 0)
         })?;
-        let create = vk::AccelerationStructureCreateInfoKHR::default()
-            .create_flags(
-                flags & !vk::AccelerationStructureCreateFlagsKHR::DEVICE_ADDRESS_CAPTURE_REPLAY,
-            )
-            .buffer(buffer)
-            .offset(0)
-            .size(size)
-            .ty(kind);
-        let handle = check("vkCreateAccelerationStructureKHR", unsafe {
-            self.accelerations[realm].create_acceleration_structure(&create, None)
-        })?;
-        let address_info =
-            vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
-        let address = unsafe {
-            self.accelerations[realm].get_acceleration_structure_device_address(&address_info)
+        let (handle, address) = if let Some(create2) = create2 {
+            let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+            let address = context.buffer_address(&address_info)?;
+            let create = crate::address::AccelerationStructureCreateInfo2 {
+                s_type: 1_000_318_015,
+                p_next: std::ptr::null(),
+                create_flags: flags
+                    & !vk::AccelerationStructureCreateFlagsKHR::DEVICE_ADDRESS_CAPTURE_REPLAY,
+                address_range: crate::address::DeviceAddressRange { address, size },
+                address_flags: 0,
+                ty: kind,
+            };
+            let mut handle = vk::AccelerationStructureKHR::null();
+            let result = unsafe {
+                create2(
+                    context.device.handle(),
+                    &create,
+                    std::ptr::null(),
+                    &mut handle,
+                )
+            };
+            if result != vk::Result::SUCCESS {
+                return Err(Error::Vulkan {
+                    call: "vkCreateAccelerationStructure2KHR",
+                    source: result,
+                });
+            }
+            (handle, address)
+        } else {
+            let create = vk::AccelerationStructureCreateInfoKHR::default()
+                .create_flags(
+                    flags & !vk::AccelerationStructureCreateFlagsKHR::DEVICE_ADDRESS_CAPTURE_REPLAY,
+                )
+                .buffer(buffer)
+                .offset(0)
+                .size(size)
+                .ty(kind);
+            let handle = check("vkCreateAccelerationStructureKHR", unsafe {
+                self.accelerations[realm].create_acceleration_structure(&create, None)
+            })?;
+            let address_info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                .acceleration_structure(handle);
+            let address = unsafe {
+                self.accelerations[realm].get_acceleration_structure_device_address(&address_info)
+            };
+            (handle, address)
         };
         Ok(AccelerationStructureResources {
             handle,
@@ -2594,7 +2674,12 @@ impl Scene {
         })
     }
 
-    fn acceleration_structure_size(&self, capture: &Capture, id: ObjectId) -> Result<u64, Error> {
+    fn acceleration_structure_size(
+        &self,
+        context: &Context,
+        capture: &Capture,
+        id: ObjectId,
+    ) -> Result<u64, Error> {
         for recording in capture.command_runs.keys() {
             let mut stream = capture.command_stream(*recording)?;
             while let Some(command) = stream.next_command() {
@@ -2617,15 +2702,8 @@ impl Scene {
                         build.mode as i32,
                     ))
                     .geometries(&geometries);
-                let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-                unsafe {
-                    self.accelerations[self.owner(id)?].get_acceleration_structure_build_sizes(
-                        vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                        &info,
-                        &counts,
-                        &mut sizes,
-                    )
-                };
+                let sizes =
+                    crate::replay::acceleration_structure_sizes(context, kind, &info, &counts);
                 return Ok(sizes.acceleration_structure_size.max(1));
             }
         }
@@ -2679,7 +2757,7 @@ impl Scene {
                     });
                 }
                 if let Some(micromap) = micromap {
-                    triangles.p_next = self.create_micromap_pnext(micromap)?.cast_const().cast();
+                    triangles.p_next = self.create_micromap_pnext(micromap)?;
                 }
                 info = info
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
@@ -2715,6 +2793,64 @@ impl Scene {
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
                     .geometry_type(vk::GeometryTypeKHR::INSTANCES)
                     .geometry(vk::AccelerationStructureGeometryDataKHR { instances: array });
+            }
+            BuildGeometry::Micromap {
+                flags,
+                usage_counts,
+                data,
+                triangle_array,
+                triangle_stride,
+            } => {
+                let data_address = if data.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(data)?
+                };
+                let triangle_address = if triangle_array.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(triangle_array)?
+                };
+                let mut micromap_data =
+                    crate::address::AccelerationStructureGeometryMicromapDataKhr {
+                        s_type: lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR,
+                        p_next: std::ptr::null(),
+                        usage_counts_count: 0,
+                        p_usage_counts: std::ptr::null(),
+                        pp_usage_counts: std::ptr::null(),
+                        data: data_address,
+                        triangle_array: triangle_address,
+                        triangle_array_stride: *triangle_stride,
+                    };
+                if !usage_counts.is_empty() {
+                    let counts = usage_counts
+                        .iter()
+                        .map(|usage| {
+                            vk::MicromapUsageEXT::default()
+                                .format(usage.format)
+                                .count(usage.count)
+                                .subdivision_level(usage.subdivision_level)
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice();
+                    micromap_data.usage_counts_count = counts.len() as u32;
+                    micromap_data.p_usage_counts = counts.as_ptr();
+                    self.micromap_usage_counts.borrow_mut().push(counts);
+                }
+                let mut storage = self.micromap_data.borrow_mut();
+                storage.push(Box::new(micromap_data));
+                let pointer = storage
+                    .last_mut()
+                    .expect("micromap geometry data was just pushed")
+                    .as_mut()
+                    as *mut crate::address::AccelerationStructureGeometryMicromapDataKhr;
+                drop(storage);
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::from_raw(
+                        lampas_model::vulkan::acceleration::GEOMETRY_TYPE_MICROMAP_KHR as i32,
+                    ));
+                info.p_next = pointer.cast_const().cast();
             }
         }
         Ok(info)

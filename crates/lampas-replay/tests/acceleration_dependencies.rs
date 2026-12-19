@@ -6,7 +6,7 @@ use lampas_frame::capture::ResourceContent;
 use lampas_model::vulkan::{
     AccelerationStructure, AccelerationStructureBuild, Buffer, BufferSlice, BuildGeometry,
     BuildRange, BuildRanges, Completeness, Content, ContentGap, ContentSnapshot, ContentStage,
-    IndirectBuild, MemoryBinding, Object,
+    IndirectBuild, MemoryBinding, MicromapGeometry, Object,
 };
 use lampas_replay::Error;
 use lampas_replay::scan::{
@@ -674,4 +674,61 @@ fn indirect_and_pointer_array_acceleration_builds_resolve_bounded_references() {
     )
     .unwrap();
     assert_eq!(references, vec![CHILD_ADDRESS]);
+}
+
+#[test]
+fn khr_and_ext_micromap_links_contribute_only_khr_dependencies() {
+    let capture = capture_with(None, None);
+    let build = |khr: bool| AccelerationStructureBuild {
+        destination: parent(),
+        source: None,
+        flags: 0,
+        mode: 0,
+        geometries: vec![BuildGeometry::Triangles {
+            flags: 0,
+            vertex: BufferSlice {
+                buffer: instance_buffer(),
+                offset: 0,
+            },
+            vertex_format: 0,
+            vertex_stride: 12,
+            max_vertex: 3,
+            index: None,
+            index_type: 0,
+            transform: None,
+            micromap: Some(MicromapGeometry {
+                micromap: child(),
+                index_type: 0,
+                index_buffer: None,
+                index_stride: 4,
+                base_triangle: 0,
+                usage_counts: Vec::new(),
+                khr,
+            }),
+        }],
+        ranges: BuildRanges::Direct(vec![BuildRange {
+            primitive_count: 1,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        }]),
+        scratch: BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        },
+    };
+    let khr = dependencies(
+        &capture,
+        &[(BuildPosition(10, 3), build(true))],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(khr[&parent()], BTreeSet::from([child()]));
+    let ext = dependencies(
+        &capture,
+        &[(BuildPosition(10, 3), build(false))],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(ext[&parent()].is_empty());
 }
