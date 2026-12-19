@@ -675,12 +675,74 @@ pub enum Command {
     SetDepthStoreAction(u32),
     SetStencilStoreAction(u32),
     Barrier(Barrier),
+    CopyTextureToTexture {
+        source: ObjectId,
+        source_slice: u32,
+        source_level: u32,
+        source_origin: [u32; 3],
+        source_size: [u32; 3],
+        destination: ObjectId,
+        destination_slice: u32,
+        destination_level: u32,
+        destination_origin: [u32; 3],
+    },
+    CopyTextureToBuffer {
+        source: ObjectId,
+        source_slice: u32,
+        source_level: u32,
+        source_origin: [u32; 3],
+        source_size: [u32; 3],
+        destination: ObjectId,
+        destination_offset: u64,
+        destination_bytes_per_row: u64,
+        destination_bytes_per_image: u64,
+        options: u64,
+    },
+    CopyBufferToTexture {
+        source: ObjectId,
+        source_offset: u64,
+        source_bytes_per_row: u64,
+        source_bytes_per_image: u64,
+        source_size: [u32; 3],
+        destination: ObjectId,
+        destination_slice: u32,
+        destination_level: u32,
+        destination_origin: [u32; 3],
+        options: u64,
+    },
+    CopyTextureWhole {
+        source: ObjectId,
+        destination: ObjectId,
+    },
+    CopyTextureSlices {
+        source: ObjectId,
+        source_slice: u32,
+        source_level: u32,
+        destination: ObjectId,
+        destination_slice: u32,
+        destination_level: u32,
+        slice_count: u32,
+        level_count: u32,
+    },
+    GenerateMipmaps {
+        texture: ObjectId,
+    },
 }
 
 fn put_bytes(writer: &mut Writer, data: &[u8]) -> Result<()> {
     writer.count(data.len())?;
     writer.bytes(data);
     Ok(())
+}
+
+fn put_vec3(writer: &mut Writer, values: [u32; 3]) {
+    for value in values {
+        writer.u32(value);
+    }
+}
+
+fn get_vec3(reader: &mut Reader<'_>) -> Result<[u32; 3]> {
+    Ok([reader.u32()?, reader.u32()?, reader.u32()?])
 }
 
 impl Command {
@@ -1306,6 +1368,108 @@ impl Command {
                 writer.u8(89);
                 barrier.encode(writer);
             }
+            Self::CopyTextureToTexture {
+                source,
+                source_slice,
+                source_level,
+                source_origin,
+                source_size,
+                destination,
+                destination_slice,
+                destination_level,
+                destination_origin,
+            } => {
+                writer.u8(90);
+                writer.u32(source.raw());
+                writer.u32(*source_slice);
+                writer.u32(*source_level);
+                put_vec3(writer, *source_origin);
+                put_vec3(writer, *source_size);
+                writer.u32(destination.raw());
+                writer.u32(*destination_slice);
+                writer.u32(*destination_level);
+                put_vec3(writer, *destination_origin);
+            }
+            Self::CopyTextureToBuffer {
+                source,
+                source_slice,
+                source_level,
+                source_origin,
+                source_size,
+                destination,
+                destination_offset,
+                destination_bytes_per_row,
+                destination_bytes_per_image,
+                options,
+            } => {
+                writer.u8(91);
+                writer.u32(source.raw());
+                writer.u32(*source_slice);
+                writer.u32(*source_level);
+                put_vec3(writer, *source_origin);
+                put_vec3(writer, *source_size);
+                writer.u32(destination.raw());
+                writer.u64(*destination_offset);
+                writer.u64(*destination_bytes_per_row);
+                writer.u64(*destination_bytes_per_image);
+                writer.u64(*options);
+            }
+            Self::CopyBufferToTexture {
+                source,
+                source_offset,
+                source_bytes_per_row,
+                source_bytes_per_image,
+                source_size,
+                destination,
+                destination_slice,
+                destination_level,
+                destination_origin,
+                options,
+            } => {
+                writer.u8(92);
+                writer.u32(source.raw());
+                writer.u64(*source_offset);
+                writer.u64(*source_bytes_per_row);
+                writer.u64(*source_bytes_per_image);
+                put_vec3(writer, *source_size);
+                writer.u32(destination.raw());
+                writer.u32(*destination_slice);
+                writer.u32(*destination_level);
+                put_vec3(writer, *destination_origin);
+                writer.u64(*options);
+            }
+            Self::CopyTextureWhole {
+                source,
+                destination,
+            } => {
+                writer.u8(93);
+                writer.u32(source.raw());
+                writer.u32(destination.raw());
+            }
+            Self::CopyTextureSlices {
+                source,
+                source_slice,
+                source_level,
+                destination,
+                destination_slice,
+                destination_level,
+                slice_count,
+                level_count,
+            } => {
+                writer.u8(94);
+                writer.u32(source.raw());
+                writer.u32(*source_slice);
+                writer.u32(*source_level);
+                writer.u32(destination.raw());
+                writer.u32(*destination_slice);
+                writer.u32(*destination_level);
+                writer.u32(*slice_count);
+                writer.u32(*level_count);
+            }
+            Self::GenerateMipmaps { texture } => {
+                writer.u8(95);
+                writer.u32(texture.raw());
+            }
         }
         Ok(())
     }
@@ -1661,6 +1825,58 @@ impl Command {
             87 => Self::SetDepthStoreAction(reader.u32()?),
             88 => Self::SetStencilStoreAction(reader.u32()?),
             89 => Self::Barrier(Barrier::decode(reader)?),
+            90 => Self::CopyTextureToTexture {
+                source: ObjectId::from_raw(reader.u32()?),
+                source_slice: reader.u32()?,
+                source_level: reader.u32()?,
+                source_origin: get_vec3(reader)?,
+                source_size: get_vec3(reader)?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_slice: reader.u32()?,
+                destination_level: reader.u32()?,
+                destination_origin: get_vec3(reader)?,
+            },
+            91 => Self::CopyTextureToBuffer {
+                source: ObjectId::from_raw(reader.u32()?),
+                source_slice: reader.u32()?,
+                source_level: reader.u32()?,
+                source_origin: get_vec3(reader)?,
+                source_size: get_vec3(reader)?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_offset: reader.u64()?,
+                destination_bytes_per_row: reader.u64()?,
+                destination_bytes_per_image: reader.u64()?,
+                options: reader.u64()?,
+            },
+            92 => Self::CopyBufferToTexture {
+                source: ObjectId::from_raw(reader.u32()?),
+                source_offset: reader.u64()?,
+                source_bytes_per_row: reader.u64()?,
+                source_bytes_per_image: reader.u64()?,
+                source_size: get_vec3(reader)?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_slice: reader.u32()?,
+                destination_level: reader.u32()?,
+                destination_origin: get_vec3(reader)?,
+                options: reader.u64()?,
+            },
+            93 => Self::CopyTextureWhole {
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+            },
+            94 => Self::CopyTextureSlices {
+                source: ObjectId::from_raw(reader.u32()?),
+                source_slice: reader.u32()?,
+                source_level: reader.u32()?,
+                destination: ObjectId::from_raw(reader.u32()?),
+                destination_slice: reader.u32()?,
+                destination_level: reader.u32()?,
+                slice_count: reader.u32()?,
+                level_count: reader.u32()?,
+            },
+            95 => Self::GenerateMipmaps {
+                texture: ObjectId::from_raw(reader.u32()?),
+            },
             value => return Err(unknown_tag("metal command", value)),
         };
         Ok(command)

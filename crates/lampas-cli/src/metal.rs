@@ -1006,6 +1006,7 @@ pub(crate) fn dispatch(
         | Command::Init { .. }
         | Command::Frames { .. }
         | Command::Passes { .. }
+        | Command::Databases { .. }
         | Command::Update => Ok(None),
     }
 }

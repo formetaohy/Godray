@@ -119,7 +119,13 @@ pub fn metal_command(command: &metal::Command) -> Option<ProfileCommand> {
         | metal::Command::DispatchThreadgroupsIndirect { .. }
         | metal::Command::DispatchThreadsIndirect { .. }
         | metal::Command::DispatchThreadsPerTile { .. } => ProfileKind::Dispatch,
-        metal::Command::CopyBufferToBuffer { .. } => ProfileKind::Copy,
+        metal::Command::CopyBufferToBuffer { .. }
+        | metal::Command::CopyTextureToTexture { .. }
+        | metal::Command::CopyTextureToBuffer { .. }
+        | metal::Command::CopyBufferToTexture { .. }
+        | metal::Command::CopyTextureWhole { .. }
+        | metal::Command::CopyTextureSlices { .. }
+        | metal::Command::GenerateMipmaps { .. } => ProfileKind::Copy,
         metal::Command::FillBuffer { .. } => ProfileKind::Clear,
         metal::Command::BeginRenderPass(_) => return Some(ProfileCommand::PassBegin),
         metal::Command::EndEncoding => return Some(ProfileCommand::PassEnd),

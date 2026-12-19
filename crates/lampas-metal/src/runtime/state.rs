@@ -56,6 +56,14 @@ pub struct ArgumentTableRuntime {
     pub samplers: BTreeMap<u32, Option<ObjectId>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ResidencySetRuntime {
+    pub resources: BTreeSet<ObjectId>,
+    pub committed: bool,
+    pub requested: bool,
+    pub attached: bool,
+}
+
 impl ArgumentTableRuntime {
     pub fn snapshot(&self) -> md::ArgumentTableState {
         md::ArgumentTableState {
@@ -152,7 +160,7 @@ pub struct Capturer {
     pub texture_view_slots: BTreeMap<(ObjectId, u32), ObjectId>,
     pub texture_view_descs: BTreeMap<ObjectId, md::TextureViewDesc>,
     pub texture_view_ids: BTreeMap<u64, ObjectId>,
-    pub residency_sets: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
+    pub residency_sets: BTreeMap<ObjectId, ResidencySetRuntime>,
 }
 
 fn failure_path(destination: &Path) -> PathBuf {

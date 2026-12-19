@@ -516,7 +516,108 @@ pub fn command_description(command: &md::Command) -> String {
             "barrier kind {} stages 0x{:x}->0x{:x} visibility 0x{:x}",
             barrier.kind, barrier.after_stages, barrier.before_stages, barrier.visibility
         ),
+        md::Command::CopyTextureToTexture {
+            source,
+            source_slice,
+            source_level,
+            source_origin,
+            source_size,
+            destination,
+            destination_slice,
+            destination_level,
+            destination_origin,
+        } => format!(
+            "copy-texture {}@{}:{} origin {} size {} -> {}@{}:{} origin {}",
+            source.raw(),
+            source_slice,
+            source_level,
+            format_vec3(*source_origin),
+            format_vec3(*source_size),
+            destination.raw(),
+            destination_slice,
+            destination_level,
+            format_vec3(*destination_origin)
+        ),
+        md::Command::CopyTextureToBuffer {
+            source,
+            source_slice,
+            source_level,
+            source_origin,
+            source_size,
+            destination,
+            destination_offset,
+            destination_bytes_per_row,
+            destination_bytes_per_image,
+            options,
+        } => format!(
+            "copy-texture-to-buffer {}@{}:{} origin {} size {} -> {}@{} row {} image {} options {}",
+            source.raw(),
+            source_slice,
+            source_level,
+            format_vec3(*source_origin),
+            format_vec3(*source_size),
+            destination.raw(),
+            destination_offset,
+            destination_bytes_per_row,
+            destination_bytes_per_image,
+            options
+        ),
+        md::Command::CopyBufferToTexture {
+            source,
+            source_offset,
+            source_bytes_per_row,
+            source_bytes_per_image,
+            source_size,
+            destination,
+            destination_slice,
+            destination_level,
+            destination_origin,
+            options,
+        } => format!(
+            "copy-buffer-to-texture {}@{} row {} image {} size {} -> {}@{}:{} origin {} options {}",
+            source.raw(),
+            source_offset,
+            source_bytes_per_row,
+            source_bytes_per_image,
+            format_vec3(*source_size),
+            destination.raw(),
+            destination_slice,
+            destination_level,
+            format_vec3(*destination_origin),
+            options
+        ),
+        md::Command::CopyTextureWhole {
+            source,
+            destination,
+        } => format!("copy-texture {} -> {}", source.raw(), destination.raw()),
+        md::Command::CopyTextureSlices {
+            source,
+            source_slice,
+            source_level,
+            destination,
+            destination_slice,
+            destination_level,
+            slice_count,
+            level_count,
+        } => format!(
+            "copy-texture-slices {}@{}:{} -> {}@{}:{} slices {} levels {}",
+            source.raw(),
+            source_slice,
+            source_level,
+            destination.raw(),
+            destination_slice,
+            destination_level,
+            slice_count,
+            level_count
+        ),
+        md::Command::GenerateMipmaps { texture } => {
+            format!("generate-mipmaps {}", texture.raw())
+        }
     }
+}
+
+fn format_vec3(values: [u32; 3]) -> String {
+    format!("{},{},{}", values[0], values[1], values[2])
 }
 
 pub(super) fn format_extents(values: &[u64]) -> String {

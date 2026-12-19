@@ -205,6 +205,18 @@ impl Validator<'_> {
         }
     }
 
+    fn require_copy_encoder(&mut self, event: u32, command: &str) -> bool {
+        if matches!(self.encoder, Encoder::Blit | Encoder::Compute) {
+            true
+        } else {
+            self.error(
+                event,
+                format!("{command} is not valid inside the current command encoder"),
+            );
+            false
+        }
+    }
+
     fn texture(&self, id: ObjectId) -> Option<&md::TextureDesc> {
         match self
             .capture
@@ -1347,7 +1359,7 @@ impl Validator<'_> {
                 destination_offset,
                 size,
             } => {
-                if self.require_encoder(event, Encoder::Blit, "copy-buffer") {
+                if self.require_copy_encoder(event, "copy-buffer") {
                     let source_length = self.buffer_length(*source);
                     let destination_length = self.buffer_length(*destination);
                     match source_length {
@@ -1387,7 +1399,7 @@ impl Validator<'_> {
                 length,
                 ..
             } => {
-                if self.require_encoder(event, Encoder::Blit, "fill-buffer") {
+                if self.require_copy_encoder(event, "fill-buffer") {
                     match self.buffer_length(*buffer) {
                         Some(buffer_length) if location.saturating_add(*length) > buffer_length => {
                             self.error(
@@ -1404,6 +1416,115 @@ impl Validator<'_> {
                         ),
                         _ => {}
                     }
+                }
+            }
+            md::Command::CopyTextureToTexture {
+                source,
+                destination,
+                ..
+            } => {
+                if self.require_copy_encoder(event, "copy-texture-to-texture") {
+                    if self.texture(*source).is_none() {
+                        self.error(
+                            event,
+                            format!("copy source {} is not a texture", source.raw()),
+                        );
+                    }
+                    if self.texture(*destination).is_none() {
+                        self.error(
+                            event,
+                            format!("copy destination {} is not a texture", destination.raw()),
+                        );
+                    }
+                }
+            }
+            md::Command::CopyTextureToBuffer {
+                source,
+                destination,
+                ..
+            } => {
+                if self.require_copy_encoder(event, "copy-texture-to-buffer") {
+                    if self.texture(*source).is_none() {
+                        self.error(
+                            event,
+                            format!("copy source {} is not a texture", source.raw()),
+                        );
+                    }
+                    if self.buffer_length(*destination).is_none() {
+                        self.error(
+                            event,
+                            format!("copy destination {} is not a buffer", destination.raw()),
+                        );
+                    }
+                }
+            }
+            md::Command::CopyBufferToTexture {
+                source,
+                destination,
+                ..
+            } => {
+                if self.require_copy_encoder(event, "copy-buffer-to-texture") {
+                    if self.buffer_length(*source).is_none() {
+                        self.error(
+                            event,
+                            format!("copy source {} is not a buffer", source.raw()),
+                        );
+                    }
+                    if self.texture(*destination).is_none() {
+                        self.error(
+                            event,
+                            format!("copy destination {} is not a texture", destination.raw()),
+                        );
+                    }
+                }
+            }
+            md::Command::CopyTextureWhole {
+                source,
+                destination,
+            } => {
+                if self.require_copy_encoder(event, "copy-texture") {
+                    if self.texture(*source).is_none() {
+                        self.error(
+                            event,
+                            format!("copy source {} is not a texture", source.raw()),
+                        );
+                    }
+                    if self.texture(*destination).is_none() {
+                        self.error(
+                            event,
+                            format!("copy destination {} is not a texture", destination.raw()),
+                        );
+                    }
+                }
+            }
+            md::Command::CopyTextureSlices {
+                source,
+                destination,
+                ..
+            } => {
+                if self.require_copy_encoder(event, "copy-texture-slices") {
+                    if self.texture(*source).is_none() {
+                        self.error(
+                            event,
+                            format!("copy source {} is not a texture", source.raw()),
+                        );
+                    }
+                    if self.texture(*destination).is_none() {
+                        self.error(
+                            event,
+                            format!("copy destination {} is not a texture", destination.raw()),
+                        );
+                    }
+                }
+            }
+            md::Command::GenerateMipmaps { texture } => {
+                if self.require_copy_encoder(event, "generate-mipmaps")
+                    && self.texture(*texture).is_none()
+                {
+                    self.error(
+                        event,
+                        format!("mipmap texture {} is not a texture", texture.raw()),
+                    );
                 }
             }
             md::Command::BeginAccelerationStructure => {

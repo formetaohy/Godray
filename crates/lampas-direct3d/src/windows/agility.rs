@@ -7,18 +7,19 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, D3D12_CLEAR_VALUE,
     D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC,
     D3D12_ELEMENTS_LAYOUT, D3D12_EXPORT_DESC, D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PIPELINE_STATE_STREAM_DESC,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE, D3D12_RAYTRACING_GEOMETRY_AABBS_DESC,
     D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_FLAGS,
     D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE,
     D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12Device14_Vtbl,
-    ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl, ID3D12Resource2_Vtbl,
-    ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_STATE_OBJECT_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    ID3D12Device14_Vtbl, ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl,
+    ID3D12Resource2_Vtbl, ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::{GUID, HRESULT};
+use windows::core::{GUID, HRESULT, PCWSTR};
 
 pub const IID_DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 pub const IID_DEVICE16: GUID = GUID::from_u128(0xb34a50dd_e102_428f_82a0_82294a27bbe6);
@@ -567,6 +568,366 @@ impl BuiltApplicationDesc {
 
     pub fn app_id(&self, model: &md::ApplicationIdentity) -> GUID {
         guid_from_bytes(model.app_id)
+    }
+}
+
+pub struct BuiltDatabaseApplication {
+    desc: ApplicationDesc,
+    app_id: Option<GUID>,
+    _strings: Vec<Box<[u16]>>,
+}
+
+impl BuiltDatabaseApplication {
+    pub fn build(model: &md::StateObjectDatabaseApplication) -> Self {
+        let mut strings: Vec<Box<[u16]>> = Vec::new();
+        fn alloc_wide(strings: &mut Vec<Box<[u16]>>, value: &str) -> *const u16 {
+            let mut units = value.encode_utf16().collect::<Vec<u16>>();
+            units.push(0);
+            let boxed = units.into_boxed_slice();
+            let pointer = boxed.as_ptr();
+            strings.push(boxed);
+            pointer
+        }
+        let executable = alloc_wide(&mut strings, &model.executable);
+        let name = alloc_wide(&mut strings, &model.name);
+        let engine = alloc_wide(&mut strings, &model.engine);
+        Self {
+            desc: ApplicationDesc {
+                executable,
+                name,
+                version: model.version,
+                engine,
+                engine_version: model.engine_version,
+            },
+            app_id: model.app_id.map(guid_from_bytes),
+            _strings: strings,
+        }
+    }
+
+    pub fn desc(&self) -> *const ApplicationDesc {
+        &self.desc
+    }
+
+    pub fn app_id(&self) -> Option<*const GUID> {
+        self.app_id.as_ref().map(std::ptr::from_ref)
+    }
+}
+
+fn wide_zero_terminated(value: &str) -> Vec<u16> {
+    let mut units = value.encode_utf16().collect::<Vec<u16>>();
+    units.push(0);
+    units
+}
+
+fn database_result(result: HRESULT, what: &str) -> Result<(), String> {
+    if result.0 < 0 {
+        Err(format!("Direct3D 12 {what} failed: 0x{:08x}", result.0))
+    } else {
+        Ok(())
+    }
+}
+
+pub struct StateObjectDatabaseFactory {
+    raw: *mut c_void,
+    extended: bool,
+}
+
+impl StateObjectDatabaseFactory {
+    pub fn open() -> Result<Self, String> {
+        let mut failure = HRESULT(0);
+        for (iid, extended) in [
+            (&IID_STATE_OBJECT_DATABASE_FACTORY1, true),
+            (&IID_STATE_OBJECT_DATABASE_FACTORY, false),
+        ] {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let result = unsafe { get_interface(&CLSID_STATE_OBJECT_FACTORY, iid, &mut raw) };
+            if result.0 >= 0 && !raw.is_null() {
+                return Ok(Self { raw, extended });
+            }
+            if failure.0 == 0 {
+                failure = result;
+            }
+        }
+        Err(format!(
+            "D3D12GetInterface for ID3D12StateObjectDatabaseFactory failed: 0x{:08x}",
+            failure.0
+        ))
+    }
+
+    pub fn create_database(&self, path: &str, flags: u32) -> Result<StateObjectDatabase, String> {
+        let path = wide_zero_terminated(path);
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            PCWSTR,
+            i32,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 3)) };
+        let mut output: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            function(
+                self.raw,
+                PCWSTR(path.as_ptr()),
+                flags as i32,
+                &IID_STATE_OBJECT_DATABASE1,
+                &mut output,
+            )
+        };
+        database_result(result, "CreateStateObjectDatabase")?;
+        if output.is_null() {
+            return Err("Direct3D 12 CreateStateObjectDatabase returned no database".to_owned());
+        }
+        Ok(StateObjectDatabase {
+            raw: output,
+            extended: true,
+        })
+    }
+
+    pub fn create_database1(
+        &self,
+        path: &str,
+        desc: &StateObjectDatabaseDesc,
+    ) -> Result<StateObjectDatabase, String> {
+        if !self.extended {
+            return Err(
+                "Direct3D 12 state object database factory1 is unavailable for descriptor creation"
+                    .to_owned(),
+            );
+        }
+        let path = wide_zero_terminated(path);
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            PCWSTR,
+            *const StateObjectDatabaseDesc,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 4)) };
+        let mut output: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            function(
+                self.raw,
+                PCWSTR(path.as_ptr()),
+                desc,
+                std::ptr::null_mut(),
+                &IID_STATE_OBJECT_DATABASE1,
+                &mut output,
+            )
+        };
+        database_result(result, "CreateStateObjectDatabase1")?;
+        if output.is_null() {
+            return Err("Direct3D 12 CreateStateObjectDatabase1 returned no database".to_owned());
+        }
+        Ok(StateObjectDatabase {
+            raw: output,
+            extended: true,
+        })
+    }
+}
+
+impl Drop for StateObjectDatabaseFactory {
+    fn drop(&mut self) {
+        unsafe { release(self.raw) };
+    }
+}
+
+pub struct StateObjectDatabase {
+    raw: *mut c_void,
+    extended: bool,
+}
+
+impl StateObjectDatabase {
+    pub fn set_application_desc(&self, desc: *const ApplicationDesc) -> Result<(), String> {
+        let function: unsafe extern "system" fn(*mut c_void, *const ApplicationDesc) -> HRESULT =
+            unsafe { std::mem::transmute(slot_function(self.raw, 3)) };
+        database_result(
+            unsafe { function(self.raw, desc) },
+            "SetApplicationDescription",
+        )
+    }
+
+    pub fn set_application_desc1(
+        &self,
+        desc: *const ApplicationDesc,
+        app_id: *const GUID,
+    ) -> Result<(), String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *const ApplicationDesc,
+            *const GUID,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 13)) };
+        database_result(
+            unsafe { function(self.raw, desc, app_id) },
+            "SetApplicationDescription1",
+        )
+    }
+
+    pub fn store_pipeline_state_desc(
+        &self,
+        key: *const c_void,
+        key_size: u32,
+        version: u32,
+        desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+    ) -> Result<(), String> {
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            u32,
+            *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 5)) };
+        database_result(
+            unsafe { function(self.raw, key, key_size, version, desc) },
+            "StorePipelineStateDescription",
+        )
+    }
+
+    pub fn store_state_object_desc(
+        &self,
+        key: *const c_void,
+        key_size: u32,
+        version: u32,
+        desc: *const D3D12_STATE_OBJECT_DESC,
+        parent_key: *const c_void,
+        parent_key_size: u32,
+    ) -> Result<(), String> {
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            u32,
+            *const D3D12_STATE_OBJECT_DESC,
+            *const c_void,
+            u32,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 7)) };
+        database_result(
+            unsafe {
+                function(
+                    self.raw,
+                    key,
+                    key_size,
+                    version,
+                    desc,
+                    parent_key,
+                    parent_key_size,
+                )
+            },
+            "StoreStateObjectDescription",
+        )
+    }
+
+    pub fn begin_transaction(&self, kind: u32) -> Result<(), String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT =
+            unsafe { std::mem::transmute(slot_function(self.raw, 19)) };
+        database_result(
+            unsafe { function(self.raw, kind as i32) },
+            "BeginTransaction",
+        )
+    }
+
+    pub fn commit_transaction(&self) -> Result<(), String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            unsafe { std::mem::transmute(slot_function(self.raw, 20)) };
+        database_result(unsafe { function(self.raw) }, "CommitTransaction")
+    }
+
+    pub fn rollback_transaction(&self) -> Result<(), String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            unsafe { std::mem::transmute(slot_function(self.raw, 21)) };
+        database_result(unsafe { function(self.raw) }, "RollbackTransaction")
+    }
+
+    pub fn checkpoint(&self, mode: u32, journal_mode: u32) -> Result<i32, String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(*mut c_void, i32, i32, *mut i32) -> HRESULT =
+            unsafe { std::mem::transmute(slot_function(self.raw, 23)) };
+        let mut previous = 0i32;
+        let result = unsafe { function(self.raw, mode as i32, journal_mode as i32, &mut previous) };
+        database_result(result, "Checkpoint")?;
+        Ok(previous)
+    }
+
+    pub fn store_pipeline_state_desc1(
+        &self,
+        groups: *const DatabaseGroupKey,
+        versions: *const u32,
+        count: u32,
+        desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+    ) -> Result<(), String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *const DatabaseGroupKey,
+            *const u32,
+            u32,
+            *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 24)) };
+        database_result(
+            unsafe { function(self.raw, groups, versions, count, desc) },
+            "StorePipelineStateDescription1",
+        )
+    }
+
+    pub fn store_state_object_desc1(
+        &self,
+        groups: *const DatabaseGroupKey,
+        versions: *const u32,
+        count: u32,
+        desc: *const D3D12_STATE_OBJECT_DESC,
+        parent_group_key: *const DatabaseGroupKey,
+        created_object: *mut c_void,
+        grow_from_object: *mut c_void,
+    ) -> Result<(), String> {
+        if !self.extended {
+            return Err("Direct3D 12 state object database1 is unavailable".to_owned());
+        }
+        let function: unsafe extern "system" fn(
+            *mut c_void,
+            *const DatabaseGroupKey,
+            *const u32,
+            u32,
+            *const D3D12_STATE_OBJECT_DESC,
+            *const DatabaseGroupKey,
+            *mut c_void,
+            *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(slot_function(self.raw, 25)) };
+        database_result(
+            unsafe {
+                function(
+                    self.raw,
+                    groups,
+                    versions,
+                    count,
+                    desc,
+                    parent_group_key,
+                    created_object,
+                    grow_from_object,
+                )
+            },
+            "StoreStateObjectDescription1",
+        )
+    }
+}
+
+impl Drop for StateObjectDatabase {
+    fn drop(&mut self) {
+        unsafe { release(self.raw) };
     }
 }
 

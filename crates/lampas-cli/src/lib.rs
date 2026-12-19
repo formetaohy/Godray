@@ -67,6 +67,11 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("{command} does not support --json output")]
     JsonUnsupported { command: &'static str },
+    #[error("{command} is not supported for {api} captures")]
+    UnsupportedCommand {
+        command: &'static str,
+        api: &'static str,
+    },
     #[error("no program to launch; use -- <program> [args...]")]
     MissingProgram,
     #[error("{0}")]
@@ -1080,6 +1085,8 @@ enum Command {
     },
     #[command(about = "List pipelines")]
     Pipelines { capture: PathBuf },
+    #[command(about = "Show Direct3D 12 state object database capture state and operations")]
+    Databases { capture: PathBuf },
     #[command(about = "Report shader instrumentation metrics and captured values")]
     Instrumentation {
         #[command(flatten)]
@@ -2101,6 +2108,13 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         )?,
         Command::Annotations { .. } | Command::Annotate { .. } => {
             unreachable!("annotations dispatch before backend adapters")
+        }
+        Command::Databases { capture } => {
+            let api = lampas_format::RawFile::open(&capture)?.api;
+            return Err(Error::UnsupportedCommand {
+                command: "databases",
+                api: api.name(),
+            });
         }
         Command::Layer { manifest } => {
             let executable = std::env::current_exe()?;

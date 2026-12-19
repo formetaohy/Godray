@@ -311,7 +311,14 @@ fn event_kind(command: &md::Command) -> EventKind {
         | md::Command::DispatchThreadsPerTile { .. }
         | md::Command::DispatchNetwork { .. } => EventKind::Dispatch,
         md::Command::ExecuteIndirect { .. } => EventKind::ExecuteIndirect,
-        md::Command::CopyBufferToBuffer { .. } | md::Command::CopyTensor { .. } => EventKind::Copy,
+        md::Command::CopyBufferToBuffer { .. }
+        | md::Command::CopyTextureToTexture { .. }
+        | md::Command::CopyTextureToBuffer { .. }
+        | md::Command::CopyBufferToTexture { .. }
+        | md::Command::CopyTextureWhole { .. }
+        | md::Command::CopyTextureSlices { .. }
+        | md::Command::GenerateMipmaps { .. }
+        | md::Command::CopyTensor { .. } => EventKind::Copy,
         md::Command::FillBuffer { .. } => EventKind::Clear,
         md::Command::BeginRenderPass(_) => EventKind::RenderPass,
         md::Command::BuildAccelerationStructure { .. }
@@ -604,6 +611,36 @@ fn command_accesses(capture: &Capture, frame: u32, command: &md::Command) -> Vec
         } => {
             push_access(&mut out, *source, Access::Read);
             push_access(&mut out, *destination, Access::Write);
+        }
+        md::Command::CopyTextureToTexture {
+            source,
+            destination,
+            ..
+        }
+        | md::Command::CopyTextureToBuffer {
+            source,
+            destination,
+            ..
+        }
+        | md::Command::CopyBufferToTexture {
+            source,
+            destination,
+            ..
+        }
+        | md::Command::CopyTextureWhole {
+            source,
+            destination,
+        }
+        | md::Command::CopyTextureSlices {
+            source,
+            destination,
+            ..
+        } => {
+            push_access(&mut out, *source, Access::Read);
+            push_access(&mut out, *destination, Access::Write);
+        }
+        md::Command::GenerateMipmaps { texture } => {
+            push_access(&mut out, *texture, Access::ReadWrite);
         }
         md::Command::CopyTensor {
             source,

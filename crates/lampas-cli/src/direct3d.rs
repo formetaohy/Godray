@@ -799,6 +799,13 @@ pub(crate) fn dispatch(
             let data = session.direct3d(capture)?;
             Ok(Some(lampas_query::adapter::direct3d::pipelines_text(&data)))
         }
+        Command::Databases { capture } => {
+            if !is_direct3d(capture)? {
+                return Ok(None);
+            }
+            let data = session.direct3d(capture)?;
+            Ok(Some(lampas_query::adapter::direct3d::databases_text(&data)))
+        }
         Command::Draw { capture, event, .. } => {
             if !is_direct3d(capture)? {
                 return Ok(None);

@@ -240,9 +240,17 @@ fn records() -> Vec<md::Record> {
                 initial_capacity: 4,
             },
         },
-        md::Record::ResidencySetResources {
+        md::Record::ResidencySetState {
             set: id(203),
-            resources: vec![id(1), id(2)],
+            state: md::ResidencySetState {
+                resources: vec![id(1), id(2)],
+                committed: true,
+                requested: true,
+            },
+        },
+        md::Record::ResidencySetQueueBinding {
+            set: id(203),
+            attached: true,
         },
         md::Record::FrameBegin(1),
         md::Record::Commands {
@@ -349,10 +357,11 @@ fn metal_capture_file_round_trips_and_validates() {
     assert_eq!(capture.texture_view_pools.len(), 1);
     assert_eq!(capture.texture_views.len(), 2);
     assert_eq!(capture.residency_sets.len(), 1);
-    assert_eq!(
-        capture.residency_set_resources[&id(203)],
-        vec![id(1), id(2)]
-    );
+    let residency = &capture.residency_set_states[&id(203)];
+    assert_eq!(residency.resources, vec![id(1), id(2)]);
+    assert!(residency.committed);
+    assert!(residency.requested);
+    assert!(capture.residency_set_attached.contains(&id(203)));
     let summary = file::summary(&capture);
     assert!(summary.contains("graphics Metal"));
     assert!(summary.contains("resources 2"));
@@ -536,8 +545,8 @@ fn metal_capture_validates_metal4_attachment_views_barriers_and_store_actions() 
 
     let mut bad_residency = records();
     for record in &mut bad_residency {
-        if let md::Record::ResidencySetResources { resources, .. } = record {
-            *resources = vec![id(200)];
+        if let md::Record::ResidencySetState { state, .. } = record {
+            state.resources = vec![id(200)];
             break;
         }
     }
@@ -3004,4 +3013,133 @@ fn metal_capture_validates_tensor_heap_and_machine_learning_commands() {
     });
     let error = write_and_load("heap-content.lcap", heap_content);
     assert!(error.to_string().contains("carries no content"), "{error}");
+}
+
+#[test]
+fn metal_capture_validates_texture_copy_commands_and_residency_lifecycle() {
+    let dir = TempDir::new("texture-copy");
+    let mut records = records();
+    for record in &mut records {
+        if let md::Record::Commands { commands, .. } = record {
+            *commands = vec![
+                md::Command::BeginBlit,
+                md::Command::CopyTextureToTexture {
+                    source: id(2),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: [0, 0, 0],
+                    source_size: [1, 1, 1],
+                    destination: id(2),
+                    destination_slice: 0,
+                    destination_level: 1,
+                    destination_origin: [0, 0, 0],
+                },
+                md::Command::CopyTextureToBuffer {
+                    source: id(2),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: [0, 0, 0],
+                    source_size: [1, 1, 1],
+                    destination: id(1),
+                    destination_offset: 0,
+                    destination_bytes_per_row: 4,
+                    destination_bytes_per_image: 0,
+                    options: 1,
+                },
+                md::Command::CopyBufferToTexture {
+                    source: id(1),
+                    source_offset: 0,
+                    source_bytes_per_row: 4,
+                    source_bytes_per_image: 0,
+                    source_size: [1, 1, 1],
+                    destination: id(2),
+                    destination_slice: 0,
+                    destination_level: 1,
+                    destination_origin: [0, 0, 0],
+                    options: 2,
+                },
+                md::Command::CopyTextureWhole {
+                    source: id(2),
+                    destination: id(2),
+                },
+                md::Command::CopyTextureSlices {
+                    source: id(2),
+                    source_slice: 0,
+                    source_level: 0,
+                    destination: id(2),
+                    destination_slice: 0,
+                    destination_level: 0,
+                    slice_count: 1,
+                    level_count: 2,
+                },
+                md::Command::GenerateMipmaps { texture: id(2) },
+                md::Command::PushDebugGroup {
+                    label: "copy".to_owned(),
+                },
+                md::Command::PopDebugGroup,
+                md::Command::EndEncoding,
+            ];
+        }
+    }
+    let path = dir.path().join("texture-copy.lcap");
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    let summary = file::summary(&capture);
+    assert!(
+        summary.contains(
+            "residencySet 203 capacity 4 resources 2 committed true requested true attached true"
+        ),
+        "{summary}"
+    );
+    let validation = file::validate_text(&capture);
+    assert!(
+        validation.contains(
+            "residencySet 203 capacity 4 resources 2 committed true requested true attached true"
+        ),
+        "{validation}"
+    );
+
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+    let mut out_of_range = records.clone();
+    for record in &mut out_of_range {
+        if let md::Record::Commands { commands, .. } = record {
+            for command in commands {
+                if let md::Command::CopyTextureToBuffer {
+                    destination_bytes_per_row,
+                    ..
+                } = command
+                {
+                    *destination_bytes_per_row = 16;
+                }
+            }
+        }
+    }
+    let error = write_and_load("out-of-range.lcap", out_of_range);
+    assert!(error.to_string().contains("exceeds buffer"), "{error}");
+
+    let mut bad_level = records;
+    for record in &mut bad_level {
+        if let md::Record::Commands { commands, .. } = record {
+            for command in commands {
+                if let md::Command::GenerateMipmaps { .. } = command {
+                    *command = md::Command::CopyTextureSlices {
+                        source: id(2),
+                        source_slice: 0,
+                        source_level: 1,
+                        destination: id(2),
+                        destination_slice: 0,
+                        destination_level: 0,
+                        slice_count: 1,
+                        level_count: 2,
+                    };
+                }
+            }
+        }
+    }
+    let error = write_and_load("bad-level.lcap", bad_level);
+    assert!(error.to_string().contains("levels 1+2 exceed 2"), "{error}");
 }

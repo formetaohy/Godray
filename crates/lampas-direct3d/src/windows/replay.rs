@@ -16,6 +16,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{GUID, Interface, PCWSTR};
 
 use crate::file::{Capture, Error, Frame};
+mod database;
 mod video;
 use crate::windows::agility::{self, BuiltSessionDesc1};
 use crate::windows::barrier as barrier_state;
@@ -540,6 +541,7 @@ struct ReplayState {
     command_signatures: BTreeMap<ObjectId, ID3D12CommandSignature>,
     meta_commands: BTreeMap<ObjectId, ID3D12MetaCommand>,
     shader_cache_sessions: BTreeMap<ObjectId, ID3D12ShaderCacheSession>,
+    state_object_databases: BTreeMap<ObjectId, database::ReplayDatabase>,
     applied_psdb: Option<md::PsdbBinding>,
     in_flight: Vec<(ID3D12CommandAllocator, ReplayCommandList)>,
     keep_alive: Vec<Box<dyn Any>>,
@@ -1188,6 +1190,7 @@ impl ReplayState {
             command_signatures: BTreeMap::new(),
             meta_commands: BTreeMap::new(),
             shader_cache_sessions: BTreeMap::new(),
+            state_object_databases: BTreeMap::new(),
             applied_psdb: None,
             in_flight: Vec::new(),
             keep_alive: Vec::new(),
@@ -1405,6 +1408,7 @@ impl ReplayState {
                 .state_objects
                 .insert(id, unsafe { ID3D12StateObject::from_raw(raw) });
         }
+        database::create(&mut state, capture)?;
         for (&id, heap) in &capture.descriptor_heaps {
             let descriptor = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE(heap.heap_type as i32),

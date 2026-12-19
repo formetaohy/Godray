@@ -58,8 +58,8 @@ pub use resource::{
     FunctionDescriptor, FunctionGraph, FunctionNode, FunctionNodeArgument, HeapDesc, HeapPlacement,
     INDIRECT_COMMAND_CONCURRENT_DISPATCH, INDIRECT_COMMAND_CONCURRENT_DISPATCH_THREADS,
     IndirectCommandBufferDesc, LIBRARY_TYPE_DYNAMIC, LIBRARY_TYPE_EXECUTABLE, Library,
-    PreprocessorMacro, PreprocessorMacroValue, ResidencySetDesc, ResourceDesc, ResourceKind,
-    TextureDesc, TextureViewDesc, TextureViewDescriptorDesc, TextureViewPoolDesc,
+    PreprocessorMacro, PreprocessorMacroValue, ResidencySetDesc, ResidencySetState, ResourceDesc,
+    ResourceKind, TextureDesc, TextureViewDesc, TextureViewDescriptorDesc, TextureViewPoolDesc,
     TextureViewSource, function_constant_data_size,
 };
 pub use tensor::{
@@ -276,9 +276,13 @@ pub enum Record {
         id: ObjectId,
         desc: ResidencySetDesc,
     },
-    ResidencySetResources {
+    ResidencySetState {
         set: ObjectId,
-        resources: Vec<ObjectId>,
+        state: ResidencySetState,
+    },
+    ResidencySetQueueBinding {
+        set: ObjectId,
+        attached: bool,
     },
 }
 
@@ -321,7 +325,8 @@ impl Record {
             Self::TextureViewPool { .. } => ids::METAL_TEXTURE_VIEW_POOL,
             Self::TextureView { .. } => ids::METAL_TEXTURE_VIEW,
             Self::ResidencySet { .. } => ids::METAL_RESIDENCY_SET,
-            Self::ResidencySetResources { .. } => ids::METAL_RESIDENCY_SET_RESOURCES,
+            Self::ResidencySetState { .. } => ids::METAL_RESIDENCY_SET_STATE,
+            Self::ResidencySetQueueBinding { .. } => ids::METAL_RESIDENCY_SET_QUEUE_BINDING,
         }
     }
 
@@ -504,12 +509,13 @@ impl Record {
                 writer.u32(id.raw());
                 desc.encode(&mut writer);
             }
-            Self::ResidencySetResources { set, resources } => {
+            Self::ResidencySetState { set, state } => {
                 writer.u32(set.raw());
-                writer.count(resources.len())?;
-                for resource in resources {
-                    writer.u32(resource.raw());
-                }
+                state.encode(&mut writer)?;
+            }
+            Self::ResidencySetQueueBinding { set, attached } => {
+                writer.u32(set.raw());
+                writer.bool(*attached);
             }
         }
         Ok(writer.finish())
@@ -700,14 +706,16 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 desc: ResidencySetDesc::decode(&mut reader)?,
             }
-        } else if id == ids::METAL_RESIDENCY_SET_RESOURCES {
-            let set = ObjectId::from_raw(reader.u32()?);
-            let count = reader.count()?;
-            let mut resources = Vec::with_capacity(count.min(1 << 16));
-            for _ in 0..count {
-                resources.push(ObjectId::from_raw(reader.u32()?));
+        } else if id == ids::METAL_RESIDENCY_SET_STATE {
+            Self::ResidencySetState {
+                set: ObjectId::from_raw(reader.u32()?),
+                state: ResidencySetState::decode(&mut reader)?,
             }
-            Self::ResidencySetResources { set, resources }
+        } else if id == ids::METAL_RESIDENCY_SET_QUEUE_BINDING {
+            Self::ResidencySetQueueBinding {
+                set: ObjectId::from_raw(reader.u32()?),
+                attached: reader.bool()?,
+            }
         } else {
             return Err(Error::UnknownChunk(id));
         };

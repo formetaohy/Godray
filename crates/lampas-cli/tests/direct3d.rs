@@ -3987,3 +3987,157 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
         second.text
     );
 }
+
+#[test]
+fn direct3d_databases_reports_stored_operations_and_rejects_other_apis() {
+    let dir = TempDir::new("databases");
+    let capture = dir.path().join("databases.lcap");
+    let application = md::StateObjectDatabaseApplication {
+        executable: "game.exe".to_owned(),
+        name: "Game".to_owned(),
+        version: 1,
+        engine: "Engine".to_owned(),
+        engine_version: 2,
+        app_id: Some([5; 16]),
+    };
+    let pipeline = md::PipelineDesc::Stream(Box::new(md::StreamPipeline {
+        subobjects: vec![
+            md::PipelineSubobject::SerializedRootSignature(vec![1, 2, 3]),
+            md::PipelineSubobject::VertexShader(vec![4, 5, 6]),
+        ],
+    }));
+    let stored_state_object = || md::StateObjectDesc {
+        object_type: 2,
+        roots: vec![0],
+        subobjects: vec![md::StateSubobject::ExistingCollectionByKey {
+            key: b"collection.key".to_vec(),
+            exports: vec![md::ShaderExport {
+                name: "VSMain".to_owned(),
+                rename: None,
+                flags: 0,
+            }],
+        }],
+    };
+    let groups = vec![md::StateObjectDatabaseGroup {
+        key: b"group.key".to_vec(),
+        version: 4,
+    }];
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::StateObject {
+            id: ObjectId::from_raw(50),
+            state_object: md::StateObject {
+                base: None,
+                desc: md::StateObjectDesc {
+                    object_type: 1,
+                    roots: Vec::new(),
+                    subobjects: Vec::new(),
+                },
+            },
+        },
+        md::Record::StateObjectDatabase {
+            id: ObjectId::from_raw(60),
+            path: "game.sodb".to_owned(),
+            desc: md::StateObjectDatabaseDesc {
+                flags: 1,
+                journal_mode: Some(2),
+                busy_timeout_ms: Some(5000),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::SetApplicationDesc { application },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::StorePipelineStateDesc {
+                key: b"pso.key".to_vec(),
+                version: 1,
+                pipeline: pipeline.clone(),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::StorePipelineStateDesc1 {
+                groups: groups.clone(),
+                pipeline,
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::StoreStateObjectDesc {
+                key: b"so.key".to_vec(),
+                version: 2,
+                state_object: stored_state_object(),
+                parent_key: Some(b"parent.key".to_vec()),
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::StoreStateObjectDesc1 {
+                groups,
+                state_object: stored_state_object(),
+                parent_group_key: Some(b"parent.group".to_vec()),
+                created_object: Some(ObjectId::from_raw(50)),
+                grow_from_object: None,
+            },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::BeginTransaction { kind: 1 },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::CommitTransaction,
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::BeginTransaction { kind: 0 },
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::RollbackTransaction,
+        },
+        md::Record::StateObjectDatabaseOperation {
+            database: ObjectId::from_raw(60),
+            operation: md::StateObjectDatabaseOperation::Checkpoint {
+                mode: 1,
+                journal_mode: 2,
+                previous_journal_mode: Some(0),
+            },
+        },
+        md::Record::StateObjectDatabaseCapture(md::StateObjectDatabaseCapture {
+            enabled: true,
+            path: Some("capture.sodb".to_owned()),
+        }),
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("databases {quoted_capture}"));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    for expected in [
+        "databases 1",
+        "database-capture enabled=1 path=capture.sodb",
+        "database 60 path=game.sodb flags=0x1 journalMode=2 busyTimeoutMs=5000 operations=10",
+        "operation database=60 index=0 kind=set-application executable=game.exe name=Game version=1 engine=Engine engineVersion=2 appId=0x05050505050505050505050505050505",
+        "operation database=60 index=1 kind=store-pipeline key=pso.key version=1 pipeline=stream(subobjects=2)",
+        "operation database=60 index=2 kind=store-pipeline-groups groups=group.key@4 pipeline=stream(subobjects=2)",
+        "operation database=60 index=3 kind=store-state-object key=so.key version=2 parent=parent.key stateObject=type=2 roots=1 subobjects=1 libraries=0 exports=0 hitGroups=0 workGraphs=0 programs=0",
+        "operation database=60 index=4 kind=store-state-object-groups groups=group.key@4 parentGroup=parent.group created=50 growFrom=- stateObject=type=2 roots=1 subobjects=1 libraries=0 exports=0 hitGroups=0 workGraphs=0 programs=0",
+        "operation database=60 index=5 kind=begin-transaction type=1",
+        "operation database=60 index=6 kind=commit-transaction",
+        "operation database=60 index=7 kind=begin-transaction type=0",
+        "operation database=60 index=8 kind=rollback-transaction",
+        "operation database=60 index=9 kind=checkpoint mode=1 journalMode=2 previousJournalMode=0",
+    ] {
+        assert!(
+            reply.text.contains(expected),
+            "missing {expected:?} in {}",
+            reply.text
+        );
+    }
+    let vulkan = dir.path().join("vulkan.lcap");
+    write_vulkan_capture(&vulkan);
+    let reply = run_command(format!("databases {}", quoted(&vulkan)));
+    assert_failure(&reply, "databases is not supported for Vulkan captures");
+}

@@ -310,7 +310,7 @@ pub fn register_residency_set(
     retain(capturer, pointer);
     capturer
         .residency_sets
-        .insert(id, std::collections::BTreeSet::new());
+        .insert(id, super::state::ResidencySetRuntime::default());
     capturer.record(md::Record::ResidencySet { id, desc });
     let stack = capturer.capture_stack();
     if stack != 0 {
@@ -323,11 +323,27 @@ pub fn register_residency_set(
 }
 
 pub fn record_residency_set(capturer: &mut Capturer, set: ObjectId) {
-    let Some(resources) = capturer.residency_sets.get(&set) else {
+    let Some(runtime) = capturer.residency_sets.get(&set) else {
         return;
     };
-    let resources = resources.iter().copied().collect();
-    capturer.record(md::Record::ResidencySetResources { set, resources });
+    let state = md::ResidencySetState {
+        resources: runtime.resources.iter().copied().collect(),
+        committed: runtime.committed,
+        requested: runtime.requested,
+    };
+    capturer.record(md::Record::ResidencySetState { set, state });
+}
+
+pub fn record_residency_set_queue_binding(capturer: &mut Capturer, set: ObjectId, attached: bool) {
+    let Some(runtime) = capturer.residency_sets.get_mut(&set) else {
+        capturer.note_blocker("Metal residency set was not created through a captured call");
+        return;
+    };
+    if runtime.attached == attached {
+        return;
+    }
+    runtime.attached = attached;
+    capturer.record(md::Record::ResidencySetQueueBinding { set, attached });
 }
 
 pub fn collect_command_resource_ids(

@@ -3349,3 +3349,109 @@ fn metal_capture_reports_machine_learning_resources_pipelines_and_content() {
         validate.text
     );
 }
+
+#[test]
+fn metal_blit_texture_copy_and_mipmap_commands_report_and_validate() {
+    let dir = TempDir::new("blit-copies");
+    let capture = dir.path().join("metal.lcap");
+    let mut records = capture_records();
+    for record in &mut records {
+        if let md::Record::Commands { commands, .. } = record {
+            commands.extend([
+                md::Command::BeginBlit,
+                md::Command::CopyTextureToBuffer {
+                    source: id(2),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: [0, 0, 0],
+                    source_size: [1, 1, 1],
+                    destination: id(1),
+                    destination_offset: 0,
+                    destination_bytes_per_row: 4,
+                    destination_bytes_per_image: 0,
+                    options: 1,
+                },
+                md::Command::CopyBufferToTexture {
+                    source: id(1),
+                    source_offset: 0,
+                    source_bytes_per_row: 4,
+                    source_bytes_per_image: 0,
+                    source_size: [1, 1, 1],
+                    destination: id(2),
+                    destination_slice: 0,
+                    destination_level: 0,
+                    destination_origin: [1, 1, 0],
+                    options: 2,
+                },
+                md::Command::CopyTextureToTexture {
+                    source: id(2),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: [0, 0, 0],
+                    source_size: [1, 1, 1],
+                    destination: id(2),
+                    destination_slice: 0,
+                    destination_level: 0,
+                    destination_origin: [0, 0, 0],
+                },
+                md::Command::CopyTextureWhole {
+                    source: id(2),
+                    destination: id(2),
+                },
+                md::Command::CopyTextureSlices {
+                    source: id(2),
+                    source_slice: 0,
+                    source_level: 0,
+                    destination: id(2),
+                    destination_slice: 0,
+                    destination_level: 0,
+                    slice_count: 1,
+                    level_count: 1,
+                },
+                md::Command::GenerateMipmaps { texture: id(2) },
+                md::Command::PushDebugGroup {
+                    label: "post-copy".to_owned(),
+                },
+                md::Command::PopDebugGroup,
+                md::Command::EndEncoding,
+            ]);
+        }
+    }
+    metal_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    for expected in [
+        "event 7 begin-blit",
+        "event 8 copy-texture-to-buffer 2@0:0 origin 0,0,0 size 1,1,1 -> 1@0 row 4 image 0 options 1",
+        "event 9 copy-buffer-to-texture 1@0 row 4 image 0 size 1,1,1 -> 2@0:0 origin 1,1,0 options 2",
+        "event 10 copy-texture 2@0:0 origin 0,0,0 size 1,1,1 -> 2@0:0 origin 0,0,0",
+        "event 11 copy-texture 2 -> 2",
+        "event 12 copy-texture-slices 2@0:0 -> 2@0:0 slices 1 levels 1",
+        "event 13 generate-mipmaps 2",
+        "event 14 push-debug-group \"post-copy\"",
+        "event 15 pop-debug-group",
+        "event 16 end-encoding",
+    ] {
+        assert!(
+            events.text.contains(expected),
+            "missing {expected:?} in {}",
+            events.text
+        );
+    }
+    let usage = run_command(format!("usage {quoted_capture} 2"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    for expected in [
+        "10 read-write copy-texture 2@0:0 origin 0,0,0 size 1,1,1 -> 2@0:0 origin 0,0,0",
+        "12 read-write copy-texture-slices 2@0:0 -> 2@0:0 slices 1 levels 1",
+        "13 read-write generate-mipmaps 2",
+    ] {
+        assert!(
+            usage.text.contains(expected),
+            "missing {expected:?} in {}",
+            usage.text
+        );
+    }
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+}

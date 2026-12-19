@@ -88,7 +88,8 @@ pub struct Capture {
     pub texture_view_pools: BTreeMap<ObjectId, md::TextureViewPoolDesc>,
     pub texture_views: BTreeMap<ObjectId, md::TextureViewDesc>,
     pub residency_sets: BTreeMap<ObjectId, md::ResidencySetDesc>,
-    pub residency_set_resources: BTreeMap<ObjectId, Vec<ObjectId>>,
+    pub residency_set_states: BTreeMap<ObjectId, md::ResidencySetState>,
+    pub residency_set_attached: BTreeSet<ObjectId>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
     pub shader_overrides: BTreeSet<ObjectId>,
@@ -136,7 +137,8 @@ impl Capture {
             texture_view_pools: BTreeMap::new(),
             texture_views: BTreeMap::new(),
             residency_sets: BTreeMap::new(),
-            residency_set_resources: BTreeMap::new(),
+            residency_set_states: BTreeMap::new(),
+            residency_set_attached: BTreeSet::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
@@ -478,8 +480,15 @@ impl Capture {
                         });
                     }
                 }
-                md::Record::ResidencySetResources { set, resources } => {
-                    capture.residency_set_resources.insert(set, resources);
+                md::Record::ResidencySetState { set, state } => {
+                    capture.residency_set_states.insert(set, state);
+                }
+                md::Record::ResidencySetQueueBinding { set, attached } => {
+                    if attached {
+                        capture.residency_set_attached.insert(set);
+                    } else {
+                        capture.residency_set_attached.remove(&set);
+                    }
                 }
             }
         }
@@ -1341,20 +1350,28 @@ impl Capture {
                 )));
             }
         }
-        for (&set, resources) in &self.residency_set_resources {
+        for (&set, state) in &self.residency_set_states {
             if !self.residency_sets.contains_key(&set) {
                 return Err(Error::MissingObject {
                     kind: "residency set",
                     id: set.raw(),
                 });
             }
-            for &resource in resources {
+            for &resource in &state.resources {
                 if !valid_allocation(resource) {
                     return Err(Error::MissingObject {
                         kind: "residency allocation",
                         id: resource.raw(),
                     });
                 }
+            }
+        }
+        for &set in &self.residency_set_attached {
+            if !self.residency_sets.contains_key(&set) {
+                return Err(Error::MissingObject {
+                    kind: "residency set",
+                    id: set.raw(),
+                });
             }
         }
         for ((frame, resource, _), data) in &self.contents {
@@ -1867,6 +1884,182 @@ impl Capture {
                         "metal frame {frame} buffer fill exceeds {buffer_length} bytes"
                     )));
                 }
+            }
+            md::Command::CopyTextureToTexture {
+                source,
+                source_slice,
+                source_level,
+                source_origin,
+                source_size,
+                destination,
+                destination_slice,
+                destination_level,
+                destination_origin,
+            } => {
+                let source_desc = self.validate_texture_region(
+                    frame,
+                    *source,
+                    *source_slice,
+                    *source_level,
+                    *source_origin,
+                    *source_size,
+                    "texture copy source",
+                )?;
+                let destination_desc = self.validate_texture_region(
+                    frame,
+                    *destination,
+                    *destination_slice,
+                    *destination_level,
+                    *destination_origin,
+                    *source_size,
+                    "texture copy destination",
+                )?;
+                if source_desc.pixel_format != destination_desc.pixel_format
+                    || source_desc.sample_count != destination_desc.sample_count
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} texture copy formats or sample counts differ"
+                    )));
+                }
+            }
+            md::Command::CopyTextureToBuffer {
+                source,
+                source_slice,
+                source_level,
+                source_origin,
+                source_size,
+                destination,
+                destination_offset,
+                destination_bytes_per_row,
+                destination_bytes_per_image,
+                ..
+            } => {
+                let _ = self.validate_texture_region(
+                    frame,
+                    *source,
+                    *source_slice,
+                    *source_level,
+                    *source_origin,
+                    *source_size,
+                    "texture to buffer copy source",
+                )?;
+                self.validate_texture_buffer_copy(
+                    frame,
+                    *destination,
+                    *destination_offset,
+                    *destination_bytes_per_row,
+                    *destination_bytes_per_image,
+                    source_size[1],
+                    source_size[2],
+                    "texture to buffer copy",
+                )?;
+            }
+            md::Command::CopyBufferToTexture {
+                source,
+                source_offset,
+                source_bytes_per_row,
+                source_bytes_per_image,
+                source_size,
+                destination,
+                destination_slice,
+                destination_level,
+                destination_origin,
+                ..
+            } => {
+                let _ = self.validate_texture_region(
+                    frame,
+                    *destination,
+                    *destination_slice,
+                    *destination_level,
+                    *destination_origin,
+                    *source_size,
+                    "buffer to texture copy destination",
+                )?;
+                self.validate_texture_buffer_copy(
+                    frame,
+                    *source,
+                    *source_offset,
+                    *source_bytes_per_row,
+                    *source_bytes_per_image,
+                    source_size[1],
+                    source_size[2],
+                    "buffer to texture copy",
+                )?;
+            }
+            md::Command::CopyTextureWhole {
+                source,
+                destination,
+            } => {
+                let source_entry = self.require_texture(*source)?;
+                let destination_entry = self.require_texture(*destination)?;
+                let (
+                    md::ResourceKind::Texture(source_desc),
+                    md::ResourceKind::Texture(destination_desc),
+                ) = (
+                    &source_entry.resource.kind,
+                    &destination_entry.resource.kind,
+                )
+                else {
+                    unreachable!("require_texture validated texture kinds");
+                };
+                if source_desc.pixel_format != destination_desc.pixel_format
+                    || source_desc.sample_count != destination_desc.sample_count
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} whole texture copy formats or sample counts differ"
+                    )));
+                }
+            }
+            md::Command::CopyTextureSlices {
+                source,
+                source_slice,
+                source_level,
+                destination,
+                destination_slice,
+                destination_level,
+                slice_count,
+                level_count,
+            } => {
+                let source_entry = self.require_texture(*source)?;
+                let destination_entry = self.require_texture(*destination)?;
+                let (
+                    md::ResourceKind::Texture(source_desc),
+                    md::ResourceKind::Texture(destination_desc),
+                ) = (
+                    &source_entry.resource.kind,
+                    &destination_entry.resource.kind,
+                )
+                else {
+                    unreachable!("require_texture validated texture kinds");
+                };
+                if source_desc.pixel_format != destination_desc.pixel_format
+                    || source_desc.sample_count != destination_desc.sample_count
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} slice texture copy formats or sample counts differ"
+                    )));
+                }
+                self.validate_texture_slice_range(
+                    frame,
+                    "slice copy source",
+                    source_desc,
+                    *source_slice,
+                    *source_level,
+                    *slice_count,
+                    *level_count,
+                )?;
+                self.validate_texture_slice_range(
+                    frame,
+                    "slice copy destination",
+                    destination_desc,
+                    *destination_slice,
+                    *destination_level,
+                    *slice_count,
+                    *level_count,
+                )?;
+            }
+            md::Command::GenerateMipmaps { texture } => {
+                let _ = self.require_texture(*texture)?;
             }
             md::Command::DrawPrimitivesIndirect {
                 indirect_buffer,
@@ -2842,6 +3035,171 @@ impl Capture {
         }
     }
 
+    fn texture_slices(desc: &md::TextureDesc) -> u32 {
+        match desc.texture_type {
+            layout::TEXTURE_TYPE_CUBE | layout::TEXTURE_TYPE_CUBE_ARRAY => {
+                desc.array_length.max(1).saturating_mul(6)
+            }
+            layout::TEXTURE_TYPE_3D => 1,
+            _ => desc.array_length.max(1),
+        }
+    }
+
+    fn validate_texture_region(
+        &self,
+        frame: u32,
+        resource: ObjectId,
+        slice: u32,
+        level: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+        what: &str,
+    ) -> Result<md::TextureDesc, Error> {
+        let entry = self.require_texture(resource)?;
+        let md::ResourceKind::Texture(desc) = entry.resource.kind else {
+            unreachable!("require_texture validated texture kind");
+        };
+        let levels = desc.mipmap_level_count.max(1);
+        if level >= levels {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} level {level} exceeds {levels} mip levels of texture {}",
+                resource.raw()
+            )));
+        }
+        let slices = Self::texture_slices(&desc);
+        if slice >= slices {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} slice {slice} exceeds {slices} slices of texture {}",
+                resource.raw()
+            )));
+        }
+        let (dimensions, extent) = match desc.texture_type {
+            layout::TEXTURE_TYPE_1D | layout::TEXTURE_TYPE_1D_ARRAY => {
+                (1usize, [(desc.width.max(1) >> level).max(1), 1, 1])
+            }
+            layout::TEXTURE_TYPE_3D => (
+                3usize,
+                [
+                    (desc.width.max(1) >> level).max(1),
+                    (desc.height.max(1) >> level).max(1),
+                    (desc.depth.max(1) >> level).max(1),
+                ],
+            ),
+            _ => (
+                2usize,
+                [
+                    (desc.width.max(1) >> level).max(1),
+                    (desc.height.max(1) >> level).max(1),
+                    1,
+                ],
+            ),
+        };
+        for index in 0..3 {
+            if size[index] == 0 {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} {what} has zero extent on dimension {index}"
+                )));
+            }
+            if index >= dimensions {
+                if size[index] != 1 || origin[index] != 0 {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} {what} uses dimension {index} beyond the texture type"
+                    )));
+                }
+                continue;
+            }
+            let end = u64::from(origin[index]).saturating_add(u64::from(size[index]));
+            if end > u64::from(extent[index]) {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} {what} region exceeds texture {} extent {} at level {level}",
+                    resource.raw(),
+                    extent[index]
+                )));
+            }
+        }
+        Ok(desc)
+    }
+
+    fn validate_texture_buffer_copy(
+        &self,
+        frame: u32,
+        buffer: ObjectId,
+        offset: u64,
+        bytes_per_row: u64,
+        bytes_per_image: u64,
+        height: u32,
+        depth: u32,
+        what: &str,
+    ) -> Result<(), Error> {
+        let length = self.buffer_length(buffer)?;
+        if bytes_per_row == 0 {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} has zero bytes per row"
+            )));
+        }
+        let depth = u64::from(depth.max(1));
+        let rows = u64::from(height.max(1));
+        if depth > 1 && bytes_per_image == 0 {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} has zero bytes per image for depth {depth}"
+            )));
+        }
+        let image_bytes = if depth > 1 {
+            bytes_per_image.saturating_mul(depth - 1)
+        } else {
+            0
+        };
+        let row_bytes = bytes_per_row.checked_mul(rows).ok_or_else(|| {
+            Error::Metal(format!("metal frame {frame} {what} row bytes overflow"))
+        })?;
+        let span = image_bytes
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::Metal(format!("metal frame {frame} {what} size overflow")))?;
+        if offset.checked_add(span).is_none_or(|end| end > length) {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} exceeds buffer {} length {length}",
+                buffer.raw()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_texture_slice_range(
+        &self,
+        frame: u32,
+        what: &str,
+        desc: &md::TextureDesc,
+        slice: u32,
+        level: u32,
+        slice_count: u32,
+        level_count: u32,
+    ) -> Result<(), Error> {
+        if slice_count == 0 || level_count == 0 {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} has a zero slice or level count"
+            )));
+        }
+        let slices = Self::texture_slices(desc);
+        let levels = desc.mipmap_level_count.max(1);
+        if slice
+            .checked_add(slice_count)
+            .is_none_or(|end| end > slices)
+        {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} slices {slice}+{slice_count} exceed {slices}"
+            )));
+        }
+        if level
+            .checked_add(level_count)
+            .is_none_or(|end| end > levels)
+        {
+            return Err(Error::Metal(format!(
+                "metal frame {frame} {what} levels {level}+{level_count} exceed {levels}"
+            )));
+        }
+        Ok(())
+    }
+
     fn buffer_length(&self, resource: ObjectId) -> Result<u64, Error> {
         let entry = self.require_buffer(resource)?;
         let md::ResourceKind::Buffer(desc) = entry.resource.kind else {
@@ -3656,6 +4014,18 @@ pub fn summary(capture: &Capture) -> String {
     );
     let _ = writeln!(out, "textureViews {}\n", capture.texture_views.len());
     let _ = writeln!(out, "residencySets {}\n", capture.residency_sets.len());
+    for (&set, desc) in &capture.residency_sets {
+        let state = capture.residency_set_states.get(&set);
+        let _ = writeln!(
+            out,
+            "residencySet {set} capacity {} resources {} committed {} requested {} attached {}\n",
+            desc.initial_capacity,
+            state.map_or(0, |state| state.resources.len()),
+            state.is_some_and(|state| state.committed),
+            state.is_some_and(|state| state.requested),
+            capture.residency_set_attached.contains(&set)
+        );
+    }
     let _ = writeln!(
         out,
         "depthStencilStates {}\n",
@@ -3736,6 +4106,18 @@ pub fn validate_text(capture: &Capture) -> String {
     );
     let _ = writeln!(out, "textureViews {}\n", capture.texture_views.len());
     let _ = writeln!(out, "residencySets {}\n", capture.residency_sets.len());
+    for (&set, desc) in &capture.residency_sets {
+        let state = capture.residency_set_states.get(&set);
+        let _ = writeln!(
+            out,
+            "residencySet {set} capacity {} resources {} committed {} requested {} attached {}\n",
+            desc.initial_capacity,
+            state.map_or(0, |state| state.resources.len()),
+            state.is_some_and(|state| state.committed),
+            state.is_some_and(|state| state.requested),
+            capture.residency_set_attached.contains(&set)
+        );
+    }
     let _ = writeln!(out, "samplers {}\n", capture.samplers.len());
     let _ = writeln!(out, "argumentTables {}\n", capture.argument_tables.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());

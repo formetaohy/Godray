@@ -292,12 +292,62 @@ fn sample_command(index: usize) -> md::Command {
             before_stages: md::BARRIER_ALL_STAGES,
             visibility: 3,
         }),
+        61 => md::Command::CopyTextureToTexture {
+            source: id(10),
+            source_slice: 1,
+            source_level: 2,
+            source_origin: [1, 2, 3],
+            source_size: [4, 5, 6],
+            destination: id(11),
+            destination_slice: 3,
+            destination_level: 4,
+            destination_origin: [5, 6, 7],
+        },
+        62 => md::Command::CopyTextureToBuffer {
+            source: id(10),
+            source_slice: 0,
+            source_level: 0,
+            source_origin: [0, 0, 0],
+            source_size: [4, 4, 1],
+            destination: id(31),
+            destination_offset: 8,
+            destination_bytes_per_row: 16,
+            destination_bytes_per_image: 0,
+            options: 1,
+        },
+        63 => md::Command::CopyBufferToTexture {
+            source: id(30),
+            source_offset: 16,
+            source_bytes_per_row: 16,
+            source_bytes_per_image: 0,
+            source_size: [4, 4, 1],
+            destination: id(11),
+            destination_slice: 2,
+            destination_level: 1,
+            destination_origin: [1, 1, 0],
+            options: 2,
+        },
+        64 => md::Command::CopyTextureWhole {
+            source: id(10),
+            destination: id(11),
+        },
+        65 => md::Command::CopyTextureSlices {
+            source: id(10),
+            source_slice: 1,
+            source_level: 2,
+            destination: id(11),
+            destination_slice: 3,
+            destination_level: 4,
+            slice_count: 5,
+            level_count: 6,
+        },
+        66 => md::Command::GenerateMipmaps { texture: id(11) },
         _ => unreachable!("sample command index out of range"),
     }
 }
 
 fn records() -> Vec<md::Record> {
-    let commands = (0..61).map(sample_command).collect();
+    let commands = (0..67).map(sample_command).collect();
     vec![
         md::Record::CaptureInfo(md::CaptureInfo {
             tool_version: "0.1.0".to_owned(),
@@ -605,9 +655,17 @@ fn records() -> Vec<md::Record> {
                 initial_capacity: 4,
             },
         },
-        md::Record::ResidencySetResources {
+        md::Record::ResidencySetState {
             set: id(83),
-            resources: vec![id(1), id(2)],
+            state: md::ResidencySetState {
+                resources: vec![id(1), id(2)],
+                committed: true,
+                requested: true,
+            },
+        },
+        md::Record::ResidencySetQueueBinding {
+            set: id(83),
+            attached: true,
         },
         md::Record::FrameBegin(1),
         md::Record::Commands { frame: 1, commands },

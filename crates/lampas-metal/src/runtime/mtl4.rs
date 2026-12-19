@@ -558,10 +558,85 @@ fn install_residency_set(set: *mut AnyObject) {
         sel!(removeAllAllocations),
         replacement_residency_remove_all as *const () as usize,
     );
+    let _ = hook::install_optional(
+        set,
+        "commit",
+        sel!(commit),
+        replacement_residency_commit as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        set,
+        "requestResidency",
+        sel!(requestResidency),
+        replacement_residency_request as *const () as usize,
+    );
+    let _ = hook::install_optional(
+        set,
+        "endResidency",
+        sel!(endResidency),
+        replacement_residency_end as *const () as usize,
+    );
 }
 
 fn residency_set_id(capturer: &Capturer, pointer: *mut AnyObject) -> Option<ObjectId> {
     capturer.lookup(pointer as usize, ObjectKind::ResidencySet)
+}
+
+unsafe extern "C-unwind" fn replacement_residency_commit(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "commit",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        if let Some(runtime) = capturer.residency_sets.get_mut(&set) {
+            runtime.committed = true;
+            metadata::record_residency_set(capturer, set);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_residency_request(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "requestResidency",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        if let Some(runtime) = capturer.residency_sets.get_mut(&set) {
+            runtime.requested = true;
+            metadata::record_residency_set(capturer, set);
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_residency_end(this: *mut AnyObject, sel: Sel) {
+    let call = orig!(
+        "endResidency",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+    );
+    unsafe { call(this, sel) };
+    state::observe(|capturer| {
+        let Some(set) = residency_set_id(capturer, this) else {
+            capturer.note_blocker("Metal residency set was not created through a captured call");
+            return;
+        };
+        if let Some(runtime) = capturer.residency_sets.get_mut(&set) {
+            runtime.requested = false;
+            metadata::record_residency_set(capturer, set);
+        }
+    });
 }
 
 unsafe extern "C-unwind" fn replacement_residency_add_allocation(
@@ -582,12 +657,12 @@ unsafe extern "C-unwind" fn replacement_residency_add_allocation(
         };
         match metadata::residency_allocation(capturer, allocation) {
             Some(resource) => {
-                capturer
-                    .residency_sets
-                    .entry(set)
-                    .or_default()
-                    .insert(resource);
-                metadata::record_residency_set(capturer, set);
+                if let Some(runtime) = capturer.residency_sets.get_mut(&set)
+                    && runtime.resources.insert(resource)
+                {
+                    runtime.committed = false;
+                    metadata::record_residency_set(capturer, set);
+                }
             }
             None => capturer
                 .note_blocker("Metal residency set added an allocation the capture does not hold"),
@@ -617,11 +692,9 @@ unsafe extern "C-unwind" fn replacement_residency_add_allocations(
             for &allocation in unsafe { std::slice::from_raw_parts(allocations, count) } {
                 match metadata::residency_allocation(capturer, allocation) {
                     Some(resource) => {
-                        changed |= capturer
-                            .residency_sets
-                            .entry(set)
-                            .or_default()
-                            .insert(resource);
+                        if let Some(runtime) = capturer.residency_sets.get_mut(&set) {
+                            changed |= runtime.resources.insert(resource);
+                        }
                     }
                     None => capturer.note_blocker(
                         "Metal residency set added an allocation the capture does not hold",
@@ -629,7 +702,8 @@ unsafe extern "C-unwind" fn replacement_residency_add_allocations(
                 }
             }
         }
-        if changed {
+        if changed && let Some(runtime) = capturer.residency_sets.get_mut(&set) {
+            runtime.committed = false;
             metadata::record_residency_set(capturer, set);
         }
     });
@@ -652,12 +726,10 @@ unsafe extern "C-unwind" fn replacement_residency_remove_allocation(
             return;
         };
         if let Some(resource) = metadata::residency_allocation(capturer, allocation)
-            && capturer
-                .residency_sets
-                .entry(set)
-                .or_default()
-                .remove(&resource)
+            && let Some(runtime) = capturer.residency_sets.get_mut(&set)
+            && runtime.resources.remove(&resource)
         {
+            runtime.committed = false;
             metadata::record_residency_set(capturer, set);
         }
     });
@@ -684,17 +756,14 @@ unsafe extern "C-unwind" fn replacement_residency_remove_allocations(
         if !allocations.is_null() && count > 0 {
             for &allocation in unsafe { std::slice::from_raw_parts(allocations, count) } {
                 if let Some(resource) = metadata::residency_allocation(capturer, allocation)
-                    && capturer
-                        .residency_sets
-                        .entry(set)
-                        .or_default()
-                        .remove(&resource)
+                    && let Some(runtime) = capturer.residency_sets.get_mut(&set)
                 {
-                    changed = true;
+                    changed |= runtime.resources.remove(&resource);
                 }
             }
         }
-        if changed {
+        if changed && let Some(runtime) = capturer.residency_sets.get_mut(&set) {
+            runtime.committed = false;
             metadata::record_residency_set(capturer, set);
         }
     });
@@ -712,10 +781,11 @@ unsafe extern "C-unwind" fn replacement_residency_remove_all(this: *mut AnyObjec
             capturer.note_blocker("Metal residency set was not created through a captured call");
             return;
         };
-        if let Some(resources) = capturer.residency_sets.get_mut(&set)
-            && !resources.is_empty()
+        if let Some(runtime) = capturer.residency_sets.get_mut(&set)
+            && !runtime.resources.is_empty()
         {
-            resources.clear();
+            runtime.resources.clear();
+            runtime.committed = false;
             metadata::record_residency_set(capturer, set);
         }
     });
@@ -842,6 +912,7 @@ fn install_queue(queue: *mut AnyObject) {
         sel!(signalDrawable:),
         replacement_mtl4_signal_drawable as *const () as usize,
     );
+    hook::install_residency_queue_hooks(queue);
 }
 
 fn install_command_buffer(command_buffer: *mut AnyObject) {
@@ -3753,6 +3824,7 @@ fn install_mtl4_compute_encoder(encoder: *mut AnyObject) {
         sel!(fillBuffer:range:value:),
         replacement_mtl4_fill_buffer as *const () as usize,
     );
+    hook::install_blit_texture_hooks(encoder);
     let _ = hook::install_optional(
         encoder,
         "executeCommandsInBuffer:withRange:",

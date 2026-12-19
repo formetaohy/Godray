@@ -1,5 +1,6 @@
 pub mod acceleration;
 pub mod constants;
+pub mod database;
 pub mod fault;
 pub mod history;
 pub mod input;
@@ -16,6 +17,7 @@ pub mod view;
 pub use crate::adapter::direct3d::fault::debug_message_line;
 pub use acceleration::acceleration_text;
 pub use constants::constants_text;
+pub use database::databases_text;
 pub use fault::debug_messages_text;
 pub use fault::fault_report_text;
 pub use history::history_text;

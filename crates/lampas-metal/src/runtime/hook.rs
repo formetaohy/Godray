@@ -377,6 +377,112 @@ pub(super) fn install_queue(queue: *mut AnyObject) {
         sel!(commandBufferWithUnretainedReferences),
         replacement_command_buffer_unretained as *const () as usize,
     );
+    install_residency_queue_hooks(queue);
+}
+
+pub(super) fn install_residency_queue_hooks(queue: *mut AnyObject) {
+    let _ = install_optional(
+        queue,
+        "addResidencySet:",
+        sel!(addResidencySet:),
+        replacement_queue_add_residency_set as *const () as usize,
+    );
+    let _ = install_optional(
+        queue,
+        "addResidencySets:count:",
+        sel!(addResidencySets:count:),
+        replacement_queue_add_residency_sets as *const () as usize,
+    );
+    let _ = install_optional(
+        queue,
+        "removeResidencySet:",
+        sel!(removeResidencySet:),
+        replacement_queue_remove_residency_set as *const () as usize,
+    );
+    let _ = install_optional(
+        queue,
+        "removeResidencySets:count:",
+        sel!(removeResidencySets:count:),
+        replacement_queue_remove_residency_sets as *const () as usize,
+    );
+}
+
+fn residency_queue_set(capturer: &mut Capturer, pointer: *mut AnyObject, attached: bool) {
+    if let Some(set) = capturer.lookup(pointer as usize, ObjectKind::ResidencySet) {
+        metadata::record_residency_set_queue_binding(capturer, set, attached);
+    } else {
+        capturer.note_blocker("Metal residency set was not created through a captured call");
+    }
+}
+
+unsafe extern "C-unwind" fn replacement_queue_add_residency_set(
+    this: *mut AnyObject,
+    sel: Sel,
+    set: *mut AnyObject,
+) {
+    let call = original!(
+        "addResidencySet:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, set) };
+    state::observe(|capturer| residency_queue_set(capturer, set, true));
+}
+
+unsafe extern "C-unwind" fn replacement_queue_add_residency_sets(
+    this: *mut AnyObject,
+    sel: Sel,
+    sets: *const *mut AnyObject,
+    count: usize,
+) {
+    let call = original!(
+        "addResidencySets:count:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, sets, count) };
+    state::observe(|capturer| {
+        if !sets.is_null() && count > 0 {
+            for &set in unsafe { std::slice::from_raw_parts(sets, count) } {
+                residency_queue_set(capturer, set, true);
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_queue_remove_residency_set(
+    this: *mut AnyObject,
+    sel: Sel,
+    set: *mut AnyObject,
+) {
+    let call = original!(
+        "removeResidencySet:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, set) };
+    state::observe(|capturer| residency_queue_set(capturer, set, false));
+}
+
+unsafe extern "C-unwind" fn replacement_queue_remove_residency_sets(
+    this: *mut AnyObject,
+    sel: Sel,
+    sets: *const *mut AnyObject,
+    count: usize,
+) {
+    let call = original!(
+        "removeResidencySets:count:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const *mut AnyObject, usize)
+    );
+    unsafe { call(this, sel, sets, count) };
+    state::observe(|capturer| {
+        if !sets.is_null() && count > 0 {
+            for &set in unsafe { std::slice::from_raw_parts(sets, count) } {
+                residency_queue_set(capturer, set, false);
+            }
+        }
+    });
 }
 
 pub(super) fn install_library(library: *mut AnyObject) {
@@ -1189,11 +1295,63 @@ fn install_blit_encoder(encoder: *mut AnyObject) {
         sel!(fillBuffer:range:value:),
         replacement_fill_buffer as *const () as usize,
     );
+    install_blit_texture_hooks(encoder);
     let _ = install(
         encoder,
         "endEncoding",
         sel!(endEncoding),
         replacement_end_encoding as *const () as usize,
+    );
+}
+
+pub(super) fn install_blit_texture_hooks(encoder: *mut AnyObject) {
+    let _ = install_optional(
+        encoder,
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+        sel!(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:),
+        replacement_copy_texture_to_texture as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+        sel!(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:),
+        replacement_copy_texture_to_buffer as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
+        sel!(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:),
+        replacement_copy_texture_to_buffer_options as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+        sel!(copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:),
+        replacement_copy_buffer_to_texture as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
+        sel!(copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:),
+        replacement_copy_buffer_to_texture_options as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyFromTexture:toTexture:",
+        sel!(copyFromTexture:toTexture:),
+        replacement_copy_texture_whole as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
+        sel!(copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:),
+        replacement_copy_texture_slices as *const () as usize,
+    );
+    let _ = install_optional(
+        encoder,
+        "generateMipmapsForTexture:",
+        sel!(generateMipmapsForTexture:),
+        replacement_generate_mipmaps as *const () as usize,
     );
 }
 
@@ -1704,6 +1862,42 @@ pub(super) fn collect_resource_ids(
         } => {
             out.insert(*source);
             out.insert(*destination);
+        }
+        md::Command::CopyTextureToTexture {
+            source,
+            destination,
+            ..
+        }
+        | md::Command::CopyTextureWhole {
+            source,
+            destination,
+        }
+        | md::Command::CopyTextureSlices {
+            source,
+            destination,
+            ..
+        } => {
+            out.insert(*source);
+            out.insert(*destination);
+        }
+        md::Command::CopyTextureToBuffer {
+            source,
+            destination,
+            ..
+        } => {
+            out.insert(*source);
+            out.insert(*destination);
+        }
+        md::Command::CopyBufferToTexture {
+            source,
+            destination,
+            ..
+        } => {
+            out.insert(*source);
+            out.insert(*destination);
+        }
+        md::Command::GenerateMipmaps { texture } => {
+            out.insert(*texture);
         }
         md::Command::FillBuffer { buffer, .. } => {
             out.insert(*buffer);
@@ -5473,6 +5667,543 @@ unsafe extern "C-unwind" fn replacement_fill_buffer(
                     value,
                 },
             );
+        }
+    });
+}
+
+fn origin_parts(origin: objc2_metal::MTLOrigin) -> [u32; 3] {
+    [origin.x as u32, origin.y as u32, origin.z as u32]
+}
+
+fn size_parts(size: objc2_metal::MTLSize) -> [u32; 3] {
+    [size.width as u32, size.height as u32, size.depth as u32]
+}
+
+unsafe extern "C-unwind" fn replacement_copy_texture_to_texture(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_slice: usize,
+    source_level: usize,
+    source_origin: objc2_metal::MTLOrigin,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_slice: usize,
+    destination_level: usize,
+    destination_origin: objc2_metal::MTLOrigin,
+) {
+    let call = original!(
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+            objc2_metal::MTLOrigin,
+            objc2_metal::MTLSize,
+            *mut AnyObject,
+            usize,
+            usize,
+            objc2_metal::MTLOrigin,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_slice,
+            source_level,
+            source_origin,
+            source_size,
+            destination,
+            destination_slice,
+            destination_level,
+            destination_origin,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let source_id =
+            resource_option(capturer, source, ObjectKind::Texture, "copy source texture");
+        let destination_id = resource_option(
+            capturer,
+            destination,
+            ObjectKind::Texture,
+            "copy destination texture",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyTextureToTexture {
+                    source,
+                    source_slice: source_slice as u32,
+                    source_level: source_level as u32,
+                    source_origin: origin_parts(source_origin),
+                    source_size: size_parts(source_size),
+                    destination,
+                    destination_slice: destination_slice as u32,
+                    destination_level: destination_level as u32,
+                    destination_origin: origin_parts(destination_origin),
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_texture_to_buffer(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_slice: usize,
+    source_level: usize,
+    source_origin: objc2_metal::MTLOrigin,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_offset: usize,
+    destination_bytes_per_row: usize,
+    destination_bytes_per_image: usize,
+) {
+    let call = original!(
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+            objc2_metal::MTLOrigin,
+            objc2_metal::MTLSize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_slice,
+            source_level,
+            source_origin,
+            source_size,
+            destination,
+            destination_offset,
+            destination_bytes_per_row,
+            destination_bytes_per_image,
+        )
+    };
+    record_copy_texture_to_buffer(
+        this,
+        source,
+        source_slice,
+        source_level,
+        source_origin,
+        source_size,
+        destination,
+        destination_offset,
+        destination_bytes_per_row,
+        destination_bytes_per_image,
+        0,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_copy_texture_to_buffer_options(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_slice: usize,
+    source_level: usize,
+    source_origin: objc2_metal::MTLOrigin,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_offset: usize,
+    destination_bytes_per_row: usize,
+    destination_bytes_per_image: usize,
+    options: usize,
+) {
+    let call = original!(
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+            objc2_metal::MTLOrigin,
+            objc2_metal::MTLSize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_slice,
+            source_level,
+            source_origin,
+            source_size,
+            destination,
+            destination_offset,
+            destination_bytes_per_row,
+            destination_bytes_per_image,
+            options,
+        )
+    };
+    record_copy_texture_to_buffer(
+        this,
+        source,
+        source_slice,
+        source_level,
+        source_origin,
+        source_size,
+        destination,
+        destination_offset,
+        destination_bytes_per_row,
+        destination_bytes_per_image,
+        options as u64,
+    );
+}
+
+fn record_copy_texture_to_buffer(
+    this: *mut AnyObject,
+    source: *mut AnyObject,
+    source_slice: usize,
+    source_level: usize,
+    source_origin: objc2_metal::MTLOrigin,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_offset: usize,
+    destination_bytes_per_row: usize,
+    destination_bytes_per_image: usize,
+    options: u64,
+) {
+    with_encoder(this, |capturer, owner| {
+        let source_id =
+            resource_option(capturer, source, ObjectKind::Texture, "copy source texture");
+        let destination_id = resource_option(
+            capturer,
+            destination,
+            ObjectKind::Buffer,
+            "copy destination buffer",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyTextureToBuffer {
+                    source,
+                    source_slice: source_slice as u32,
+                    source_level: source_level as u32,
+                    source_origin: origin_parts(source_origin),
+                    source_size: size_parts(source_size),
+                    destination,
+                    destination_offset: destination_offset as u64,
+                    destination_bytes_per_row: destination_bytes_per_row as u64,
+                    destination_bytes_per_image: destination_bytes_per_image as u64,
+                    options,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_buffer_to_texture(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_offset: usize,
+    source_bytes_per_row: usize,
+    source_bytes_per_image: usize,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_slice: usize,
+    destination_level: usize,
+    destination_origin: objc2_metal::MTLOrigin,
+) {
+    let call = original!(
+        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+            objc2_metal::MTLSize,
+            *mut AnyObject,
+            usize,
+            usize,
+            objc2_metal::MTLOrigin,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_offset,
+            source_bytes_per_row,
+            source_bytes_per_image,
+            source_size,
+            destination,
+            destination_slice,
+            destination_level,
+            destination_origin,
+        )
+    };
+    record_copy_buffer_to_texture(
+        this,
+        source,
+        source_offset,
+        source_bytes_per_row,
+        source_bytes_per_image,
+        source_size,
+        destination,
+        destination_slice,
+        destination_level,
+        destination_origin,
+        0,
+    );
+}
+
+unsafe extern "C-unwind" fn replacement_copy_buffer_to_texture_options(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_offset: usize,
+    source_bytes_per_row: usize,
+    source_bytes_per_image: usize,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_slice: usize,
+    destination_level: usize,
+    destination_origin: objc2_metal::MTLOrigin,
+    options: usize,
+) {
+    let call = original!(
+        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+            objc2_metal::MTLSize,
+            *mut AnyObject,
+            usize,
+            usize,
+            objc2_metal::MTLOrigin,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_offset,
+            source_bytes_per_row,
+            source_bytes_per_image,
+            source_size,
+            destination,
+            destination_slice,
+            destination_level,
+            destination_origin,
+            options,
+        )
+    };
+    record_copy_buffer_to_texture(
+        this,
+        source,
+        source_offset,
+        source_bytes_per_row,
+        source_bytes_per_image,
+        source_size,
+        destination,
+        destination_slice,
+        destination_level,
+        destination_origin,
+        options as u64,
+    );
+}
+
+fn record_copy_buffer_to_texture(
+    this: *mut AnyObject,
+    source: *mut AnyObject,
+    source_offset: usize,
+    source_bytes_per_row: usize,
+    source_bytes_per_image: usize,
+    source_size: objc2_metal::MTLSize,
+    destination: *mut AnyObject,
+    destination_slice: usize,
+    destination_level: usize,
+    destination_origin: objc2_metal::MTLOrigin,
+    options: u64,
+) {
+    with_encoder(this, |capturer, owner| {
+        let source_id = resource_option(capturer, source, ObjectKind::Buffer, "copy source buffer");
+        let destination_id = resource_option(
+            capturer,
+            destination,
+            ObjectKind::Texture,
+            "copy destination texture",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyBufferToTexture {
+                    source,
+                    source_offset: source_offset as u64,
+                    source_bytes_per_row: source_bytes_per_row as u64,
+                    source_bytes_per_image: source_bytes_per_image as u64,
+                    source_size: size_parts(source_size),
+                    destination,
+                    destination_slice: destination_slice as u32,
+                    destination_level: destination_level as u32,
+                    destination_origin: origin_parts(destination_origin),
+                    options,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_texture_whole(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    destination: *mut AnyObject,
+) {
+    let call = original!(
+        "copyFromTexture:toTexture:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
+    );
+    unsafe { call(this, sel, source, destination) };
+    with_encoder(this, |capturer, owner| {
+        let source_id =
+            resource_option(capturer, source, ObjectKind::Texture, "copy source texture");
+        let destination_id = resource_option(
+            capturer,
+            destination,
+            ObjectKind::Texture,
+            "copy destination texture",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyTextureWhole {
+                    source,
+                    destination,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_copy_texture_slices(
+    this: *mut AnyObject,
+    sel: Sel,
+    source: *mut AnyObject,
+    source_slice: usize,
+    source_level: usize,
+    destination: *mut AnyObject,
+    destination_slice: usize,
+    destination_level: usize,
+    slice_count: usize,
+    level_count: usize,
+) {
+    let call = original!(
+        "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            usize,
+            *mut AnyObject,
+            usize,
+            usize,
+            usize,
+            usize,
+        )
+    );
+    unsafe {
+        call(
+            this,
+            sel,
+            source,
+            source_slice,
+            source_level,
+            destination,
+            destination_slice,
+            destination_level,
+            slice_count,
+            level_count,
+        )
+    };
+    with_encoder(this, |capturer, owner| {
+        let source_id =
+            resource_option(capturer, source, ObjectKind::Texture, "copy source texture");
+        let destination_id = resource_option(
+            capturer,
+            destination,
+            ObjectKind::Texture,
+            "copy destination texture",
+        );
+        if let (Some(source), Some(destination)) = (source_id, destination_id) {
+            push_encoder_command(
+                capturer,
+                owner,
+                md::Command::CopyTextureSlices {
+                    source,
+                    source_slice: source_slice as u32,
+                    source_level: source_level as u32,
+                    destination,
+                    destination_slice: destination_slice as u32,
+                    destination_level: destination_level as u32,
+                    slice_count: slice_count as u32,
+                    level_count: level_count as u32,
+                },
+            );
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn replacement_generate_mipmaps(
+    this: *mut AnyObject,
+    sel: Sel,
+    texture: *mut AnyObject,
+) {
+    let call = original!(
+        "generateMipmapsForTexture:",
+        this,
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+    );
+    unsafe { call(this, sel, texture) };
+    with_encoder(this, |capturer, owner| {
+        if let Some(texture) =
+            resource_option(capturer, texture, ObjectKind::Texture, "mipmap texture")
+        {
+            push_encoder_command(capturer, owner, md::Command::GenerateMipmaps { texture });
         }
     });
 }

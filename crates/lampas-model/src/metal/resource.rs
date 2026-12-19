@@ -364,6 +364,38 @@ impl ResidencySetDesc {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResidencySetState {
+    pub resources: Vec<ObjectId>,
+    pub committed: bool,
+    pub requested: bool,
+}
+
+impl ResidencySetState {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.count(self.resources.len())?;
+        for resource in &self.resources {
+            writer.u32(resource.raw());
+        }
+        writer.bool(self.committed);
+        writer.bool(self.requested);
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let count = reader.count()?;
+        let mut resources = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            resources.push(ObjectId::from_raw(reader.u32()?));
+        }
+        Ok(Self {
+            resources,
+            committed: reader.bool()?,
+            requested: reader.bool()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArgumentTableDesc {
     pub max_buffer_bind_count: u32,
