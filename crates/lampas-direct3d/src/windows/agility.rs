@@ -3,13 +3,19 @@ use std::mem::{align_of, size_of};
 
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT, D3D12_BOX, D3D12_CLEAR_VALUE, D3D12_CONSTANT_BUFFER_VIEW_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_EXPORT_DESC,
+    D3D12_BARRIER_LAYOUT, D3D12_BOX, D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, D3D12_CLEAR_VALUE,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC,
+    D3D12_ELEMENTS_LAYOUT, D3D12_EXPORT_DESC, D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
-    D3D12_SAMPLER_DESC2, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    ID3D12Device14_Vtbl, ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl,
-    ID3D12Resource2_Vtbl, ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_TYPE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE, D3D12_RAYTRACING_GEOMETRY_AABBS_DESC,
+    D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_FLAGS,
+    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC2,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12Device14_Vtbl,
+    ID3D12GraphicsCommandList10_Vtbl, ID3D12PipelineState_Vtbl, ID3D12Resource2_Vtbl,
+    ID3D12RootSignature_Vtbl, ID3D12ShaderCacheSession_Vtbl,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT};
@@ -634,6 +640,86 @@ pub struct FillBufferDesc {
     pub repeat_count: u32,
 }
 
+pub const RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY: i32 = 2;
+pub const RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaytracingOpacityMicromapHistogramEntry {
+    pub count: u32,
+    pub subdivision_level: u32,
+    pub format: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaytracingOpacityMicromapArrayDesc {
+    pub num_omm_histogram_entries: u32,
+    pub p_omm_histogram: *const RaytracingOpacityMicromapHistogramEntry,
+    pub input_buffer: u64,
+    pub per_omm_descs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaytracingGeometryOmmLinkageDesc {
+    pub opacity_micromap_index_buffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
+    pub opacity_micromap_index_format: DXGI_FORMAT,
+    pub opacity_micromap_base_location: u32,
+    pub opacity_micromap_array: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaytracingGeometryOmmTrianglesDesc {
+    pub p_triangles: *const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    pub p_omm_linkage: *const RaytracingGeometryOmmLinkageDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union RaytracingGeometryDesc0 {
+    pub triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    pub aabbs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC,
+    pub omm_triangles: RaytracingGeometryOmmTrianglesDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RaytracingGeometryDesc {
+    pub ty: D3D12_RAYTRACING_GEOMETRY_TYPE,
+    pub flags: D3D12_RAYTRACING_GEOMETRY_FLAGS,
+    pub anonymous: RaytracingGeometryDesc0,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union RaytracingBuildInputs0 {
+    pub instance_descs: u64,
+    pub p_geometry_descs: *const RaytracingGeometryDesc,
+    pub pp_geometry_descs: *const *const RaytracingGeometryDesc,
+    pub p_opacity_micromap_array_desc: *const RaytracingOpacityMicromapArrayDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RaytracingBuildInputs {
+    pub ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE,
+    pub flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    pub num_descs: u32,
+    pub descs_layout: D3D12_ELEMENTS_LAYOUT,
+    pub anonymous: RaytracingBuildInputs0,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RaytracingBuildDesc {
+    pub dest_acceleration_structure_data: u64,
+    pub inputs: RaytracingBuildInputs,
+    pub source_acceleration_structure_data: u64,
+    pub scratch_acceleration_structure_data: u64,
+}
+
 const _: () = {
     assert!(size_of::<ShaderCacheSessionDesc1>() == 64);
     assert!(size_of::<ShaderCacheSessionSubobjectDesc>() == 16);
@@ -649,6 +735,94 @@ const _: () = {
     assert!(size_of::<StateObjectDatabaseDesc>() == 12);
     assert!(size_of::<DatabaseGroupKey>() == 16);
     assert!(size_of::<ExistingCollectionByKeyDesc>() == 24);
+    assert!(size_of::<RaytracingOpacityMicromapHistogramEntry>() == 12);
+    assert!(size_of::<RaytracingOpacityMicromapArrayDesc>() == 40);
+    assert!(size_of::<RaytracingGeometryOmmLinkageDesc>() == 32);
+    assert!(size_of::<RaytracingGeometryOmmTrianglesDesc>() == 16);
+    assert!(size_of::<RaytracingGeometryDesc>() == size_of::<D3D12_RAYTRACING_GEOMETRY_DESC>());
+    assert!(
+        size_of::<RaytracingBuildInputs>()
+            == size_of::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>()
+    );
+    assert!(
+        size_of::<RaytracingBuildDesc>()
+            == size_of::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>()
+    );
+    assert!(align_of::<RaytracingGeometryDesc>() == align_of::<D3D12_RAYTRACING_GEOMETRY_DESC>());
+    assert!(
+        align_of::<RaytracingBuildInputs>()
+            == align_of::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>()
+    );
+    assert!(
+        align_of::<RaytracingBuildDesc>()
+            == align_of::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>()
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingGeometryDesc, ty)
+            == std::mem::offset_of!(D3D12_RAYTRACING_GEOMETRY_DESC, Type)
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingGeometryDesc, flags)
+            == std::mem::offset_of!(D3D12_RAYTRACING_GEOMETRY_DESC, Flags)
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingGeometryDesc, anonymous)
+            == std::mem::offset_of!(D3D12_RAYTRACING_GEOMETRY_DESC, Anonymous)
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildInputs, ty)
+            == std::mem::offset_of!(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, Type)
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildInputs, flags)
+            == std::mem::offset_of!(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, Flags)
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildInputs, num_descs)
+            == std::mem::offset_of!(
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+                NumDescs
+            )
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildInputs, descs_layout)
+            == std::mem::offset_of!(
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+                DescsLayout
+            )
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildInputs, anonymous)
+            == std::mem::offset_of!(
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+                Anonymous
+            )
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildDesc, dest_acceleration_structure_data)
+            == std::mem::offset_of!(
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+                DestAccelerationStructureData
+            )
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildDesc, inputs)
+            == std::mem::offset_of!(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, Inputs)
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildDesc, source_acceleration_structure_data)
+            == std::mem::offset_of!(
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+                SourceAccelerationStructureData
+            )
+    );
+    assert!(
+        std::mem::offset_of!(RaytracingBuildDesc, scratch_acceleration_structure_data)
+            == std::mem::offset_of!(
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+                ScratchAccelerationStructureData
+            )
+    );
 };
 
 unsafe fn slot_vtable(raw: *mut c_void) -> *const usize {

@@ -490,3 +490,303 @@ fn direct3d_acceleration_reports_structures_instances_and_exports_obj() {
     assert!(text.contains("v 1 0 0\n"), "{text}");
     assert!(text.contains("v 0 1 0\n"), "{text}");
 }
+
+#[test]
+fn direct3d_acceleration_reports_opacity_micromaps_and_exports_omm_triangles() {
+    let dir = TempDir::new("d3d12-omm");
+    let capture = dir.path().join("capture.lcap");
+    let vertex = id(1);
+    let input = id(2);
+    let per_omm = id(3);
+    let omm_index = id(4);
+    let index = id(5);
+    let blas = id(6);
+    let tlas = id(7);
+    let omm_array = id(8);
+    let instances = id(9);
+    let queue = id(10);
+    let acceleration_flags = md::RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+    let index_data: Vec<u8> = [0u16, 1, 2]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Resource {
+            id: vertex,
+            created: 1,
+            resource: buffer(36, 0),
+        },
+        md::Record::Resource {
+            id: input,
+            created: 1,
+            resource: buffer(64, 0),
+        },
+        md::Record::Resource {
+            id: per_omm,
+            created: 1,
+            resource: buffer(16, 0),
+        },
+        md::Record::Resource {
+            id: omm_index,
+            created: 1,
+            resource: buffer(12, 0),
+        },
+        md::Record::Resource {
+            id: index,
+            created: 1,
+            resource: buffer(6, 0),
+        },
+        md::Record::Resource {
+            id: blas,
+            created: 1,
+            resource: buffer(1024, acceleration_flags),
+        },
+        md::Record::Resource {
+            id: tlas,
+            created: 1,
+            resource: buffer(1024, acceleration_flags),
+        },
+        md::Record::Resource {
+            id: omm_array,
+            created: 1,
+            resource: buffer(1024, acceleration_flags),
+        },
+        md::Record::Resource {
+            id: instances,
+            created: 1,
+            resource: buffer(64, 0),
+        },
+        md::Record::BufferAddress {
+            resource: vertex,
+            address: 0x1000,
+        },
+        md::Record::BufferAddress {
+            resource: input,
+            address: 0x2000,
+        },
+        md::Record::BufferAddress {
+            resource: per_omm,
+            address: 0x3000,
+        },
+        md::Record::BufferAddress {
+            resource: omm_index,
+            address: 0x4000,
+        },
+        md::Record::BufferAddress {
+            resource: index,
+            address: 0x4500,
+        },
+        md::Record::BufferAddress {
+            resource: blas,
+            address: 0x5000,
+        },
+        md::Record::BufferAddress {
+            resource: tlas,
+            address: 0x6000,
+        },
+        md::Record::BufferAddress {
+            resource: omm_array,
+            address: 0x7000,
+        },
+        md::Record::BufferAddress {
+            resource: instances,
+            address: 0x8000,
+        },
+        md::Record::Queue {
+            id: queue,
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue,
+                commands: vec![
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: md::BufferAddress {
+                                resource: omm_array,
+                                offset: 0,
+                            },
+                            inputs: md::AccelerationStructureInputs::OpacityMicromapArray {
+                                flags: 4,
+                                histogram: vec![md::OmmHistogramEntry {
+                                    count: 2,
+                                    subdivision_level: 1,
+                                    format: 1,
+                                }],
+                                input_buffer: Some(md::BufferAddress {
+                                    resource: input,
+                                    offset: 0,
+                                }),
+                                per_omm_descs: Some(md::BufferStride {
+                                    address: md::BufferAddress {
+                                        resource: per_omm,
+                                        offset: 0,
+                                    },
+                                    stride: 8,
+                                }),
+                            },
+                            source: None,
+                            scratch: None,
+                            postbuild: Vec::new(),
+                        },
+                    },
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: md::BufferAddress {
+                                resource: blas,
+                                offset: 0,
+                            },
+                            inputs: md::AccelerationStructureInputs::BottomLevel {
+                                flags: 0,
+                                descs_layout: 0,
+                                geometries: vec![md::AccelerationStructureGeometry::OmmTriangles {
+                                    flags: 0,
+                                    triangles: md::TrianglesGeometry {
+                                        transform: None,
+                                        index_format: 57,
+                                        vertex_format: 6,
+                                        index_count: 3,
+                                        vertex_count: 3,
+                                        index_buffer: Some(md::BufferAddress {
+                                            resource: index,
+                                            offset: 0,
+                                        }),
+                                        vertex_buffer: Some(md::BufferStride {
+                                            address: md::BufferAddress {
+                                                resource: vertex,
+                                                offset: 0,
+                                            },
+                                            stride: 12,
+                                        }),
+                                    },
+                                    linkage: md::OmmLinkage {
+                                        index_buffer: Some(md::BufferStride {
+                                            address: md::BufferAddress {
+                                                resource: omm_index,
+                                                offset: 0,
+                                            },
+                                            stride: 4,
+                                        }),
+                                        index_format: 42,
+                                        base_location: 2,
+                                        array: Some(md::BufferAddress {
+                                            resource: omm_array,
+                                            offset: 0,
+                                        }),
+                                    },
+                                }],
+                            },
+                            source: None,
+                            scratch: None,
+                            postbuild: Vec::new(),
+                        },
+                    },
+                    md::Command::BuildRaytracingAccelerationStructure {
+                        build: md::AccelerationStructureBuild {
+                            destination: md::BufferAddress {
+                                resource: tlas,
+                                offset: 0,
+                            },
+                            inputs: md::AccelerationStructureInputs::TopLevel {
+                                flags: 0,
+                                descs_layout: 0,
+                                num_descs: 1,
+                                instance_descs: Some(md::BufferAddress {
+                                    resource: instances,
+                                    offset: 0,
+                                }),
+                            },
+                            source: None,
+                            scratch: None,
+                            postbuild: Vec::new(),
+                        },
+                    },
+                ],
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: vertex,
+            data: floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: index,
+            data: index_data,
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: instances,
+            data: instance(0x5000),
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let reply = run_command(format!("acceleration {quoted_capture} --frame 1"));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(
+        reply.text.starts_with("frame 1 structures 3\n"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("structure 8 offset 0 kind opacity-micromap flags 4 event 1"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply.text.contains(
+            "structure 6 offset 0 kind bottom flags 0 event 2 geometries 1 instances 0 primitives 1"
+        ),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("geometry 0 omm-triangles flags 0 primitives 1"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("geometry 0 omm indices 4@0 index-format U32_UINT base 2 array 8@0"),
+        "{}",
+        reply.text
+    );
+    let obj = dir.path().join("omm.obj");
+    let exported = run_command(format!(
+        "acceleration {quoted_capture} --out {}",
+        quoted(&obj)
+    ));
+    assert_eq!(exported.code, 0, "{}", exported.text);
+    let text = std::fs::read_to_string(&obj).unwrap();
+    assert!(text.contains("v 10 20 30\n"), "{text}");
+    assert!(text.contains("v 11 20 30\n"), "{text}");
+    assert!(text.contains("f 1 2 3\n"), "{text}");
+    let events = run_command(format!("events --calls {quoted_capture} --frame 1"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    assert!(
+        events.text.contains(
+            "build-as omm histogram 1 flags 0x4 input 2@0 descs 3@0:8 -> 8@0 postbuild 0"
+        ),
+        "{}",
+        events.text
+    );
+}

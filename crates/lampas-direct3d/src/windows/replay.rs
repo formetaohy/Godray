@@ -6951,7 +6951,7 @@ fn record_command(
                     )
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let (inputs, _geometries) = match &build.inputs {
+            let (inputs, _geometries, _omm) = match &build.inputs {
                 md::AccelerationStructureInputs::TopLevel {
                     flags,
                     descs_layout,
@@ -6963,18 +6963,19 @@ fn record_command(
                         None => 0,
                     };
                     (
-                        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+                        agility::RaytracingBuildInputs {
+                            ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                            flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
                                 *flags as i32,
                             ),
-                            NumDescs: *num_descs,
-                            DescsLayout: D3D12_ELEMENTS_LAYOUT(*descs_layout as i32),
-                            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                                InstanceDescs: instances,
+                            num_descs: *num_descs,
+                            descs_layout: D3D12_ELEMENTS_LAYOUT(*descs_layout as i32),
+                            anonymous: agility::RaytracingBuildInputs0 {
+                                instance_descs: instances,
                             },
                         },
-                        Vec::new(),
+                        ReplayGeometries::new(0),
+                        None,
                     )
                 }
                 md::AccelerationStructureInputs::BottomLevel {
@@ -6982,36 +6983,105 @@ fn record_command(
                     geometries: source_geometries,
                     ..
                 } => {
-                    let geometries = source_geometries
-                        .iter()
-                        .map(|geometry| replay_geometry(state, geometry))
-                        .collect::<Result<Vec<_>, Error>>()?;
-                    let num_descs = geometries.len() as u32;
-                    let input = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(*flags as i32),
-                        NumDescs: num_descs,
-                        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                            pGeometryDescs: if geometries.is_empty() {
+                    let mut geometries = ReplayGeometries::new(source_geometries.len());
+                    for geometry in source_geometries {
+                        geometries.push(state, geometry)?;
+                    }
+                    let num_descs = u32::try_from(geometries.descs.len()).map_err(|_| {
+                        Error::Windows(
+                            "Direct3D 12 acceleration structure geometry count exceeds u32"
+                                .to_owned(),
+                        )
+                    })?;
+                    let input = agility::RaytracingBuildInputs {
+                        ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(*flags as i32),
+                        num_descs,
+                        descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        anonymous: agility::RaytracingBuildInputs0 {
+                            p_geometry_descs: if geometries.descs.is_empty() {
                                 std::ptr::null()
                             } else {
-                                geometries.as_ptr()
+                                geometries.descs.as_ptr()
                             },
                         },
                     };
-                    (input, geometries)
+                    (input, geometries, None)
+                }
+                md::AccelerationStructureInputs::OpacityMicromapArray {
+                    flags,
+                    histogram,
+                    input_buffer,
+                    per_omm_descs,
+                } => {
+                    let histogram = histogram
+                        .iter()
+                        .map(|entry| agility::RaytracingOpacityMicromapHistogramEntry {
+                            count: entry.count,
+                            subdivision_level: entry.subdivision_level,
+                            format: entry.format as i32,
+                        })
+                        .collect::<Vec<_>>();
+                    let num_histogram_entries = u32::try_from(histogram.len()).map_err(|_| {
+                        Error::Windows(
+                            "Direct3D 12 opacity micromap histogram count exceeds u32".to_owned(),
+                        )
+                    })?;
+                    let input_buffer = match input_buffer {
+                        Some(address) => state.buffer_address(*address)?,
+                        None => 0,
+                    };
+                    let per_omm_descs = match per_omm_descs {
+                        Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: state.buffer_address(buffer.address)?,
+                            StrideInBytes: buffer.stride,
+                        },
+                        None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
+                    };
+                    let desc = Box::new(agility::RaytracingOpacityMicromapArrayDesc {
+                        num_omm_histogram_entries: num_histogram_entries,
+                        p_omm_histogram: if histogram.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            histogram.as_ptr()
+                        },
+                        input_buffer,
+                        per_omm_descs,
+                    });
+                    let input = agility::RaytracingBuildInputs {
+                        ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE(
+                            agility::RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY,
+                        ),
+                        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(*flags as i32),
+                        num_descs: 1,
+                        descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        anonymous: agility::RaytracingBuildInputs0 {
+                            p_opacity_micromap_array_desc: desc.as_ref(),
+                        },
+                    };
+                    (
+                        input,
+                        ReplayGeometries::new(0),
+                        Some(ReplayOmmArray {
+                            _histogram: histogram,
+                            _desc: desc,
+                        }),
+                    )
                 }
             };
-            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                DestAccelerationStructureData: destination,
-                Inputs: inputs,
-                SourceAccelerationStructureData: source,
-                ScratchAccelerationStructureData: scratch,
+            let desc = agility::RaytracingBuildDesc {
+                dest_acceleration_structure_data: destination,
+                inputs,
+                source_acceleration_structure_data: source,
+                scratch_acceleration_structure_data: scratch,
+            };
+            let windows_desc = unsafe {
+                &*(std::ptr::from_ref(&desc)
+                    .cast::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>())
             };
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
-                    &desc,
+                    windows_desc,
                     if postbuild.is_empty() {
                         None
                     } else {
@@ -8433,62 +8503,140 @@ fn replay_rtas_operations(
     })
 }
 
-fn replay_geometry(
+struct ReplayOmmArray {
+    _histogram: Vec<agility::RaytracingOpacityMicromapHistogramEntry>,
+    _desc: Box<agility::RaytracingOpacityMicromapArrayDesc>,
+}
+
+struct ReplayGeometries {
+    descs: Vec<agility::RaytracingGeometryDesc>,
+    triangles: Vec<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC>,
+    linkages: Vec<agility::RaytracingGeometryOmmLinkageDesc>,
+}
+
+fn replay_triangles(
     state: &ReplayState,
-    geometry: &md::AccelerationStructureGeometry,
-) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Error> {
-    match geometry {
-        md::AccelerationStructureGeometry::Triangles { flags, triangles } => {
-            let transform = match triangles.transform {
-                Some(address) => state.buffer_address(address)?,
-                None => 0,
-            };
-            let index_buffer = match triangles.index_buffer {
-                Some(address) => state.buffer_address(address)?,
-                None => 0,
-            };
-            let vertex_buffer = match triangles.vertex_buffer {
-                Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                    StartAddress: state.buffer_address(buffer.address)?,
-                    StrideInBytes: buffer.stride,
-                },
-                None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
-            };
-            Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
-                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
-                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                        Transform3x4: transform,
-                        IndexFormat: DXGI_FORMAT(triangles.index_format as i32),
-                        VertexFormat: DXGI_FORMAT(triangles.vertex_format as i32),
-                        IndexCount: triangles.index_count,
-                        VertexCount: triangles.vertex_count,
-                        IndexBuffer: index_buffer,
-                        VertexBuffer: vertex_buffer,
-                    },
-                },
-            })
+    triangles: &md::TrianglesGeometry,
+) -> Result<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, Error> {
+    let transform = match triangles.transform {
+        Some(address) => state.buffer_address(address)?,
+        None => 0,
+    };
+    let index_buffer = match triangles.index_buffer {
+        Some(address) => state.buffer_address(address)?,
+        None => 0,
+    };
+    let vertex_buffer = match triangles.vertex_buffer {
+        Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+            StartAddress: state.buffer_address(buffer.address)?,
+            StrideInBytes: buffer.stride,
+        },
+        None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
+    };
+    Ok(D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+        Transform3x4: transform,
+        IndexFormat: DXGI_FORMAT(triangles.index_format as i32),
+        VertexFormat: DXGI_FORMAT(triangles.vertex_format as i32),
+        IndexCount: triangles.index_count,
+        VertexCount: triangles.vertex_count,
+        IndexBuffer: index_buffer,
+        VertexBuffer: vertex_buffer,
+    })
+}
+
+impl ReplayGeometries {
+    fn new(capacity: usize) -> Self {
+        Self {
+            descs: Vec::with_capacity(capacity),
+            triangles: Vec::with_capacity(capacity),
+            linkages: Vec::with_capacity(capacity),
         }
-        md::AccelerationStructureGeometry::Aabbs { flags, aabbs } => {
-            let buffer = match aabbs.aabbs {
-                Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                    StartAddress: state.buffer_address(buffer.address)?,
-                    StrideInBytes: buffer.stride,
-                },
-                None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
-            };
-            Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
-                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
-                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                    AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
-                        AABBCount: aabbs.count,
-                        AABBs: buffer,
+    }
+
+    fn push(
+        &mut self,
+        state: &ReplayState,
+        geometry: &md::AccelerationStructureGeometry,
+    ) -> Result<(), Error> {
+        let desc = match geometry {
+            md::AccelerationStructureGeometry::Triangles { flags, triangles } => {
+                agility::RaytracingGeometryDesc {
+                    ty: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                    flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
+                    anonymous: agility::RaytracingGeometryDesc0 {
+                        triangles: replay_triangles(state, triangles)?,
                     },
-                },
-            })
-        }
+                }
+            }
+            md::AccelerationStructureGeometry::Aabbs { flags, aabbs } => {
+                let buffer = match aabbs.aabbs {
+                    Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: state.buffer_address(buffer.address)?,
+                        StrideInBytes: buffer.stride,
+                    },
+                    None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
+                };
+                agility::RaytracingGeometryDesc {
+                    ty: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                    flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
+                    anonymous: agility::RaytracingGeometryDesc0 {
+                        aabbs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                            AABBCount: aabbs.count,
+                            AABBs: buffer,
+                        },
+                    },
+                }
+            }
+            md::AccelerationStructureGeometry::OmmTriangles {
+                flags,
+                triangles,
+                linkage,
+            } => {
+                self.triangles.push(replay_triangles(state, triangles)?);
+                let p_triangles = self
+                    .triangles
+                    .last()
+                    .expect("replay triangle descriptor was just pushed")
+                    as *const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC;
+                let index_buffer = match linkage.index_buffer {
+                    Some(buffer) => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: state.buffer_address(buffer.address)?,
+                        StrideInBytes: buffer.stride,
+                    },
+                    None => D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE::default(),
+                };
+                let array = match linkage.array {
+                    Some(address) => state.buffer_address(address)?,
+                    None => 0,
+                };
+                self.linkages
+                    .push(agility::RaytracingGeometryOmmLinkageDesc {
+                        opacity_micromap_index_buffer: index_buffer,
+                        opacity_micromap_index_format: DXGI_FORMAT(linkage.index_format as i32),
+                        opacity_micromap_base_location: linkage.base_location,
+                        opacity_micromap_array: array,
+                    });
+                let p_omm_linkage = self
+                    .linkages
+                    .last()
+                    .expect("replay OMM linkage was just pushed")
+                    as *const agility::RaytracingGeometryOmmLinkageDesc;
+                agility::RaytracingGeometryDesc {
+                    ty: D3D12_RAYTRACING_GEOMETRY_TYPE(
+                        agility::RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES,
+                    ),
+                    flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(*flags as i32),
+                    anonymous: agility::RaytracingGeometryDesc0 {
+                        omm_triangles: agility::RaytracingGeometryOmmTrianglesDesc {
+                            p_triangles,
+                            p_omm_linkage,
+                        },
+                    },
+                }
+            }
+        };
+        self.descs.push(desc);
+        Ok(())
     }
 }
 

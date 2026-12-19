@@ -3,6 +3,8 @@ use std::ffi::c_void;
 use lampas_model::direct3d as md;
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::windows::agility;
+
 pub type ResolveAddress<'a> = dyn FnMut(u64) -> Result<md::BufferAddress, String> + 'a;
 
 fn resolve_optional(
@@ -56,37 +58,77 @@ fn resolve_range_stride(
     }))
 }
 
+fn triangles_from_windows(
+    value: &D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    resolve: &mut ResolveAddress<'_>,
+) -> Result<md::TrianglesGeometry, String> {
+    Ok(md::TrianglesGeometry {
+        transform: resolve_optional(value.Transform3x4, resolve)?,
+        index_format: value.IndexFormat.0 as u32,
+        vertex_format: value.VertexFormat.0 as u32,
+        index_count: value.IndexCount,
+        vertex_count: value.VertexCount,
+        index_buffer: resolve_optional(value.IndexBuffer, resolve)?,
+        vertex_buffer: resolve_stride(&value.VertexBuffer, resolve)?,
+    })
+}
+
+fn linkage_from_windows(
+    value: &agility::RaytracingGeometryOmmLinkageDesc,
+    resolve: &mut ResolveAddress<'_>,
+) -> Result<md::OmmLinkage, String> {
+    Ok(md::OmmLinkage {
+        index_buffer: resolve_stride(&value.opacity_micromap_index_buffer, resolve)?,
+        index_format: value.opacity_micromap_index_format.0 as u32,
+        base_location: value.opacity_micromap_base_location,
+        array: resolve_optional(value.opacity_micromap_array, resolve)?,
+    })
+}
+
 fn geometry_from_windows(
-    desc: &D3D12_RAYTRACING_GEOMETRY_DESC,
+    desc: &agility::RaytracingGeometryDesc,
     resolve: &mut ResolveAddress<'_>,
 ) -> Result<md::AccelerationStructureGeometry, String> {
-    if desc.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
-        let value = unsafe { desc.Anonymous.Triangles };
+    if desc.ty.0 == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES.0 {
+        let value = unsafe { desc.anonymous.triangles };
         Ok(md::AccelerationStructureGeometry::Triangles {
-            flags: desc.Flags.0 as u32,
-            triangles: md::TrianglesGeometry {
-                transform: resolve_optional(value.Transform3x4, resolve)?,
-                index_format: value.IndexFormat.0 as u32,
-                vertex_format: value.VertexFormat.0 as u32,
-                index_count: value.IndexCount,
-                vertex_count: value.VertexCount,
-                index_buffer: resolve_optional(value.IndexBuffer, resolve)?,
-                vertex_buffer: resolve_stride(&value.VertexBuffer, resolve)?,
-            },
+            flags: desc.flags.0 as u32,
+            triangles: triangles_from_windows(&value, resolve)?,
         })
-    } else if desc.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
-        let value = unsafe { desc.Anonymous.AABBs };
+    } else if desc.ty.0 == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS.0 {
+        let value = unsafe { desc.anonymous.aabbs };
         Ok(md::AccelerationStructureGeometry::Aabbs {
-            flags: desc.Flags.0 as u32,
+            flags: desc.flags.0 as u32,
             aabbs: md::AabbGeometry {
                 count: value.AABBCount,
                 aabbs: resolve_stride(&value.AABBs, resolve)?,
             },
         })
+    } else if desc.ty.0 == agility::RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES {
+        let value = unsafe { desc.anonymous.omm_triangles };
+        if value.p_triangles.is_null() {
+            return Err(
+                "Direct3D 12 opacity micromap triangle geometry has no triangle descriptor"
+                    .to_owned(),
+            );
+        }
+        if value.p_omm_linkage.is_null() {
+            return Err(
+                "Direct3D 12 opacity micromap triangle geometry has no opacity micromap linkage"
+                    .to_owned(),
+            );
+        }
+        let triangles = unsafe { &*value.p_triangles };
+        let linkage = unsafe { &*value.p_omm_linkage };
+        Ok(md::AccelerationStructureGeometry::OmmTriangles {
+            flags: desc.flags.0 as u32,
+            triangles: triangles_from_windows(triangles, resolve)?,
+            linkage: linkage_from_windows(linkage, resolve)?,
+        })
     } else {
         Err(format!(
             "Direct3D 12 acceleration structure geometry type {} is not supported",
-            desc.Type.0
+            desc.ty.0
         ))
     }
 }
@@ -97,73 +139,108 @@ pub fn build_from_windows(
     postbuild: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
     resolve: &mut ResolveAddress<'_>,
 ) -> Result<md::AccelerationStructureBuild, String> {
-    let destination = resolve(desc.DestAccelerationStructureData)?;
-    let source = resolve_optional(desc.SourceAccelerationStructureData, resolve)?;
-    let scratch = resolve_optional(desc.ScratchAccelerationStructureData, resolve)?;
-    let inputs = &desc.Inputs;
-    let model_inputs = match inputs.Type {
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL => {
-            let instances = unsafe { inputs.Anonymous.InstanceDescs };
-            md::AccelerationStructureInputs::TopLevel {
-                flags: inputs.Flags.0 as u32,
-                descs_layout: inputs.DescsLayout.0 as u32,
-                num_descs: inputs.NumDescs,
-                instance_descs: resolve_optional(instances, resolve)?,
-            }
+    let raw = unsafe { &*(std::ptr::from_ref(desc).cast::<agility::RaytracingBuildDesc>()) };
+    let destination = resolve(raw.dest_acceleration_structure_data)?;
+    let source = resolve_optional(raw.source_acceleration_structure_data, resolve)?;
+    let scratch = resolve_optional(raw.scratch_acceleration_structure_data, resolve)?;
+    let inputs = &raw.inputs;
+    let model_inputs = if inputs.ty.0 == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL.0 {
+        md::AccelerationStructureInputs::TopLevel {
+            flags: inputs.flags.0 as u32,
+            descs_layout: inputs.descs_layout.0 as u32,
+            num_descs: inputs.num_descs,
+            instance_descs: resolve_optional(unsafe { inputs.anonymous.instance_descs }, resolve)?,
         }
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL => {
-            let mut geometries = Vec::with_capacity(inputs.NumDescs as usize);
-            if inputs.NumDescs != 0 {
-                if inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY {
-                    let pointer = unsafe { inputs.Anonymous.pGeometryDescs };
-                    if pointer.is_null() {
+    } else if inputs.ty.0 == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL.0 {
+        let mut geometries = Vec::with_capacity(inputs.num_descs as usize);
+        if inputs.num_descs != 0 {
+            if inputs.descs_layout == D3D12_ELEMENTS_LAYOUT_ARRAY {
+                let pointer = unsafe { inputs.anonymous.p_geometry_descs };
+                if pointer.is_null() {
+                    return Err(
+                        "Direct3D 12 acceleration structure geometry array is null".to_owned()
+                    );
+                }
+                for geometry in
+                    unsafe { std::slice::from_raw_parts(pointer, inputs.num_descs as usize) }
+                {
+                    geometries.push(geometry_from_windows(geometry, resolve)?);
+                }
+            } else if inputs.descs_layout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS {
+                let pointer = unsafe { inputs.anonymous.pp_geometry_descs };
+                if pointer.is_null() {
+                    return Err(
+                        "Direct3D 12 acceleration structure geometry pointer array is null"
+                            .to_owned(),
+                    );
+                }
+                for geometry in
+                    unsafe { std::slice::from_raw_parts(pointer, inputs.num_descs as usize) }
+                {
+                    if geometry.is_null() {
                         return Err(
-                            "Direct3D 12 acceleration structure geometry array is null".to_owned()
-                        );
-                    }
-                    for geometry in
-                        unsafe { std::slice::from_raw_parts(pointer, inputs.NumDescs as usize) }
-                    {
-                        geometries.push(geometry_from_windows(geometry, resolve)?);
-                    }
-                } else if inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS {
-                    let pointer = unsafe { inputs.Anonymous.ppGeometryDescs };
-                    if pointer.is_null() {
-                        return Err(
-                            "Direct3D 12 acceleration structure geometry pointer array is null"
+                            "Direct3D 12 acceleration structure geometry pointer is null"
                                 .to_owned(),
                         );
                     }
-                    for geometry in
-                        unsafe { std::slice::from_raw_parts(pointer, inputs.NumDescs as usize) }
-                    {
-                        if geometry.is_null() {
-                            return Err(
-                                "Direct3D 12 acceleration structure geometry pointer is null"
-                                    .to_owned(),
-                            );
-                        }
-                        geometries.push(geometry_from_windows(unsafe { &**geometry }, resolve)?);
-                    }
-                } else {
-                    return Err(format!(
-                        "Direct3D 12 acceleration structure element layout {} is not supported",
-                        inputs.DescsLayout.0
-                    ));
+                    geometries.push(geometry_from_windows(unsafe { &**geometry }, resolve)?);
                 }
-            }
-            md::AccelerationStructureInputs::BottomLevel {
-                flags: inputs.Flags.0 as u32,
-                descs_layout: inputs.DescsLayout.0 as u32,
-                geometries,
+            } else {
+                return Err(format!(
+                    "Direct3D 12 acceleration structure element layout {} is not supported",
+                    inputs.descs_layout.0
+                ));
             }
         }
-        other => {
-            return Err(format!(
-                "Direct3D 12 acceleration structure type {} is not supported",
-                other.0
-            ));
+        md::AccelerationStructureInputs::BottomLevel {
+            flags: inputs.flags.0 as u32,
+            descs_layout: inputs.descs_layout.0 as u32,
+            geometries,
         }
+    } else if inputs.ty.0 == agility::RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY
+    {
+        if inputs.num_descs != 1 || inputs.descs_layout != D3D12_ELEMENTS_LAYOUT_ARRAY {
+            return Err(
+                "Direct3D 12 opacity micromap array build requires one descriptor in array layout"
+                    .to_owned(),
+            );
+        }
+        let pointer = unsafe { inputs.anonymous.p_opacity_micromap_array_desc };
+        if pointer.is_null() {
+            return Err("Direct3D 12 opacity micromap array descriptor is null".to_owned());
+        }
+        let array = unsafe { &*pointer };
+        let histogram = if array.num_omm_histogram_entries == 0 {
+            Vec::new()
+        } else {
+            if array.p_omm_histogram.is_null() {
+                return Err("Direct3D 12 opacity micromap histogram is null".to_owned());
+            }
+            unsafe {
+                std::slice::from_raw_parts(
+                    array.p_omm_histogram,
+                    array.num_omm_histogram_entries as usize,
+                )
+            }
+            .iter()
+            .map(|entry| md::OmmHistogramEntry {
+                count: entry.count,
+                subdivision_level: entry.subdivision_level,
+                format: entry.format as u32,
+            })
+            .collect()
+        };
+        md::AccelerationStructureInputs::OpacityMicromapArray {
+            flags: inputs.flags.0 as u32,
+            histogram,
+            input_buffer: resolve_optional(array.input_buffer, resolve)?,
+            per_omm_descs: resolve_stride(&array.per_omm_descs, resolve)?,
+        }
+    } else {
+        return Err(format!(
+            "Direct3D 12 acceleration structure type {} is not supported",
+            inputs.ty.0
+        ));
     };
     let mut postbuild_infos = Vec::with_capacity(postbuild_count as usize);
     if postbuild_count != 0 {
@@ -644,5 +721,177 @@ fn rtas_cluster_limits(value: crate::windows::agility::RtAsClusterLimits) -> md:
         max_total_triangle_count: value.max_total_triangle_count,
         max_sum_of_unique_vertex_index_counts: value.max_sum_of_unique_vertex_index_counts,
         max_opacity_micromap_indices_per_cluster: value.max_opacity_micromap_indices_per_cluster,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_core::ObjectId;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    fn resolver(address: u64) -> Result<md::BufferAddress, String> {
+        Ok(md::BufferAddress {
+            resource: ObjectId::from_raw(address as u32),
+            offset: 0,
+        })
+    }
+
+    #[test]
+    fn translates_opacity_micromap_array_build() {
+        let histogram = [agility::RaytracingOpacityMicromapHistogramEntry {
+            count: 2,
+            subdivision_level: 3,
+            format: 1,
+        }];
+        let array = agility::RaytracingOpacityMicromapArrayDesc {
+            num_omm_histogram_entries: 1,
+            p_omm_histogram: histogram.as_ptr(),
+            input_buffer: 0x1000,
+            per_omm_descs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                StartAddress: 0x2000,
+                StrideInBytes: 8,
+            },
+        };
+        let desc = agility::RaytracingBuildDesc {
+            dest_acceleration_structure_data: 0x3000,
+            inputs: agility::RaytracingBuildInputs {
+                ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE(
+                    agility::RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY,
+                ),
+                flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(4),
+                num_descs: 1,
+                descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                anonymous: agility::RaytracingBuildInputs0 {
+                    p_opacity_micromap_array_desc: &array,
+                },
+            },
+            source_acceleration_structure_data: 0,
+            scratch_acceleration_structure_data: 0,
+        };
+        let windows = unsafe {
+            &*(std::ptr::from_ref(&desc)
+                .cast::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>())
+        };
+        let build = build_from_windows(windows, 0, std::ptr::null(), &mut resolver).unwrap();
+        assert_eq!(build.destination.resource, ObjectId::from_raw(0x3000));
+        assert_eq!(
+            build.inputs,
+            md::AccelerationStructureInputs::OpacityMicromapArray {
+                flags: 4,
+                histogram: vec![md::OmmHistogramEntry {
+                    count: 2,
+                    subdivision_level: 3,
+                    format: 1,
+                }],
+                input_buffer: Some(md::BufferAddress {
+                    resource: ObjectId::from_raw(0x1000),
+                    offset: 0,
+                }),
+                per_omm_descs: Some(md::BufferStride {
+                    address: md::BufferAddress {
+                        resource: ObjectId::from_raw(0x2000),
+                        offset: 0,
+                    },
+                    stride: 8,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn translates_opacity_micromap_triangle_geometry() {
+        let triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            Transform3x4: 0,
+            IndexFormat: DXGI_FORMAT(57),
+            VertexFormat: DXGI_FORMAT(6),
+            IndexCount: 3,
+            VertexCount: 3,
+            IndexBuffer: 0x4000,
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                StartAddress: 0x5000,
+                StrideInBytes: 12,
+            },
+        };
+        let linkage = agility::RaytracingGeometryOmmLinkageDesc {
+            opacity_micromap_index_buffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                StartAddress: 0x6000,
+                StrideInBytes: 4,
+            },
+            opacity_micromap_index_format: DXGI_FORMAT(42),
+            opacity_micromap_base_location: 2,
+            opacity_micromap_array: 0x7000,
+        };
+        let geometry = agility::RaytracingGeometryDesc {
+            ty: D3D12_RAYTRACING_GEOMETRY_TYPE(agility::RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES),
+            flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(1),
+            anonymous: agility::RaytracingGeometryDesc0 {
+                omm_triangles: agility::RaytracingGeometryOmmTrianglesDesc {
+                    p_triangles: &triangles,
+                    p_omm_linkage: &linkage,
+                },
+            },
+        };
+        let desc = agility::RaytracingBuildDesc {
+            dest_acceleration_structure_data: 0x3000,
+            inputs: agility::RaytracingBuildInputs {
+                ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(0),
+                num_descs: 1,
+                descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                anonymous: agility::RaytracingBuildInputs0 {
+                    p_geometry_descs: &geometry,
+                },
+            },
+            source_acceleration_structure_data: 0,
+            scratch_acceleration_structure_data: 0,
+        };
+        let windows = unsafe {
+            &*(std::ptr::from_ref(&desc)
+                .cast::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>())
+        };
+        let build = build_from_windows(windows, 0, std::ptr::null(), &mut resolver).unwrap();
+        let md::AccelerationStructureInputs::BottomLevel { geometries, .. } = build.inputs else {
+            panic!("expected bottom level inputs");
+        };
+        assert_eq!(
+            geometries,
+            vec![md::AccelerationStructureGeometry::OmmTriangles {
+                flags: 1,
+                triangles: md::TrianglesGeometry {
+                    transform: None,
+                    index_format: 57,
+                    vertex_format: 6,
+                    index_count: 3,
+                    vertex_count: 3,
+                    index_buffer: Some(md::BufferAddress {
+                        resource: ObjectId::from_raw(0x4000),
+                        offset: 0,
+                    }),
+                    vertex_buffer: Some(md::BufferStride {
+                        address: md::BufferAddress {
+                            resource: ObjectId::from_raw(0x5000),
+                            offset: 0,
+                        },
+                        stride: 12,
+                    }),
+                },
+                linkage: md::OmmLinkage {
+                    index_buffer: Some(md::BufferStride {
+                        address: md::BufferAddress {
+                            resource: ObjectId::from_raw(0x6000),
+                            offset: 0,
+                        },
+                        stride: 4,
+                    }),
+                    index_format: 42,
+                    base_location: 2,
+                    array: Some(md::BufferAddress {
+                        resource: ObjectId::from_raw(0x7000),
+                        offset: 0,
+                    }),
+                },
+            }]
+        );
     }
 }

@@ -59,10 +59,10 @@ pub use queue::{
 };
 pub use raytracing::{
     AabbGeometry, AccelerationStructureBuild, AccelerationStructureCopy, AccelerationStructureEmit,
-    AccelerationStructureGeometry, AccelerationStructureInputs, DispatchRaysDesc, PostbuildInfo,
-    RtAsAccess, RtAsBatchedOperationData, RtAsClusterLimits, RtAsOperationData, RtAsOperationDesc,
-    RtAsOperationInputs, RtAsOperationPrebuildInfo, RtAsPartitionedTlasOperationData,
-    TrianglesGeometry,
+    AccelerationStructureGeometry, AccelerationStructureInputs, DispatchRaysDesc,
+    OmmHistogramEntry, OmmLinkage, PostbuildInfo, RtAsAccess, RtAsBatchedOperationData,
+    RtAsClusterLimits, RtAsOperationData, RtAsOperationDesc, RtAsOperationInputs,
+    RtAsOperationPrebuildInfo, RtAsPartitionedTlasOperationData, TrianglesGeometry,
 };
 pub use resource::{
     HeapDesc, HeapType, ProtectedSessionDesc, RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,

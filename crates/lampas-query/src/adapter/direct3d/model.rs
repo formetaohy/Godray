@@ -219,7 +219,40 @@ pub fn command_resources(capture: &Capture, frame: u32, command: &md::Command) -
                                     out.push(buffer.address.resource);
                                 }
                             }
+                            md::AccelerationStructureGeometry::OmmTriangles {
+                                triangles,
+                                linkage,
+                                ..
+                            } => {
+                                for address in [triangles.transform, triangles.index_buffer]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    out.push(address.resource);
+                                }
+                                if let Some(buffer) = triangles.vertex_buffer {
+                                    out.push(buffer.address.resource);
+                                }
+                                if let Some(buffer) = linkage.index_buffer {
+                                    out.push(buffer.address.resource);
+                                }
+                                if let Some(address) = linkage.array {
+                                    out.push(address.resource);
+                                }
+                            }
                         }
+                    }
+                }
+                md::AccelerationStructureInputs::OpacityMicromapArray {
+                    input_buffer,
+                    per_omm_descs,
+                    ..
+                } => {
+                    if let Some(address) = input_buffer {
+                        out.push(address.resource);
+                    }
+                    if let Some(buffer) = per_omm_descs {
+                        out.push(buffer.address.resource);
                     }
                 }
             }
@@ -1144,6 +1177,31 @@ pub fn command_description(command: &md::Command) -> String {
             } => format!(
                 "build-as bottom geometries {} flags {flags:#x} -> {}@{} postbuild {}",
                 geometries.len(),
+                build.destination.resource.raw(),
+                build.destination.offset,
+                build.postbuild.len()
+            ),
+            md::AccelerationStructureInputs::OpacityMicromapArray {
+                flags,
+                histogram,
+                input_buffer,
+                per_omm_descs,
+            } => format!(
+                "build-as omm histogram {} flags {flags:#x} input {} descs {} -> {}@{} postbuild {}",
+                histogram.len(),
+                input_buffer.map_or_else(
+                    || "none".to_owned(),
+                    |address| format!("{}@{}", address.resource.raw(), address.offset)
+                ),
+                per_omm_descs.map_or_else(
+                    || "none".to_owned(),
+                    |buffer| format!(
+                        "{}@{}:{}",
+                        buffer.address.resource.raw(),
+                        buffer.address.offset,
+                        buffer.stride
+                    )
+                ),
                 build.destination.resource.raw(),
                 build.destination.offset,
                 build.postbuild.len()

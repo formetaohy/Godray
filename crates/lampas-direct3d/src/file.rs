@@ -1513,7 +1513,40 @@ impl Capture {
                                         self.require_buffer_address(buffer.address)?;
                                     }
                                 }
+                                md::AccelerationStructureGeometry::OmmTriangles {
+                                    triangles,
+                                    linkage,
+                                    ..
+                                } => {
+                                    for address in [triangles.transform, triangles.index_buffer]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        self.require_buffer_address(address)?;
+                                    }
+                                    if let Some(buffer) = triangles.vertex_buffer {
+                                        self.require_buffer_address(buffer.address)?;
+                                    }
+                                    if let Some(buffer) = linkage.index_buffer {
+                                        self.require_buffer_address(buffer.address)?;
+                                    }
+                                    if let Some(address) = linkage.array {
+                                        self.require_buffer_address(address)?;
+                                    }
+                                }
                             }
+                        }
+                    }
+                    md::AccelerationStructureInputs::OpacityMicromapArray {
+                        input_buffer,
+                        per_omm_descs,
+                        ..
+                    } => {
+                        if let Some(address) = input_buffer {
+                            self.require_buffer_address(*address)?;
+                        }
+                        if let Some(buffer) = per_omm_descs {
+                            self.require_buffer_address(buffer.address)?;
                         }
                     }
                 }

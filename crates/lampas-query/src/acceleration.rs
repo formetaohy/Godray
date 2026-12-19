@@ -15,6 +15,7 @@ pub enum StructureKind {
     TopLevel,
     MidLevel,
     BottomLevel,
+    OpacityMicromap,
 }
 
 impl StructureKind {
@@ -23,6 +24,7 @@ impl StructureKind {
             Self::TopLevel => "top",
             Self::MidLevel => "mid",
             Self::BottomLevel => "bottom",
+            Self::OpacityMicromap => "opacity-micromap",
         }
     }
 }
@@ -79,6 +81,14 @@ pub struct IndexBuffer {
     pub format: IndexFormat,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmmLinkage {
+    pub index: Option<IndexBuffer>,
+    pub index_format: u32,
+    pub base_location: u32,
+    pub array: Option<BufferSlice>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransformLayout {
     RowMajor,
@@ -112,6 +122,10 @@ pub struct AabbGeometryInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeometryInput {
     Triangles(TriangleGeometryInput),
+    OmmTriangles {
+        triangles: TriangleGeometryInput,
+        omm: OmmLinkage,
+    },
     Aabbs(AabbGeometryInput),
     Unsupported {
         kind: &'static str,
@@ -222,6 +236,7 @@ pub struct Triangles {
     pub first_vertex: u32,
     pub transform_offset: u32,
     pub indirect: bool,
+    pub omm: Option<OmmLinkage>,
     pub keyframes: Vec<Vec<Triangle>>,
 }
 
@@ -597,6 +612,7 @@ impl<C: Contents> Decoder<'_, C> {
                     geometries.push(self.geometry(input.key, index, geometry)?);
                 }
             }
+            StructureKind::OpacityMicromap => {}
         }
         Ok(Structure {
             event: input.event,
@@ -616,9 +632,12 @@ impl<C: Contents> Decoder<'_, C> {
         geometry: &GeometryInput,
     ) -> Result<Geometry, Error> {
         match geometry {
-            GeometryInput::Triangles(input) => {
-                Ok(Geometry::Triangles(self.triangles(key, index, input)?))
-            }
+            GeometryInput::Triangles(input) => Ok(Geometry::Triangles(
+                self.triangles(key, index, input, None)?,
+            )),
+            GeometryInput::OmmTriangles { triangles, omm } => Ok(Geometry::Triangles(
+                self.triangles(key, index, triangles, Some(omm.clone()))?,
+            )),
             GeometryInput::Aabbs(input) => Ok(Geometry::Aabbs(self.aabbs(key, index, input)?)),
             GeometryInput::Unsupported {
                 kind,
@@ -635,6 +654,7 @@ impl<C: Contents> Decoder<'_, C> {
         key: StructureKey,
         index: usize,
         input: &TriangleGeometryInput,
+        omm: Option<OmmLinkage>,
     ) -> Result<Triangles, Error> {
         let format = position_format(input.vertex_format)?;
         let mut keyframes = Vec::new();
@@ -764,6 +784,7 @@ impl<C: Contents> Decoder<'_, C> {
             first_vertex: input.first_vertex,
             transform_offset: input.transform_offset,
             indirect: input.indirect,
+            omm,
             keyframes,
         })
     }

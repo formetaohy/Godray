@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::acceleration::{
     AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents, GeometryInput,
-    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput, Scene, StructureInput,
-    StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
+    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput, OmmLinkage, Scene,
+    StructureInput, StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
 };
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
@@ -16,8 +16,10 @@ use crate::adapter::Error;
 use crate::adapter::acceleration::Selection;
 
 const ELEMENTS_LAYOUT_ARRAY_OF_POINTERS: u32 = 1;
-const DXGI_FORMAT_R32_UINT: u32 = 42;
+const DXGI_FORMAT_R8_UINT: u32 = 62;
 const DXGI_FORMAT_R16_UINT: u32 = 57;
+const DXGI_FORMAT_R32_UINT: u32 = 42;
+const DXGI_FORMAT_UNKNOWN: u32 = 0;
 
 struct FrameContents<'a> {
     capture: &'a Capture,
@@ -37,6 +39,7 @@ impl Contents for FrameContents<'_> {
 
 fn index_format(format: u32) -> Result<IndexFormat, Error> {
     match format {
+        DXGI_FORMAT_R8_UINT => Ok(IndexFormat::U8),
         DXGI_FORMAT_R16_UINT => Ok(IndexFormat::U16),
         DXGI_FORMAT_R32_UINT => Ok(IndexFormat::U32),
         other => Err(Error::AccelerationQuery(
@@ -45,54 +48,61 @@ fn index_format(format: u32) -> Result<IndexFormat, Error> {
     }
 }
 
+fn triangle_input(
+    flags: u32,
+    triangles: &md::TrianglesGeometry,
+) -> Result<TriangleGeometryInput, Error> {
+    let vertex_format = PixelFormat::from_dxgi_resource_code(triangles.vertex_format, false)
+        .ok_or(Error::AccelerationQuery(
+            crate::acceleration::Error::UnknownVertexFormat {
+                format: triangles.vertex_format,
+            },
+        ))?;
+    let index = match triangles.index_buffer {
+        Some(address) => Some(IndexBuffer {
+            slice: BufferSlice {
+                buffer: address.resource,
+                offset: address.offset,
+            },
+            format: index_format(triangles.index_format)?,
+        }),
+        None => None,
+    };
+    let primitive_count = if index.is_some() {
+        triangles.index_count / 3
+    } else {
+        triangles.vertex_count / 3
+    };
+    Ok(TriangleGeometryInput {
+        flags,
+        vertices: triangles
+            .vertex_buffer
+            .map(|buffer| BufferStride {
+                buffer: buffer.address.resource,
+                offset: buffer.address.offset,
+                stride: buffer.stride,
+            })
+            .into_iter()
+            .collect(),
+        vertex_format,
+        index,
+        transform: triangles.transform.map(|address| BufferSlice {
+            buffer: address.resource,
+            offset: address.offset,
+        }),
+        transform_layout: TransformLayout::RowMajor,
+        primitive_count,
+        primitive_offset: 0,
+        first_vertex: 0,
+        transform_offset: 0,
+        indirect: false,
+    })
+}
+
 fn geometry_input(geometry: &md::AccelerationStructureGeometry) -> Result<GeometryInput, Error> {
     match geometry {
         md::AccelerationStructureGeometry::Triangles { flags, triangles } => {
-            let vertex_format =
-                PixelFormat::from_dxgi_resource_code(triangles.vertex_format, false).ok_or(
-                    Error::AccelerationQuery(crate::acceleration::Error::UnknownVertexFormat {
-                        format: triangles.vertex_format,
-                    }),
-                )?;
-            let index = match triangles.index_buffer {
-                Some(address) => Some(IndexBuffer {
-                    slice: BufferSlice {
-                        buffer: address.resource,
-                        offset: address.offset,
-                    },
-                    format: index_format(triangles.index_format)?,
-                }),
-                None => None,
-            };
-            let primitive_count = if index.is_some() {
-                triangles.index_count / 3
-            } else {
-                triangles.vertex_count / 3
-            };
-            Ok(GeometryInput::Triangles(TriangleGeometryInput {
-                flags: *flags,
-                vertices: triangles
-                    .vertex_buffer
-                    .map(|buffer| BufferStride {
-                        buffer: buffer.address.resource,
-                        offset: buffer.address.offset,
-                        stride: buffer.stride,
-                    })
-                    .into_iter()
-                    .collect(),
-                vertex_format,
-                index,
-                transform: triangles.transform.map(|address| BufferSlice {
-                    buffer: address.resource,
-                    offset: address.offset,
-                }),
-                transform_layout: TransformLayout::RowMajor,
-                primitive_count,
-                primitive_offset: 0,
-                first_vertex: 0,
-                transform_offset: 0,
-                indirect: false,
-            }))
+            Ok(GeometryInput::Triangles(triangle_input(*flags, triangles)?))
         }
         md::AccelerationStructureGeometry::Aabbs { flags, aabbs } => {
             Ok(GeometryInput::Aabbs(AabbGeometryInput {
@@ -110,6 +120,41 @@ fn geometry_input(geometry: &md::AccelerationStructureGeometry) -> Result<Geomet
                 primitive_offset: 0,
                 indirect: false,
             }))
+        }
+        md::AccelerationStructureGeometry::OmmTriangles {
+            flags,
+            triangles,
+            linkage,
+        } => {
+            let index = if linkage.index_format == DXGI_FORMAT_UNKNOWN {
+                None
+            } else {
+                linkage
+                    .index_buffer
+                    .map(|buffer| -> Result<IndexBuffer, Error> {
+                        Ok(IndexBuffer {
+                            slice: BufferSlice {
+                                buffer: buffer.address.resource,
+                                offset: buffer.address.offset,
+                            },
+                            format: index_format(linkage.index_format)?,
+                        })
+                    })
+                    .transpose()?
+            };
+            let omm = OmmLinkage {
+                index,
+                index_format: linkage.index_format,
+                base_location: linkage.base_location,
+                array: linkage.array.map(|address| BufferSlice {
+                    buffer: address.resource,
+                    offset: address.offset,
+                }),
+            };
+            Ok(GeometryInput::OmmTriangles {
+                triangles: triangle_input(*flags, triangles)?,
+                omm,
+            })
         }
     }
 }
@@ -178,6 +223,15 @@ fn structure_input(
                 source,
             })
         }
+        md::AccelerationStructureInputs::OpacityMicromapArray { flags, .. } => Ok(StructureInput {
+            event,
+            key,
+            kind: StructureKind::OpacityMicromap,
+            flags: *flags,
+            geometries: Vec::new(),
+            instances: None,
+            source,
+        }),
     }
 }
 

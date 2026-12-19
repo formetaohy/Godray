@@ -5,8 +5,8 @@ use lampas_image::PixelFormat;
 use lampas_query::acceleration::{
     AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Error, GeometryInput, IndexBuffer,
     IndexFormat, Input, InstanceLayout, InstancesInput, MotionTransformLayout,
-    MotionTransformsInput, StructureInput, StructureKey, StructureKind, TransformLayout,
-    TriangleGeometryInput,
+    MotionTransformsInput, OmmLinkage, StructureInput, StructureKey, StructureKind,
+    TransformLayout, TriangleGeometryInput,
 };
 
 fn id(raw: u32) -> ObjectId {
@@ -815,4 +815,109 @@ fn decodes_metal_motion_keyframes_and_component_instance_motion() {
     assert_eq!(motion.transforms[1][0][3], 1.0);
     assert_eq!(motion.transforms[1][1][3], 2.0);
     assert_eq!(motion.transforms[1][2][3], 3.0);
+}
+
+#[test]
+fn decodes_opacity_micromap_structures_and_omm_triangles() {
+    let mut contents = BTreeMap::new();
+    contents.insert(
+        id(1),
+        floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    );
+    let input = Input {
+        frame: 1,
+        structures: vec![
+            StructureInput {
+                event: 1,
+                key: key(4, 0),
+                kind: StructureKind::OpacityMicromap,
+                flags: 4,
+                geometries: Vec::new(),
+                instances: None,
+                source: None,
+            },
+            StructureInput {
+                event: 2,
+                key: key(7, 0),
+                kind: StructureKind::BottomLevel,
+                flags: 0,
+                geometries: vec![GeometryInput::OmmTriangles {
+                    triangles: TriangleGeometryInput {
+                        flags: 1,
+                        vertices: vec![BufferStride {
+                            buffer: id(1),
+                            offset: 0,
+                            stride: 12,
+                        }],
+                        vertex_format: PixelFormat::R32G32B32Sfloat,
+                        index: None,
+                        transform: None,
+                        transform_layout: TransformLayout::RowMajor,
+                        primitive_count: 1,
+                        primitive_offset: 0,
+                        first_vertex: 0,
+                        transform_offset: 0,
+                        indirect: false,
+                    },
+                    omm: OmmLinkage {
+                        index: Some(IndexBuffer {
+                            slice: BufferSlice {
+                                buffer: id(5),
+                                offset: 0,
+                            },
+                            format: IndexFormat::U32,
+                        }),
+                        index_format: 42,
+                        base_location: 2,
+                        array: Some(BufferSlice {
+                            buffer: id(6),
+                            offset: 0,
+                        }),
+                    },
+                }],
+                instances: None,
+                source: None,
+            },
+        ],
+        ..Input::default()
+    };
+    let scene = input.decode(&contents).unwrap();
+    assert_eq!(scene.structures[0].kind, StructureKind::OpacityMicromap);
+    assert!(scene.structures[0].geometries.is_empty());
+    let lampas_query::acceleration::Geometry::Triangles(triangles) =
+        &scene.structures[1].geometries[0]
+    else {
+        panic!("expected triangles");
+    };
+    assert_eq!(
+        triangles.omm,
+        Some(OmmLinkage {
+            index: Some(IndexBuffer {
+                slice: BufferSlice {
+                    buffer: id(5),
+                    offset: 0,
+                },
+                format: IndexFormat::U32,
+            }),
+            index_format: 42,
+            base_location: 2,
+            array: Some(BufferSlice {
+                buffer: id(6),
+                offset: 0,
+            }),
+        })
+    );
+    let report = lampas_query::adapter::acceleration::report(
+        &scene,
+        lampas_query::adapter::acceleration::Selection::default(),
+    );
+    assert!(
+        report.contains("kind opacity-micromap flags 4 event 1"),
+        "{report}"
+    );
+    assert!(report.contains("geometry 0 omm-triangles"), "{report}");
+    assert!(
+        report.contains("geometry 0 omm indices 5@0 index-format U32_UINT base 2 array 6@0"),
+        "{report}"
+    );
 }

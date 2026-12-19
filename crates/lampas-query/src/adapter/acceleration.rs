@@ -86,9 +86,14 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                         }
                         None => "-".to_owned(),
                     };
+                    let kind = if triangles.omm.is_some() {
+                        "omm-triangles"
+                    } else {
+                        "triangles"
+                    };
                     let _ = writeln!(
                         out,
-                        "geometry {index} triangles flags {} primitives {} vertices {vertices} format {} stride {stride} indices {indices} index-format {index_format} primitive-offset {} first-vertex {} transform {transform} indirect {} keyframes {}",
+                        "geometry {index} {kind} flags {} primitives {} vertices {vertices} format {} stride {stride} indices {indices} index-format {index_format} primitive-offset {} first-vertex {} transform {transform} indirect {} keyframes {}",
                         triangles.flags,
                         triangles.primitive_count,
                         triangles.vertex_format.bare_name(),
@@ -97,6 +102,24 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                         u8::from(triangles.indirect),
                         triangles.keyframes.len(),
                     );
+                    if let Some(omm) = &triangles.omm {
+                        let omm_indices = match omm.index {
+                            Some(index) => {
+                                format!("{}@{}", index.slice.buffer.raw(), index.slice.offset)
+                            }
+                            None => "-".to_owned(),
+                        };
+                        let omm_format = match omm.index {
+                            Some(index) => index.format.name().to_owned(),
+                            None => format!("{:#x}", omm.index_format),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "geometry {index} omm indices {omm_indices} index-format {omm_format} base {} array {}",
+                            omm.base_location,
+                            slice(omm.array),
+                        );
+                    }
                 }
                 Geometry::Aabbs(aabbs) => {
                     let bounds = if aabbs.aabbs.is_empty() {
@@ -322,7 +345,7 @@ fn write_instances(
                     );
                     write_instances(scene, out, reference, &combined, &nested, depth + 1, first)?;
                 }
-                StructureKind::TopLevel => {
+                StructureKind::TopLevel | StructureKind::OpacityMicromap => {
                     return Err(Error::AccelerationReferencedStructure {
                         id: key.id.raw(),
                         offset: key.offset,
@@ -391,6 +414,7 @@ pub fn write_obj(
                     0,
                     &mut first,
                 )?,
+                StructureKind::OpacityMicromap => {}
             }
         }
     } else {

@@ -1818,6 +1818,27 @@ fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
                                 }),
                             },
                         },
+                        md::AccelerationStructureGeometry::OmmTriangles {
+                            flags: 0,
+                            triangles: md::TrianglesGeometry {
+                                transform: None,
+                                index_format: 0,
+                                vertex_format: 6,
+                                index_count: 3,
+                                vertex_count: 3,
+                                index_buffer: Some(address),
+                                vertex_buffer: Some(md::BufferStride {
+                                    address,
+                                    stride: 12,
+                                }),
+                            },
+                            linkage: md::OmmLinkage {
+                                index_buffer: Some(md::BufferStride { address, stride: 4 }),
+                                index_format: 42,
+                                base_location: 2,
+                                array: Some(address),
+                            },
+                        },
                     ],
                 },
                 source: None,
@@ -1829,6 +1850,31 @@ fn direct3d_stream_state_object_raytracing_and_workgraph_records_round_trip() {
                     destination: address,
                     info_type: 0,
                 }],
+            },
+        },
+        md::Command::BuildRaytracingAccelerationStructure {
+            build: md::AccelerationStructureBuild {
+                destination: address,
+                inputs: md::AccelerationStructureInputs::OpacityMicromapArray {
+                    flags: 1,
+                    histogram: vec![
+                        md::OmmHistogramEntry {
+                            count: 2,
+                            subdivision_level: 3,
+                            format: 1,
+                        },
+                        md::OmmHistogramEntry {
+                            count: 1,
+                            subdivision_level: 4,
+                            format: 2,
+                        },
+                    ],
+                    input_buffer: Some(address),
+                    per_omm_descs: Some(md::BufferStride { address, stride: 8 }),
+                },
+                source: None,
+                scratch: Some(address),
+                postbuild: vec![],
             },
         },
         md::Command::BuildRaytracingAccelerationStructure {

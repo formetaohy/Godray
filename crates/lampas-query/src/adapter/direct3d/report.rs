@@ -523,7 +523,40 @@ fn command_accesses(
                                     out.push((buffer.address.resource, Access::Read));
                                 }
                             }
+                            md::AccelerationStructureGeometry::OmmTriangles {
+                                triangles,
+                                linkage,
+                                ..
+                            } => {
+                                for address in [triangles.transform, triangles.index_buffer]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    out.push((address.resource, Access::Read));
+                                }
+                                if let Some(buffer) = triangles.vertex_buffer {
+                                    out.push((buffer.address.resource, Access::Read));
+                                }
+                                if let Some(buffer) = linkage.index_buffer {
+                                    out.push((buffer.address.resource, Access::Read));
+                                }
+                                if let Some(address) = linkage.array {
+                                    out.push((address.resource, Access::Read));
+                                }
+                            }
                         }
+                    }
+                }
+                md::AccelerationStructureInputs::OpacityMicromapArray {
+                    input_buffer,
+                    per_omm_descs,
+                    ..
+                } => {
+                    if let Some(address) = input_buffer {
+                        out.push((address.resource, Access::Read));
+                    }
+                    if let Some(buffer) = per_omm_descs {
+                        out.push((buffer.address.resource, Access::Read));
                     }
                 }
             }

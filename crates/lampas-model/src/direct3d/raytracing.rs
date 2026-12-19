@@ -82,6 +82,55 @@ impl AabbGeometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OmmHistogramEntry {
+    pub count: u32,
+    pub subdivision_level: u32,
+    pub format: u32,
+}
+
+impl OmmHistogramEntry {
+    fn encode(&self, writer: &mut Writer) {
+        writer.u32(self.count);
+        writer.u32(self.subdivision_level);
+        writer.u32(self.format);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            count: reader.u32()?,
+            subdivision_level: reader.u32()?,
+            format: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmmLinkage {
+    pub index_buffer: Option<BufferStride>,
+    pub index_format: u32,
+    pub base_location: u32,
+    pub array: Option<BufferAddress>,
+}
+
+impl OmmLinkage {
+    fn encode(&self, writer: &mut Writer) {
+        put_optional_buffer_stride(writer, self.index_buffer);
+        writer.u32(self.index_format);
+        writer.u32(self.base_location);
+        put_optional_buffer_address(writer, self.array);
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            index_buffer: get_optional_buffer_stride(reader)?,
+            index_format: reader.u32()?,
+            base_location: reader.u32()?,
+            array: get_optional_buffer_address(reader)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccelerationStructureGeometry {
     Triangles {
@@ -91,6 +140,11 @@ pub enum AccelerationStructureGeometry {
     Aabbs {
         flags: u32,
         aabbs: AabbGeometry,
+    },
+    OmmTriangles {
+        flags: u32,
+        triangles: TrianglesGeometry,
+        linkage: OmmLinkage,
     },
 }
 
@@ -107,6 +161,16 @@ impl AccelerationStructureGeometry {
                 writer.u32(*flags);
                 aabbs.encode(writer);
             }
+            Self::OmmTriangles {
+                flags,
+                triangles,
+                linkage,
+            } => {
+                writer.u8(2);
+                writer.u32(*flags);
+                triangles.encode(writer);
+                linkage.encode(writer);
+            }
         }
     }
 
@@ -119,6 +183,11 @@ impl AccelerationStructureGeometry {
             1 => Ok(Self::Aabbs {
                 flags: reader.u32()?,
                 aabbs: AabbGeometry::decode(reader)?,
+            }),
+            2 => Ok(Self::OmmTriangles {
+                flags: reader.u32()?,
+                triangles: TrianglesGeometry::decode(reader)?,
+                linkage: OmmLinkage::decode(reader)?,
             }),
             value => Err(Error::UnknownTag {
                 kind: "direct3d acceleration structure geometry",
@@ -140,6 +209,12 @@ pub enum AccelerationStructureInputs {
         flags: u32,
         descs_layout: u32,
         geometries: Vec<AccelerationStructureGeometry>,
+    },
+    OpacityMicromapArray {
+        flags: u32,
+        histogram: Vec<OmmHistogramEntry>,
+        input_buffer: Option<BufferAddress>,
+        per_omm_descs: Option<BufferStride>,
     },
 }
 
@@ -171,6 +246,21 @@ impl AccelerationStructureInputs {
                     geometry.encode(writer);
                 }
             }
+            Self::OpacityMicromapArray {
+                flags,
+                histogram,
+                input_buffer,
+                per_omm_descs,
+            } => {
+                writer.u8(2);
+                writer.u32(*flags);
+                writer.count(histogram.len())?;
+                for entry in histogram {
+                    entry.encode(writer);
+                }
+                put_optional_buffer_address(writer, *input_buffer);
+                put_optional_buffer_stride(writer, *per_omm_descs);
+            }
         }
         Ok(())
     }
@@ -195,6 +285,20 @@ impl AccelerationStructureInputs {
                     flags,
                     descs_layout,
                     geometries,
+                })
+            }
+            2 => {
+                let flags = reader.u32()?;
+                let count = reader.count()?;
+                let mut histogram = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    histogram.push(OmmHistogramEntry::decode(reader)?);
+                }
+                Ok(Self::OpacityMicromapArray {
+                    flags,
+                    histogram,
+                    input_buffer: get_optional_buffer_address(reader)?,
+                    per_omm_descs: get_optional_buffer_stride(reader)?,
                 })
             }
             value => Err(Error::UnknownTag {
