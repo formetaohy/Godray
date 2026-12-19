@@ -817,8 +817,9 @@ pub fn reflection_for_entry(_module: &Module, entry: &EntryPoint) -> Reflection 
         let register = argument.location_index.unwrap_or(0);
         let count = argument.location_count.unwrap_or(1).max(1);
         let space = argument.address_space.unwrap_or(0);
+        let layout = kind.buffered().then(|| argument_layout(argument)).flatten();
         if kind == BindingKind::UniformBuffer
-            && let Some(layout) = argument_layout(argument)
+            && let Some(layout) = layout.clone()
         {
             constant_buffers.push(ConstantBuffer {
                 name: name.clone(),
@@ -834,6 +835,7 @@ pub fn reflection_for_entry(_module: &Module, entry: &EntryPoint) -> Reflection 
             register,
             space: 0,
             count,
+            layout,
         });
     }
     Reflection {

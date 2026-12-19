@@ -148,6 +148,81 @@ fn dxc_bindings_include_cbuffer_register() {
 }
 
 #[test]
+fn dxc_structured_buffer_bindings_carry_element_layouts() {
+    let code = include_bytes!("fixtures/structured_cs66.dxil");
+    let reflection = reflect::reflection(code)
+        .expect("reflection parses")
+        .expect("reflection is present");
+    let binding = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "particles")
+        .expect("particles binding");
+    assert_eq!(
+        binding.kind,
+        lampas_shader::BindingKind::StorageBuffer { read_only: true }
+    );
+    assert_eq!((binding.register, binding.space), (0, 1));
+    let layout = binding.layout.as_ref().expect("particles element layout");
+    let LayoutType::Struct {
+        name,
+        members,
+        size,
+    } = layout
+    else {
+        panic!("expected particle struct layout, got {layout:?}");
+    };
+    assert_eq!(name, "Particle");
+    assert_eq!(*size, 28);
+    assert_eq!(members.len(), 4);
+    assert_eq!(members[0].offset, 0);
+    assert_eq!(members[0].ty.size(), 12);
+    assert_eq!(members[1].offset, 12);
+    assert_eq!(members[2].offset, 16);
+    assert!(matches!(
+        members[2].ty,
+        LayoutType::Scalar(lampas_shader::interface::ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32
+        })
+    ));
+    assert_eq!(members[3].offset, 20);
+    assert_eq!(
+        members[3].ty,
+        LayoutType::Array {
+            element: Box::new(LayoutType::Scalar(lampas_shader::interface::ScalarType {
+                kind: ScalarKind::UnsignedInt,
+                width: 32
+            })),
+            length: Some(2),
+            stride: 4,
+        }
+    );
+    let results = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "results")
+        .expect("results binding");
+    assert_eq!(
+        results.kind,
+        lampas_shader::BindingKind::StorageBuffer { read_only: false }
+    );
+    assert_eq!(results.layout.as_ref().map(LayoutType::size), Some(28));
+    let weights = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "weights")
+        .expect("weights binding");
+    assert_eq!(weights.layout.as_ref().map(LayoutType::size), Some(16));
+    let counts = reflection
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "counts")
+        .expect("counts binding");
+    assert_eq!(counts.layout.as_ref().map(LayoutType::size), Some(4));
+}
+
+#[test]
 fn dxc_constant_buffer_arrays_reflect_element_layout_and_count() {
     for (code, expected_count) in [
         (

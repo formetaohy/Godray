@@ -1196,6 +1196,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                                 bindings.insert(
                                     (space, register, "cb".to_owned()),
                                     ResourceBinding {
+                                        layout: None,
                                         name: format!("cb{register}"),
                                         kind: BindingKind::UniformBuffer,
                                         register,
@@ -1216,6 +1217,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                             bindings.insert(
                                 (0, register, "cb".to_owned()),
                                 ResourceBinding {
+                                    layout: None,
                                     name: format!("cb{register}"),
                                     kind: BindingKind::UniformBuffer,
                                     register,
@@ -1239,6 +1241,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                                 bindings.insert(
                                     (space, register, format!("{kind:?}")),
                                     ResourceBinding {
+                                        layout: None,
                                         name: format!("t{register}"),
                                         kind,
                                         register,
@@ -1252,6 +1255,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                             bindings.insert(
                                 (0, register, format!("{kind:?}")),
                                 ResourceBinding {
+                                    layout: None,
                                     name: format!("t{register}"),
                                     kind,
                                     register,
@@ -1273,6 +1277,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                                 bindings.insert(
                                     (space, register, "sampler".to_owned()),
                                     ResourceBinding {
+                                        layout: None,
                                         name: format!("s{register}"),
                                         kind: BindingKind::Sampler { comparison: false },
                                         register,
@@ -1286,6 +1291,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                             bindings.insert(
                                 (0, register, "sampler".to_owned()),
                                 ResourceBinding {
+                                    layout: None,
                                     name: format!("s{register}"),
                                     kind: BindingKind::Sampler { comparison: false },
                                     register,
@@ -1313,6 +1319,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                                 bindings.insert(
                                     (space, register, "structured".to_owned()),
                                     ResourceBinding {
+                                        layout: None,
                                         name: format!("t{register}"),
                                         kind,
                                         register,
@@ -1327,6 +1334,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                             bindings.insert(
                                 (0, register, "structured".to_owned()),
                                 ResourceBinding {
+                                    layout: None,
                                     name: format!("t{register}"),
                                     kind,
                                     register,
@@ -1358,6 +1366,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                                 bindings.insert(
                                     (space, register, format!("{kind:?}")),
                                     ResourceBinding {
+                                        layout: None,
                                         name: format!("u{register}"),
                                         kind,
                                         register,
@@ -1377,6 +1386,7 @@ fn scan_program(tokens: &[u32], five_one: bool) -> Result<Option<ScannedProgram>
                             bindings.insert(
                                 (0, register, format!("{kind:?}")),
                                 ResourceBinding {
+                                    layout: None,
                                     name: format!("u{register}"),
                                     kind,
                                     register,

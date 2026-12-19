@@ -1053,6 +1053,7 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
                         register: symbol.register,
                         space: symbol.space,
                         count: 1,
+                        layout: None,
                     });
                 }
             }
@@ -1104,6 +1105,7 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
                 register,
                 space,
                 count: 1,
+                layout: None,
             });
         }
         constant_buffers.push(ConstantBuffer {

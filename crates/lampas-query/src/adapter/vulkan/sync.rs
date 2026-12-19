@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
 use lampas_frame::access::{bits, stage};
-use lampas_frame::{Capture, EventKind, Frame, ResourceSpan, SyncPoint};
+use lampas_frame::frame::DeviceEvent;
+use lampas_frame::{Capture, EventKind, Frame, FrameOp, ResourceSpan, SyncPoint};
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::Object;
 use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask};
@@ -223,9 +224,73 @@ fn state_points(syncs: &[SyncPoint]) -> Vec<&SyncPoint> {
     ordered
 }
 
+#[derive(Default)]
+struct EventStatus {
+    signaled: bool,
+    pending: Option<PendingEventSplit>,
+}
+
+struct PendingEventSplit {
+    event_id: u32,
+    queue: Option<u32>,
+}
+
+fn event_operation(
+    capture: &Capture,
+    event_id: u32,
+    kind: &'static str,
+    target: ObjectId,
+    command: &str,
+) -> SyncOperation {
+    let mut row = SyncOperation::new(event_id, kind, command.to_owned());
+    row.resource = Some(target);
+    row.resource_kind = Some("event".to_owned());
+    if let Some(name) = capture
+        .objects
+        .name_of(target)
+        .filter(|name| !name.is_empty())
+    {
+        row.resource_name = Some(name.to_owned());
+    }
+    row
+}
+
+fn push_event_diagnostic(
+    capture: &Capture,
+    report: &mut SyncReport,
+    event: u32,
+    kind: &'static str,
+    target: ObjectId,
+    expected: Option<String>,
+    declared: Option<String>,
+    message: impl Into<String>,
+) {
+    let (resource_kind, resource_name) = resource_metadata(capture, target);
+    report.diagnostics.push(
+        SyncDiagnostic::new(event, kind, Some(target), expected, declared, message)
+            .with_resource(resource_kind, resource_name),
+    );
+}
+
 pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
     let mut report = SyncReport::new(frame.frame);
     let mut tracked_layouts: BTreeMap<ObjectId, u32> = BTreeMap::new();
+    let mut event_status: BTreeMap<ObjectId, EventStatus> = BTreeMap::new();
+    for op in capture.frame_ops_for(frame.frame) {
+        if let FrameOp::EventStates(states) = op
+            && states.frame_index == frame.frame
+        {
+            for (event, signaled) in &states.states {
+                event_status.insert(
+                    *event,
+                    EventStatus {
+                        signaled: *signaled,
+                        pending: None,
+                    },
+                );
+            }
+        }
+    }
     for event in &frame.events {
         for point in state_points(&event.syncs) {
             let resource = point.resource;
@@ -259,6 +324,138 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
                 tracked_layouts.remove(&resource);
             }
         }
+        if let Some(device_event) = &event.device_event {
+            match device_event {
+                DeviceEvent::Set {
+                    event: target,
+                    stage,
+                } => {
+                    let status = event_status.entry(*target).or_default();
+                    status.signaled = true;
+                    status.pending = Some(PendingEventSplit {
+                        event_id: event.id.raw(),
+                        queue: Some(event.queue),
+                    });
+                    let mut row = event_operation(
+                        capture,
+                        event.id.raw(),
+                        "event-set",
+                        *target,
+                        &event.label,
+                    );
+                    row.source_stage = flags_name(*stage, STAGES);
+                    report.operations.push(row);
+                }
+                DeviceEvent::Reset {
+                    event: target,
+                    stage,
+                } => {
+                    let status = event_status.entry(*target).or_default();
+                    status.signaled = false;
+                    status.pending = None;
+                    let mut row = event_operation(
+                        capture,
+                        event.id.raw(),
+                        "event-reset",
+                        *target,
+                        &event.label,
+                    );
+                    row.source_stage = flags_name(*stage, STAGES);
+                    report.operations.push(row);
+                }
+                DeviceEvent::Wait { events: targets } => {
+                    let mut row =
+                        SyncOperation::new(event.id.raw(), "event-wait", event.label.clone());
+                    row.detail = Some(format!(
+                        "events={}",
+                        targets
+                            .iter()
+                            .map(|target| target.raw().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                    report.operations.push(row);
+                    for target in targets {
+                        let status = event_status.entry(*target).or_default();
+                        if !status.signaled {
+                            push_event_diagnostic(
+                                capture,
+                                &mut report,
+                                event.id.raw(),
+                                "event-unsignaled",
+                                *target,
+                                Some("signaled".to_owned()),
+                                Some("unsignaled".to_owned()),
+                                format!(
+                                    "WaitEvents waits for event #{} which is not signaled",
+                                    target.raw()
+                                ),
+                            );
+                            continue;
+                        }
+                        if let Some(pending) = status.pending.take()
+                            && let Some(begin) = pending.queue
+                            && begin != event.queue
+                        {
+                            push_event_diagnostic(
+                                capture,
+                                &mut report,
+                                event.id.raw(),
+                                "split-queue-mismatch",
+                                *target,
+                                Some(format!("queue={begin}")),
+                                Some(format!("queue={}", event.queue)),
+                                format!(
+                                    "event #{} was set on queue {begin} at event {} but waited on queue {} at event {}",
+                                    target.raw(),
+                                    pending.event_id,
+                                    event.queue,
+                                    event.id.raw()
+                                ),
+                            );
+                        }
+                    }
+                }
+                DeviceEvent::HostSet { event: target } => {
+                    let status = event_status.entry(*target).or_default();
+                    status.signaled = true;
+                    status.pending = Some(PendingEventSplit {
+                        event_id: event.id.raw(),
+                        queue: None,
+                    });
+                    report.operations.push(event_operation(
+                        capture,
+                        event.id.raw(),
+                        "event-host-set",
+                        *target,
+                        &event.label,
+                    ));
+                }
+                DeviceEvent::HostReset { event: target } => {
+                    let status = event_status.entry(*target).or_default();
+                    status.signaled = false;
+                    status.pending = None;
+                    report.operations.push(event_operation(
+                        capture,
+                        event.id.raw(),
+                        "event-host-reset",
+                        *target,
+                        &event.label,
+                    ));
+                }
+                DeviceEvent::HostWait { event: target } => {
+                    let status = event_status.entry(*target).or_default();
+                    status.pending = None;
+                    report.operations.push(event_operation(
+                        capture,
+                        event.id.raw(),
+                        "event-host-wait",
+                        *target,
+                        &event.label,
+                    ));
+                }
+            }
+        }
         for point in &event.syncs {
             let mut row = SyncOperation::new(
                 event.id.raw(),
@@ -290,6 +487,31 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
             row.destination_access = flags_name(masks.destination_access, ACCESSES);
             report.operations.push(row);
         }
+    }
+    let mut unclosed: Vec<(u32, ObjectId, u32)> = event_status
+        .iter()
+        .filter_map(|(target, status)| {
+            status
+                .pending
+                .as_ref()
+                .map(|pending| (pending.event_id, *target, pending.event_id))
+        })
+        .collect();
+    unclosed.sort_unstable_by_key(|(event, target, _)| (*event, *target));
+    for (event, target, begin_event) in unclosed {
+        push_event_diagnostic(
+            capture,
+            &mut report,
+            event,
+            "split-unclosed",
+            target,
+            Some("waited".to_owned()),
+            Some("pending".to_owned()),
+            format!(
+                "event #{} set at event {begin_event} was never waited on or reset within the frame",
+                target.raw()
+            ),
+        );
     }
     report
 }

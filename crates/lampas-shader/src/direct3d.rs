@@ -52,6 +52,11 @@ fn needs_debug(bytecode: &[u8], reflection: Option<&Reflection>) -> bool {
         .constant_buffers
         .iter()
         .any(|buffer| layout_needs_debug(&buffer.layout))
+        || reflection
+            .bindings
+            .iter()
+            .filter_map(|binding| binding.layout.as_ref())
+            .any(layout_needs_debug)
 }
 
 fn basename(path: &str) -> Option<&str> {
@@ -181,6 +186,15 @@ fn merge(base: Option<Reflection>, debug: Reflection, stage: ShaderStage) -> Ref
                 *name = buffer.name.clone();
             }
         }
+        for binding in &mut debug.bindings {
+            if binding.kind == crate::BindingKind::UniformBuffer
+                && let Some(buffer) = debug.constant_buffers.iter().find(|buffer| {
+                    buffer.space == binding.space && buffer.register == binding.register
+                })
+            {
+                binding.layout = Some(buffer.layout.clone());
+            }
+        }
         debug.stage = stage;
         return debug;
     };
@@ -234,8 +248,28 @@ fn merge(base: Option<Reflection>, debug: Reflection, stage: ShaderStage) -> Ref
             binding.name = debug_binding.name.clone();
         }
     }
+    for binding in &mut base.bindings {
+        if let Some(debug_binding) = debug.bindings.iter().find(|candidate| {
+            candidate.space == binding.space
+                && candidate.register == binding.register
+                && candidate.kind == binding.kind
+                && candidate.layout.is_some()
+        }) {
+            binding.layout = debug_binding.layout.clone();
+        }
+    }
     if base.bindings.is_empty() {
         base.bindings = debug.bindings;
+    }
+    for binding in &mut base.bindings {
+        if binding.kind == crate::BindingKind::UniformBuffer
+            && let Some(buffer) = base
+                .constant_buffers
+                .iter()
+                .find(|buffer| buffer.space == binding.space && buffer.register == binding.register)
+        {
+            binding.layout = Some(buffer.layout.clone());
+        }
     }
     base.stage = stage;
     base

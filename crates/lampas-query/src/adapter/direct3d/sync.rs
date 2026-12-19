@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
@@ -245,12 +245,99 @@ fn texture_range_indices(
     indices
 }
 
+const SPLIT_SYNC: u32 = 0x8000_0000;
+
+#[derive(Clone, Debug)]
+enum PendingKind {
+    Legacy {
+        before: u32,
+        after: u32,
+    },
+    EnhancedTexture {
+        layout_before: u32,
+        layout_after: u32,
+        access_before: u32,
+        access_after: u32,
+    },
+    EnhancedBuffer {
+        offset: u64,
+        size: u64,
+        access_before: u32,
+        access_after: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingSplit {
+    event: u32,
+    queue: ObjectId,
+    kind: PendingKind,
+}
+
+fn queue_label(queue: ObjectId) -> String {
+    if queue.is_none() {
+        "none".to_owned()
+    } else {
+        format!("queue={}", queue.raw())
+    }
+}
+
+fn pending_description(pending: &PendingSplit) -> String {
+    match &pending.kind {
+        PendingKind::Legacy { before, after } => format!(
+            "{}->{}",
+            legacy_state_name(*before),
+            legacy_state_name(*after)
+        ),
+        PendingKind::EnhancedTexture {
+            layout_before,
+            layout_after,
+            access_before,
+            access_after,
+        } => format!(
+            "{}->{} access={}->{}",
+            barrier_layout_name(*layout_before),
+            barrier_layout_name(*layout_after),
+            barrier_access_name(*access_before),
+            barrier_access_name(*access_after)
+        ),
+        PendingKind::EnhancedBuffer {
+            offset,
+            size,
+            access_before,
+            access_after,
+        } => format!(
+            "offset={offset}+{size} access={}->{}",
+            barrier_access_name(*access_before),
+            barrier_access_name(*access_after)
+        ),
+    }
+}
+
+fn push_split_diagnostic(
+    capture: &Capture,
+    report: &mut SyncReport,
+    event: u32,
+    kind: &'static str,
+    resource: ObjectId,
+    expected: Option<String>,
+    declared: Option<String>,
+    message: impl Into<String>,
+) {
+    let (resource_kind, resource_name) = resource_metadata(capture, resource);
+    report.diagnostics.push(
+        SyncDiagnostic::new(event, kind, Some(resource), expected, declared, message)
+            .with_resource(resource_kind, resource_name),
+    );
+}
+
 struct StateTracker<'a> {
     capture: &'a Capture,
     frame_states: Option<&'a BTreeMap<ObjectId, Vec<u32>>>,
     frame_layouts: Option<&'a BTreeMap<ObjectId, Vec<Option<u32>>>>,
     legacy: BTreeMap<ObjectId, Vec<Option<u32>>>,
     layouts: BTreeMap<ObjectId, Vec<Option<u32>>>,
+    splits: BTreeMap<(ObjectId, usize), PendingSplit>,
 }
 
 impl<'a> StateTracker<'a> {
@@ -261,6 +348,7 @@ impl<'a> StateTracker<'a> {
             frame_layouts: frame.map(|entry| &entry.resource_layouts),
             legacy: BTreeMap::new(),
             layouts: BTreeMap::new(),
+            splits: BTreeMap::new(),
         }
     }
 
@@ -300,53 +388,20 @@ impl<'a> StateTracker<'a> {
         self.layouts.get_mut(&resource)
     }
 
-    fn diagnose_legacy(
-        &mut self,
+    fn diagnose_legacy_state(
+        &self,
         report: &mut SyncReport,
         event: u32,
         resource: ObjectId,
         subresource: u32,
-        before: u32,
-        after: u32,
-        flags: u32,
+        expected: Vec<String>,
+        declared: u32,
     ) {
-        let Some(indices) = self
-            .capture
-            .resources
-            .get(&resource)
-            .map(|entry| subresource_indices(&entry.resource, subresource))
-        else {
-            return;
-        };
-        let Some(states) = self.legacy_states(resource) else {
-            return;
-        };
-        if flags & 3 != 0 {
-            for index in indices {
-                if let Some(slot) = states.get_mut(index) {
-                    *slot = None;
-                }
-            }
-            return;
-        }
-        let mut expected = Vec::new();
-        for index in indices {
-            let Some(slot) = states.get_mut(index) else {
-                continue;
-            };
-            if let Some(tracked) = *slot {
-                let name = legacy_state_name(tracked);
-                if tracked != before && !expected.contains(&name) {
-                    expected.push(name);
-                }
-            }
-            *slot = Some(after);
-        }
         if expected.is_empty() {
             return;
         }
         let expected = expected.join(",");
-        let declared = legacy_state_name(before);
+        let declared = legacy_state_name(declared);
         let (kind, name) = resource_metadata(self.capture, resource);
         report.diagnostics.push(
             SyncDiagnostic::new(
@@ -364,12 +419,230 @@ impl<'a> StateTracker<'a> {
         );
     }
 
+    fn diagnose_legacy(
+        &mut self,
+        report: &mut SyncReport,
+        event: u32,
+        queue: ObjectId,
+        resource: ObjectId,
+        subresource: u32,
+        before: u32,
+        after: u32,
+        flags: u32,
+    ) {
+        let Some(indices) = self
+            .capture
+            .resources
+            .get(&resource)
+            .map(|entry| subresource_indices(&entry.resource, subresource))
+        else {
+            return;
+        };
+        let _ = self.legacy_states(resource);
+        let mode = flags & 3;
+        if mode == 3 {
+            push_split_diagnostic(
+                self.capture,
+                report,
+                event,
+                "invalid-split-barrier",
+                resource,
+                None,
+                None,
+                "transition barrier carries both BEGIN_ONLY and END_ONLY split flags",
+            );
+            return;
+        }
+        if mode == 1 {
+            let mut expected = Vec::new();
+            if let Some(states) = self.legacy.get(&resource) {
+                for index in &indices {
+                    if let Some(Some(tracked)) = states.get(*index) {
+                        let name = legacy_state_name(*tracked);
+                        if *tracked != before && !expected.contains(&name) {
+                            expected.push(name);
+                        }
+                    }
+                }
+            }
+            self.diagnose_legacy_state(report, event, resource, subresource, expected, before);
+            let conflict = indices.iter().find_map(|index| {
+                self.splits
+                    .get(&(resource, *index))
+                    .map(|split| split.event)
+            });
+            if let Some(previous) = conflict {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-conflict",
+                    resource,
+                    Some(format!("event={previous}")),
+                    Some(format!("event={event}")),
+                    format!(
+                        "begin-only split barrier starts while a split barrier from event {previous} is still pending"
+                    ),
+                );
+            }
+            for &index in &indices {
+                self.splits.insert(
+                    (resource, index),
+                    PendingSplit {
+                        event,
+                        queue,
+                        kind: PendingKind::Legacy { before, after },
+                    },
+                );
+            }
+            return;
+        }
+        if mode == 2 {
+            let mut unmatched = false;
+            let mut queue_mismatch = None;
+            let mut parameter_mismatch: Option<(String, String)> = None;
+            for &index in &indices {
+                match self.splits.remove(&(resource, index)) {
+                    Some(PendingSplit {
+                        queue: begin_queue,
+                        kind:
+                            PendingKind::Legacy {
+                                before: begin_before,
+                                after: begin_after,
+                            },
+                        ..
+                    }) => {
+                        if begin_queue != queue && queue_mismatch.is_none() {
+                            queue_mismatch = Some(begin_queue);
+                        }
+                        let expected = format!(
+                            "{}->{}",
+                            legacy_state_name(begin_before),
+                            legacy_state_name(begin_after)
+                        );
+                        let declared = format!(
+                            "{}->{}",
+                            legacy_state_name(before),
+                            legacy_state_name(after)
+                        );
+                        if expected != declared && parameter_mismatch.is_none() {
+                            parameter_mismatch = Some((expected, declared));
+                        }
+                    }
+                    Some(pending) => {
+                        let declared = format!(
+                            "{}->{}",
+                            legacy_state_name(before),
+                            legacy_state_name(after)
+                        );
+                        if parameter_mismatch.is_none() {
+                            parameter_mismatch = Some((pending_description(&pending), declared));
+                        }
+                    }
+                    None => unmatched = true,
+                }
+            }
+            if unmatched {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-unmatched",
+                    resource,
+                    Some("begin-only split barrier".to_owned()),
+                    Some("end-only".to_owned()),
+                    format!(
+                        "end-only split barrier has no matching begin barrier for {}",
+                        subresource_range(subresource)
+                    ),
+                );
+            }
+            if let Some(begin_queue) = queue_mismatch {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-queue-mismatch",
+                    resource,
+                    Some(queue_label(begin_queue)),
+                    Some(queue_label(queue)),
+                    format!(
+                        "split barrier began on {} but ended on {}",
+                        queue_label(begin_queue),
+                        queue_label(queue)
+                    ),
+                );
+            }
+            if let Some((expected, declared)) = parameter_mismatch {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-state-mismatch",
+                    resource,
+                    Some(expected.clone()),
+                    Some(declared.clone()),
+                    format!(
+                        "end-only split barrier states {declared} differ from pending begin states {expected}"
+                    ),
+                );
+            }
+            if let Some(states) = self.legacy_states(resource) {
+                for index in indices {
+                    if let Some(slot) = states.get_mut(index) {
+                        *slot = Some(after);
+                    }
+                }
+            }
+            return;
+        }
+        let conflict = indices
+            .iter()
+            .filter_map(|index| self.splits.remove(&(resource, *index)))
+            .map(|split| split.event)
+            .min();
+        if let Some(previous) = conflict {
+            push_split_diagnostic(
+                self.capture,
+                report,
+                event,
+                "split-conflict",
+                resource,
+                Some(format!("event={previous}")),
+                Some(format!("event={event}")),
+                format!("barrier interrupts the pending split barrier started at event {previous}"),
+            );
+        }
+        let mut expected = Vec::new();
+        let Some(states) = self.legacy_states(resource) else {
+            return;
+        };
+        for index in indices {
+            let Some(slot) = states.get_mut(index) else {
+                continue;
+            };
+            if let Some(tracked) = *slot {
+                let name = legacy_state_name(tracked);
+                if tracked != before && !expected.contains(&name) {
+                    expected.push(name);
+                }
+            }
+            *slot = Some(after);
+        }
+        self.diagnose_legacy_state(report, event, resource, subresource, expected, before);
+    }
+
     fn diagnose_enhanced_texture(
         &mut self,
         report: &mut SyncReport,
         event: u32,
+        queue: ObjectId,
         resource: ObjectId,
         range: md::BarrierSubresourceRange,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
         layout_before: u32,
         layout_after: u32,
         flags: u32,
@@ -383,10 +656,218 @@ impl<'a> StateTracker<'a> {
             return;
         };
         let indices = texture_range_indices(&desc, range);
+        if indices.is_empty() {
+            return;
+        }
+        let _ = self.layout_states(resource);
+        let split_before = sync_before & SPLIT_SYNC != 0;
+        let split_after = sync_after & SPLIT_SYNC != 0;
+        if split_before && split_after {
+            push_split_diagnostic(
+                self.capture,
+                report,
+                event,
+                "invalid-split-barrier",
+                resource,
+                None,
+                None,
+                "enhanced barrier carries SPLIT in both sync before and sync after",
+            );
+            return;
+        }
+        if split_after {
+            let mut expected = Vec::new();
+            if let Some(layouts) = self.layouts.get(&resource) {
+                for index in &indices {
+                    if let Some(Some(tracked)) = layouts.get(*index)
+                        && flags & 1 == 0
+                    {
+                        let name = barrier_layout_name(*tracked);
+                        if *tracked != layout_before && !expected.contains(&name) {
+                            expected.push(name);
+                        }
+                    }
+                }
+            }
+            if !expected.is_empty() {
+                let expected = expected.join(",");
+                let declared = barrier_layout_name(layout_before);
+                let (kind, name) = resource_metadata(self.capture, resource);
+                report.diagnostics.push(
+                    SyncDiagnostic::new(
+                        event,
+                        "layout-mismatch",
+                        Some(resource),
+                        Some(expected.clone()),
+                        Some(declared.clone()),
+                        format!(
+                            "enhanced barrier layout {declared} differs from tracked {expected}"
+                        ),
+                    )
+                    .with_resource(kind, name),
+                );
+            }
+            let conflict = indices.iter().find_map(|index| {
+                self.splits
+                    .get(&(resource, *index))
+                    .map(|split| split.event)
+            });
+            if let Some(previous) = conflict {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-conflict",
+                    resource,
+                    Some(format!("event={previous}")),
+                    Some(format!("event={event}")),
+                    format!(
+                        "split barrier starts while a split barrier from event {previous} is still pending"
+                    ),
+                );
+            }
+            for &index in &indices {
+                self.splits.insert(
+                    (resource, index),
+                    PendingSplit {
+                        event,
+                        queue,
+                        kind: PendingKind::EnhancedTexture {
+                            layout_before,
+                            layout_after,
+                            access_before,
+                            access_after,
+                        },
+                    },
+                );
+            }
+            return;
+        }
+        if split_before {
+            let mut unmatched = false;
+            let mut queue_mismatch = None;
+            let mut parameter_mismatch: Option<(String, String)> = None;
+            for &index in &indices {
+                match self.splits.remove(&(resource, index)) {
+                    Some(PendingSplit {
+                        queue: begin_queue,
+                        kind:
+                            PendingKind::EnhancedTexture {
+                                layout_before: begin_layout_before,
+                                layout_after: begin_layout_after,
+                                access_before: begin_access_before,
+                                access_after: begin_access_after,
+                            },
+                        ..
+                    }) => {
+                        if begin_queue != queue && queue_mismatch.is_none() {
+                            queue_mismatch = Some(begin_queue);
+                        }
+                        let expected = format!(
+                            "{}->{} access={}->{}",
+                            barrier_layout_name(begin_layout_before),
+                            barrier_layout_name(begin_layout_after),
+                            barrier_access_name(begin_access_before),
+                            barrier_access_name(begin_access_after)
+                        );
+                        let declared = format!(
+                            "{}->{} access={}->{}",
+                            barrier_layout_name(layout_before),
+                            barrier_layout_name(layout_after),
+                            barrier_access_name(access_before),
+                            barrier_access_name(access_after)
+                        );
+                        if expected != declared && parameter_mismatch.is_none() {
+                            parameter_mismatch = Some((expected, declared));
+                        }
+                    }
+                    Some(pending) => {
+                        let declared = format!(
+                            "{}->{} access={}->{}",
+                            barrier_layout_name(layout_before),
+                            barrier_layout_name(layout_after),
+                            barrier_access_name(access_before),
+                            barrier_access_name(access_after)
+                        );
+                        if parameter_mismatch.is_none() {
+                            parameter_mismatch = Some((pending_description(&pending), declared));
+                        }
+                    }
+                    None => unmatched = true,
+                }
+            }
+            if unmatched {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-unmatched",
+                    resource,
+                    Some("begin split barrier".to_owned()),
+                    Some("end split barrier".to_owned()),
+                    "enhanced split barrier end has no matching begin",
+                );
+            }
+            if let Some(begin_queue) = queue_mismatch {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-queue-mismatch",
+                    resource,
+                    Some(queue_label(begin_queue)),
+                    Some(queue_label(queue)),
+                    format!(
+                        "split barrier began on {} but ended on {}",
+                        queue_label(begin_queue),
+                        queue_label(queue)
+                    ),
+                );
+            }
+            if let Some((expected, declared)) = parameter_mismatch {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-state-mismatch",
+                    resource,
+                    Some(expected.clone()),
+                    Some(declared.clone()),
+                    format!(
+                        "end split barrier parameters {declared} differ from pending begin parameters {expected}"
+                    ),
+                );
+            }
+            if let Some(layouts) = self.layout_states(resource) {
+                for index in indices {
+                    if let Some(slot) = layouts.get_mut(index) {
+                        *slot = Some(layout_after);
+                    }
+                }
+            }
+            return;
+        }
+        let conflict = indices
+            .iter()
+            .filter_map(|index| self.splits.remove(&(resource, *index)))
+            .map(|split| split.event)
+            .min();
+        if let Some(previous) = conflict {
+            push_split_diagnostic(
+                self.capture,
+                report,
+                event,
+                "split-conflict",
+                resource,
+                Some(format!("event={previous}")),
+                Some(format!("event={event}")),
+                format!("barrier interrupts the pending split barrier started at event {previous}"),
+            );
+        }
+        let mut expected = Vec::new();
         let Some(layouts) = self.layout_states(resource) else {
             return;
         };
-        let mut expected = Vec::new();
         for index in indices {
             let Some(slot) = layouts.get_mut(index) else {
                 continue;
@@ -419,6 +900,211 @@ impl<'a> StateTracker<'a> {
             .with_resource(kind, name),
         );
     }
+
+    fn diagnose_enhanced_buffer(
+        &mut self,
+        report: &mut SyncReport,
+        event: u32,
+        queue: ObjectId,
+        resource: ObjectId,
+        offset: u64,
+        size: u64,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    ) {
+        let split_before = sync_before & SPLIT_SYNC != 0;
+        let split_after = sync_after & SPLIT_SYNC != 0;
+        if split_before && split_after {
+            push_split_diagnostic(
+                self.capture,
+                report,
+                event,
+                "invalid-split-barrier",
+                resource,
+                None,
+                None,
+                "enhanced buffer barrier carries SPLIT in both sync before and sync after",
+            );
+            return;
+        }
+        if split_after {
+            if let Some(previous) = self.splits.get(&(resource, 0)).map(|split| split.event) {
+                push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-conflict",
+                    resource,
+                    Some(format!("event={previous}")),
+                    Some(format!("event={event}")),
+                    format!(
+                        "split barrier starts while a split barrier from event {previous} is still pending"
+                    ),
+                );
+            }
+            self.splits.insert(
+                (resource, 0),
+                PendingSplit {
+                    event,
+                    queue,
+                    kind: PendingKind::EnhancedBuffer {
+                        offset,
+                        size,
+                        access_before,
+                        access_after,
+                    },
+                },
+            );
+            return;
+        }
+        if split_before {
+            match self.splits.remove(&(resource, 0)) {
+                Some(PendingSplit {
+                    queue: begin_queue,
+                    kind:
+                        PendingKind::EnhancedBuffer {
+                            offset: begin_offset,
+                            size: begin_size,
+                            access_before: begin_access_before,
+                            access_after: begin_access_after,
+                        },
+                    ..
+                }) => {
+                    if begin_queue != queue {
+                        push_split_diagnostic(
+                            self.capture,
+                            report,
+                            event,
+                            "split-queue-mismatch",
+                            resource,
+                            Some(queue_label(begin_queue)),
+                            Some(queue_label(queue)),
+                            format!(
+                                "split barrier began on {} but ended on {}",
+                                queue_label(begin_queue),
+                                queue_label(queue)
+                            ),
+                        );
+                    }
+                    let expected = format!(
+                        "offset={begin_offset}+{begin_size} access={}->{}",
+                        barrier_access_name(begin_access_before),
+                        barrier_access_name(begin_access_after)
+                    );
+                    let declared = format!(
+                        "offset={offset}+{size} access={}->{}",
+                        barrier_access_name(access_before),
+                        barrier_access_name(access_after)
+                    );
+                    if expected != declared {
+                        push_split_diagnostic(
+                            self.capture,
+                            report,
+                            event,
+                            "split-state-mismatch",
+                            resource,
+                            Some(expected.clone()),
+                            Some(declared.clone()),
+                            format!(
+                                "end split barrier parameters {declared} differ from pending begin parameters {expected}"
+                            ),
+                        );
+                    }
+                }
+                Some(pending) => {
+                    let declared = format!(
+                        "offset={offset}+{size} access={}->{}",
+                        barrier_access_name(access_before),
+                        barrier_access_name(access_after)
+                    );
+                    push_split_diagnostic(
+                        self.capture,
+                        report,
+                        event,
+                        "split-state-mismatch",
+                        resource,
+                        Some(pending_description(&pending)),
+                        Some(declared.clone()),
+                        format!(
+                            "end split barrier parameters {declared} differ from pending begin parameters {}",
+                            pending_description(&pending)
+                        ),
+                    );
+                }
+                None => push_split_diagnostic(
+                    self.capture,
+                    report,
+                    event,
+                    "split-unmatched",
+                    resource,
+                    Some("begin split barrier".to_owned()),
+                    Some("end split barrier".to_owned()),
+                    "enhanced split barrier end has no matching begin",
+                ),
+            }
+            return;
+        }
+        if let Some(previous) = self.splits.remove(&(resource, 0)).map(|split| split.event) {
+            push_split_diagnostic(
+                self.capture,
+                report,
+                event,
+                "split-conflict",
+                resource,
+                Some(format!("event={previous}")),
+                Some(format!("event={event}")),
+                format!("barrier interrupts the pending split barrier started at event {previous}"),
+            );
+        }
+    }
+
+    fn finish(&mut self, report: &mut SyncReport) {
+        let pending = std::mem::take(&mut self.splits);
+        let mut seen = BTreeSet::new();
+        for ((resource, _), split) in pending {
+            let after = match &split.kind {
+                PendingKind::Legacy { after, .. } => legacy_state_name(*after),
+                PendingKind::EnhancedTexture { layout_after, .. } => {
+                    barrier_layout_name(*layout_after)
+                }
+                PendingKind::EnhancedBuffer { .. } => "complete".to_owned(),
+            };
+            if !seen.insert((resource, split.event, split.queue, after.clone())) {
+                continue;
+            }
+            push_split_diagnostic(
+                self.capture,
+                report,
+                split.event,
+                "split-unclosed",
+                resource,
+                Some(after),
+                Some("pending".to_owned()),
+                format!(
+                    "split barrier began at event {} on {} and was never ended",
+                    split.event,
+                    queue_label(split.queue)
+                ),
+            );
+        }
+    }
+}
+
+fn split_detail(detail: Option<String>, sync_before: u32, sync_after: u32) -> Option<String> {
+    let before = sync_before & SPLIT_SYNC != 0;
+    let after = sync_after & SPLIT_SYNC != 0;
+    let marker = match (before, after) {
+        (false, true) => "split=begin",
+        (true, false) => "split=end",
+        (true, true) => "split=invalid",
+        (false, false) => return detail,
+    };
+    Some(match detail {
+        Some(detail) => format!("{detail} {marker}"),
+        None => marker.to_owned(),
+    })
 }
 
 fn push_barrier(
@@ -426,6 +1112,7 @@ fn push_barrier(
     tracker: &mut StateTracker<'_>,
     report: &mut SyncReport,
     event: u32,
+    queue: ObjectId,
     command: &str,
     barrier: &md::ResourceBarrier,
 ) {
@@ -447,6 +1134,7 @@ fn push_barrier(
             tracker.diagnose_legacy(
                 report,
                 event,
+                queue,
                 *resource,
                 *subresource,
                 *before,
@@ -483,6 +1171,7 @@ fn push_enhanced(
     tracker: &mut StateTracker<'_>,
     report: &mut SyncReport,
     event: u32,
+    queue: ObjectId,
     command: &str,
     barrier: &md::EnhancedBarrier,
     detail: Option<String>,
@@ -531,13 +1220,18 @@ fn push_enhanced(
             row.destination_stage = Some(barrier_sync_name(*sync_after));
             row.destination_access = Some(barrier_access_name(*access_after));
             row.flags = flags_u32(*flags, TEXTURE_BARRIER_FLAGS);
-            row.detail = detail;
+            row.detail = split_detail(detail, *sync_before, *sync_after);
             report.operations.push(row);
             tracker.diagnose_enhanced_texture(
                 report,
                 event,
+                queue,
                 *resource,
                 *range,
+                *sync_before,
+                *sync_after,
+                *access_before,
+                *access_after,
                 *layout_before,
                 *layout_after,
                 *flags,
@@ -559,8 +1253,20 @@ fn push_enhanced(
             row.source_access = Some(barrier_access_name(*access_before));
             row.destination_stage = Some(barrier_sync_name(*sync_after));
             row.destination_access = Some(barrier_access_name(*access_after));
-            row.detail = detail;
+            row.detail = split_detail(detail, *sync_before, *sync_after);
             report.operations.push(row);
+            tracker.diagnose_enhanced_buffer(
+                report,
+                event,
+                queue,
+                *resource,
+                *offset,
+                *size,
+                *sync_before,
+                *sync_after,
+                *access_before,
+                *access_after,
+            );
         }
         md::EnhancedBarrier::DescriptorHeap {
             descriptor,
@@ -592,70 +1298,86 @@ pub fn sync_report(capture: &Capture, frame: u32) -> SyncReport {
         return report;
     };
     let mut tracker = StateTracker::new(capture, Some(entry));
-    for (index, command) in entry.commands().enumerate() {
-        let event = index as u32 + 1;
-        let label = super::command_description(command);
-        match command {
-            md::Command::Barrier(barrier) => {
-                push_barrier(capture, &mut tracker, &mut report, event, &label, barrier);
-            }
-            md::Command::EnhancedBarriers { barriers } => {
-                for barrier in barriers {
-                    push_enhanced(
+    let mut event = 0u32;
+    for submission in &entry.submissions {
+        let queue = submission.queue();
+        for command in submission.commands() {
+            event += 1;
+            let label = super::command_description(command);
+            match command {
+                md::Command::Barrier(barrier) => {
+                    push_barrier(
                         capture,
                         &mut tracker,
                         &mut report,
                         event,
+                        queue,
                         &label,
                         barrier,
-                        None,
                     );
                 }
-            }
-            md::Command::FenceWaitBarrier { barriers, fences } => {
-                for barrier in barriers {
-                    push_enhanced(
-                        capture,
-                        &mut tracker,
-                        &mut report,
-                        event,
-                        &label,
-                        barrier,
-                        None,
-                    );
+                md::Command::EnhancedBarriers { barriers } => {
+                    for barrier in barriers {
+                        push_enhanced(
+                            capture,
+                            &mut tracker,
+                            &mut report,
+                            event,
+                            queue,
+                            &label,
+                            barrier,
+                            None,
+                        );
+                    }
                 }
-                let list = fences
-                    .iter()
-                    .map(|fence| format!("{}@{}", fence.fence.raw(), fence.value))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut row = SyncOperation::new(event, "fence-wait", label.clone());
-                row.detail = Some(format!("fences={list}"));
-                report.operations.push(row);
-            }
-            md::Command::FenceSignalBarrier {
-                barriers,
-                fence,
-                value,
-            } => {
-                for barrier in barriers {
-                    push_enhanced(
-                        capture,
-                        &mut tracker,
-                        &mut report,
-                        event,
-                        &label,
-                        barrier,
-                        Some(format!("fence-signal {}@{}", fence.raw(), value)),
-                    );
+                md::Command::FenceWaitBarrier { barriers, fences } => {
+                    for barrier in barriers {
+                        push_enhanced(
+                            capture,
+                            &mut tracker,
+                            &mut report,
+                            event,
+                            queue,
+                            &label,
+                            barrier,
+                            None,
+                        );
+                    }
+                    let list = fences
+                        .iter()
+                        .map(|fence| format!("{}@{}", fence.fence.raw(), fence.value))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mut row = SyncOperation::new(event, "fence-wait", label.clone());
+                    row.detail = Some(format!("fences={list}"));
+                    report.operations.push(row);
                 }
-                let mut row = SyncOperation::new(event, "fence-signal", label.clone());
-                row.detail = Some(format!("fence={} value={value}", fence.raw()));
-                report.operations.push(row);
+                md::Command::FenceSignalBarrier {
+                    barriers,
+                    fence,
+                    value,
+                } => {
+                    for barrier in barriers {
+                        push_enhanced(
+                            capture,
+                            &mut tracker,
+                            &mut report,
+                            event,
+                            queue,
+                            &label,
+                            barrier,
+                            Some(format!("fence-signal {}@{}", fence.raw(), value)),
+                        );
+                    }
+                    let mut row = SyncOperation::new(event, "fence-signal", label.clone());
+                    row.detail = Some(format!("fence={} value={value}", fence.raw()));
+                    report.operations.push(row);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
+    tracker.finish(&mut report);
     report
 }
 

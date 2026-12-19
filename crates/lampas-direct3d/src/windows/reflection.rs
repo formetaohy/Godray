@@ -121,6 +121,17 @@ fn convert_type(ty: &ID3D12ShaderReflectionType, depth: u32) -> Result<LayoutTyp
     }
 }
 
+fn unwrap_buffer_layout(layout: LayoutType) -> Option<LayoutType> {
+    match layout {
+        LayoutType::Struct { members, .. }
+            if members.len() == 1 && members[0].name == "$Element" =>
+        {
+            Some(members.into_iter().next().expect("single member").ty)
+        }
+        other => Some(other),
+    }
+}
+
 fn convert_shader(
     reflection: &ID3D12ShaderReflection,
     stage: ShaderStage,
@@ -133,12 +144,22 @@ fn convert_shader(
         let mut binding = D3D12_SHADER_INPUT_BIND_DESC::default();
         unsafe { reflection.GetResourceBindingDesc(index, &mut binding) }
             .map_err(|error| format!("Direct3D 12 resource binding query failed: {error}"))?;
+        let kind = binding_kind_from_input_type(binding.Type.0 as u32);
+        let layout = if kind.buffered() {
+            unsafe { reflection.GetVariableByName(binding.Name) }
+                .and_then(|variable| unsafe { variable.GetType() })
+                .and_then(|ty| convert_type(&ty, 0).ok())
+                .and_then(unwrap_buffer_layout)
+        } else {
+            None
+        };
         bindings.push(ResourceBinding {
             name: cstr(binding.Name),
-            kind: binding_kind_from_input_type(binding.Type.0 as u32),
+            kind,
             register: binding.BindPoint,
             space: binding.Space,
             count: binding.BindCount,
+            layout,
         });
     }
     let mut constant_buffers = Vec::with_capacity(desc.ConstantBuffers as usize);

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lampas_cli::session::{END_SENTINEL, run_session};
 use lampas_core::ObjectId;
 use lampas_direct3d::d3d11;
+use lampas_direct3d::file as direct3d_file;
 use lampas_model::ContentStage;
+use lampas_model::direct3d as md3;
 use lampas_model::direct3d11 as md;
 
 struct TempDir(PathBuf);
@@ -396,5 +398,290 @@ fn direct3d11_cli_buffer_view_uses_shader_reflection_layout() {
         unknown.text.contains("no buffer binding matches"),
         "{}",
         unknown.text
+    );
+}
+
+fn particle_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (pos, age, flags, weights) in [
+        ([1.0f32, 2.0, 3.0], 4.5f32, 7u32, [11u32, 12]),
+        ([5.0, 6.0, 7.0], 8.5, 9, [13, 14]),
+    ] {
+        for value in pos {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&age.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        for weight in weights {
+            bytes.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn direct3d11_cli_buffer_view_uses_structured_buffer_reflection_layout() {
+    let directory = TempDir::new("structured");
+    let capture = directory.path().join("capture.lcap");
+    let bytecode = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/lampas-shader/tests/fixtures/structured_cs51.cso"),
+    )
+    .unwrap();
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 56,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 28,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::Shader {
+            id: id(5),
+            shader: md::Shader {
+                stage: md::ShaderStage::Compute,
+                bytecode,
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: particle_bytes(),
+        },
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let path = quoted(&capture);
+    let reflection = run_command(format!("reflection {path}"));
+    assert_eq!(reflection.code, 0, "{}", reflection.text);
+    assert!(
+        reflection.text.contains(
+            "binding shader:5 kind=\"storage buffer\" set=1 binding=0 array=scalar name=results size=28"
+        ),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        reflection
+            .text
+            .contains("layout shader:5 binding=1:0 path=pos offset=0 size=12 type=floatx3"),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        reflection
+            .text
+            .contains("layout shader:5 binding=1:0 path=flags offset=16 size=4 type=uint"),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        reflection.text.contains(
+            "layout shader:5 binding=1:0 path=weights offset=20 size=8 type=uint[2] stride=4"
+        ),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        !reflection.text.contains("kind=\"uniform buffer\""),
+        "{}",
+        reflection.text
+    );
+    let reply = run_command(format!(
+        "buffer {path} --resource 1 --stage start --shader 5 --binding results --json"
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    let parsed: serde_json::Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(parsed["layout"], "Particle");
+    assert_eq!(parsed["stride"], 28);
+    assert_eq!(parsed["selected"], 2);
+    assert_eq!(parsed["shown"], 2);
+    assert_eq!(
+        parsed["layout_source"].as_str().unwrap(),
+        "shader=shader:5 binding=1:0 name=results type=Particle"
+    );
+    assert_eq!(
+        parsed["rows"][0]["values"],
+        serde_json::json!({
+            "pos": [1.0, 2.0, 3.0],
+            "age": 4.5,
+            "flags": 7,
+            "weights": [11, 12]
+        })
+    );
+    assert_eq!(
+        parsed["rows"][1]["values"],
+        serde_json::json!({
+            "pos": [5.0, 6.0, 7.0],
+            "age": 8.5,
+            "flags": 9,
+            "weights": [13, 14]
+        })
+    );
+    assert_eq!(
+        parsed["columns"],
+        serde_json::json!([
+            "pos.x",
+            "pos.y",
+            "pos.z",
+            "age",
+            "flags",
+            "weights[0]",
+            "weights[1]"
+        ])
+    );
+}
+
+#[test]
+fn direct3d12_cli_buffer_view_uses_structured_buffer_reflection_layout() {
+    let directory = TempDir::new("structured12");
+    let capture = directory.path().join("capture.lcap");
+    let bytecode = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/lampas-shader/tests/fixtures/structured_cs66.dxil"),
+    )
+    .unwrap();
+    let records = vec![
+        md3::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md3::Record::CaptureInfo(md3::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md3::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md3::ResourceDesc {
+                name: "results".to_owned(),
+                heap: md3::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md3::ResourceKind::Buffer { size: 56 },
+                placement: md3::ResourcePlacement::Committed,
+            },
+        },
+        md3::Record::Pipeline {
+            id: id(10),
+            pipeline: md3::PipelineDesc::Compute(Box::new(md3::ComputePipeline {
+                root_signature: None,
+                cs: bytecode,
+                node_mask: 0,
+                cached_pso: Vec::new(),
+                flags: 0,
+            })),
+        },
+        md3::Record::Queue {
+            id: id(40),
+            queue: md3::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md3::Record::FrameBegin(1),
+        md3::Record::Submission {
+            frame: 1,
+            submission: md3::Submission::Execute {
+                queue: id(40),
+                commands: Vec::new(),
+            },
+        },
+        md3::Record::FrameEnd(1),
+        md3::Record::Content {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(1),
+            data: particle_bytes(),
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let path = quoted(&capture);
+    let reflection = run_command(format!("reflection {path}"));
+    assert_eq!(reflection.code, 0, "{}", reflection.text);
+    assert!(
+        reflection.text.contains(
+            "binding pipeline:10:cs kind=\"storage buffer\" set=1 binding=0 array=scalar name=results size=28"
+        ),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        reflection.text.contains(
+            "layout pipeline:10:cs binding=1:0 path=member0 offset=0 size=12 type=floatx3"
+        ),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        reflection.text.contains(
+            "layout pipeline:10:cs binding=1:0 path=member3 offset=20 size=8 type=uint[2] stride=4"
+        ),
+        "{}",
+        reflection.text
+    );
+    assert!(
+        reflection.text.contains("inferred=1"),
+        "{}",
+        reflection.text
+    );
+    let reply = run_command(format!(
+        "buffer {path} --resource 1 --stage start --shader pipeline:10:cs --binding results --json"
+    ));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    let parsed: serde_json::Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(parsed["layout"], "Particle");
+    assert_eq!(parsed["stride"], 28);
+    assert_eq!(parsed["selected"], 2);
+    assert_eq!(
+        parsed["layout_source"].as_str().unwrap(),
+        "shader=pipeline:10:cs binding=1:0 name=results type=Particle"
+    );
+    assert_eq!(
+        parsed["rows"][0]["values"],
+        serde_json::json!({
+            "member0": [1.0, 2.0, 3.0],
+            "member1": 4.5,
+            "member2": 7,
+            "member3": [11, 12]
+        })
+    );
+    assert_eq!(
+        parsed["rows"][1]["values"],
+        serde_json::json!({
+            "member0": [5.0, 6.0, 7.0],
+            "member1": 8.5,
+            "member2": 9,
+            "member3": [13, 14]
+        })
     );
 }

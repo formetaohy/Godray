@@ -343,7 +343,12 @@ fn argument_layout(
     })
 }
 
-fn resource_binding(kind: BindingKind, argument: &Obj, name: String) -> Option<ResourceBinding> {
+fn resource_binding(
+    kind: BindingKind,
+    argument: &Obj,
+    name: String,
+    layout: Option<LayoutType>,
+) -> Option<ResourceBinding> {
     let register = uint_value(argument, "location_index").unwrap_or(0);
     let count = uint_value(argument, "location_count").unwrap_or(1).max(1);
     Some(ResourceBinding {
@@ -352,6 +357,7 @@ fn resource_binding(kind: BindingKind, argument: &Obj, name: String) -> Option<R
         register,
         space: 0,
         count,
+        layout,
     })
 }
 
@@ -462,10 +468,15 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
         match argument.kind {
             "BufferArg" | "IndirectBufferArg" | "ConstantArg" => {
                 let kind = buffer_kind(&argument);
-                let layout = argument_layout(&reflection, &argument, &name);
-                if let Some(binding) = resource_binding(kind, &argument, name.clone()) {
+                let layout = kind
+                    .buffered()
+                    .then(|| argument_layout(&reflection, &argument, &name))
+                    .flatten();
+                if let Some(binding) =
+                    resource_binding(kind, &argument, name.clone(), layout.clone())
+                {
                     if kind == BindingKind::UniformBuffer
-                        && let Some(layout) = layout.clone()
+                        && let Some(layout) = layout
                     {
                         constant_buffers.push(ConstantBuffer {
                             name: name.clone(),
@@ -479,20 +490,25 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
                 }
             }
             "TextureArg" => {
-                if let Some(binding) = resource_binding(texture_kind(&argument), &argument, name) {
+                if let Some(binding) =
+                    resource_binding(texture_kind(&argument), &argument, name, None)
+                {
                     bindings.push(binding);
                 }
             }
             "SamplerArg" => {
-                if let Some(binding) =
-                    resource_binding(BindingKind::Sampler { comparison: false }, &argument, name)
-                {
+                if let Some(binding) = resource_binding(
+                    BindingKind::Sampler { comparison: false },
+                    &argument,
+                    name,
+                    None,
+                ) {
                     bindings.push(binding);
                 }
             }
             "InstanceAccelerationStructureArg" | "PrimitiveAccelerationStructureArg" => {
                 if let Some(binding) =
-                    resource_binding(BindingKind::AccelerationStructure, &argument, name)
+                    resource_binding(BindingKind::AccelerationStructure, &argument, name, None)
                 {
                     bindings.push(binding);
                 }

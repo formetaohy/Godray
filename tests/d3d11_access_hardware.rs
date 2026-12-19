@@ -452,4 +452,152 @@ fn dynamic_shader_access_traces_direct3d11_resources_hardware() {
             .any(|edge| edge["resource"].as_u64() == Some(u64::from(target0.raw()))),
         "dynamic flow kept the resource only written by the other branch:\n{flow}"
     );
+
+    let shader = *capture
+        .shaders
+        .keys()
+        .next()
+        .expect("capture holds the access shader");
+    let shader_label = format!("shader:{}", shader.raw());
+    let output = capture
+        .resources
+        .values()
+        .find(|resource| {
+            matches!(
+                &resource.resource.kind,
+                md::ResourceKind::Buffer(desc)
+                    if desc.bind_flags & 0x80 != 0 && desc.misc_flags & 0x40 != 0
+            )
+        })
+        .map(|resource| resource.id)
+        .expect("capture holds the structured output buffer");
+    let reflection = run_ok(&registry, &["reflection", &capture_arg], "reflection");
+    assert!(
+        reflection.contains(&format!(
+            "binding {shader_label} kind=\"storage buffer\" set=0 binding=1 array=scalar name=output size=4"
+        )),
+        "structured buffer reflection misses its element size:\n{reflection}"
+    );
+    assert!(
+        reflection.contains(&format!(
+            "layout {shader_label} binding=0:1 path=- offset=0 size=4 type=uint"
+        )),
+        "structured buffer reflection misses its element layout:\n{reflection}"
+    );
+    let output_arg = output.raw().to_string();
+    let shader_arg = shader.raw().to_string();
+    let expected_columns = capture
+        .content(frame, output, lampas_model::ContentStage::End)
+        .expect("structured output end content");
+    let expected: Vec<u32> = expected_columns
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    assert_eq!(expected.len(), 4);
+    let rows = run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--stage",
+            "end",
+            "--shader",
+            &shader_arg,
+            "--binding",
+            "output",
+            "--json",
+        ],
+        "structured buffer rows",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&rows).unwrap();
+    assert_eq!(parsed["layout"], "uint");
+    assert_eq!(parsed["stride"], 4);
+    assert_eq!(parsed["selected"], 4);
+    assert_eq!(
+        parsed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["values"].as_u64().unwrap() as u32)
+            .collect::<Vec<_>>(),
+        expected,
+        "{rows}"
+    );
+    let paged = run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--stage",
+            "end",
+            "--shader",
+            &shader_arg,
+            "--binding",
+            "output",
+            "--page",
+            "1",
+            "--page-size",
+            "2",
+            "--json",
+        ],
+        "structured buffer paging",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&paged).unwrap();
+    assert_eq!(parsed["page"], 1);
+    assert_eq!(parsed["first"], 2);
+    assert_eq!(parsed["shown"], 2);
+    assert_eq!(parsed["rows"][0]["index"], 2);
+    assert_eq!(
+        parsed["rows"][0]["values"].as_u64().unwrap() as u32,
+        expected[2]
+    );
+    let csv_path = registry.join("structured.csv");
+    let csv_arg = csv_path.to_string_lossy().into_owned();
+    run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--stage",
+            "end",
+            "--shader",
+            &shader_arg,
+            "--binding",
+            "output",
+            "--out",
+            &csv_arg,
+        ],
+        "structured buffer export",
+    );
+    let csv = std::fs::read_to_string(&csv_path).expect("structured CSV export");
+    assert!(csv.starts_with("index,offset,value\n0,0,"), "{csv}");
+    assert_eq!(csv.lines().count(), 5, "{csv}");
+    run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--event",
+            &second_arg,
+            "--stage",
+            "end",
+            "--validate",
+            "--shader",
+            &shader_arg,
+            "--binding",
+            "output",
+            "--json",
+        ],
+        "structured buffer event content",
+    );
 }

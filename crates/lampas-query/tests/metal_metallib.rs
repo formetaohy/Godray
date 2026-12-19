@@ -1,4 +1,4 @@
-﻿use lampas_core::ObjectId;
+use lampas_core::ObjectId;
 use lampas_format::Verification;
 use lampas_metal::file;
 use lampas_model::ContentStage;
@@ -144,8 +144,12 @@ fn metallib_reflection_and_constants_decode_offline_layouts() {
     );
     assert!(
         reflection.contains(
-            "binding function:3 kind=\"storage buffer\" set=0 binding=1 array=scalar name=output\n"
+            "binding function:3 kind=\"storage buffer\" set=0 binding=1 array=scalar name=output size=4\n"
         ),
+        "{reflection}"
+    );
+    assert!(
+        reflection.contains("layout function:3 binding=0:1 path=- offset=0 size=4 type=float\n"),
         "{reflection}"
     );
     assert!(

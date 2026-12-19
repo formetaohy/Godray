@@ -402,11 +402,26 @@ fn air_interface_parses_versions_multi_entry_layouts_and_outputs() {
     let reflection = air::interface::reflection(&decoded, "main").expect("reflection");
     assert_eq!(reflection.bindings.len(), 4);
     assert_eq!(reflection.bindings[0].kind, BindingKind::UniformBuffer);
+    assert_eq!(
+        reflection.bindings[0].layout.as_ref().map(LayoutType::size),
+        Some(56)
+    );
     assert_eq!(reflection.bindings[1].kind, BindingKind::UniformBuffer);
+    assert_eq!(
+        reflection.bindings[1].layout,
+        Some(LayoutType::Vector {
+            scalar: ScalarType {
+                kind: ScalarKind::Float,
+                width: 32,
+            },
+            count: 4,
+        })
+    );
     assert_eq!(
         reflection.bindings[2].kind,
         BindingKind::StorageImage { read_only: false }
     );
+    assert_eq!(reflection.bindings[2].layout, None);
     assert_eq!(
         reflection.bindings[3].kind,
         BindingKind::Sampler { comparison: false }

@@ -3,9 +3,10 @@ use std::collections::BTreeSet;
 use crate::binding::BindingKind;
 use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
 use crate::dxil::metadata::{self, DxilMetadata};
-use crate::dxil::module::{self, Module};
+use crate::dxil::module::{self, IrType, Module};
 use crate::error::Result;
-use crate::layout::LayoutType;
+use crate::interface::{ScalarKind, ScalarType};
+use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
 use crate::reflect::ShaderStage;
 
 use super::rdat::{self, RuntimeData};
@@ -120,6 +121,7 @@ pub fn resource_binding(resource: &rdat::Resource) -> ResourceBinding {
         register: resource.lower_bound,
         space: resource.space,
         count: resource.count(),
+        layout: None,
     }
 }
 
@@ -146,9 +148,13 @@ pub fn function_bindings(
             candidate.space == binding.space
                 && candidate.register == binding.register
                 && candidate.kind == binding.kind
-        }) && !debug.name.is_empty()
-        {
-            binding.name = debug.name.clone();
+        }) {
+            if !debug.name.is_empty() {
+                binding.name = debug.name.clone();
+            }
+            if debug.layout.is_some() {
+                binding.layout = debug.layout.clone();
+            }
         }
         bindings.push(binding);
     }
@@ -238,6 +244,128 @@ fn cleaned_cbuffer_name(layout: Option<&LayoutType>, resource: &str, register: u
     format!("cb{register}")
 }
 
+fn natural_align(layout: &LayoutType) -> u32 {
+    match layout {
+        LayoutType::Scalar(scalar) => scalar.size().max(1),
+        LayoutType::Vector { scalar, .. } | LayoutType::Matrix { scalar, .. } => {
+            scalar.size().max(1)
+        }
+        LayoutType::Array { element, .. } => natural_align(element),
+        LayoutType::Struct { members, .. } => members
+            .iter()
+            .map(|member| natural_align(&member.ty))
+            .max()
+            .unwrap_or(1),
+        LayoutType::Opaque { size, .. } => (*size).max(1),
+        LayoutType::Padded { align, .. } => (*align).max(1),
+    }
+}
+
+fn align_up(value: u32, alignment: u32) -> u32 {
+    if alignment <= 1 {
+        return value;
+    }
+    value.div_ceil(alignment).saturating_mul(alignment)
+}
+
+fn natural_layout(module: &Module, ty: u32, depth: u32) -> Option<LayoutType> {
+    if depth >= 32 {
+        return None;
+    }
+    let scalar =
+        |width: u32, kind: ScalarKind| Some(LayoutType::Scalar(ScalarType { kind, width }));
+    match module.ty(ty)?.clone() {
+        IrType::Integer(1) => scalar(32, ScalarKind::Bool),
+        IrType::Integer(width) if matches!(width, 8 | 16 | 32 | 64) => {
+            scalar(width, ScalarKind::UnsignedInt)
+        }
+        IrType::Half => scalar(16, ScalarKind::Float),
+        IrType::Float => scalar(32, ScalarKind::Float),
+        IrType::Double => scalar(64, ScalarKind::Float),
+        IrType::Pointer(pointee) => natural_layout(module, pointee, depth + 1),
+        IrType::Vector { count, element } => {
+            let scalar = match natural_layout(module, element, depth + 1)? {
+                LayoutType::Scalar(scalar) => scalar,
+                _ => return None,
+            };
+            if count == 1 {
+                Some(LayoutType::Scalar(scalar))
+            } else if (2..=4).contains(&count) {
+                Some(LayoutType::Vector {
+                    scalar,
+                    count: count as u32,
+                })
+            } else {
+                None
+            }
+        }
+        IrType::Array { count, element } => {
+            let element = natural_layout(module, element, depth + 1)?;
+            let alignment = natural_align(&element);
+            let stride = align_up(element.size(), alignment);
+            Some(LayoutType::Array {
+                element: Box::new(element),
+                length: u32::try_from(count).ok(),
+                stride,
+            })
+        }
+        IrType::Struct { name, elements, .. } => {
+            let mut members = Vec::with_capacity(elements.len());
+            let mut cursor = 0u32;
+            for (index, element) in elements.iter().enumerate() {
+                let ty = natural_layout(module, *element, depth + 1)?;
+                let offset = align_up(cursor, natural_align(&ty));
+                cursor = offset.saturating_add(ty.size());
+                members.push(LayoutMember {
+                    name: format!("member{index}"),
+                    offset,
+                    ty,
+                    origin: LayoutOrigin::Inferred,
+                });
+            }
+            let alignment = members
+                .iter()
+                .map(|member| natural_align(&member.ty))
+                .max()
+                .unwrap_or(1);
+            let name = name
+                .strip_prefix("struct.")
+                .or_else(|| name.strip_prefix("class."))
+                .unwrap_or(&name)
+                .to_owned();
+            Some(LayoutType::Struct {
+                name,
+                members,
+                size: align_up(cursor, alignment),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn resource_buffer_layout(
+    module: &Module,
+    resource: &metadata::TextureResource,
+) -> Option<LayoutType> {
+    if !matches!(
+        resource.kind,
+        rdat::KIND_STRUCTURED_BUFFER | rdat::KIND_TYPED_BUFFER
+    ) {
+        return None;
+    }
+    let mut ty = resource.ty?;
+    while let Some(IrType::Array { element, .. } | IrType::Pointer(element)) = module.ty(ty) {
+        ty = *element;
+    }
+    if let Some(IrType::Struct { name, elements, .. }) = module.ty(ty)
+        && name.starts_with("class.")
+        && elements.len() == 1
+    {
+        ty = elements[0];
+    }
+    natural_layout(module, ty, 0)
+}
+
 fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
     let mut bindings = Vec::new();
     let mut constant_buffers = Vec::new();
@@ -286,6 +414,7 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
             register: resource.register,
             space: resource.space,
             count: resource.count.max(1),
+            layout: resource_buffer_layout(module, resource),
         });
     }
     for sampler in &metadata.samplers {
@@ -295,6 +424,7 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
             register: sampler.register,
             space: sampler.space,
             count: sampler.count.max(1),
+            layout: None,
         });
     }
     for cbuffer in &metadata.cbuffers {
@@ -306,6 +436,7 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
             register: cbuffer.register,
             space: cbuffer.space,
             count: cbuffer.count.max(1),
+            layout: layout.clone(),
         });
         if let Some(layout) = layout {
             constant_buffers.push(ConstantBuffer {
@@ -324,6 +455,22 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
     }
 }
 
+fn merge_metadata_layouts(bindings: &mut [ResourceBinding], metadata: &[ResourceBinding]) {
+    for binding in bindings {
+        if binding.layout.is_some() {
+            continue;
+        }
+        if let Some(source) = metadata.iter().find(|candidate| {
+            candidate.space == binding.space
+                && candidate.register == binding.register
+                && candidate.kind == binding.kind
+                && candidate.layout.is_some()
+        }) {
+            binding.layout = source.layout.clone();
+        }
+    }
+}
+
 pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
     let stage = program_kind(code)
         .and_then(stage_for_kind)
@@ -336,7 +483,9 @@ pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
             bindings: resource_bindings(&data),
         };
         if let Some((module, metadata)) = reflection_metadata(code)? {
-            reflection.constant_buffers = metadata_reflection(&module, &metadata).constant_buffers;
+            let metadata = metadata_reflection(&module, &metadata);
+            reflection.constant_buffers = metadata.constant_buffers;
+            merge_metadata_layouts(&mut reflection.bindings, &metadata.bindings);
         }
         return Ok(Some(reflection));
     }
@@ -371,14 +520,17 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
     };
     let data = rdat::parse(chunk)?;
     let mut constant_buffers = Vec::new();
+    let mut bindings = resource_bindings(&data);
     if let Some((module, metadata)) = reflection_metadata(code)? {
-        constant_buffers = metadata_reflection(&module, &metadata).constant_buffers;
+        let metadata = metadata_reflection(&module, &metadata);
+        constant_buffers = metadata.constant_buffers;
+        merge_metadata_layouts(&mut bindings, &metadata.bindings);
     }
     Ok(Some(LibraryReflection {
         reflection: Reflection {
             stage,
             constant_buffers,
-            bindings: resource_bindings(&data),
+            bindings,
         },
         resources: data.resources,
         functions: data.functions,

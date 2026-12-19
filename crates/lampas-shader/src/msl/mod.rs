@@ -2395,6 +2395,7 @@ pub fn reflection(
                 register: index,
                 space: 0,
                 count: 1,
+                layout: layout.clone(),
             });
             if kind == BindingKind::UniformBuffer
                 && let Some(layout) = layout
@@ -2439,6 +2440,7 @@ pub fn reflection(
                 register: index,
                 space: 0,
                 count: 1,
+                layout: None,
             });
         } else if let Some(attribute) = param_has(param, "sampler") {
             let index = attribute.numbers.first().copied().unwrap_or(0);
@@ -2448,6 +2450,7 @@ pub fn reflection(
                 register: index,
                 space: 0,
                 count: 1,
+                layout: None,
             });
         }
     }

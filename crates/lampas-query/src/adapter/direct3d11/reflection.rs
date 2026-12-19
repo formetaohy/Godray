@@ -47,6 +47,10 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                     if let Some(buffer) = buffer {
                         used_buffers.insert((buffer.space, buffer.register));
                     }
+                    let layout = binding
+                        .layout
+                        .clone()
+                        .or_else(|| buffer.map(|buffer| buffer.layout.clone()));
                     bindings.push(BindingReflection {
                         kind: binding.kind.name().to_owned(),
                         set: binding.space,
@@ -57,8 +61,8 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                             binding.count.to_string()
                         },
                         name: binding.name.clone(),
-                        size: buffer.map(|buffer| buffer.layout.size()),
-                        layout: buffer.map(|buffer| buffer.layout.clone()),
+                        size: layout.as_ref().map(lampas_shader::LayoutType::size),
+                        layout,
                     });
                 }
                 for buffer in &reflection.constant_buffers {

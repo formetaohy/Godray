@@ -860,6 +860,16 @@ vertex float4 vs(uint vid [[vertex_id]],
     );
     assert_eq!(reflection.bindings[1].register, 3);
     assert_eq!(
+        reflection.bindings[1].layout,
+        Some(lampas_shader::LayoutType::Vector {
+            scalar: lampas_shader::ScalarType {
+                kind: lampas_shader::ScalarKind::Float,
+                width: 32,
+            },
+            count: 4,
+        })
+    );
+    assert_eq!(
         reflection.bindings[2].kind,
         BindingKind::SampledImage {
             depth: false,

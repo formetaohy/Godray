@@ -506,6 +506,152 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
         "dynamic constants kept the unexecuted element:\n{constants}"
     );
 
+    let output = resource_named(&capture, "access-output");
+    let reflection = run_ok(&registry, &["reflection", &capture_arg], "reflection");
+    let shader_label = reflection
+        .lines()
+        .find_map(|line| {
+            let mut tokens = line.split_whitespace();
+            (tokens.next()? == "binding").then_some(())?;
+            let label = tokens.next()?;
+            let rest = tokens.collect::<String>();
+            (rest.contains("name=output") && rest.contains("kind=\"storagebuffer\""))
+                .then(|| label.to_owned())
+        })
+        .unwrap_or_else(|| {
+            panic!("reflection misses the structured output binding:\n{reflection}")
+        });
+    assert!(
+        reflection.contains("name=output size=4"),
+        "structured output reflection misses its element size:\n{reflection}"
+    );
+    assert!(
+        reflection.contains("path=- offset=0 size=4 type=uint"),
+        "structured output reflection misses its element layout:\n{reflection}"
+    );
+    let output_arg = output.raw().to_string();
+    let expected_bytes = capture
+        .content(frame, output, lampas_model::ContentStage::End)
+        .expect("structured output end content");
+    let expected: Vec<u32> = expected_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    assert_eq!(expected.len(), 4);
+    let rows = run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "end",
+            "--shader",
+            &shader_label,
+            "--binding",
+            "output",
+            "--json",
+        ],
+        "structured buffer rows",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&rows).unwrap();
+    assert_eq!(parsed["layout"], "uint");
+    assert_eq!(parsed["stride"], 4);
+    assert_eq!(parsed["selected"], 4);
+    assert_eq!(
+        parsed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["values"].as_u64().unwrap() as u32)
+            .collect::<Vec<_>>(),
+        expected,
+        "{rows}"
+    );
+    let paged = run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "end",
+            "--shader",
+            &shader_label,
+            "--binding",
+            "output",
+            "--page",
+            "0",
+            "--page-size",
+            "2",
+            "--json",
+        ],
+        "structured buffer paging",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&paged).unwrap();
+    assert_eq!(parsed["page"], 0);
+    assert_eq!(parsed["shown"], 2);
+    assert_eq!(parsed["rows"][1]["index"], 1);
+    assert_eq!(
+        parsed["rows"][1]["values"].as_u64().unwrap() as u32,
+        expected[1]
+    );
+    let csv_path = registry.join("structured.csv");
+    let csv_arg = csv_path.to_string_lossy().into_owned();
+    run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--frame",
+            &frame_arg,
+            "--stage",
+            "end",
+            "--shader",
+            &shader_label,
+            "--binding",
+            "output",
+            "--out",
+            &csv_arg,
+        ],
+        "structured buffer export",
+    );
+    let csv = std::fs::read_to_string(&csv_path).expect("structured CSV export");
+    assert!(csv.starts_with("index,offset,value\n0,0,"), "{csv}");
+    assert_eq!(csv.lines().count(), 5, "{csv}");
+    run_ok(
+        &registry,
+        &[
+            "buffer",
+            &capture_arg,
+            "--resource",
+            &output_arg,
+            "--frame",
+            &frame_arg,
+            "--event",
+            &event_arg,
+            "--stage",
+            "end",
+            "--validate",
+            "--shader",
+            &shader_label,
+            "--binding",
+            "output",
+            "--json",
+        ],
+        "structured buffer event content",
+    );
+
     let history_dynamic = run_ok(
         &registry,
         &[

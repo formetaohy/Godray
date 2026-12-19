@@ -258,11 +258,19 @@ fn from_dxbc_reflection(reflection: &DxbcReflection, entry_point: Option<String>
         .bindings
         .iter()
         .map(|binding| {
-            let buffer_size = reflection
-                .constant_buffers
-                .iter()
-                .find(|buffer| buffer.space == binding.space && buffer.register == binding.register)
-                .map(|buffer| buffer.layout.size());
+            let buffer_size = binding
+                .layout
+                .as_ref()
+                .map(lampas_shader::LayoutType::size)
+                .or_else(|| {
+                    reflection
+                        .constant_buffers
+                        .iter()
+                        .find(|buffer| {
+                            buffer.space == binding.space && buffer.register == binding.register
+                        })
+                        .map(|buffer| buffer.layout.size())
+                });
             BindingContract {
                 space: binding.space,
                 binding: binding.register,

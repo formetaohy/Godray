@@ -13,8 +13,9 @@ use lampas_model::direct3d as md12;
 use lampas_model::direct3d11 as md11;
 use lampas_model::metal as mdmetal;
 use lampas_model::vulkan::{
-    Buffer, BufferBarrier, Command, Image, ImageBarrier, MemoryBarrier, MemoryBinding, Object,
-    QueueInfo, Recording, SemaphoreSignal, Submission, SubmissionKind, SubresourceRange,
+    Buffer, BufferBarrier, Command, EventDependency, EventStates, Image, ImageBarrier,
+    MemoryBarrier, MemoryBinding, Object, QueueInfo, Recording, SemaphoreSignal, Submission,
+    SubmissionKind, SubresourceRange,
 };
 
 struct Scratch(PathBuf);
@@ -496,6 +497,536 @@ fn vulkan_sync_diagnoses_layout_mismatches_and_filters_timeline() {
     });
     assert!(empty.operations.is_empty());
     assert_eq!(empty.diagnostics.len(), 1);
+}
+
+#[test]
+fn direct3d12_split_barriers_diagnose_closure_mismatches_and_queues() {
+    let scratch = Scratch::new("d3d12-split");
+    let path = scratch.0.join("capture.lcap");
+    let transition = |before, after, flags| {
+        md12::Command::Barrier(md12::ResourceBarrier::Transition {
+            resource: id(1),
+            subresource: u32::MAX,
+            before,
+            after,
+            flags,
+        })
+    };
+    let records = vec![
+        md12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md12::Record::CaptureInfo(md12::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md12::Record::Device(md12::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md12::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md12::ResourceDesc {
+                name: "target".to_owned(),
+                heap: md12::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md12::ResourceKind::Buffer { size: 64 },
+                placement: md12::ResourcePlacement::Committed,
+            },
+        },
+        md12::Record::Queue {
+            id: id(20),
+            queue: md12::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md12::Record::Queue {
+            id: id(21),
+            queue: md12::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md12::Record::FrameBegin(1),
+        md12::Record::Submission {
+            frame: 1,
+            submission: md12::Submission::Execute {
+                queue: id(20),
+                commands: vec![
+                    transition(0, 4, 1),
+                    transition(0, 4, 2),
+                    transition(4, 0, 2),
+                    transition(0, 8, 1),
+                    transition(0, 8, 1),
+                ],
+            },
+        },
+        md12::Record::Submission {
+            frame: 1,
+            submission: md12::Submission::Execute {
+                queue: id(21),
+                commands: vec![transition(0, 8, 2)],
+            },
+        },
+        md12::Record::Submission {
+            frame: 1,
+            submission: md12::Submission::Execute {
+                queue: id(20),
+                commands: vec![
+                    transition(8, 0, 1),
+                    transition(8, 0x40, 2),
+                    transition(0x40, 0, 1),
+                ],
+            },
+        },
+        md12::Record::FrameEnd(1),
+    ];
+    d3d12_file::write(&path, &records).unwrap();
+    let capture = d3d12_file::Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_query::adapter::direct3d::sync_report(&capture, 1);
+    assert_eq!(report.operations.len(), 9);
+    assert_eq!(report.operations[0].flags.as_deref(), Some("BEGIN_ONLY"));
+    assert_eq!(report.operations[1].flags.as_deref(), Some("END_ONLY"));
+    let kinds: Vec<(u32, &str)> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.event, diagnostic.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (3, "split-unmatched"),
+            (5, "split-conflict"),
+            (6, "split-queue-mismatch"),
+            (8, "split-state-mismatch"),
+            (9, "split-unclosed"),
+        ],
+        "{:?}",
+        report.diagnostics
+    );
+    let queue = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == "split-queue-mismatch")
+        .unwrap();
+    assert_eq!(queue.expected.as_deref(), Some("queue=20"));
+    assert_eq!(queue.declared.as_deref(), Some("queue=21"));
+    let state = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == "split-state-mismatch")
+        .unwrap();
+    assert_eq!(state.expected.as_deref(), Some("UNORDERED_ACCESS->COMMON"));
+    assert_eq!(
+        state.declared.as_deref(),
+        Some("UNORDERED_ACCESS->NON_PIXEL_SHADER_RESOURCE")
+    );
+    let unclosed = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == "split-unclosed")
+        .unwrap();
+    assert_eq!(unclosed.resource, Some(id(1)));
+    assert_eq!(unclosed.expected.as_deref(), Some("COMMON"));
+    assert_eq!(unclosed.declared.as_deref(), Some("pending"));
+    let text = report.text();
+    assert!(text.contains("kind=split-unclosed"), "{text}");
+    assert!(text.contains("kind=split-queue-mismatch"), "{text}");
+}
+
+#[test]
+fn direct3d12_enhanced_split_barriers_diagnose_texture_and_buffer_closure() {
+    let scratch = Scratch::new("d3d12-enhanced-split");
+    let path = scratch.0.join("capture.lcap");
+    let records = vec![
+        md12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md12::Record::CaptureInfo(md12::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md12::Record::Device(md12::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md12::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md12::ResourceDesc {
+                name: "texture".to_owned(),
+                heap: md12::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: Some(0),
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md12::ResourceKind::Texture(md12::TextureDesc {
+                    dimension: md12::TextureDimension::Texture2D,
+                    width: 8,
+                    height: 8,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                    layout_guid: None,
+                    sampler_feedback_mip_region: [0; 3],
+                }),
+                placement: md12::ResourcePlacement::Committed,
+            },
+        },
+        md12::Record::Resource {
+            id: id(2),
+            created: 1,
+            resource: md12::ResourceDesc {
+                name: "buffer".to_owned(),
+                heap: md12::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md12::ResourceKind::Buffer { size: 64 },
+                placement: md12::ResourcePlacement::Committed,
+            },
+        },
+        md12::Record::Queue {
+            id: id(20),
+            queue: md12::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md12::Record::FrameBegin(1),
+        md12::Record::Submission {
+            frame: 1,
+            submission: md12::Submission::Execute {
+                queue: id(20),
+                commands: vec![
+                    md12::Command::EnhancedBarriers {
+                        barriers: vec![md12::EnhancedBarrier::Texture {
+                            resource: id(1),
+                            range: md12::BarrierSubresourceRange {
+                                index_or_first_mip: 0,
+                                num_mip_levels: 1,
+                                first_array_slice: 0,
+                                num_array_slices: 1,
+                                first_plane: 0,
+                                num_planes: 1,
+                            },
+                            sync_before: 0x80,
+                            sync_after: 0x8000_0000,
+                            access_before: 0x10,
+                            access_after: 0x80,
+                            layout_before: 0,
+                            layout_after: 3,
+                            flags: 0,
+                        }],
+                    },
+                    md12::Command::EnhancedBarriers {
+                        barriers: vec![md12::EnhancedBarrier::Texture {
+                            resource: id(1),
+                            range: md12::BarrierSubresourceRange {
+                                index_or_first_mip: 0,
+                                num_mip_levels: 1,
+                                first_array_slice: 0,
+                                num_array_slices: 1,
+                                first_plane: 0,
+                                num_planes: 1,
+                            },
+                            sync_before: 0x8000_0000,
+                            sync_after: 0x10,
+                            access_before: 0x10,
+                            access_after: 0x80,
+                            layout_before: 0,
+                            layout_after: 2,
+                            flags: 0,
+                        }],
+                    },
+                    md12::Command::EnhancedBarriers {
+                        barriers: vec![md12::EnhancedBarrier::Texture {
+                            resource: id(1),
+                            range: md12::BarrierSubresourceRange {
+                                index_or_first_mip: 0,
+                                num_mip_levels: 1,
+                                first_array_slice: 0,
+                                num_array_slices: 1,
+                                first_plane: 0,
+                                num_planes: 1,
+                            },
+                            sync_before: 0x10,
+                            sync_after: 0x8000_0000,
+                            access_before: 0x4,
+                            access_after: 0x8,
+                            layout_before: 2,
+                            layout_after: 4,
+                            flags: 0,
+                        }],
+                    },
+                    md12::Command::EnhancedBarriers {
+                        barriers: vec![md12::EnhancedBarrier::Buffer {
+                            resource: id(2),
+                            offset: 0,
+                            size: 64,
+                            sync_before: 0x80,
+                            sync_after: 0x8000_0000,
+                            access_before: 0x10,
+                            access_after: 0x80,
+                        }],
+                    },
+                    md12::Command::EnhancedBarriers {
+                        barriers: vec![md12::EnhancedBarrier::Buffer {
+                            resource: id(2),
+                            offset: 0,
+                            size: 64,
+                            sync_before: 0x10,
+                            sync_after: 0x8000_0000,
+                            access_before: 0x80,
+                            access_after: 0x80,
+                        }],
+                    },
+                ],
+            },
+        },
+        md12::Record::FrameEnd(1),
+    ];
+    d3d12_file::write(&path, &records).unwrap();
+    let capture = d3d12_file::Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_query::adapter::direct3d::sync_report(&capture, 1);
+    let kinds: Vec<(u32, &str)> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.event, diagnostic.kind))
+        .collect();
+    assert!(
+        kinds.contains(&(2, "split-state-mismatch")),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        kinds.contains(&(3, "split-unclosed")),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        kinds.contains(&(5, "split-conflict")),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        report.operations[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("split=begin")),
+        "{:?}",
+        report.operations
+    );
+    let text = report.text();
+    assert!(text.contains("split=end"), "{text}");
+}
+
+#[test]
+fn vulkan_event_split_barriers_diagnose_signaling_queues_and_closure() {
+    let mut capture = VkCapture::blank(GraphicsApi::Vulkan);
+    for queue in 0..=1 {
+        capture.queues.insert(
+            queue,
+            QueueInfo {
+                id: queue,
+                device: 0,
+                family: 0,
+                index: queue,
+            },
+        );
+    }
+    capture.objects.insert(
+        id(31),
+        Some(0),
+        "split".to_owned(),
+        Object::Event(lampas_model::vulkan::query::EventObject { flags: 0 }),
+    );
+    capture.objects.insert(
+        id(32),
+        Some(0),
+        "presignaled".to_owned(),
+        Object::Event(lampas_model::vulkan::query::EventObject { flags: 0 }),
+    );
+    capture.objects.insert(
+        id(36),
+        Some(0),
+        "cross".to_owned(),
+        Object::Event(lampas_model::vulkan::query::EventObject { flags: 0 }),
+    );
+    let dependency = |destination_stage| EventDependency {
+        dependency_flags: 0,
+        source_stage: stage::COMPUTE_SHADER,
+        destination_stage,
+        memory_barriers: Vec::new(),
+        buffer_barriers: Vec::new(),
+        image_barriers: Vec::new(),
+        tensor_barriers: Vec::new(),
+    };
+    let wait = |events: Vec<ObjectId>, destination_stage| Command::WaitEvents {
+        events,
+        dependencies: vec![dependency(destination_stage)],
+        sync2: true,
+    };
+    capture.seed_commands(
+        1,
+        id(101),
+        vec![
+            Command::SetEvent {
+                event: id(31),
+                dependency: dependency(stage::COMPUTE_SHADER),
+                sync2: true,
+            },
+            wait(vec![id(31)], stage::TRANSFER),
+            wait(vec![id(32)], stage::TRANSFER),
+            Command::SetEvent {
+                event: id(33),
+                dependency: dependency(stage::COMPUTE_SHADER),
+                sync2: true,
+            },
+            Command::ResetEvent {
+                event: id(33),
+                stage: stage::COMPUTE_SHADER,
+                sync2: true,
+            },
+            Command::SetEvent {
+                event: id(36),
+                dependency: dependency(stage::COMPUTE_SHADER),
+                sync2: true,
+            },
+        ],
+    );
+    capture.seed_commands(
+        2,
+        id(102),
+        vec![
+            Command::SetEvent {
+                event: id(34),
+                dependency: dependency(stage::COMPUTE_SHADER),
+                sync2: true,
+            },
+            wait(vec![id(36), id(35)], stage::TRANSFER),
+        ],
+    );
+    capture.frame_ops.push(FrameOp::EventStates(EventStates {
+        sequence: 0,
+        frame_index: 0,
+        states: vec![(id(32), true)],
+    }));
+    for (sequence, queue, recording, buffer) in [(1, 0, 1, 101), (2, 1, 2, 102)] {
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence,
+            queue,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
+            command_buffers: vec![Recording {
+                buffer: id(buffer),
+                recording,
+            }],
+            waits: Vec::<SemaphoreSignal>::new(),
+            signals: Vec::<SemaphoreSignal>::new(),
+            fence: ObjectId::NONE,
+        }));
+    }
+    let frame = VkFrame::build(&capture, 0).unwrap();
+    let report = lampas_query::adapter::vulkan::sync_report(&capture, &frame);
+    assert!(
+        report
+            .operations
+            .iter()
+            .any(|row| row.kind == "event-set" && row.resource == Some(id(31))),
+        "{:?}",
+        report.operations
+    );
+    assert!(
+        report
+            .operations
+            .iter()
+            .any(|row| row.kind == "event-wait" && row.detail.as_deref() == Some("events=32")),
+        "{:?}",
+        report.operations
+    );
+    let kinds: Vec<&str> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.kind)
+        .collect();
+    assert!(
+        kinds.contains(&"event-unsignaled"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        kinds.contains(&"split-unclosed"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        kinds.contains(&"split-queue-mismatch"),
+        "{:?}",
+        report.diagnostics
+    );
+    let queue = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == "split-queue-mismatch")
+        .unwrap();
+    assert_eq!(queue.resource, Some(id(36)));
+    assert_eq!(queue.expected.as_deref(), Some("queue=0"));
+    assert_eq!(queue.declared.as_deref(), Some("queue=1"));
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "event-unsignaled"
+                && diagnostic.resource == Some(id(32))),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.resource == Some(id(33))),
+        "reset closes the event split without diagnostics: {:?}",
+        report.diagnostics
+    );
+    let unclosed = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == "split-unclosed")
+        .unwrap();
+    assert_eq!(unclosed.resource, Some(id(34)));
 }
 
 #[test]

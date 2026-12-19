@@ -16,6 +16,7 @@ pub struct ResourceBinding {
     pub register: u32,
     pub space: u32,
     pub count: u32,
+    pub layout: Option<LayoutType>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +162,7 @@ struct TypeParser<'a, 'b> {
     layout: &'b Layout<'a>,
     visiting: HashSet<u32>,
     depth: u32,
+    natural_arrays: bool,
 }
 
 impl TypeParser<'_, '_> {
@@ -258,7 +260,11 @@ impl TypeParser<'_, '_> {
             },
         };
         if elements > 0 {
-            let stride = align16(base.size()).ok_or(Error::DxbcMalformed("RDEF array overflow"))?;
+            let stride = if self.natural_arrays {
+                base.size()
+            } else {
+                align16(base.size()).ok_or(Error::DxbcMalformed("RDEF array overflow"))?
+            };
             Ok(LayoutType::Array {
                 element: Box::new(base),
                 length: Some(elements),
@@ -322,6 +328,17 @@ pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
     parse_rdef(chunk).map(Some)
 }
 
+fn resource_element_layout(layout: LayoutType) -> Option<LayoutType> {
+    match layout {
+        LayoutType::Struct { members, .. }
+            if members.len() == 1 && members[0].name == "$Element" =>
+        {
+            Some(members.into_iter().next().expect("single member").ty)
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
     let reader = Reader { data: chunk };
     let cb_count = reader.u32(0)? as usize;
@@ -374,6 +391,7 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
             register,
             space,
             count,
+            layout: None,
         });
     }
     let mut constant_buffers = Vec::with_capacity(cb_count.min(4096));
@@ -389,6 +407,9 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
         let variables = reader.u32(offset + 4)? as usize;
         let variable_offset = reader.u32(offset + 8)? as usize;
         let size = reader.u32(offset + 12)?;
+        let resource_info = bindings.iter().any(|binding| {
+            binding.name == name && matches!(binding.kind, BindingKind::StorageBuffer { .. })
+        });
         let binding = bindings
             .iter()
             .find(|binding| binding.name == name && binding.kind == BindingKind::UniformBuffer);
@@ -411,6 +432,7 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
                 layout: &layout,
                 visiting: HashSet::new(),
                 depth: 0,
+                natural_arrays: resource_info,
             }
             .parse(type_offset)?;
             members.push(LayoutMember {
@@ -420,18 +442,43 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
                 origin: crate::layout::LayoutOrigin::Declared,
             });
         }
-        constant_buffers.push(ConstantBuffer {
+        let layout = LayoutType::Struct {
             name: name.clone(),
+            members,
+            size,
+        };
+        if let Some(binding) = bindings
+            .iter_mut()
+            .find(|binding| binding.name == name && binding.kind == BindingKind::UniformBuffer)
+        {
+            binding.layout = Some(layout.clone());
+        }
+        constant_buffers.push(ConstantBuffer {
+            name,
             register,
             space,
             count,
-            layout: LayoutType::Struct {
-                name,
-                members,
-                size,
-            },
+            layout,
         });
     }
+    let mut pseudo_buffers = std::collections::BTreeSet::new();
+    for (index, buffer) in constant_buffers.iter().enumerate() {
+        let Some(binding) = bindings.iter_mut().find(|binding| {
+            binding.name == buffer.name && matches!(binding.kind, BindingKind::StorageBuffer { .. })
+        }) else {
+            continue;
+        };
+        if let Some(layout) = resource_element_layout(buffer.layout.clone()) {
+            binding.layout = Some(layout);
+            pseudo_buffers.insert(index);
+        }
+    }
+    let mut index = 0usize;
+    constant_buffers.retain(|_| {
+        let keep = !pseudo_buffers.contains(&index);
+        index += 1;
+        keep
+    });
     Ok(Reflection {
         stage: stage(target)?,
         constant_buffers,
