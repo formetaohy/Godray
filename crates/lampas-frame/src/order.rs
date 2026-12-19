@@ -2915,7 +2915,8 @@ impl SubmissionOrder {
                     | lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
                         ..
                     }
-                    | lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { .. } => {}
+                    | lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { .. }
+                    | lampas_model::vulkan::HostEventKind::ExternalComputeQueueData { .. } => {}
                 }
             }
         }

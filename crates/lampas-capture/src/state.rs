@@ -266,6 +266,7 @@ pub struct PhysicalDeviceData {
     pub pipeline_binary: Option<lampas_model::vulkan::PipelineBinaryProperties>,
     pub shader_instrumentation: Option<lampas_model::vulkan::ShaderInstrumentationProperties>,
     pub shader_instrumentation_metrics: Vec<lampas_model::vulkan::ShaderInstrumentationMetric>,
+    pub external_compute_queue: Option<lampas_model::vulkan::ExternalComputeQueueProperties>,
 }
 
 impl PhysicalDeviceData {
@@ -296,6 +297,7 @@ impl PhysicalDeviceData {
             pipeline_binary: None,
             shader_instrumentation: None,
             shader_instrumentation_metrics: Vec::new(),
+            external_compute_queue: None,
         }
     }
 
@@ -321,6 +323,7 @@ impl PhysicalDeviceData {
             pipeline_binary: self.pipeline_binary,
             shader_instrumentation: self.shader_instrumentation,
             shader_instrumentation_metrics: self.shader_instrumentation_metrics.clone(),
+            external_compute_queue: self.external_compute_queue,
         }
     }
 }

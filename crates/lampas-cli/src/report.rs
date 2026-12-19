@@ -165,6 +165,15 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                 ),
             );
         }
+        if let Some(external) = device.external_compute_queue {
+            fact(
+                "externalComputeQueue",
+                format!(
+                    "dataSize={} maxQueues={}",
+                    external.external_data_size, external.max_external_queues
+                ),
+            );
+        }
         for (index, metric) in device.shader_instrumentation_metrics.iter().enumerate() {
             fact(
                 "instrumentationMetric",
@@ -841,17 +850,28 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             pipeline.stage.entry_point,
             pipeline.stage.module.raw()
         ),
-        Object::RayTracingPipeline(pipeline) => format!(
-            "stages={} groups={} recursion={}",
-            names::shader_stage(
-                pipeline
-                    .stages
-                    .iter()
-                    .fold(0, |mask, stage| mask | stage.stage)
-            ),
-            pipeline.groups.len(),
-            pipeline.max_recursion_depth
-        ),
+        Object::RayTracingPipeline(pipeline) => {
+            let mut text = format!(
+                "stages={} groups={} recursion={} flags={:#x}",
+                names::shader_stage(
+                    pipeline
+                        .stages
+                        .iter()
+                        .fold(0, |mask, stage| mask | stage.stage)
+                ),
+                pipeline.groups.len(),
+                pipeline.max_recursion_depth,
+                pipeline.flags
+            );
+            if pipeline.flags2 != 0 {
+                text.push_str(&format!(
+                    " flags2={:#x} ({})",
+                    pipeline.flags2,
+                    names::pipeline_create_flags2(pipeline.flags2)
+                ));
+            }
+            text
+        }
         Object::ExecutionGraphPipeline(pipeline) => format!(
             "stages={} nodes={} libraries={} flags={:#x}/{:#x}",
             names::shader_stage(
@@ -900,6 +920,9 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
                 bytes(micromap.size),
                 micromap.device_address
             )
+        }
+        Object::ExternalComputeQueue(queue) => {
+            format!("preferredQueue={}", queue.preferred_queue)
         }
         Object::OpticalFlowSession(session) => format!(
             "size={}x{} imageFormat={} flowVectorFormat={} costFormat={} outputGrid={:#x} hintGrid={:#x} performance={} flags={:#x}",

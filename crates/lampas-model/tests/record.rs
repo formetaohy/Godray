@@ -85,6 +85,7 @@ fn simple_record_variants_round_trip_and_report_identity() {
             pipeline_binary: None,
             shader_instrumentation: None,
             shader_instrumentation_metrics: Vec::new(),
+            external_compute_queue: None,
         }),
         Record::DriverState(DriverState {
             physical_device: 2,
@@ -95,6 +96,7 @@ fn simple_record_variants_round_trip_and_report_identity() {
             physical_device: 1,
             api_version: 0x0042_0000,
             flags: 3,
+            reserved_external_compute_queues: Some(2),
             enabled_extensions: vec!["VK_KHR_swapchain".to_owned()],
             enabled_features: Vec::new(),
             unknown_features: vec![0x10, 0x20],
@@ -930,6 +932,10 @@ fn shader_instrumentation_values_and_extension_properties_round_trip() {
                 description: "shader waves".to_owned(),
             },
         ],
+        external_compute_queue: Some(lampas_model::vulkan::ExternalComputeQueueProperties {
+            external_data_size: 16,
+            max_external_queues: 2,
+        }),
     });
     let decoded = round_trip(&physical);
     assert_eq!(decoded.chunk_id(), ids::PHYSICAL_DEVICE);

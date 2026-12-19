@@ -981,6 +981,15 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkWaitForPresentKHR" => entry(crate::latency::wait_for_present as *const ()),
         b"vkWaitForPresent2KHR" => entry(crate::latency::wait_for_present2 as *const ()),
         b"vkAntiLagUpdateAMD" => entry(crate::latency::anti_lag_update as *const ()),
+        b"vkCreateExternalComputeQueueNV" => {
+            entry(crate::external_compute::create_external_compute_queue as *const ())
+        }
+        b"vkDestroyExternalComputeQueueNV" => {
+            entry(crate::external_compute::destroy_external_compute_queue as *const ())
+        }
+        b"vkGetExternalComputeQueueDataNV" => {
+            entry(crate::external_compute::get_external_compute_queue_data as *const ())
+        }
         b"vkSetDebugUtilsObjectNameEXT" => {
             entry(crate::object::set_debug_utils_object_name as *const ())
         }

@@ -22,6 +22,7 @@ mod entry;
 mod event;
 mod executor;
 mod external;
+mod external_compute;
 mod fault;
 mod feature;
 mod feature_table;

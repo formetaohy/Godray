@@ -510,6 +510,7 @@ pub struct Scene {
     video_session_destroys: Vec<Option<crate::context::FnVideoDestroySession>>,
     video_session_parameters_destroys: Vec<Option<crate::context::FnVideoDestroySessionParameters>>,
     gpa_session_destroys: Vec<Option<crate::context::FnDestroyGpaSessionAmd>>,
+    external_compute_queue_destroys: Vec<Option<crate::context::FnDestroyExternalComputeQueueNv>>,
     pipeline_binary_destroys: Vec<Option<crate::context::FnDestroyPipelineBinaryKhr>>,
     shader_instrumentation_destroys: Vec<Option<crate::context::FnDestroyShaderInstrumentationArm>>,
     cuda_module_destroys: Vec<Option<vk::PFN_vkDestroyCudaModuleNV>>,
@@ -537,6 +538,8 @@ pub struct Scene {
     pub video_session_memories: HashMap<ObjectId, Vec<vk::DeviceMemory>>,
     pub gpa_sessions: HashMap<ObjectId, lampas_model::vulkan::gpa::GpaSessionAmd>,
     pending_gpa_sessions: HashMap<ObjectId, ObjectId>,
+    pub external_compute_queues:
+        HashMap<ObjectId, lampas_model::vulkan::external_compute::ExternalComputeQueueNv>,
     pub pipeline_binaries: HashMap<ObjectId, u64>,
     pub shader_instrumentations: HashMap<ObjectId, u64>,
     pub cuda_modules: HashMap<ObjectId, vk::CudaModuleNV>,
@@ -714,6 +717,11 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_gpa_session_amd)
                 .collect(),
+            external_compute_queue_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_external_compute_queue_nv)
+                .collect(),
             pipeline_binary_destroys: federation
                 .realms
                 .iter()
@@ -782,6 +790,7 @@ impl Scene {
             video_session_memories: HashMap::new(),
             gpa_sessions: HashMap::new(),
             pending_gpa_sessions: HashMap::new(),
+            external_compute_queues: HashMap::new(),
             pipeline_binaries: HashMap::new(),
             shader_instrumentations: HashMap::new(),
             cuda_modules: HashMap::new(),
@@ -1025,6 +1034,12 @@ impl Scene {
             if let Object::GpaSession(session) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 scene.create_gpa_session(context, entry.id, session)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::ExternalComputeQueue(queue) = &entry.object {
+                let context = federation.object_realm(capture, entry.id)?;
+                scene.create_external_compute_queue(context, entry.id, queue)?;
             }
         }
         for entry in capture.objects.iter() {
@@ -2697,7 +2712,9 @@ impl Scene {
                 let Some(build) = builds.iter().find(|build| build.destination == id) else {
                     continue;
                 };
-                let kind = capture_acceleration_structure_kind(capture, id)?;
+                let kind = vk::AccelerationStructureTypeKHR::from_raw(
+                    crate::acceleration::build_acceleration_structure_kind(build) as i32,
+                );
                 let geometries = self.build_geometry_infos(&build.geometries)?;
                 let counts = build.ranges.counts();
                 let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
@@ -5326,6 +5343,56 @@ impl Scene {
         }
     }
 
+    fn create_external_compute_queue(
+        &mut self,
+        context: &crate::realm::Realm,
+        id: ObjectId,
+        queue: &lampas_model::vulkan::ExternalComputeQueue,
+    ) -> Result<(), Error> {
+        let create = context
+            .optional
+            .create_external_compute_queue_nv
+            .ok_or(Error::MissingExtension("VK_NV_external_compute_queue"))?;
+        let preferred = context.queue(queue.preferred_queue)?;
+        let info = lampas_model::vulkan::external_compute::ExternalComputeQueueCreateInfoNv {
+            s_type: lampas_model::vulkan::external_compute::STRUCTURE_TYPE_EXTERNAL_COMPUTE_QUEUE_CREATE_INFO_NV,
+            p_next: std::ptr::null(),
+            preferred_queue: preferred.as_raw(),
+        };
+        let mut handle = 0;
+        let result = unsafe {
+            create(
+                context.device.handle(),
+                &info,
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(Error::Vulkan {
+                call: "vkCreateExternalComputeQueueNV",
+                source: result,
+            });
+        }
+        if handle == 0 {
+            return Err(Error::UnsupportedCapture(
+                "vkCreateExternalComputeQueueNV returned success without a queue handle".to_owned(),
+            ));
+        }
+        self.external_compute_queues.insert(id, handle);
+        Ok(())
+    }
+
+    pub fn external_compute_queue(
+        &self,
+        id: ObjectId,
+    ) -> Result<lampas_model::vulkan::external_compute::ExternalComputeQueueNv, Error> {
+        self.external_compute_queues
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
     fn create_pipeline_binary(
         &mut self,
         context: &crate::realm::Realm,
@@ -6077,6 +6144,12 @@ impl Scene {
                     destroy(devices[realm].handle(), session, std::ptr::null());
                 }
             }
+            for (id, queue) in std::mem::take(&mut self.external_compute_queues) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.external_compute_queue_destroys[realm] {
+                    destroy(devices[realm].handle(), queue, std::ptr::null());
+                }
+            }
             for (id, handle) in std::mem::take(&mut self.shader_instrumentations) {
                 let realm = owners.get(&id).copied().unwrap_or(0);
                 if let Some(destroy) = self.shader_instrumentation_destroys[realm] {
@@ -6204,18 +6277,6 @@ fn barrier(
             &[],
             &[barrier],
         );
-    }
-}
-
-fn capture_acceleration_structure_kind(
-    capture: &Capture,
-    id: ObjectId,
-) -> Result<vk::AccelerationStructureTypeKHR, Error> {
-    match capture.objects.get(id).map(|entry| &entry.object) {
-        Some(Object::AccelerationStructure(structure)) => Ok(
-            vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
-        ),
-        _ => Err(Error::MissingObject(id.raw())),
     }
 }
 

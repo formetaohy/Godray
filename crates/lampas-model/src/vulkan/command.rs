@@ -500,6 +500,7 @@ impl BuildRanges {
 pub struct AccelerationStructureBuild {
     pub destination: ObjectId,
     pub source: Option<ObjectId>,
+    pub ty: u32,
     pub flags: u32,
     pub mode: u32,
     pub geometries: Vec<BuildGeometry>,
@@ -2179,9 +2180,10 @@ pub(crate) fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
     })
 }
 
-pub(crate) fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild) -> Result<()> {
+pub fn put_build(writer: &mut Writer, build: &AccelerationStructureBuild) -> Result<()> {
     put_object(writer, build.destination);
     put_optional_object(writer, build.source);
+    writer.u32(build.ty);
     writer.u32(build.flags);
     writer.u32(build.mode);
     put_vec(writer, &build.geometries, put_geometry)?;
@@ -2239,6 +2241,7 @@ pub(crate) fn get_build(reader: &mut Reader<'_>) -> Result<AccelerationStructure
     Ok(AccelerationStructureBuild {
         destination: get_object(reader)?,
         source: get_optional_object(reader)?,
+        ty: reader.u32()?,
         flags: reader.u32()?,
         mode: reader.u32()?,
         geometries: get_vec(reader, get_geometry)?,

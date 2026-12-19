@@ -1,3 +1,4 @@
+pub mod acceleration;
 pub mod address;
 pub mod bordercolor;
 pub mod cage;

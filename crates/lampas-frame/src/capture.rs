@@ -2053,6 +2053,9 @@ fn merge_physical_device(target: &mut PhysicalDeviceInfo, incoming: PhysicalDevi
     if !incoming.shader_instrumentation_metrics.is_empty() {
         target.shader_instrumentation_metrics = incoming.shader_instrumentation_metrics;
     }
+    if incoming.external_compute_queue.is_some() {
+        target.external_compute_queue = incoming.external_compute_queue;
+    }
 }
 
 #[cfg(test)]

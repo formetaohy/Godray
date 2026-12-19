@@ -545,6 +545,7 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
     let acceleration = AccelerationStructureBuild {
         destination: ObjectId::from_raw(51),
         source: Some(ObjectId::from_raw(52)),
+        ty: 1_000_648_000,
         flags: 4,
         mode: 2,
         geometries: vec![geometry],
@@ -564,6 +565,7 @@ fn micromap_acceleration_and_generated_commands_decode_operands() {
     writer.u32(acceleration.destination.raw());
     writer.bool(true);
     writer.u32(acceleration.source.unwrap().raw());
+    writer.u32(acceleration.ty);
     writer.u32(acceleration.flags);
     writer.u32(acceleration.mode);
     writer.count(acceleration.geometries.len()).unwrap();
@@ -1935,6 +1937,7 @@ fn khr_opacity_micromap_geometries_round_trip() {
     let build = AccelerationStructureBuild {
         destination: ObjectId::from_raw(61),
         source: None,
+        ty: 1,
         flags: 1,
         mode: 0,
         geometries: vec![
@@ -1992,6 +1995,7 @@ fn khr_opacity_micromap_geometries_round_trip() {
     writer.count(1).unwrap();
     writer.u32(build.destination.raw());
     writer.bool(false);
+    writer.u32(build.ty);
     writer.u32(build.flags);
     writer.u32(build.mode);
     writer.count(build.geometries.len()).unwrap();

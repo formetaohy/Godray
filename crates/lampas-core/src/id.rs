@@ -98,6 +98,7 @@ pub enum ObjectKind {
     GpaSession,
     PipelineBinary,
     ShaderInstrumentation,
+    ExternalComputeQueue,
 }
 
 impl ObjectKind {
@@ -147,6 +148,7 @@ impl ObjectKind {
             Self::GpaSession => "GPA session",
             Self::PipelineBinary => "pipeline binary",
             Self::ShaderInstrumentation => "shader instrumentation",
+            Self::ExternalComputeQueue => "external compute queue",
         }
     }
 }

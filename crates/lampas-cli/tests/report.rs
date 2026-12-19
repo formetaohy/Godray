@@ -40,6 +40,7 @@ fn device_info() -> DeviceInfo {
         physical_device: 0,
         api_version: 0,
         flags: 0,
+        reserved_external_compute_queues: None,
         enabled_extensions: Vec::new(),
         enabled_features: Vec::new(),
         unknown_features: Vec::new(),
@@ -299,6 +300,41 @@ fn image_view_detail_reports_nvx_handles_and_address() {
     );
     assert!(text.contains("SAMPLED_IMAGE:32=0x8"), "{text}");
     assert!(text.contains("nvxAddress=0x7000000/1KiB"), "{text}");
+}
+
+#[test]
+fn detail_reports_ray_tracing_pipeline_flags2() {
+    use lampas_cli::report::detail;
+    use lampas_model::vulkan::RayTracingPipeline;
+    let mut capture = Capture::blank(GraphicsApi::Vulkan);
+    let id = ObjectId::from_raw(1);
+    capture.objects.insert(
+        id,
+        None,
+        "rt".to_owned(),
+        Object::RayTracingPipeline(RayTracingPipeline {
+            stages: Vec::new(),
+            groups: Vec::new(),
+            max_recursion_depth: 2,
+            layout: ObjectId::NONE,
+            libraries: Vec::new(),
+            flags: 0,
+            flags2: 0x8000_0000_0000,
+            dynamic_states: Vec::new(),
+            library_interface: None,
+            allow_cluster_acceleration_structure: false,
+            binaries: Vec::new(),
+            nv: false,
+        }),
+    );
+    let entry = capture.objects.get(id).unwrap();
+    let text = detail(&capture, 0, entry);
+    assert!(
+        text.contains(
+            "flags2=0x800000000000 (RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX)"
+        ),
+        "{text}"
+    );
 }
 
 #[test]

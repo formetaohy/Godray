@@ -121,6 +121,7 @@ fn instance_build(destination: ObjectId, ranges: BuildRanges) -> AccelerationStr
     AccelerationStructureBuild {
         destination,
         source: None,
+        ty: 0,
         flags: 0,
         mode: 0,
         geometries: vec![BuildGeometry::Instances {
@@ -398,6 +399,7 @@ fn acceleration_build_stage_selection_and_snapshot_error_paths() {
     let build = AccelerationStructureBuild {
         destination: parent(),
         source: None,
+        ty: 0,
         flags: 0,
         mode: 0,
         geometries: vec![BuildGeometry::Triangles {
@@ -582,6 +584,7 @@ fn indirect_and_pointer_array_acceleration_builds_resolve_bounded_references() {
     let build = AccelerationStructureBuild {
         destination: parent(),
         source: None,
+        ty: 0,
         flags: 0,
         mode: 0,
         geometries: vec![geometry.clone(), geometry],
@@ -644,6 +647,7 @@ fn indirect_and_pointer_array_acceleration_builds_resolve_bounded_references() {
     let build = AccelerationStructureBuild {
         destination: parent(),
         source: None,
+        ty: 0,
         flags: 0,
         mode: 0,
         geometries: vec![BuildGeometry::Instances {
@@ -682,6 +686,7 @@ fn khr_and_ext_micromap_links_contribute_only_khr_dependencies() {
     let build = |khr: bool| AccelerationStructureBuild {
         destination: parent(),
         source: None,
+        ty: 0,
         flags: 0,
         mode: 0,
         geometries: vec![BuildGeometry::Triangles {

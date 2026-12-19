@@ -27,6 +27,8 @@ impl FeatureChain {
             node = header.p_next.cast::<Header>();
             if structure_type == LOADER_INSTANCE_CREATE_INFO
                 || structure_type == LOADER_DEVICE_CREATE_INFO
+                || structure_type
+                    == lampas_model::vulkan::external_compute::STRUCTURE_TYPE_EXTERNAL_COMPUTE_QUEUE_DEVICE_CREATE_INFO_NV
             {
                 continue;
             }

@@ -6984,19 +6984,6 @@ impl Replayer {
         })
     }
 
-    fn acceleration_structure_kind(
-        &self,
-        capture: &Capture,
-        id: ObjectId,
-    ) -> Result<vk::AccelerationStructureTypeKHR, Error> {
-        match capture.objects.get(id).map(|entry| &entry.object) {
-            Some(Object::AccelerationStructure(structure)) => Ok(
-                vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32),
-            ),
-            _ => Err(Error::MissingObject(id.raw())),
-        }
-    }
-
     fn optional_slice_address(
         &self,
         slice: lampas_model::vulkan::BufferSlice,
@@ -8172,7 +8159,9 @@ impl Replayer {
                 "compacted acceleration structure copy without a captured build",
             ));
         };
-        let kind = self.acceleration_structure_kind(capture, source)?;
+        let kind = vk::AccelerationStructureTypeKHR::from_raw(
+            crate::acceleration::build_acceleration_structure_kind(&build) as i32,
+        );
         let (geometries, counts) = (
             self.scene.build_geometry_infos(&build.geometries)?,
             build.ranges.counts(),
@@ -8797,6 +8786,52 @@ impl Replayer {
                 Ok(())
             }
             lampas_model::vulkan::HostEventKind::GpaSessionStatus { .. } => Ok(()),
+            lampas_model::vulkan::HostEventKind::ExternalComputeQueueData {
+                queue,
+                device_index,
+                data,
+            } => {
+                let realm = self.scene.owner(*queue)?;
+                let context = self.federation.realm(realm);
+                let handle = self.scene.external_compute_queue(*queue)?;
+                let get = context
+                    .optional
+                    .get_external_compute_queue_data_nv
+                    .ok_or(Error::MissingExtension("VK_NV_external_compute_queue"))?;
+                let mut params = lampas_model::vulkan::external_compute::ExternalComputeQueueDataParamsNv {
+                    s_type: lampas_model::vulkan::external_compute::STRUCTURE_TYPE_EXTERNAL_COMPUTE_QUEUE_DATA_PARAMS_NV,
+                    p_next: std::ptr::null(),
+                    device_index: *device_index,
+                };
+                let required =
+                    usize::try_from(context.external_compute_queue_data_size).unwrap_or(usize::MAX);
+                if required
+                    > lampas_model::vulkan::external_compute::MAX_EXTERNAL_COMPUTE_QUEUE_DATA_BYTES
+                {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "replay's external compute queue reads {required} bytes, above the {} byte capture limit",
+                        lampas_model::vulkan::external_compute::MAX_EXTERNAL_COMPUTE_QUEUE_DATA_BYTES
+                    )));
+                }
+                let size = data.len().max(required);
+                let mut replayed = vec![0u8; size];
+                if size != 0 {
+                    unsafe { get(handle, &mut params, replayed.as_mut_ptr().cast()) };
+                }
+                replayed.truncate(data.len());
+                if replayed != *data {
+                    let differing = replayed
+                        .iter()
+                        .zip(data.iter())
+                        .filter(|(left, right)| left != right)
+                        .count();
+                    self.warnings.push(format!(
+                        "external compute queue #{} replayed {differing} differing byte(s) of its captured data blob",
+                        queue.raw()
+                    ));
+                }
+                Ok(())
+            }
             lampas_model::vulkan::HostEventKind::GpaSessionResults { data, .. } => {
                 if !data.is_empty() && !self.gpa_results_warned {
                     self.gpa_results_warned = true;
@@ -11891,7 +11926,9 @@ fn record_acceleration_build(
         Some(destination) => destination,
         None => scene.acceleration_structure(build.destination)?.handle,
     };
-    let kind = vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32);
+    let kind = vk::AccelerationStructureTypeKHR::from_raw(
+        crate::acceleration::build_acceleration_structure_kind(build) as i32,
+    );
     let geometries = scene.build_geometry_infos(&build.geometries)?;
     let counts = build.ranges.counts();
     let source = match build.source {
@@ -11993,14 +12030,14 @@ fn record_nv_acceleration_build(
     buffer: vk::CommandBuffer,
     build: &AccelerationStructureBuild,
 ) -> Result<(), Error> {
-    let structure = match capture
+    match capture
         .objects
         .get(build.destination)
         .map(|entry| &entry.object)
     {
-        Some(Object::AccelerationStructure(structure)) if structure.nv.is_some() => structure,
+        Some(Object::AccelerationStructure(structure)) if structure.nv.is_some() => {}
         _ => return Err(Error::MissingObject(build.destination.raw())),
-    };
+    }
     let destination = scene.acceleration_structure_nv(build.destination)?;
     let source = match build.source {
         Some(source) => scene.acceleration_structure_nv(source)?,
@@ -12020,8 +12057,9 @@ fn record_nv_acceleration_build(
             direct.len()
         )));
     }
-    let top_level = vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32)
-        == vk::AccelerationStructureTypeKHR::TOP_LEVEL;
+    let top_level = vk::AccelerationStructureTypeKHR::from_raw(
+        crate::acceleration::build_acceleration_structure_kind(build) as i32,
+    ) == vk::AccelerationStructureTypeKHR::TOP_LEVEL;
     let mut instance_buffer = vk::Buffer::null();
     let mut instance_offset = 0u64;
     let mut instance_count = 0u32;
@@ -12050,7 +12088,7 @@ fn record_nv_acceleration_build(
     let (scratch_buffer, scratch_offset) = scene.nv_buffer_slice(&build.scratch)?;
     let mut info = vk::AccelerationStructureInfoNV::default()
         .ty(vk::AccelerationStructureTypeKHR::from_raw(
-            structure.kind as i32,
+            crate::acceleration::build_acceleration_structure_kind(build) as i32,
         ))
         .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
             build.flags,
@@ -12091,12 +12129,13 @@ pub(crate) fn build_scratch_size(
     if structure.nv.is_some() {
         return Ok(0);
     }
+    let kind = vk::AccelerationStructureTypeKHR::from_raw(
+        crate::acceleration::build_acceleration_structure_kind(build) as i32,
+    );
     let geometries = scene.build_geometry_infos(&build.geometries)?;
     let counts = build.ranges.counts();
     let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-        .ty(vk::AccelerationStructureTypeKHR::from_raw(
-            structure.kind as i32,
-        ))
+        .ty(kind)
         .flags(vk::BuildAccelerationStructureFlagsKHR::from_raw(
             build.flags,
         ))
@@ -12104,7 +12143,6 @@ pub(crate) fn build_scratch_size(
             build.mode as i32,
         ))
         .geometries(&geometries);
-    let kind = vk::AccelerationStructureTypeKHR::from_raw(structure.kind as i32);
     let sizes = acceleration_structure_sizes(context, kind, &info, &counts);
     Ok(crate::object::scratch_align(
         sizes.build_scratch_size.max(1),

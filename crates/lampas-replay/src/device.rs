@@ -138,6 +138,7 @@ pub struct Profile {
     core: Vec<u32>,
     blocks: Vec<FeatureBlock>,
     queues: Vec<DeviceQueue>,
+    reserved_external_compute_queues: Option<u32>,
 }
 
 impl DevicePlan {
@@ -247,6 +248,7 @@ impl Profile {
             core,
             blocks,
             queues: device.queue_families.clone(),
+            reserved_external_compute_queues: device.reserved_external_compute_queues,
         };
         profile
             .enabled_extensions
@@ -643,6 +645,10 @@ impl Profile {
 
     pub fn device_flags(&self) -> u32 {
         self.device_flags
+    }
+
+    pub fn reserved_external_compute_queues(&self) -> Option<u32> {
+        self.reserved_external_compute_queues
     }
 
     pub fn queues(&self) -> &[DeviceQueue] {

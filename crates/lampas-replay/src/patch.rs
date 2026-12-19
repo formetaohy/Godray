@@ -20,6 +20,7 @@ const DEVICE_ADDRESS_BYTES: u64 = 8;
 const ACCELERATION_STRUCTURE_TOP_LEVEL: u32 = 0;
 const ACCELERATION_STRUCTURE_BOTTOM_LEVEL: u32 = 1;
 const ACCELERATION_STRUCTURE_GENERIC: u32 = 2;
+const ACCELERATION_STRUCTURE_MID_LEVEL: u32 = 3;
 const SERIALIZED_HEADER_BYTES: u64 = 56;
 const SERIALIZED_BLOCK_FORMAT: u32 = 0xFFFF_FFFF;
 const SERIALIZED_BLOCK_OPACITY_MICROMAP: u32 = 0;
@@ -1401,13 +1402,17 @@ fn declare_positions(
 }
 
 fn acceleration_structure_kind(capture: &Capture, structure: ObjectId) -> Option<u32> {
-    match capture.objects.get(structure).map(|entry| &entry.object) {
-        Some(Object::AccelerationStructure(structure)) => Some(match structure.kind {
-            0 => ACCELERATION_STRUCTURE_TOP_LEVEL,
-            1 => ACCELERATION_STRUCTURE_BOTTOM_LEVEL,
-            _ => ACCELERATION_STRUCTURE_GENERIC,
-        }),
-        _ => None,
+    match crate::acceleration::effective_acceleration_structure_kind(capture, structure)? {
+        lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR => {
+            Some(ACCELERATION_STRUCTURE_TOP_LEVEL)
+        }
+        lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR => {
+            Some(ACCELERATION_STRUCTURE_BOTTOM_LEVEL)
+        }
+        lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX => {
+            Some(ACCELERATION_STRUCTURE_MID_LEVEL)
+        }
+        _ => Some(ACCELERATION_STRUCTURE_GENERIC),
     }
 }
 
@@ -1736,7 +1741,7 @@ fn serialized_positions(data: &[u8], base: u64, kind: u32) -> Result<Vec<PatchPo
     );
     let block_format = (marker >> 32) as u32 == SERIALIZED_BLOCK_FORMAT;
     let bottom = match kind {
-        ACCELERATION_STRUCTURE_TOP_LEVEL => false,
+        ACCELERATION_STRUCTURE_TOP_LEVEL | ACCELERATION_STRUCTURE_MID_LEVEL => false,
         ACCELERATION_STRUCTURE_BOTTOM_LEVEL => true,
         ACCELERATION_STRUCTURE_GENERIC => block_format,
         _ => {
@@ -3424,6 +3429,14 @@ mod tests {
         assert!(
             positions
                 .iter()
+                .all(|position| matches!(position.kind, PatchKind::Reference))
+        );
+        let mid = serialized_positions(&data, 0, ACCELERATION_STRUCTURE_MID_LEVEL).unwrap();
+        assert_eq!(mid.len(), 2);
+        assert_eq!(mid[0].offset, 56);
+        assert_eq!(mid[1].offset, 64);
+        assert!(
+            mid.iter()
                 .all(|position| matches!(position.kind, PatchKind::Reference))
         );
         let mut data = vec![0u8; 16];

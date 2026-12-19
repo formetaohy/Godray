@@ -444,6 +444,9 @@ pub struct OptionalCommands {
     pub destroy_shader_instrumentation_arm: Option<FnDestroyShaderInstrumentationArm>,
     pub cmd_begin_shader_instrumentation_arm: Option<FnCmdBeginShaderInstrumentationArm>,
     pub cmd_end_shader_instrumentation_arm: Option<FnCmdEndShaderInstrumentationArm>,
+    pub create_external_compute_queue_nv: Option<FnCreateExternalComputeQueueNv>,
+    pub destroy_external_compute_queue_nv: Option<FnDestroyExternalComputeQueueNv>,
+    pub get_external_compute_queue_data_nv: Option<FnGetExternalComputeQueueDataNv>,
 }
 
 #[repr(C)]
@@ -568,6 +571,22 @@ pub type FnRegisterCustomBorderColor = unsafe extern "system" fn(
 ) -> vk::Result;
 
 pub type FnUnregisterCustomBorderColor = unsafe extern "system" fn(vk::Device, u32);
+pub type FnCreateExternalComputeQueueNv = unsafe extern "system" fn(
+    vk::Device,
+    *const lampas_model::vulkan::external_compute::ExternalComputeQueueCreateInfoNv,
+    *const std::ffi::c_void,
+    *mut lampas_model::vulkan::external_compute::ExternalComputeQueueNv,
+) -> vk::Result;
+pub type FnDestroyExternalComputeQueueNv = unsafe extern "system" fn(
+    vk::Device,
+    lampas_model::vulkan::external_compute::ExternalComputeQueueNv,
+    *const std::ffi::c_void,
+);
+pub type FnGetExternalComputeQueueDataNv = unsafe extern "system" fn(
+    lampas_model::vulkan::external_compute::ExternalComputeQueueNv,
+    *mut lampas_model::vulkan::external_compute::ExternalComputeQueueDataParamsNv,
+    *mut std::ffi::c_void,
+);
 
 pub type FnCmdBindShadingRateImage =
     unsafe extern "system" fn(vk::CommandBuffer, vk::ImageView, vk::ImageLayout);

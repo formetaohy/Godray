@@ -460,6 +460,10 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         PhysicalDevicePipelineBinaryPropertiesKhr,
         STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR,
     };
+    use lampas_model::vulkan::external_compute::{
+        PhysicalDeviceExternalComputeQueuePropertiesNv,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV,
+    };
     use lampas_model::vulkan::instrumentation::{
         PhysicalDeviceShaderInstrumentationPropertiesArm,
         STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INSTRUMENTATION_PROPERTIES_ARM,
@@ -517,10 +521,24 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         }
     })
     .filter(|properties| properties.num_metrics != 0 || properties.per_basic_block_granularity);
+    let external_compute_queue = unsafe {
+        crate::ffi::chain_find::<PhysicalDeviceExternalComputeQueuePropertiesNv>(
+            chain,
+            STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV,
+        )
+    }
+    .map(|pointer| unsafe {
+        lampas_model::vulkan::ExternalComputeQueueProperties {
+            external_data_size: (*pointer).external_data_size,
+            max_external_queues: (*pointer).max_external_queues,
+        }
+    })
+    .filter(|properties| properties.external_data_size != 0 || properties.max_external_queues != 0);
     state::update_physical_device_shared(physical_device, |data| {
         let changed = data.push_constant_bank != push
             || data.pipeline_binary != binary
-            || data.shader_instrumentation != instrumentation;
+            || data.shader_instrumentation != instrumentation
+            || data.external_compute_queue != external_compute_queue;
         if push.is_some() {
             data.push_constant_bank = push;
         }
@@ -529,6 +547,9 @@ fn record_extension_properties(physical_device: vk::PhysicalDevice, chain: *mut 
         }
         if instrumentation.is_some() {
             data.shader_instrumentation = instrumentation;
+        }
+        if external_compute_queue.is_some() {
+            data.external_compute_queue = external_compute_queue;
         }
         changed
     });
@@ -541,6 +562,10 @@ fn probe_extension_properties(
     use lampas_model::vulkan::binary::{
         PhysicalDevicePipelineBinaryPropertiesKhr,
         STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR,
+    };
+    use lampas_model::vulkan::external_compute::{
+        PhysicalDeviceExternalComputeQueuePropertiesNv,
+        STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV,
     };
     use lampas_model::vulkan::instrumentation::{
         PhysicalDeviceShaderInstrumentationPropertiesArm,
@@ -563,6 +588,13 @@ fn probe_extension_properties(
             s_type: STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INSTRUMENTATION_PROPERTIES_ARM,
             ..Default::default()
         };
+        let mut external_compute = PhysicalDeviceExternalComputeQueuePropertiesNv {
+            s_type: STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV,
+            p_next: std::ptr::null_mut(),
+            external_data_size: 0,
+            max_external_queues: 0,
+        };
+        instrumentation.p_next = (&raw mut external_compute).cast();
         binary.p_next = (&raw mut instrumentation).cast();
         push.p_next = (&raw mut binary).cast();
         let mut properties = vk::PhysicalDeviceProperties2 {
@@ -904,6 +936,8 @@ pub unsafe extern "system" fn create_device(
     let patch = unsafe {
         crate::translate::patched_device_create(&*original_info, &extra_extensions, inject_timeline)
     };
+    let reserved_external_compute_queues =
+        crate::external_compute::device_create_info(unsafe { &*original_info });
     let create_info = match &patch {
         Some(patched) => patched.as_info(),
         None => create_info,
@@ -1002,6 +1036,7 @@ pub unsafe extern "system" fn create_device(
             physical_device: physical_device_index,
             api_version: device_api_version,
             flags: unsafe { (*original_info).flags.as_raw() },
+            reserved_external_compute_queues,
             enabled_extensions: extensions,
             enabled_features: features_chain.blocks,
             unknown_features: features_chain.unknown,

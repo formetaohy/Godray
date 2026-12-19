@@ -2597,6 +2597,18 @@ impl<'a> Walker<'a> {
                                 values.len()
                             ),
                         ),
+                        lampas_model::vulkan::HostEventKind::ExternalComputeQueueData {
+                            queue,
+                            device_index,
+                            data,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "Read external compute queue {} data for device {device_index} ({} bytes) on the host",
+                                capture.object_label(*queue),
+                                data.len()
+                            ),
+                        ),
                     };
                     let edges = host_acceleration_edges(&event.kind);
                     let index = self.push_leaf_with(kind, label, edges);

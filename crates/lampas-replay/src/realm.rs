@@ -43,6 +43,7 @@ pub struct Realm {
     pub pipeline_cache: vk::PipelineCache,
     pub host_pointer_alignment: Option<u64>,
     pub ray_tracing_base_alignment: u64,
+    pub external_compute_queue_data_size: u32,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub buffer_image_granularity: u64,
     pub timestamp_period: f32,
@@ -203,6 +204,14 @@ impl Realm {
         } else {
             1
         };
+        let external_compute_queue_data_size = if enabled_extensions
+            .iter()
+            .any(|name| name == "VK_NV_external_compute_queue")
+        {
+            query_external_compute_queue_data_size(entry, instance, physical)?
+        } else {
+            0
+        };
         let enabled_extension_names: Vec<std::ffi::CString> = enabled_extensions
             .iter()
             .map(|name| crate::context::c_string(name))
@@ -212,11 +221,27 @@ impl Realm {
             .map(|extension| extension.as_ptr())
             .collect();
         let mut chain = profile.chain();
+        let mut external_compute = profile
+            .reserved_external_compute_queues()
+            .map(|reserved| {
+                lampas_model::vulkan::external_compute::ExternalComputeQueueDeviceCreateInfoNv {
+                    s_type: lampas_model::vulkan::external_compute::STRUCTURE_TYPE_EXTERNAL_COMPUTE_QUEUE_DEVICE_CREATE_INFO_NV,
+                    p_next: std::ptr::null(),
+                    reserved_external_queues: reserved,
+                }
+            });
+        let feature_head = chain.head();
         let mut create_info = vk::DeviceCreateInfo::default()
             .flags(vk::DeviceCreateFlags::from_raw(profile.device_flags()))
             .queue_create_infos(&create_infos)
             .enabled_extension_names(&enabled_extension_pointers);
-        create_info.p_next = chain.head();
+        create_info.p_next = match external_compute.as_mut() {
+            Some(info) => {
+                info.p_next = feature_head;
+                std::ptr::from_ref(info).cast()
+            }
+            None => feature_head,
+        };
         trace("creating device");
         let device =
             unsafe { instance.create_device(physical, &create_info, None) }.map_err(|source| {
@@ -242,6 +267,7 @@ impl Realm {
             host_pointer_alignment,
             custom_border_color_limit,
             ray_tracing_base_alignment,
+            external_compute_queue_data_size,
         ) {
             Ok(mut realm) => {
                 realm.format_capabilities = format_capabilities;
@@ -268,6 +294,7 @@ impl Realm {
         host_pointer_alignment: Option<u64>,
         custom_border_color_limit: u32,
         ray_tracing_base_alignment: u64,
+        external_compute_queue_data_size: u32,
     ) -> Result<Self, Error> {
         let cleanup = |device: &ash::Device| unsafe {
             device.destroy_device(None);
@@ -393,6 +420,7 @@ impl Realm {
             pipeline_cache,
             host_pointer_alignment,
             ray_tracing_base_alignment,
+            external_compute_queue_data_size,
             memory_properties,
             buffer_image_granularity,
             timestamp_period,
@@ -936,6 +964,39 @@ fn query_ray_tracing_base_alignment(
     }
 }
 
+fn query_external_compute_queue_data_size(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<u32, Error> {
+    let pointer = unsafe {
+        entry.get_instance_proc_addr(instance.handle(), c"vkGetPhysicalDeviceProperties2".as_ptr())
+    }
+    .or_else(|| unsafe {
+        entry.get_instance_proc_addr(
+            instance.handle(),
+            c"vkGetPhysicalDeviceProperties2KHR".as_ptr(),
+        )
+    })
+    .ok_or(Error::MissingExtension(
+        "VK_KHR_get_physical_device_properties2, which replay needs to query the external compute queue data size",
+    ))?;
+    let query: vk::PFN_vkGetPhysicalDeviceProperties2 = unsafe { std::mem::transmute(pointer) };
+    let mut external =
+        lampas_model::vulkan::external_compute::PhysicalDeviceExternalComputeQueuePropertiesNv {
+            s_type: lampas_model::vulkan::external_compute::STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV,
+            p_next: std::ptr::null_mut(),
+            external_data_size: 0,
+            max_external_queues: 0,
+        };
+    let mut properties = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut external).cast(),
+        ..Default::default()
+    };
+    unsafe { query(physical, &mut properties) };
+    Ok(external.external_data_size)
+}
+
 fn query_custom_border_color_limit(
     entry: &ash::Entry,
     instance: &ash::Instance,
@@ -1179,6 +1240,9 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         destroy_shader_instrumentation_arm: None,
         cmd_begin_shader_instrumentation_arm: None,
         cmd_end_shader_instrumentation_arm: None,
+        create_external_compute_queue_nv: None,
+        destroy_external_compute_queue_nv: None,
+        get_external_compute_queue_data_nv: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1351,6 +1415,18 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
     extended!(
         cmd_end_shader_instrumentation_arm,
         c"vkCmdEndShaderInstrumentationARM"
+    );
+    extended!(
+        create_external_compute_queue_nv,
+        c"vkCreateExternalComputeQueueNV"
+    );
+    extended!(
+        destroy_external_compute_queue_nv,
+        c"vkDestroyExternalComputeQueueNV"
+    );
+    extended!(
+        get_external_compute_queue_data_nv,
+        c"vkGetExternalComputeQueueDataNV"
     );
     extended!(cmd_begin_custom_resolve_ext, c"vkCmdBeginCustomResolveEXT");
     extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");

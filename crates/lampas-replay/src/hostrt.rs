@@ -1,7 +1,7 @@
 use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
-use lampas_model::vulkan::{HostEventKind, Object};
+use lampas_model::vulkan::HostEventKind;
 
 use crate::context::Context;
 use crate::error::{Error, check};
@@ -12,12 +12,11 @@ use crate::patch::Patcher;
 const ADDRESS_ALIGNMENT: u64 = 256;
 
 fn serialized_kind(capture: &Capture, destination: ObjectId) -> u32 {
-    match capture.objects.get(destination).map(|entry| &entry.object) {
-        Some(Object::AccelerationStructure(structure)) => match structure.kind {
-            0 => 0,
-            1 => 1,
-            _ => 2,
-        },
+    match crate::acceleration::effective_acceleration_structure_kind(capture, destination) {
+        Some(0) => 0,
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(lampas_model::vulkan::acceleration::ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX) => 3,
         _ => 2,
     }
 }

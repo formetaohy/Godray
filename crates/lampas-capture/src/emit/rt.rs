@@ -1,9 +1,6 @@
 use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
-use lampas_model::vulkan::command::{
-    put_buffer_slice, put_build_ranges, put_geometry, put_object, put_optional_object,
-    put_sbt_region, tag,
-};
+use lampas_model::vulkan::command::{put_buffer_slice, put_object, put_sbt_region, tag};
 use lampas_model::vulkan::{
     AccelerationStructureBuild, BufferSlice, BuildGeometry, BuildRange, BuildRanges, IndirectBuild,
     SbtRegion,
@@ -363,27 +360,13 @@ fn acceleration_structure_build(
     AccelerationStructureBuild {
         destination,
         source,
+        ty: info.ty.as_raw() as u32,
         flags: info.flags.as_raw(),
         mode: info.mode.as_raw() as u32,
         geometries,
         ranges: BuildRanges::Direct(Vec::new()),
         scratch,
     }
-}
-
-fn write_build(writer: &mut lampas_core::binary::Writer, build: &AccelerationStructureBuild) {
-    put_object(writer, build.destination);
-    put_optional_object(writer, build.source);
-    writer.u32(build.flags);
-    writer.u32(build.mode);
-    writer
-        .count(build.geometries.len())
-        .expect("lampas geometry count fits the capture format");
-    for geometry in &build.geometries {
-        put_geometry(writer, geometry).expect("lampas geometry fits the capture format");
-    }
-    put_buffer_slice(writer, &build.scratch);
-    put_build_ranges(writer, &build.ranges).expect("lampas build ranges fit the capture format");
 }
 
 fn note_build_resources(
@@ -416,7 +399,8 @@ fn emit_build_acceleration_structures(
             .count(builds.len())
             .expect("lampas build count fits the capture format");
         for build in builds {
-            write_build(writer, build);
+            lampas_model::vulkan::command::put_build(writer, build)
+                .expect("lampas acceleration structure build fits the capture format");
         }
         for build in builds {
             if let Some((indirect, _)) = build.ranges.indirect()
@@ -1013,6 +997,7 @@ pub fn build_acceleration_structure_nv(
     let build = AccelerationStructureBuild {
         destination,
         source,
+        ty: info.ty.as_raw() as u32,
         flags: info.flags.as_raw(),
         mode: if update == vk::TRUE { 1 } else { 0 },
         geometries,

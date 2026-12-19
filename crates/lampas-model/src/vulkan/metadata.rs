@@ -1,6 +1,6 @@
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_strings, put_strings};
+use crate::codec::{get_strings, put_option_u32, put_strings};
 use crate::error::{Error, Result};
 
 pub const MAX_DRIVER_STATE_BYTES: usize = 64 << 20;
@@ -150,6 +150,7 @@ pub struct PhysicalDeviceInfo {
     pub pipeline_binary: Option<crate::vulkan::PipelineBinaryProperties>,
     pub shader_instrumentation: Option<crate::vulkan::ShaderInstrumentationProperties>,
     pub shader_instrumentation_metrics: Vec<crate::vulkan::ShaderInstrumentationMetric>,
+    pub external_compute_queue: Option<crate::vulkan::ExternalComputeQueueProperties>,
 }
 
 impl PhysicalDeviceInfo {
@@ -207,6 +208,13 @@ impl PhysicalDeviceInfo {
             &self.shader_instrumentation_metrics,
             |writer, metric| metric.encode(writer),
         )?;
+        match &self.external_compute_queue {
+            Some(properties) => {
+                writer.bool(true);
+                properties.encode(writer);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -270,6 +278,13 @@ impl PhysicalDeviceInfo {
         };
         let shader_instrumentation_metrics =
             crate::codec::get_vec(reader, crate::vulkan::ShaderInstrumentationMetric::decode)?;
+        let external_compute_queue = if reader.bool()? {
+            Some(crate::vulkan::ExternalComputeQueueProperties::decode(
+                reader,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             index,
             name,
@@ -291,6 +306,7 @@ impl PhysicalDeviceInfo {
             pipeline_binary,
             shader_instrumentation,
             shader_instrumentation_metrics,
+            external_compute_queue,
         })
     }
 }
@@ -463,6 +479,7 @@ pub struct DeviceInfo {
     pub physical_device: u32,
     pub api_version: u32,
     pub flags: u32,
+    pub reserved_external_compute_queues: Option<u32>,
     pub enabled_extensions: Vec<String>,
     pub enabled_features: Vec<FeatureBlock>,
     pub unknown_features: Vec<u32>,
@@ -474,6 +491,7 @@ impl DeviceInfo {
         writer.u32(self.physical_device);
         writer.u32(self.api_version);
         writer.u32(self.flags);
+        put_option_u32(writer, self.reserved_external_compute_queues);
         put_strings(writer, &self.enabled_extensions)?;
         writer.count(self.enabled_features.len())?;
         for feature in &self.enabled_features {
@@ -494,6 +512,7 @@ impl DeviceInfo {
         let physical_device = reader.u32()?;
         let api_version = reader.u32()?;
         let flags = reader.u32()?;
+        let reserved_external_compute_queues = crate::codec::get_option_u32(reader)?;
         let enabled_extensions = get_strings(reader)?;
         let feature_count = reader.count()?;
         let mut enabled_features = Vec::with_capacity(feature_count.min(1 << 8));
@@ -514,6 +533,7 @@ impl DeviceInfo {
             physical_device,
             api_version,
             flags,
+            reserved_external_compute_queues,
             enabled_extensions,
             enabled_features,
             unknown_features,

@@ -9,6 +9,11 @@ use crate::acceleration::{
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
 use lampas_image::PixelFormat;
+use lampas_model::vulkan::acceleration::{
+    ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR,
+    ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX, ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR,
+    ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+};
 use lampas_model::vulkan::{
     AccelerationStructureBuild, BufferSlice as VulkanSlice, BuildGeometry, BuildRanges, Command,
     MicromapBuild, MicromapGeometry, Object,
@@ -17,10 +22,6 @@ use lampas_model::vulkan::{
 use crate::adapter::Error;
 use crate::adapter::acceleration::Selection;
 
-const ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL: u32 = 0;
-const ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 1;
-const ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX: u32 = 1_000_648_000;
-const ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR: u32 = 1_000_623_000;
 const INDEX_TYPE_UINT16: u32 = 0;
 const INDEX_TYPE_UINT32: u32 = 1;
 const INDEX_TYPE_NONE: u32 = 1_000_165_000;
@@ -148,19 +149,27 @@ fn build_range(build: &AccelerationStructureBuild, index: usize) -> Result<Range
     }
 }
 
+fn kind_of_raw(raw: u32) -> Option<StructureKind> {
+    match raw {
+        ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR => Some(StructureKind::TopLevel),
+        ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX => Some(StructureKind::MidLevel),
+        ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR => Some(StructureKind::BottomLevel),
+        ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR => Some(StructureKind::OpacityMicromap),
+        _ => None,
+    }
+}
+
 fn structure_kind(capture: &Capture, build: &AccelerationStructureBuild) -> StructureKind {
+    if build.ty != ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR
+        && let Some(kind) = kind_of_raw(build.ty)
+    {
+        return kind;
+    }
     if let Some(entry) = capture.objects.get(build.destination)
         && let Object::AccelerationStructure(structure) = &entry.object
+        && let Some(kind) = kind_of_raw(structure.kind)
     {
-        match structure.kind {
-            ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL => return StructureKind::TopLevel,
-            ACCELERATION_STRUCTURE_TYPE_MID_LEVEL_AMDX => return StructureKind::MidLevel,
-            ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL => return StructureKind::BottomLevel,
-            ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR => {
-                return StructureKind::OpacityMicromap;
-            }
-            _ => {}
-        }
+        return kind;
     }
     if build
         .geometries
@@ -545,6 +554,13 @@ mod tests {
         let build = |destination: u32| mv::AccelerationStructureBuild {
             destination: ObjectId::from_raw(destination),
             source: None,
+            ty: match destination {
+                1 => 0,
+                3 => 1_000_648_000,
+                4 => 2,
+                5 => 1_000_623_000,
+                _ => 1,
+            },
             flags: 0,
             mode: 0,
             geometries: Vec::new(),
@@ -567,6 +583,23 @@ mod tests {
         assert_eq!(
             structure_kind(&capture, &build(5)),
             StructureKind::OpacityMicromap
+        );
+        let generic_mid = mv::AccelerationStructureBuild {
+            destination: ObjectId::from_raw(4),
+            source: None,
+            ty: 1_000_648_000,
+            flags: 0,
+            mode: 0,
+            geometries: Vec::new(),
+            ranges: BuildRanges::Direct(Vec::new()),
+            scratch: VulkanSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+        };
+        assert_eq!(
+            structure_kind(&capture, &generic_mid),
+            StructureKind::MidLevel
         );
     }
 
@@ -652,6 +685,7 @@ mod tests {
                     builds: vec![mv::AccelerationStructureBuild {
                         destination: ObjectId::from_raw(4),
                         source: None,
+                        ty: 1,
                         flags: 0,
                         mode: 0,
                         geometries: vec![BuildGeometry::Triangles {
@@ -799,6 +833,7 @@ mod tests {
                     builds: vec![mv::AccelerationStructureBuild {
                         destination: ObjectId::from_raw(3),
                         source: None,
+                        ty: 1_000_623_000,
                         flags: 1,
                         mode: 0,
                         geometries: vec![BuildGeometry::Micromap {
@@ -829,6 +864,7 @@ mod tests {
                     builds: vec![mv::AccelerationStructureBuild {
                         destination: ObjectId::from_raw(4),
                         source: None,
+                        ty: 1,
                         flags: 1,
                         mode: 0,
                         geometries: vec![BuildGeometry::Triangles {
@@ -993,6 +1029,7 @@ mod tests {
         let build = |destination: u32| mv::AccelerationStructureBuild {
             destination: ObjectId::from_raw(destination),
             source: None,
+            ty: if destination == 4 { 1 } else { 0 },
             flags: 0,
             mode: 0,
             geometries: Vec::new(),

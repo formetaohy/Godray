@@ -465,11 +465,13 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
             per_basic_block_granularity: true,
         }),
         shader_instrumentation_metrics: Vec::new(),
+        external_compute_queue: None,
     };
     let mut later = base.clone();
     later.push_constant_bank = None;
     later.pipeline_binary = None;
     later.shader_instrumentation = None;
+    later.external_compute_queue = None;
     later.shader_instrumentation_metrics = vec![ShaderInstrumentationMetric {
         name: "cycles".to_owned(),
         description: "shader cycles".to_owned(),
@@ -513,6 +515,7 @@ fn capture_merges_extension_properties_and_loads_shader_instrumentation_values()
     assert_eq!(device.push_constant_bank, base.push_constant_bank);
     assert_eq!(device.pipeline_binary, base.pipeline_binary);
     assert_eq!(device.shader_instrumentation, base.shader_instrumentation);
+    assert_eq!(device.external_compute_queue, base.external_compute_queue);
     assert_eq!(device.shader_instrumentation_metrics.len(), 1);
     assert_eq!(device.shader_instrumentation_metrics[0].name, "cycles");
     assert_eq!(capture.shader_instrumentation_values.len(), 1);

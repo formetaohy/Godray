@@ -669,6 +669,7 @@ fn vulkan_extension_summary_pipelines_and_instrumentation_commands_report_captur
                     name: "cycles".to_owned(),
                     description: "shader cycles".to_owned(),
                 }],
+                external_compute_queue: None,
             }),
         ),
         (

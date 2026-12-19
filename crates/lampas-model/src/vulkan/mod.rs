@@ -4,6 +4,7 @@ pub mod command;
 pub mod content;
 pub mod data_graph;
 pub mod execution_graph;
+pub mod external_compute;
 pub mod fault;
 pub mod gpa;
 pub mod host;
@@ -53,6 +54,7 @@ pub use execution_graph::{
     ExecutionGraphPipelineScratchSizeAmdx, GraphDispatchInfo,
     PipelineShaderStageNodeCreateInfoAmdx, PipelineStageNode,
 };
+pub use external_compute::{ExternalComputeQueue, ExternalComputeQueueProperties};
 pub use fault::{DeviceFaultEvent, FaultAddress, FaultReport, FaultVendorInfo};
 pub use gpa::{
     GpaClockModeInfo, GpaDeviceClockInfo, GpaPerfCounter, GpaSampleBeginInfo, GpaSession,

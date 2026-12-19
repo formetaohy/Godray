@@ -678,14 +678,21 @@ pub fn event(capture: &Capture, frame: &Frame, event_id: u32) -> Option<String> 
                 .join(",");
             let groups = ray_tracing_groups_text(&layout);
             out.push_str(&format!(
-                "pipeline {} rt stages={stages} groups={groups} layout={} recursion={} flags={:#x}\n",
+                "pipeline {} rt stages={stages} groups={groups} layout={} recursion={} flags={:#x}{}\n",
                 label(
                     capture,
                     event.pipeline.unwrap_or(lampas_core::ObjectId::NONE)
                 ),
                 label(capture, pipeline.layout),
                 pipeline.max_recursion_depth,
-                pipeline.flags
+                pipeline.flags,
+                match pipeline.flags2 {
+                    0 => String::new(),
+                    flags2 => format!(
+                        " flags2={flags2:#x} ({})",
+                        names::pipeline_create_flags2(flags2)
+                    ),
+                }
             ));
         }
         Some(Object::ExecutionGraphPipeline(pipeline)) => {
@@ -1336,11 +1343,19 @@ pub fn pipelines(capture: &Capture) -> String {
                     .join(",");
                 let groups = ray_tracing_groups_text(&layout);
                 let mut details = format!(
-                    "layout={} recursion={} flags={:#x} groups={groups}",
+                    "layout={} recursion={} flags={:#x}",
                     label(capture, pipeline.layout),
                     pipeline.max_recursion_depth,
                     pipeline.flags
                 );
+                if pipeline.flags2 != 0 {
+                    details.push_str(&format!(
+                        " flags2={:#x} ({})",
+                        pipeline.flags2,
+                        names::pipeline_create_flags2(pipeline.flags2)
+                    ));
+                }
+                details.push_str(&format!(" groups={groups}"));
                 if !pipeline.libraries.is_empty() {
                     details.push_str(&format!(
                         " libraries={}",
@@ -1631,6 +1646,15 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                             .iter()
                             .map(u64::to_string)
                             .collect::<Vec<_>>())
+                    ),
+                    lampas_model::vulkan::HostEventKind::ExternalComputeQueueData {
+                        queue,
+                        device_index,
+                        data,
+                    } => format!(
+                        "get-external-compute-queue-data {} device={device_index} bytes={}",
+                        label(capture, *queue),
+                        data.len()
                     ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));

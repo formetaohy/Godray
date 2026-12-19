@@ -108,6 +108,7 @@ pub enum Object {
     GpaSession(GpaSession),
     PipelineBinary(crate::vulkan::PipelineBinary),
     ShaderInstrumentation(ShaderInstrumentation),
+    ExternalComputeQueue(crate::vulkan::ExternalComputeQueue),
 }
 
 impl Object {
@@ -181,6 +182,7 @@ impl Object {
             Self::GpaSession(_) => ObjectKind::GpaSession,
             Self::PipelineBinary(_) => ObjectKind::PipelineBinary,
             Self::ShaderInstrumentation(_) => ObjectKind::ShaderInstrumentation,
+            Self::ExternalComputeQueue(_) => ObjectKind::ExternalComputeQueue,
         }
     }
 
@@ -366,6 +368,11 @@ impl Object {
                 writer.u8(43);
                 value.encode(writer)
             }
+            Self::ExternalComputeQueue(value) => {
+                writer.u8(44);
+                value.encode(writer);
+                Ok(())
+            }
         }
     }
 
@@ -417,6 +424,7 @@ impl Object {
             41 => Self::GpaSession(GpaSession::decode(reader)?),
             42 => Self::PipelineBinary(crate::vulkan::PipelineBinary::decode(reader)?),
             43 => Self::ShaderInstrumentation(ShaderInstrumentation::decode(reader)?),
+            44 => Self::ExternalComputeQueue(crate::vulkan::ExternalComputeQueue::decode(reader)?),
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",

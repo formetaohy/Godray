@@ -728,6 +728,47 @@ pub fn sample_count(value: u32) -> String {
     )
 }
 
+pub fn pipeline_create_flags2(value: u64) -> String {
+    const FLAGS: &[(u64, &str)] = &[
+        (0x1, "DISABLE_OPTIMIZATION"),
+        (0x2, "ALLOW_DERIVATIVES"),
+        (0x4, "DERIVATIVE"),
+        (0x8, "VIEW_INDEX_FROM_DEVICE_INDEX"),
+        (0x10, "DISPATCH_BASE"),
+        (0x20, "FAIL_ON_PIPELINE_COMPILE_REQUIRED"),
+        (0x40, "EARLY_RETURN_ON_FAILURE"),
+        (0x1_0000_0000, "EXECUTION_GRAPH_BIT_AMDX"),
+        (0x2_0000_0000, "INSTRUMENT_SHADERS_BIT_ARM"),
+        (0x4_0000_0000, "DISABLE_SHADER_VALIDATION_CACHE"),
+        (
+            0x800_0000_0000,
+            "RAY_TRACING_ALLOW_OPACITY_MICROMAPS_BIT_KHR",
+        ),
+        (
+            0x8000_0000_0000,
+            "RAY_TRACING_ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX",
+        ),
+    ];
+    if let Some((_, name)) = FLAGS.iter().find(|(mask, _)| *mask == value) {
+        return (*name).to_owned();
+    }
+    let mut remaining = value;
+    let mut parts = Vec::new();
+    for (bit, name) in FLAGS {
+        if remaining & bit == *bit {
+            parts.push(*name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        parts.push("unknown");
+    }
+    if parts.is_empty() {
+        return "none".to_owned();
+    }
+    parts.join("|")
+}
+
 pub fn depth_bias_representation(value: u32) -> Option<&'static str> {
     match value {
         1 => Some("FLOAT"),

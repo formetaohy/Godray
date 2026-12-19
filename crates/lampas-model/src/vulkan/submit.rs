@@ -680,6 +680,11 @@ pub enum HostEventKind {
         query_type: u32,
         values: Vec<u64>,
     },
+    ExternalComputeQueueData {
+        queue: ObjectId,
+        device_index: u32,
+        data: Vec<u8>,
+    },
 }
 
 impl HostEventKind {
@@ -707,6 +712,7 @@ impl HostEventKind {
     const COPY_MEMORY_TO_MICROMAP: u8 = 21;
     const WRITE_ACCELERATION_STRUCTURES_PROPERTIES: u8 = 22;
     const WRITE_MICROMAPS_PROPERTIES: u8 = 23;
+    const EXTERNAL_COMPUTE_QUEUE_DATA: u8 = 24;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -898,6 +904,28 @@ impl HostEventKind {
                     Ok(())
                 })?;
             }
+            Self::ExternalComputeQueueData {
+                queue,
+                device_index,
+                data,
+            } => {
+                if data.len()
+                    > crate::vulkan::external_compute::MAX_EXTERNAL_COMPUTE_QUEUE_DATA_BYTES
+                {
+                    return Err(crate::error::Error::OutOfRange {
+                        kind: "external compute queue data bytes",
+                        value: data.len() as u64,
+                        limit:
+                            crate::vulkan::external_compute::MAX_EXTERNAL_COMPUTE_QUEUE_DATA_BYTES
+                                as u64,
+                    });
+                }
+                writer.u8(Self::EXTERNAL_COMPUTE_QUEUE_DATA);
+                writer.u32(queue.raw());
+                writer.u32(*device_index);
+                writer.count(data.len())?;
+                writer.bytes(data);
+            }
         }
         Ok(())
     }
@@ -1026,6 +1054,25 @@ impl HostEventKind {
                 query_type: reader.u32()?,
                 values: get_vec(reader, |reader| Ok(reader.u64()?))?,
             },
+            Self::EXTERNAL_COMPUTE_QUEUE_DATA => {
+                let queue = ObjectId::from_raw(reader.u32()?);
+                let device_index = reader.u32()?;
+                let length = reader.count()?;
+                if length > crate::vulkan::external_compute::MAX_EXTERNAL_COMPUTE_QUEUE_DATA_BYTES {
+                    return Err(crate::error::Error::OutOfRange {
+                        kind: "external compute queue data bytes",
+                        value: length as u64,
+                        limit:
+                            crate::vulkan::external_compute::MAX_EXTERNAL_COMPUTE_QUEUE_DATA_BYTES
+                                as u64,
+                    });
+                }
+                Self::ExternalComputeQueueData {
+                    queue,
+                    device_index,
+                    data: reader.slice(length)?.to_vec(),
+                }
+            }
             kind => {
                 return Err(crate::error::Error::UnknownTag {
                     kind: "host event",
