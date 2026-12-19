@@ -31,6 +31,16 @@ fn accepts_shader_pdb_search_directories() {
     accepted(&["lampas", "capture", "--pdb-dir", "symbols"]);
 }
 
+#[test]
+fn accepts_view_commands_and_json_output() {
+    accepted(&["lampas", "events", "capture.lcap", "--draws", "--json"]);
+    accepted(&["lampas", "events", "capture.lcap", "--json", "--limit", "3"]);
+    accepted(&["lampas", "frames", "capture.lcap"]);
+    accepted(&["lampas", "frames", "capture.lcap", "--json"]);
+    accepted(&["lampas", "passes", "capture.lcap", "--frame", "2"]);
+    accepted(&["lampas", "passes", "capture.lcap", "--json"]);
+}
+
 fn rejected(argument: &[&str]) -> clap::Error {
     match Arguments::try_parse_from(argument.iter().copied()) {
         Err(error) => error,

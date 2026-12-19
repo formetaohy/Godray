@@ -24,6 +24,7 @@ rspirv = "0.13"
 rusty_dds = { version = "0.11.6", default-features = false, features = ["decode", "astc", "simd"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 tar = "0.4"

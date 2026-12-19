@@ -3798,6 +3798,7 @@ fn direct3d_video_encode_extension_and_cpu_resolve_round_trip() {
 fn dred_fault_record_round_trips_breadcrumbs_and_page_fault_allocations() {
     let report = md::D3dFaultReport {
         frame: Some(3),
+        event: None,
         operation: "GetDeviceRemovedReason".to_owned(),
         reason: 0x887A_0005_u32 as i32,
         device_state: 7,
@@ -3820,6 +3821,7 @@ fn dred_fault_record_round_trips_breadcrumbs_and_page_fault_allocations() {
                 allocation_type: 25,
             }],
         }),
+        debug_messages: Vec::new(),
         call_stack: lampas_core::CallStack {
             frames: vec![lampas_core::StackFrame {
                 module: "probe.exe".to_owned(),

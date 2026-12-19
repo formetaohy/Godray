@@ -39,7 +39,8 @@ pub use descriptor::{
     RtvDimension, SamplerBorderColor, SamplerDesc, SrvDesc, SrvDimension, UavDesc, UavDimension,
 };
 pub use diagnostics::{
-    D3dAutoBreadcrumb, D3dDredAllocation, D3dFaultReport, D3dPageFault, DumpFileConfig,
+    D3dAutoBreadcrumb, D3dDebugMessage, D3dDredAllocation, D3dFaultReport, D3dPageFault,
+    DumpFileConfig,
 };
 pub use meta_command::{
     MetaCommand, MetaCommandParameter, MetaCommandPayload, MetaCommandReference, MetaCommandStage,

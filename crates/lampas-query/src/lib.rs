@@ -7,6 +7,7 @@ pub mod history;
 pub mod reflection;
 pub mod statistics;
 pub mod timing;
+pub mod view;
 
 pub use adapter::{AspectChoice, Selection};
 pub use frame::{

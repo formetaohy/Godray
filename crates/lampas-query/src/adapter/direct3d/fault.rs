@@ -1,4 +1,6 @@
-use lampas_model::direct3d::{D3dAutoBreadcrumb, D3dDredAllocation, D3dFaultReport};
+use lampas_model::direct3d::{
+    D3dAutoBreadcrumb, D3dDebugMessage, D3dDredAllocation, D3dFaultReport,
+};
 
 use crate::adapter::format::quote;
 
@@ -102,11 +104,46 @@ fn allocation_line(
     ));
 }
 
+pub fn debug_message_severity(value: u32) -> &'static str {
+    match value {
+        0 => "corruption",
+        1 => "error",
+        2 => "warning",
+        3 => "info",
+        4 => "message",
+        _ => "unknown",
+    }
+}
+
+pub fn debug_message_line(out: &mut String, prefix: &str, index: usize, message: &D3dDebugMessage) {
+    out.push_str(&format!(
+        "{prefix} index={index} frame={} event={} severity={} category={} id={} message={}\n",
+        message
+            .frame
+            .map_or_else(|| "-".to_owned(), |frame| frame.to_string()),
+        message
+            .event
+            .map_or_else(|| "-".to_owned(), |event| event.to_string()),
+        debug_message_severity(message.severity),
+        message.category,
+        message.id,
+        quote(&message.description)
+    ));
+}
+
+pub fn debug_messages_text(messages: &[D3dDebugMessage]) -> String {
+    let mut out = format!("debugMessages {}\n", messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        debug_message_line(&mut out, "debug-message", index, message);
+    }
+    out
+}
+
 pub fn fault_report_text(reports: &[D3dFaultReport]) -> String {
     let mut out = format!("faults {}\n", reports.len());
     for (fault, report) in reports.iter().enumerate() {
         out.push_str(&format!(
-            "fault index={fault} frame={} operation={} reason=0x{:08x} description={} deviceState={} breadcrumbs={} pageFault={}\n",
+            "fault index={fault} frame={} operation={} reason=0x{:08x} description={} deviceState={} breadcrumbs={} pageFault={}",
             report
                 .frame
                 .map_or_else(|| "-".to_owned(), |frame| frame.to_string()),
@@ -117,6 +154,10 @@ pub fn fault_report_text(reports: &[D3dFaultReport]) -> String {
             report.breadcrumbs.len(),
             report.page_fault.is_some()
         ));
+        if let Some(event) = report.event {
+            out.push_str(&format!(" event={event}"));
+        }
+        out.push('\n');
         for (index, breadcrumb) in report.breadcrumbs.iter().enumerate() {
             breadcrumb_line(&mut out, fault, index, breadcrumb);
         }
@@ -142,6 +183,14 @@ pub fn fault_report_text(reports: &[D3dFaultReport]) -> String {
                 allocation_line(&mut out, fault, "recentFreed", index, allocation);
             }
         }
+        for (index, message) in report.debug_messages.iter().enumerate() {
+            debug_message_line(
+                &mut out,
+                &format!("fault-debug fault={fault}"),
+                index,
+                message,
+            );
+        }
     }
     out
 }
@@ -155,6 +204,7 @@ mod tests {
     fn fault_report_text_lists_dred_breadcrumbs_and_page_fault_allocations() {
         let reports = vec![D3dFaultReport {
             frame: Some(2),
+            event: None,
             operation: "GetDeviceRemovedReason".to_owned(),
             reason: 0x887A_0005_u32 as i32,
             device_state: 7,
@@ -177,6 +227,7 @@ mod tests {
                     allocation_type: 25,
                 }],
             }),
+            debug_messages: Vec::new(),
             call_stack: lampas_core::CallStack {
                 frames: vec![lampas_core::StackFrame {
                     module: "probe.exe".to_owned(),

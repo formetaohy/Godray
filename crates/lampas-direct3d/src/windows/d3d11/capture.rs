@@ -10,7 +10,9 @@ use lampas_model::ContentStage;
 use lampas_model::direct3d::{Box3D, Rect, Viewport};
 use lampas_model::direct3d11 as md;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_FEATURE_LEVEL, D3D_PRIMITIVE_TOPOLOGY,
 };
@@ -22,6 +24,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1_Vtbl, IDXGISwapChain3, IDXGISwapChain3_Vtbl,
 };
 
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects,
+};
 use windows::core::{BOOL, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 
 use super::content;
@@ -306,6 +311,13 @@ struct PendingWrite {
     capture_id: Option<u64>,
 }
 
+struct RemovedWatcher {
+    stop: usize,
+    watcher: usize,
+    forward: usize,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
 struct State {
     settings: Settings,
     device_inner: usize,
@@ -331,6 +343,8 @@ struct State {
     pool_kinds: BTreeMap<u32, u8>,
     stacks: BTreeMap<CallStack, u32>,
     fault_keys: BTreeSet<(String, i32)>,
+    removed_watchers: BTreeMap<u32, RemovedWatcher>,
+    info_queue_next: u64,
 }
 
 impl State {
@@ -450,6 +464,8 @@ pub(crate) fn attach() -> Result<(), String> {
         pool_kinds: BTreeMap::new(),
         stacks: BTreeMap::new(),
         fault_keys: BTreeSet::new(),
+        removed_watchers: BTreeMap::new(),
+        info_queue_next: 0,
     };
     STATE
         .set(Mutex::new(initial))
@@ -677,6 +693,14 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     if guard.finished {
         return None;
     }
+    if let Some(active) = guard.active.as_ref() {
+        let frame = Some(active.frame);
+        let event = (!active.commands.is_empty()).then_some(active.commands.len() as u32);
+        let messages = collect_debug_messages(guard, frame, event);
+        for message in messages {
+            guard.records.push(md::Record::DebugMessage(message));
+        }
+    }
     if let Some(mut active) = guard.active.take() {
         let frame = active.frame;
         if !active.commands.is_empty() {
@@ -727,25 +751,83 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     })
 }
 
+fn collect_debug_messages(
+    guard: &mut State,
+    frame: Option<u32>,
+    event: Option<u32>,
+) -> Vec<lampas_model::direct3d::D3dDebugMessage> {
+    let inner = guard.device_inner as *mut c_void;
+    if inner.is_null() {
+        return Vec::new();
+    }
+    let Some(raw) = (unsafe { raw_query_interface_object(inner, &ID3D11InfoQueue::IID) }) else {
+        return Vec::new();
+    };
+    let queue = unsafe { ID3D11InfoQueue::from_raw(raw) };
+    let count = unsafe { queue.GetNumStoredMessages() };
+    if count < guard.info_queue_next {
+        guard.info_queue_next = 0;
+    }
+    let mut messages = Vec::new();
+    for index in guard.info_queue_next..count {
+        let mut length = 0usize;
+        let _ = unsafe { queue.GetMessage(index, None, &mut length) };
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u64; length.div_ceil(8)];
+        let message_pointer = buffer.as_mut_ptr().cast::<D3D11_MESSAGE>();
+        if unsafe { queue.GetMessage(index, Some(message_pointer), &mut length) }.is_err() {
+            continue;
+        }
+        let message = unsafe { &*message_pointer };
+        let description = if message.pDescription.is_null() || message.DescriptionByteLength == 0 {
+            String::new()
+        } else {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength)
+            };
+            String::from_utf8_lossy(bytes)
+                .trim_end_matches('\0')
+                .to_owned()
+        };
+        messages.push(lampas_model::direct3d::D3dDebugMessage {
+            frame,
+            event,
+            severity: message.Severity.0 as u32,
+            category: message.Category.0 as u32,
+            id: message.ID.0 as u32,
+            description,
+        });
+    }
+    guard.info_queue_next = count;
+    drop(queue);
+    messages
+}
+
 fn record_removed_fault(operation: &str, reason: i32) {
     let stack = lampas_core::capture(0);
-    let frame = {
-        let guard = state();
-        guard
-            .active
-            .as_ref()
-            .map(|active| active.frame)
-            .or((guard.frames != 0).then_some(guard.frames))
-    };
+    let mut guard = state();
+    let frame = guard
+        .active
+        .as_ref()
+        .map(|active| active.frame)
+        .or((guard.frames != 0).then_some(guard.frames));
+    let event = guard
+        .active
+        .as_ref()
+        .and_then(|active| (!active.commands.is_empty()).then_some(active.commands.len() as u32));
+    let debug_messages = collect_debug_messages(&mut guard, frame, event);
     let report = lampas_model::direct3d::D3dFaultReport {
         frame,
+        event,
         operation: operation.to_owned(),
         reason,
+        debug_messages,
         call_stack: stack,
         ..Default::default()
     };
     let key = (report.operation.clone(), report.reason);
-    let mut guard = state();
     if !guard.fault_keys.insert(key) {
         return;
     }
@@ -762,6 +844,160 @@ fn record_removed_fault(operation: &str, reason: i32) {
     let pending = finish_for_fault(&mut guard);
     drop(guard);
     publish_capture(pending);
+}
+
+fn stop_removed_watchers() {
+    let watchers: Vec<RemovedWatcher> = {
+        let mut guard = state();
+        std::mem::take(&mut guard.removed_watchers)
+            .into_values()
+            .collect()
+    };
+    for watcher in watchers {
+        let stop = HANDLE(watcher.stop as *mut c_void);
+        unsafe {
+            let _ = SetEvent(stop);
+        }
+        if let Some(join) = watcher.join {
+            let _ = join.join();
+        }
+        unsafe {
+            let _ = CloseHandle(HANDLE(watcher.watcher as *mut c_void));
+            let _ = CloseHandle(HANDLE(watcher.forward as *mut c_void));
+            let _ = CloseHandle(stop);
+        }
+    }
+}
+
+fn removed_watcher_thread(
+    inner_device: usize,
+    watcher_raw: usize,
+    stop_raw: usize,
+    forward_raw: usize,
+) {
+    let watcher = HANDLE(watcher_raw as *mut c_void);
+    let stop = HANDLE(stop_raw as *mut c_void);
+    let wait = unsafe { WaitForMultipleObjects(&[stop, watcher], false, u32::MAX) };
+    if wait.0 != WAIT_OBJECT_0.0 + 1 {
+        return;
+    }
+    let vtable = unsafe { device_vtable(inner_device as *mut c_void) };
+    let removed = unsafe { (vtable.GetDeviceRemovedReason)(inner_device as *mut c_void) };
+    let reason = if removed.0 < 0 {
+        removed.0
+    } else {
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0
+    };
+    unsafe {
+        let _ = SetEvent(HANDLE(forward_raw as *mut c_void));
+    }
+    record_removed_fault("DeviceRemovedEvent", reason);
+}
+
+unsafe extern "system" fn device_register_device_removed_event(
+    this: *mut c_void,
+    event: HANDLE,
+    cookie: *mut u32,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device4_Vtbl) };
+    let Ok(watcher) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return unsafe { (vtable.RegisterDeviceRemovedEvent)(wrapper.inner, event, cookie) };
+    };
+    let mut local_cookie = 0u32;
+    let result =
+        unsafe { (vtable.RegisterDeviceRemovedEvent)(wrapper.inner, watcher, &mut local_cookie) };
+    if result.0 < 0 {
+        unsafe {
+            let _ = CloseHandle(watcher);
+        }
+        return result;
+    }
+    let mut forward = HANDLE(std::ptr::null_mut());
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            event,
+            GetCurrentProcess(),
+            &mut forward,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    let stop = if duplicated.is_ok() && !forward.0.is_null() {
+        unsafe { CreateEventW(None, true, false, None) }.ok()
+    } else {
+        None
+    };
+    let stop = match stop {
+        Some(stop) => stop,
+        None => {
+            if !forward.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(forward);
+                }
+            }
+            unsafe {
+                (vtable.UnregisterDeviceRemoved)(wrapper.inner, local_cookie);
+                let _ = CloseHandle(watcher);
+            }
+            return unsafe { (vtable.RegisterDeviceRemovedEvent)(wrapper.inner, event, cookie) };
+        }
+    };
+    let inner_device = wrapper.inner as usize;
+    let watcher_raw = watcher.0 as usize;
+    let stop_raw = stop.0 as usize;
+    let forward_raw = forward.0 as usize;
+    let join = std::thread::Builder::new()
+        .name("lampas-d3d11-removed".to_owned())
+        .spawn(move || removed_watcher_thread(inner_device, watcher_raw, stop_raw, forward_raw));
+    let Ok(join) = join else {
+        unsafe {
+            (vtable.UnregisterDeviceRemoved)(wrapper.inner, local_cookie);
+            let _ = CloseHandle(stop);
+            let _ = CloseHandle(forward);
+            let _ = CloseHandle(watcher);
+        }
+        return unsafe { (vtable.RegisterDeviceRemovedEvent)(wrapper.inner, event, cookie) };
+    };
+    if !cookie.is_null() {
+        unsafe {
+            *cookie = local_cookie;
+        }
+    }
+    let mut guard = state();
+    guard.removed_watchers.insert(
+        local_cookie,
+        RemovedWatcher {
+            stop: stop_raw,
+            watcher: watcher_raw,
+            forward: forward_raw,
+            join: Some(join),
+        },
+    );
+    result
+}
+
+unsafe extern "system" fn device_unregister_device_removed(this: *mut c_void, cookie: u32) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device4_Vtbl) };
+    unsafe { (vtable.UnregisterDeviceRemoved)(wrapper.inner, cookie) };
+    let watcher = state().removed_watchers.remove(&cookie);
+    if let Some(watcher) = watcher {
+        let stop = HANDLE(watcher.stop as *mut c_void);
+        unsafe {
+            let _ = SetEvent(stop);
+        }
+        if let Some(join) = watcher.join {
+            let _ = join.join();
+        }
+        unsafe {
+            let _ = CloseHandle(HANDLE(watcher.watcher as *mut c_void));
+            let _ = CloseHandle(HANDLE(watcher.forward as *mut c_void));
+            let _ = CloseHandle(stop);
+        }
+    }
 }
 
 unsafe extern "system" fn device_get_resource_tiling(
@@ -800,7 +1036,11 @@ unsafe extern "system" fn device_get_device_removed_reason(this: *mut c_void) ->
     result
 }
 
-pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Option<md::Record> {
+fn present_failure_record(
+    guard: &mut State,
+    result: HRESULT,
+    frame: Option<u32>,
+) -> Option<md::Record> {
     let device_removed = [
         windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0,
         windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG.0,
@@ -810,19 +1050,18 @@ pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Opt
     if !device_removed.contains(&result.0) {
         return None;
     }
-    let (inner, frame) = {
-        let guard = state();
-        (
-            guard.device_inner as *mut c_void,
-            frame.or_else(|| {
-                guard
-                    .active
-                    .as_ref()
-                    .map(|active| active.frame)
-                    .or((guard.frames != 0).then_some(guard.frames))
-            }),
-        )
-    };
+    let inner = guard.device_inner as *mut c_void;
+    let frame = frame.or_else(|| {
+        guard
+            .active
+            .as_ref()
+            .map(|active| active.frame)
+            .or((guard.frames != 0).then_some(guard.frames))
+    });
+    let event = guard
+        .active
+        .as_ref()
+        .and_then(|active| (!active.commands.is_empty()).then_some(active.commands.len() as u32));
     if inner.is_null() {
         return None;
     }
@@ -834,24 +1073,27 @@ pub(super) fn present_failure_record(result: HRESULT, frame: Option<u32>) -> Opt
             reason = removed.0;
         }
     }
+    let debug_messages = collect_debug_messages(guard, frame, event);
     Some(md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
         frame,
+        event,
         operation: "Present".to_owned(),
         reason,
+        debug_messages,
         call_stack: lampas_core::capture(0),
         ..Default::default()
     }))
 }
 
 pub(super) fn record_present_failure(result: HRESULT) {
-    let Some(record) = present_failure_record(result, None) else {
+    let mut guard = state();
+    let Some(record) = present_failure_record(&mut guard, result, None) else {
         return;
     };
     let md::Record::Fault(report) = &record else {
         return;
     };
     let key = (report.operation.clone(), report.reason);
-    let mut guard = state();
     if !guard.fault_keys.insert(key) {
         return;
     }
@@ -1341,6 +1583,9 @@ unsafe extern "system" fn wrapper_release(this: *mut c_void) -> u32 {
         return previous - 1;
     }
     let inner = wrapper.inner;
+    if wrapper.kind == Kind::Device {
+        stop_removed_watchers();
+    }
     wrapper_registry().remove(&(this as usize));
     let original = unsafe { *(inner as *const *const usize) };
     let release: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -1859,8 +2104,6 @@ fn device_table() -> Vec<usize> {
         std::mem::offset_of!(ID3D11Device_Vtbl, GetCreationFlags) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, GetExceptionMode) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, SetExceptionMode) / 8,
-        std::mem::offset_of!(ID3D11Device4_Vtbl, RegisterDeviceRemovedEvent) / 8,
-        std::mem::offset_of!(ID3D11Device4_Vtbl, UnregisterDeviceRemoved) / 8,
     ] {
         table[slot] = forwarder(slot);
     }
@@ -1868,6 +2111,10 @@ fn device_table() -> Vec<usize> {
         device_get_resource_tiling as *const () as usize;
     table[std::mem::offset_of!(ID3D11Device_Vtbl, GetDeviceRemovedReason) / 8] =
         device_get_device_removed_reason as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device4_Vtbl, RegisterDeviceRemovedEvent) / 8] =
+        device_register_device_removed_event as *const () as usize;
+    table[std::mem::offset_of!(ID3D11Device4_Vtbl, UnregisterDeviceRemoved) / 8] =
+        device_unregister_device_removed as *const () as usize;
     set_common(&mut table);
     table
 }
@@ -5812,6 +6059,11 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
         return Ok(None);
     };
     let frame = active.frame;
+    let debug_messages = collect_debug_messages(
+        guard,
+        Some(frame),
+        (!active.commands.is_empty()).then_some(active.commands.len() as u32),
+    );
     let device =
         ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
     let context = ManuallyDrop::new(unsafe {
@@ -5886,6 +6138,9 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     }
     guard.records.push(md::Record::Present { frame, present });
     guard.records.push(md::Record::FrameEnd(frame));
+    for message in debug_messages {
+        guard.records.push(md::Record::DebugMessage(message));
+    }
     for (id, data) in active.start {
         guard.records.push(md::Record::Content {
             frame,
@@ -6393,7 +6648,9 @@ unsafe fn perform_present(
     let result = original();
     if result.0 < 0 {
         if let Some(pending) = pending.as_mut() {
-            if let Some(record) = present_failure_record(result, captured_frame) {
+            let mut guard = state();
+            if let Some(record) = present_failure_record(&mut guard, result, captured_frame) {
+                drop(guard);
                 pending.records.push(record);
             }
         } else {

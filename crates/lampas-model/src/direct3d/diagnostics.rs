@@ -7,11 +7,13 @@ use crate::error::Result;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct D3dFaultReport {
     pub frame: Option<u32>,
+    pub event: Option<u32>,
     pub operation: String,
     pub reason: i32,
     pub device_state: u32,
     pub breadcrumbs: Vec<D3dAutoBreadcrumb>,
     pub page_fault: Option<D3dPageFault>,
+    pub debug_messages: Vec<D3dDebugMessage>,
     pub call_stack: CallStack,
 }
 
@@ -21,6 +23,13 @@ impl D3dFaultReport {
             Some(frame) => {
                 writer.bool(true);
                 writer.u32(frame);
+            }
+            None => writer.bool(false),
+        }
+        match self.event {
+            Some(event) => {
+                writer.bool(true);
+                writer.u32(event);
             }
             None => writer.bool(false),
         }
@@ -37,12 +46,20 @@ impl D3dFaultReport {
             }
             None => writer.bool(false),
         }
+        put_vec(writer, &self.debug_messages, |writer, message| {
+            message.encode(writer)
+        })?;
         self.call_stack.encode(writer)?;
         Ok(())
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
         let frame = if reader.bool()? {
+            Some(reader.u32()?)
+        } else {
+            None
+        };
+        let event = if reader.bool()? {
             Some(reader.u32()?)
         } else {
             None
@@ -56,15 +73,71 @@ impl D3dFaultReport {
         } else {
             None
         };
+        let debug_messages = get_vec(reader, D3dDebugMessage::decode)?;
         let call_stack = CallStack::decode(reader)?;
         Ok(Self {
             frame,
+            event,
             operation,
             reason,
             device_state,
             breadcrumbs,
             page_fault,
+            debug_messages,
             call_stack,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct D3dDebugMessage {
+    pub frame: Option<u32>,
+    pub event: Option<u32>,
+    pub severity: u32,
+    pub category: u32,
+    pub id: u32,
+    pub description: String,
+}
+
+impl D3dDebugMessage {
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        match self.frame {
+            Some(frame) => {
+                writer.bool(true);
+                writer.u32(frame);
+            }
+            None => writer.bool(false),
+        }
+        match self.event {
+            Some(event) => {
+                writer.bool(true);
+                writer.u32(event);
+            }
+            None => writer.bool(false),
+        }
+        writer.u32(self.severity);
+        writer.u32(self.category);
+        writer.u32(self.id);
+        writer.string(&self.description)?;
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            frame: if reader.bool()? {
+                Some(reader.u32()?)
+            } else {
+                None
+            },
+            event: if reader.bool()? {
+                Some(reader.u32()?)
+            } else {
+                None
+            },
+            severity: reader.u32()?,
+            category: reader.u32()?,
+            id: reader.u32()?,
+            description: reader.string()?,
         })
     }
 }

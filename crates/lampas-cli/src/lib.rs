@@ -30,6 +30,7 @@ pub mod session;
 pub mod shader;
 pub mod stack;
 mod target;
+mod views;
 mod vulkan;
 
 #[derive(Debug, Error)]
@@ -62,6 +63,10 @@ pub enum Error {
     Image(#[from] lampas_image::Error),
     #[error("{0}")]
     Capture(#[from] lampas_format::Error),
+    #[error("json encoding failure: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{command} does not support --json output")]
+    JsonUnsupported { command: &'static str },
     #[error("no program to launch; use -- <program> [args...]")]
     MissingProgram,
     #[error("{0}")]
@@ -590,6 +595,22 @@ enum Command {
         calls: bool,
         #[arg(long, help = "Stop after this many entries")]
         limit: Option<usize>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "List captured frames and their event summaries")]
+    Frames {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "List render passes in a frame")]
+    Passes {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Show the full state of one frame event")]
     Draw {
@@ -1286,6 +1307,7 @@ impl Command {
         match self {
             Self::Summary { frame, .. }
             | Self::Events { frame, .. }
+            | Self::Passes { frame, .. }
             | Self::Draw { frame, .. }
             | Self::Stack { frame, .. }
             | Self::Resources { frame, .. }
@@ -1465,6 +1487,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
     }
     let frame = command.frame();
     if let Some(output) = replay_target::dispatch(&command, frame)? {
+        return Ok(output);
+    }
+    if let Some(output) = views::dispatch(&command, frame, session)? {
         return Ok(output);
     }
     if let Some(output) = direct3d::dispatch(&command, frame, session)? {
@@ -1917,7 +1942,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Instrumentation { .. }
         | Command::Constants { .. }
         | Command::Submissions { .. }
-        | Command::Timing { .. } => {
+        | Command::Timing { .. }
+        | Command::Frames { .. }
+        | Command::Passes { .. } => {
             unreachable!("query commands dispatch through their API adapter")
         }
         Command::Trace {

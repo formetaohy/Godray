@@ -104,12 +104,19 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             .into_iter()
             .map(|(resource, access)| ResourceAccess { resource, access })
             .collect();
+        let pipeline = match command {
+            md::Command::SetPipelineState { pipeline } => *pipeline,
+            md::Command::SetStateObject { state_object } => *state_object,
+            md::Command::ClearState { pipeline } => *pipeline,
+            _ => state.pipeline.or(state.state_object),
+        };
         let mut event = Event::new(
             index as u32 + 1,
             event_kind(command),
             crate::adapter::direct3d::command_description(command),
         )
-        .with_accesses(accesses);
+        .with_accesses(accesses)
+        .with_pipeline(pipeline);
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
         }

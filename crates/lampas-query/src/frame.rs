@@ -188,6 +188,10 @@ pub struct Event {
     pub label: String,
     pub accesses: Vec<ResourceAccess>,
     pub draw: Option<DrawParameters>,
+    pub pipeline: Option<ObjectId>,
+    pub depth: Option<u32>,
+    pub queue: Option<u32>,
+    pub submission: Option<u64>,
 }
 
 impl Event {
@@ -198,6 +202,10 @@ impl Event {
             label,
             accesses: Vec::new(),
             draw: None,
+            pipeline: None,
+            depth: None,
+            queue: None,
+            submission: None,
         }
     }
 
@@ -208,6 +216,18 @@ impl Event {
 
     pub fn with_draw(mut self, draw: DrawParameters) -> Self {
         self.draw = Some(draw);
+        self
+    }
+
+    pub fn with_pipeline(mut self, pipeline: Option<ObjectId>) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
+    pub fn with_execution(mut self, depth: u32, queue: u32, submission: u64) -> Self {
+        self.depth = Some(depth);
+        self.queue = Some(queue);
+        self.submission = Some(submission);
         self
     }
 }

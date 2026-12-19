@@ -374,6 +374,7 @@ pub enum Record {
         first: u32,
         stacks: Vec<u32>,
     },
+    DebugMessage(crate::direct3d::D3dDebugMessage),
     Fault(crate::direct3d::D3dFaultReport),
     DebugFile(crate::direct3d::DebugFile),
 }
@@ -412,6 +413,7 @@ impl Record {
             Self::CallStack { .. } => ids::CALL_STACK,
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
+            Self::DebugMessage(_) => ids::D3D11_DEBUG_MESSAGE,
             Self::Fault(_) => ids::D3D11_FAULT,
             Self::DebugFile(_) => ids::SHADER_DEBUG_FILE,
         }
@@ -552,6 +554,7 @@ impl Record {
                     writer.u32(*stack);
                 }
             }
+            Self::DebugMessage(message) => message.encode(&mut writer)?,
             Self::Fault(report) => report.encode(&mut writer)?,
             Self::DebugFile(file) => file.encode(&mut writer)?,
         }
@@ -708,6 +711,8 @@ impl Record {
                 first,
                 stacks,
             }
+        } else if id == ids::D3D11_DEBUG_MESSAGE {
+            Self::DebugMessage(crate::direct3d::D3dDebugMessage::decode(&mut reader)?)
         } else if id == ids::D3D11_FAULT {
             Self::Fault(crate::direct3d::D3dFaultReport::decode(&mut reader)?)
         } else if id == ids::SHADER_DEBUG_FILE {

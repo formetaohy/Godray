@@ -227,6 +227,7 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
     ];
     records.push(md::Record::Fault(md::D3dFaultReport {
         frame: Some(1),
+        event: None,
         operation: "GetDeviceRemovedReason".to_owned(),
         reason: 0x887A_0005_u32 as i32,
         device_state: 7,
@@ -246,6 +247,7 @@ fn write_direct3d_capture_filled(path: &Path, blocker: Option<&str>, fill: u8) {
             }],
             recent_freed_allocations: Vec::new(),
         }),
+        debug_messages: Vec::new(),
         call_stack: lampas_core::CallStack {
             frames: vec![lampas_core::StackFrame {
                 module: "probe.exe".to_owned(),

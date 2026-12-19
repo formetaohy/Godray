@@ -1128,6 +1128,8 @@ pub(crate) fn dispatch(
         | Command::Layer { .. }
         | Command::Session { .. }
         | Command::Init { .. }
+        | Command::Frames { .. }
+        | Command::Passes { .. }
         | Command::Update => Ok(None),
     }
 }

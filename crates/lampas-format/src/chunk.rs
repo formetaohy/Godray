@@ -174,6 +174,7 @@ pub mod ids {
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
     pub const D3D11_VIDEO: ChunkId = chunk_id(b"D1VD");
     pub const D3D11_FAULT: ChunkId = chunk_id(b"D1FT");
+    pub const D3D11_DEBUG_MESSAGE: ChunkId = chunk_id(b"D1DM");
     pub const METAL_CAPTURE_INFO: ChunkId = chunk_id(b"MTCI");
     pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
     pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
@@ -212,7 +213,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 169] = [
+    pub const KNOWN: [ChunkId; 170] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -345,6 +346,7 @@ pub mod ids {
         D3D11_SWAPCHAIN_RESIZE,
         D3D11_VIDEO,
         D3D11_FAULT,
+        D3D11_DEBUG_MESSAGE,
         METAL_CAPTURE_INFO,
         METAL_DEVICE,
         METAL_RESOURCE,

@@ -1,0 +1,241 @@
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_cli::session::{END_SENTINEL, run_session};
+use lampas_core::ObjectId;
+use lampas_direct3d::d3d11;
+use lampas_model::direct3d11 as md;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-cli-views-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn quoted(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+struct Reply {
+    text: String,
+    code: i32,
+}
+
+fn run_command(line: String) -> Reply {
+    let mut input = line;
+    input.push('\n');
+    let mut output = Vec::new();
+    run_session(Cursor::new(input.into_bytes()), &mut output, false).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let prefix = format!("{END_SENTINEL} ");
+    let start = text.find(&prefix).expect("missing sentinel");
+    let end = text[start + prefix.len()..]
+        .find('\n')
+        .map(|offset| start + prefix.len() + offset)
+        .unwrap_or(text.len());
+    let code = text[start + prefix.len()..end].trim().parse().unwrap();
+    Reply {
+        text: text[..start].to_owned(),
+        code,
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn write_capture(path: &Path) {
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 64,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::View {
+            id: id(10),
+            view: md::View {
+                resource: id(1),
+                kind: md::ViewKind::RenderTarget,
+                desc: md::ViewDesc::default(),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetRenderTargets {
+                    render_targets: vec![Some(id(10))],
+                    depth_stencil: None,
+                },
+                md::Command::DrawInstanced {
+                    vertex_count_per_instance: 3,
+                    instance_count: 2,
+                    start_vertex: 0,
+                    start_instance: 0,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+        md::Record::DebugMessage(lampas_model::direct3d::D3dDebugMessage {
+            frame: Some(1),
+            event: Some(2),
+            severity: 2,
+            category: 7,
+            id: 42,
+            description: "debug probe warning".to_owned(),
+        }),
+        md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
+            frame: Some(1),
+            event: Some(2),
+            operation: "DeviceRemovedEvent".to_owned(),
+            reason: 0x887A_0005_u32 as i32,
+            device_state: 0,
+            breadcrumbs: Vec::new(),
+            page_fault: None,
+            debug_messages: vec![lampas_model::direct3d::D3dDebugMessage {
+                frame: Some(1),
+                event: Some(2),
+                severity: 2,
+                category: 7,
+                id: 43,
+                description: "fault probe warning".to_owned(),
+            }],
+            call_stack: lampas_core::CallStack::default(),
+        }),
+    ];
+    d3d11::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
+    let directory = TempDir::new("views");
+    let capture = directory.path().join("capture.lcap");
+    write_capture(&capture);
+    let path = quoted(&capture);
+
+    let events = run_command(format!("events {path} --draws --json"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    let parsed: serde_json::Value = serde_json::from_str(&events.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["total"], 1);
+    assert_eq!(parsed["events"][0]["id"], 2);
+    assert_eq!(parsed["events"][0]["kind"], "draw");
+    assert_eq!(parsed["events"][0]["draw"]["vertex_count"], 3);
+    assert_eq!(parsed["events"][0]["draw"]["instance_count"], 2);
+
+    let frames = run_command(format!("frames {path}"));
+    assert_eq!(frames.code, 0, "{}", frames.text);
+    assert!(
+        frames
+            .text
+            .contains("frame events passes draws dispatches submissions presents presented"),
+        "{}",
+        frames.text
+    );
+    assert!(frames.text.contains("1 2 1 1 0 1 0 -"), "{}", frames.text);
+    let frames_json = run_command(format!("frames {path} --json"));
+    let parsed: serde_json::Value = serde_json::from_str(&frames_json.text).unwrap();
+    assert_eq!(parsed["frames"][0]["frame"], 1);
+    assert_eq!(parsed["frames"][0]["events"], 2);
+    assert_eq!(parsed["frames"][0]["passes"], 1);
+    assert_eq!(parsed["frames"][0]["draws"], 1);
+
+    let passes = run_command(format!("passes {path} --json"));
+    assert_eq!(passes.code, 0, "{}", passes.text);
+    let parsed: serde_json::Value = serde_json::from_str(&passes.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["passes"][0]["event"], 2);
+    assert_eq!(parsed["passes"][0]["kind"], "derived");
+    assert_eq!(parsed["passes"][0]["attachments"][0]["resource"], 1);
+    assert_eq!(parsed["passes"][0]["attachments"][0]["role"], "color");
+    let passes_text = run_command(format!("passes {path}"));
+    assert_eq!(passes_text.code, 0, "{}", passes_text.text);
+    assert!(
+        passes_text
+            .text
+            .contains("pass index=0 event=2 kind=derived attachments=1"),
+        "{}",
+        passes_text.text
+    );
+    assert!(
+        passes_text
+            .text
+            .contains("attachment pass=0 index=0 resource=1 role=color"),
+        "{}",
+        passes_text.text
+    );
+}
+
+#[test]
+fn direct3d11_fault_output_includes_debug_messages_and_context() {
+    let directory = TempDir::new("fault");
+    let capture = directory.path().join("capture.lcap");
+    write_capture(&capture);
+    let reply = run_command(format!("fault {}", quoted(&capture)));
+    assert_eq!(reply.code, 0, "{}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("fault index=0 frame=1 operation=DeviceRemovedEvent reason=0x887a0005 description=dxgi-error-device-removed deviceState=unknown breadcrumbs=0 pageFault=false event=2"),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("fault-debug fault=0 index=0 frame=1 event=2 severity=warning category=7 id=43 message=\"fault probe warning\""),
+        "{}",
+        reply.text
+    );
+    assert!(reply.text.contains("debugMessages 1"), "{}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("debug-message index=0 frame=1 event=2 severity=warning category=7 id=42 message=\"debug probe warning\""),
+        "{}",
+        reply.text
+    );
+    assert!(
+        reply
+            .text
+            .contains("fault-context fault=0 frame=1 event=2 command=\"draw-instanced vertices 3 instances 2 first 0 first-instance 0\" renderTargets=1 depth=-"),
+        "{}",
+        reply.text
+    );
+}

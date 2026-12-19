@@ -15,6 +15,7 @@ lampas-metal = { workspace = true }
 lampas-model = { workspace = true }
 lampas-replay = { workspace = true }
 lampas-shader = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

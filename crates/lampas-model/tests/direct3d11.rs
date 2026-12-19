@@ -1364,11 +1364,20 @@ fn direct3d11_records_round_trip_every_variant() {
 fn direct3d11_fault_record_round_trips_removed_reason() {
     let report = lampas_model::direct3d::D3dFaultReport {
         frame: Some(2),
+        event: Some(5),
         operation: "Present".to_owned(),
         reason: 0x887A_0006_u32 as i32,
         device_state: 3,
         breadcrumbs: Vec::new(),
         page_fault: None,
+        debug_messages: vec![lampas_model::direct3d::D3dDebugMessage {
+            frame: Some(2),
+            event: Some(5),
+            severity: 2,
+            category: 7,
+            id: 42,
+            description: "debug message".to_owned(),
+        }],
         call_stack: Default::default(),
     };
     let record = md::Record::Fault(report.clone());
@@ -1377,6 +1386,16 @@ fn direct3d11_fault_record_round_trips_removed_reason() {
     let decoded = md::Record::decode(lampas_format::ids::D3D11_FAULT, &bytes).unwrap();
     assert_eq!(decoded, md::Record::Fault(report));
     round_trip(md::Record::Fault(Default::default()));
+    let message = md::Record::DebugMessage(lampas_model::direct3d::D3dDebugMessage {
+        frame: Some(1),
+        event: Some(3),
+        severity: 2,
+        category: 7,
+        id: 43,
+        description: "application debug message".to_owned(),
+    });
+    assert_eq!(message.chunk_id(), lampas_format::ids::D3D11_DEBUG_MESSAGE);
+    round_trip(message);
 }
 
 #[test]

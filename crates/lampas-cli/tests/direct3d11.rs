@@ -353,6 +353,8 @@ fn write_capture(path: &Path) -> Vec<u8> {
         device_state: 3,
         breadcrumbs: Vec::new(),
         page_fault: None,
+        debug_messages: Vec::new(),
+        event: None,
         call_stack: lampas_core::CallStack::default(),
     }));
     d3d11::write(path, &records).unwrap();

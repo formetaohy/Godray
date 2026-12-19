@@ -920,11 +920,13 @@ fn direct3d11_capture_file_loads_device_removed_faults() {
     let mut records = records();
     records.push(md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
         frame: Some(2),
+        event: None,
         operation: "Present".to_owned(),
         reason: 0x887A_0006_u32 as i32,
         device_state: 3,
         breadcrumbs: Vec::new(),
         page_fault: None,
+        debug_messages: Vec::new(),
         call_stack: lampas_core::CallStack::default(),
     }));
     d3d11::write(&path, &records).unwrap();

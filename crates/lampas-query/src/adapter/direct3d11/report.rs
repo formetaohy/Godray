@@ -20,8 +20,10 @@ use lampas_shader::reflect::ShaderStage as QueryShaderStage;
 
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
+use crate::adapter::direct3d11::command_description;
 use crate::adapter::direct3d11::sampling::resource_format;
 use crate::adapter::names;
+use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
 pub fn shader_instrumentation_text(
     frame: u32,
@@ -622,6 +624,177 @@ pub fn usage_text(capture: &Capture, frame: u32, resource: ObjectId) -> Result<S
         resource: resource.raw(),
     })?;
     Ok(crate::adapter::query_report::usage_text(&usage))
+}
+
+pub fn fault_text(capture: &Capture) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = crate::adapter::direct3d::fault_report_text(&capture.faults);
+    if !capture.debug_messages.is_empty() {
+        out.push_str(&crate::adapter::direct3d::debug_messages_text(
+            &capture.debug_messages,
+        ));
+    }
+    for (index, fault) in capture.faults.iter().enumerate() {
+        let (Some(frame), Some(event)) = (fault.frame, fault.event) else {
+            continue;
+        };
+        let Ok((state, command)) = d3d11_state(capture, frame, event) else {
+            continue;
+        };
+        let targets: Vec<String> = state
+            .render_targets
+            .iter()
+            .flatten()
+            .filter_map(|view| view_target(capture, *view).0.map(|id| id.raw().to_string()))
+            .collect();
+        let depth = state
+            .depth_stencil
+            .and_then(|view| view_target(capture, view).0.map(|id| id.raw().to_string()))
+            .unwrap_or_else(|| "-".to_owned());
+        let _ = writeln!(
+            out,
+            "fault-context fault={index} frame={frame} event={event} command={} renderTargets={} depth={depth}",
+            crate::adapter::format::quote(&command_description(command)),
+            if targets.is_empty() {
+                "-".to_owned()
+            } else {
+                targets.join(",")
+            }
+        );
+    }
+    out
+}
+
+fn resource_format_name(capture: &Capture, resource: ObjectId) -> Option<String> {
+    let entry = capture.resources.get(&resource)?;
+    resource_format(&entry.resource.kind).map(|format| format.name().to_owned())
+}
+
+fn resource_view_attachment(
+    capture: &Capture,
+    view: ObjectId,
+    role: &'static str,
+) -> Option<AttachmentView> {
+    let (Some(resource), _) = view_target(capture, view) else {
+        return None;
+    };
+    Some(
+        AttachmentView::new(resource.raw(), role)
+            .with_format(resource_format_name(capture, resource)),
+    )
+}
+
+fn state_attachments(capture: &Capture, state: &D3d11DrawState) -> Vec<AttachmentView> {
+    let mut attachments = Vec::new();
+    for view in state.render_targets.iter().flatten() {
+        if let Some(attachment) = resource_view_attachment(capture, *view, "color") {
+            attachments.push(attachment);
+        }
+    }
+    if let Some(view) = state.depth_stencil
+        && let Some(attachment) = resource_view_attachment(capture, view, "depth-stencil")
+    {
+        attachments.push(attachment);
+    }
+    attachments
+}
+
+fn clear_attachments(capture: &Capture, command: &md::Command) -> Vec<AttachmentView> {
+    let (view, role) = match command {
+        md::Command::ClearRenderTargetView { view, .. } => (*view, "color"),
+        md::Command::ClearDepthStencilView { view, .. } => (*view, "depth-stencil"),
+        _ => return Vec::new(),
+    };
+    resource_view_attachment(capture, view, role)
+        .into_iter()
+        .collect()
+}
+
+fn attachment_key(attachments: &[AttachmentView]) -> Vec<(u32, String)> {
+    attachments
+        .iter()
+        .map(|attachment| (attachment.resource, attachment.role.clone()))
+        .collect()
+}
+
+pub fn events_view(
+    capture: &Capture,
+    frame: u32,
+    only_draws: bool,
+    limit: Option<usize>,
+) -> EventsView {
+    let query = query_frame(capture, frame);
+    crate::view::events_view(&query, only_draws, limit)
+}
+
+pub fn frames_view(capture: &Capture) -> FramesView {
+    let frames = capture
+        .frames
+        .keys()
+        .copied()
+        .map(|frame| {
+            let query = query_frame(capture, frame);
+            let passes = passes_view(capture, frame).passes.len();
+            let submissions = submissions(capture, frame).len();
+            let presents = usize::from(
+                capture
+                    .frames
+                    .get(&frame)
+                    .is_some_and(|entry| entry.present.is_some()),
+            );
+            FrameView::from_query(&query, passes, submissions, presents)
+        })
+        .collect();
+    FramesView { frames }
+}
+
+pub fn passes_view(capture: &Capture, frame: u32) -> PassesView {
+    let commands = capture
+        .frames
+        .get(&frame)
+        .map(|entry| entry.commands.as_slice())
+        .unwrap_or(&[]);
+    let mut state = D3d11DrawState::default();
+    let mut passes: Vec<PassView> = Vec::new();
+    let mut derived: Option<(Vec<(u32, String)>, usize)> = None;
+    for (index, command) in commands.iter().enumerate() {
+        let event = index as u32 + 1;
+        let graphics = is_graphics_draw_command(command)
+            || matches!(
+                command,
+                md::Command::ClearRenderTargetView { .. }
+                    | md::Command::ClearDepthStencilView { .. }
+            );
+        if graphics {
+            let attachments = if state.render_targets.iter().any(Option::is_some)
+                || state.depth_stencil.is_some()
+                || is_graphics_draw_command(command)
+            {
+                state_attachments(capture, &state)
+            } else {
+                clear_attachments(capture, command)
+            };
+            let key = attachment_key(&attachments);
+            if !key.is_empty() {
+                let same = derived
+                    .as_ref()
+                    .is_some_and(|(active_key, _)| *active_key == key);
+                if !same {
+                    passes.push(
+                        PassView::new(event, "derived", "render-targets")
+                            .with_attachments(attachments),
+                    );
+                    derived = Some((key, passes.len() - 1));
+                }
+                if let Some((_, pass_index)) = derived.as_ref() {
+                    passes[*pass_index].end_event = Some(event);
+                }
+            }
+        }
+        apply_state_command(capture, &mut state, command, 0);
+    }
+    PassesView { frame, passes }
 }
 
 #[derive(Clone, Copy)]

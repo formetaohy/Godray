@@ -15,6 +15,7 @@ use lampas_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSamp
 
 use crate::adapter::Error;
 use crate::adapter::selection::Selection;
+use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
 fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(FileError::Metal(message.into()))
@@ -114,6 +115,8 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut argument_states: BTreeMap<ObjectId, md::ArgumentTableState> = BTreeMap::new();
     let mut machine_learning_pipeline = None;
     let mut machine_learning_table = None;
+    let mut render_pipeline = None;
+    let mut compute_pipeline = None;
     for (index, command) in entry.commands.iter().enumerate() {
         let mut accesses = command_accesses(capture, frame, command);
         match command {
@@ -130,9 +133,15 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             md::Command::SetArgumentTableState { table, state } => {
                 argument_states.insert(*table, state.clone());
             }
+            md::Command::SetRenderPipelineState(pipeline) => render_pipeline = *pipeline,
+            md::Command::SetComputePipelineState(pipeline) => compute_pipeline = *pipeline,
+            md::Command::BeginRenderPass(_) => render_pipeline = None,
+            md::Command::BeginCompute => compute_pipeline = None,
             md::Command::EndEncoding => {
                 machine_learning_pipeline = None;
                 machine_learning_table = None;
+                render_pipeline = None;
+                compute_pipeline = None;
             }
             md::Command::DispatchNetwork { .. } => {
                 if let (Some(pipeline), Some(table)) =
@@ -192,12 +201,33 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             }
             _ => {}
         }
+        let pipeline = match command {
+            md::Command::DrawPrimitives(_)
+            | md::Command::DrawIndexedPrimitives(_)
+            | md::Command::DrawPatches(_)
+            | md::Command::DrawIndexedPatches(_)
+            | md::Command::DrawPrimitivesIndirect { .. }
+            | md::Command::DrawIndexedPrimitivesIndirect { .. }
+            | md::Command::DrawMeshThreadgroups { .. }
+            | md::Command::DrawMeshThreads { .. }
+            | md::Command::DrawMeshThreadgroupsIndirect { .. } => render_pipeline,
+            md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreads { .. }
+            | md::Command::DispatchThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadsIndirect { .. }
+            | md::Command::DispatchThreadsPerTile { .. } => compute_pipeline,
+            md::Command::DispatchNetwork { .. } => machine_learning_pipeline,
+            _ => render_pipeline
+                .or(compute_pipeline)
+                .or(machine_learning_pipeline),
+        };
         let mut event = Event::new(
             index as u32 + 1,
             event_kind(command),
             crate::adapter::metal::command_description(command),
         )
-        .with_accesses(accesses);
+        .with_accesses(accesses)
+        .with_pipeline(pipeline);
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
         }
@@ -2826,6 +2856,141 @@ pub fn submissions(capture: &Capture, frame: u32) -> Vec<SubmissionInfo> {
 
 pub fn submissions_text(capture: &Capture, frame: u32) -> String {
     crate::adapter::query_report::submissions_text(&submissions(capture, frame))
+}
+
+fn metal_load_action(action: u32) -> String {
+    match action {
+        0 => "dont-care",
+        1 => "load",
+        2 => "clear",
+        _ => "unknown",
+    }
+    .to_owned()
+}
+
+fn metal_store_action(action: u32) -> String {
+    match action {
+        0 => "dont-care",
+        1 => "store",
+        2 => "multisample-resolve",
+        3 => "store-and-multisample-resolve",
+        4 => "unknown",
+        5 => "custom-sample-depth-store",
+        _ => "unknown",
+    }
+    .to_owned()
+}
+
+fn texture_format_name(capture: &Capture, texture: ObjectId) -> Option<String> {
+    let entry = capture.resources.get(&texture)?;
+    let md::ResourceKind::Texture(desc) = &entry.resource.kind else {
+        return None;
+    };
+    layout::pixel_format(desc.pixel_format).map(|format| format.name().to_owned())
+}
+
+fn metal_attachment(
+    capture: &Capture,
+    attachment: &md::RenderPassAttachment,
+    role: &'static str,
+) -> AttachmentView {
+    AttachmentView::new(attachment.texture.raw(), role)
+        .with_load(Some(metal_load_action(attachment.load_action)))
+        .with_store(Some(metal_store_action(attachment.store_action)))
+        .with_resolve(attachment.resolve_texture.map(|texture| texture.raw()))
+        .with_format(texture_format_name(capture, attachment.texture))
+}
+
+fn render_chain_end(commands: &[md::Command], start: usize) -> Option<usize> {
+    let mut begin = start;
+    loop {
+        let end = commands
+            .iter()
+            .enumerate()
+            .skip(begin + 1)
+            .find_map(|(index, command)| {
+                matches!(command, md::Command::EndEncoding).then_some(index)
+            })?;
+        let suspends = matches!(
+            commands.get(begin),
+            Some(md::Command::BeginRenderPass(desc)) if desc.suspends()
+        );
+        if suspends
+            && matches!(
+                commands.get(end + 1),
+                Some(md::Command::BeginRenderPass(desc)) if desc.resumes()
+            )
+        {
+            begin = end + 1;
+            continue;
+        }
+        return Some(end);
+    }
+}
+
+pub fn events_view(
+    capture: &Capture,
+    frame: u32,
+    only_draws: bool,
+    limit: Option<usize>,
+) -> EventsView {
+    let query = query_frame(capture, frame);
+    crate::view::events_view(&query, only_draws, limit)
+}
+
+pub fn frames_view(capture: &Capture) -> FramesView {
+    let frames = capture
+        .frame_indices()
+        .into_iter()
+        .map(|frame| {
+            let query = query_frame(capture, frame);
+            let passes = passes_view(capture, frame).passes.len();
+            let submissions = submissions(capture, frame).len();
+            let presents = usize::from(
+                capture
+                    .frames
+                    .get(&frame)
+                    .is_some_and(|entry| entry.present.is_some()),
+            );
+            FrameView::from_query(&query, passes, submissions, presents)
+        })
+        .collect();
+    FramesView { frames }
+}
+
+pub fn passes_view(capture: &Capture, frame: u32) -> PassesView {
+    let commands = capture
+        .frames
+        .get(&frame)
+        .map(|entry| entry.commands.as_slice())
+        .unwrap_or(&[]);
+    let mut passes = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let md::Command::BeginRenderPass(desc) = command else {
+            continue;
+        };
+        let event = index as u32 + 1;
+        let end_event = render_chain_end(commands, index).map(|end| end as u32 + 1);
+        let mut attachments = Vec::new();
+        for attachment in desc.color_attachments.iter().flatten() {
+            attachments.push(metal_attachment(capture, attachment, "color"));
+        }
+        if let Some(attachment) = &desc.depth_attachment {
+            attachments.push(metal_attachment(capture, attachment, "depth"));
+        }
+        if let Some(attachment) = &desc.stencil_attachment {
+            attachments.push(metal_attachment(capture, attachment, "stencil"));
+        }
+        let mut pass = PassView::new(
+            event,
+            "render-pass",
+            crate::adapter::metal::command_description(command),
+        )
+        .with_attachments(attachments);
+        pass.end_event = end_event;
+        passes.push(pass);
+    }
+    PassesView { frame, passes }
 }
 
 pub fn timing(capture: &Capture, frame: u32) -> Option<TimingInfo> {

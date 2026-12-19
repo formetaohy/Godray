@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
     LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
@@ -415,6 +416,11 @@ fn run() -> Result<(), String> {
     unsafe { device.CreateRenderTargetView(&back, None, Some(&mut rtv)) }
         .map_err(|error| format!("render target view: {error}"))?;
     let rtv = rtv.ok_or_else(|| "render target view creation returned no view".to_owned())?;
+    let device4: ID3D11Device4 = device.cast().map_err(|error| format!("device4: {error}"))?;
+    let removed_event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|error| format!("device removed event: {error}"))?;
+    let removed_cookie = unsafe { device4.RegisterDeviceRemovedEvent(removed_event) }
+        .map_err(|error| format!("register device removed: {error}"))?;
     let viewport = D3D11_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,
@@ -507,12 +513,14 @@ fn run() -> Result<(), String> {
                 .map_err(|error| format!("frame hide tiled buffer tile: {error}"))?;
             context2.TiledResourceBarrier(&buffer_child, &texture_child);
             let _ = context2.IsAnnotationEnabled();
+            let _ = device4.GetDeviceRemovedReason();
             let result = swapchain.Present(1, DXGI_PRESENT(0));
             if result.is_err() {
                 return Err(format!("present: {result:?}"));
             }
         }
     }
+    unsafe { device4.UnregisterDeviceRemoved(removed_cookie) };
     Ok(())
 }
 

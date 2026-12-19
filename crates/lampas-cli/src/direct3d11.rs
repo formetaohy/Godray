@@ -926,9 +926,7 @@ pub(crate) fn dispatch(
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d11::fault_report_text(
-                &data.faults,
-            )))
+            Ok(Some(lampas_query::adapter::direct3d11::fault_text(&data)))
         }
         Command::Timing { capture, .. } => {
             if !is_direct3d11(capture)? {
@@ -1019,6 +1017,8 @@ pub(crate) fn dispatch(
         | Command::Layer { .. }
         | Command::Session { .. }
         | Command::Init { .. }
+        | Command::Frames { .. }
+        | Command::Passes { .. }
         | Command::Update => Ok(None),
     }
 }

@@ -7,6 +7,7 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub mod timing;
+pub mod view;
 
 pub use acceleration::acceleration_text;
 pub use constants::constants_text;
@@ -21,3 +22,4 @@ pub use report::{
     submissions_text, usage_text,
 };
 pub use timing::timing_text;
+pub use view::{events_view, frame_view, frames_view, passes_view};

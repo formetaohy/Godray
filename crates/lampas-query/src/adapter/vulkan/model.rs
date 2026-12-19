@@ -152,7 +152,9 @@ pub fn query_frame(capture: &Capture, frame: &Frame) -> QueryFrame {
         }
         let mut query_event =
             Event::new(event.id.raw(), event_kind(event.kind), event.label.clone())
-                .with_accesses(accesses);
+                .with_accesses(accesses)
+                .with_pipeline(event.pipeline)
+                .with_execution(event.depth, event.queue, event.submission);
         if let Some(draw) = event.draw.as_ref().and_then(draw_parameters) {
             query_event = query_event.with_draw(draw);
         }
