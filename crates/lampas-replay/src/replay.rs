@@ -9393,6 +9393,84 @@ impl Replayer {
                 }
                 Ok(())
             }
+            lampas_model::vulkan::HostEventKind::DeferredOperationCreate { operation } => {
+                let _ = self.scene.deferred_operation(*operation)?;
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::DeferredOperationDestroy { operation } => {
+                self.scene.destroy_deferred_operation(*operation)
+            }
+            lampas_model::vulkan::HostEventKind::DeferredOperationSubmit { operation, .. } => {
+                let _ = self.scene.deferred_operation(*operation)?;
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::DeferredOperationMaxConcurrency {
+                operation,
+                ..
+            } => {
+                let realm = self.scene.owner(*operation)?;
+                let handle = self.scene.deferred_operation(*operation)?;
+                let context = self.federation.realm(realm);
+                let query = context
+                    .optional
+                    .get_deferred_operation_max_concurrency_khr
+                    .ok_or(Error::MissingExtension("VK_KHR_deferred_host_operations"))?;
+                let _ = unsafe { query(context.device.handle(), handle) };
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::DeferredOperationJoin { operation, result } => {
+                let realm = self.scene.owner(*operation)?;
+                let handle = self.scene.deferred_operation(*operation)?;
+                let context = self.federation.realm(realm);
+                let join = context
+                    .optional
+                    .deferred_operation_join_khr
+                    .ok_or(Error::MissingExtension("VK_KHR_deferred_host_operations"))?;
+                let replayed = unsafe { join(context.device.handle(), handle) };
+                if replayed != vk::Result::SUCCESS
+                    && replayed != vk::Result::THREAD_IDLE_KHR
+                    && replayed != vk::Result::THREAD_DONE_KHR
+                {
+                    return Err(Error::Vulkan {
+                        call: "vkDeferredOperationJoinKHR",
+                        source: replayed,
+                    });
+                }
+                if *result != vk::Result::SUCCESS.as_raw()
+                    && *result != vk::Result::THREAD_IDLE_KHR.as_raw()
+                    && *result != vk::Result::THREAD_DONE_KHR.as_raw()
+                {
+                    self.warnings.push(format!(
+                        "deferred operation #{} was captured joining with result {result} but replay joined with {replayed:?}",
+                        operation.raw()
+                    ));
+                }
+                Ok(())
+            }
+            lampas_model::vulkan::HostEventKind::DeferredOperationResult { operation, result } => {
+                let realm = self.scene.owner(*operation)?;
+                let handle = self.scene.deferred_operation(*operation)?;
+                let context = self.federation.realm(realm);
+                let get = context
+                    .optional
+                    .get_deferred_operation_result_khr
+                    .ok_or(Error::MissingExtension("VK_KHR_deferred_host_operations"))?;
+                let replayed = unsafe { get(context.device.handle(), handle) };
+                if replayed == vk::Result::NOT_READY {
+                    return Err(Error::UnsupportedCapture(format!(
+                        "deferred operation #{} replayed pending while its captured result was {result}",
+                        operation.raw()
+                    )));
+                }
+                if replayed.as_raw() != *result {
+                    self.warnings.push(format!(
+                        "deferred operation #{} replayed result {} but the capture recorded {result}",
+                        operation.raw(),
+                        replayed.as_raw()
+                    ));
+                }
+                Ok(())
+            }
             lampas_model::vulkan::HostEventKind::BuildAccelerationStructures { .. }
             | lampas_model::vulkan::HostEventKind::CopyAccelerationStructure { .. }
             | lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory { .. }

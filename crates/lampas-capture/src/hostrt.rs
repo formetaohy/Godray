@@ -1,39 +1,13 @@
 use ash::vk::{self, Handle};
 use lampas_core::{ObjectId, ObjectKind};
-use lampas_model::vulkan::{HostEventKind, HostSerializedStructure};
+use lampas_model::vulkan::{DeferredOperationKind, HostEventKind, HostSerializedStructure};
 
+use crate::deferred::{self, Effect, SubmissionOutcome};
 use crate::ffi::DeviceNext;
 use crate::state;
 
 fn handle_of<H: Handle>(handle: H) -> usize {
     handle.as_raw() as usize
-}
-
-fn complete(result: vk::Result) -> bool {
-    matches!(
-        result,
-        vk::Result::SUCCESS | vk::Result::OPERATION_NOT_DEFERRED_KHR
-    )
-}
-
-fn check_completion(
-    result: vk::Result,
-    _deferred_operation: vk::DeferredOperationKHR,
-    subject: &str,
-) -> bool {
-    if result == vk::Result::OPERATION_DEFERRED_KHR {
-        state::blocker_now(format!(
-            "{subject} requested a deferred operation, which lampas does not model"
-        ));
-        return false;
-    }
-    if !complete(result) {
-        state::warning_now(format!(
-            "{subject} returned {result:?}, so the operation was not recorded"
-        ));
-        return false;
-    }
-    true
 }
 
 fn serialization_size(
@@ -89,7 +63,7 @@ fn serialize_acceleration_structure(
         })
         .mode(vk::CopyAccelerationStructureModeKHR::SERIALIZE);
     let result = unsafe { copy(device, vk::DeferredOperationKHR::null(), &info) };
-    if !complete(result) {
+    if result != vk::Result::SUCCESS {
         return Err(format!(
             "vkCopyAccelerationStructureToMemoryKHR failed while capturing a host build result: {result:?}"
         ));
@@ -151,7 +125,7 @@ fn serialize_micromap(
         })
         .mode(vk::CopyMicromapModeEXT::SERIALIZE);
     let result = unsafe { copy(device, vk::DeferredOperationKHR::null(), &info) };
-    if !complete(result) {
+    if result != vk::Result::SUCCESS {
         return Err(format!(
             "vkCopyMicromapToMemoryEXT failed while capturing a host build result: {result:?}"
         ));
@@ -237,31 +211,118 @@ fn destination_size(id: ObjectId) -> u64 {
     }
 }
 
-pub(crate) unsafe fn build_acceleration_structures(
+pub(crate) fn finish_build_acceleration_structures(
     device: vk::Device,
     next: &DeviceNext,
-    deferred_operation: vk::DeferredOperationKHR,
-    result: vk::Result,
+    destinations: Vec<(ObjectId, vk::AccelerationStructureKHR)>,
+) {
+    let mut builds = Vec::with_capacity(destinations.len());
+    for (destination, structure) in destinations {
+        let data = match serialize_acceleration_structure(next, device, structure) {
+            Ok(data) => data,
+            Err(message) => {
+                state::blocker_now(message);
+                return;
+            }
+        };
+        builds.push(HostSerializedStructure { destination, data });
+    }
+    let referenced: Vec<ObjectId> = builds.iter().map(|build| build.destination).collect();
+    state::layer().record_host_acceleration(
+        HostEventKind::BuildAccelerationStructures { builds },
+        &referenced,
+    );
+}
+
+pub(crate) fn finish_copy_acceleration_structure_to_memory(
+    device: vk::Device,
+    next: &DeviceNext,
+    source: ObjectId,
+    source_handle: vk::AccelerationStructureKHR,
+    mode: u32,
+    destination: usize,
+) {
+    let size = match serialization_size(
+        next,
+        device,
+        source_handle,
+        "host acceleration structure serialization",
+    ) {
+        Ok(size) => size,
+        Err(message) => {
+            state::blocker_now(message);
+            return;
+        }
+    };
+    if destination != 0 {
+        state::note_serialized_host_span(destination, size);
+    }
+    state::layer().record_host_acceleration(
+        HostEventKind::CopyAccelerationStructureToMemory { source, mode, size },
+        &[source],
+    );
+}
+
+pub(crate) fn finish_build_micromaps(
+    device: vk::Device,
+    next: &DeviceNext,
+    destinations: Vec<(ObjectId, vk::MicromapEXT)>,
+) {
+    let mut micromaps = Vec::with_capacity(destinations.len());
+    for (destination, micromap) in destinations {
+        let data = match serialize_micromap(next, device, micromap) {
+            Ok(data) => data,
+            Err(message) => {
+                state::blocker_now(message);
+                return;
+            }
+        };
+        micromaps.push(HostSerializedStructure { destination, data });
+    }
+    let referenced: Vec<ObjectId> = micromaps
+        .iter()
+        .map(|micromap| micromap.destination)
+        .collect();
+    state::layer()
+        .record_host_acceleration(HostEventKind::BuildMicromaps { micromaps }, &referenced);
+}
+
+pub(crate) fn finish_copy_micromap_to_memory(
+    device: vk::Device,
+    next: &DeviceNext,
+    source: ObjectId,
+    source_handle: vk::MicromapEXT,
+    mode: u32,
+    destination: usize,
+) {
+    let size = match micromap_serialization_size(next, device, source_handle) {
+        Ok(size) => size,
+        Err(message) => {
+            state::blocker_now(message);
+            return;
+        }
+    };
+    if destination != 0 {
+        state::note_serialized_host_span(destination, size);
+    }
+    state::layer().record_host_acceleration(
+        HostEventKind::CopyMicromapToMemory { source, mode, size },
+        &[source],
+    );
+}
+
+fn prepare_build_acceleration_structures(
     build_count: u32,
     build_infos: *const vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
-) {
-    if !state::tables().capturing()
-        || !check_completion(
-            result,
-            deferred_operation,
-            "vkBuildAccelerationStructuresKHR",
-        )
-    {
-        return;
-    }
+) -> Option<Vec<(ObjectId, vk::AccelerationStructureKHR)>> {
     if build_infos.is_null() || build_count == 0 {
         state::blocker_now(
             "vkBuildAccelerationStructuresKHR returned success without build infos".to_owned(),
         );
-        return;
+        return None;
     }
     let infos = unsafe { std::slice::from_raw_parts(build_infos, build_count as usize) };
-    let mut builds = Vec::with_capacity(infos.len());
+    let mut destinations = Vec::with_capacity(infos.len());
     for info in infos {
         let destination = state::object_id_of(
             ObjectKind::AccelerationStructure,
@@ -272,38 +333,65 @@ pub(crate) unsafe fn build_acceleration_structures(
                 "vkBuildAccelerationStructuresKHR built an acceleration structure the capture never created"
                     .to_owned(),
             );
-            return;
+            return None;
         }
-        let data =
-            match serialize_acceleration_structure(next, device, info.dst_acceleration_structure) {
-                Ok(data) => data,
-                Err(message) => {
-                    state::blocker_now(message);
-                    return;
-                }
-            };
-        builds.push(HostSerializedStructure { destination, data });
+        destinations.push((destination, info.dst_acceleration_structure));
     }
-    let referenced: Vec<ObjectId> = builds.iter().map(|build| build.destination).collect();
-    state::layer().record_host_acceleration(
-        HostEventKind::BuildAccelerationStructures { builds },
-        &referenced,
-    );
+    Some(destinations)
 }
 
-pub(crate) unsafe fn copy_acceleration_structure(
+pub(crate) unsafe fn build_acceleration_structures(
     device: vk::Device,
     next: &DeviceNext,
     deferred_operation: vk::DeferredOperationKHR,
     result: vk::Result,
-    info: *const vk::CopyAccelerationStructureInfoKHR<'_>,
+    build_count: u32,
+    build_infos: *const vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
 ) {
-    let _ = (device, next);
-    if !state::tables().capturing()
-        || !check_completion(result, deferred_operation, "vkCopyAccelerationStructureKHR")
-    {
+    if !state::tables().capturing() {
         return;
     }
+    let Some(outcome) = deferred::check_completion(
+        result,
+        deferred_operation,
+        "vkBuildAccelerationStructuresKHR",
+    ) else {
+        return;
+    };
+    let Some(destinations) = prepare_build_acceleration_structures(build_count, build_infos) else {
+        return;
+    };
+    match outcome {
+        SubmissionOutcome::Complete => {
+            finish_build_acceleration_structures(device, next, destinations);
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::BuildAccelerationStructures,
+                build_count,
+                Effect::BuildAccelerationStructures { destinations },
+            );
+        }
+    }
+}
+
+pub(crate) unsafe fn copy_acceleration_structure(
+    device: vk::Device,
+    _next: &DeviceNext,
+    deferred_operation: vk::DeferredOperationKHR,
+    result: vk::Result,
+    info: *const vk::CopyAccelerationStructureInfoKHR<'_>,
+) {
+    if !state::tables().capturing() {
+        return;
+    }
+    let Some(outcome) =
+        deferred::check_completion(result, deferred_operation, "vkCopyAccelerationStructureKHR")
+    else {
+        return;
+    };
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
@@ -316,14 +404,29 @@ pub(crate) unsafe fn copy_acceleration_structure(
         );
         return;
     }
-    state::layer().record_host_acceleration(
-        HostEventKind::CopyAccelerationStructure {
-            source,
-            destination,
-            mode: info.mode.as_raw() as u32,
-        },
-        &[source, destination],
-    );
+    let kind = HostEventKind::CopyAccelerationStructure {
+        source,
+        destination,
+        mode: info.mode.as_raw() as u32,
+    };
+    let referenced = [source, destination];
+    match outcome {
+        SubmissionOutcome::Complete => {
+            state::layer().record_host_acceleration(kind, &referenced);
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::CopyAccelerationStructure,
+                1,
+                Effect::HostEvent {
+                    kind,
+                    referenced: referenced.to_vec(),
+                },
+            );
+        }
+    }
 }
 
 pub(crate) unsafe fn copy_acceleration_structure_to_memory(
@@ -333,15 +436,16 @@ pub(crate) unsafe fn copy_acceleration_structure_to_memory(
     result: vk::Result,
     info: *const vk::CopyAccelerationStructureToMemoryInfoKHR<'_>,
 ) {
-    if !state::tables().capturing()
-        || !check_completion(
-            result,
-            deferred_operation,
-            "vkCopyAccelerationStructureToMemoryKHR",
-        )
-    {
+    if !state::tables().capturing() {
         return;
     }
+    let Some(outcome) = deferred::check_completion(
+        result,
+        deferred_operation,
+        "vkCopyAccelerationStructureToMemoryKHR",
+    ) else {
+        return;
+    };
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
@@ -353,48 +457,53 @@ pub(crate) unsafe fn copy_acceleration_structure_to_memory(
         );
         return;
     }
-    let size = match serialization_size(
-        next,
-        device,
-        info.src,
-        "host acceleration structure serialization",
-    ) {
-        Ok(size) => size,
-        Err(message) => {
-            state::blocker_now(message);
-            return;
-        }
-    };
+    let mode = info.mode.as_raw() as u32;
     let destination = unsafe { info.dst.host_address } as usize;
-    if destination != 0 {
-        state::note_serialized_host_span(destination, size);
+    match outcome {
+        SubmissionOutcome::Complete => {
+            finish_copy_acceleration_structure_to_memory(
+                device,
+                next,
+                source,
+                info.src,
+                mode,
+                destination,
+            );
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::CopyAccelerationStructureToMemory,
+                1,
+                Effect::AccelerationStructureToMemory {
+                    source,
+                    source_handle: info.src,
+                    mode,
+                    destination,
+                },
+            );
+        }
     }
-    state::layer().record_host_acceleration(
-        HostEventKind::CopyAccelerationStructureToMemory {
-            source,
-            mode: info.mode.as_raw() as u32,
-            size,
-        },
-        &[source],
-    );
 }
 
 pub(crate) unsafe fn copy_memory_to_acceleration_structure(
-    _device: vk::Device,
+    device: vk::Device,
     _next: &DeviceNext,
     deferred_operation: vk::DeferredOperationKHR,
     result: vk::Result,
     info: *const vk::CopyMemoryToAccelerationStructureInfoKHR<'_>,
 ) {
-    if !state::tables().capturing()
-        || !check_completion(
-            result,
-            deferred_operation,
-            "vkCopyMemoryToAccelerationStructureKHR",
-        )
-    {
+    if !state::tables().capturing() {
         return;
     }
+    let Some(outcome) = deferred::check_completion(
+        result,
+        deferred_operation,
+        "vkCopyMemoryToAccelerationStructureKHR",
+    ) else {
+        return;
+    };
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
@@ -422,14 +531,51 @@ pub(crate) unsafe fn copy_memory_to_acceleration_structure(
     ) else {
         return;
     };
-    state::layer().record_host_acceleration(
-        HostEventKind::CopyMemoryToAccelerationStructure {
-            destination,
-            mode: info.mode.as_raw() as u32,
-            data,
-        },
-        &[destination],
-    );
+    let kind = HostEventKind::CopyMemoryToAccelerationStructure {
+        destination,
+        mode: info.mode.as_raw() as u32,
+        data,
+    };
+    match outcome {
+        SubmissionOutcome::Complete => {
+            state::layer().record_host_acceleration(kind, &[destination]);
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::CopyMemoryToAccelerationStructure,
+                1,
+                Effect::HostEvent {
+                    kind,
+                    referenced: vec![destination],
+                },
+            );
+        }
+    }
+}
+
+fn prepare_build_micromaps(
+    info_count: u32,
+    infos: *const vk::MicromapBuildInfoEXT<'_>,
+) -> Option<Vec<(ObjectId, vk::MicromapEXT)>> {
+    if infos.is_null() || info_count == 0 {
+        state::blocker_now("vkBuildMicromapsEXT returned success without build infos".to_owned());
+        return None;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(infos, info_count as usize) };
+    let mut destinations = Vec::with_capacity(infos.len());
+    for info in infos {
+        let destination = state::object_id_of(ObjectKind::Micromap, handle_of(info.dst_micromap));
+        if destination.is_none() {
+            state::blocker_now(
+                "vkBuildMicromapsEXT built a micromap the capture never created".to_owned(),
+            );
+            return None;
+        }
+        destinations.push((destination, info.dst_micromap));
+    }
+    Some(destinations)
 }
 
 pub(crate) unsafe fn build_micromaps(
@@ -440,54 +586,45 @@ pub(crate) unsafe fn build_micromaps(
     info_count: u32,
     infos: *const vk::MicromapBuildInfoEXT<'_>,
 ) {
-    if !state::tables().capturing()
-        || !check_completion(result, deferred_operation, "vkBuildMicromapsEXT")
-    {
+    if !state::tables().capturing() {
         return;
     }
-    if infos.is_null() || info_count == 0 {
-        state::blocker_now("vkBuildMicromapsEXT returned success without build infos".to_owned());
+    let Some(outcome) =
+        deferred::check_completion(result, deferred_operation, "vkBuildMicromapsEXT")
+    else {
         return;
-    }
-    let infos = unsafe { std::slice::from_raw_parts(infos, info_count as usize) };
-    let mut micromaps = Vec::with_capacity(infos.len());
-    for info in infos {
-        let destination = state::object_id_of(ObjectKind::Micromap, handle_of(info.dst_micromap));
-        if destination.is_none() {
-            state::blocker_now(
-                "vkBuildMicromapsEXT built a micromap the capture never created".to_owned(),
+    };
+    let Some(destinations) = prepare_build_micromaps(info_count, infos) else {
+        return;
+    };
+    match outcome {
+        SubmissionOutcome::Complete => finish_build_micromaps(device, next, destinations),
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::BuildMicromaps,
+                info_count,
+                Effect::BuildMicromaps { destinations },
             );
-            return;
         }
-        let data = match serialize_micromap(next, device, info.dst_micromap) {
-            Ok(data) => data,
-            Err(message) => {
-                state::blocker_now(message);
-                return;
-            }
-        };
-        micromaps.push(HostSerializedStructure { destination, data });
     }
-    let referenced: Vec<ObjectId> = micromaps
-        .iter()
-        .map(|micromap| micromap.destination)
-        .collect();
-    state::layer()
-        .record_host_acceleration(HostEventKind::BuildMicromaps { micromaps }, &referenced);
 }
 
 pub(crate) unsafe fn copy_micromap(
-    _device: vk::Device,
+    device: vk::Device,
     _next: &DeviceNext,
     deferred_operation: vk::DeferredOperationKHR,
     result: vk::Result,
     info: *const vk::CopyMicromapInfoEXT<'_>,
 ) {
-    if !state::tables().capturing()
-        || !check_completion(result, deferred_operation, "vkCopyMicromapEXT")
-    {
+    if !state::tables().capturing() {
         return;
     }
+    let Some(outcome) = deferred::check_completion(result, deferred_operation, "vkCopyMicromapEXT")
+    else {
+        return;
+    };
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
@@ -499,14 +636,29 @@ pub(crate) unsafe fn copy_micromap(
         );
         return;
     }
-    state::layer().record_host_acceleration(
-        HostEventKind::CopyMicromap {
-            source,
-            destination,
-            mode: info.mode.as_raw() as u32,
-        },
-        &[source, destination],
-    );
+    let kind = HostEventKind::CopyMicromap {
+        source,
+        destination,
+        mode: info.mode.as_raw() as u32,
+    };
+    let referenced = [source, destination];
+    match outcome {
+        SubmissionOutcome::Complete => {
+            state::layer().record_host_acceleration(kind, &referenced);
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::CopyMicromap,
+                1,
+                Effect::HostEvent {
+                    kind,
+                    referenced: referenced.to_vec(),
+                },
+            );
+        }
+    }
 }
 
 pub(crate) unsafe fn copy_micromap_to_memory(
@@ -516,11 +668,14 @@ pub(crate) unsafe fn copy_micromap_to_memory(
     result: vk::Result,
     info: *const vk::CopyMicromapToMemoryInfoEXT<'_>,
 ) {
-    if !state::tables().capturing()
-        || !check_completion(result, deferred_operation, "vkCopyMicromapToMemoryEXT")
-    {
+    if !state::tables().capturing() {
         return;
     }
+    let Some(outcome) =
+        deferred::check_completion(result, deferred_operation, "vkCopyMicromapToMemoryEXT")
+    else {
+        return;
+    };
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
@@ -531,39 +686,44 @@ pub(crate) unsafe fn copy_micromap_to_memory(
         );
         return;
     }
-    let size = match micromap_serialization_size(next, device, info.src) {
-        Ok(size) => size,
-        Err(message) => {
-            state::blocker_now(message);
-            return;
-        }
-    };
+    let mode = info.mode.as_raw() as u32;
     let destination = unsafe { info.dst.host_address } as usize;
-    if destination != 0 {
-        state::note_serialized_host_span(destination, size);
+    match outcome {
+        SubmissionOutcome::Complete => {
+            finish_copy_micromap_to_memory(device, next, source, info.src, mode, destination);
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::CopyMicromapToMemory,
+                1,
+                Effect::MicromapToMemory {
+                    source,
+                    source_handle: info.src,
+                    mode,
+                    destination,
+                },
+            );
+        }
     }
-    state::layer().record_host_acceleration(
-        HostEventKind::CopyMicromapToMemory {
-            source,
-            mode: info.mode.as_raw() as u32,
-            size,
-        },
-        &[source],
-    );
 }
 
 pub(crate) unsafe fn copy_memory_to_micromap(
-    _device: vk::Device,
+    device: vk::Device,
     _next: &DeviceNext,
     deferred_operation: vk::DeferredOperationKHR,
     result: vk::Result,
     info: *const vk::CopyMemoryToMicromapInfoEXT<'_>,
 ) {
-    if !state::tables().capturing()
-        || !check_completion(result, deferred_operation, "vkCopyMemoryToMicromapEXT")
-    {
+    if !state::tables().capturing() {
         return;
     }
+    let Some(outcome) =
+        deferred::check_completion(result, deferred_operation, "vkCopyMemoryToMicromapEXT")
+    else {
+        return;
+    };
     let Some(info) = (unsafe { info.as_ref() }) else {
         return;
     };
@@ -588,14 +748,28 @@ pub(crate) unsafe fn copy_memory_to_micromap(
     else {
         return;
     };
-    state::layer().record_host_acceleration(
-        HostEventKind::CopyMemoryToMicromap {
-            destination,
-            mode: info.mode.as_raw() as u32,
-            data,
-        },
-        &[destination],
-    );
+    let kind = HostEventKind::CopyMemoryToMicromap {
+        destination,
+        mode: info.mode.as_raw() as u32,
+        data,
+    };
+    match outcome {
+        SubmissionOutcome::Complete => {
+            state::layer().record_host_acceleration(kind, &[destination]);
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                DeferredOperationKind::CopyMemoryToMicromap,
+                1,
+                Effect::HostEvent {
+                    kind,
+                    referenced: vec![destination],
+                },
+            );
+        }
+    }
 }
 
 pub(crate) unsafe fn write_acceleration_structures_properties(

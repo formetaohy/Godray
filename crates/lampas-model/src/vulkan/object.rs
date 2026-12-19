@@ -109,6 +109,7 @@ pub enum Object {
     PipelineBinary(crate::vulkan::PipelineBinary),
     ShaderInstrumentation(ShaderInstrumentation),
     ExternalComputeQueue(crate::vulkan::ExternalComputeQueue),
+    DeferredOperation,
 }
 
 impl Object {
@@ -183,6 +184,7 @@ impl Object {
             Self::PipelineBinary(_) => ObjectKind::PipelineBinary,
             Self::ShaderInstrumentation(_) => ObjectKind::ShaderInstrumentation,
             Self::ExternalComputeQueue(_) => ObjectKind::ExternalComputeQueue,
+            Self::DeferredOperation => ObjectKind::DeferredOperation,
         }
     }
 
@@ -373,6 +375,10 @@ impl Object {
                 value.encode(writer);
                 Ok(())
             }
+            Self::DeferredOperation => {
+                writer.u8(45);
+                Ok(())
+            }
         }
     }
 
@@ -425,6 +431,7 @@ impl Object {
             42 => Self::PipelineBinary(crate::vulkan::PipelineBinary::decode(reader)?),
             43 => Self::ShaderInstrumentation(ShaderInstrumentation::decode(reader)?),
             44 => Self::ExternalComputeQueue(crate::vulkan::ExternalComputeQueue::decode(reader)?),
+            45 => Self::DeferredOperation,
             value => {
                 return Err(Error::UnknownTag {
                     kind: "object",

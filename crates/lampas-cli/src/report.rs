@@ -924,6 +924,7 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
         Object::ExternalComputeQueue(queue) => {
             format!("preferredQueue={}", queue.preferred_queue)
         }
+        Object::DeferredOperation => "host deferred operation".to_owned(),
         Object::OpticalFlowSession(session) => format!(
             "size={}x{} imageFormat={} flowVectorFormat={} costFormat={} outputGrid={:#x} hintGrid={:#x} performance={} flags={:#x}",
             session.width,

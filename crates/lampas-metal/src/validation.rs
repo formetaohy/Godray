@@ -2075,6 +2075,7 @@ impl Validator<'_> {
                                 }
                             }
                             Some(md::ResourceKind::AccelerationStructure(_))
+                            | Some(md::ResourceKind::IndirectCommandBuffer(_))
                             | Some(md::ResourceKind::VisibleFunctionTable(_))
                             | Some(md::ResourceKind::IntersectionFunctionTable(_))
                             | Some(md::ResourceKind::Tensor(_)) => {}

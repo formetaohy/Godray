@@ -1595,6 +1595,41 @@ fn metal_capture_validates_indirect_command_buffers() {
 }
 
 #[test]
+fn metal_capture_validates_indirect_command_buffer_argument_binding() {
+    let dir = TempDir::new("indirect-binding");
+    let mut records = indirect_capture_records();
+    records.push(md::Record::ArgumentTable {
+        id: id(80),
+        desc: md::ArgumentTableDesc {
+            max_buffer_bind_count: 1,
+            max_texture_bind_count: 0,
+            max_sampler_state_bind_count: 0,
+            initialize_bindings: true,
+            support_attribute_strides: false,
+        },
+    });
+    for record in &mut records {
+        if let md::Record::Commands { commands, .. } = record {
+            commands.insert(
+                1,
+                md::Command::SetArgumentTableState {
+                    table: id(80),
+                    state: md::ArgumentTableState {
+                        buffers: vec![(0, md::ArgumentBufferBinding::Resource { resource: id(2) })],
+                        textures: Vec::new(),
+                        samplers: Vec::new(),
+                    },
+                },
+            );
+            break;
+        }
+    }
+    let path = dir.path().join("binding.lcap");
+    file::write(&path, &records).unwrap();
+    Capture::load(&path, Verification::Complete).unwrap();
+}
+
+#[test]
 fn metal_capture_validates_patch_and_mesh_indirect_commands() {
     let dir = TempDir::new("indirect-patches");
     let path = dir.path().join("capture.lcap");

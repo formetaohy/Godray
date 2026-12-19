@@ -1406,6 +1406,7 @@ unsafe extern "C-unwind" fn replacement_argument_buffer(
                 Some((
                     resource,
                     ObjectKind::Buffer
+                    | ObjectKind::IndirectCommandBuffer
                     | ObjectKind::AccelerationStructure
                     | ObjectKind::VisibleFunctionTable
                     | ObjectKind::IntersectionFunctionTable

@@ -1,10 +1,12 @@
 #![cfg(target_os = "windows")]
 
+use std::ffi::CStr;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
+use ash::vk::Handle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -15,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
+static FIRST_DEFERRED: AtomicBool = AtomicBool::new(false);
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -775,6 +778,126 @@ fn create_sbt(
     ))
 }
 
+type FnCreateRayTracingPipelines = for<'a> unsafe extern "system" fn(
+    vk::Device,
+    vk::DeferredOperationKHR,
+    vk::PipelineCache,
+    u32,
+    *const vk::RayTracingPipelineCreateInfoKHR<'a>,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::Pipeline,
+) -> vk::Result;
+type FnCreateDeferred = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::AllocationCallbacks<'_>,
+    *mut vk::DeferredOperationKHR,
+) -> vk::Result;
+type FnDestroyDeferred = unsafe extern "system" fn(
+    vk::Device,
+    vk::DeferredOperationKHR,
+    *const vk::AllocationCallbacks<'_>,
+);
+type FnGetResult = unsafe extern "system" fn(vk::Device, vk::DeferredOperationKHR) -> vk::Result;
+type FnJoin = unsafe extern "system" fn(vk::Device, vk::DeferredOperationKHR) -> vk::Result;
+
+fn load_fn<T: Copy>(
+    instance: &ash::Instance,
+    device: vk::Device,
+    name: &CStr,
+) -> Result<T, String> {
+    let raw = unsafe { instance.get_device_proc_addr(device, name.as_ptr()) }
+        .ok_or_else(|| format!("{} unavailable", name.to_string_lossy()))?;
+    let raw = unsafe { std::mem::transmute_copy::<unsafe extern "system" fn(), usize>(&raw) };
+    Ok(unsafe { std::mem::transmute_copy::<usize, T>(&raw) })
+}
+
+unsafe fn create_ray_tracing_pipelines(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    infos: &[vk::RayTracingPipelineCreateInfoKHR<'_>],
+) -> Result<Vec<vk::Pipeline>, String> {
+    let create: FnCreateRayTracingPipelines =
+        load_fn(instance, device.handle(), c"vkCreateRayTracingPipelinesKHR")?;
+    let deferred = std::env::var_os("LAMPAS_PROBE_DEFERRED").is_some()
+        && !FIRST_DEFERRED.swap(true, Ordering::SeqCst);
+    let mut operation = vk::DeferredOperationKHR::null();
+    if deferred {
+        let create_deferred: FnCreateDeferred =
+            load_fn(instance, device.handle(), c"vkCreateDeferredOperationKHR")?;
+        let result = unsafe { create_deferred(device.handle(), std::ptr::null(), &mut operation) };
+        if result != vk::Result::SUCCESS || operation.is_null() {
+            return Err(format!("vkCreateDeferredOperationKHR: {result}"));
+        }
+    }
+    let mut output = vec![vk::Pipeline::null(); infos.len()];
+    let result = unsafe {
+        create(
+            device.handle(),
+            operation,
+            vk::PipelineCache::null(),
+            infos.len() as u32,
+            infos.as_ptr(),
+            std::ptr::null(),
+            output.as_mut_ptr(),
+        )
+    };
+    if deferred {
+        let destroy: FnDestroyDeferred =
+            load_fn(instance, device.handle(), c"vkDestroyDeferredOperationKHR")?;
+        let get_result: FnGetResult = load_fn(
+            instance,
+            device.handle(),
+            c"vkGetDeferredOperationResultKHR",
+        )?;
+        let join: FnJoin = load_fn(instance, device.handle(), c"vkDeferredOperationJoinKHR")?;
+        match result {
+            vk::Result::OPERATION_DEFERRED_KHR => {
+                println!("probe pipeline deferred");
+                loop {
+                    let joined = unsafe { join(device.handle(), operation) };
+                    if joined == vk::Result::SUCCESS {
+                        break;
+                    }
+                    if joined == vk::Result::THREAD_DONE_KHR {
+                        loop {
+                            let pending = unsafe { get_result(device.handle(), operation) };
+                            if pending != vk::Result::NOT_READY {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        break;
+                    }
+                    if joined == vk::Result::THREAD_IDLE_KHR {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return Err(format!("vkDeferredOperationJoinKHR: {joined}"));
+                }
+                let operation_result = unsafe { get_result(device.handle(), operation) };
+                unsafe { destroy(device.handle(), operation, std::ptr::null()) };
+                if operation_result != vk::Result::SUCCESS {
+                    return Err(format!("deferred ray tracing pipeline: {operation_result}"));
+                }
+            }
+            vk::Result::SUCCESS | vk::Result::OPERATION_NOT_DEFERRED_KHR => {
+                let _ = unsafe { get_result(device.handle(), operation) };
+                unsafe { destroy(device.handle(), operation, std::ptr::null()) };
+            }
+            error => {
+                unsafe { destroy(device.handle(), operation, std::ptr::null()) };
+                return Err(format!("vkCreateRayTracingPipelinesKHR: {error}"));
+            }
+        }
+    } else if result != vk::Result::SUCCESS {
+        return Err(format!("vkCreateRayTracingPipelinesKHR: {result}"));
+    }
+    if output.iter().any(|pipeline| pipeline.is_null()) {
+        return Err("vkCreateRayTracingPipelinesKHR returned a null pipeline".to_owned());
+    }
+    Ok(output)
+}
+
 fn run() -> Result<(), String> {
     let directory = PathBuf::from(
         std::env::var_os("LAMPAS_PROBE_SHADER_DIR")
@@ -963,18 +1086,10 @@ fn run() -> Result<(), String> {
         .max_pipeline_ray_recursion_depth(2)
         .layout(layout)
         .base_pipeline_index(-1);
-    let pipeline = unsafe {
-        ray_tracing_device.create_ray_tracing_pipelines(
-            vk::DeferredOperationKHR::null(),
-            vk::PipelineCache::null(),
-            &[pipeline_info],
-            None,
-        )
-    }
-    .map_err(|(_, error)| format!("ray tracing pipeline: {error}"))?
-    .into_iter()
-    .next()
-    .ok_or_else(|| "ray tracing pipeline creation returned no pipeline".to_owned())?;
+    let pipeline = unsafe { create_ray_tracing_pipelines(&instance, &device, &[pipeline_info]) }?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "ray tracing pipeline creation returned no pipeline".to_owned())?;
     let handle_size = found.properties.shader_group_handle_size as usize;
     let handles = unsafe {
         ray_tracing_device.get_ray_tracing_shader_group_handles(
@@ -1032,14 +1147,9 @@ fn run() -> Result<(), String> {
         .library_interface(&interface)
         .base_pipeline_index(-1);
     let libraries = unsafe {
-        ray_tracing_device.create_ray_tracing_pipelines(
-            vk::DeferredOperationKHR::null(),
-            vk::PipelineCache::null(),
-            &[library_info, hit_library_info],
-            None,
-        )
+        create_ray_tracing_pipelines(&instance, &device, &[library_info, hit_library_info])
     }
-    .map_err(|(_, error)| format!("ray tracing pipeline libraries: {error}"))?;
+    .map_err(|error| format!("ray tracing pipeline libraries: {error}"))?;
     if libraries.len() != 2 {
         return Err("ray tracing pipeline library creation returned fewer pipelines".to_owned());
     }
@@ -1052,18 +1162,14 @@ fn run() -> Result<(), String> {
         .library_info(&linked_library_info)
         .library_interface(&interface)
         .base_pipeline_index(-1);
-    let linked_pipeline = unsafe {
-        ray_tracing_device.create_ray_tracing_pipelines(
-            vk::DeferredOperationKHR::null(),
-            vk::PipelineCache::null(),
-            &[linked_info],
-            None,
-        )
-    }
-    .map_err(|(_, error)| format!("linked ray tracing pipeline: {error}"))?
-    .into_iter()
-    .next()
-    .ok_or_else(|| "linked ray tracing pipeline creation returned no pipeline".to_owned())?;
+    let linked_pipeline =
+        unsafe { create_ray_tracing_pipelines(&instance, &device, &[linked_info]) }
+            .map_err(|error| format!("linked ray tracing pipeline: {error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                "linked ray tracing pipeline creation returned no pipeline".to_owned()
+            })?;
     let linked_group_count = 8usize;
     let linked_handles = unsafe {
         ray_tracing_device.get_ray_tracing_shader_group_handles(

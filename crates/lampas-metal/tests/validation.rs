@@ -1069,3 +1069,64 @@ fn metal_replay_validation_checks_metal4_attachment_views_and_barriers() {
     );
     assert_error(&report, "argument table texture references resource 999");
 }
+
+#[test]
+fn metal_replay_validation_accepts_indirect_command_buffer_argument_binding() {
+    let dir = TempDir::new("metal4-icb");
+    let mut capture = load(&dir);
+    capture.resources.insert(
+        id(25),
+        file::Resource {
+            id: id(25),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "icb".to_owned(),
+                kind: md::ResourceKind::IndirectCommandBuffer(md::IndirectCommandBufferDesc {
+                    command_types: 1,
+                    inherit_pipeline_state: false,
+                    inherit_buffers: false,
+                    inherit_depth_stencil_state: false,
+                    inherit_depth_bias: false,
+                    inherit_depth_clip_mode: false,
+                    inherit_cull_mode: false,
+                    inherit_front_facing_winding: false,
+                    inherit_triangle_fill_mode: false,
+                    max_command_count: 4,
+                    max_vertex_buffer_bind_count: 1,
+                    max_fragment_buffer_bind_count: 0,
+                    max_kernel_buffer_bind_count: 0,
+                    max_kernel_threadgroup_memory_bind_count: 0,
+                    max_object_buffer_bind_count: 0,
+                    max_mesh_buffer_bind_count: 0,
+                    max_object_threadgroup_memory_bind_count: 0,
+                    support_ray_tracing: false,
+                    support_dynamic_attribute_stride: false,
+                    support_color_attachment_mapping: false,
+                    options: 0,
+                }),
+            },
+        },
+    );
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginCompute,
+            md::Command::SetComputePipelineState(Some(id(13))),
+            md::Command::SetComputeArgumentTable(Some(id(24))),
+            md::Command::SetArgumentTableState {
+                table: id(24),
+                state: md::ArgumentTableState {
+                    buffers: vec![(0, md::ArgumentBufferBinding::Resource { resource: id(25) })],
+                    textures: Vec::new(),
+                    samplers: Vec::new(),
+                },
+            },
+            md::Command::DispatchThreadgroups {
+                groups: [1, 1, 1],
+                threads_per_threadgroup: [1, 1, 1],
+            },
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_eq!(report.errors, 0, "{report:?}");
+}

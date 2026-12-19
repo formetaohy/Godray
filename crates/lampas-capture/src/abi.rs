@@ -240,6 +240,15 @@ pub fn verify() {
         let _: vk::PFN_vkCreateRayTracingPipelinesNV =
             same(crate::object::create_ray_tracing_pipelines_nv);
         let _: vk::PFN_vkCompileDeferredNV = same(crate::object::compile_deferred_nv);
+        let _: vk::PFN_vkCreateDeferredOperationKHR =
+            same(crate::deferred::create_deferred_operation);
+        let _: vk::PFN_vkDestroyDeferredOperationKHR =
+            same(crate::deferred::destroy_deferred_operation);
+        let _: vk::PFN_vkGetDeferredOperationMaxConcurrencyKHR =
+            same(crate::deferred::get_deferred_operation_max_concurrency);
+        let _: vk::PFN_vkGetDeferredOperationResultKHR =
+            same(crate::deferred::get_deferred_operation_result);
+        let _: vk::PFN_vkDeferredOperationJoinKHR = same(crate::deferred::deferred_operation_join);
         let _: vk::PFN_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR =
             same(crate::object::get_ray_tracing_capture_replay_shader_group_handles);
         let _: vk::PFN_vkGetImageViewHandleNVX = same(crate::object::get_image_view_handle_nvx);

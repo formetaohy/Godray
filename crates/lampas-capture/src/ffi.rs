@@ -2145,6 +2145,12 @@ pub struct DeviceNext {
         Option<crate::external_compute::FnDestroyExternalComputeQueueNv>,
     pub get_external_compute_queue_data_nv:
         Option<crate::external_compute::FnGetExternalComputeQueueDataNv>,
+    pub create_deferred_operation_khr: Option<vk::PFN_vkCreateDeferredOperationKHR>,
+    pub destroy_deferred_operation_khr: Option<vk::PFN_vkDestroyDeferredOperationKHR>,
+    pub get_deferred_operation_max_concurrency_khr:
+        Option<vk::PFN_vkGetDeferredOperationMaxConcurrencyKHR>,
+    pub get_deferred_operation_result_khr: Option<vk::PFN_vkGetDeferredOperationResultKHR>,
+    pub deferred_operation_join_khr: Option<vk::PFN_vkDeferredOperationJoinKHR>,
     pub create_command_pool: FnCreateCommandPool,
     pub destroy_command_pool: FnDestroyCommandPool,
     pub create_query_pool: FnCreateQueryPool,
@@ -2921,6 +2927,15 @@ impl DeviceNext {
                 get_external_compute_queue_data_nv: load_optional!(
                     c"vkGetExternalComputeQueueDataNV"
                 ),
+                create_deferred_operation_khr: load_optional!(c"vkCreateDeferredOperationKHR"),
+                destroy_deferred_operation_khr: load_optional!(c"vkDestroyDeferredOperationKHR"),
+                get_deferred_operation_max_concurrency_khr: load_optional!(
+                    c"vkGetDeferredOperationMaxConcurrencyKHR"
+                ),
+                get_deferred_operation_result_khr: load_optional!(
+                    c"vkGetDeferredOperationResultKHR"
+                ),
+                deferred_operation_join_khr: load_optional!(c"vkDeferredOperationJoinKHR"),
                 create_command_pool: load!(c"vkCreateCommandPool"),
                 destroy_command_pool: load!(c"vkDestroyCommandPool"),
                 create_query_pool: load!(c"vkCreateQueryPool"),

@@ -2916,7 +2916,13 @@ impl SubmissionOrder {
                         ..
                     }
                     | lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { .. }
-                    | lampas_model::vulkan::HostEventKind::ExternalComputeQueueData { .. } => {}
+                    | lampas_model::vulkan::HostEventKind::ExternalComputeQueueData { .. }
+                    | lampas_model::vulkan::HostEventKind::DeferredOperationCreate { .. }
+                    | lampas_model::vulkan::HostEventKind::DeferredOperationDestroy { .. }
+                    | lampas_model::vulkan::HostEventKind::DeferredOperationSubmit { .. }
+                    | lampas_model::vulkan::HostEventKind::DeferredOperationMaxConcurrency { .. }
+                    | lampas_model::vulkan::HostEventKind::DeferredOperationJoin { .. }
+                    | lampas_model::vulkan::HostEventKind::DeferredOperationResult { .. } => {}
                 }
             }
         }

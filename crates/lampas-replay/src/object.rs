@@ -513,6 +513,7 @@ pub struct Scene {
     external_compute_queue_destroys: Vec<Option<crate::context::FnDestroyExternalComputeQueueNv>>,
     pipeline_binary_destroys: Vec<Option<crate::context::FnDestroyPipelineBinaryKhr>>,
     shader_instrumentation_destroys: Vec<Option<crate::context::FnDestroyShaderInstrumentationArm>>,
+    deferred_operation_destroys: Vec<Option<vk::PFN_vkDestroyDeferredOperationKHR>>,
     cuda_module_destroys: Vec<Option<vk::PFN_vkDestroyCudaModuleNV>>,
     cuda_function_destroys: Vec<Option<vk::PFN_vkDestroyCudaFunctionNV>>,
     cu_module_destroys: Vec<Option<vk::PFN_vkDestroyCuModuleNVX>>,
@@ -542,6 +543,7 @@ pub struct Scene {
         HashMap<ObjectId, lampas_model::vulkan::external_compute::ExternalComputeQueueNv>,
     pub pipeline_binaries: HashMap<ObjectId, u64>,
     pub shader_instrumentations: HashMap<ObjectId, u64>,
+    pub deferred_operations: HashMap<ObjectId, vk::DeferredOperationKHR>,
     pub cuda_modules: HashMap<ObjectId, vk::CudaModuleNV>,
     pub cuda_functions: HashMap<ObjectId, vk::CudaFunctionNV>,
     pub cu_modules: HashMap<ObjectId, vk::CuModuleNVX>,
@@ -732,6 +734,11 @@ impl Scene {
                 .iter()
                 .map(|realm| realm.optional.destroy_shader_instrumentation_arm)
                 .collect(),
+            deferred_operation_destroys: federation
+                .realms
+                .iter()
+                .map(|realm| realm.optional.destroy_deferred_operation_khr)
+                .collect(),
             cuda_module_destroys: federation
                 .realms
                 .iter()
@@ -793,6 +800,7 @@ impl Scene {
             external_compute_queues: HashMap::new(),
             pipeline_binaries: HashMap::new(),
             shader_instrumentations: HashMap::new(),
+            deferred_operations: HashMap::new(),
             cuda_modules: HashMap::new(),
             cuda_functions: HashMap::new(),
             cu_modules: HashMap::new(),
@@ -1034,6 +1042,36 @@ impl Scene {
             if let Object::GpaSession(session) = &entry.object {
                 let context = federation.object_realm(capture, entry.id)?;
                 scene.create_gpa_session(context, entry.id, session)?;
+            }
+        }
+        for entry in capture.objects.iter() {
+            if let Object::DeferredOperation = &entry.object {
+                let context = federation.object_realm(capture, entry.id)?;
+                let create = context
+                    .optional
+                    .create_deferred_operation_khr
+                    .ok_or(Error::MissingExtension(
+                        "VK_KHR_deferred_host_operations, which replay needs to recreate deferred operations",
+                    ))?;
+                let mut handle = vk::DeferredOperationKHR::null();
+                let result = unsafe {
+                    create(
+                        context.device.handle(),
+                        std::ptr::null(),
+                        std::ptr::from_mut(&mut handle),
+                    )
+                };
+                if result != vk::Result::SUCCESS || handle.is_null() {
+                    return Err(Error::Vulkan {
+                        call: "vkCreateDeferredOperationKHR",
+                        source: if result == vk::Result::SUCCESS {
+                            vk::Result::ERROR_UNKNOWN
+                        } else {
+                            result
+                        },
+                    });
+                }
+                scene.deferred_operations.insert(entry.id, handle);
             }
         }
         for entry in capture.objects.iter() {
@@ -3493,6 +3531,26 @@ impl Scene {
 
     pub fn owner(&self, id: ObjectId) -> Result<usize, Error> {
         self.owners.get(&id).copied().ok_or(Error::MissingOwner(id))
+    }
+
+    pub fn deferred_operation(&self, id: ObjectId) -> Result<vk::DeferredOperationKHR, Error> {
+        self.deferred_operations
+            .get(&id)
+            .copied()
+            .ok_or(Error::MissingObject(id.raw()))
+    }
+
+    pub fn destroy_deferred_operation(&mut self, id: ObjectId) -> Result<(), Error> {
+        let Some(handle) = self.deferred_operations.remove(&id) else {
+            return Ok(());
+        };
+        let realm = self.owner(id)?;
+        if let Some(destroy) = self.deferred_operation_destroys[realm] {
+            unsafe {
+                destroy(self.devices[realm].handle(), handle, std::ptr::null());
+            }
+        }
+        Ok(())
     }
 
     pub fn acceleration_loader(&self, realm: usize) -> &ash::khr::acceleration_structure::Device {
@@ -6196,6 +6254,12 @@ impl Scene {
             for (id, handle) in std::mem::take(&mut self.pipeline_binaries) {
                 let realm = owners.get(&id).copied().unwrap_or(0);
                 if let Some(destroy) = self.pipeline_binary_destroys[realm] {
+                    destroy(devices[realm].handle(), handle, std::ptr::null());
+                }
+            }
+            for (id, handle) in std::mem::take(&mut self.deferred_operations) {
+                let realm = owners.get(&id).copied().unwrap_or(0);
+                if let Some(destroy) = self.deferred_operation_destroys[realm] {
                     destroy(devices[realm].handle(), handle, std::ptr::null());
                 }
             }

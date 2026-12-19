@@ -398,7 +398,6 @@ mod tests {
     fn passthrough_entries_are_not_trapped_and_blocked_entries_are_registered() {
         assert!(device_trap(b"vkGetImageMemoryRequirements").is_none());
         assert!(device_trap(b"vkCreateDescriptorPool").is_none());
-        assert!(device_trap(b"vkCreateDeferredOperationKHR").is_some());
         let first = device_trap(b"vkCreateDeferredOperationKHR").unwrap();
         let second = device_trap(b"vkCreateDeferredOperationKHR").unwrap();
         assert_eq!(first as usize, second as usize);

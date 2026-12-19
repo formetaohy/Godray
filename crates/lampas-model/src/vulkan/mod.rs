@@ -3,6 +3,7 @@ pub mod binary;
 pub mod command;
 pub mod content;
 pub mod data_graph;
+pub mod deferred;
 pub mod execution_graph;
 pub mod external_compute;
 pub mod fault;
@@ -50,6 +51,7 @@ pub use content::{
     Completeness, Content, ContentGap, ContentLayer, ContentSamples, ContentSnapshot, ContentStage,
     ContentVerifier, LayerData, MemoryContentRange, SparseRange,
 };
+pub use deferred::DeferredOperationKind;
 pub use execution_graph::{
     DispatchGraphCountInfoAmdx, DispatchGraphInfoAmdx, ExecutionGraphNode, ExecutionGraphPipeline,
     ExecutionGraphPipelineScratchSizeAmdx, GraphDispatchInfo,

@@ -5,6 +5,7 @@ use crate::codec::{get_bytes, get_option_u32, get_vec, put_bytes, put_option_u32
 use crate::error::Result;
 use crate::vulkan::HostSerializedStructure;
 use crate::vulkan::RenderPassTileShading;
+use crate::vulkan::deferred::DeferredOperationKind;
 use crate::vulkan::gpa::{GpaClockModeInfo, GpaDeviceClockInfo, MAX_GPA_RESULT_BYTES};
 use crate::vulkan::object::{
     CustomResolve, RenderingAttachmentLocation, RenderingInputAttachmentIndex,
@@ -698,6 +699,29 @@ pub enum HostEventKind {
         device_index: u32,
         data: Vec<u8>,
     },
+    DeferredOperationCreate {
+        operation: ObjectId,
+    },
+    DeferredOperationDestroy {
+        operation: ObjectId,
+    },
+    DeferredOperationSubmit {
+        operation: ObjectId,
+        kind: DeferredOperationKind,
+        count: u32,
+    },
+    DeferredOperationMaxConcurrency {
+        operation: ObjectId,
+        concurrency: u32,
+    },
+    DeferredOperationJoin {
+        operation: ObjectId,
+        result: i32,
+    },
+    DeferredOperationResult {
+        operation: ObjectId,
+        result: i32,
+    },
 }
 
 impl HostEventKind {
@@ -726,6 +750,12 @@ impl HostEventKind {
     const WRITE_ACCELERATION_STRUCTURES_PROPERTIES: u8 = 22;
     const WRITE_MICROMAPS_PROPERTIES: u8 = 23;
     const EXTERNAL_COMPUTE_QUEUE_DATA: u8 = 24;
+    const DEFERRED_OPERATION_CREATE: u8 = 25;
+    const DEFERRED_OPERATION_DESTROY: u8 = 26;
+    const DEFERRED_OPERATION_SUBMIT: u8 = 27;
+    const DEFERRED_OPERATION_MAX_CONCURRENCY: u8 = 28;
+    const DEFERRED_OPERATION_JOIN: u8 = 29;
+    const DEFERRED_OPERATION_RESULT: u8 = 30;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -939,6 +969,42 @@ impl HostEventKind {
                 writer.count(data.len())?;
                 writer.bytes(data);
             }
+            Self::DeferredOperationCreate { operation } => {
+                writer.u8(Self::DEFERRED_OPERATION_CREATE);
+                writer.u32(operation.raw());
+            }
+            Self::DeferredOperationDestroy { operation } => {
+                writer.u8(Self::DEFERRED_OPERATION_DESTROY);
+                writer.u32(operation.raw());
+            }
+            Self::DeferredOperationSubmit {
+                operation,
+                kind,
+                count,
+            } => {
+                writer.u8(Self::DEFERRED_OPERATION_SUBMIT);
+                writer.u32(operation.raw());
+                kind.encode(writer);
+                writer.u32(*count);
+            }
+            Self::DeferredOperationMaxConcurrency {
+                operation,
+                concurrency,
+            } => {
+                writer.u8(Self::DEFERRED_OPERATION_MAX_CONCURRENCY);
+                writer.u32(operation.raw());
+                writer.u32(*concurrency);
+            }
+            Self::DeferredOperationJoin { operation, result }
+            | Self::DeferredOperationResult { operation, result } => {
+                writer.u8(if matches!(self, Self::DeferredOperationJoin { .. }) {
+                    Self::DEFERRED_OPERATION_JOIN
+                } else {
+                    Self::DEFERRED_OPERATION_RESULT
+                });
+                writer.u32(operation.raw());
+                writer.i32(*result);
+            }
         }
         Ok(())
     }
@@ -1086,6 +1152,29 @@ impl HostEventKind {
                     data: reader.slice(length)?.to_vec(),
                 }
             }
+            Self::DEFERRED_OPERATION_CREATE => Self::DeferredOperationCreate {
+                operation: ObjectId::from_raw(reader.u32()?),
+            },
+            Self::DEFERRED_OPERATION_DESTROY => Self::DeferredOperationDestroy {
+                operation: ObjectId::from_raw(reader.u32()?),
+            },
+            Self::DEFERRED_OPERATION_SUBMIT => Self::DeferredOperationSubmit {
+                operation: ObjectId::from_raw(reader.u32()?),
+                kind: DeferredOperationKind::decode(reader)?,
+                count: reader.u32()?,
+            },
+            Self::DEFERRED_OPERATION_MAX_CONCURRENCY => Self::DeferredOperationMaxConcurrency {
+                operation: ObjectId::from_raw(reader.u32()?),
+                concurrency: reader.u32()?,
+            },
+            Self::DEFERRED_OPERATION_JOIN => Self::DeferredOperationJoin {
+                operation: ObjectId::from_raw(reader.u32()?),
+                result: reader.i32()?,
+            },
+            Self::DEFERRED_OPERATION_RESULT => Self::DeferredOperationResult {
+                operation: ObjectId::from_raw(reader.u32()?),
+                result: reader.i32()?,
+            },
             kind => {
                 return Err(crate::error::Error::UnknownTag {
                     kind: "host event",

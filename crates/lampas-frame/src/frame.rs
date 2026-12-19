@@ -2618,6 +2618,58 @@ impl<'a> Walker<'a> {
                                 data.len()
                             ),
                         ),
+                        lampas_model::vulkan::HostEventKind::DeferredOperationCreate { operation } => (
+                            EventKind::Event,
+                            format!("Create {} on the host", capture.object_label(*operation)),
+                        ),
+                        lampas_model::vulkan::HostEventKind::DeferredOperationDestroy {
+                            operation,
+                        } => (
+                            EventKind::Event,
+                            format!("Destroy {} on the host", capture.object_label(*operation)),
+                        ),
+                        lampas_model::vulkan::HostEventKind::DeferredOperationSubmit {
+                            operation,
+                            kind,
+                            count,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "Submit deferred {} ({count} item(s)) to {} on the host",
+                                kind.name(),
+                                capture.object_label(*operation)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::DeferredOperationMaxConcurrency {
+                            operation,
+                            concurrency,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "Query max concurrency {concurrency} of {} on the host",
+                                capture.object_label(*operation)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::DeferredOperationJoin {
+                            operation,
+                            result,
+                        } => (
+                            EventKind::Event,
+                            format!(
+                                "Join {} returned result {result} on the host",
+                                capture.object_label(*operation)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::DeferredOperationResult {
+                            operation,
+                            result,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "Query {} result {result} on the host",
+                                capture.object_label(*operation)
+                            ),
+                        ),
                     };
                     let edges = host_acceleration_edges(&event.kind);
                     let index = self.push_leaf_with(kind, label, edges);

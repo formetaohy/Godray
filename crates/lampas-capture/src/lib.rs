@@ -11,6 +11,7 @@ mod coverage;
 mod cuda;
 mod data_graph;
 mod dedup;
+mod deferred;
 mod descblob;
 mod dgc;
 mod dgctarget;

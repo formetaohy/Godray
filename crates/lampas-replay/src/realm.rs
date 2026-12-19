@@ -1263,6 +1263,11 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         create_external_compute_queue_nv: None,
         destroy_external_compute_queue_nv: None,
         get_external_compute_queue_data_nv: None,
+        create_deferred_operation_khr: None,
+        destroy_deferred_operation_khr: None,
+        get_deferred_operation_max_concurrency_khr: None,
+        get_deferred_operation_result_khr: None,
+        deferred_operation_join_khr: None,
     };
     macro_rules! extended {
         ($field:ident, $name:literal) => {
@@ -1501,6 +1506,23 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
         get_external_compute_queue_data_nv,
         c"vkGetExternalComputeQueueDataNV"
     );
+    extended!(
+        create_deferred_operation_khr,
+        c"vkCreateDeferredOperationKHR"
+    );
+    extended!(
+        destroy_deferred_operation_khr,
+        c"vkDestroyDeferredOperationKHR"
+    );
+    extended!(
+        get_deferred_operation_max_concurrency_khr,
+        c"vkGetDeferredOperationMaxConcurrencyKHR"
+    );
+    extended!(
+        get_deferred_operation_result_khr,
+        c"vkGetDeferredOperationResultKHR"
+    );
+    extended!(deferred_operation_join_khr, c"vkDeferredOperationJoinKHR");
     extended!(cmd_begin_custom_resolve_ext, c"vkCmdBeginCustomResolveEXT");
     extended!(write_resource_descriptors, c"vkWriteResourceDescriptorsEXT");
     extended!(write_sampler_descriptors, c"vkWriteSamplerDescriptorsEXT");

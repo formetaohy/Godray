@@ -113,12 +113,26 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
         return result;
     };
     let mut argument_states: BTreeMap<ObjectId, md::ArgumentTableState> = BTreeMap::new();
+    let mut render_arguments: [Option<ObjectId>; 5] = [None; 5];
+    let mut compute_argument: Option<ObjectId> = None;
     let mut machine_learning_pipeline = None;
     let mut machine_learning_table = None;
     let mut render_pipeline = None;
     let mut compute_pipeline = None;
     for (index, command) in entry.commands.iter().enumerate() {
         let mut accesses = command_accesses(capture, frame, command);
+        if command_consumes_arguments(command) {
+            for resource in argument_table_indirect_command_buffers(
+                capture,
+                &argument_states,
+                render_arguments
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(compute_argument)),
+            ) {
+                push_access(&mut accesses, resource, Access::ReadWrite);
+            }
+        }
         match command {
             md::Command::BeginMachineLearning => {
                 machine_learning_pipeline = None;
@@ -133,15 +147,36 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
             md::Command::SetArgumentTableState { table, state } => {
                 argument_states.insert(*table, state.clone());
             }
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                for (bit, slot) in render_arguments.iter_mut().enumerate() {
+                    if stages & (1 << bit) != 0 {
+                        *slot = Some(*table);
+                    }
+                }
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                compute_argument = *table;
+            }
             md::Command::SetRenderPipelineState(pipeline) => render_pipeline = *pipeline,
             md::Command::SetComputePipelineState(pipeline) => compute_pipeline = *pipeline,
-            md::Command::BeginRenderPass(_) => render_pipeline = None,
-            md::Command::BeginCompute => compute_pipeline = None,
+            md::Command::BeginRenderPass(_) => {
+                render_pipeline = None;
+                render_arguments = [None; 5];
+            }
+            md::Command::BeginCompute => {
+                compute_pipeline = None;
+                compute_argument = None;
+            }
+            md::Command::BeginBlit => {
+                compute_argument = None;
+            }
             md::Command::EndEncoding => {
                 machine_learning_pipeline = None;
                 machine_learning_table = None;
                 render_pipeline = None;
                 compute_pipeline = None;
+                render_arguments = [None; 5];
+                compute_argument = None;
             }
             md::Command::DispatchNetwork { .. } => {
                 if let (Some(pipeline), Some(table)) =
@@ -343,6 +378,62 @@ fn view_resource(capture: &Capture, id: ObjectId) -> ObjectId {
             md::TextureViewSource::Texture { texture, .. } => *texture,
             md::TextureViewSource::Buffer { buffer, .. } => *buffer,
         })
+}
+
+fn is_indirect_command_buffer(capture: &Capture, resource: ObjectId) -> bool {
+    matches!(
+        capture
+            .resources
+            .get(&resource)
+            .map(|entry| &entry.resource.kind),
+        Some(md::ResourceKind::IndirectCommandBuffer(_))
+    )
+}
+
+fn argument_table_indirect_command_buffers(
+    capture: &Capture,
+    argument_states: &BTreeMap<ObjectId, md::ArgumentTableState>,
+    tables: impl IntoIterator<Item = Option<ObjectId>>,
+) -> Vec<ObjectId> {
+    let mut seen = BTreeSet::new();
+    let mut resources = Vec::new();
+    for table in tables.into_iter().flatten() {
+        let Some(state) = argument_states.get(&table) else {
+            continue;
+        };
+        for (_, binding) in &state.buffers {
+            let md::ArgumentBufferBinding::Resource { resource } = binding else {
+                continue;
+            };
+            if is_indirect_command_buffer(capture, *resource) && seen.insert(*resource) {
+                resources.push(*resource);
+            }
+        }
+    }
+    resources
+}
+
+const RENDER_ARGUMENT_STAGES: [&str; 5] = ["vertex", "fragment", "tile", "object", "mesh"];
+
+fn command_consumes_arguments(command: &md::Command) -> bool {
+    matches!(
+        command,
+        md::Command::DrawPrimitives(_)
+            | md::Command::DrawIndexedPrimitives(_)
+            | md::Command::DrawPatches(_)
+            | md::Command::DrawIndexedPatches(_)
+            | md::Command::DrawPrimitivesIndirect { .. }
+            | md::Command::DrawIndexedPrimitivesIndirect { .. }
+            | md::Command::DrawMeshThreadgroups { .. }
+            | md::Command::DrawMeshThreads { .. }
+            | md::Command::DrawMeshThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadgroups { .. }
+            | md::Command::DispatchThreads { .. }
+            | md::Command::DispatchThreadgroupsIndirect { .. }
+            | md::Command::DispatchThreadsIndirect { .. }
+            | md::Command::DispatchThreadsPerTile { .. }
+            | md::Command::ExecuteIndirect { .. }
+    )
 }
 
 fn push_access(out: &mut Vec<ResourceAccess>, resource: ObjectId, access: Access) {
@@ -848,6 +939,8 @@ struct MetalState {
     compute_argument: Option<ObjectId>,
     machine_learning_pipeline: Option<ObjectId>,
     machine_learning_argument: Option<ObjectId>,
+    render_indirect_buffers: [BTreeMap<u32, ObjectId>; 5],
+    compute_indirect_buffers: BTreeMap<u32, ObjectId>,
 }
 
 impl MetalState {
@@ -855,6 +948,8 @@ impl MetalState {
         self.vertex_buffers.clear();
         self.fragment_buffers.clear();
         self.compute_buffers.clear();
+        self.render_indirect_buffers = std::array::from_fn(|_| BTreeMap::new());
+        self.compute_indirect_buffers.clear();
         for (stage, slot) in self.render_arguments.iter().enumerate() {
             let Some(table) = slot else {
                 continue;
@@ -862,12 +957,20 @@ impl MetalState {
             let Some(state) = self.argument_states.get(table) else {
                 continue;
             };
-            let target = match stage {
-                0 => &mut self.vertex_buffers,
-                1 => &mut self.fragment_buffers,
-                _ => continue,
-            };
             for (index, binding) in &state.buffers {
+                if let md::ArgumentBufferBinding::Resource { resource } = binding
+                    && is_indirect_command_buffer(capture, *resource)
+                {
+                    self.render_indirect_buffers[stage].insert(*index, *resource);
+                }
+                let target = match stage {
+                    0 => Some(&mut self.vertex_buffers),
+                    1 => Some(&mut self.fragment_buffers),
+                    _ => None,
+                };
+                let Some(target) = target else {
+                    continue;
+                };
                 let entry = match binding {
                     md::ArgumentBufferBinding::Cleared => (None, 0),
                     md::ArgumentBufferBinding::Resource { resource } => {
@@ -891,6 +994,11 @@ impl MetalState {
             && let Some(state) = self.argument_states.get(&table)
         {
             for (index, binding) in &state.buffers {
+                if let md::ArgumentBufferBinding::Resource { resource } = binding
+                    && is_indirect_command_buffer(capture, *resource)
+                {
+                    self.compute_indirect_buffers.insert(*index, *resource);
+                }
                 let entry = match binding {
                     md::ArgumentBufferBinding::Cleared => (None, 0),
                     md::ArgumentBufferBinding::Resource { resource } => {
@@ -910,6 +1018,19 @@ impl MetalState {
                 self.compute_buffers.insert(*index, entry);
             }
         }
+    }
+
+    fn indirect_command_buffers(&self) -> Vec<(&'static str, u32, ObjectId)> {
+        let mut bindings = Vec::new();
+        for (stage, buckets) in self.render_indirect_buffers.iter().enumerate() {
+            for (slot, resource) in buckets {
+                bindings.push((RENDER_ARGUMENT_STAGES[stage], *slot, *resource));
+            }
+        }
+        for (slot, resource) in &self.compute_indirect_buffers {
+            bindings.push(("compute", *slot, *resource));
+        }
+        bindings
     }
 }
 
@@ -954,6 +1075,8 @@ fn metal_state(
         compute_argument: None,
         machine_learning_pipeline: None,
         machine_learning_argument: None,
+        render_indirect_buffers: std::array::from_fn(|_| BTreeMap::new()),
+        compute_indirect_buffers: BTreeMap::new(),
     };
     for command in commands.iter().take(event as usize) {
         match command {
@@ -984,6 +1107,7 @@ fn metal_state(
                 state.winding = None;
                 state.fill_mode = None;
                 state.render_arguments = [None; 5];
+                state.compute_argument = None;
                 state.refresh_argument_buffers(capture);
             }
             md::Command::BeginCompute => {
@@ -992,23 +1116,34 @@ fn metal_state(
                 state.compute_buffers.clear();
                 state.compute_bytes.clear();
                 state.compute_argument = None;
+                state.render_arguments = [None; 5];
                 state.refresh_argument_buffers(capture);
             }
             md::Command::BeginBlit => {
                 state.render_pass_active = false;
                 state.compute_argument = None;
+                state.render_arguments = [None; 5];
                 state.refresh_argument_buffers(capture);
             }
             md::Command::BeginAccelerationStructure => {
                 state.render_pass_active = false;
+                state.compute_argument = None;
+                state.render_arguments = [None; 5];
+                state.refresh_argument_buffers(capture);
             }
             md::Command::BeginMachineLearning => {
                 state.render_pass_active = false;
+                state.compute_argument = None;
+                state.render_arguments = [None; 5];
+                state.refresh_argument_buffers(capture);
                 state.machine_learning_pipeline = None;
                 state.machine_learning_argument = None;
             }
             md::Command::EndEncoding => {
                 state.render_pass_active = false;
+                state.compute_argument = None;
+                state.render_arguments = [None; 5];
+                state.refresh_argument_buffers(capture);
             }
             md::Command::SetRenderPipelineState(pipeline) => state.render_pipeline = *pipeline,
             md::Command::SetComputePipelineState(pipeline) => state.compute_pipeline = *pipeline,
@@ -1337,7 +1472,17 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
             .join(",");
         report.extra.push(format!("fragment-bytes {bytes}"));
     }
-    let accesses = command_accesses(capture, frame, command);
+    let indirect_bindings = state.indirect_command_buffers();
+    for (stage, slot, resource) in &indirect_bindings {
+        report.extra.push(format!(
+            "indirect-command-buffer {stage} {slot} resource {}",
+            resource.raw()
+        ));
+    }
+    let mut accesses = command_accesses(capture, frame, command);
+    for (_, _, resource) in &indirect_bindings {
+        push_access(&mut accesses, *resource, Access::ReadWrite);
+    }
     let unique: BTreeSet<u32> = accesses
         .iter()
         .map(|access| access.resource.raw())

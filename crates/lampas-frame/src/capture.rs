@@ -673,6 +673,12 @@ impl FrameOpIndexCache {
                             | lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap { .. }
                             | lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties { .. }
                             | lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { .. }
+                            | lampas_model::vulkan::HostEventKind::DeferredOperationCreate { .. }
+                            | lampas_model::vulkan::HostEventKind::DeferredOperationDestroy { .. }
+                            | lampas_model::vulkan::HostEventKind::DeferredOperationSubmit { .. }
+                            | lampas_model::vulkan::HostEventKind::DeferredOperationMaxConcurrency { .. }
+                            | lampas_model::vulkan::HostEventKind::DeferredOperationJoin { .. }
+                            | lampas_model::vulkan::HostEventKind::DeferredOperationResult { .. }
                     ) =>
                 {
                     sparse.push(position);

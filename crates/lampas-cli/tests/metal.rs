@@ -2805,6 +2805,150 @@ fn write_mtl4_capture(path: &Path) {
 }
 
 #[test]
+fn metal4_argument_table_binds_indirect_command_buffer() {
+    let dir = TempDir::new("mtl4-icb");
+    let capture = dir.path().join("icb.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            executable: "probe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 3,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "icb".to_owned(),
+                kind: md::ResourceKind::IndirectCommandBuffer(md::IndirectCommandBufferDesc {
+                    command_types: 1,
+                    inherit_pipeline_state: false,
+                    inherit_buffers: false,
+                    inherit_depth_stencil_state: false,
+                    inherit_depth_bias: false,
+                    inherit_depth_clip_mode: false,
+                    inherit_cull_mode: false,
+                    inherit_front_facing_winding: false,
+                    inherit_triangle_fill_mode: false,
+                    max_command_count: 4,
+                    max_vertex_buffer_bind_count: 1,
+                    max_fragment_buffer_bind_count: 0,
+                    max_kernel_buffer_bind_count: 0,
+                    max_kernel_threadgroup_memory_bind_count: 0,
+                    max_object_buffer_bind_count: 0,
+                    max_mesh_buffer_bind_count: 0,
+                    max_object_threadgroup_memory_bind_count: 0,
+                    support_ray_tracing: false,
+                    support_dynamic_attribute_stride: false,
+                    support_color_attachment_mapping: false,
+                    options: 0,
+                }),
+            },
+        },
+        md::Record::Library {
+            id: id(2),
+            library: md::Library {
+                source: true,
+                data: b"kernel void producer() {}".to_vec(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
+            },
+        },
+        md::Record::Function {
+            id: id(3),
+            function: md::Function {
+                library: id(2),
+                name: "producer".to_owned(),
+            },
+        },
+        md::Record::ComputePipeline {
+            id: id(4),
+            desc: md::ComputePipelineDesc { function: id(3) },
+        },
+        md::Record::ArgumentTable {
+            id: id(5),
+            desc: md::ArgumentTableDesc {
+                max_buffer_bind_count: 1,
+                max_texture_bind_count: 0,
+                max_sampler_state_bind_count: 0,
+                initialize_bindings: true,
+                support_attribute_strides: false,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginCompute,
+                md::Command::SetComputePipelineState(Some(id(4))),
+                md::Command::SetComputeArgumentTable(Some(id(5))),
+                md::Command::SetArgumentTableState {
+                    table: id(5),
+                    state: md::ArgumentTableState {
+                        buffers: vec![(0, md::ArgumentBufferBinding::Resource { resource: id(1) })],
+                        textures: Vec::new(),
+                        samplers: Vec::new(),
+                    },
+                },
+                md::Command::DispatchThreadgroups {
+                    groups: [1, 1, 1],
+                    threads_per_threadgroup: [1, 1, 1],
+                },
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    metal_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let events = run_command(format!("events {quoted_capture}"));
+    assert_eq!(events.code, 0, "{}", events.text);
+    assert!(
+        events
+            .text
+            .contains("argument-table-state 5 buffers 1 textures 0 samplers 0"),
+        "{}",
+        events.text
+    );
+    let draw = run_command(format!("draw {quoted_capture} 5"));
+    assert_eq!(draw.code, 0, "{}", draw.text);
+    assert!(draw.text.contains("pipeline-compute"), "{}", draw.text);
+    assert!(
+        draw.text
+            .contains("indirect-command-buffer compute 0 resource 1"),
+        "{}",
+        draw.text
+    );
+    assert!(draw.text.contains("event-resources 1"), "{}", draw.text);
+    let usage = run_command(format!("usage {quoted_capture} 1"));
+    assert_eq!(usage.code, 0, "{}", usage.text);
+    assert!(
+        usage.text.contains("resource 1 indirect-command-buffer"),
+        "{}",
+        usage.text
+    );
+    assert!(
+        usage.text.contains("5 read-write dispatch-threadgroups"),
+        "{}",
+        usage.text
+    );
+    let validate = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validate.code, 0, "{}", validate.text);
+    assert!(
+        validate.text.contains("argumentTables 1"),
+        "{}",
+        validate.text
+    );
+}
+
+#[test]
 fn metal4_argument_table_capture_reports_state_and_validation() {
     let dir = TempDir::new("mtl4");
     let capture = dir.path().join("metal4.lcap");

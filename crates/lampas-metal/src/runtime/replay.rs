@@ -21,14 +21,23 @@ use objc2_foundation::{
     NSURL,
 };
 use objc2_metal::{
-    MTL4AlphaToCoverageState, MTL4AlphaToOneState, MTL4ArgumentTable, MTL4ArgumentTableDescriptor,
-    MTL4BinaryFunction, MTL4BinaryFunctionDescriptor, MTL4BinaryFunctionOptions, MTL4BlendState,
+    MTL4AccelerationStructureBoundingBoxGeometryDescriptor, MTL4AccelerationStructureDescriptor,
+    MTL4AccelerationStructureGeometryDescriptor,
+    MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor,
+    MTL4AccelerationStructureMotionTriangleGeometryDescriptor,
+    MTL4AccelerationStructureTriangleGeometryDescriptor, MTL4AlphaToCoverageState,
+    MTL4AlphaToOneState, MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4BinaryFunction,
+    MTL4BinaryFunctionDescriptor, MTL4BinaryFunctionOptions, MTL4BlendState, MTL4BufferRange,
     MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4Compiler,
     MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
-    MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState, MTL4LibraryFunctionDescriptor,
+    MTL4FunctionDescriptor, MTL4IndirectCommandBufferSupportState,
+    MTL4IndirectInstanceAccelerationStructureDescriptor,
+    MTL4InstanceAccelerationStructureDescriptor, MTL4LibraryFunctionDescriptor,
     MTL4LogicalToPhysicalColorAttachmentMappingState, MTL4MachineLearningCommandEncoder,
     MTL4MachineLearningPipelineDescriptor, MTL4MachineLearningPipelineState,
     MTL4MeshRenderPipelineDescriptor, MTL4PipelineStageDynamicLinkingDescriptor,
+    MTL4PrimitiveAccelerationStructureDescriptor, MTL4RenderCommandEncoder,
+    MTL4RenderEncoderOptions, MTL4RenderPassDescriptor,
     MTL4RenderPipelineBinaryFunctionsDescriptor, MTL4RenderPipelineDescriptor,
     MTL4RenderPipelineDynamicLinkingDescriptor, MTL4SpecializedFunctionDescriptor,
     MTL4StaticLinkingDescriptor, MTL4StitchedFunctionDescriptor, MTL4TileRenderPipelineDescriptor,
@@ -826,6 +835,80 @@ struct MlReplayEncoder {
     command_buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
     encoder: Retained<ProtocolObject<dyn MTL4MachineLearningCommandEncoder>>,
     argument_tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+}
+
+enum Mtl4ActiveEncoder {
+    Render(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>),
+    Compute(Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>),
+    MachineLearning(Retained<ProtocolObject<dyn MTL4MachineLearningCommandEncoder>>),
+}
+
+struct Mtl4ReplayEncoder {
+    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    command_buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    encoder: Mtl4ActiveEncoder,
+    argument_tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    color_attachment_maps: Vec<Retained<MTLLogicalToPhysicalColorAttachmentMap>>,
+}
+
+impl Mtl4ReplayEncoder {
+    fn finish(self) -> Mtl4EncoderBlock {
+        let Self {
+            allocator,
+            command_buffer,
+            encoder,
+            argument_tables,
+            color_attachment_maps,
+        } = self;
+        match &encoder {
+            Mtl4ActiveEncoder::Render(encoder) => encoder.endEncoding(),
+            Mtl4ActiveEncoder::Compute(encoder) => encoder.endEncoding(),
+            Mtl4ActiveEncoder::MachineLearning(encoder) => encoder.endEncoding(),
+        }
+        drop(encoder);
+        command_buffer.endCommandBuffer();
+        Mtl4EncoderBlock {
+            _allocator: allocator,
+            command_buffer,
+            _argument_tables: argument_tables,
+            _color_attachment_maps: color_attachment_maps,
+        }
+    }
+}
+
+struct Mtl4EncoderBlock {
+    _allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    command_buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    _argument_tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    _color_attachment_maps: Vec<Retained<MTLLogicalToPhysicalColorAttachmentMap>>,
+}
+
+#[derive(Default)]
+struct Mtl4ArgumentTables {
+    states: BTreeMap<ObjectId, md::ArgumentTableState>,
+    render: [Option<ObjectId>; 5],
+    compute: Option<ObjectId>,
+    machine_learning: Option<ObjectId>,
+}
+
+fn binds_indirect_command_buffer(capture: &file::Capture, commands: &[md::Command]) -> bool {
+    commands.iter().any(|command| {
+        let md::Command::SetArgumentTableState { state, .. } = command else {
+            return false;
+        };
+        state.buffers.iter().any(|(_, binding)| {
+            let md::ArgumentBufferBinding::Resource { resource } = binding else {
+                return false;
+            };
+            matches!(
+                capture
+                    .resources
+                    .get(resource)
+                    .map(|entry| &entry.resource.kind),
+                Some(md::ResourceKind::IndirectCommandBuffer(_))
+            )
+        })
+    })
 }
 
 impl ReplayEncoder {
@@ -5214,10 +5297,20 @@ impl Replay {
         Ok(queue)
     }
 
-    fn build_machine_learning_argument_table(
+    fn build_argument_table(
         &self,
         capture: &file::Capture,
         table: ObjectId,
+    ) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, file::Error> {
+        let state = self.argument_table_state(table).unwrap_or_default();
+        self.build_argument_table_from_state(capture, table, &state)
+    }
+
+    fn build_argument_table_from_state(
+        &self,
+        capture: &file::Capture,
+        table: ObjectId,
+        state: &md::ArgumentTableState,
     ) -> Result<Retained<ProtocolObject<dyn MTL4ArgumentTable>>, file::Error> {
         let desc = capture.argument_tables.get(&table).ok_or_else(|| {
             metal(format!(
@@ -5241,7 +5334,6 @@ impl Replay {
                     ns_error(&error)
                 ))
             })?;
-        let state = self.argument_table_state(table).unwrap_or_default();
         for (index, binding) in &state.buffers {
             let index = *index as usize;
             match binding {
@@ -5277,6 +5369,9 @@ impl Replay {
                             )))
                         }
                         md::ResourceKind::Tensor(_) => self.tensor(*resource)?.gpuResourceID(),
+                        md::ResourceKind::IndirectCommandBuffer(_) => {
+                            self.indirect(*resource)?.gpuResourceID()
+                        }
                         md::ResourceKind::AccelerationStructure(_) => {
                             self.acceleration_structure(*resource)?.gpuResourceID()
                         }
@@ -5288,7 +5383,7 @@ impl Replay {
                         }
                         _ => {
                             return Err(metal(format!(
-                                "Metal machine learning argument table {} cannot bind resource {} of kind {}",
+                                "Metal argument table {} cannot bind resource {} of kind {}",
                                 table.raw(),
                                 resource.raw(),
                                 entry.resource.kind.kind_name()
@@ -5905,6 +6000,352 @@ impl Replay {
                                         slice.offset,
                                         "motion transform count buffer offset",
                                     )?);
+                                }
+                                descriptor.setMotionTransformStride(index(
+                                    motion.stride,
+                                    "motion transform stride",
+                                )?);
+                            }
+                            descriptor.setMotionTransformType(MTLTransformType(index(
+                                u64::from(motion.transform_type),
+                                "motion transform type",
+                            )?
+                                as isize));
+                        }
+                        Ok(descriptor.into_super())
+                    }
+                }
+            }
+        }
+    }
+
+    fn mtl4_buffer_range(&self, id: ObjectId, offset: u64) -> Result<MTL4BufferRange, file::Error> {
+        let buffer = self.buffer(id)?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| metal("Metal replay buffer range offset exceeds addressable memory"))?;
+        if offset > buffer.length() {
+            return Err(metal(format!(
+                "Metal replay buffer range offset {offset} exceeds buffer {} length {}",
+                id.raw(),
+                buffer.length()
+            )));
+        }
+        Ok(MTL4BufferRange {
+            bufferAddress: buffer.gpuAddress().wrapping_add(offset as u64),
+            length: (buffer.length() - offset) as u64,
+        })
+    }
+
+    fn mtl4_optional_buffer_range(
+        &self,
+        slice: Option<md::BufferSlice>,
+    ) -> Result<Option<MTL4BufferRange>, file::Error> {
+        slice
+            .map(|slice| self.mtl4_buffer_range(slice.buffer, slice.offset))
+            .transpose()
+    }
+
+    fn mtl4_keyframe_range_buffer(
+        &self,
+        slices: &[md::BufferSlice],
+    ) -> Result<MTL4BufferRange, file::Error> {
+        if slices.is_empty() {
+            return Err(metal("Metal 4 motion geometry has no keyframe buffers"));
+        }
+        let mut bytes = Vec::with_capacity(slices.len() * 16);
+        for slice in slices {
+            let range = self.mtl4_buffer_range(slice.buffer, slice.offset)?;
+            bytes.extend_from_slice(&range.bufferAddress.to_le_bytes());
+            bytes.extend_from_slice(&range.length.to_le_bytes());
+        }
+        let buffer = self.shared_buffer(&bytes)?;
+        let range = MTL4BufferRange {
+            bufferAddress: buffer.gpuAddress(),
+            length: bytes.len() as u64,
+        };
+        self.patched_buffers.borrow_mut().push(buffer);
+        Ok(range)
+    }
+
+    fn configure_mtl4_geometry_common(
+        &self,
+        descriptor: &MTL4AccelerationStructureGeometryDescriptor,
+        model: &md::GeometryDescriptor,
+    ) -> Result<(), file::Error> {
+        unsafe {
+            descriptor.setIntersectionFunctionTableOffset(index(
+                u64::from(model.intersection_function_table_offset),
+                "intersection function table offset",
+            )?);
+        }
+        descriptor.setOpaque(model.opaque);
+        descriptor.setAllowDuplicateIntersectionFunctionInvocation(
+            model.allow_duplicate_intersection_function_invocation,
+        );
+        if let Some(range) = self.mtl4_optional_buffer_range(model.primitive_data_buffer)? {
+            unsafe {
+                descriptor.setPrimitiveDataBuffer(range);
+            }
+        }
+        unsafe {
+            descriptor.setPrimitiveDataStride(index(
+                model.primitive_data_stride,
+                "primitive data stride",
+            )?);
+            descriptor.setPrimitiveDataElementSize(index(
+                model.primitive_data_element_size,
+                "primitive data element size",
+            )?);
+        }
+        Ok(())
+    }
+
+    fn mtl4_geometry_descriptor(
+        &self,
+        model: &md::GeometryDescriptor,
+        keyframe_count: u32,
+    ) -> Result<Retained<MTL4AccelerationStructureGeometryDescriptor>, file::Error> {
+        let motion = keyframe_count > 1;
+        match &model.geometry {
+            md::GeometryKind::Triangles(triangles) => {
+                let vertex_format =
+                    MTLAttributeFormat(index(u64::from(triangles.vertex_format), "vertex format")?);
+                let index_type =
+                    MTLIndexType(index(u64::from(triangles.index_type), "index type")?);
+                let triangle_count = index(triangles.triangle_count, "triangle count")?;
+                let layout = MTLMatrixLayout(index(
+                    u64::from(triangles.transformation_matrix_layout),
+                    "transformation matrix layout",
+                )? as isize);
+                if motion {
+                    let descriptor =
+                        MTL4AccelerationStructureMotionTriangleGeometryDescriptor::new();
+                    let vertex_buffers =
+                        self.mtl4_keyframe_range_buffer(&triangles.vertex_buffers)?;
+                    descriptor.setVertexBuffers(vertex_buffers);
+                    descriptor.setVertexFormat(vertex_format);
+                    unsafe {
+                        descriptor
+                            .setVertexStride(index(triangles.vertex_stride, "vertex stride")?);
+                        descriptor.setTriangleCount(triangle_count);
+                        if let Some(range) =
+                            self.mtl4_optional_buffer_range(triangles.index_buffer)?
+                        {
+                            descriptor.setIndexBuffer(range);
+                        }
+                        if let Some(range) =
+                            self.mtl4_optional_buffer_range(triangles.transformation_matrix)?
+                        {
+                            descriptor.setTransformationMatrixBuffer(range);
+                        }
+                    }
+                    descriptor.setIndexType(index_type);
+                    descriptor.setTransformationMatrixLayout(layout);
+                    self.configure_mtl4_geometry_common(&descriptor, model)?;
+                    return Ok(descriptor.into_super());
+                }
+                let descriptor = MTL4AccelerationStructureTriangleGeometryDescriptor::new();
+                unsafe {
+                    if let Some(slice) = triangles.vertex_buffers.first() {
+                        descriptor
+                            .setVertexBuffer(self.mtl4_buffer_range(slice.buffer, slice.offset)?);
+                    }
+                    descriptor.setVertexStride(index(triangles.vertex_stride, "vertex stride")?);
+                    descriptor.setTriangleCount(triangle_count);
+                    if let Some(range) = self.mtl4_optional_buffer_range(triangles.index_buffer)? {
+                        descriptor.setIndexBuffer(range);
+                    }
+                    if let Some(range) =
+                        self.mtl4_optional_buffer_range(triangles.transformation_matrix)?
+                    {
+                        descriptor.setTransformationMatrixBuffer(range);
+                    }
+                }
+                descriptor.setVertexFormat(vertex_format);
+                descriptor.setIndexType(index_type);
+                descriptor.setTransformationMatrixLayout(layout);
+                self.configure_mtl4_geometry_common(&descriptor, model)?;
+                Ok(descriptor.into_super())
+            }
+            md::GeometryKind::BoundingBoxes(boxes) => {
+                if motion {
+                    let descriptor =
+                        MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor::new();
+                    descriptor.setBoundingBoxBuffers(
+                        self.mtl4_keyframe_range_buffer(&boxes.bounding_box_buffers)?,
+                    );
+                    unsafe {
+                        descriptor
+                            .setBoundingBoxStride(index(boxes.stride, "bounding box stride")?);
+                        descriptor.setBoundingBoxCount(index(boxes.count, "bounding box count")?);
+                    }
+                    self.configure_mtl4_geometry_common(&descriptor, model)?;
+                    return Ok(descriptor.into_super());
+                }
+                let descriptor = MTL4AccelerationStructureBoundingBoxGeometryDescriptor::new();
+                if let Some(slice) = boxes.bounding_box_buffers.first() {
+                    descriptor
+                        .setBoundingBoxBuffer(self.mtl4_buffer_range(slice.buffer, slice.offset)?);
+                }
+                unsafe {
+                    descriptor.setBoundingBoxStride(index(boxes.stride, "bounding box stride")?);
+                    descriptor.setBoundingBoxCount(index(boxes.count, "bounding box count")?);
+                }
+                self.configure_mtl4_geometry_common(&descriptor, model)?;
+                Ok(descriptor.into_super())
+            }
+        }
+    }
+
+    fn mtl4_acceleration_descriptor(
+        &self,
+        capture: &file::Capture,
+        model: &md::AccelerationStructureDescriptor,
+    ) -> Result<Retained<MTL4AccelerationStructureDescriptor>, file::Error> {
+        match model {
+            md::AccelerationStructureDescriptor::Primitive(primitive) => {
+                let descriptor = MTL4PrimitiveAccelerationStructureDescriptor::new();
+                descriptor.setUsage(MTLAccelerationStructureUsage(index(
+                    primitive.usage,
+                    "usage",
+                )?));
+                descriptor.setMotionStartBorderMode(MTLMotionBorderMode(
+                    primitive.motion_start_border_mode,
+                ));
+                descriptor
+                    .setMotionEndBorderMode(MTLMotionBorderMode(primitive.motion_end_border_mode));
+                descriptor.setMotionStartTime(f32::from_bits(primitive.motion_start_time_bits));
+                descriptor.setMotionEndTime(f32::from_bits(primitive.motion_end_time_bits));
+                unsafe {
+                    descriptor.setMotionKeyframeCount(index(
+                        u64::from(primitive.motion_keyframe_count),
+                        "motion keyframe count",
+                    )?);
+                }
+                let mut geometries = Vec::with_capacity(primitive.geometries.len());
+                for geometry in &primitive.geometries {
+                    geometries.push(
+                        self.mtl4_geometry_descriptor(geometry, primitive.motion_keyframe_count)?,
+                    );
+                }
+                let array = NSArray::from_retained_slice(&geometries);
+                descriptor.setGeometryDescriptors(Some(&array));
+                Ok(descriptor.into_super())
+            }
+            md::AccelerationStructureDescriptor::Instance(instance) => {
+                let patched = self.patched_instance_descriptor(capture, instance)?;
+                let descriptor_buffer = match &patched {
+                    Some(patched) => Some(MTL4BufferRange {
+                        bufferAddress: patched.buffer.gpuAddress().wrapping_add(patched.offset),
+                        length: (patched.buffer.length() as u64).saturating_sub(patched.offset),
+                    }),
+                    None => self.mtl4_optional_buffer_range(instance.instance_descriptor_buffer)?,
+                };
+                let layout = MTLMatrixLayout(index(
+                    u64::from(instance.transformation_matrix_layout),
+                    "transformation matrix layout",
+                )? as isize);
+                let descriptor_type = MTLAccelerationStructureInstanceDescriptorType(index(
+                    u64::from(instance.instance_descriptor_type),
+                    "instance descriptor type",
+                )?);
+                match instance.form {
+                    md::InstanceDescriptorForm::Instance => {
+                        let descriptor = MTL4InstanceAccelerationStructureDescriptor::new();
+                        descriptor.setUsage(MTLAccelerationStructureUsage(index(
+                            instance.usage,
+                            "usage",
+                        )?));
+                        descriptor.setInstanceDescriptorType(descriptor_type);
+                        unsafe {
+                            if let Some(range) = descriptor_buffer {
+                                descriptor.setInstanceDescriptorBuffer(range);
+                            }
+                            descriptor.setInstanceDescriptorStride(index(
+                                instance.instance_descriptor_stride,
+                                "instance descriptor stride",
+                            )?);
+                        }
+                        let count = match instance.count {
+                            md::InstanceCount::Direct { count } => count,
+                            md::InstanceCount::Indirect { .. } => {
+                                return Err(metal(
+                                    "Metal replay direct instance descriptor has an indirect count",
+                                ));
+                            }
+                        };
+                        unsafe {
+                            descriptor.setInstanceCount(index(count, "instance count")?);
+                        }
+                        descriptor.setInstanceTransformationMatrixLayout(layout);
+                        if let Some(motion) = &instance.motion_transforms {
+                            if let Some(range) = self.mtl4_optional_buffer_range(motion.buffer)? {
+                                descriptor.setMotionTransformBuffer(range);
+                            }
+                            unsafe {
+                                descriptor.setMotionTransformCount(index(
+                                    motion.count,
+                                    "motion transform count",
+                                )?);
+                                descriptor.setMotionTransformStride(index(
+                                    motion.stride,
+                                    "motion transform stride",
+                                )?);
+                            }
+                            descriptor.setMotionTransformType(MTLTransformType(index(
+                                u64::from(motion.transform_type),
+                                "motion transform type",
+                            )?
+                                as isize));
+                        }
+                        Ok(descriptor.into_super())
+                    }
+                    md::InstanceDescriptorForm::IndirectInstance => {
+                        let descriptor = MTL4IndirectInstanceAccelerationStructureDescriptor::new();
+                        descriptor.setUsage(MTLAccelerationStructureUsage(index(
+                            instance.usage,
+                            "usage",
+                        )?));
+                        descriptor.setInstanceDescriptorType(descriptor_type);
+                        unsafe {
+                            if let Some(range) = descriptor_buffer {
+                                descriptor.setInstanceDescriptorBuffer(range);
+                            }
+                            descriptor.setInstanceDescriptorStride(index(
+                                instance.instance_descriptor_stride,
+                                "instance descriptor stride",
+                            )?);
+                        }
+                        let (max_count, count_buffer) = match instance.count {
+                            md::InstanceCount::Indirect { max_count, buffer } => {
+                                (max_count, buffer)
+                            }
+                            md::InstanceCount::Direct { .. } => {
+                                return Err(metal(
+                                    "Metal replay indirect instance descriptor has a direct count",
+                                ));
+                            }
+                        };
+                        unsafe {
+                            descriptor.setMaxInstanceCount(index(max_count, "max instance count")?);
+                            if let Some(range) = self.mtl4_optional_buffer_range(count_buffer)? {
+                                descriptor.setInstanceCountBuffer(range);
+                            }
+                        }
+                        descriptor.setInstanceTransformationMatrixLayout(layout);
+                        if let Some(motion) = &instance.motion_transforms {
+                            if let Some(range) = self.mtl4_optional_buffer_range(motion.buffer)? {
+                                descriptor.setMotionTransformBuffer(range);
+                            }
+                            unsafe {
+                                descriptor.setMaxMotionTransformCount(index(
+                                    motion.count,
+                                    "max motion transform count",
+                                )?);
+                                if let Some(range) =
+                                    self.mtl4_optional_buffer_range(motion.count_buffer)?
+                                {
+                                    descriptor.setMotionTransformCountBuffer(range);
                                 }
                                 descriptor.setMotionTransformStride(index(
                                     motion.stride,
@@ -8506,6 +8947,1302 @@ impl Replay {
         Ok(())
     }
 
+    fn mtl4_render_pass_descriptor(
+        &self,
+        pass: &md::RenderPassDesc,
+    ) -> Result<Retained<MTL4RenderPassDescriptor>, file::Error> {
+        let descriptor = MTL4RenderPassDescriptor::new();
+        let array = descriptor.colorAttachments();
+        for (index, attachment) in pass.color_attachments.iter().enumerate() {
+            let Some(attachment) = attachment else {
+                continue;
+            };
+            let slot = unsafe { array.objectAtIndexedSubscript(index) };
+            slot.setTexture(Some(self.texture(attachment.texture)?));
+            slot.setLevel(attachment.level as usize);
+            slot.setSlice(attachment.slice as usize);
+            slot.setDepthPlane(attachment.depth_plane as usize);
+            slot.setLoadAction(MTLLoadAction(attachment.load_action as usize));
+            slot.setStoreAction(MTLStoreAction(attachment.store_action as usize));
+            slot.setClearColor(MTLClearColor {
+                red: attachment.clear_color[0],
+                green: attachment.clear_color[1],
+                blue: attachment.clear_color[2],
+                alpha: attachment.clear_color[3],
+            });
+            if let Some(resolve) = attachment.resolve_texture {
+                slot.setResolveTexture(Some(self.texture(resolve)?));
+            }
+            slot.setResolveLevel(attachment.resolve_level as usize);
+            slot.setResolveSlice(attachment.resolve_slice as usize);
+            slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if let Some(attachment) = &pass.depth_attachment {
+            let slot = descriptor.depthAttachment();
+            slot.setTexture(Some(self.texture(attachment.texture)?));
+            slot.setLevel(attachment.level as usize);
+            slot.setSlice(attachment.slice as usize);
+            slot.setDepthPlane(attachment.depth_plane as usize);
+            slot.setLoadAction(MTLLoadAction(attachment.load_action as usize));
+            slot.setStoreAction(MTLStoreAction(attachment.store_action as usize));
+            slot.setClearDepth(attachment.clear_depth);
+            if let Some(resolve) = attachment.resolve_texture {
+                slot.setResolveTexture(Some(self.texture(resolve)?));
+            }
+            slot.setResolveLevel(attachment.resolve_level as usize);
+            slot.setResolveSlice(attachment.resolve_slice as usize);
+            slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if let Some(attachment) = &pass.stencil_attachment {
+            let slot = descriptor.stencilAttachment();
+            slot.setTexture(Some(self.texture(attachment.texture)?));
+            slot.setLevel(attachment.level as usize);
+            slot.setSlice(attachment.slice as usize);
+            slot.setDepthPlane(attachment.depth_plane as usize);
+            slot.setLoadAction(MTLLoadAction(attachment.load_action as usize));
+            slot.setStoreAction(MTLStoreAction(attachment.store_action as usize));
+            slot.setClearStencil(attachment.clear_stencil);
+            if let Some(resolve) = attachment.resolve_texture {
+                slot.setResolveTexture(Some(self.texture(resolve)?));
+            }
+            slot.setResolveLevel(attachment.resolve_level as usize);
+            slot.setResolveSlice(attachment.resolve_slice as usize);
+            slot.setResolveDepthPlane(attachment.resolve_depth_plane as usize);
+        }
+        if let Some(buffer) = pass.visibility_result_buffer {
+            unsafe {
+                descriptor.setVisibilityResultBuffer(Some(self.buffer(buffer)?));
+            }
+        }
+        if pass.render_target_width > 0 {
+            descriptor.setRenderTargetWidth(pass.render_target_width as usize);
+        }
+        if pass.render_target_height > 0 {
+            descriptor.setRenderTargetHeight(pass.render_target_height as usize);
+        }
+        if pass.render_target_array_length > 0 {
+            descriptor.setRenderTargetArrayLength(pass.render_target_array_length as usize);
+        }
+        if pass.default_raster_sample_count > 0 {
+            unsafe {
+                descriptor.setDefaultRasterSampleCount(pass.default_raster_sample_count as usize);
+            }
+        }
+        if pass.support_color_attachment_mapping {
+            descriptor.setSupportColorAttachmentMapping(true);
+        }
+        Ok(descriptor)
+    }
+
+    fn bind_mtl4_render_arguments(
+        &self,
+        capture: &file::Capture,
+        tables: &Mtl4ArgumentTables,
+        encoder: &ProtocolObject<dyn MTL4RenderCommandEncoder>,
+        retained: &mut Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    ) -> Result<(), file::Error> {
+        let mut built = Vec::new();
+        for (stage, table) in tables.render.iter().enumerate() {
+            let Some(table) = table else {
+                continue;
+            };
+            let state = tables.states.get(table).cloned().unwrap_or_default();
+            built.push((
+                stage,
+                self.build_argument_table_from_state(capture, *table, &state)?,
+            ));
+        }
+        for (stage, table) in &built {
+            encoder.setArgumentTable_atStages(table, MTLRenderStages(1usize << stage));
+        }
+        retained.extend(built.into_iter().map(|(_, table)| table));
+        Ok(())
+    }
+
+    fn bind_mtl4_compute_argument(
+        &self,
+        capture: &file::Capture,
+        tables: &Mtl4ArgumentTables,
+        encoder: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        retained: &mut Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    ) -> Result<(), file::Error> {
+        let argument_table = match tables.compute {
+            Some(table) => {
+                let state = tables.states.get(&table).cloned().unwrap_or_default();
+                Some(self.build_argument_table_from_state(capture, table, &state)?)
+            }
+            None => None,
+        };
+        encoder.setArgumentTable(argument_table.as_deref());
+        if let Some(table) = argument_table {
+            retained.push(table);
+        }
+        Ok(())
+    }
+
+    fn bind_mtl4_machine_learning_argument(
+        &self,
+        capture: &file::Capture,
+        tables: &Mtl4ArgumentTables,
+        encoder: &ProtocolObject<dyn MTL4MachineLearningCommandEncoder>,
+        retained: &mut Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
+    ) -> Result<(), file::Error> {
+        let table = tables.machine_learning.ok_or_else(|| {
+            metal("Metal replay dispatch-network has no machine learning argument table bound")
+        })?;
+        let state = tables.states.get(&table).cloned().unwrap_or_default();
+        let argument_table = self.build_argument_table_from_state(capture, table, &state)?;
+        encoder.setArgumentTable(&argument_table);
+        retained.push(argument_table);
+        Ok(())
+    }
+
+    fn apply_mtl4_barrier(
+        encoder: &Mtl4ActiveEncoder,
+        barrier: &md::Barrier,
+    ) -> Result<(), file::Error> {
+        let after = MTLStages(barrier.after_stages as usize);
+        let before = MTLStages(barrier.before_stages as usize);
+        let visibility = MTL4VisibilityOptions(barrier.visibility as usize);
+        match encoder {
+            Mtl4ActiveEncoder::Render(encoder) => match barrier.kind {
+                md::BARRIER_CONSUMER => {
+                    encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                md::BARRIER_PRODUCER => {
+                    encoder.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                md::BARRIER_ENCODER => {
+                    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                value => {
+                    return Err(metal(format!(
+                        "Metal replay encountered an invalid barrier kind {value}"
+                    )));
+                }
+            },
+            Mtl4ActiveEncoder::Compute(encoder) => match barrier.kind {
+                md::BARRIER_CONSUMER => {
+                    encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                md::BARRIER_PRODUCER => {
+                    encoder.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                md::BARRIER_ENCODER => {
+                    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                value => {
+                    return Err(metal(format!(
+                        "Metal replay encountered an invalid barrier kind {value}"
+                    )));
+                }
+            },
+            Mtl4ActiveEncoder::MachineLearning(encoder) => match barrier.kind {
+                md::BARRIER_CONSUMER => {
+                    encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                md::BARRIER_PRODUCER => {
+                    encoder.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                md::BARRIER_ENCODER => {
+                    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                        after, before, visibility,
+                    );
+                }
+                value => {
+                    return Err(metal(format!(
+                        "Metal replay encountered an invalid barrier kind {value}"
+                    )));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn apply_mtl4_debug_group(encoder: &Mtl4ActiveEncoder, command: &md::Command) {
+        match command {
+            md::Command::PushDebugGroup { label } => {
+                let label = NSString::from_str(label);
+                match encoder {
+                    Mtl4ActiveEncoder::Render(encoder) => encoder.pushDebugGroup(&label),
+                    Mtl4ActiveEncoder::Compute(encoder) => encoder.pushDebugGroup(&label),
+                    Mtl4ActiveEncoder::MachineLearning(encoder) => encoder.pushDebugGroup(&label),
+                }
+            }
+            md::Command::PopDebugGroup => match encoder {
+                Mtl4ActiveEncoder::Render(encoder) => encoder.popDebugGroup(),
+                Mtl4ActiveEncoder::Compute(encoder) => encoder.popDebugGroup(),
+                Mtl4ActiveEncoder::MachineLearning(encoder) => encoder.popDebugGroup(),
+            },
+            _ => {}
+        }
+    }
+
+    fn mtl4_index_span(
+        &self,
+        index_buffer: Option<ObjectId>,
+        offset: u64,
+        index_type: u32,
+    ) -> Result<(u64, usize), file::Error> {
+        let id = index_buffer
+            .ok_or_else(|| metal("Metal replay saw an indexed draw without an index buffer"))?;
+        let width = match index_type {
+            0 => 2usize,
+            1 => 4usize,
+            _ => {
+                return Err(metal(format!(
+                    "Metal replay saw invalid index type {index_type}"
+                )));
+            }
+        };
+        let buffer = self.buffer(id)?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| metal("Metal replay indexed draw offset exceeds addressable memory"))?;
+        if offset > buffer.length() {
+            return Err(metal(format!(
+                "Metal replay indexed draw offset {offset} exceeds buffer {} length {}",
+                id.raw(),
+                buffer.length()
+            )));
+        }
+        let length = (buffer.length() - offset) / width * width;
+        Ok((buffer.gpuAddress().wrapping_add(offset as u64), length))
+    }
+
+    fn mtl4_indirect_address(&self, buffer: ObjectId, offset: u64) -> Result<u64, file::Error> {
+        let buffer = self.buffer(buffer)?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| metal("Metal replay indirect buffer offset exceeds addressable memory"))?;
+        if offset > buffer.length() {
+            return Err(metal(format!(
+                "Metal replay indirect buffer offset {offset} exceeds buffer length {}",
+                buffer.length()
+            )));
+        }
+        Ok(buffer.gpuAddress().wrapping_add(offset as u64))
+    }
+
+    fn apply_mtl4_render_command(
+        &self,
+        capture: &file::Capture,
+        tables: &mut Mtl4ArgumentTables,
+        session: &mut Mtl4ReplayEncoder,
+        command: &md::Command,
+    ) -> Result<(), file::Error> {
+        match command {
+            md::Command::SetArgumentTableState { table, state } => {
+                tables.states.insert(*table, state.clone());
+                return Ok(());
+            }
+            md::Command::SetRenderArgumentTable { stages, table } => {
+                for (bit, slot) in tables.render.iter_mut().enumerate() {
+                    if stages & (1 << bit) != 0 {
+                        *slot = Some(*table);
+                    }
+                }
+                return Ok(());
+            }
+            md::Command::SetColorAttachmentMap(mapping) => {
+                let map = match mapping {
+                    Some(mapping) => {
+                        let map = MTLLogicalToPhysicalColorAttachmentMap::new();
+                        for (logical, &physical) in mapping.physical.iter().enumerate() {
+                            unsafe {
+                                map.setPhysicalIndex_forLogicalIndex(physical as usize, logical);
+                            }
+                        }
+                        Some(map)
+                    }
+                    None => None,
+                };
+                let Mtl4ActiveEncoder::Render(encoder) = &session.encoder else {
+                    return Err(metal(
+                        "Metal replay saw a render command outside a Metal 4 render encoder",
+                    ));
+                };
+                encoder.setColorAttachmentMap(map.as_deref());
+                if let Some(map) = map {
+                    session.color_attachment_maps.push(map);
+                }
+                return Ok(());
+            }
+            md::Command::Barrier(barrier) => {
+                return Self::apply_mtl4_barrier(&session.encoder, barrier);
+            }
+            md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => {
+                Self::apply_mtl4_debug_group(&session.encoder, command);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Mtl4ActiveEncoder::Render(encoder) = &session.encoder else {
+            return Err(metal(
+                "Metal replay saw a render command outside a Metal 4 render encoder",
+            ));
+        };
+        let consumes_arguments = matches!(
+            command,
+            md::Command::DrawPrimitives(_)
+                | md::Command::DrawIndexedPrimitives(_)
+                | md::Command::DrawPrimitivesIndirect { .. }
+                | md::Command::DrawIndexedPrimitivesIndirect { .. }
+                | md::Command::DrawMeshThreadgroups { .. }
+                | md::Command::DrawMeshThreads { .. }
+                | md::Command::DrawMeshThreadgroupsIndirect { .. }
+                | md::Command::DispatchThreadsPerTile { .. }
+                | md::Command::ExecuteIndirect { .. }
+        );
+        if consumes_arguments {
+            self.bind_mtl4_render_arguments(
+                capture,
+                tables,
+                encoder,
+                &mut session.argument_tables,
+            )?;
+        }
+        match command {
+            md::Command::SetRenderPipelineState(Some(id)) => {
+                encoder.setRenderPipelineState(self.render_pipeline(*id)?);
+            }
+            md::Command::SetRenderPipelineState(None) => {
+                return Err(metal(
+                    "Metal replay cannot bind an uncaptured render pipeline",
+                ));
+            }
+            md::Command::SetViewport(viewport) => {
+                encoder.setViewport(MTLViewport {
+                    originX: viewport.origin_x,
+                    originY: viewport.origin_y,
+                    width: viewport.width,
+                    height: viewport.height,
+                    znear: viewport.znear,
+                    zfar: viewport.zfar,
+                });
+            }
+            md::Command::SetScissorRect(rect) => {
+                encoder.setScissorRect(MTLScissorRect {
+                    x: rect.x as usize,
+                    y: rect.y as usize,
+                    width: rect.width as usize,
+                    height: rect.height as usize,
+                });
+            }
+            md::Command::SetDepthStencilState(state) => {
+                let state = match state {
+                    Some(id) => Some(self.depth_stencil(*id)?),
+                    None => self.default_depth_stencil_state.as_deref(),
+                };
+                encoder.setDepthStencilState(state);
+            }
+            md::Command::SetBlendColor(color) => {
+                encoder.setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
+            }
+            md::Command::SetCullMode(mode) => {
+                let mode = self.state_override.cull.map_or(*mode, |cull| cull.metal());
+                encoder.setCullMode(MTLCullMode(mode as usize));
+            }
+            md::Command::SetFrontFacingWinding(winding) => {
+                encoder.setFrontFacingWinding(MTLWinding(*winding as usize));
+            }
+            md::Command::SetTriangleFillMode(mode) => {
+                encoder.setTriangleFillMode(MTLTriangleFillMode(*mode as usize));
+            }
+            md::Command::SetDepthClipMode(mode) => {
+                encoder.setDepthClipMode(MTLDepthClipMode(*mode as usize));
+            }
+            md::Command::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            } => encoder.setDepthBias_slopeScale_clamp(*depth_bias, *slope_scale, *clamp),
+            md::Command::SetStencilReferenceValue(value) => {
+                encoder.setStencilReferenceValue(*value);
+            }
+            md::Command::SetStencilFrontBackReferenceValue { front, back } => {
+                encoder.setStencilFrontReferenceValue_backReferenceValue(*front, *back);
+            }
+            md::Command::SetVisibilityResultMode { mode, offset } => unsafe {
+                encoder.setVisibilityResultMode_offset(
+                    MTLVisibilityResultMode(*mode as usize),
+                    *offset as usize,
+                );
+            },
+            md::Command::SetColorStoreAction { action, index } => unsafe {
+                encoder.setColorStoreAction_atIndex(self.store_action(*action), *index as usize);
+            },
+            md::Command::SetDepthStoreAction(action) => {
+                encoder.setDepthStoreAction(self.store_action(*action));
+            }
+            md::Command::SetStencilStoreAction(action) => {
+                encoder.setStencilStoreAction(self.store_action(*action));
+            }
+            md::Command::SetObjectThreadgroupMemoryLength { length, index } => unsafe {
+                encoder.setObjectThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
+            },
+            md::Command::SetRenderThreadgroupMemoryLength {
+                length,
+                offset,
+                index,
+            } => unsafe {
+                encoder.setThreadgroupMemoryLength_offset_atIndex(
+                    *length as usize,
+                    *offset as usize,
+                    *index as usize,
+                );
+            },
+            md::Command::DrawPrimitives(draw) => {
+                let primitive = MTLPrimitiveType(draw.primitive_type as usize);
+                let vertex_start = draw.vertex_start as usize;
+                let vertex_count = draw.vertex_count as usize;
+                let instance_count = draw.instance_count as usize;
+                let base_instance = draw.base_instance as usize;
+                unsafe {
+                    if instance_count == 1 && base_instance == 0 {
+                        encoder.drawPrimitives_vertexStart_vertexCount(
+                            primitive,
+                            vertex_start,
+                            vertex_count,
+                        );
+                    } else if base_instance == 0 {
+                        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                            primitive,
+                            vertex_start,
+                            vertex_count,
+                            instance_count,
+                        );
+                    } else {
+                        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            primitive,
+                            vertex_start,
+                            vertex_count,
+                            instance_count,
+                            base_instance,
+                        );
+                    }
+                }
+            }
+            md::Command::DrawIndexedPrimitives(draw) => {
+                let (address, length) = self.mtl4_index_span(
+                    draw.index_buffer,
+                    draw.index_buffer_offset,
+                    draw.index_type,
+                )?;
+                let primitive = MTLPrimitiveType(draw.primitive_type as usize);
+                let index_count = draw.index_count as usize;
+                let index_type = MTLIndexType(draw.index_type as usize);
+                let instance_count = draw.instance_count as usize;
+                let base_vertex = draw.base_vertex as isize;
+                let base_instance = draw.base_instance as usize;
+                unsafe {
+                    if instance_count == 1 && base_vertex == 0 && base_instance == 0 {
+                        encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength(
+                            primitive,
+                            index_count,
+                            index_type,
+                            address,
+                            length,
+                        );
+                    } else if base_vertex == 0 && base_instance == 0 {
+                        encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount(
+                            primitive,
+                            index_count,
+                            index_type,
+                            address,
+                            length,
+                            instance_count,
+                        );
+                    } else {
+                        encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
+                            primitive,
+                            index_count,
+                            index_type,
+                            address,
+                            length,
+                            instance_count,
+                            base_vertex,
+                            base_instance,
+                        );
+                    }
+                }
+            }
+            md::Command::DrawPrimitivesIndirect {
+                primitive_type,
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                let address =
+                    self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
+                encoder.drawPrimitives_indirectBuffer(
+                    MTLPrimitiveType(*primitive_type as usize),
+                    address,
+                );
+            }
+            md::Command::DrawIndexedPrimitivesIndirect {
+                primitive_type,
+                index_type,
+                index_buffer,
+                index_buffer_offset,
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                let (index_address, index_length) =
+                    self.mtl4_index_span(*index_buffer, *index_buffer_offset, *index_type)?;
+                let address =
+                    self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
+                unsafe {
+                    encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(
+                        MTLPrimitiveType(*primitive_type as usize),
+                        MTLIndexType(*index_type as usize),
+                        index_address,
+                        index_length,
+                        address,
+                    );
+                }
+            }
+            md::Command::DrawMeshThreadgroups {
+                threadgroups,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                encoder.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    metal_size(*threadgroups),
+                    metal_size(*threads_per_object),
+                    metal_size(*threads_per_mesh),
+                );
+            }
+            md::Command::DrawMeshThreads {
+                threads,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                encoder.drawMeshThreads_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    metal_size(*threads),
+                    metal_size(*threads_per_object),
+                    metal_size(*threads_per_mesh),
+                );
+            }
+            md::Command::DrawMeshThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                threads_per_object,
+                threads_per_mesh,
+            } => {
+                let address =
+                    self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
+                encoder
+                    .drawMeshThreadgroupsWithIndirectBuffer_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        address,
+                        metal_size(*threads_per_object),
+                        metal_size(*threads_per_mesh),
+                    );
+            }
+            md::Command::DispatchThreadsPerTile { threads_per_tile } => {
+                encoder.dispatchThreadsPerTile(metal_size(*threads_per_tile));
+            }
+            md::Command::ExecuteIndirect { buffer, range } => {
+                let indirect = self.indirect(*buffer)?;
+                match range {
+                    md::IndirectRange::Range { location, length } => unsafe {
+                        encoder.executeCommandsInBuffer_withRange(
+                            indirect,
+                            NSRange {
+                                location: *location as usize,
+                                length: *length as usize,
+                            },
+                        );
+                    },
+                    md::IndirectRange::Buffer {
+                        buffer: range_buffer,
+                        offset,
+                    } => {
+                        let address = self.mtl4_indirect_address(*range_buffer, *offset)?;
+                        unsafe {
+                            encoder.executeCommandsInBuffer_indirectBuffer(indirect, address);
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(metal(
+                    "Metal replay encountered a render command that is not valid in a Metal 4 render encoder",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_mtl4_compute_command(
+        &self,
+        capture: &file::Capture,
+        tables: &mut Mtl4ArgumentTables,
+        session: &mut Mtl4ReplayEncoder,
+        command: &md::Command,
+    ) -> Result<(), file::Error> {
+        match command {
+            md::Command::SetArgumentTableState { table, state } => {
+                tables.states.insert(*table, state.clone());
+                return Ok(());
+            }
+            md::Command::SetComputeArgumentTable(table) => {
+                tables.compute = *table;
+                return Ok(());
+            }
+            md::Command::Barrier(barrier) => {
+                return Self::apply_mtl4_barrier(&session.encoder, barrier);
+            }
+            md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => {
+                Self::apply_mtl4_debug_group(&session.encoder, command);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Mtl4ActiveEncoder::Compute(encoder) = &session.encoder else {
+            return Err(metal(
+                "Metal replay saw a compute command outside a Metal 4 compute encoder",
+            ));
+        };
+        let consumes_arguments = matches!(
+            command,
+            md::Command::DispatchThreadgroups { .. }
+                | md::Command::DispatchThreads { .. }
+                | md::Command::DispatchThreadgroupsIndirect { .. }
+                | md::Command::DispatchThreadsIndirect { .. }
+                | md::Command::ExecuteIndirect { .. }
+        );
+        if consumes_arguments {
+            self.bind_mtl4_compute_argument(
+                capture,
+                tables,
+                encoder,
+                &mut session.argument_tables,
+            )?;
+        }
+        match command {
+            md::Command::SetComputePipelineState(Some(id)) => {
+                encoder.setComputePipelineState(self.compute_pipeline(*id)?);
+            }
+            md::Command::SetComputePipelineState(None) => {
+                return Err(metal(
+                    "Metal replay cannot bind an uncaptured compute pipeline",
+                ));
+            }
+            md::Command::SetThreadgroupMemoryLength { length, index } => unsafe {
+                encoder.setThreadgroupMemoryLength_atIndex(*length as usize, *index as usize);
+            },
+            md::Command::DispatchThreadgroups {
+                groups,
+                threads_per_threadgroup,
+            } => {
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    metal_size(*groups),
+                    metal_size(*threads_per_threadgroup),
+                );
+            }
+            md::Command::DispatchThreads {
+                threads,
+                threads_per_threadgroup,
+            } => {
+                encoder.dispatchThreads_threadsPerThreadgroup(
+                    metal_size(*threads),
+                    metal_size(*threads_per_threadgroup),
+                );
+            }
+            md::Command::DispatchThreadgroupsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+                threads_per_threadgroup,
+            } => {
+                let address =
+                    self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
+                unsafe {
+                    encoder.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                        address,
+                        metal_size(*threads_per_threadgroup),
+                    );
+                }
+            }
+            md::Command::DispatchThreadsIndirect {
+                indirect_buffer,
+                indirect_buffer_offset,
+            } => {
+                let address =
+                    self.mtl4_indirect_address(*indirect_buffer, *indirect_buffer_offset)?;
+                encoder.dispatchThreadsWithIndirectBuffer(address);
+            }
+            md::Command::ExecuteIndirect { buffer, range } => {
+                let indirect = self.indirect(*buffer)?;
+                match range {
+                    md::IndirectRange::Range { location, length } => unsafe {
+                        encoder.executeCommandsInBuffer_withRange(
+                            indirect,
+                            NSRange {
+                                location: *location as usize,
+                                length: *length as usize,
+                            },
+                        );
+                    },
+                    md::IndirectRange::Buffer {
+                        buffer: range_buffer,
+                        offset,
+                    } => {
+                        let address = self.mtl4_indirect_address(*range_buffer, *offset)?;
+                        unsafe {
+                            encoder.executeCommandsInBuffer_indirectBuffer(indirect, address);
+                        }
+                    }
+                }
+            }
+            md::Command::CopyTensor {
+                source,
+                source_origin,
+                source_dimensions,
+                destination,
+                destination_origin,
+                destination_dimensions,
+            } => {
+                let source_tensor = self.tensor(*source)?;
+                let destination_tensor = self.tensor(*destination)?;
+                let source_origin_extents = tensor_extents(source_origin)?;
+                let source_dimension_extents = tensor_extents(source_dimensions)?;
+                let destination_origin_extents = tensor_extents(destination_origin)?;
+                let destination_dimension_extents = tensor_extents(destination_dimensions)?;
+                unsafe {
+                    encoder.copyFromTensor_sourceOrigin_sourceDimensions_toTensor_destinationOrigin_destinationDimensions(
+                        source_tensor,
+                        &source_origin_extents,
+                        &source_dimension_extents,
+                        destination_tensor,
+                        &destination_origin_extents,
+                        &destination_dimension_extents,
+                    );
+                }
+            }
+            md::Command::CopyBufferToBuffer {
+                source,
+                source_offset,
+                destination,
+                destination_offset,
+                size,
+            } => unsafe {
+                encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    self.buffer(*source)?,
+                    *source_offset as usize,
+                    self.buffer(*destination)?,
+                    *destination_offset as usize,
+                    *size as usize,
+                );
+            },
+            md::Command::FillBuffer {
+                buffer,
+                location,
+                length,
+                value,
+            } => unsafe {
+                encoder.fillBuffer_range_value(
+                    self.buffer(*buffer)?,
+                    NSRange {
+                        location: *location as usize,
+                        length: *length as usize,
+                    },
+                    *value,
+                );
+            },
+            md::Command::CopyTextureToTexture {
+                source,
+                source_slice,
+                source_level,
+                source_origin,
+                source_size,
+                destination,
+                destination_slice,
+                destination_level,
+                destination_origin,
+            } => unsafe {
+                encoder
+                    .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        self.texture(*source)?,
+                        *source_slice as usize,
+                        *source_level as usize,
+                        metal_origin(*source_origin),
+                        metal_size(*source_size),
+                        self.texture(*destination)?,
+                        *destination_slice as usize,
+                        *destination_level as usize,
+                        metal_origin(*destination_origin),
+                    );
+            },
+            md::Command::CopyTextureToBuffer {
+                source,
+                source_slice,
+                source_level,
+                source_origin,
+                source_size,
+                destination,
+                destination_offset,
+                destination_bytes_per_row,
+                destination_bytes_per_image,
+                options,
+            } => unsafe {
+                encoder
+                    .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                        self.texture(*source)?,
+                        *source_slice as usize,
+                        *source_level as usize,
+                        metal_origin(*source_origin),
+                        metal_size(*source_size),
+                        self.buffer(*destination)?,
+                        *destination_offset as usize,
+                        *destination_bytes_per_row as usize,
+                        *destination_bytes_per_image as usize,
+                        MTLBlitOption(*options as usize),
+                    );
+            },
+            md::Command::CopyBufferToTexture {
+                source,
+                source_offset,
+                source_bytes_per_row,
+                source_bytes_per_image,
+                source_size,
+                destination,
+                destination_slice,
+                destination_level,
+                destination_origin,
+                options,
+            } => unsafe {
+                encoder
+                    .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                        self.buffer(*source)?,
+                        *source_offset as usize,
+                        *source_bytes_per_row as usize,
+                        *source_bytes_per_image as usize,
+                        metal_size(*source_size),
+                        self.texture(*destination)?,
+                        *destination_slice as usize,
+                        *destination_level as usize,
+                        metal_origin(*destination_origin),
+                        MTLBlitOption(*options as usize),
+                    );
+            },
+            md::Command::CopyTextureWhole {
+                source,
+                destination,
+            } => unsafe {
+                encoder
+                    .copyFromTexture_toTexture(self.texture(*source)?, self.texture(*destination)?);
+            },
+            md::Command::CopyTextureSlices {
+                source,
+                source_slice,
+                source_level,
+                destination,
+                destination_slice,
+                destination_level,
+                slice_count,
+                level_count,
+            } => unsafe {
+                encoder
+                    .copyFromTexture_sourceSlice_sourceLevel_toTexture_destinationSlice_destinationLevel_sliceCount_levelCount(
+                        self.texture(*source)?,
+                        *source_slice as usize,
+                        *source_level as usize,
+                        self.texture(*destination)?,
+                        *destination_slice as usize,
+                        *destination_level as usize,
+                        *slice_count as usize,
+                        *level_count as usize,
+                    );
+            },
+            md::Command::GenerateMipmaps { texture } => unsafe {
+                encoder.generateMipmapsForTexture(self.texture(*texture)?);
+            },
+            md::Command::BuildAccelerationStructure {
+                destination,
+                descriptor,
+                scratch_buffer,
+                scratch_offset,
+            } => {
+                let destination = self.acceleration_structure(*destination)?;
+                let descriptor = self.mtl4_acceleration_descriptor(capture, descriptor)?;
+                let scratch = self.mtl4_buffer_range(*scratch_buffer, *scratch_offset)?;
+                unsafe {
+                    encoder.buildAccelerationStructure_descriptor_scratchBuffer(
+                        destination,
+                        &descriptor,
+                        scratch,
+                    );
+                }
+            }
+            md::Command::RefitAccelerationStructure {
+                source,
+                descriptor,
+                destination,
+                scratch_buffer,
+                scratch_offset,
+                options,
+            } => {
+                let source = self.acceleration_structure(*source)?;
+                let descriptor = self.mtl4_acceleration_descriptor(capture, descriptor)?;
+                let destination = match destination {
+                    Some(destination) => Some(self.acceleration_structure(*destination)?),
+                    None => None,
+                };
+                let scratch = match scratch_buffer {
+                    Some(scratch) => self.mtl4_buffer_range(*scratch, *scratch_offset)?,
+                    None => MTL4BufferRange {
+                        bufferAddress: 0,
+                        length: 0,
+                    },
+                };
+                unsafe {
+                    match options {
+                        Some(options) => encoder
+                            .refitAccelerationStructure_descriptor_destination_scratchBuffer_options(
+                                source,
+                                &descriptor,
+                                destination,
+                                scratch,
+                                MTLAccelerationStructureRefitOptions(index(
+                                    *options,
+                                    "refit options",
+                                )?),
+                            ),
+                        None => encoder
+                            .refitAccelerationStructure_descriptor_destination_scratchBuffer(
+                                source,
+                                &descriptor,
+                                destination,
+                                scratch,
+                            ),
+                    }
+                }
+            }
+            md::Command::CopyAccelerationStructure {
+                source,
+                destination,
+            } => unsafe {
+                encoder.copyAccelerationStructure_toAccelerationStructure(
+                    self.acceleration_structure(*source)?,
+                    self.acceleration_structure(*destination)?,
+                );
+            },
+            md::Command::CopyAndCompactAccelerationStructure {
+                source,
+                destination,
+            } => unsafe {
+                encoder.copyAndCompactAccelerationStructure_toAccelerationStructure(
+                    self.acceleration_structure(*source)?,
+                    self.acceleration_structure(*destination)?,
+                );
+            },
+            md::Command::WriteCompactedAccelerationStructureSize {
+                acceleration_structure,
+                buffer,
+                offset,
+                size_data_type,
+            } => {
+                if size_data_type.is_some() {
+                    return Err(metal(
+                        "Metal replay cannot apply a compacted size data type through a Metal 4 compute encoder",
+                    ));
+                }
+                let acceleration_structure =
+                    self.acceleration_structure(*acceleration_structure)?;
+                let buffer = self.mtl4_buffer_range(*buffer, *offset)?;
+                unsafe {
+                    encoder.writeCompactedAccelerationStructureSize_toBuffer(
+                        acceleration_structure,
+                        buffer,
+                    );
+                }
+            }
+            _ => {
+                return Err(metal(
+                    "Metal replay encountered a compute command that is not valid in a Metal 4 compute encoder",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_mtl4_machine_learning_command(
+        &self,
+        capture: &file::Capture,
+        tables: &mut Mtl4ArgumentTables,
+        session: &mut Mtl4ReplayEncoder,
+        command: &md::Command,
+    ) -> Result<(), file::Error> {
+        match command {
+            md::Command::SetArgumentTableState { table, state } => {
+                tables.states.insert(*table, state.clone());
+            }
+            md::Command::SetMachineLearningPipelineState(Some(id)) => {
+                let pipeline = self.machine_learning_pipeline(*id)?;
+                let Mtl4ActiveEncoder::MachineLearning(encoder) = &session.encoder else {
+                    return Err(metal(
+                        "Metal replay saw a machine learning command outside a Metal 4 machine learning encoder",
+                    ));
+                };
+                encoder.setPipelineState(pipeline);
+            }
+            md::Command::SetMachineLearningPipelineState(None) => {
+                return Err(metal(
+                    "Metal replay cannot bind an uncaptured machine learning pipeline",
+                ));
+            }
+            md::Command::SetMachineLearningArgumentTable(table) => {
+                tables.machine_learning = *table;
+            }
+            md::Command::DispatchNetwork { intermediates_heap } => {
+                let Mtl4ActiveEncoder::MachineLearning(encoder) = &session.encoder else {
+                    return Err(metal(
+                        "Metal replay saw a machine learning command outside a Metal 4 machine learning encoder",
+                    ));
+                };
+                self.bind_mtl4_machine_learning_argument(
+                    capture,
+                    tables,
+                    encoder,
+                    &mut session.argument_tables,
+                )?;
+                encoder.dispatchNetworkWithIntermediatesHeap(self.heap(*intermediates_heap)?);
+            }
+            md::Command::Barrier(barrier) => {
+                Self::apply_mtl4_barrier(&session.encoder, barrier)?;
+            }
+            md::Command::PushDebugGroup { .. } | md::Command::PopDebugGroup => {
+                Self::apply_mtl4_debug_group(&session.encoder, command);
+            }
+            _ => {
+                return Err(metal(
+                    "Metal replay encountered a command that does not match its machine learning encoder",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_mtl4_command_buffers(
+        &self,
+        queue: &ProtocolObject<dyn MTL4CommandQueue>,
+        blocks: &[Mtl4EncoderBlock],
+    ) -> Result<(), file::Error> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let mut buffers: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = blocks
+            .iter()
+            .map(|block| NonNull::from(&*block.command_buffer))
+            .collect();
+        let count = buffers.len();
+        unsafe {
+            queue.commit_count(
+                NonNull::new(buffers.as_mut_ptr()).expect("non-empty command buffer list"),
+                count,
+            );
+        }
+        let event = self
+            .device
+            .newSharedEvent()
+            .ok_or_else(|| metal("Metal replay could not create a shared event"))?;
+        let event_ref: &ProtocolObject<dyn MTLEvent> = event.as_ref();
+        queue.signalEvent_value(event_ref, 1);
+        if !event.waitUntilSignaledValue_timeoutMS(1, 60_000) {
+            return Err(metal("Metal 4 replay queue completion timed out"));
+        }
+        Ok(())
+    }
+
+    fn execute_mtl4_encoders(
+        &self,
+        capture: &file::Capture,
+        commands: &[md::Command],
+        edits_by_event: &BTreeMap<u32, Vec<(ObjectId, &[u8])>>,
+        profiler: Option<&MetalProfiler>,
+    ) -> Result<(), file::Error> {
+        if !edits_by_event.is_empty() {
+            return Err(file::Error::InvalidOverride(
+                "Metal replay cannot apply event content edits inside a capture that binds indirect command buffers through Metal 4 argument tables"
+                    .to_owned(),
+            ));
+        }
+        if profiler.is_some() {
+            return Err(metal(
+                "Metal replay cannot profile a capture that binds indirect command buffers through Metal 4 argument tables",
+            ));
+        }
+        if self.probe.borrow().is_some()
+            || self.mesh_mirror.borrow().is_some()
+            || self.meshstage_mirror.borrow().is_some()
+            || self.traced_indirect.borrow().is_some()
+        {
+            return Err(metal(
+                "Metal replay cannot trace or mirror a capture that binds indirect command buffers through Metal 4 argument tables",
+            ));
+        }
+        let mut tables = Mtl4ArgumentTables::default();
+        let mut blocks = Vec::new();
+        let mut current: Option<Mtl4ReplayEncoder> = None;
+        let mut current_render_options: Option<(bool, bool)> = None;
+        let mut suspended_chain = false;
+        for command in commands {
+            if current.is_none() {
+                match command {
+                    md::Command::BeginRenderPass(pass) => {
+                        let allocator = self.device.newCommandAllocator().ok_or_else(|| {
+                            metal("Metal replay could not create a command allocator")
+                        })?;
+                        let command_buffer = self.device.newCommandBuffer().ok_or_else(|| {
+                            metal("Metal replay could not create a Metal 4 command buffer")
+                        })?;
+                        command_buffer.beginCommandBufferWithAllocator(&allocator);
+                        let descriptor = self.mtl4_render_pass_descriptor(pass)?;
+                        let options =
+                            MTL4RenderEncoderOptions((pass.encoder_options & 0x3) as usize);
+                        let encoder = command_buffer
+                            .renderCommandEncoderWithDescriptor_options(&descriptor, options)
+                            .ok_or_else(|| {
+                                metal("Metal replay could not create a Metal 4 render encoder")
+                            })?;
+                        if let Some(cull) = self.state_override.cull {
+                            encoder.setCullMode(MTLCullMode(cull.metal() as usize));
+                        }
+                        if let Some(state) = self.default_depth_stencil_state.as_deref() {
+                            encoder.setDepthStencilState(Some(state));
+                        }
+                        current_render_options = Some((pass.suspends(), pass.resumes()));
+                        current = Some(Mtl4ReplayEncoder {
+                            allocator,
+                            command_buffer,
+                            encoder: Mtl4ActiveEncoder::Render(encoder),
+                            argument_tables: Vec::new(),
+                            color_attachment_maps: Vec::new(),
+                        });
+                    }
+                    md::Command::BeginCompute => {
+                        let allocator = self.device.newCommandAllocator().ok_or_else(|| {
+                            metal("Metal replay could not create a command allocator")
+                        })?;
+                        let command_buffer = self.device.newCommandBuffer().ok_or_else(|| {
+                            metal("Metal replay could not create a Metal 4 command buffer")
+                        })?;
+                        command_buffer.beginCommandBufferWithAllocator(&allocator);
+                        let encoder = command_buffer.computeCommandEncoder().ok_or_else(|| {
+                            metal("Metal replay could not create a Metal 4 compute encoder")
+                        })?;
+                        current = Some(Mtl4ReplayEncoder {
+                            allocator,
+                            command_buffer,
+                            encoder: Mtl4ActiveEncoder::Compute(encoder),
+                            argument_tables: Vec::new(),
+                            color_attachment_maps: Vec::new(),
+                        });
+                    }
+                    md::Command::BeginMachineLearning => {
+                        let allocator = self.device.newCommandAllocator().ok_or_else(|| {
+                            metal("Metal replay could not create a command allocator")
+                        })?;
+                        let command_buffer = self.device.newCommandBuffer().ok_or_else(|| {
+                            metal("Metal replay could not create a Metal 4 command buffer")
+                        })?;
+                        command_buffer.beginCommandBufferWithAllocator(&allocator);
+                        let encoder = command_buffer.machineLearningCommandEncoder().ok_or_else(
+                            || {
+                                metal(
+                                    "Metal replay could not create a Metal 4 machine learning encoder",
+                                )
+                            },
+                        )?;
+                        current = Some(Mtl4ReplayEncoder {
+                            allocator,
+                            command_buffer,
+                            encoder: Mtl4ActiveEncoder::MachineLearning(encoder),
+                            argument_tables: Vec::new(),
+                            color_attachment_maps: Vec::new(),
+                        });
+                    }
+                    md::Command::BeginBlit | md::Command::BeginAccelerationStructure => {
+                        return Err(metal(
+                            "Metal replay cannot replay a legacy blit or acceleration encoder inside a Metal 4 indirect encoding frame",
+                        ));
+                    }
+                    _ => {
+                        return Err(metal("Metal replay saw a command outside an encoder"));
+                    }
+                }
+                continue;
+            }
+            if matches!(command, md::Command::EndEncoding) {
+                let session = current.take().expect("active Metal 4 encoder");
+                blocks.push(session.finish());
+                if let Some((suspends, resumes)) = current_render_options.take() {
+                    if suspends {
+                        suspended_chain = true;
+                    } else if resumes {
+                        suspended_chain = false;
+                    } else if suspended_chain {
+                        return Err(metal(
+                            "Metal replay saw a command encoder between a suspended and resuming render pass",
+                        ));
+                    }
+                }
+                if !suspended_chain {
+                    let queue = self.mtl4_queue()?;
+                    self.commit_mtl4_command_buffers(&queue, &blocks)?;
+                    blocks.clear();
+                }
+                continue;
+            }
+            let session = current.as_mut().expect("active Metal 4 encoder");
+            match &session.encoder {
+                Mtl4ActiveEncoder::Render(_) => {
+                    self.apply_mtl4_render_command(capture, &mut tables, session, command)?;
+                }
+                Mtl4ActiveEncoder::Compute(_) => {
+                    self.apply_mtl4_compute_command(capture, &mut tables, session, command)?;
+                }
+                Mtl4ActiveEncoder::MachineLearning(_) => {
+                    self.apply_mtl4_machine_learning_command(
+                        capture,
+                        &mut tables,
+                        session,
+                        command,
+                    )?;
+                }
+            }
+        }
+        if let Some(session) = current.take() {
+            blocks.push(session.finish());
+        }
+        let incomplete_chain =
+            suspended_chain || current_render_options.is_some_and(|(suspends, _)| suspends);
+        if incomplete_chain {
+            return Err(metal(
+                "Metal replay ended inside a suspended Metal 4 render pass",
+            ));
+        }
+        if !blocks.is_empty() {
+            let queue = self.mtl4_queue()?;
+            self.commit_mtl4_command_buffers(&queue, &blocks)?;
+        }
+        Ok(())
+    }
+
     fn commit_mtl4_command_buffer(
         &self,
         queue: &ProtocolObject<dyn MTL4CommandQueue>,
@@ -8839,6 +10576,14 @@ impl Replay {
                 .or_default()
                 .push((*resource, data.as_slice()));
         }
+        if binds_indirect_command_buffer(capture, &commands[..limit]) {
+            return self.execute_mtl4_encoders(
+                capture,
+                &commands[..limit],
+                &edits_by_event,
+                profiler,
+            );
+        }
         let edit_indices: std::collections::BTreeSet<usize> = edits_by_event
             .keys()
             .map(|event| *event as usize - 1)
@@ -8978,8 +10723,7 @@ impl Replay {
                         let table = self.mtl4.borrow().machine_learning.ok_or_else(|| {
                             metal("Metal replay dispatch-network has no machine learning argument table bound")
                         })?;
-                        let argument_table =
-                            self.build_machine_learning_argument_table(capture, table)?;
+                        let argument_table = self.build_argument_table(capture, table)?;
                         let heap = self.heap(*intermediates_heap)?;
                         let state = ml.as_mut().expect("machine learning encoder is active");
                         state.encoder.setArgumentTable(&argument_table);

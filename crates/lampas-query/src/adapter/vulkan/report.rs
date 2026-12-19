@@ -1760,6 +1760,42 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         label(capture, *queue),
                         data.len()
                     ),
+                    lampas_model::vulkan::HostEventKind::DeferredOperationCreate { operation } => {
+                        format!("deferred-operation-create {}", label(capture, *operation))
+                    }
+                    lampas_model::vulkan::HostEventKind::DeferredOperationDestroy {
+                        operation,
+                    } => format!("deferred-operation-destroy {}", label(capture, *operation)),
+                    lampas_model::vulkan::HostEventKind::DeferredOperationSubmit {
+                        operation,
+                        kind,
+                        count,
+                    } => format!(
+                        "deferred-operation-submit {} {} count={count}",
+                        label(capture, *operation),
+                        kind.name()
+                    ),
+                    lampas_model::vulkan::HostEventKind::DeferredOperationMaxConcurrency {
+                        operation,
+                        concurrency,
+                    } => format!(
+                        "deferred-operation-max-concurrency {} {concurrency}",
+                        label(capture, *operation)
+                    ),
+                    lampas_model::vulkan::HostEventKind::DeferredOperationJoin {
+                        operation,
+                        result,
+                    } => format!(
+                        "deferred-operation-join {} result={result}",
+                        label(capture, *operation)
+                    ),
+                    lampas_model::vulkan::HostEventKind::DeferredOperationResult {
+                        operation,
+                        result,
+                    } => format!(
+                        "deferred-operation-result {} result={result}",
+                        label(capture, *operation)
+                    ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;

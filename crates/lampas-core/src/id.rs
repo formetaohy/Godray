@@ -99,6 +99,7 @@ pub enum ObjectKind {
     PipelineBinary,
     ShaderInstrumentation,
     ExternalComputeQueue,
+    DeferredOperation,
 }
 
 impl ObjectKind {
@@ -149,6 +150,7 @@ impl ObjectKind {
             Self::PipelineBinary => "pipeline binary",
             Self::ShaderInstrumentation => "shader instrumentation",
             Self::ExternalComputeQueue => "external compute queue",
+            Self::DeferredOperation => "deferred operation",
         }
     }
 }

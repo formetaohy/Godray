@@ -2200,6 +2200,7 @@ impl Capture {
                                     }
                                 }
                                 md::ResourceKind::AccelerationStructure(_)
+                                | md::ResourceKind::IndirectCommandBuffer(_)
                                 | md::ResourceKind::VisibleFunctionTable(_)
                                 | md::ResourceKind::IntersectionFunctionTable(_)
                                 | md::ResourceKind::Tensor(_) => {}

@@ -479,6 +479,12 @@ pub struct OptionalCommands {
     pub create_external_compute_queue_nv: Option<FnCreateExternalComputeQueueNv>,
     pub destroy_external_compute_queue_nv: Option<FnDestroyExternalComputeQueueNv>,
     pub get_external_compute_queue_data_nv: Option<FnGetExternalComputeQueueDataNv>,
+    pub create_deferred_operation_khr: Option<vk::PFN_vkCreateDeferredOperationKHR>,
+    pub destroy_deferred_operation_khr: Option<vk::PFN_vkDestroyDeferredOperationKHR>,
+    pub get_deferred_operation_max_concurrency_khr:
+        Option<vk::PFN_vkGetDeferredOperationMaxConcurrencyKHR>,
+    pub get_deferred_operation_result_khr: Option<vk::PFN_vkGetDeferredOperationResultKHR>,
+    pub deferred_operation_join_khr: Option<vk::PFN_vkDeferredOperationJoinKHR>,
 }
 
 #[repr(C)]

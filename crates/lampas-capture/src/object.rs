@@ -7,6 +7,7 @@ use lampas_model::vulkan::{
     QueryKind, ResourceDescriptor, Semaphore,
 };
 
+use crate::deferred::{self, Effect, SubmissionOutcome};
 use crate::state::{self, AttachmentLayouts, ResourceEntry, tables};
 use crate::translate;
 
@@ -5328,9 +5329,56 @@ pub unsafe extern "system" fn get_device_combined_image_sampler_index_nvx(
     index
 }
 
+unsafe fn prepare_ray_tracing_pipelines(
+    count: u32,
+    create_infos: *const vk::RayTracingPipelineCreateInfoKHR<'_>,
+) -> Option<Vec<Option<lampas_model::vulkan::RayTracingPipeline>>> {
+    if create_infos.is_null() || count == 0 {
+        state::blocker_now(
+            "vkCreateRayTracingPipelinesKHR returned success without pipeline create infos"
+                .to_owned(),
+        );
+        return None;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
+    Some(
+        infos
+            .iter()
+            .map(|info| Some(translate::ray_tracing_pipeline(info)))
+            .collect(),
+    )
+}
+
+pub(crate) unsafe fn finish_deferred_ray_tracing_pipelines(
+    device: vk::Device,
+    models: Vec<Option<lampas_model::vulkan::RayTracingPipeline>>,
+    pipelines: usize,
+    count: usize,
+) {
+    if pipelines == 0 || count == 0 {
+        return;
+    }
+    let created = unsafe { std::slice::from_raw_parts(pipelines as *const vk::Pipeline, count) };
+    for (model, pipeline) in models.into_iter().zip(created.iter()) {
+        let Some(model) = model else {
+            continue;
+        };
+        if pipeline.is_null() {
+            continue;
+        }
+        state::register_object_shared(
+            device,
+            ObjectKind::RayTracingPipeline,
+            handle_of(*pipeline),
+            Object::RayTracingPipeline(model),
+            ResourceEntry::Other,
+        );
+    }
+}
+
 pub unsafe extern "system" fn create_ray_tracing_pipelines(
     device: vk::Device,
-    _deferred_operation: vk::DeferredOperationKHR,
+    deferred_operation: vk::DeferredOperationKHR,
     pipeline_cache: vk::PipelineCache,
     count: u32,
     create_infos: *const vk::RayTracingPipelineCreateInfoKHR<'_>,
@@ -5349,7 +5397,7 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
     let result = unsafe {
         create(
             device,
-            vk::DeferredOperationKHR::null(),
+            deferred_operation,
             pipeline_cache,
             count,
             create_infos,
@@ -5357,30 +5405,48 @@ pub unsafe extern "system" fn create_ray_tracing_pipelines(
             pipelines,
         )
     };
-    let completed = matches!(
-        result,
-        vk::Result::SUCCESS | vk::Result::OPERATION_NOT_DEFERRED_KHR
-    );
-    if !completed || pipelines.is_null() || create_infos.is_null() {
-        return result;
-    }
     if !state::tables().capturing() {
         return result;
     }
-    let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
-    let created = unsafe { std::slice::from_raw_parts(pipelines, count as usize) };
-    for (info, pipeline) in infos.iter().zip(created.iter()) {
-        if pipeline.is_null() {
-            continue;
-        }
-        let object = Object::RayTracingPipeline(translate::ray_tracing_pipeline(info));
-        state::register_object_shared(
-            device,
-            ObjectKind::RayTracingPipeline,
-            handle_of(*pipeline),
-            object,
-            ResourceEntry::Other,
+    let Some(outcome) =
+        deferred::check_completion(result, deferred_operation, "vkCreateRayTracingPipelinesKHR")
+    else {
+        return result;
+    };
+    if pipelines.is_null() {
+        state::blocker_now(
+            "vkCreateRayTracingPipelinesKHR returned success without an output pipeline array"
+                .to_owned(),
         );
+        return result;
+    }
+    let Some(models) = (unsafe { prepare_ray_tracing_pipelines(count, create_infos) }) else {
+        return result;
+    };
+    match outcome {
+        SubmissionOutcome::Complete => {
+            unsafe {
+                finish_deferred_ray_tracing_pipelines(
+                    device,
+                    models,
+                    pipelines as usize,
+                    count as usize,
+                )
+            };
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                lampas_model::vulkan::DeferredOperationKind::CreateRayTracingPipelines,
+                count,
+                Effect::RayTracingPipelines {
+                    models,
+                    pipelines: pipelines as usize,
+                    count: count as usize,
+                },
+            );
+        }
     }
     result
 }
@@ -6413,6 +6479,104 @@ pub unsafe extern "system" fn destroy_cu_function_nvx(
     state::destroy_object_shared(ObjectKind::CuFunction, handle_of(function));
 }
 
+type PreparedDataGraphPipelines = (
+    Vec<Option<lampas_model::vulkan::DataGraphPipeline>>,
+    Vec<Option<Vec<u8>>>,
+);
+
+unsafe fn prepare_data_graph_pipelines(
+    count: u32,
+    create_infos: *const lampas_model::vulkan::data_graph::DataGraphPipelineCreateInfoArm,
+) -> Option<PreparedDataGraphPipelines> {
+    if create_infos.is_null() || count == 0 {
+        state::blocker_now(
+            "vkCreateDataGraphPipelinesARM returned success without pipeline create infos"
+                .to_owned(),
+        );
+        return None;
+    }
+    let infos = unsafe { std::slice::from_raw_parts(create_infos, count as usize) };
+    let mut models = Vec::with_capacity(infos.len());
+    let mut creation_identifiers = Vec::with_capacity(infos.len());
+    for info in infos {
+        match unsafe { crate::data_graph::translate_pipeline(info) } {
+            Ok(mut model) => {
+                let creation_identifier = match &model.source {
+                    lampas_model::vulkan::DataGraphPipelineSource::Identifier(identifier) => {
+                        Some(identifier.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(identifier) = creation_identifier.as_deref() {
+                    let Some((source, resources)) =
+                        state::data_graph_pipeline_with_identifier(identifier)
+                    else {
+                        state::blocker_now(
+                            "vkCreateDataGraphPipelinesARM recreated a data graph pipeline from an identifier that no captured pipeline was created with, so replay cannot rebuild it without the original pipeline cache"
+                                .to_owned(),
+                        );
+                        models.push(None);
+                        creation_identifiers.push(None);
+                        continue;
+                    };
+                    model.source = source;
+                    model.resources = resources;
+                }
+                models.push(Some(model));
+                creation_identifiers.push(creation_identifier);
+            }
+            Err(message) => {
+                state::blocker_now(message);
+                models.push(None);
+                creation_identifiers.push(None);
+            }
+        }
+    }
+    Some((models, creation_identifiers))
+}
+
+pub(crate) unsafe fn finish_deferred_data_graph_pipelines(
+    device: vk::Device,
+    next: &crate::ffi::DeviceNext,
+    models: Vec<Option<lampas_model::vulkan::DataGraphPipeline>>,
+    creation_identifiers: Vec<Option<Vec<u8>>>,
+    pipelines: usize,
+    count: usize,
+) {
+    if pipelines == 0 || count == 0 {
+        return;
+    }
+    let created = unsafe { std::slice::from_raw_parts(pipelines as *const vk::Pipeline, count) };
+    for ((model, creation_identifier), pipeline) in models
+        .into_iter()
+        .zip(creation_identifiers)
+        .zip(created.iter())
+    {
+        let Some(mut model) = model else {
+            continue;
+        };
+        if pipeline.as_raw() == 0 {
+            continue;
+        }
+        if let Some(identifier) = unsafe { data_graph_identifier(next, device, *pipeline) } {
+            model.identifier = Some(identifier);
+        }
+        if let Some(identifier) = model.identifier.as_deref() {
+            state::remember_data_graph_identifier(identifier, &model.source, &model.resources);
+        }
+        if let Some(identifier) = creation_identifier.as_deref() {
+            state::remember_data_graph_identifier(identifier, &model.source, &model.resources);
+        }
+        state::register_object_shared(
+            device,
+            ObjectKind::DataGraphPipeline,
+            handle_of(*pipeline),
+            Object::DataGraphPipeline(Box::new(model)),
+            ResourceEntry::Other,
+        );
+    }
+}
+
 pub unsafe extern "system" fn create_data_graph_pipelines(
     device: vk::Device,
     deferred_operation: vk::DeferredOperationKHR,
@@ -6442,75 +6606,52 @@ pub unsafe extern "system" fn create_data_graph_pipelines(
             pipelines,
         )
     };
-    if result != vk::Result::SUCCESS
-        || create_infos.is_null()
-        || pipelines.is_null()
-        || create_info_count == 0
-        || !state::tables().capturing()
-    {
+    if !state::tables().capturing() {
         return result;
     }
-    if deferred_operation != vk::DeferredOperationKHR::null() {
+    let Some(outcome) =
+        deferred::check_completion(result, deferred_operation, "vkCreateDataGraphPipelinesARM")
+    else {
+        return result;
+    };
+    if pipelines.is_null() {
         state::blocker_now(
-            "vkCreateDataGraphPipelinesARM used a deferred operation, which lampas does not model"
+            "vkCreateDataGraphPipelinesARM returned success without an output pipeline array"
                 .to_owned(),
         );
         return result;
     }
-    let infos = unsafe { std::slice::from_raw_parts(create_infos, create_info_count as usize) };
-    let created = unsafe { std::slice::from_raw_parts(pipelines, create_info_count as usize) };
-    for (info, pipeline) in infos.iter().zip(created.iter()) {
-        if pipeline.as_raw() == 0 {
-            continue;
-        }
-        match unsafe { crate::data_graph::translate_pipeline(info) } {
-            Ok(mut model) => {
-                if let Some(identifier) = unsafe { data_graph_identifier(&next, device, *pipeline) }
-                {
-                    model.identifier = Some(identifier);
-                }
-                let creation_identifier = match &model.source {
-                    lampas_model::vulkan::DataGraphPipelineSource::Identifier(identifier) => {
-                        Some(identifier.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(identifier) = creation_identifier.as_deref() {
-                    let Some((source, resources)) =
-                        state::data_graph_pipeline_with_identifier(identifier)
-                    else {
-                        state::blocker_now(
-                            "vkCreateDataGraphPipelinesARM recreated a data graph pipeline from an identifier that no captured pipeline was created with, so replay cannot rebuild it without the original pipeline cache"
-                                .to_owned(),
-                        );
-                        continue;
-                    };
-                    model.source = source;
-                    model.resources = resources;
-                }
-                if let Some(identifier) = model.identifier.as_deref() {
-                    state::remember_data_graph_identifier(
-                        identifier,
-                        &model.source,
-                        &model.resources,
-                    );
-                }
-                if let Some(identifier) = creation_identifier.as_deref() {
-                    state::remember_data_graph_identifier(
-                        identifier,
-                        &model.source,
-                        &model.resources,
-                    );
-                }
-                state::register_object_shared(
+    let Some((models, creation_identifiers)) =
+        (unsafe { prepare_data_graph_pipelines(create_info_count, create_infos) })
+    else {
+        return result;
+    };
+    match outcome {
+        SubmissionOutcome::Complete => {
+            unsafe {
+                finish_deferred_data_graph_pipelines(
                     device,
-                    ObjectKind::DataGraphPipeline,
-                    handle_of(*pipeline),
-                    Object::DataGraphPipeline(Box::new(model)),
-                    ResourceEntry::Other,
-                );
-            }
-            Err(message) => state::blocker_now(message),
+                    &next,
+                    models,
+                    creation_identifiers,
+                    pipelines as usize,
+                    create_info_count as usize,
+                )
+            };
+        }
+        SubmissionOutcome::Deferred => {
+            deferred::defer(
+                device,
+                deferred_operation,
+                lampas_model::vulkan::DeferredOperationKind::CreateDataGraphPipelines,
+                create_info_count,
+                Effect::DataGraphPipelines {
+                    models,
+                    creation_identifiers,
+                    pipelines: pipelines as usize,
+                    count: create_info_count as usize,
+                },
+            );
         }
     }
     result

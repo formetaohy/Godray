@@ -990,6 +990,21 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkGetExternalComputeQueueDataNV" => {
             entry(crate::external_compute::get_external_compute_queue_data as *const ())
         }
+        b"vkCreateDeferredOperationKHR" => {
+            entry(crate::deferred::create_deferred_operation as *const ())
+        }
+        b"vkDestroyDeferredOperationKHR" => {
+            entry(crate::deferred::destroy_deferred_operation as *const ())
+        }
+        b"vkGetDeferredOperationMaxConcurrencyKHR" => {
+            entry(crate::deferred::get_deferred_operation_max_concurrency as *const ())
+        }
+        b"vkGetDeferredOperationResultKHR" => {
+            entry(crate::deferred::get_deferred_operation_result as *const ())
+        }
+        b"vkDeferredOperationJoinKHR" => {
+            entry(crate::deferred::deferred_operation_join as *const ())
+        }
         b"vkSetDebugUtilsObjectNameEXT" => {
             entry(crate::object::set_debug_utils_object_name as *const ())
         }
