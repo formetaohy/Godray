@@ -248,7 +248,7 @@ impl Plan for Direct3D11Plan {
                     return Ok(Some((record.chunk_id(), record.category(), payload)));
                 }
                 let keep = match &record {
-                    md::Record::TileMapping { frame, .. } => *frame == self.frame,
+                    md::Record::TileOperation { frame, .. } => *frame < self.frame,
                     md::Record::Commands { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }

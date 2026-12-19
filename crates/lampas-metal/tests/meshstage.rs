@@ -115,6 +115,7 @@ fn render_pass() -> md::RenderPassDesc {
         render_target_array_length: 0,
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
+        encoder_options: 0,
     }
 }
 

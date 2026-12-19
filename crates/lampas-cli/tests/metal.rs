@@ -197,6 +197,7 @@ fn capture_records() -> Vec<md::Record> {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetFragmentBuffer {
@@ -661,6 +662,7 @@ fn write_msaa_indirect_capture(path: &Path) {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(7))),
                 md::Command::SetFragmentBuffer {
@@ -928,6 +930,7 @@ fragment float4 fs(float4 p [[position]]) {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::DrawPrimitives(md::DrawArguments {
@@ -1516,6 +1519,7 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(6))),
                 md::Command::SetVertexBuffer {
@@ -1712,6 +1716,7 @@ fn metal_timing_decodes_gpu_spans_and_visibility_queries() {
                     depth_attachment: None,
                     stencil_attachment: None,
                     visibility_result_buffer: Some(id(10)),
+                    encoder_options: 0,
                     render_target_width: 0,
                     render_target_height: 0,
                     render_target_array_length: 0,
@@ -2627,6 +2632,7 @@ fn write_mtl4_capture(path: &Path) {
                     render_target_array_length: 1,
                     default_raster_sample_count: 1,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetRenderArgumentTable {
@@ -2769,5 +2775,166 @@ fn metal4_argument_table_capture_reports_state_and_validation() {
         validate.text.contains("argumentTables 1"),
         "{}",
         validate.text
+    );
+}
+
+#[test]
+fn metal_metadata_library_and_suspended_pass_reports_fall_back_cleanly() {
+    let dir = TempDir::new("metadata-suspend");
+    let metadata_capture = dir.path().join("metadata.lcap");
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 1,
+        }),
+        md::Record::Library {
+            id: id(3),
+            library: md::Library {
+                source: false,
+                data: Vec::new(),
+                library_type: 0,
+                install_name: None,
+                dynamic_libraries: Vec::new(),
+                compile_options: Default::default(),
+            },
+        },
+        md::Record::Function {
+            id: id(4),
+            function: md::Function {
+                library: id(3),
+                name: "main".to_owned(),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: Vec::new(),
+        },
+        md::Record::FrameEnd(1),
+    ];
+    metal_file::write(&metadata_capture, &records).unwrap();
+    let quoted_metadata = quoted(&metadata_capture);
+    let shaders = run_command(format!("shaders {quoted_metadata}"));
+    assert_eq!(shaders.code, 0, "{}", shaders.text);
+    assert!(
+        shaders.text.contains("library:3 metadata 0 4:main"),
+        "{}",
+        shaders.text
+    );
+    let reflection = run_command(format!("reflection {quoted_metadata}"));
+    assert_eq!(reflection.code, 0, "{}", reflection.text);
+    assert!(
+        reflection.text.contains("no embedded source or metallib"),
+        "{}",
+        reflection.text
+    );
+    let dump = dir.path().join("metadata-dump");
+    let dumped = run_command(format!(
+        "shaders {quoted_metadata} --dump {}",
+        quoted(&dump)
+    ));
+    assert_eq!(dumped.code, 1, "{}", dumped.text);
+    assert!(
+        dumped.text.contains("no shader source or metallib to dump"),
+        "{}",
+        dumped.text
+    );
+    let found = run_command(format!("shaders {quoted_metadata} --find main"));
+    assert_eq!(found.code, 0, "{}", found.text);
+    assert!(found.text.contains("matches 0"), "{}", found.text);
+    let disassembled = run_command(format!(
+        "shaders {quoted_metadata} --disassemble {}",
+        quoted(&dump)
+    ));
+    assert_eq!(disassembled.code, 1, "{}", disassembled.text);
+    assert!(
+        disassembled
+            .text
+            .contains("no metallib libraries to disassemble"),
+        "{}",
+        disassembled.text
+    );
+
+    let suspended_capture = dir.path().join("suspended.lcap");
+    let texture = md::TextureDesc {
+        texture_type: layout::TEXTURE_TYPE_2D,
+        pixel_format: 70,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        usage: 5,
+        options: 0,
+    };
+    let pass = |encoder_options| md::RenderPassDesc {
+        color_attachments: vec![Some(md::RenderPassAttachment {
+            texture: id(1),
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action: 2,
+            store_action: 1,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            clear_depth: 0.0,
+            clear_stencil: 0,
+            resolve_texture: None,
+            resolve_level: 0,
+            resolve_slice: 0,
+            resolve_depth_plane: 0,
+        })],
+        depth_attachment: None,
+        stencil_attachment: None,
+        render_target_width: 0,
+        render_target_height: 0,
+        render_target_array_length: 0,
+        default_raster_sample_count: 0,
+        visibility_result_buffer: None,
+        encoder_options,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 1,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "target".to_owned(),
+                kind: md::ResourceKind::Texture(texture),
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::BeginRenderPass(pass(md::RENDER_ENCODER_OPTION_SUSPENDING)),
+                md::Command::EndEncoding,
+                md::Command::BeginRenderPass(pass(md::RENDER_ENCODER_OPTION_RESUMING)),
+                md::Command::EndEncoding,
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    metal_file::write(&suspended_capture, &records).unwrap();
+    let suspended = run_command(format!("events {}", quoted(&suspended_capture)));
+    assert_eq!(suspended.code, 0, "{}", suspended.text);
+    assert!(
+        suspended
+            .text
+            .contains("begin-render-pass colors 1 depth none stencil none options 0x1"),
+        "{}",
+        suspended.text
+    );
+    assert!(
+        suspended
+            .text
+            .contains("begin-render-pass colors 1 depth none stencil none options 0x2"),
+        "{}",
+        suspended.text
     );
 }

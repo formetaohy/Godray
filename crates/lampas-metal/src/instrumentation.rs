@@ -93,6 +93,12 @@ pub fn plan(
             id: function.library.raw(),
         })?;
     let reserved = reserved_buffers(capture, frame, pipeline, stage, indirect.as_ref());
+    if library.metadata_only() {
+        return Err(Error::Metal(format!(
+            "Metal library {} has no embedded source or metallib for shader instrumentation",
+            function.library.raw()
+        )));
+    }
     if library.source {
         let source = std::str::from_utf8(&library.data)
             .map_err(|_| Error::Metal("Metal shader source is not valid UTF-8".to_owned()))?;

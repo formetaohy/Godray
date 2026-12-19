@@ -125,6 +125,9 @@ impl RenderPassAttachment {
     }
 }
 
+pub const RENDER_ENCODER_OPTION_SUSPENDING: u32 = 1 << 0;
+pub const RENDER_ENCODER_OPTION_RESUMING: u32 = 1 << 1;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderPassDesc {
     pub color_attachments: Vec<Option<RenderPassAttachment>>,
@@ -135,9 +138,29 @@ pub struct RenderPassDesc {
     pub render_target_height: u32,
     pub render_target_array_length: u32,
     pub default_raster_sample_count: u32,
+    pub encoder_options: u32,
 }
 
 impl RenderPassDesc {
+    pub fn suspends(&self) -> bool {
+        self.encoder_options & RENDER_ENCODER_OPTION_SUSPENDING != 0
+    }
+
+    pub fn resumes(&self) -> bool {
+        self.encoder_options & RENDER_ENCODER_OPTION_RESUMING != 0
+    }
+
+    pub fn same_pass(&self, other: &Self) -> bool {
+        self.color_attachments == other.color_attachments
+            && self.depth_attachment == other.depth_attachment
+            && self.stencil_attachment == other.stencil_attachment
+            && self.visibility_result_buffer == other.visibility_result_buffer
+            && self.render_target_width == other.render_target_width
+            && self.render_target_height == other.render_target_height
+            && self.render_target_array_length == other.render_target_array_length
+            && self.default_raster_sample_count == other.default_raster_sample_count
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.count(self.color_attachments.len())?;
         for attachment in &self.color_attachments {
@@ -168,6 +191,7 @@ impl RenderPassDesc {
         writer.u32(self.render_target_height);
         writer.u32(self.render_target_array_length);
         writer.u32(self.default_raster_sample_count);
+        writer.u32(self.encoder_options);
         Ok(())
     }
 
@@ -200,6 +224,7 @@ impl RenderPassDesc {
             render_target_height: reader.u32()?,
             render_target_array_length: reader.u32()?,
             default_raster_sample_count: reader.u32()?,
+            encoder_options: reader.u32()?,
         })
     }
 }

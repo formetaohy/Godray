@@ -202,6 +202,7 @@ fn write_capture(path: &Path, source: bool) {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetVertexBuffer {
@@ -579,6 +580,7 @@ fn plan_reports_missing_pipeline_and_stage_mismatch() {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::DrawPrimitives(md::DrawArguments {
                     primitive_type: 3,
@@ -708,6 +710,7 @@ vertex float4 vs(uint vid [[vertex_id]], device float* data [[buffer(0)]]) { flo
         render_target_array_length: 0,
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
+        encoder_options: 0,
     };
     let draw = || {
         md::IndirectRenderCommand::DrawPrimitives(md::DrawArguments {

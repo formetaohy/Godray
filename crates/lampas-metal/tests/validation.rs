@@ -76,6 +76,7 @@ fn render_pass() -> md::RenderPassDesc {
         render_target_array_length: 0,
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
+        encoder_options: 0,
     }
 }
 
@@ -455,6 +456,7 @@ fn metal_replay_validation_reports_state_and_resource_errors() {
                 render_target_array_length: 0,
                 default_raster_sample_count: 0,
                 visibility_result_buffer: None,
+                encoder_options: 0,
             }),
             md::Command::EndEncoding,
         ],
@@ -466,6 +468,7 @@ fn metal_replay_validation_reports_state_and_resource_errors() {
         vec![
             md::Command::BeginRenderPass(md::RenderPassDesc {
                 visibility_result_buffer: None,
+                encoder_options: 0,
                 ..render_pass()
             }),
             md::Command::SetVisibilityResultMode { mode: 1, offset: 4 },
@@ -586,5 +589,114 @@ fn metal_replay_validation_checks_render_pass_resolve_extent() {
     assert_error(
         &report,
         "resolve texture 3 extent does not match its attachment",
+    );
+}
+
+fn render_pass_with_options(encoder_options: u32) -> md::RenderPassDesc {
+    md::RenderPassDesc {
+        encoder_options,
+        ..render_pass()
+    }
+}
+
+fn render_segment(encoder_options: u32) -> [md::Command; 5] {
+    [
+        md::Command::BeginRenderPass(render_pass_with_options(encoder_options)),
+        md::Command::SetRenderPipelineState(Some(id(12))),
+        md::Command::SetVertexBuffer {
+            index: 0,
+            resource: Some(id(1)),
+            offset: 0,
+        },
+        md::Command::DrawPrimitives(md::DrawArguments {
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+            instance_count: 1,
+            base_instance: 0,
+        }),
+        md::Command::EndEncoding,
+    ]
+}
+
+#[test]
+fn metal_replay_validation_tracks_suspended_render_passes() {
+    let dir = TempDir::new("suspend");
+    let mut capture = load(&dir);
+    let mut commands = Vec::new();
+    commands.extend(render_segment(md::RENDER_ENCODER_OPTION_SUSPENDING));
+    commands.extend(render_segment(
+        md::RENDER_ENCODER_OPTION_RESUMING | md::RENDER_ENCODER_OPTION_SUSPENDING,
+    ));
+    commands.extend(render_segment(md::RENDER_ENCODER_OPTION_RESUMING));
+    let report = errors_for(&mut capture, commands);
+    assert_eq!(report.errors, 0, "{report:?}");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass_with_options(4)),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "unknown flags");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass_with_options(
+                md::RENDER_ENCODER_OPTION_RESUMING,
+            )),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(&report, "resuming render pass has no suspended render pass");
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass_with_options(
+                md::RENDER_ENCODER_OPTION_SUSPENDING,
+            )),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "suspended render pass is not resumed before the command buffer finishes",
+    );
+
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass_with_options(
+                md::RENDER_ENCODER_OPTION_SUSPENDING,
+            )),
+            md::Command::EndEncoding,
+            md::Command::BeginCompute,
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "suspended render pass was not resumed before the next encoder",
+    );
+
+    let mut mismatched = render_pass_with_options(md::RENDER_ENCODER_OPTION_RESUMING);
+    mismatched.render_target_width = 2;
+    let report = errors_for(
+        &mut capture,
+        vec![
+            md::Command::BeginRenderPass(render_pass_with_options(
+                md::RENDER_ENCODER_OPTION_SUSPENDING,
+            )),
+            md::Command::EndEncoding,
+            md::Command::BeginRenderPass(mismatched),
+            md::Command::EndEncoding,
+        ],
+    );
+    assert_error(
+        &report,
+        "resuming render pass does not match the suspended render pass",
     );
 }

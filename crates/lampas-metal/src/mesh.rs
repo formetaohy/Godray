@@ -454,6 +454,12 @@ pub fn plan_mesh_capture(
             kind: "library",
             id: function.library.raw(),
         })?;
+    if library.metadata_only() {
+        return Err(metal(format!(
+            "Metal function {} is compiled from a library without source or metallib; mesh capture cannot instrument it",
+            function.name
+        )));
+    }
     if !library.source {
         return Err(metal(format!(
             "Metal function {} is compiled from a metallib without source; mesh capture cannot instrument it",

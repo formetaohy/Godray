@@ -594,6 +594,7 @@ pub(super) struct Scene {
     standard_swizzle: bool,
     warnings: Vec<String>,
     resources: BTreeMap<ObjectId, (md::ResourceDesc, ResourceHandle)>,
+    tile_pool_sizes: BTreeMap<ObjectId, u64>,
     class_linkages: BTreeMap<ObjectId, ID3D11ClassLinkage>,
     class_instances: BTreeMap<ObjectId, ID3D11ClassInstance>,
     shaders: BTreeMap<ObjectId, ShaderHandle>,
@@ -670,6 +671,7 @@ impl Scene {
             standard_swizzle,
             warnings: Vec::new(),
             resources: BTreeMap::new(),
+            tile_pool_sizes: BTreeMap::new(),
             class_linkages: BTreeMap::new(),
             class_instances: BTreeMap::new(),
             shaders: BTreeMap::new(),
@@ -1002,6 +1004,12 @@ impl Scene {
                 }
             };
             self.resources.insert(id, (entry.resource.clone(), reserve));
+            if let md::ResourceKind::Buffer(buffer) = &entry.resource.kind
+                && buffer.misc_flags & D3D11_RESOURCE_MISC_TILE_POOL.0 as u32 != 0
+            {
+                self.tile_pool_sizes
+                    .insert(id, u64::from(buffer.byte_width));
+            }
         }
         self.warnings.extend(warnings);
         Ok(())
@@ -1818,18 +1826,46 @@ impl Scene {
         Ok(())
     }
 
+    fn apply_tile_pool_resize(&mut self, tile_pool: ObjectId, new_size: u64) -> Result<(), Error> {
+        let context2 = self
+            .context
+            .cast::<ID3D11DeviceContext2>()
+            .map_err(|error| {
+                windows_error(format!(
+                    "Direct3D 11 resize tile pool requires ID3D11DeviceContext2: {error}"
+                ))
+            })?;
+        let raw = Interface::as_raw(&context2);
+        let vtable = unsafe { &**(raw as *const *const ID3D11DeviceContext2_Vtbl) };
+        let pool = self.resource_raw(tile_pool)?;
+        let result = unsafe { (vtable.ResizeTilePool)(raw, pool, new_size) };
+        if result.0 < 0 {
+            return Err(windows_error(format!(
+                "Direct3D 11 ResizeTilePool for tile pool {} failed with 0x{:08x}",
+                tile_pool.raw(),
+                result.0
+            )));
+        }
+        self.tile_pool_sizes.insert(tile_pool, new_size);
+        Ok(())
+    }
+
     pub(super) fn apply_initial_tile_mappings(
-        &self,
+        &mut self,
         capture: &Capture,
         frame: u32,
     ) -> Result<(), Error> {
-        for (record_frame, operation) in &capture.tile_mappings {
+        for (record_frame, operation) in &capture.tile_operations {
             if *record_frame >= frame {
                 continue;
             }
             match operation {
-                md::TileMappingOperation::Update(update) => self.apply_tile_update(update)?,
-                md::TileMappingOperation::Copy(copy) => self.apply_tile_copy(copy)?,
+                md::TileOperation::Update(update) => self.apply_tile_update(update)?,
+                md::TileOperation::Copy(copy) => self.apply_tile_copy(copy)?,
+                md::TileOperation::Resize {
+                    tile_pool,
+                    new_size,
+                } => self.apply_tile_pool_resize(*tile_pool, *new_size)?,
             }
         }
         Ok(())
@@ -3569,18 +3605,45 @@ impl Scene {
 
     pub(super) fn upload_start(&self, capture: &Capture, frame: u32) -> Result<(), Error> {
         for (&(candidate, resource, stage), data) in &capture.contents {
-            if candidate != frame || stage != lampas_model::ContentStage::Start {
+            if candidate != frame
+                || stage != lampas_model::ContentStage::Start
+                || !content::content_readable(self.descriptor(resource)?)
+            {
                 continue;
             }
             let desc = self.descriptor(resource)?;
-            if !content::content_readable(desc) {
-                continue;
-            }
             let raw = self.resource_raw(resource)?;
             unsafe { content::write_contents(&self.device, &self.context, raw, desc, data) }
                 .map_err(|message| {
                     windows_error(format!("Direct3D 11 start content failed: {message}"))
                 })?;
+        }
+        for (&(candidate, resource, stage), data) in &capture.contents {
+            if candidate != frame || stage != lampas_model::ContentStage::Start {
+                continue;
+            }
+            let desc = self.descriptor(resource)?;
+            if !content::is_tile_pool(desc) {
+                continue;
+            }
+            let expected = self
+                .tile_pool_sizes
+                .get(&resource)
+                .copied()
+                .unwrap_or_else(|| {
+                    let md::ResourceKind::Buffer(buffer) = &desc.kind else {
+                        unreachable!("tile pool is a buffer");
+                    };
+                    u64::from(buffer.byte_width)
+                });
+            let raw = self.resource_raw(resource)?;
+            unsafe { content::write_tile_pool(&self.device, &self.context, raw, expected, data) }
+                .map_err(|message| {
+                windows_error(format!(
+                    "Direct3D 11 start content for tile pool {} failed: {message}",
+                    resource.raw()
+                ))
+            })?;
         }
         Ok(())
     }
@@ -5006,8 +5069,12 @@ impl Scene {
                     data,
                     flags,
                 } => {
-                    let expected = (tile_region_size.num_tiles as usize)
-                        .checked_mul(65536)
+                    let tiles = tile_region_size.tile_count().ok_or_else(|| {
+                        windows_error("Direct3D 11 UpdateTiles tile count overflow")
+                    })?;
+                    let expected = usize::try_from(tiles)
+                        .ok()
+                        .and_then(|tiles| tiles.checked_mul(65536))
                         .ok_or_else(|| {
                             windows_error("Direct3D 11 UpdateTiles data size overflow")
                         })?;
@@ -5042,21 +5109,7 @@ impl Scene {
                     tile_pool,
                     new_size,
                 } => {
-                    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
-                        windows_error(format!(
-                            "Direct3D 11 ResizeTilePool requires ID3D11DeviceContext2: {error}"
-                        ))
-                    })?;
-                    let raw2 = Interface::as_raw(&context2);
-                    let vtable2 = unsafe { &**(raw2 as *const *const ID3D11DeviceContext2_Vtbl) };
-                    let pool = self.resource_raw(*tile_pool)?;
-                    let result = unsafe { (vtable2.ResizeTilePool)(raw2, pool, *new_size) };
-                    if result.0 < 0 {
-                        return Err(windows_error(format!(
-                            "Direct3D 11 ResizeTilePool failed with 0x{:08x}",
-                            result.0
-                        )));
-                    }
+                    self.apply_tile_pool_resize(*tile_pool, *new_size)?;
                 }
                 md::Command::TiledResourceBarrier { before, after } => {
                     let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
@@ -5640,20 +5693,34 @@ fn read_scene_contents(
             continue;
         }
         let desc = scene.descriptor(resource)?.clone();
-        if !content::content_readable(&desc) {
+        if !content::snapshot_supported(&desc) {
             return Err(windows_error(format!(
                 "Direct3D 11 resource {} has no readable content",
                 resource.raw()
             )));
         }
         let raw = scene.resource_raw(resource)?;
-        let data = unsafe { content::read_contents(&scene.device, &scene.context, raw, &desc) }
-            .map_err(|message| {
-                windows_error(format!(
-                    "Direct3D 11 replay could not read resource {} content: {message}",
-                    resource.raw()
-                ))
-            })?;
+        let data = if content::is_tile_pool(&desc) {
+            let byte_width = scene
+                .tile_pool_sizes
+                .get(&resource)
+                .copied()
+                .unwrap_or_else(|| {
+                    let md::ResourceKind::Buffer(buffer) = &desc.kind else {
+                        unreachable!("tile pool is a buffer");
+                    };
+                    u64::from(buffer.byte_width)
+                });
+            unsafe { content::read_tile_pool(&scene.device, &scene.context, raw, byte_width) }
+        } else {
+            unsafe { content::read_contents(&scene.device, &scene.context, raw, &desc) }
+        }
+        .map_err(|message| {
+            windows_error(format!(
+                "Direct3D 11 replay could not read resource {} content: {message}",
+                resource.raw()
+            ))
+        })?;
         result.insert(resource, data);
     }
     Ok(result)

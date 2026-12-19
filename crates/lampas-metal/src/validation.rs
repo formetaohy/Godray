@@ -46,14 +46,14 @@ enum Encoder {
 }
 
 #[derive(Clone, Debug, Default)]
-struct RenderState {
+struct ComputeState {
     pipeline: Option<ObjectId>,
-    visibility_buffer: Option<ObjectId>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct ComputeState {
+struct RenderState {
     pipeline: Option<ObjectId>,
+    visibility_buffer: Option<ObjectId>,
 }
 
 struct Validator<'a> {
@@ -62,6 +62,9 @@ struct Validator<'a> {
     report: ValidationReport,
     encoder: Encoder,
     render: RenderState,
+    render_pass: Option<md::RenderPassDesc>,
+    render_suspends: bool,
+    suspended_render: Option<md::RenderPassDesc>,
     compute: ComputeState,
     threadgroup_lengths: BTreeMap<u32, u64>,
 }
@@ -73,6 +76,9 @@ pub fn validate_frame(capture: &Capture, frame: u32, boundary: Option<u32>) -> V
         report: ValidationReport::default(),
         encoder: Encoder::None,
         render: RenderState::default(),
+        render_pass: None,
+        render_suspends: false,
+        suspended_render: None,
         compute: ComputeState::default(),
         threadgroup_lengths: BTreeMap::new(),
     };
@@ -143,6 +149,12 @@ impl Validator<'_> {
                 "command encoder is not ended before the command buffer finishes",
             );
         }
+        if limit == frame_data.commands.len() && self.suspended_render.is_some() {
+            self.error(
+                limit as u32,
+                "suspended render pass is not resumed before the command buffer finishes",
+            );
+        }
     }
 
     fn enter(&mut self, event: u32, encoder: Encoder, label: &str) {
@@ -154,8 +166,19 @@ impl Validator<'_> {
         }
         self.encoder = encoder;
         self.render = RenderState::default();
+        self.render_pass = None;
+        self.render_suspends = false;
         self.compute = ComputeState::default();
         self.threadgroup_lengths.clear();
+    }
+
+    fn require_resumed(&mut self, event: u32) {
+        if self.suspended_render.take().is_some() {
+            self.error(
+                event,
+                "suspended render pass was not resumed before the next encoder",
+            );
+        }
     }
 
     fn require_encoder(&mut self, event: u32, expected: Encoder, command: &str) -> bool {
@@ -563,16 +586,47 @@ impl Validator<'_> {
     fn validate_command(&mut self, event: u32, command: &md::Command) {
         match command {
             md::Command::BeginRenderPass(desc) => {
+                if desc.encoder_options
+                    & !(md::RENDER_ENCODER_OPTION_SUSPENDING | md::RENDER_ENCODER_OPTION_RESUMING)
+                    != 0
+                {
+                    self.error(
+                        event,
+                        format!(
+                            "render encoder options 0x{:x} contain unknown flags",
+                            desc.encoder_options
+                        ),
+                    );
+                }
+                if desc.resumes() {
+                    match &self.suspended_render {
+                        Some(previous) if !previous.same_pass(desc) => self.error(
+                            event,
+                            "resuming render pass does not match the suspended render pass",
+                        ),
+                        Some(_) => {}
+                        None => {
+                            self.error(event, "resuming render pass has no suspended render pass")
+                        }
+                    }
+                    self.suspended_render = None;
+                } else {
+                    self.require_resumed(event);
+                }
                 self.enter(event, Encoder::Render, "render");
                 self.validate_render_pass(event, desc);
                 self.render.visibility_buffer = desc.visibility_result_buffer;
                 self.encoder = Encoder::Render;
+                self.render_pass = Some(desc.clone());
+                self.render_suspends = desc.suspends();
             }
             md::Command::BeginCompute => {
+                self.require_resumed(event);
                 self.enter(event, Encoder::Compute, "compute");
                 self.encoder = Encoder::Compute;
             }
             md::Command::BeginBlit => {
+                self.require_resumed(event);
                 self.enter(event, Encoder::Blit, "blit");
                 self.encoder = Encoder::Blit;
             }
@@ -580,6 +634,12 @@ impl Validator<'_> {
                 if self.encoder == Encoder::None {
                     self.error(event, "end-encoding has no active encoder");
                 } else {
+                    if self.encoder == Encoder::Render && self.render_suspends {
+                        self.suspended_render = self.render_pass.take();
+                    } else {
+                        self.render_pass = None;
+                    }
+                    self.render_suspends = false;
                     self.encoder = Encoder::None;
                     self.render = RenderState::default();
                     self.compute = ComputeState::default();
@@ -1144,6 +1204,7 @@ impl Validator<'_> {
                 }
             }
             md::Command::BeginAccelerationStructure => {
+                self.require_resumed(event);
                 self.enter(event, Encoder::Acceleration, "acceleration structure");
                 self.encoder = Encoder::Acceleration;
             }

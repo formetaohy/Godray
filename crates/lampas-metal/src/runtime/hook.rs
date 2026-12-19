@@ -2462,7 +2462,7 @@ unsafe extern "C-unwind" fn replacement_new_function(
         let name = unsafe { metadata::nsstring(name) }.to_string();
         state::observe(|capturer| {
             if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
-                metadata::register_function(capturer, result, library, name);
+                metadata::register_library_function(capturer, result, library, name);
             } else {
                 capturer.note_blocker("Metal function was created from an uncaptured library");
             }
@@ -2494,7 +2494,7 @@ unsafe extern "C-unwind" fn replacement_new_function_constants(
         let name = unsafe { metadata::nsstring(name) }.to_string();
         state::observe(|capturer| {
             if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
-                metadata::register_function(capturer, result, library, name);
+                metadata::register_library_function(capturer, result, library, name);
             } else {
                 capturer.note_blocker("Metal function was created from an uncaptured library");
             }

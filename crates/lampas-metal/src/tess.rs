@@ -419,6 +419,12 @@ pub fn plan_tess_capture(capture: &Capture, frame: u32, event: u32) -> Result<Te
         control_points: draw.control_points,
         base_instance: draw.base_instance,
     };
+    if library.metadata_only() {
+        return Err(metal(format!(
+            "Metal library {} has no embedded source or metallib for tessellation capture",
+            entry.library.raw()
+        )));
+    }
     let (shader, output, buffer_index) = if library.source {
         let source = std::str::from_utf8(&library.data)
             .map_err(|_| metal("Metal tessellation capture shader source is not valid UTF-8"))?;

@@ -400,6 +400,12 @@ fn library_source(
             kind: "library",
             id: entry.library.raw(),
         })?;
+    if library.metadata_only() {
+        return Err(metal(format!(
+            "Metal function {} is compiled from a library without source or metallib; mesh shader capture cannot instrument it",
+            entry.name
+        )));
+    }
     if !library.source {
         return Err(metal(format!(
             "Metal function {} is compiled from a metallib without embedded source; mesh shader capture cannot instrument it",
@@ -472,6 +478,12 @@ pub fn plan_meshstage_capture(
             kind: "library",
             id: mesh_entry.library.raw(),
         })?;
+    if mesh_library.metadata_only() {
+        return Err(metal(format!(
+            "Metal library {} has no embedded source or metallib for mesh shader capture",
+            mesh_entry.library.raw()
+        )));
+    }
     let (instrumented, mesh_output, object_output, mesh_buffer_index, object_buffer_index) =
         if mesh_library.source {
             let (mesh_name, source, options) = library_source(capture, mesh_function)?;

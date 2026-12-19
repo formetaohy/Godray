@@ -162,12 +162,23 @@ unsafe fn create_staging(
 }
 
 pub(super) fn content_readable(desc: &md::ResourceDesc) -> bool {
-    !matches!(
+    !is_tile_pool(desc)
+}
+
+pub(super) fn is_tile_pool(desc: &md::ResourceDesc) -> bool {
+    matches!(
         &desc.kind,
         md::ResourceKind::Buffer(buffer)
             if buffer.misc_flags & D3D11_RESOURCE_MISC_TILE_POOL.0 as u32 != 0
     )
 }
+
+pub(super) fn snapshot_supported(desc: &md::ResourceDesc) -> bool {
+    content_readable(desc) || is_tile_pool(desc)
+}
+
+const TILE_BYTES: u64 = 65536;
+const POOL_SNAPSHOT_TILES: u32 = 32;
 
 fn resource_misc_flags(desc: &md::ResourceDesc) -> u32 {
     match &desc.kind {
@@ -189,6 +200,288 @@ fn query_keyed_mutex(inner: *mut c_void) -> Option<IDXGIKeyedMutex> {
     } else {
         Some(unsafe { IDXGIKeyedMutex::from_raw(output) })
     }
+}
+
+fn create_raw_buffer(
+    device: &ID3D11Device,
+    desc: &D3D11_BUFFER_DESC,
+    what: &str,
+) -> Result<ID3D11Buffer, String> {
+    let mut buffer: Option<ID3D11Buffer> = None;
+    unsafe { device.CreateBuffer(desc, None, Some(&mut buffer)) }
+        .map_err(|error| format!("Direct3D 11 {what} creation failed: {error}"))?;
+    buffer.ok_or_else(|| format!("Direct3D 11 {what} creation returned no buffer"))
+}
+
+fn tile_pool_tiles(byte_width: u64, what: &str) -> Result<u32, String> {
+    if !byte_width.is_multiple_of(TILE_BYTES) {
+        return Err(format!(
+            "Direct3D 11 tile pool {what} {byte_width} is not a multiple of {TILE_BYTES}"
+        ));
+    }
+    u32::try_from(byte_width / TILE_BYTES)
+        .map_err(|_| format!("Direct3D 11 tile pool {what} has too many tiles"))
+}
+
+unsafe fn map_snapshot_mirror(
+    context_raw: *mut c_void,
+    vtable: &ID3D11DeviceContext2_Vtbl,
+    mirror: *mut c_void,
+    pool: *mut c_void,
+    pool_tile_start: u32,
+    tile_count: u32,
+) -> Result<(), String> {
+    let start = D3D11_TILED_RESOURCE_COORDINATE {
+        X: 0,
+        Y: 0,
+        Z: 0,
+        Subresource: 0,
+    };
+    let size = D3D11_TILE_REGION_SIZE {
+        NumTiles: tile_count,
+        bUseBox: windows::core::BOOL(0),
+        Width: 0,
+        Height: 0,
+        Depth: 0,
+    };
+    let result = unsafe {
+        (vtable.UpdateTileMappings)(
+            context_raw,
+            mirror,
+            1,
+            &start,
+            &size,
+            pool,
+            1,
+            std::ptr::null(),
+            &pool_tile_start,
+            &tile_count,
+            0,
+        )
+    };
+    if result.0 < 0 {
+        return Err(format!(
+            "Direct3D 11 tile pool snapshot mapping failed with 0x{:08x}",
+            result.0
+        ));
+    }
+    Ok(())
+}
+
+unsafe fn clear_snapshot_mirror(
+    context_raw: *mut c_void,
+    vtable: &ID3D11DeviceContext2_Vtbl,
+    mirror: *mut c_void,
+) -> Result<(), String> {
+    let null_range = D3D11_TILE_RANGE_NULL.0 as u32;
+    let result = unsafe {
+        (vtable.UpdateTileMappings)(
+            context_raw,
+            mirror,
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            1,
+            &null_range,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if result.0 < 0 {
+        return Err(format!(
+            "Direct3D 11 tile pool snapshot cleanup failed with 0x{:08x}",
+            result.0
+        ));
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn read_tile_pool(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    resource: *mut c_void,
+    byte_width: u64,
+) -> Result<Vec<u8>, String> {
+    let total_tiles = tile_pool_tiles(byte_width, "size")?;
+    if total_tiles == 0 {
+        return Ok(Vec::new());
+    }
+    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+        format!("Direct3D 11 tile pool snapshot requires ID3D11DeviceContext2: {error}")
+    })?;
+    let context_raw = Interface::as_raw(&context2);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext2_Vtbl) };
+    let context_vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext_Vtbl) };
+    let chunk_tiles = total_tiles.min(POOL_SNAPSHOT_TILES);
+    let chunk_bytes = chunk_tiles * TILE_BYTES as u32;
+    let staging = create_raw_buffer(
+        device,
+        &D3D11_BUFFER_DESC {
+            ByteWidth: chunk_bytes,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        },
+        "tile pool staging buffer",
+    )?;
+    let mirror = create_raw_buffer(
+        device,
+        &D3D11_BUFFER_DESC {
+            ByteWidth: chunk_bytes,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_TILED.0 | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0)
+                as u32,
+            StructureByteStride: 0,
+        },
+        "tile pool mirror buffer",
+    )?;
+    let staging_resource = unsafe { resource_view(Interface::as_raw(&staging)) };
+    let mut data = vec![
+        0u8;
+        usize::try_from(byte_width).map_err(|_| {
+            "Direct3D 11 tile pool snapshot size does not fit this host".to_owned()
+        })?
+    ];
+    let outcome = (|| -> Result<(), String> {
+        let mut tile = 0u32;
+        while tile < total_tiles {
+            let count = (total_tiles - tile).min(chunk_tiles);
+            unsafe {
+                map_snapshot_mirror(
+                    context_raw,
+                    vtable,
+                    Interface::as_raw(&mirror),
+                    resource,
+                    tile,
+                    count,
+                )?;
+                (context_vtable.CopyResource)(
+                    context_raw,
+                    Interface::as_raw(&*staging_resource),
+                    Interface::as_raw(&mirror),
+                );
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                context
+                    .Map(&*staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|error| {
+                        format!("Direct3D 11 tile pool staging buffer Map failed: {error}")
+                    })?;
+            }
+            let bytes = usize::try_from(u64::from(count) * TILE_BYTES)
+                .map_err(|_| "Direct3D 11 tile pool snapshot chunk overflow".to_owned())?;
+            let start = usize::try_from(u64::from(tile) * TILE_BYTES)
+                .map_err(|_| "Direct3D 11 tile pool snapshot offset overflow".to_owned())?;
+            if mapped.pData.is_null() {
+                unsafe { context.Unmap(&*staging_resource, 0) };
+                return Err("Direct3D 11 tile pool staging buffer Map returned null".to_owned());
+            }
+            let source = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), bytes) };
+            data[start..start + bytes].copy_from_slice(source);
+            unsafe { context.Unmap(&*staging_resource, 0) };
+            tile += count;
+        }
+        Ok(())
+    })();
+    let cleanup = unsafe { clear_snapshot_mirror(context_raw, vtable, Interface::as_raw(&mirror)) };
+    outcome?;
+    cleanup?;
+    Ok(data)
+}
+
+pub(super) unsafe fn write_tile_pool(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    resource: *mut c_void,
+    byte_width: u64,
+    data: &[u8],
+) -> Result<(), String> {
+    if data.len() as u64 != byte_width {
+        return Err(format!(
+            "Direct3D 11 tile pool content has {} bytes, expected {byte_width}",
+            data.len()
+        ));
+    }
+    let total_tiles = tile_pool_tiles(byte_width, "size")?;
+    if total_tiles == 0 {
+        return Ok(());
+    }
+    let context2 = context.cast::<ID3D11DeviceContext2>().map_err(|error| {
+        format!("Direct3D 11 tile pool restore requires ID3D11DeviceContext2: {error}")
+    })?;
+    let context_raw = Interface::as_raw(&context2);
+    let vtable = unsafe { &**(context_raw as *const *const ID3D11DeviceContext2_Vtbl) };
+    let chunk_tiles = total_tiles.min(POOL_SNAPSHOT_TILES);
+    let chunk_bytes = chunk_tiles * TILE_BYTES as u32;
+    let mirror = create_raw_buffer(
+        device,
+        &D3D11_BUFFER_DESC {
+            ByteWidth: chunk_bytes,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_TILED.0 | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0)
+                as u32,
+            StructureByteStride: 0,
+        },
+        "tile pool restore buffer",
+    )?;
+    let outcome = (|| -> Result<(), String> {
+        let mut tile = 0u32;
+        while tile < total_tiles {
+            let count = (total_tiles - tile).min(chunk_tiles);
+            unsafe {
+                map_snapshot_mirror(
+                    context_raw,
+                    vtable,
+                    Interface::as_raw(&mirror),
+                    resource,
+                    tile,
+                    count,
+                )?;
+            }
+            let start_byte = usize::try_from(u64::from(tile) * TILE_BYTES)
+                .map_err(|_| "Direct3D 11 tile pool restore offset overflow".to_owned())?;
+            let bytes = usize::try_from(u64::from(count) * TILE_BYTES)
+                .map_err(|_| "Direct3D 11 tile pool restore chunk overflow".to_owned())?;
+            let start = D3D11_TILED_RESOURCE_COORDINATE {
+                X: 0,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            };
+            let size = D3D11_TILE_REGION_SIZE {
+                NumTiles: count,
+                bUseBox: windows::core::BOOL(0),
+                Width: 0,
+                Height: 0,
+                Depth: 0,
+            };
+            unsafe {
+                (vtable.UpdateTiles)(
+                    context_raw,
+                    Interface::as_raw(&mirror),
+                    &start,
+                    &size,
+                    data[start_byte..start_byte + bytes].as_ptr().cast(),
+                    0,
+                );
+            }
+            tile += count;
+        }
+        Ok(())
+    })();
+    let cleanup = unsafe { clear_snapshot_mirror(context_raw, vtable, Interface::as_raw(&mirror)) };
+    outcome?;
+    cleanup?;
+    Ok(())
 }
 
 pub(super) unsafe fn read_contents_keyed(

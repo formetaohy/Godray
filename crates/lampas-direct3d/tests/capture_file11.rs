@@ -384,7 +384,7 @@ fn direct3d11_capture_overrides_start_content_and_checks_shape() {
 }
 
 #[test]
-fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_mappings() {
+fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_operations() {
     let scratch = Scratch::new("extended");
     let path = scratch.file("capture");
     let mut records = records();
@@ -414,9 +414,9 @@ fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_m
                 shared: false,
             },
         },
-        md::Record::TileMapping {
+        md::Record::TileOperation {
             frame: 0,
-            operation: md::TileMappingOperation::Update(md::TileMappingUpdate {
+            operation: md::TileOperation::Update(md::TileMappingUpdate {
                 resource: id(2),
                 regions: vec![md::TileMappingRegion {
                     start: md::TileCoordinate {
@@ -448,17 +448,17 @@ fn direct3d11_capture_file_round_trips_counters_context_states_fences_and_tile_m
     assert_eq!(capture.counters.len(), 1);
     assert_eq!(capture.context_states.len(), 1);
     assert_eq!(capture.fences.len(), 1);
-    assert_eq!(capture.tile_mappings.len(), 1);
+    assert_eq!(capture.tile_operations.len(), 1);
     let summary = d3d11::summary(&capture);
     assert!(summary.contains("counters 1"), "{summary}");
     assert!(summary.contains("contextStates 1"), "{summary}");
     assert!(summary.contains("fences 1"), "{summary}");
-    assert!(summary.contains("tileMappings 1"), "{summary}");
+    assert!(summary.contains("tileOperations 1"), "{summary}");
     let valid = d3d11::validate_text(&capture);
     assert!(valid.contains("counters 1"), "{valid}");
     assert!(valid.contains("contextStates 1"), "{valid}");
     assert!(valid.contains("fences 1"), "{valid}");
-    assert!(valid.contains("tileMappings 1"), "{valid}");
+    assert!(valid.contains("tileOperations 1"), "{valid}");
 }
 
 #[test]
@@ -533,9 +533,9 @@ fn direct3d11_capture_file_rejects_tile_mappings_with_missing_resources() {
     let scratch = Scratch::new("missingmapping");
     let path = scratch.file("capture");
     let mut records = records();
-    records.push(md::Record::TileMapping {
+    records.push(md::Record::TileOperation {
         frame: 0,
-        operation: md::TileMappingOperation::Copy(md::TileMappingCopy {
+        operation: md::TileOperation::Copy(md::TileMappingCopy {
             destination: id(2),
             destination_coordinate: md::TileCoordinate {
                 x: 0,
@@ -933,4 +933,61 @@ fn direct3d11_capture_file_loads_device_removed_faults() {
     assert_eq!(capture.faults[0].operation, "Present");
     assert_eq!(capture.faults[0].reason, 0x887A_0006_u32 as i32);
     assert!(d3d11::summary(&capture).contains("faults 1"));
+}
+
+#[test]
+fn direct3d11_capture_file_validates_tile_pool_resizes() {
+    let scratch = Scratch::new("tileresize");
+    let path = scratch.file("capture");
+    let mut records = records();
+    for record in &mut records {
+        if let md::Record::Resource {
+            id: resource_id,
+            resource,
+        } = record
+            && *resource_id == id(1)
+            && let md::ResourceKind::Buffer(buffer) = &mut resource.kind
+        {
+            buffer.byte_width = 65536;
+            buffer.misc_flags = 0x20000;
+            resource.initial = None;
+        }
+    }
+    records.push(md::Record::TileOperation {
+        frame: 0,
+        operation: md::TileOperation::Resize {
+            tile_pool: id(1),
+            new_size: 131072,
+        },
+    });
+    d3d11::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(capture.tile_operations.len(), 1);
+
+    let mut not_pool = records.clone();
+    if let Some(md::Record::TileOperation { operation, .. }) = not_pool.last_mut() {
+        *operation = md::TileOperation::Resize {
+            tile_pool: id(2),
+            new_size: 131072,
+        };
+    }
+    let path = scratch.file("not-pool");
+    d3d11::write(&path, &not_pool).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(error.to_string().contains("not a tile pool"), "{error}");
+
+    let mut bad_size = records;
+    if let Some(md::Record::TileOperation { operation, .. }) = bad_size.last_mut() {
+        *operation = md::TileOperation::Resize {
+            tile_pool: id(1),
+            new_size: 65537,
+        };
+    }
+    let path = scratch.file("bad-size");
+    d3d11::write(&path, &bad_size).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(
+        error.to_string().contains("not a multiple of 65536"),
+        "{error}"
+    );
 }

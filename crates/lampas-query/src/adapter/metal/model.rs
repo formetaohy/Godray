@@ -11,7 +11,12 @@ pub fn command_description(command: &md::Command) -> String {
             let colors = desc.color_attachments.len();
             let depth = option_id(desc.depth_attachment.as_ref().map(|a| a.texture));
             let stencil = option_id(desc.stencil_attachment.as_ref().map(|a| a.texture));
-            format!("begin-render-pass colors {colors} depth {depth} stencil {stencil}")
+            let options = if desc.encoder_options == 0 {
+                String::new()
+            } else {
+                format!(" options 0x{:x}", desc.encoder_options)
+            };
+            format!("begin-render-pass colors {colors} depth {depth} stencil {stencil}{options}")
         }
         md::Command::BeginCompute => "begin-compute".to_owned(),
         md::Command::BeginBlit => "begin-blit".to_owned(),

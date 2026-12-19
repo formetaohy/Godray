@@ -15,8 +15,8 @@ pub mod video;
 pub mod view;
 
 pub use command::{
-    Command, StreamOutputTarget, TileCoordinate, TileMappingCopy, TileMappingOperation,
-    TileMappingRange, TileMappingRegion, TileMappingUpdate, TileRegionSize, VertexBufferSlot,
+    Command, StreamOutputTarget, TileCoordinate, TileMappingCopy, TileMappingRange,
+    TileMappingRegion, TileMappingUpdate, TileOperation, TileRegionSize, VertexBufferSlot,
 };
 pub use pipeline::{
     BlendDesc, ClassInstanceDesc, DepthStencilDesc, InputElement, InputLayout, RasterizerDesc,
@@ -327,9 +327,9 @@ pub enum Record {
         id: ObjectId,
         object: VideoObject,
     },
-    TileMapping {
+    TileOperation {
         frame: u32,
-        operation: TileMappingOperation,
+        operation: TileOperation,
     },
     CommandList {
         id: ObjectId,
@@ -398,7 +398,7 @@ impl Record {
             Self::ContextState { .. } => ids::D3D11_CONTEXT_STATE,
             Self::Fence { .. } => ids::D3D11_FENCE,
             Self::Video { .. } => ids::D3D11_VIDEO,
-            Self::TileMapping { .. } => ids::D3D11_TILE_MAPPING,
+            Self::TileOperation { .. } => ids::D3D11_TILE_OPERATION,
             Self::CommandList { .. } => ids::D3D11_COMMAND_LIST,
             Self::Swapchain { .. } => ids::D3D11_SWAPCHAIN,
             Self::SwapchainResized { .. } => ids::D3D11_SWAPCHAIN_RESIZE,
@@ -496,7 +496,7 @@ impl Record {
                 writer.u32(id.raw());
                 video::encode_object(&mut writer, object);
             }
-            Self::TileMapping { frame, operation } => {
+            Self::TileOperation { frame, operation } => {
                 writer.u32(*frame);
                 operation.encode(&mut writer)?;
             }
@@ -637,10 +637,10 @@ impl Record {
                 id: ObjectId::from_raw(reader.u32()?),
                 object: video::decode_object(&mut reader)?,
             }
-        } else if id == ids::D3D11_TILE_MAPPING {
-            Self::TileMapping {
+        } else if id == ids::D3D11_TILE_OPERATION {
+            Self::TileOperation {
                 frame: reader.u32()?,
-                operation: TileMappingOperation::decode(&mut reader)?,
+                operation: TileOperation::decode(&mut reader)?,
             }
         } else if id == ids::D3D11_COMMAND_LIST {
             Self::CommandList {

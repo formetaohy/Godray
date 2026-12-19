@@ -391,7 +391,7 @@ pub fn command_description(command: &md::Command) -> String {
         } => format!(
             "update-tiles {} tiles {} bytes {} flags {flags:#x}",
             destination.raw(),
-            tile_region_size.num_tiles,
+            tile_region_size.tile_count().unwrap_or(0),
             data.len()
         ),
         md::Command::ResizeTilePool {

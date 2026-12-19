@@ -1083,9 +1083,9 @@ fn direct3d11_records_round_trip_every_variant() {
             shared: true,
         },
     });
-    round_trip(md::Record::TileMapping {
+    round_trip(md::Record::TileOperation {
         frame: 0,
-        operation: md::TileMappingOperation::Update(md::TileMappingUpdate {
+        operation: md::TileOperation::Update(md::TileMappingUpdate {
             resource: id(2),
             regions: vec![md::TileMappingRegion {
                 start: md::TileCoordinate {
@@ -1111,9 +1111,16 @@ fn direct3d11_records_round_trip_every_variant() {
             flags: 0,
         }),
     });
-    round_trip(md::Record::TileMapping {
+    round_trip(md::Record::TileOperation {
+        frame: 2,
+        operation: md::TileOperation::Resize {
+            tile_pool: id(9),
+            new_size: 8 * 65536,
+        },
+    });
+    round_trip(md::Record::TileOperation {
         frame: 1,
-        operation: md::TileMappingOperation::Copy(md::TileMappingCopy {
+        operation: md::TileOperation::Copy(md::TileMappingCopy {
             destination: id(2),
             destination_coordinate: md::TileCoordinate {
                 x: 0,

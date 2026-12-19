@@ -1228,30 +1228,32 @@ fn resources_text(
             md::ResourceKind::Buffer(buffer) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind buffer size {} usage {} bind {:#x}{name}",
+                    "resource {} kind buffer size {} usage {} bind {:#x} misc {:#x}{name}",
                     resource.id.raw(),
                     crate::format::bytes(u64::from(buffer.byte_width)),
                     buffer.usage,
-                    buffer.bind_flags
+                    buffer.bind_flags,
+                    buffer.misc_flags
                 );
             }
             md::ResourceKind::Texture1D(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind texture1d extent {} array {} mips {} format 0x{:x} usage {} bind {:#x}{name}",
+                    "resource {} kind texture1d extent {} array {} mips {} format 0x{:x} usage {} bind {:#x} misc {:#x}{name}",
                     resource.id.raw(),
                     texture.width,
                     texture.array_size,
                     texture.mip_levels,
                     texture.format,
                     texture.usage,
-                    texture.bind_flags
+                    texture.bind_flags,
+                    texture.misc_flags
                 );
             }
             md::ResourceKind::Texture2D(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind texture2d extent {}x{} array {} mips {} format 0x{:x} usage {} bind {:#x}{name}",
+                    "resource {} kind texture2d extent {}x{} array {} mips {} format 0x{:x} usage {} bind {:#x} misc {:#x}{name}",
                     resource.id.raw(),
                     texture.width,
                     texture.height,
@@ -1259,13 +1261,14 @@ fn resources_text(
                     texture.mip_levels,
                     texture.format,
                     texture.usage,
-                    texture.bind_flags
+                    texture.bind_flags,
+                    texture.misc_flags
                 );
             }
             md::ResourceKind::Texture3D(texture) => {
                 let _ = writeln!(
                     out,
-                    "resource {} kind texture3d extent {}x{}x{} mips {} format 0x{:x} usage {} bind {:#x}{name}",
+                    "resource {} kind texture3d extent {}x{}x{} mips {} format 0x{:x} usage {} bind {:#x} misc {:#x}{name}",
                     resource.id.raw(),
                     texture.width,
                     texture.height,
@@ -1273,7 +1276,8 @@ fn resources_text(
                     texture.mip_levels,
                     texture.format,
                     texture.usage,
-                    texture.bind_flags
+                    texture.bind_flags,
+                    texture.misc_flags
                 );
             }
         }

@@ -398,6 +398,10 @@ pub const LIBRARY_TYPE_EXECUTABLE: u32 = 0;
 pub const LIBRARY_TYPE_DYNAMIC: u32 = 1;
 
 impl Library {
+    pub fn metadata_only(&self) -> bool {
+        !self.source && self.data.is_empty()
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.bool(self.source);
         writer.count(self.data.len())?;

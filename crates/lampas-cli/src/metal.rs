@@ -1013,7 +1013,13 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
         } else {
             functions.join(",")
         };
-        let stage = if library.source { "source" } else { "metallib" };
+        let stage = if library.metadata_only() {
+            "metadata"
+        } else if library.source {
+            "source"
+        } else {
+            "metallib"
+        };
         let _ = writeln!(
             out,
             "library:{} {} {} {}",
@@ -1025,9 +1031,21 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
     }
     let _ = writeln!(out, "shaders {}", capture.libraries.len());
     if let Some(directory) = dump {
+        if !capture
+            .libraries
+            .values()
+            .any(|library| !library.metadata_only())
+        {
+            return Err(metal_error(
+                "capture carries no shader source or metallib to dump",
+            ));
+        }
         std::fs::create_dir_all(directory)?;
         let mut written = 0usize;
         for (id, library) in &capture.libraries {
+            if library.metadata_only() {
+                continue;
+            }
             let extension = if library.source { "metal" } else { "metallib" };
             let path = directory.join(format!("library-{}.{extension}", id.raw()));
             crate::content::write_file(&path, &library.data, force)?;
@@ -1041,6 +1059,9 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
 fn shader_disassembly(capture: &Capture) -> Result<Vec<lampas_query::adapter::ShaderText>, Error> {
     let mut shaders = Vec::new();
     for (id, library) in &capture.libraries {
+        if library.metadata_only() {
+            continue;
+        }
         let text = if library.source {
             std::str::from_utf8(&library.data)
                 .map_err(|_| metal_error("Metal shader source is not UTF-8"))?
@@ -1112,7 +1133,7 @@ fn disassemble_libraries(capture: &Capture, directory: &Path, force: bool) -> Re
     std::fs::create_dir_all(directory)?;
     let mut written = 0usize;
     for (id, library) in &capture.libraries {
-        if library.source {
+        if library.source || library.metadata_only() {
             continue;
         }
         let text = metallib_disassembly(&library.data)

@@ -210,6 +210,7 @@ fn records() -> Vec<md::Record> {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(5))),
                 md::Command::SetVertexBytes {
@@ -723,6 +724,7 @@ fn indirect_capture_records() -> Vec<md::Record> {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::ExecuteIndirect {
                     buffer: id(2),
@@ -1494,6 +1496,7 @@ fn mesh_tile_records() -> Vec<md::Record> {
                     render_target_array_length: 0,
                     default_raster_sample_count: 0,
                     visibility_result_buffer: None,
+                    encoder_options: 0,
                 }),
                 md::Command::SetRenderPipelineState(Some(id(20))),
                 md::Command::SetObjectBuffer {
@@ -1972,6 +1975,7 @@ fn function_table_render_pass() -> md::RenderPassDesc {
         render_target_array_length: 0,
         default_raster_sample_count: 0,
         visibility_result_buffer: None,
+        encoder_options: 0,
     }
 }
 
@@ -2222,4 +2226,43 @@ fn metal_capture_validates_compile_options_and_function_tables() {
     }
     let error = write_and_load("wrong-kind.lcap", wrong_kind);
     assert!(error.to_string().contains("wrong kind"), "{error}");
+}
+
+#[test]
+fn metal_capture_validates_render_encoder_options_and_metadata_libraries() {
+    let dir = TempDir::new("encoder-options");
+    let mut invalid = records();
+    for record in &mut invalid {
+        if let md::Record::Commands { commands, .. } = record {
+            for command in commands {
+                if let md::Command::BeginRenderPass(desc) = command {
+                    desc.encoder_options = 4;
+                }
+            }
+        }
+    }
+    let path = dir.path().join("unknown-options.lcap");
+    file::write(&path, &invalid).unwrap();
+    let error = Capture::load(&path, Verification::Complete).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown encoder options"),
+        "{error}"
+    );
+
+    let mut metadata_only = records();
+    for record in &mut metadata_only {
+        if let md::Record::Library { library, .. } = record {
+            library.source = false;
+            library.data.clear();
+        }
+    }
+    let path = dir.path().join("metadata-only.lcap");
+    file::write(&path, &metadata_only).unwrap();
+    let mut capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert!(capture.libraries[&id(3)].metadata_only());
+    capture
+        .override_shader_library(id(3), vec![1, 2, 3, 4])
+        .unwrap();
+    assert!(!capture.libraries[&id(3)].metadata_only());
+    assert_eq!(capture.libraries[&id(3)].data, vec![1, 2, 3, 4]);
 }

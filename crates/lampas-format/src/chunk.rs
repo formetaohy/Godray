@@ -166,7 +166,7 @@ pub mod ids {
     pub const D3D11_COUNTER: ChunkId = chunk_id(b"D1CT");
     pub const D3D11_CONTEXT_STATE: ChunkId = chunk_id(b"D1CS");
     pub const D3D11_FENCE: ChunkId = chunk_id(b"D1FN");
-    pub const D3D11_TILE_MAPPING: ChunkId = chunk_id(b"D1TM");
+    pub const D3D11_TILE_OPERATION: ChunkId = chunk_id(b"D1TO");
     pub const D3D11_CLASS_LINKAGE: ChunkId = chunk_id(b"D1LK");
     pub const D3D11_CLASS_INSTANCE: ChunkId = chunk_id(b"D1IN");
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
@@ -329,7 +329,7 @@ pub mod ids {
         D3D11_COUNTER,
         D3D11_CONTEXT_STATE,
         D3D11_FENCE,
-        D3D11_TILE_MAPPING,
+        D3D11_TILE_OPERATION,
         D3D11_CLASS_LINKAGE,
         D3D11_CLASS_INSTANCE,
         D3D11_SWAPCHAIN_RESIZE,

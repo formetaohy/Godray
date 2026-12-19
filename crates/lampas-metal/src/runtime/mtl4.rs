@@ -519,13 +519,11 @@ unsafe extern "C-unwind" fn replacement_mtl4_render_encoder_options(
     let result = unsafe { call(this, sel, descriptor, options) };
     if !result.is_null() {
         state::observe(|capturer| {
-            if options.0 != 0 {
-                capturer.note_blocker(
-                    "Metal 4 suspending or resuming render passes are not captured yet",
-                );
-            }
             if capturer.pending.contains_key(&(this as usize)) {
-                let pass = metadata::mtl4_render_pass_desc(capturer, descriptor);
+                let mut pass = metadata::mtl4_render_pass_desc(capturer, descriptor);
+                if let Err(message) = metadata::mtl4_render_encoder_options(&mut pass, options.0) {
+                    capturer.note_blocker(message);
+                }
                 hook::push_encoder_command(
                     capturer,
                     this as usize,
@@ -1232,26 +1230,23 @@ unsafe extern "C-unwind" fn replacement_compiler_library(
     );
     let result = unsafe { call(this, sel, descriptor, error) };
     if !result.is_null() {
-        state::observe(|capturer| {
-            match metadata::mtl4_library_capture(capturer, descriptor) {
-                Ok(Some(capture)) => {
+        state::observe(
+            |capturer| match metadata::mtl4_library_capture(capturer, descriptor) {
+                Ok(capture) => {
                     metadata::register_library(
                         capturer,
                         result,
-                        true,
+                        capture.source,
                         capture.data,
                         capture.dynamic_libraries,
                         capture.compile_options,
                     );
                 }
-                Ok(None) => capturer.note_blocker(
-                    "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
-                ),
                 Err(message) => capturer.note_blocker(format!(
                     "Metal 4 compiler library is not captured: {message}"
                 )),
-            }
-        });
+            },
+        );
         hook::install_library(result);
     }
     result
@@ -1541,17 +1536,14 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
         ) -> *mut AnyObject
     );
     let mut captured: Option<metadata::LibraryCapture> = None;
-    state::observe(|capturer| {
-        match metadata::mtl4_library_capture(capturer, descriptor) {
-            Ok(Some(capture)) => captured = Some(capture),
-            Ok(None) => capturer.note_blocker(
-                "Metal 4 compiler created a library without inline source, which lampas cannot capture yet",
-            ),
+    state::observe(
+        |capturer| match metadata::mtl4_library_capture(capturer, descriptor) {
+            Ok(capture) => captured = Some(capture),
             Err(message) => capturer.note_blocker(format!(
                 "Metal 4 compiler library is not captured: {message}"
             )),
-        }
-    });
+        },
+    );
     let Some(original) = (unsafe {
         RcBlock::copy(
             completion as *mut DynBlock<dyn Fn(*mut ProtocolObject<dyn MTLLibrary>, *mut NSError)>,
@@ -1565,6 +1557,7 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
                 && let Some(capture) = captured.as_ref()
             {
                 let pointer = result as *mut AnyObject;
+                let source = capture.source;
                 let data = capture.data.clone();
                 let dynamic_libraries = capture.dynamic_libraries.clone();
                 let compile_options = capture.compile_options.clone();
@@ -1572,7 +1565,7 @@ unsafe extern "C-unwind" fn replacement_compiler_library_async(
                     metadata::register_library(
                         capturer,
                         pointer,
-                        true,
+                        source,
                         data,
                         dynamic_libraries,
                         compile_options,

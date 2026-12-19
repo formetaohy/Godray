@@ -1384,6 +1384,7 @@ pub fn mtl4_acceleration_structure_descriptor(
 }
 
 pub struct LibraryCapture {
+    pub source: bool,
     pub data: Vec<u8>,
     pub dynamic_libraries: Vec<ObjectId>,
     pub compile_options: md::CompileOptions,
@@ -1457,6 +1458,16 @@ pub fn register_library(
     let library = unsafe { &*(pointer as *const ProtocolObject<dyn MTLLibrary>) };
     let library_type = library.r#type().0 as u32;
     let install_name = library.installName().map(|name| name.to_string());
+    let metadata_only = !source && data.is_empty();
+    let names = if metadata_only {
+        let names = library.functionNames();
+        (0..names.count())
+            .map(|index| names.objectAtIndex(index).to_string())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let id = capturer.register_object(raw, ObjectKind::Library);
     retain(capturer, pointer);
     capturer.record(md::Record::Library {
@@ -1470,6 +1481,9 @@ pub fn register_library(
             compile_options,
         },
     });
+    for name in names {
+        register_function_name(capturer, id, name);
+    }
     id
 }
 
@@ -1526,11 +1540,8 @@ pub fn compile_options_libraries(
 pub fn mtl4_library_capture(
     capturer: &Capturer,
     pointer: *mut AnyObject,
-) -> Result<Option<LibraryCapture>, String> {
+) -> Result<LibraryCapture, String> {
     let descriptor = unsafe { &*(pointer as *const MTL4LibraryDescriptor) };
-    let Some(source) = descriptor.source() else {
-        return Ok(None);
-    };
     let capture = match descriptor.options() {
         Some(options) => compile_options_capture(capturer, raw_pointer(&*options))?,
         None => CompileOptionsCapture {
@@ -1538,11 +1549,64 @@ pub fn mtl4_library_capture(
             compile_options: md::CompileOptions::default(),
         },
     };
-    Ok(Some(LibraryCapture {
-        data: source.to_string().into_bytes(),
-        dynamic_libraries: capture.dynamic_libraries,
-        compile_options: capture.compile_options,
-    }))
+    match descriptor.source() {
+        Some(source) => Ok(LibraryCapture {
+            source: true,
+            data: source.to_string().into_bytes(),
+            dynamic_libraries: capture.dynamic_libraries,
+            compile_options: capture.compile_options,
+        }),
+        None => Ok(LibraryCapture {
+            source: false,
+            data: Vec::new(),
+            dynamic_libraries: capture.dynamic_libraries,
+            compile_options: capture.compile_options,
+        }),
+    }
+}
+
+pub fn register_function_name(
+    capturer: &mut Capturer,
+    library: ObjectId,
+    name: String,
+) -> ObjectId {
+    if let Some((&id, _)) = capturer
+        .functions
+        .iter()
+        .find(|(_, function)| function.library == library && function.name == name)
+    {
+        return id;
+    }
+    let id = capturer.allocate();
+    capturer.object_kinds.insert(id, ObjectKind::Function);
+    let function = md::Function { library, name };
+    capturer.functions.insert(id, function.clone());
+    capturer.record(md::Record::Function { id, function });
+    id
+}
+
+pub fn register_library_function(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    library: ObjectId,
+    name: String,
+) -> ObjectId {
+    let raw = pointer as usize;
+    if let Some(id) = capturer.lookup(raw, ObjectKind::Function) {
+        return id;
+    }
+    let synthetic = capturer.functions.iter().find_map(|(&id, function)| {
+        (function.library == library
+            && function.name == name
+            && !capturer.objects.values().any(|(mapped, _)| *mapped == id))
+        .then_some(id)
+    });
+    if let Some(id) = synthetic {
+        capturer.objects.insert(raw, (id, ObjectKind::Function));
+        retain(capturer, pointer);
+        return id;
+    }
+    register_function(capturer, pointer, library, name)
 }
 
 pub fn register_function(
@@ -2147,6 +2211,7 @@ fn pass_attachments(
         render_target_height,
         render_target_array_length,
         default_raster_sample_count,
+        encoder_options: 0,
     }
 }
 
@@ -2175,6 +2240,21 @@ pub fn mtl4_render_pass_desc(
         descriptor.renderTargetArrayLength() as u32,
         descriptor.defaultRasterSampleCount() as u32,
     )
+}
+
+pub fn mtl4_render_encoder_options(
+    pass: &mut md::RenderPassDesc,
+    options: usize,
+) -> Result<(), String> {
+    let options = u32::try_from(options)
+        .map_err(|_| "Metal 4 render encoder options exceed u32".to_owned())?;
+    if options & !(md::RENDER_ENCODER_OPTION_SUSPENDING | md::RENDER_ENCODER_OPTION_RESUMING) != 0 {
+        return Err(format!(
+            "Metal 4 render encoder options 0x{options:x} contain unknown flags"
+        ));
+    }
+    pass.encoder_options = options;
+    Ok(())
 }
 
 pub fn argument_table_desc(pointer: *mut AnyObject) -> md::ArgumentTableDesc {
@@ -2943,7 +3023,9 @@ pub fn mtl4_function_id(
             .name()
             .ok_or_else(|| "MTL4 library function descriptor has no name".to_owned())?
             .to_string();
-        return Ok(register_function(capturer, pointer, library_id, name));
+        return Ok(register_library_function(
+            capturer, pointer, library_id, name,
+        ));
     }
     if let Some(descriptor) = object.downcast_ref::<MTL4SpecializedFunctionDescriptor>() {
         let base = descriptor.functionDescriptor().ok_or_else(|| {

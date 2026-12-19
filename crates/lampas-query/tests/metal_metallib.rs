@@ -242,3 +242,31 @@ fn metallib_without_reflection_reports_an_issue() {
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn metadata_only_library_reports_reflection_and_constants_issues() {
+    let directory = std::env::temp_dir().join(format!(
+        "lampas-query-metallib-metadata-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("capture.lcap");
+    write_capture(&path);
+    let mut capture = file::Capture::load(&path, Verification::Complete).unwrap();
+    let library = capture.libraries.get_mut(&id(2)).unwrap();
+    library.source = false;
+    library.data.clear();
+    assert!(library.metadata_only());
+    let reflection = lampas_query::adapter::metal::reflection_text(&capture, None);
+    assert!(
+        reflection.contains("no embedded source or metallib"),
+        "{reflection}"
+    );
+    let constants = lampas_query::adapter::metal::constants_text(&capture, 1, 3, None).unwrap();
+    assert!(
+        constants.contains("no embedded source or metallib"),
+        "{constants}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}

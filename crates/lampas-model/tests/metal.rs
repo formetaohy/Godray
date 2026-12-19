@@ -49,6 +49,7 @@ fn sample_command(index: usize) -> md::Command {
             render_target_array_length: 0,
             default_raster_sample_count: 0,
             visibility_result_buffer: Some(id(1)),
+            encoder_options: 0,
         }),
         1 => md::Command::BeginCompute,
         2 => md::Command::BeginBlit,

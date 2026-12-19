@@ -1185,6 +1185,9 @@ impl Replay {
             patched_buffers: RefCell::new(Vec::new()),
         };
         for &id in capture.libraries.keys() {
+            if capture.libraries[&id].metadata_only() {
+                continue;
+            }
             replay.create_library(capture, id)?;
         }
         for &id in capture.dynamic_libraries.keys() {
@@ -1193,6 +1196,13 @@ impl Replay {
         let device = replay.device.clone();
         for (&id, function) in &capture.functions {
             if capture.function_descriptors.contains_key(&id) {
+                continue;
+            }
+            if capture
+                .libraries
+                .get(&function.library)
+                .is_some_and(md::Library::metadata_only)
+            {
                 continue;
             }
             let library = replay.libraries.get(&function.library).ok_or_else(|| {
@@ -1759,6 +1769,12 @@ impl Replay {
                 id.raw()
             ))
         })?;
+        if library.metadata_only() {
+            return Err(metal(format!(
+                "Metal library {} has no source or binary to replay",
+                id.raw()
+            )));
+        }
         let device = self.device.clone();
         let created = if library.source {
             let source_text = std::str::from_utf8(&library.data)
@@ -2059,6 +2075,17 @@ impl Replay {
                 id.raw()
             ))
         })?;
+        if capture
+            .libraries
+            .get(&function.library)
+            .is_some_and(md::Library::metadata_only)
+        {
+            return Err(metal(format!(
+                "Metal pipeline function {} belongs to library {} which has no source or binary to replay",
+                id.raw(),
+                function.library.raw()
+            )));
+        }
         let library = self.libraries.get(&function.library).ok_or_else(|| {
             metal(format!(
                 "Metal pipeline function {} references missing library {}",
@@ -6978,12 +7005,30 @@ impl Replay {
                 })
                 .unwrap_or(commands.len())
         };
+        let render_chain_end = |start: usize| -> usize {
+            let mut begin = start;
+            loop {
+                let end = encoder_end(begin);
+                let suspends = matches!(
+                    commands.get(begin),
+                    Some(md::Command::BeginRenderPass(desc)) if desc.suspends()
+                );
+                if !suspends {
+                    return end;
+                }
+                match end.checked_add(1).and_then(|next| commands.get(next)) {
+                    Some(md::Command::BeginRenderPass(desc)) if desc.resumes() => begin = end + 1,
+                    _ => return end,
+                }
+            }
+        };
         let mut command_buffer = self
             .queue
             .commandBuffer()
             .ok_or_else(|| metal("Metal replay could not create a command buffer"))?;
         let mut current: Option<ReplayEncoder> = None;
         let mut context: Option<(EncoderKind, Vec<md::Command>, usize)> = None;
+        let mut awaiting_resume = false;
         let mut dirty = false;
         for (index, command) in commands[..limit].iter().enumerate() {
             let event = index as u32 + 1;
@@ -7056,12 +7101,55 @@ impl Replay {
                     }
                 }
             }
+            if awaiting_resume
+                && !matches!(command, md::Command::BeginRenderPass(pass) if pass.resumes())
+            {
+                return Err(metal(
+                    "Metal replay saw a suspended render pass without resuming it",
+                ));
+            }
             match command {
+                md::Command::BeginRenderPass(pass) if pass.resumes() => {
+                    if !awaiting_resume {
+                        return Err(metal(
+                            "Metal replay saw a resuming render pass without a suspended render pass",
+                        ));
+                    }
+                    let Some(ReplayEncoder::Render(encoder)) = current.as_ref() else {
+                        return Err(metal(
+                            "Metal replay saw a resuming render pass without an active render encoder",
+                        ));
+                    };
+                    match context.as_mut() {
+                        Some((EncoderKind::Render(previous), _, _)) => {
+                            if !previous.same_pass(pass) {
+                                return Err(metal(
+                                    "Metal replay saw a resuming render pass that does not match the suspended render pass",
+                                ));
+                            }
+                            **previous = pass.clone();
+                        }
+                        _ => {
+                            return Err(metal(
+                                "Metal replay saw a resuming render pass without a suspended render pass",
+                            ));
+                        }
+                    }
+                    if let Some(profiler) = profiler
+                        && let Some(write) = profiler.writes.get(&event)
+                        && let Some(before) = write.before
+                    {
+                        sample_encoder(&ReplayEncoder::Render(encoder.clone()), profiler, before)?;
+                    }
+                    awaiting_resume = false;
+                    dirty = true;
+                    continue;
+                }
                 md::Command::BeginRenderPass(pass) => {
                     if current.is_some() {
                         return Err(metal("Metal replay saw a nested encoder"));
                     }
-                    let end_index = encoder_end(index);
+                    let end_index = render_chain_end(index);
                     let preserve_store = boundary.is_some()
                         || edit_indices
                             .iter()
@@ -7128,6 +7216,23 @@ impl Replay {
                     continue;
                 }
                 md::Command::EndEncoding => {
+                    if matches!(
+                        &context,
+                        Some((EncoderKind::Render(pass), _, _)) if pass.suspends()
+                    ) {
+                        let encoder = current.as_ref().ok_or_else(|| {
+                            metal("Metal replay saw end-encoding without an encoder")
+                        })?;
+                        if let Some(profiler) = profiler
+                            && let Some(write) = profiler.writes.get(&event)
+                            && let Some(after) = write.after
+                        {
+                            sample_encoder(encoder, profiler, after)?;
+                        }
+                        awaiting_resume = true;
+                        dirty = true;
+                        continue;
+                    }
                     let encoder = current
                         .take()
                         .ok_or_else(|| metal("Metal replay saw end-encoding without an encoder"))?;
@@ -7139,6 +7244,7 @@ impl Replay {
                     }
                     encoder.end();
                     context = None;
+                    awaiting_resume = false;
                     dirty = true;
                     continue;
                 }
@@ -7200,6 +7306,11 @@ impl Replay {
             {
                 history.push(command.clone());
             }
+        }
+        if awaiting_resume && limit == commands.len() {
+            return Err(metal(
+                "Metal replay saw a suspended render pass without resuming it",
+            ));
         }
         if let Some(encoder) = current.take() {
             encoder.end();

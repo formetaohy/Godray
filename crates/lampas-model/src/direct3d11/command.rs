@@ -114,6 +114,16 @@ pub struct TileRegionSize {
 }
 
 impl TileRegionSize {
+    pub fn tile_count(self) -> Option<u64> {
+        if self.use_box {
+            u64::from(self.width)
+                .checked_mul(u64::from(self.height))?
+                .checked_mul(u64::from(self.depth))
+        } else {
+            Some(u64::from(self.num_tiles))
+        }
+    }
+
     pub(crate) fn encode(self, writer: &mut Writer) {
         writer.u32(self.num_tiles);
         writer.bool(self.use_box);
@@ -245,12 +255,13 @@ impl TileMappingCopy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TileMappingOperation {
+pub enum TileOperation {
     Update(TileMappingUpdate),
     Copy(TileMappingCopy),
+    Resize { tile_pool: ObjectId, new_size: u64 },
 }
 
-impl TileMappingOperation {
+impl TileOperation {
     pub(crate) fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
             Self::Update(update) => {
@@ -261,6 +272,14 @@ impl TileMappingOperation {
                 writer.u8(1);
                 copy.encode(writer);
             }
+            Self::Resize {
+                tile_pool,
+                new_size,
+            } => {
+                writer.u8(2);
+                writer.u32(tile_pool.raw());
+                writer.u64(*new_size);
+            }
         }
         Ok(())
     }
@@ -269,8 +288,12 @@ impl TileMappingOperation {
         match reader.u8()? {
             0 => Ok(Self::Update(TileMappingUpdate::decode(reader)?)),
             1 => Ok(Self::Copy(TileMappingCopy::decode(reader)?)),
+            2 => Ok(Self::Resize {
+                tile_pool: ObjectId::from_raw(reader.u32()?),
+                new_size: reader.u64()?,
+            }),
             value => Err(Error::UnknownTag {
-                kind: "direct3d11 tile mapping operation",
+                kind: "direct3d11 tile operation",
                 value: u32::from(value),
             }),
         }

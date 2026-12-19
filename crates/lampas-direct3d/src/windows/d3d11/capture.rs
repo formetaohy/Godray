@@ -325,6 +325,7 @@ struct State {
     decoder_buffers: BTreeMap<(u32, i32), (usize, u32)>,
     released_decoder_buffers: BTreeMap<(u32, i32), Vec<u8>>,
     queries: BTreeMap<u32, LiveQuery>,
+    pool_kinds: BTreeMap<u32, u8>,
     stacks: BTreeMap<CallStack, u32>,
     fault_keys: BTreeSet<(String, i32)>,
 }
@@ -350,6 +351,12 @@ impl State {
 
     fn keyed_mutex_acquired(&self, resource: u32) -> bool {
         self.keyed_mutex_held.contains(&resource)
+    }
+
+    fn pool_texture_mapped(&self, tile_pool: u32) -> bool {
+        self.pool_kinds
+            .get(&tile_pool)
+            .is_some_and(|kinds| kinds & POOL_TEXTURE_KIND != 0)
     }
 }
 
@@ -437,6 +444,7 @@ pub(crate) fn attach() -> Result<(), String> {
         decoder_buffers: BTreeMap::new(),
         released_decoder_buffers: BTreeMap::new(),
         queries: BTreeMap::new(),
+        pool_kinds: BTreeMap::new(),
         stacks: BTreeMap::new(),
         fault_keys: BTreeSet::new(),
     };
@@ -659,6 +667,7 @@ fn clear_capture_state(guard: &mut State) {
     guard.decoder_buffers.clear();
     guard.released_decoder_buffers.clear();
     guard.queries.clear();
+    guard.pool_kinds.clear();
 }
 
 fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
@@ -750,6 +759,32 @@ fn record_removed_fault(operation: &str, reason: i32) {
     let pending = finish_for_fault(&mut guard);
     drop(guard);
     publish_capture(pending);
+}
+
+unsafe extern "system" fn device_get_resource_tiling(
+    this: *mut c_void,
+    resource: *mut c_void,
+    num_tiles: *mut u32,
+    packed_mips: *mut D3D11_PACKED_MIP_DESC,
+    tile_shape: *mut D3D11_TILE_SHAPE,
+    num_subresource_tilings: *mut u32,
+    first_subresource_tiling: u32,
+    subresource_tilings: *mut D3D11_SUBRESOURCE_TILING,
+) {
+    let wrapper = unsafe { wrapper_from(this) };
+    let vtable = unsafe { &**(wrapper.inner as *const *const ID3D11Device2_Vtbl) };
+    unsafe {
+        (vtable.GetResourceTiling)(
+            wrapper.inner,
+            unwrap_object_pointer(resource),
+            num_tiles,
+            packed_mips,
+            tile_shape,
+            num_subresource_tilings,
+            first_subresource_tiling,
+            subresource_tilings,
+        );
+    }
 }
 
 unsafe extern "system" fn device_get_device_removed_reason(this: *mut c_void) -> HRESULT {
@@ -1775,7 +1810,6 @@ fn device_table() -> Vec<usize> {
         std::mem::offset_of!(ID3D11Device_Vtbl, CheckFormatSupport) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, CheckMultisampleQualityLevels) / 8,
         std::mem::offset_of!(ID3D11Device2_Vtbl, CheckMultisampleQualityLevels1) / 8,
-        std::mem::offset_of!(ID3D11Device2_Vtbl, GetResourceTiling) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, CheckCounterInfo) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, CheckCounter) / 8,
         std::mem::offset_of!(ID3D11Device_Vtbl, CheckFeatureSupport) / 8,
@@ -1791,6 +1825,8 @@ fn device_table() -> Vec<usize> {
     ] {
         table[slot] = forwarder(slot);
     }
+    table[std::mem::offset_of!(ID3D11Device2_Vtbl, GetResourceTiling) / 8] =
+        device_get_resource_tiling as *const () as usize;
     table[std::mem::offset_of!(ID3D11Device_Vtbl, GetDeviceRemovedReason) / 8] =
         device_get_device_removed_reason as *const () as usize;
     set_common(&mut table);
@@ -5679,15 +5715,40 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
         .resources
         .values()
-        .filter(|resource| content::content_readable(&resource.desc))
+        .filter(|resource| {
+            content::snapshot_supported(&resource.desc)
+                && (!content::is_tile_pool(&resource.desc)
+                    || !guard.pool_texture_mapped(resource.id))
+        })
         .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
         .collect();
     let mut start = BTreeMap::new();
     for (id, inner, desc) in resources {
-        let key = guard.keyed_mutex_key(id);
-        let held = guard.keyed_mutex_acquired(id);
-        let data = unsafe {
-            content::read_contents_keyed(&device, &context, inner as *mut c_void, &desc, key, held)
+        let data = if content::is_tile_pool(&desc) {
+            let md::ResourceKind::Buffer(buffer) = &desc.kind else {
+                unreachable!("tile pool is a buffer");
+            };
+            unsafe {
+                content::read_tile_pool(
+                    &device,
+                    &context,
+                    inner as *mut c_void,
+                    u64::from(buffer.byte_width),
+                )
+            }
+        } else {
+            let key = guard.keyed_mutex_key(id);
+            let held = guard.keyed_mutex_acquired(id);
+            unsafe {
+                content::read_contents_keyed(
+                    &device,
+                    &context,
+                    inner as *mut c_void,
+                    &desc,
+                    key,
+                    held,
+                )
+            }
         }
         .map_err(|message| {
             format!("Direct3D 11 capture could not read resource {id} start content: {message}")
@@ -5719,15 +5780,40 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     let resources: Vec<(u32, usize, md::ResourceDesc)> = guard
         .resources
         .values()
-        .filter(|resource| content::content_readable(&resource.desc))
+        .filter(|resource| {
+            content::snapshot_supported(&resource.desc)
+                && (!content::is_tile_pool(&resource.desc)
+                    || !guard.pool_texture_mapped(resource.id))
+        })
         .map(|resource| (resource.id, resource.inner, resource.desc.clone()))
         .collect();
     let mut end = BTreeMap::new();
     for (id, inner, desc) in &resources {
-        let key = guard.keyed_mutex_key(*id);
-        let held = guard.keyed_mutex_acquired(*id);
-        let data = unsafe {
-            content::read_contents_keyed(&device, &context, *inner as *mut c_void, desc, key, held)
+        let data = if content::is_tile_pool(desc) {
+            let md::ResourceKind::Buffer(buffer) = &desc.kind else {
+                unreachable!("tile pool is a buffer");
+            };
+            unsafe {
+                content::read_tile_pool(
+                    &device,
+                    &context,
+                    *inner as *mut c_void,
+                    u64::from(buffer.byte_width),
+                )
+            }
+        } else {
+            let key = guard.keyed_mutex_key(*id);
+            let held = guard.keyed_mutex_acquired(*id);
+            unsafe {
+                content::read_contents_keyed(
+                    &device,
+                    &context,
+                    *inner as *mut c_void,
+                    desc,
+                    key,
+                    held,
+                )
+            }
         }
         .map_err(|message| {
             format!("Direct3D 11 capture could not read resource {id} end content: {message}")
@@ -6279,6 +6365,27 @@ unsafe fn perform_present(
 }
 
 const UNSUPPORTED_MISC_FLAGS: u32 = 524288;
+const POOL_BUFFER_KIND: u8 = 1;
+const POOL_TEXTURE_KIND: u8 = 2;
+
+fn note_pool_kind(guard: &mut State, operation: &md::TileOperation) {
+    let md::TileOperation::Update(update) = operation else {
+        return;
+    };
+    let Some(tile_pool) = update.tile_pool else {
+        return;
+    };
+    let Some(resource) = guard.resources.get(&update.resource.raw()) else {
+        return;
+    };
+    let kind = match &resource.desc.kind {
+        md::ResourceKind::Buffer(_) => POOL_BUFFER_KIND,
+        md::ResourceKind::Texture1D(_)
+        | md::ResourceKind::Texture2D(_)
+        | md::ResourceKind::Texture3D(_) => POOL_TEXTURE_KIND,
+    };
+    *guard.pool_kinds.entry(tile_pool.raw()).or_default() |= kind;
+}
 
 unsafe fn buffer_initial_data(
     desc: &md::BufferDesc,
@@ -10245,6 +10352,66 @@ unsafe extern "system" fn context_execute_command_list(
             restore_state: restore_state.as_bool(),
         },
     );
+    if wrapper.object_id != 0 {
+        return;
+    }
+    let commands = {
+        let guard = state();
+        if guard.finished {
+            return;
+        }
+        let list_id = ObjectId::from_raw(id);
+        guard
+            .records
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                md::Record::CommandList { id, list } if *id == list_id => {
+                    Some(list.commands.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let active = {
+        let guard = state();
+        guard
+            .active
+            .as_ref()
+            .is_some_and(|active| active.frame == guard.frames + 1)
+    };
+    for command in commands {
+        match command {
+            md::Command::UpdateTileMappings { update } => {
+                let operation = md::TileOperation::Update(update);
+                note_pool_kind(&mut state(), &operation);
+                if !active {
+                    record_tile_operation(wrapper, operation);
+                }
+            }
+            md::Command::CopyTileMappings { copy } => {
+                if !active {
+                    record_tile_operation(wrapper, md::TileOperation::Copy(copy));
+                }
+            }
+            md::Command::ResizeTilePool {
+                tile_pool,
+                new_size,
+            } => {
+                update_live_pool_size(tile_pool.raw(), new_size);
+                if !active {
+                    record_tile_operation(
+                        wrapper,
+                        md::TileOperation::Resize {
+                            tile_pool,
+                            new_size,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 unsafe extern "system" fn context_finish_command_list(
@@ -10771,19 +10938,27 @@ fn tile_region_from_windows(value: &D3D11_TILE_REGION_SIZE) -> md::TileRegionSiz
     }
 }
 
-fn tile_operation_command(operation: md::TileMappingOperation) -> md::Command {
+fn tile_operation_command(operation: md::TileOperation) -> md::Command {
     match operation {
-        md::TileMappingOperation::Update(update) => md::Command::UpdateTileMappings { update },
-        md::TileMappingOperation::Copy(copy) => md::Command::CopyTileMappings { copy },
+        md::TileOperation::Update(update) => md::Command::UpdateTileMappings { update },
+        md::TileOperation::Copy(copy) => md::Command::CopyTileMappings { copy },
+        md::TileOperation::Resize {
+            tile_pool,
+            new_size,
+        } => md::Command::ResizeTilePool {
+            tile_pool,
+            new_size,
+        },
     }
 }
 
-fn record_tile_operation(wrapper: &Wrapper, operation: md::TileMappingOperation) {
+fn record_tile_operation(wrapper: &Wrapper, operation: md::TileOperation) {
     if wrapper.object_id == 0 {
         let mut guard = state();
         if guard.finished {
             return;
         }
+        note_pool_kind(&mut guard, &operation);
         let frame = guard.frames + 1;
         if guard
             .active
@@ -10796,14 +10971,59 @@ fn record_tile_operation(wrapper: &Wrapper, operation: md::TileMappingOperation)
                 active.commands.push(command);
                 active.command_stacks.push(stack);
             }
-        } else if guard.frames < guard.settings.last {
+        } else {
             let frame = guard.frames;
             guard
                 .records
-                .push(md::Record::TileMapping { frame, operation });
+                .push(md::Record::TileOperation { frame, operation });
         }
     } else {
         append_context_command(wrapper, tile_operation_command(operation));
+    }
+}
+
+fn resource_total_tiles(device_inner: usize, resource_inner: usize) -> Result<u32, String> {
+    if device_inner == 0 {
+        return Err("Direct3D 11 device is not recorded".to_owned());
+    }
+    let device2 =
+        unsafe { raw_query_interface_iid(device_inner as *mut c_void, &ID3D11Device2::IID) };
+    if device2.is_null() {
+        return Err("Direct3D 11 GetResourceTiling requires ID3D11Device2".to_owned());
+    }
+    let vtable = unsafe { &**(device2 as *const *const ID3D11Device2_Vtbl) };
+    let mut total = 0u32;
+    unsafe {
+        (vtable.GetResourceTiling)(
+            device2,
+            resource_inner as *mut c_void,
+            &mut total,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        );
+        raw_release(device2);
+    }
+    if total == 0 {
+        return Err("Direct3D 11 tiled resource reports zero tiles".to_owned());
+    }
+    Ok(total)
+}
+
+fn update_live_pool_size(tile_pool: u32, new_size: u64) {
+    let Ok(size) = u32::try_from(new_size) else {
+        abort_capture("Direct3D 11 tile pool size exceeds u32");
+    };
+    let mut guard = state();
+    if guard.finished {
+        return;
+    }
+    if let Some(resource) = guard.resources.get_mut(&tile_pool)
+        && let md::ResourceKind::Buffer(buffer) = &mut resource.desc.kind
+    {
+        buffer.byte_width = size;
     }
 }
 
@@ -11712,12 +11932,6 @@ unsafe extern "system" fn context_update_tile_mappings(
             )
         };
     }
-    if num_regions != 0 && (region_starts.is_null() || region_sizes.is_null()) {
-        abort_capture("Direct3D 11 UpdateTileMappings received null resource regions");
-    }
-    if num_ranges != 0 && (pool_offsets.is_null() || tile_counts.is_null()) {
-        abort_capture("Direct3D 11 UpdateTileMappings received null tile ranges");
-    }
     let (resource_inner, resource_id) = match resolve_object(resource, "resource") {
         Ok(value) => value,
         Err(message) => abort_capture(&message),
@@ -11727,28 +11941,7 @@ unsafe extern "system" fn context_update_tile_mappings(
         Ok(None) => (std::ptr::null_mut(), None),
         Err(message) => abort_capture(&message),
     };
-    let mut regions = Vec::with_capacity(num_regions as usize);
-    for index in 0..num_regions as usize {
-        let start = unsafe { &*region_starts.add(index) };
-        let size = unsafe { &*region_sizes.add(index) };
-        regions.push(md::TileMappingRegion {
-            start: tile_coordinate_from_windows(start),
-            size: tile_region_from_windows(size),
-        });
-    }
-    let mut ranges = Vec::with_capacity(num_ranges as usize);
-    for index in 0..num_ranges as usize {
-        let range_flags = if range_flags.is_null() {
-            0
-        } else {
-            unsafe { *range_flags.add(index) }
-        };
-        ranges.push(md::TileMappingRange {
-            flags: range_flags,
-            tile_pool_start_offset: unsafe { *pool_offsets.add(index) },
-            tile_count: unsafe { *tile_counts.add(index) },
-        });
-    }
+    let device_inner = state().device_inner;
     prepare_context(wrapper);
     let result = unsafe {
         (vtable.UpdateTileMappings)(
@@ -11765,18 +11958,93 @@ unsafe extern "system" fn context_update_tile_mappings(
             flags,
         )
     };
-    if result.0 >= 0 {
-        record_tile_operation(
-            wrapper,
-            md::TileMappingOperation::Update(md::TileMappingUpdate {
-                resource: ObjectId::from_raw(resource_id),
-                regions,
-                tile_pool: pool_id,
-                ranges,
-                flags,
-            }),
-        );
+    if result.0 < 0 {
+        return result;
     }
+    if num_regions != 0 && region_starts.is_null() && num_regions != 1 {
+        abort_capture("Direct3D 11 UpdateTileMappings accepted multiple null region starts");
+    }
+    let whole_resource = num_regions == 1 && region_starts.is_null() && region_sizes.is_null();
+    let mut regions = Vec::with_capacity(num_regions as usize);
+    let mut total_region_tiles = 0u64;
+    for index in 0..num_regions as usize {
+        let start = if region_starts.is_null() {
+            md::TileCoordinate {
+                x: 0,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            }
+        } else {
+            tile_coordinate_from_windows(unsafe { &*region_starts.add(index) })
+        };
+        let size = if !region_sizes.is_null() {
+            tile_region_from_windows(unsafe { &*region_sizes.add(index) })
+        } else if whole_resource {
+            let tiles = resource_total_tiles(device_inner, resource_inner)
+                .unwrap_or_else(|message| abort_capture(&message));
+            md::TileRegionSize {
+                num_tiles: tiles,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            }
+        } else {
+            md::TileRegionSize {
+                num_tiles: 1,
+                use_box: false,
+                width: 0,
+                height: 0,
+                depth: 0,
+            }
+        };
+        let count = size
+            .tile_count()
+            .unwrap_or_else(|| abort_capture("Direct3D 11 tile region size overflows"));
+        total_region_tiles = total_region_tiles
+            .checked_add(count)
+            .unwrap_or_else(|| abort_capture("Direct3D 11 tile region total overflows"));
+        regions.push(md::TileMappingRegion { start, size });
+    }
+    let mut ranges = Vec::with_capacity(num_ranges as usize);
+    for index in 0..num_ranges as usize {
+        let range_flags = if range_flags.is_null() {
+            0
+        } else {
+            unsafe { *range_flags.add(index) }
+        };
+        let tile_count = if !tile_counts.is_null() {
+            unsafe { *tile_counts.add(index) }
+        } else if num_ranges == 1 {
+            u32::try_from(total_region_tiles)
+                .unwrap_or_else(|_| abort_capture("Direct3D 11 tile count exceeds u32"))
+        } else {
+            abort_capture(
+                "Direct3D 11 UpdateTileMappings accepted null tile counts for multiple ranges",
+            );
+        };
+        let tile_pool_start_offset = if pool_offsets.is_null() {
+            0
+        } else {
+            unsafe { *pool_offsets.add(index) }
+        };
+        ranges.push(md::TileMappingRange {
+            flags: range_flags,
+            tile_pool_start_offset,
+            tile_count,
+        });
+    }
+    record_tile_operation(
+        wrapper,
+        md::TileOperation::Update(md::TileMappingUpdate {
+            resource: ObjectId::from_raw(resource_id),
+            regions,
+            tile_pool: pool_id,
+            ranges,
+            flags,
+        }),
+    );
     result
 }
 
@@ -11836,7 +12104,7 @@ unsafe extern "system" fn context_copy_tile_mappings(
         )
     };
     if result.0 >= 0 {
-        record_tile_operation(wrapper, md::TileMappingOperation::Copy(copy));
+        record_tile_operation(wrapper, md::TileOperation::Copy(copy));
     }
     result
 }
@@ -11936,13 +12204,17 @@ unsafe extern "system" fn context_update_tiles(
     };
     let start = tile_coordinate_from_windows(unsafe { &*tile_region_start });
     let size = tile_region_from_windows(unsafe { &*tile_region_size });
-    let data = if size.num_tiles == 0 {
+    let tiles = size
+        .tile_count()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or_else(|| abort_capture("Direct3D 11 UpdateTiles tile count overflows"));
+    let data = if tiles == 0 {
         Vec::new()
     } else {
         if source_data.is_null() {
             abort_capture("Direct3D 11 UpdateTiles received null tile data");
         }
-        let bytes = (size.num_tiles as usize)
+        let bytes = tiles
             .checked_mul(65536)
             .unwrap_or_else(|| abort_capture("Direct3D 11 UpdateTiles tile data size overflows"));
         unsafe { std::slice::from_raw_parts(source_data.cast::<u8>(), bytes) }.to_vec()
@@ -11989,9 +12261,12 @@ unsafe extern "system" fn context_resize_tile_pool(
     prepare_context(wrapper);
     let result = unsafe { (vtable.ResizeTilePool)(wrapper.inner, inner as *mut c_void, new_size) };
     if result.0 >= 0 {
-        append_context_command(
+        if wrapper.object_id == 0 {
+            update_live_pool_size(id, new_size);
+        }
+        record_tile_operation(
             wrapper,
-            md::Command::ResizeTilePool {
+            md::TileOperation::Resize {
                 tile_pool: ObjectId::from_raw(id),
                 new_size,
             },

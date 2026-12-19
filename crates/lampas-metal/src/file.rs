@@ -1069,6 +1069,15 @@ impl Capture {
     fn validate_command(&self, frame: u32, command: &md::Command) -> Result<(), Error> {
         match command {
             md::Command::BeginRenderPass(desc) => {
+                if desc.encoder_options
+                    & !(md::RENDER_ENCODER_OPTION_SUSPENDING | md::RENDER_ENCODER_OPTION_RESUMING)
+                    != 0
+                {
+                    return Err(Error::Metal(format!(
+                        "metal frame {frame} render pass has unknown encoder options 0x{:x}",
+                        desc.encoder_options
+                    )));
+                }
                 for attachment in desc.color_attachments.iter().flatten() {
                     self.require_texture(attachment.texture)?;
                     if let Some(resolve) = attachment.resolve_texture {

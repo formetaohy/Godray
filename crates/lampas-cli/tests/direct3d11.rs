@@ -869,9 +869,9 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
                 shared: false,
             },
         },
-        md::Record::TileMapping {
+        md::Record::TileOperation {
             frame: 0,
-            operation: md::TileMappingOperation::Update(md::TileMappingUpdate {
+            operation: md::TileOperation::Update(md::TileMappingUpdate {
                 resource: id(2),
                 regions: vec![md::TileMappingRegion {
                     start: md::TileCoordinate {
@@ -1031,9 +1031,21 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
         "counters 1",
         "contextStates 1",
         "fences 1",
-        "tileMappings 1",
+        "tileOperations 1",
     ] {
         assert!(summary.text.contains(expected), "{}", summary.text);
+    }
+    let resources = run_command(format!("resources {quoted_capture}"));
+    assert_eq!(resources.code, 0, "{}", resources.text);
+    for expected in [
+        "resource 1 kind buffer size 64KiB usage 0 bind 0x0 misc 0x20000",
+        "resource 2 kind texture2d extent 4x4 array 1 mips 1 format 0x1c usage 0 bind 0x8 misc 0x40000",
+    ] {
+        assert!(
+            resources.text.contains(expected),
+            "missing {expected:?} in {}",
+            resources.text
+        );
     }
     let events = run_command(format!("events {quoted_capture}"));
     assert_eq!(events.code, 0, "{}", events.text);
@@ -1066,7 +1078,7 @@ fn direct3d11_reports_context_state_fence_tiled_and_annotation_commands() {
     let validate = run_command(format!("validate {quoted_capture}"));
     assert_eq!(validate.code, 0, "{}", validate.text);
     assert!(
-        validate.text.contains("tileMappings 1"),
+        validate.text.contains("tileOperations 1"),
         "{}",
         validate.text
     );

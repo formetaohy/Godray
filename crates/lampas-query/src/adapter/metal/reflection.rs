@@ -6,6 +6,12 @@ use lampas_shader::{metallib, msl};
 use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
 
 pub fn library_reflection(library: &md::Library, function: &str) -> Result<Option<Model>, String> {
+    if library.metadata_only() {
+        return Err(
+            "Metal library has no embedded source or metallib; reflection is unavailable"
+                .to_owned(),
+        );
+    }
     if library.source {
         let source = std::str::from_utf8(&library.data)
             .map_err(|_| "Metal shader source is not UTF-8".to_owned())?;

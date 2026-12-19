@@ -21,8 +21,8 @@ pub use acceleration::{
 };
 pub use argument::{ArgumentBufferBinding, ArgumentTableState};
 pub use command::{
-    Command, DrawArguments, DrawIndexedArguments, IndirectRange, RenderPassAttachment,
-    RenderPassDesc, ScissorRect, Viewport,
+    Command, DrawArguments, DrawIndexedArguments, IndirectRange, RENDER_ENCODER_OPTION_RESUMING,
+    RENDER_ENCODER_OPTION_SUSPENDING, RenderPassAttachment, RenderPassDesc, ScissorRect, Viewport,
 };
 pub use function::{
     FunctionBufferBinding, FunctionHandle, FunctionTableDesc, FunctionTableState,

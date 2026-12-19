@@ -46,7 +46,7 @@ pub struct Capture {
     pub context_states: BTreeMap<ObjectId, md::ContextStateDesc>,
     pub fences: BTreeMap<ObjectId, md::FenceDesc>,
     pub video_objects: BTreeMap<ObjectId, md::VideoObject>,
-    pub tile_mappings: Vec<(u32, md::TileMappingOperation)>,
+    pub tile_operations: Vec<(u32, md::TileOperation)>,
     pub command_lists: BTreeMap<ObjectId, md::CommandList>,
     pub swapchains: BTreeMap<ObjectId, SwapchainDesc>,
     pub frames: BTreeMap<u32, Frame>,
@@ -93,7 +93,7 @@ impl Capture {
             context_states: BTreeMap::new(),
             fences: BTreeMap::new(),
             video_objects: BTreeMap::new(),
-            tile_mappings: Vec::new(),
+            tile_operations: Vec::new(),
             command_lists: BTreeMap::new(),
             swapchains: BTreeMap::new(),
             frames: BTreeMap::new(),
@@ -249,8 +249,8 @@ impl Capture {
                         });
                     }
                 }
-                md::Record::TileMapping { frame, operation } => {
-                    capture.tile_mappings.push((frame, operation));
+                md::Record::TileOperation { frame, operation } => {
+                    capture.tile_operations.push((frame, operation));
                 }
                 md::Record::CommandList { id, list } => {
                     if capture.command_lists.insert(id, list).is_some() {
@@ -402,8 +402,8 @@ impl Capture {
                 }
             }
         }
-        for (_, operation) in &capture.tile_mappings {
-            capture.validate_tile_mapping(operation)?;
+        for (_, operation) in &capture.tile_operations {
+            capture.validate_tile_operation(operation)?;
         }
         capture.validate_video()?;
         capture.environment = environment.ok_or(Error::MissingEnvironment)?;
@@ -443,17 +443,39 @@ impl Capture {
         Ok(())
     }
 
-    fn validate_tile_mapping(&self, operation: &md::TileMappingOperation) -> Result<(), Error> {
+    fn validate_tile_operation(&self, operation: &md::TileOperation) -> Result<(), Error> {
         match operation {
-            md::TileMappingOperation::Update(update) => {
+            md::TileOperation::Update(update) => {
                 self.require_resource(update.resource)?;
                 if let Some(tile_pool) = update.tile_pool {
                     self.require_resource(tile_pool)?;
                 }
             }
-            md::TileMappingOperation::Copy(copy) => {
+            md::TileOperation::Copy(copy) => {
                 self.require_resource(copy.destination)?;
                 self.require_resource(copy.source)?;
+            }
+            md::TileOperation::Resize {
+                tile_pool,
+                new_size,
+            } => {
+                let entry = self.resource(*tile_pool)?;
+                if !matches!(
+                    &entry.resource.kind,
+                    md::ResourceKind::Buffer(buffer)
+                        if buffer.misc_flags & 0x2_0000 != 0
+                ) {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 11 tile resize references resource {} which is not a tile pool",
+                        tile_pool.raw()
+                    )));
+                }
+                if !new_size.is_multiple_of(65536) {
+                    return Err(Error::Windows(format!(
+                        "Direct3D 11 tile pool {} resize {new_size} is not a multiple of 65536",
+                        tile_pool.raw()
+                    )));
+                }
             }
         }
         Ok(())
@@ -723,7 +745,7 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
     let _ = writeln!(out, "fences {}\n", capture.fences.len());
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
-    let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
+    let _ = writeln!(out, "tileOperations {}\n", capture.tile_operations.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "faults {}\n", capture.faults.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
@@ -775,7 +797,7 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "contextStates {}\n", capture.context_states.len());
     let _ = writeln!(out, "fences {}\n", capture.fences.len());
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
-    let _ = writeln!(out, "tileMappings {}\n", capture.tile_mappings.len());
+    let _ = writeln!(out, "tileOperations {}\n", capture.tile_operations.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
