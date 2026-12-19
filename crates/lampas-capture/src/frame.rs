@@ -326,6 +326,29 @@ impl Layer {
         }));
     }
 
+    pub fn record_host_acceleration(
+        &mut self,
+        kind: lampas_model::vulkan::HostEventKind,
+        referenced: &[ObjectId],
+    ) {
+        self.scan_watches();
+        if !self.capturing() || self.boundary_taken {
+            return;
+        }
+        self.ensure_frame_open();
+        for id in referenced {
+            if !id.is_none() {
+                tables().referenced.insert(*id);
+            }
+        }
+        let sequence = self.next_sequence();
+        self.extend_frame_stream(Record::HostEvent(HostEvent {
+            sequence,
+            frame_index: self.frame_index,
+            kind,
+        }));
+    }
+
     pub fn record_query_pool_reset(&mut self, pool: ObjectId, first: u32, count: u32) {
         if !self.capturing() || self.boundary_taken {
             return;
@@ -2216,6 +2239,7 @@ impl Layer {
         self.presented_image = None;
         crate::state::clear_dirty_queues();
         *tables().memory_maps_write() = crate::state::MemoryMapTable::default();
+        tables().serialized_host_spans_write().clear();
         self.indirect2_declared.clear();
         self.acceleration_declared.clear();
         self.indirect_blocked.clear();

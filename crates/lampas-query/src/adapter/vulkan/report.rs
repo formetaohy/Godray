@@ -1536,6 +1536,88 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                         label(capture, *session),
                         data.len()
                     ),
+                    lampas_model::vulkan::HostEventKind::BuildAccelerationStructures {
+                        builds,
+                    } => format!("build-acceleration-structures {} structures", builds.len()),
+                    lampas_model::vulkan::HostEventKind::CopyAccelerationStructure {
+                        source,
+                        destination,
+                        mode,
+                    } => format!(
+                        "copy-acceleration-structure mode {mode} {} -> {}",
+                        label(capture, *source),
+                        label(capture, *destination)
+                    ),
+                    lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory {
+                        source,
+                        mode,
+                        size,
+                    } => format!(
+                        "copy-acceleration-structure-to-memory mode {mode} {} {size} bytes",
+                        label(capture, *source)
+                    ),
+                    lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure {
+                        destination,
+                        mode,
+                        data,
+                    } => format!(
+                        "copy-memory-to-acceleration-structure mode {mode} {} bytes -> {}",
+                        data.len(),
+                        label(capture, *destination)
+                    ),
+                    lampas_model::vulkan::HostEventKind::BuildMicromaps { micromaps } => {
+                        format!("build-micromaps {} micromaps", micromaps.len())
+                    }
+                    lampas_model::vulkan::HostEventKind::CopyMicromap {
+                        source,
+                        destination,
+                        mode,
+                    } => format!(
+                        "copy-micromap mode {mode} {} -> {}",
+                        label(capture, *source),
+                        label(capture, *destination)
+                    ),
+                    lampas_model::vulkan::HostEventKind::CopyMicromapToMemory {
+                        source,
+                        mode,
+                        size,
+                    } => format!(
+                        "copy-micromap-to-memory mode {mode} {} {size} bytes",
+                        label(capture, *source)
+                    ),
+                    lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap {
+                        destination,
+                        mode,
+                        data,
+                    } => format!(
+                        "copy-memory-to-micromap mode {mode} {} bytes -> {}",
+                        data.len(),
+                        label(capture, *destination)
+                    ),
+                    lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
+                        structures,
+                        query_type,
+                        values,
+                    } => format!(
+                        "write-acceleration-structures-properties {} structures type {query_type} values {}",
+                        structures.len(),
+                        list(&values
+                            .iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>())
+                    ),
+                    lampas_model::vulkan::HostEventKind::WriteMicromapsProperties {
+                        micromaps,
+                        query_type,
+                        values,
+                    } => format!(
+                        "write-micromaps-properties {} micromaps type {query_type} values {}",
+                        micromaps.len(),
+                        list(&values
+                            .iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>())
+                    ),
                 };
                 out.push_str(&format!("{} host {detail}\n", event.sequence));
                 rows += 1;

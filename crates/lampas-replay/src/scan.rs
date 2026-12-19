@@ -30,6 +30,7 @@ pub struct FrameScan {
     unpositioned_writers: BTreeSet<ObjectId>,
     deserialized: BTreeSet<ObjectId>,
     referenced_structures: BTreeSet<ObjectId>,
+    host_built: BTreeSet<ObjectId>,
 }
 
 impl FrameScan {
@@ -38,6 +39,45 @@ impl FrameScan {
             frame,
             ..Self::default()
         };
+        for operation in capture.frame_ops_for(frame) {
+            let FrameOp::HostEvent(event) = operation else {
+                continue;
+            };
+            match &event.kind {
+                lampas_model::vulkan::HostEventKind::BuildAccelerationStructures { builds } => {
+                    scan.host_built
+                        .extend(builds.iter().map(|build| build.destination));
+                }
+                lampas_model::vulkan::HostEventKind::CopyAccelerationStructure {
+                    source,
+                    destination,
+                    ..
+                } => {
+                    scan.referenced_structures.insert(*source);
+                    scan.host_built.insert(*destination);
+                }
+                lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure {
+                    destination,
+                    ..
+                } => {
+                    scan.host_built.insert(*destination);
+                }
+                lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory {
+                    source,
+                    ..
+                } => {
+                    scan.referenced_structures.insert(*source);
+                }
+                lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
+                    structures,
+                    ..
+                } => {
+                    scan.referenced_structures
+                        .extend(structures.iter().copied());
+                }
+                _ => {}
+            }
+        }
         let mut pending: Vec<(u64, u32)> = capture
             .frame_ops_for(frame)
             .filter_map(|operation| match operation {
@@ -189,6 +229,7 @@ impl FrameScan {
         self.builds()
             .into_iter()
             .map(|build| build.destination)
+            .chain(self.host_built.iter().copied())
             .collect()
     }
 

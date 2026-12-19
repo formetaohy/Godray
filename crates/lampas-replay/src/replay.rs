@@ -8621,6 +8621,7 @@ impl Replayer {
     fn apply_host_event(
         &mut self,
         capture: &Capture,
+        frame: u32,
         event: &lampas_model::vulkan::HostEvent,
     ) -> Result<(), Error> {
         match &event.kind {
@@ -8769,6 +8770,31 @@ impl Replayer {
                 }
                 Ok(())
             }
+            lampas_model::vulkan::HostEventKind::BuildAccelerationStructures { .. }
+            | lampas_model::vulkan::HostEventKind::CopyAccelerationStructure { .. }
+            | lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory { .. }
+            | lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure { .. }
+            | lampas_model::vulkan::HostEventKind::BuildMicromaps { .. }
+            | lampas_model::vulkan::HostEventKind::CopyMicromap { .. }
+            | lampas_model::vulkan::HostEventKind::CopyMicromapToMemory { .. }
+            | lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap { .. }
+            | lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
+                ..
+            }
+            | lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { .. } => {
+                self.drain_device()?;
+                let outcome = crate::hostrt::apply(
+                    &mut self.scene,
+                    &self.federation,
+                    capture,
+                    frame,
+                    &mut self.patcher,
+                    &event.kind,
+                    &mut self.warnings,
+                );
+                self.drain_device()?;
+                outcome
+            }
         }
     }
 
@@ -8831,9 +8857,14 @@ impl Replayer {
         }
     }
 
-    fn apply_host_op(&mut self, capture: &Capture, operation: &HostOp) -> Result<(), Error> {
+    fn apply_host_op(
+        &mut self,
+        capture: &Capture,
+        frame: u32,
+        operation: &HostOp,
+    ) -> Result<(), Error> {
         match operation {
-            HostOp::Event(event) => self.apply_host_event(capture, event),
+            HostOp::Event(event) => self.apply_host_event(capture, frame, event),
             HostOp::QueryReset(reset) => self.apply_query_pool_reset(reset),
         }
     }
@@ -9141,7 +9172,7 @@ impl Replayer {
             while let Some(event) = recording_binds.get(next_recording_bind)
                 && event.sequence < submission.sequence
             {
-                self.apply_host_event(capture, event)?;
+                self.apply_host_event(capture, frame, event)?;
                 next_recording_bind += 1;
             }
             let count = submission.command_buffers.len() as u32;
@@ -9283,7 +9314,7 @@ impl Replayer {
             while let Some((operation, rest)) = pending_host_ops.split_first()
                 && operation.sequence() < sequence
             {
-                self.apply_host_op(capture, operation)?;
+                self.apply_host_op(capture, frame, operation)?;
                 pending_host_ops = rest;
             }
             while let Some((event, rest)) = self.pending_host_images.split_first()
@@ -9317,7 +9348,7 @@ impl Replayer {
             }
         }
         for operation in pending_host_ops {
-            self.apply_host_op(capture, operation)?;
+            self.apply_host_op(capture, frame, operation)?;
         }
         for event in std::mem::take(&mut self.pending_host_images) {
             self.apply_host_image(capture, frame, &event)?;

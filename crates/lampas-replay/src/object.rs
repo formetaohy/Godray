@@ -453,7 +453,7 @@ const MICROMAP_STORAGE_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_
 pub struct MicromapResources {
     pub handle: vk::MicromapEXT,
     pub buffer: vk::Buffer,
-    pub memory: vk::DeviceMemory,
+    pub memory: Option<vk::DeviceMemory>,
     pub size: u64,
 }
 
@@ -2141,31 +2141,38 @@ impl Scene {
             ));
         };
         let size = micromap.size.max(1);
-        let info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(MICROMAP_STORAGE_USAGE);
-        let buffer = check("vkCreateBuffer", unsafe {
-            context.device.create_buffer(&info, None)
-        })?;
-        let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
-        let memory_type = context
-            .find_memory_type(
-                requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::empty(),
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .ok_or(Error::MemoryType)?;
-        let memory = context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
-        check("vkBindBufferMemory", unsafe {
-            context.device.bind_buffer_memory(buffer, memory, 0)
-        })?;
+        let (buffer, offset, memory) = match micromap.backing.filter(|backing| !backing.is_none()) {
+            Some(backing) => (self.buffer(backing)?, micromap.backing_offset, None),
+            None => {
+                let info = vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(MICROMAP_STORAGE_USAGE);
+                let buffer = check("vkCreateBuffer", unsafe {
+                    context.device.create_buffer(&info, None)
+                })?;
+                let requirements = unsafe { context.device.get_buffer_memory_requirements(buffer) };
+                let memory_type = context
+                    .find_memory_type(
+                        requirements.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    )
+                    .ok_or(Error::MemoryType)?;
+                let memory =
+                    context.allocate_memory(requirements.size.max(1), memory_type, None, true)?;
+                check("vkBindBufferMemory", unsafe {
+                    context.device.bind_buffer_memory(buffer, memory, 0)
+                })?;
+                (buffer, 0, Some(memory))
+            }
+        };
         let create_info = vk::MicromapCreateInfoEXT::default()
             .create_flags(
                 vk::MicromapCreateFlagsEXT::from_raw(micromap.flags)
                     & !vk::MicromapCreateFlagsEXT::DEVICE_ADDRESS_CAPTURE_REPLAY,
             )
             .buffer(buffer)
-            .offset(0)
+            .offset(offset)
             .size(size)
             .ty(vk::MicromapTypeEXT::from_raw(micromap.kind as i32));
         let mut handle = vk::MicromapEXT::null();
@@ -6121,8 +6128,10 @@ impl Scene {
                 if let Some(destroy) = self.micromap_destroys[realm] {
                     destroy(devices[realm].handle(), micromap.handle, std::ptr::null());
                 }
-                devices[realm].destroy_buffer(micromap.buffer, None);
-                devices[realm].free_memory(micromap.memory, None);
+                if let Some(memory) = micromap.memory {
+                    devices[realm].destroy_buffer(micromap.buffer, None);
+                    devices[realm].free_memory(memory, None);
+                }
             }
             for (id, structure) in std::mem::take(&mut self.acceleration_structures) {
                 let realm = owners.get(&id).copied().unwrap_or(0);

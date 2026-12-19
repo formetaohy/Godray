@@ -118,6 +118,8 @@ enum Kind {
     ProtectedSession,
     ShaderCacheSession,
     ApplicationIdentity,
+    SdkConfiguration,
+    DeviceFactory,
     StateObjectDatabaseFactory,
     StateObjectDatabase,
     StateObjectDatabaseCapture,
@@ -148,6 +150,8 @@ impl Kind {
                 | Self::StateObjectProperties
                 | Self::Debug
                 | Self::ApplicationIdentity
+                | Self::SdkConfiguration
+                | Self::DeviceFactory
                 | Self::StateObjectDatabaseFactory
                 | Self::StateObjectDatabase
                 | Self::StateObjectDatabaseCapture
@@ -179,6 +183,8 @@ impl Kind {
             Self::ProtectedSession => "protected resource session",
             Self::ShaderCacheSession => "shader cache session",
             Self::ApplicationIdentity => "application identity",
+            Self::SdkConfiguration => "SDK configuration",
+            Self::DeviceFactory => "device factory",
             Self::StateObjectDatabaseFactory => "state object database factory",
             Self::StateObjectDatabase => "state object database",
             Self::StateObjectDatabaseCapture => "state object database capture",
@@ -1061,14 +1067,86 @@ unsafe extern "system" fn create_device_hook(
     if raw.is_null() || riid.is_null() {
         return result;
     }
+    unsafe { wrap_created_device(raw, riid, level, out) };
+    result
+}
+
+unsafe extern "system" fn sdk_configuration_create_device_factory(
+    this: *mut c_void,
+    sdk_version: u32,
+    sdk_path: *const std::ffi::c_char,
+    riid: *const GUID,
+    factory: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const std::ffi::c_char,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*original.add(4)) };
+    let result = unsafe { function(wrapper.inner, sdk_version, sdk_path, riid, factory) };
+    if result.0 < 0 || riid.is_null() || factory.is_null() {
+        return result;
+    }
+    let raw = unsafe { *factory };
+    if raw.is_null() || unsafe { *riid } != agility::IID_DEVICE_FACTORY {
+        return result;
+    }
+    let mut table = (0..10).map(forwarder).collect::<Vec<_>>();
+    set_common(&mut table);
+    table[9] = device_factory_create_device as *const () as usize;
+    let wrapped = unsafe { wrap_object(raw, Kind::DeviceFactory, 0, table) };
+    unsafe { *factory = wrapped };
+    result
+}
+
+unsafe extern "system" fn device_factory_create_device(
+    this: *mut c_void,
+    adapter: *mut c_void,
+    level: D3D_FEATURE_LEVEL,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let wrapper = unsafe { wrapper_from(this) };
+    let original = unsafe { *(wrapper.inner as *const *const usize) };
+    let function: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        D3D_FEATURE_LEVEL,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*original.add(9)) };
+    unsafe { force_dred_settings() };
+    let adapter = unwrap_capture_pointer(adapter);
+    let result = unsafe { function(wrapper.inner, adapter, level, riid, out) };
+    if result.0 < 0 || out.is_null() {
+        return result;
+    }
+    let raw = unsafe { *out };
+    if raw.is_null() || riid.is_null() {
+        return result;
+    }
+    unsafe { wrap_created_device(raw, riid, level, out) };
+    result
+}
+
+unsafe fn wrap_created_device(
+    raw: *mut c_void,
+    riid: *const GUID,
+    level: D3D_FEATURE_LEVEL,
+    out: *mut *mut c_void,
+) {
+    let _ = riid;
     if !crate::windows::claim_capture_api(crate::windows::CAPTURE_API_DIRECT3D12) {
         unsafe { crate::windows::d3d11::register_foreign_device(raw) };
-        return result;
+        return;
     }
     if let Some(wrapper) = unsafe { wrap_device(raw, level) } {
         unsafe { *out = wrapper };
     }
-    result
 }
 
 fn application_identity_table() -> Vec<usize> {
@@ -1135,6 +1213,16 @@ unsafe extern "system" fn get_interface_hook(
     {
         let table = application_identity_table();
         let wrapped = unsafe { wrap_object(raw, Kind::ApplicationIdentity, 0, table) };
+        unsafe { *output = wrapped };
+        return result;
+    }
+    if clsid_value == agility::CLSID_SDK_CONFIGURATION
+        && riid_value == agility::IID_SDK_CONFIGURATION1
+    {
+        let mut table = (0..6).map(forwarder).collect::<Vec<_>>();
+        set_common(&mut table);
+        table[4] = sdk_configuration_create_device_factory as *const () as usize;
+        let wrapped = unsafe { wrap_object(raw, Kind::SdkConfiguration, 0, table) };
         unsafe { *output = wrapped };
         return result;
     }
@@ -2149,6 +2237,14 @@ fn interface_candidates(kind: Kind) -> Vec<GUID> {
         Kind::ApplicationIdentity => {
             candidates.truncate(1);
             candidates.push(agility::IID_APPLICATION_IDENTITY);
+        }
+        Kind::SdkConfiguration => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_SDK_CONFIGURATION1);
+        }
+        Kind::DeviceFactory => {
+            candidates.truncate(1);
+            candidates.push(agility::IID_DEVICE_FACTORY);
         }
         Kind::StateObjectDatabaseFactory => {
             candidates.truncate(1);

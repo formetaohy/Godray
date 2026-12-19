@@ -7,6 +7,7 @@ pub mod execution_graph;
 pub mod fault;
 pub mod gpa;
 pub mod host;
+pub mod host_acceleration;
 pub mod indirect;
 pub mod instrumentation;
 pub mod layout;
@@ -61,6 +62,7 @@ pub use host::{
     HostImageEvent, HostImageOp, HostWrite, ImageCopyRegion, ImageWrite,
     LayoutTransition as HostLayoutTransition, ResourceDescriptor,
 };
+pub use host_acceleration::HostSerializedStructure;
 pub use indirect::{
     ExtGeneratedCommandsInfo, ExtIndirectCommandsLayout, ExtIndirectCommandsToken,
     ExtIndirectTokenData, GeneratedAction, GeneratedCommandsInfo, IndirectExecutionSet,

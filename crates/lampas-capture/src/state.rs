@@ -1907,6 +1907,7 @@ pub struct Tables {
     pub host_write_ranges: RwLock<HostWriteRanges>,
     pub acceleration_builds: RwLock<BTreeMap<ObjectId, Vec<AccelerationStructureBuild>>>,
     pub micromap_builds: RwLock<BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>,
+    pub serialized_host_spans: RwLock<Vec<(usize, u64)>>,
     pub optical_flow_sessions: RwLock<HashMap<ObjectId, OpticalFlowBindings>>,
     pub data_graph_identifiers: RwLock<HashMap<Vec<u8>, DataGraphIdentifierOrigin>>,
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
@@ -2030,6 +2031,7 @@ impl Tables {
             host_write_ranges: RwLock::new(HostWriteRanges::default()),
             acceleration_builds: RwLock::new(BTreeMap::new()),
             micromap_builds: RwLock::new(BTreeMap::new()),
+            serialized_host_spans: RwLock::new(Vec::new()),
             optical_flow_sessions: RwLock::new(HashMap::new()),
             data_graph_identifiers: RwLock::new(HashMap::new()),
             update_templates: RwLock::new(HashMap::new()),
@@ -2456,6 +2458,20 @@ impl Tables {
     ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<ObjectId, Vec<lampas_model::vulkan::MicromapBuild>>>
     {
         self.micromap_builds
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn serialized_host_spans_read(&self) -> std::sync::RwLockReadGuard<'_, Vec<(usize, u64)>> {
+        self.serialized_host_spans
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn serialized_host_spans_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, Vec<(usize, u64)>> {
+        self.serialized_host_spans
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -3228,6 +3244,27 @@ pub fn acceleration_structure_at_address(address: u64) -> Option<ObjectId> {
     Some(id)
 }
 
+pub fn note_serialized_host_span(pointer: usize, size: u64) {
+    let mut spans = tables().serialized_host_spans_write();
+    if let Some(existing) = spans.iter_mut().find(|(start, _)| *start == pointer) {
+        existing.1 = size;
+        return;
+    }
+    spans.push((pointer, size));
+}
+
+pub fn serialized_host_span(pointer: usize) -> Option<u64> {
+    tables()
+        .serialized_host_spans_read()
+        .iter()
+        .rev()
+        .find_map(|(start, size)| {
+            (pointer >= *start)
+                .then(|| size.checked_sub((pointer - start) as u64))
+                .flatten()
+        })
+}
+
 pub fn note_acceleration_build(build: &AccelerationStructureBuild) {
     let update = build.mode == vk::BuildAccelerationStructureModeKHR::UPDATE.as_raw() as u32;
     let mut builds = tables().acceleration_builds_write();
@@ -3344,6 +3381,14 @@ pub fn acceleration_inputs(targets: &mut BTreeSet<ObjectId>) {
         }
     }
     targets.extend(collected);
+}
+
+pub fn mapped_bytes_from_pointer(pointer: usize) -> Option<u64> {
+    let table = tables().memory_maps_read();
+    let (start, memory) = table.mapping_starts.range(..=pointer).next_back()?;
+    let mapping = table.memory_maps.get(memory)?;
+    let offset = u64::try_from(pointer.checked_sub(*start)?).ok()?;
+    mapping.size.checked_sub(offset)
 }
 
 pub fn memory_at_pointer(pointer: usize, len: u64) -> Option<(ObjectId, u64)> {

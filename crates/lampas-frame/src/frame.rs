@@ -1614,6 +1614,85 @@ fn dedup_bda_writes(events: &mut [Event]) {
     }
 }
 
+fn host_acceleration_edges(kind: &lampas_model::vulkan::HostEventKind) -> Vec<ResourceEdge> {
+    let mut edges = Vec::new();
+    macro_rules! read {
+        ($resource:expr, $detail:expr) => {{
+            let resource: ObjectId = $resource;
+            if !resource.is_none() {
+                edges.push(ResourceEdge::read(resource).detailed($detail));
+            }
+        }};
+    }
+    macro_rules! write {
+        ($resource:expr, $detail:expr) => {{
+            let resource: ObjectId = $resource;
+            if !resource.is_none() {
+                edges.push(ResourceEdge::write(resource).detailed($detail));
+            }
+        }};
+    }
+    match kind {
+        lampas_model::vulkan::HostEventKind::BuildAccelerationStructures { builds } => {
+            for build in builds {
+                write!(build.destination, crate::access::AS_BUILD_WRITE_DETAIL);
+            }
+        }
+        lampas_model::vulkan::HostEventKind::CopyAccelerationStructure {
+            source,
+            destination,
+            ..
+        } => {
+            read!(*source, crate::access::AS_COPY_DETAIL);
+            write!(*destination, crate::access::AS_COPY_DETAIL);
+        }
+        lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory {
+            source, ..
+        } => read!(*source, crate::access::AS_COPY_DETAIL),
+        lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure {
+            destination,
+            ..
+        } => write!(*destination, crate::access::AS_COPY_DETAIL),
+        lampas_model::vulkan::HostEventKind::BuildMicromaps { micromaps } => {
+            for micromap in micromaps {
+                write!(
+                    micromap.destination,
+                    crate::access::MICROMAP_BUILD_WRITE_DETAIL
+                );
+            }
+        }
+        lampas_model::vulkan::HostEventKind::CopyMicromap {
+            source,
+            destination,
+            ..
+        } => {
+            read!(*source, crate::access::MICROMAP_COPY_DETAIL);
+            write!(*destination, crate::access::MICROMAP_COPY_DETAIL);
+        }
+        lampas_model::vulkan::HostEventKind::CopyMicromapToMemory { source, .. } => {
+            read!(*source, crate::access::MICROMAP_COPY_DETAIL);
+        }
+        lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap { destination, .. } => {
+            write!(*destination, crate::access::MICROMAP_COPY_DETAIL);
+        }
+        lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
+            structures,
+            ..
+        } => {
+            for structure in structures {
+                read!(*structure, crate::access::AS_COPY_DETAIL);
+            }
+        }
+        lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { micromaps, .. } => {
+            for micromap in micromaps {
+                read!(*micromap, crate::access::MICROMAP_COPY_DETAIL);
+            }
+        }
+        _ => {}
+    }
+    merge_edges(edges)
+}
+
 fn host_image_event(
     capture: &Capture,
     event: &HostImageEvent,
@@ -2408,8 +2487,119 @@ impl<'a> Walker<'a> {
                                 data.len()
                             ),
                         ),
+                        lampas_model::vulkan::HostEventKind::BuildAccelerationStructures {
+                            builds,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "BuildAccelerationStructures({} structures) on the host",
+                                builds.len()
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::CopyAccelerationStructure {
+                            source,
+                            destination,
+                            mode,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "CopyAccelerationStructure(mode {mode}) from {} to {} on the host",
+                                capture.object_label(*source),
+                                capture.object_label(*destination)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory {
+                            source,
+                            mode,
+                            size,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "CopyAccelerationStructureToMemory(mode {mode}, {size} bytes) from {} on the host",
+                                capture.object_label(*source)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure {
+                            destination,
+                            mode,
+                            data,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "CopyMemoryToAccelerationStructure(mode {mode}, {} bytes) to {} on the host",
+                                data.len(),
+                                capture.object_label(*destination)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::BuildMicromaps { micromaps } => (
+                            EventKind::Copy,
+                            format!(
+                                "BuildMicromaps({} micromaps) on the host",
+                                micromaps.len()
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::CopyMicromap {
+                            source,
+                            destination,
+                            mode,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "CopyMicromap(mode {mode}) from {} to {} on the host",
+                                capture.object_label(*source),
+                                capture.object_label(*destination)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::CopyMicromapToMemory {
+                            source,
+                            mode,
+                            size,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "CopyMicromapToMemory(mode {mode}, {size} bytes) from {} on the host",
+                                capture.object_label(*source)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap {
+                            destination,
+                            mode,
+                            data,
+                        } => (
+                            EventKind::Copy,
+                            format!(
+                                "CopyMemoryToMicromap(mode {mode}, {} bytes) to {} on the host",
+                                data.len(),
+                                capture.object_label(*destination)
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
+                            structures,
+                            query_type,
+                            values,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "WriteAccelerationStructuresProperties({} structures, type {query_type}, {} values) on the host",
+                                structures.len(),
+                                values.len()
+                            ),
+                        ),
+                        lampas_model::vulkan::HostEventKind::WriteMicromapsProperties {
+                            micromaps,
+                            query_type,
+                            values,
+                        } => (
+                            EventKind::Query,
+                            format!(
+                                "WriteMicromapsProperties({} micromaps, type {query_type}, {} values) on the host",
+                                micromaps.len(),
+                                values.len()
+                            ),
+                        ),
                     };
-                    let index = self.push_leaf_with(kind, label, Vec::new());
+                    let edges = host_acceleration_edges(&event.kind);
+                    let index = self.push_leaf_with(kind, label, edges);
                     if let lampas_model::vulkan::HostEventKind::Event { event: target, set } =
                         &event.kind
                     {

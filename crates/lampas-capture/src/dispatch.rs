@@ -461,6 +461,12 @@ pub fn device_entry(name: *const c_char) -> vk::PFN_vkVoidFunction {
         b"vkCopyMemoryToAccelerationStructureKHR" => {
             entry(crate::object::copy_memory_to_acceleration_structure as *const ())
         }
+        b"vkWriteAccelerationStructuresPropertiesKHR" => {
+            entry(crate::object::write_acceleration_structures_properties as *const ())
+        }
+        b"vkWriteMicromapsPropertiesEXT" | b"vkWriteMicromapsPropertiesKHR" => {
+            entry(crate::object::write_micromaps_properties as *const ())
+        }
         b"vkCmdBuildAccelerationStructuresKHR" => {
             entry(crate::command::build_acceleration_structures as *const ())
         }

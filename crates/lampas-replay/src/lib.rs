@@ -14,6 +14,7 @@ pub mod format;
 pub mod history;
 pub mod hostdescriptor;
 pub mod hostimage;
+pub mod hostrt;
 pub mod indirect;
 pub mod instrument;
 pub mod mapping;

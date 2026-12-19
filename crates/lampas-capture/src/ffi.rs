@@ -2062,6 +2062,8 @@ pub struct DeviceNext {
     pub copy_acceleration_structure: Option<FnCopyAccelerationStructure>,
     pub copy_acceleration_structure_to_memory: Option<FnCopyAccelerationStructureToMemory>,
     pub copy_memory_to_acceleration_structure: Option<FnCopyMemoryToAccelerationStructure>,
+    pub write_acceleration_structures_properties:
+        Option<vk::PFN_vkWriteAccelerationStructuresPropertiesKHR>,
     pub create_micromap: Option<vk::PFN_vkCreateMicromapEXT>,
     pub destroy_micromap: Option<vk::PFN_vkDestroyMicromapEXT>,
     pub cmd_build_micromaps: Option<vk::PFN_vkCmdBuildMicromapsEXT>,
@@ -2073,6 +2075,7 @@ pub struct DeviceNext {
     pub copy_micromap_to_memory: Option<vk::PFN_vkCopyMicromapToMemoryEXT>,
     pub copy_memory_to_micromap: Option<vk::PFN_vkCopyMemoryToMicromapEXT>,
     pub build_micromaps: Option<vk::PFN_vkBuildMicromapsEXT>,
+    pub write_micromaps_properties: Option<vk::PFN_vkWriteMicromapsPropertiesEXT>,
     pub create_optical_flow_session: Option<vk::PFN_vkCreateOpticalFlowSessionNV>,
     pub destroy_optical_flow_session: Option<vk::PFN_vkDestroyOpticalFlowSessionNV>,
     pub bind_optical_flow_session_image: Option<vk::PFN_vkBindOpticalFlowSessionImageNV>,
@@ -2772,6 +2775,9 @@ impl DeviceNext {
                 copy_memory_to_acceleration_structure: load_optional!(
                     c"vkCopyMemoryToAccelerationStructureKHR"
                 ),
+                write_acceleration_structures_properties: load_optional!(
+                    c"vkWriteAccelerationStructuresPropertiesKHR"
+                ),
                 create_micromap: load_alias!(c"vkCreateMicromapEXT", c"vkCreateMicromapKHR"),
                 destroy_micromap: load_alias!(c"vkDestroyMicromapEXT", c"vkDestroyMicromapKHR"),
                 cmd_build_micromaps: load_alias!(
@@ -2801,6 +2807,10 @@ impl DeviceNext {
                     c"vkCopyMemoryToMicromapKHR"
                 ),
                 build_micromaps: load_alias!(c"vkBuildMicromapsEXT", c"vkBuildMicromapsKHR"),
+                write_micromaps_properties: load_alias!(
+                    c"vkWriteMicromapsPropertiesEXT",
+                    c"vkWriteMicromapsPropertiesKHR"
+                ),
                 create_optical_flow_session: load_optional!(c"vkCreateOpticalFlowSessionNV"),
                 destroy_optical_flow_session: load_optional!(c"vkDestroyOpticalFlowSessionNV"),
                 bind_optical_flow_session_image: load_optional!(c"vkBindOpticalFlowSessionImageNV"),

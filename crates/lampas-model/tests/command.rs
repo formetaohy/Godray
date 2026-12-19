@@ -2051,3 +2051,78 @@ fn khr_opacity_micromap_geometries_round_trip() {
     );
     assert_eq!(*triangle_stride, 8);
 }
+
+#[test]
+fn host_acceleration_events_round_trip() {
+    use lampas_model::vulkan::HostSerializedStructure;
+
+    let id = |raw| ObjectId::from_raw(raw);
+    let kinds = vec![
+        HostEventKind::BuildAccelerationStructures {
+            builds: vec![HostSerializedStructure {
+                destination: id(1),
+                data: vec![1, 2, 3],
+            }],
+        },
+        HostEventKind::CopyAccelerationStructure {
+            source: id(1),
+            destination: id(2),
+            mode: 3,
+        },
+        HostEventKind::CopyAccelerationStructureToMemory {
+            source: id(1),
+            mode: 4,
+            size: 512,
+        },
+        HostEventKind::CopyMemoryToAccelerationStructure {
+            destination: id(2),
+            mode: 5,
+            data: vec![9, 8, 7, 6],
+        },
+        HostEventKind::BuildMicromaps {
+            micromaps: vec![HostSerializedStructure {
+                destination: id(3),
+                data: vec![4, 5],
+            }],
+        },
+        HostEventKind::CopyMicromap {
+            source: id(3),
+            destination: id(4),
+            mode: 1,
+        },
+        HostEventKind::CopyMicromapToMemory {
+            source: id(3),
+            mode: 2,
+            size: 256,
+        },
+        HostEventKind::CopyMemoryToMicromap {
+            destination: id(4),
+            mode: 2,
+            data: vec![0, 1, 2],
+        },
+        HostEventKind::WriteAccelerationStructuresProperties {
+            structures: vec![id(1), id(2)],
+            query_type: 1_000_150_000,
+            values: vec![64, 128],
+        },
+        HostEventKind::WriteMicromapsProperties {
+            micromaps: vec![id(3)],
+            query_type: 1_000_360_000,
+            values: vec![32],
+        },
+    ];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let event = HostEvent {
+            sequence: index as u64,
+            frame_index: 2,
+            kind,
+        };
+        let mut writer = Writer::new();
+        event.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        let decoded = HostEvent::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded, event);
+    }
+}

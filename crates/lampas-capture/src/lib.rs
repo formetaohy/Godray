@@ -33,6 +33,7 @@ mod gpa;
 pub mod host;
 mod hostimage;
 mod hostpointer;
+mod hostrt;
 mod hostwrite;
 mod indirect;
 mod indirect_acceleration;

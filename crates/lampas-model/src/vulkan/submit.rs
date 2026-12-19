@@ -1,8 +1,9 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_option_u32, get_vec, put_option_u32, put_vec};
+use crate::codec::{get_bytes, get_option_u32, get_vec, put_bytes, put_option_u32, put_vec};
 use crate::error::Result;
+use crate::vulkan::HostSerializedStructure;
 use crate::vulkan::RenderPassTileShading;
 use crate::vulkan::gpa::{GpaClockModeInfo, GpaDeviceClockInfo, MAX_GPA_RESULT_BYTES};
 use crate::vulkan::object::CustomResolve;
@@ -633,6 +634,52 @@ pub enum HostEventKind {
         size: u64,
         data: Vec<u8>,
     },
+    BuildAccelerationStructures {
+        builds: Vec<HostSerializedStructure>,
+    },
+    CopyAccelerationStructure {
+        source: ObjectId,
+        destination: ObjectId,
+        mode: u32,
+    },
+    CopyAccelerationStructureToMemory {
+        source: ObjectId,
+        mode: u32,
+        size: u64,
+    },
+    CopyMemoryToAccelerationStructure {
+        destination: ObjectId,
+        mode: u32,
+        data: Vec<u8>,
+    },
+    BuildMicromaps {
+        micromaps: Vec<HostSerializedStructure>,
+    },
+    CopyMicromap {
+        source: ObjectId,
+        destination: ObjectId,
+        mode: u32,
+    },
+    CopyMicromapToMemory {
+        source: ObjectId,
+        mode: u32,
+        size: u64,
+    },
+    CopyMemoryToMicromap {
+        destination: ObjectId,
+        mode: u32,
+        data: Vec<u8>,
+    },
+    WriteAccelerationStructuresProperties {
+        structures: Vec<ObjectId>,
+        query_type: u32,
+        values: Vec<u64>,
+    },
+    WriteMicromapsProperties {
+        micromaps: Vec<ObjectId>,
+        query_type: u32,
+        values: Vec<u64>,
+    },
 }
 
 impl HostEventKind {
@@ -650,6 +697,16 @@ impl HostEventKind {
     const GPA_SESSION_RESET: u8 = 11;
     const GPA_SESSION_STATUS: u8 = 12;
     const GPA_SESSION_RESULTS: u8 = 13;
+    const BUILD_ACCELERATION_STRUCTURES: u8 = 14;
+    const COPY_ACCELERATION_STRUCTURE: u8 = 15;
+    const COPY_ACCELERATION_STRUCTURE_TO_MEMORY: u8 = 16;
+    const COPY_MEMORY_TO_ACCELERATION_STRUCTURE: u8 = 17;
+    const BUILD_MICROMAPS: u8 = 18;
+    const COPY_MICROMAP: u8 = 19;
+    const COPY_MICROMAP_TO_MEMORY: u8 = 20;
+    const COPY_MEMORY_TO_MICROMAP: u8 = 21;
+    const WRITE_ACCELERATION_STRUCTURES_PROPERTIES: u8 = 22;
+    const WRITE_MICROMAPS_PROPERTIES: u8 = 23;
 
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         match self {
@@ -750,6 +807,97 @@ impl HostEventKind {
                 writer.count(data.len())?;
                 writer.bytes(data);
             }
+            Self::BuildAccelerationStructures { builds }
+            | Self::BuildMicromaps { micromaps: builds } => {
+                writer.u8(
+                    if matches!(self, Self::BuildAccelerationStructures { .. }) {
+                        Self::BUILD_ACCELERATION_STRUCTURES
+                    } else {
+                        Self::BUILD_MICROMAPS
+                    },
+                );
+                put_vec(writer, builds, |writer, build| build.encode(writer))?;
+            }
+            Self::CopyAccelerationStructure {
+                source,
+                destination,
+                mode,
+            }
+            | Self::CopyMicromap {
+                source,
+                destination,
+                mode,
+            } => {
+                writer.u8(if matches!(self, Self::CopyAccelerationStructure { .. }) {
+                    Self::COPY_ACCELERATION_STRUCTURE
+                } else {
+                    Self::COPY_MICROMAP
+                });
+                writer.u32(source.raw());
+                writer.u32(destination.raw());
+                writer.u32(*mode);
+            }
+            Self::CopyAccelerationStructureToMemory { source, mode, size }
+            | Self::CopyMicromapToMemory { source, mode, size } => {
+                writer.u8(
+                    if matches!(self, Self::CopyAccelerationStructureToMemory { .. }) {
+                        Self::COPY_ACCELERATION_STRUCTURE_TO_MEMORY
+                    } else {
+                        Self::COPY_MICROMAP_TO_MEMORY
+                    },
+                );
+                writer.u32(source.raw());
+                writer.u32(*mode);
+                writer.u64(*size);
+            }
+            Self::CopyMemoryToAccelerationStructure {
+                destination,
+                mode,
+                data,
+            }
+            | Self::CopyMemoryToMicromap {
+                destination,
+                mode,
+                data,
+            } => {
+                writer.u8(
+                    if matches!(self, Self::CopyMemoryToAccelerationStructure { .. }) {
+                        Self::COPY_MEMORY_TO_ACCELERATION_STRUCTURE
+                    } else {
+                        Self::COPY_MEMORY_TO_MICROMAP
+                    },
+                );
+                writer.u32(destination.raw());
+                writer.u32(*mode);
+                put_bytes(writer, data)?;
+            }
+            Self::WriteAccelerationStructuresProperties {
+                structures,
+                query_type,
+                values,
+            }
+            | Self::WriteMicromapsProperties {
+                micromaps: structures,
+                query_type,
+                values,
+            } => {
+                writer.u8(
+                    if matches!(self, Self::WriteAccelerationStructuresProperties { .. }) {
+                        Self::WRITE_ACCELERATION_STRUCTURES_PROPERTIES
+                    } else {
+                        Self::WRITE_MICROMAPS_PROPERTIES
+                    },
+                );
+                put_vec(writer, structures, |writer, structure| {
+                    writer.u32(structure.raw());
+                    Ok(())
+                })?;
+                writer.u32(*query_type);
+                put_vec(writer, values, |writer, value| {
+                    writer.u64(*value);
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -826,6 +974,58 @@ impl HostEventKind {
                     data: reader.slice(length)?.to_vec(),
                 }
             }
+            Self::BUILD_ACCELERATION_STRUCTURES => Self::BuildAccelerationStructures {
+                builds: get_vec(reader, HostSerializedStructure::decode)?,
+            },
+            Self::COPY_ACCELERATION_STRUCTURE => Self::CopyAccelerationStructure {
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+                mode: reader.u32()?,
+            },
+            Self::COPY_ACCELERATION_STRUCTURE_TO_MEMORY => {
+                Self::CopyAccelerationStructureToMemory {
+                    source: ObjectId::from_raw(reader.u32()?),
+                    mode: reader.u32()?,
+                    size: reader.u64()?,
+                }
+            }
+            Self::COPY_MEMORY_TO_ACCELERATION_STRUCTURE => {
+                Self::CopyMemoryToAccelerationStructure {
+                    destination: ObjectId::from_raw(reader.u32()?),
+                    mode: reader.u32()?,
+                    data: get_bytes(reader)?,
+                }
+            }
+            Self::BUILD_MICROMAPS => Self::BuildMicromaps {
+                micromaps: get_vec(reader, HostSerializedStructure::decode)?,
+            },
+            Self::COPY_MICROMAP => Self::CopyMicromap {
+                source: ObjectId::from_raw(reader.u32()?),
+                destination: ObjectId::from_raw(reader.u32()?),
+                mode: reader.u32()?,
+            },
+            Self::COPY_MICROMAP_TO_MEMORY => Self::CopyMicromapToMemory {
+                source: ObjectId::from_raw(reader.u32()?),
+                mode: reader.u32()?,
+                size: reader.u64()?,
+            },
+            Self::COPY_MEMORY_TO_MICROMAP => Self::CopyMemoryToMicromap {
+                destination: ObjectId::from_raw(reader.u32()?),
+                mode: reader.u32()?,
+                data: get_bytes(reader)?,
+            },
+            Self::WRITE_ACCELERATION_STRUCTURES_PROPERTIES => {
+                Self::WriteAccelerationStructuresProperties {
+                    structures: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+                    query_type: reader.u32()?,
+                    values: get_vec(reader, |reader| Ok(reader.u64()?))?,
+                }
+            }
+            Self::WRITE_MICROMAPS_PROPERTIES => Self::WriteMicromapsProperties {
+                micromaps: get_vec(reader, |reader| Ok(ObjectId::from_raw(reader.u32()?)))?,
+                query_type: reader.u32()?,
+                values: get_vec(reader, |reader| Ok(reader.u64()?))?,
+            },
             kind => {
                 return Err(crate::error::Error::UnknownTag {
                     kind: "host event",

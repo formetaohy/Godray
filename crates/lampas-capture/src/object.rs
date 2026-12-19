@@ -5080,12 +5080,9 @@ pub unsafe extern "system" fn build_micromaps(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { build(device, deferred_operation, info_count, infos) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkBuildMicromapsEXT built micromaps outside a command buffer from host addresses, which lampas cannot relocate during replay"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::build_micromaps(device, &next, deferred_operation, result, info_count, infos)
+    };
     result
 }
 
@@ -5101,29 +5098,7 @@ pub unsafe extern "system" fn copy_micromap(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
-    if !state::tables().capturing() {
-        return result;
-    }
-    if !deferred_operation.is_null() {
-        state::blocker_now(
-            "vkCopyMicromapEXT used a deferred operation, which lampas cannot replay".to_owned(),
-        );
-        return result;
-    }
-    let Some(info) = (unsafe { info.as_ref() }) else {
-        return result;
-    };
-    if info.mode == vk::CopyMicromapModeEXT::CLONE || info.mode == vk::CopyMicromapModeEXT::COMPACT
-    {
-        let source = state::object_id_of(ObjectKind::Micromap, handle_of(info.src));
-        let destination = state::object_id_of(ObjectKind::Micromap, handle_of(info.dst));
-        state::note_micromap_clone(source, destination);
-        return result;
-    }
-    state::blocker_now(
-        "vkCopyMicromapEXT serialized or deserialized a micromap outside a command buffer, which lampas cannot replay"
-            .to_owned(),
-    );
+    unsafe { crate::hostrt::copy_micromap(device, &next, deferred_operation, result, info) };
     result
 }
 
@@ -5141,12 +5116,9 @@ pub unsafe extern "system" fn copy_micromap_to_memory(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkCopyMicromapToMemoryEXT serialized a micromap outside a command buffer, which lampas cannot replay"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::copy_micromap_to_memory(device, &next, deferred_operation, result, info)
+    };
     result
 }
 
@@ -5164,12 +5136,9 @@ pub unsafe extern "system" fn copy_memory_to_micromap(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkCopyMemoryToMicromapEXT deserialized a micromap outside a command buffer, which lampas cannot replay"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::copy_memory_to_micromap(device, &next, deferred_operation, result, info)
+    };
     result
 }
 
@@ -5588,12 +5557,16 @@ pub unsafe extern "system" fn build_acceleration_structures(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { build(device, deferred_operation, build_count, build_infos, ranges) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkBuildAccelerationStructuresKHR built acceleration structures outside a command buffer, which lampas cannot replay"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::build_acceleration_structures(
+            device,
+            &next,
+            deferred_operation,
+            result,
+            build_count,
+            build_infos,
+        )
+    };
     result
 }
 
@@ -5612,12 +5585,9 @@ pub unsafe extern "system" fn copy_acceleration_structure(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkCopyAccelerationStructureKHR copied acceleration structures outside a command buffer, which lampas cannot replay"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::copy_acceleration_structure(device, &next, deferred_operation, result, info)
+    };
     result
 }
 
@@ -5636,12 +5606,15 @@ pub unsafe extern "system" fn copy_acceleration_structure_to_memory(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkCopyAccelerationStructureToMemoryKHR serialized an acceleration structure, which lampas cannot rebuild"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::copy_acceleration_structure_to_memory(
+            device,
+            &next,
+            deferred_operation,
+            result,
+            info,
+        )
+    };
     result
 }
 
@@ -5660,12 +5633,77 @@ pub unsafe extern "system" fn copy_memory_to_acceleration_structure(
         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
     };
     let result = unsafe { copy(device, deferred_operation, info) };
-    if state::tables().capturing() {
-        state::blocker_now(
-            "vkCopyMemoryToAccelerationStructureKHR deserialized an acceleration structure, which lampas cannot rebuild"
-                .to_owned(),
-        );
-    }
+    unsafe {
+        crate::hostrt::copy_memory_to_acceleration_structure(
+            device,
+            &next,
+            deferred_operation,
+            result,
+            info,
+        )
+    };
+    result
+}
+
+pub unsafe extern "system" fn write_acceleration_structures_properties(
+    device: vk::Device,
+    count: u32,
+    structures: *const vk::AccelerationStructureKHR,
+    query_type: vk::QueryType,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+    stride: usize,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(write) = state::next_function(
+        next.write_acceleration_structures_properties,
+        "vkWriteAccelerationStructuresPropertiesKHR",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe {
+        write(
+            device, count, structures, query_type, data_size, data, stride,
+        )
+    };
+    unsafe {
+        crate::hostrt::write_acceleration_structures_properties(
+            result, count, structures, query_type, data_size, data, stride,
+        )
+    };
+    result
+}
+
+pub unsafe extern "system" fn write_micromaps_properties(
+    device: vk::Device,
+    count: u32,
+    micromaps: *const vk::MicromapEXT,
+    query_type: vk::QueryType,
+    data_size: usize,
+    data: *mut std::ffi::c_void,
+    stride: usize,
+) -> vk::Result {
+    let Some(next) = state::device_next(device) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(write) = state::next_function(
+        next.write_micromaps_properties,
+        "vkWriteMicromapsPropertiesEXT",
+    ) else {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    };
+    let result = unsafe {
+        write(
+            device, count, micromaps, query_type, data_size, data, stride,
+        )
+    };
+    unsafe {
+        crate::hostrt::write_micromaps_properties(
+            result, count, micromaps, query_type, data_size, data, stride,
+        )
+    };
     result
 }
 

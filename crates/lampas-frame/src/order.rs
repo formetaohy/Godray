@@ -2899,7 +2899,23 @@ impl SubmissionOrder {
                     | lampas_model::vulkan::HostEventKind::GpaDeviceClockInfo { .. }
                     | lampas_model::vulkan::HostEventKind::GpaSessionReset { .. }
                     | lampas_model::vulkan::HostEventKind::GpaSessionStatus { .. }
-                    | lampas_model::vulkan::HostEventKind::GpaSessionResults { .. } => {}
+                    | lampas_model::vulkan::HostEventKind::GpaSessionResults { .. }
+                    | lampas_model::vulkan::HostEventKind::BuildAccelerationStructures { .. }
+                    | lampas_model::vulkan::HostEventKind::CopyAccelerationStructure { .. }
+                    | lampas_model::vulkan::HostEventKind::CopyAccelerationStructureToMemory {
+                        ..
+                    }
+                    | lampas_model::vulkan::HostEventKind::CopyMemoryToAccelerationStructure {
+                        ..
+                    }
+                    | lampas_model::vulkan::HostEventKind::BuildMicromaps { .. }
+                    | lampas_model::vulkan::HostEventKind::CopyMicromap { .. }
+                    | lampas_model::vulkan::HostEventKind::CopyMicromapToMemory { .. }
+                    | lampas_model::vulkan::HostEventKind::CopyMemoryToMicromap { .. }
+                    | lampas_model::vulkan::HostEventKind::WriteAccelerationStructuresProperties {
+                        ..
+                    }
+                    | lampas_model::vulkan::HostEventKind::WriteMicromapsProperties { .. } => {}
                 }
             }
         }

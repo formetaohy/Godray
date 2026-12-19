@@ -80,9 +80,7 @@ impl AddressSpace {
     fn of(capture: &Capture, scene: &Scene) -> Self {
         let mut space = Self::default();
         for entry in capture.objects.iter() {
-            if matches!(&entry.object, Object::Buffer(_))
-                && let Some(device) = entry.device
-            {
+            if let Some(device) = entry.device {
                 space.devices.insert(entry.id, device as usize);
             }
         }
@@ -536,6 +534,38 @@ impl Patcher {
         data: &mut [u8],
     ) -> Result<(), Error> {
         self.patch(buffer, offset, data)
+    }
+
+    pub fn patch_serialized(
+        &self,
+        object: ObjectId,
+        kind: u32,
+        data: &mut [u8],
+    ) -> Result<(), Error> {
+        let positions = serialized_positions(data, 0, kind)?;
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let handle_size = self.handle_size_for(object);
+        let empty = BTreeMap::new();
+        let tokens = self
+            .addresses
+            .device_of(object)
+            .and_then(|device| self.handle_tables.get(&device))
+            .map_or(&empty, |table| &table.tokens);
+        for position in positions {
+            apply(
+                position,
+                handle_size,
+                tokens,
+                &self.references,
+                &self.addresses,
+                0,
+                data,
+                object,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn patched_content(&mut self, buffer: ObjectId, data: &[u8]) -> Result<Vec<u8>, Error> {
