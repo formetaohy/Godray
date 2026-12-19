@@ -197,11 +197,32 @@ pub fn constants_text(
     Ok(crate::constants::constants_text(&constants))
 }
 
+pub fn constants_text_with_dynamic(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
+) -> Result<String, Error> {
+    let constants = constants_report_with_dynamic(capture, frame, event, stage_filter, dynamic)?;
+    Ok(crate::constants::constants_text(&constants))
+}
+
 pub fn constants_report(
     capture: &Capture,
     frame: u32,
     event: u32,
     stage_filter: Option<ShaderStage>,
+) -> Result<Constants, Error> {
+    constants_report_with_dynamic(capture, frame, event, stage_filter, None)
+}
+
+pub fn constants_report_with_dynamic(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage_filter: Option<ShaderStage>,
+    dynamic: Option<&lampas_shader::access_trace::DynamicAccess>,
 ) -> Result<Constants, Error> {
     let entry = capture.frames.get(&frame).ok_or(Error::Metal(
         lampas_metal::file::Error::MissingFrame { frame },
@@ -515,10 +536,51 @@ pub fn constants_report(
         &stage_access,
         lampas_shader::access::BindingClass::Buffer,
     );
+    let mut elements = Vec::new();
+    if let Some(dynamic) = dynamic {
+        let validated = super::access::validated_stages(dynamic);
+        for binding in &mut bindings {
+            if !matches!(binding.kind, ConstantKind::ConstantBuffer) {
+                continue;
+            }
+            let Some(slot) = binding.binding else {
+                continue;
+            };
+            let Some(shader_stage) = super::access::stage_by_name(&binding.stage) else {
+                continue;
+            };
+            let Some(stage_access) = validated.iter().find(|entry| entry.stage == shader_stage)
+            else {
+                continue;
+            };
+            let role = stage_access.bindings.iter().find(|entry| {
+                entry.binding.class == lampas_shader::access::BindingClass::Buffer
+                    && entry.binding.binding.checked_add(entry.element) == Some(slot)
+            });
+            binding.access = Some(
+                role.map(|entry| crate::BindingAccess::from_shader(entry.access))
+                    .unwrap_or(crate::BindingAccess::Unused),
+            );
+        }
+        for stage_access in validated {
+            for entry in &stage_access.bindings {
+                if entry.binding.class != lampas_shader::access::BindingClass::Buffer {
+                    continue;
+                }
+                elements.push(crate::constants::ConstantElementAccess {
+                    stage: stage_access.stage.name().to_owned(),
+                    set: entry.binding.space,
+                    binding: entry.binding.binding,
+                    element: entry.element,
+                    access: crate::BindingAccess::from_shader(entry.access),
+                });
+            }
+        }
+    }
     Ok(Constants {
         frame,
         event,
         bindings,
-        elements: Vec::new(),
+        elements,
     })
 }

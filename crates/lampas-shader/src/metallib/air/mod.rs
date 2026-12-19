@@ -1,4 +1,5 @@
 mod access;
+pub mod access_trace;
 #[doc(hidden)]
 pub mod bitwrite;
 mod build;

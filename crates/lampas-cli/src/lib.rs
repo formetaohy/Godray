@@ -70,8 +70,6 @@ pub enum Error {
         command: &'static str,
         api: &'static str,
     },
-    #[error("dynamic shader access tracing is not supported for {api} captures")]
-    DynamicAccessUnsupported { api: &'static str },
     #[error("no program to launch; use -- <program> [args...]")]
     MissingProgram,
     #[error("{0}")]

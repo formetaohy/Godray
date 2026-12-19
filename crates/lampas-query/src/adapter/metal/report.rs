@@ -61,14 +61,14 @@ fn pixel_info(texture: &md::TextureDesc) -> (Option<PixelInfo>, Option<String>) 
     (info, unreadable)
 }
 
-struct MetalFrameState {
+pub(crate) struct MetalFrameState {
     argument_states: BTreeMap<ObjectId, md::ArgumentTableState>,
     render_arguments: [Option<ObjectId>; 5],
     compute_argument: Option<ObjectId>,
     machine_learning_argument: Option<ObjectId>,
     pipeline: MetalFramePipelines,
-    buffers: [BTreeMap<u32, ObjectId>; 6],
-    textures: [BTreeMap<u32, Option<ObjectId>>; 6],
+    pub(crate) buffers: [BTreeMap<u32, ObjectId>; 6],
+    pub(crate) textures: [BTreeMap<u32, Option<ObjectId>>; 6],
 }
 
 #[derive(Default)]
@@ -420,19 +420,43 @@ fn push_stage_access(
     }
 }
 
+fn stage_shader_stage(stage: usize) -> lampas_shader::reflect::ShaderStage {
+    use lampas_shader::reflect::ShaderStage;
+    match stage {
+        0 => ShaderStage::Vertex,
+        1 => ShaderStage::Fragment,
+        2 => ShaderStage::Tile,
+        3 => ShaderStage::Object,
+        4 => ShaderStage::Mesh,
+        _ => ShaderStage::Compute,
+    }
+}
+
 fn push_shader_access(
     capture: &Capture,
     state: &MetalFrameState,
     command: &md::Command,
     cache: &mut BTreeMap<ObjectId, Option<lampas_shader::access::AccessSet>>,
+    skip: &[lampas_shader::reflect::ShaderStage],
     out: &mut Vec<ResourceAccess>,
 ) {
     for (stage, function) in active_shader_stages(capture, state, command) {
+        if skip.contains(&stage_shader_stage(stage)) {
+            continue;
+        }
         push_stage_access(capture, state, stage, function, cache, out);
     }
 }
 
 pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
+    query_frame_with_access(capture, frame, &BTreeMap::new())
+}
+
+pub fn query_frame_with_access(
+    capture: &Capture,
+    frame: u32,
+    traces: &BTreeMap<u32, lampas_shader::access_trace::DynamicAccess>,
+) -> QueryFrame {
     let mut result = QueryFrame {
         frame,
         events: Vec::new(),
@@ -487,6 +511,14 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
     let mut access_cache = BTreeMap::new();
     for (index, command) in entry.commands.iter().enumerate() {
         state.apply(command);
+        let event_id = index as u32 + 1;
+        let mapped = traces
+            .get(&event_id)
+            .map(|dynamic| super::access::map_event_access(capture, &state, dynamic));
+        let skip = mapped
+            .as_ref()
+            .map(|mapped| mapped.stages.as_slice())
+            .unwrap_or(&[]);
         let mut accesses = command_accesses(capture, frame, command);
         if command_consumes_arguments(command) {
             for resource in argument_table_indirect_command_buffers(
@@ -558,8 +590,22 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
                 }
             }
         }
+        let mut dynamic = Vec::new();
         if !matches!(command, md::Command::DispatchNetwork { .. }) {
-            push_shader_access(capture, &state, command, &mut access_cache, &mut accesses);
+            push_shader_access(
+                capture,
+                &state,
+                command,
+                &mut access_cache,
+                skip,
+                &mut accesses,
+            );
+        }
+        if let Some(mapped) = mapped {
+            for detail in mapped.resources.into_values() {
+                push_access(&mut accesses, detail.resource, detail.access);
+                dynamic.push(detail);
+            }
         }
         let pipeline = match command {
             md::Command::DrawPrimitives(_)
@@ -586,12 +632,13 @@ pub fn query_frame(capture: &Capture, frame: u32) -> QueryFrame {
                 .or(state.pipeline.machine_learning),
         };
         let mut event = Event::new(
-            index as u32 + 1,
+            event_id,
             event_kind(command),
             crate::adapter::metal::command_description(command),
         )
         .with_accesses(accesses)
         .with_pipeline(pipeline);
+        event.dynamic = dynamic;
         if let Some(draw) = direct_draw_parameters(command) {
             event.draw = Some(draw);
         }
@@ -699,7 +746,7 @@ fn event_kind(command: &md::Command) -> EventKind {
     }
 }
 
-fn view_resource(capture: &Capture, id: ObjectId) -> ObjectId {
+pub(crate) fn view_resource(capture: &Capture, id: ObjectId) -> ObjectId {
     capture
         .texture_views
         .get(&id)
@@ -1849,6 +1896,7 @@ pub fn history_text(
         events_limit,
         validate,
         false,
+        false,
     )
 }
 
@@ -1875,6 +1923,65 @@ pub fn history_json(
         layer,
         events_limit,
         validate,
+        false,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn history_text_dynamic(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn history_json_dynamic(
+    capture: &Capture,
+    frame: u32,
+    x: u32,
+    y: u32,
+    id: Option<u32>,
+    aspect: ImageAspect,
+    mip: u32,
+    layer: u32,
+    events_limit: usize,
+    validate: bool,
+) -> Result<String, Error> {
+    history_output(
+        capture,
+        frame,
+        x,
+        y,
+        id,
+        aspect,
+        mip,
+        layer,
+        events_limit,
+        validate,
+        true,
         true,
     )
 }
@@ -1891,6 +1998,7 @@ fn history_output(
     layer: u32,
     events_limit: usize,
     validate: bool,
+    dynamic: bool,
     json: bool,
 ) -> Result<String, Error> {
     let resource = match id {
@@ -1905,7 +2013,12 @@ fn history_output(
             resource: resource.raw(),
         });
     }
-    let query = query_frame(capture, frame);
+    let query = if dynamic {
+        let traces = super::access::probe_frame(capture, frame)?;
+        query_frame_with_access(capture, frame, &traces)
+    } else {
+        query_frame(capture, frame)
+    };
     let request = HistoryRequest {
         image: resource,
         x,
@@ -1974,6 +2087,26 @@ fn history_output(
         history
             .notes
             .push(format!("replay probe unavailable: {error}"));
+    }
+    if dynamic {
+        for writer in &mut history.writers {
+            if let Some(detail) = query
+                .event(writer.event)
+                .and_then(|event| event.dynamic_access(resource))
+            {
+                writer.elements = detail.elements.clone();
+                writer.ranges = detail.ranges.clone();
+            }
+        }
+        for entry in &mut history.entries {
+            if let Some(detail) = query
+                .event(entry.writer.event)
+                .and_then(|event| event.dynamic_access(resource))
+            {
+                entry.writer.elements = detail.elements.clone();
+                entry.writer.ranges = detail.ranges.clone();
+            }
+        }
     }
     let mut out = if json {
         crate::serde_support::pretty_json(&history)?

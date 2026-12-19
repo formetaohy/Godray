@@ -8,6 +8,9 @@ use std::time::Instant;
 use lampas_core::ObjectId;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
+use lampas_shader::access_trace::{
+    HEADER_BYTES as ACCESS_HEADER_BYTES, RECORD_BYTES as ACCESS_RECORD_BYTES,
+};
 use lampas_shader::message::{
     HEADER_BYTES as MESSAGE_HEADER_BYTES, RECORD_BYTES as MESSAGE_RECORD_BYTES,
 };
@@ -5112,6 +5115,37 @@ impl Replay {
                 event: plan.event,
                 indirect: plan.indirect,
                 label: "shader instrumentation",
+                enable_logging: false,
+            },
+        )
+    }
+
+    fn prepare_access_trace(
+        &self,
+        capture: &file::Capture,
+        plan: &crate::access_trace::AccessPlan,
+    ) -> Result<(), file::Error> {
+        let length = usize::try_from(plan.capacity)
+            .ok()
+            .and_then(|capacity| capacity.checked_add(1))
+            .and_then(|slots| slots.checked_mul(ACCESS_RECORD_BYTES as usize))
+            .and_then(|bytes| bytes.checked_add(ACCESS_HEADER_BYTES as usize))
+            .ok_or_else(|| {
+                metal("Metal shader access trace buffer size overflows address space")
+            })?;
+        self.prepare_probe(
+            capture,
+            ProbeSpec {
+                shader_code: &plan.instrumented,
+                shader: plan.shader,
+                pipeline: plan.pipeline,
+                stage: plan.stage,
+                buffer_index: plan.buffer_index,
+                buffer_length: length,
+                buffer_fill: 0,
+                event: plan.event,
+                indirect: plan.indirect,
+                label: "shader access trace",
                 enable_logging: false,
             },
         )
@@ -11628,6 +11662,36 @@ pub fn shader_messages(
     if pointer.is_null() {
         return Err(metal(
             "Metal shader messages output buffer has no CPU contents",
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();
+    Ok(bytes)
+}
+
+pub fn shader_access_trace(
+    capture: &file::Capture,
+    frame: u32,
+    plan: &crate::access_trace::AccessPlan,
+) -> Result<Vec<u8>, file::Error> {
+    capture.check_replayable(frame)?;
+    let frame_data = capture
+        .frames
+        .get(&frame)
+        .ok_or(file::Error::MissingFrame { frame })?;
+    let replay = Replay::create(capture, frame)?;
+    replay.prepare_access_trace(capture, plan)?;
+    replay.upload(capture, frame)?;
+    replay.apply_indirect_commands(capture, frame)?;
+    replay.execute(capture, frame, &frame_data.commands, Some(plan.event))?;
+    let probe = replay.probe.borrow();
+    let state = probe
+        .as_ref()
+        .ok_or_else(|| metal("Metal shader access trace buffer was not prepared"))?;
+    let _keepalive = (&state.library, &state.function);
+    let pointer = state.buffer.contents().as_ptr() as *const u8;
+    if pointer.is_null() {
+        return Err(metal(
+            "Metal shader access trace output buffer has no CPU contents",
         ));
     }
     let bytes = unsafe { std::slice::from_raw_parts(pointer, state.buffer_length) }.to_vec();

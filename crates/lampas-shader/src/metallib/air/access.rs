@@ -46,8 +46,8 @@ pub(crate) fn access(module: &Module, function: &str) -> Option<AccessSet> {
             continue;
         };
         match argument.kind.as_str() {
-            "air.buffer" | "air.indirect_buffer" => {
-                if argument.address_space == Some(2) {
+            "air.buffer" | "air.constant" | "air.indirect_buffer" | "air.indirect_constant" => {
+                if argument.address_space == Some(3) {
                     continue;
                 }
                 let binding = Binding::new(BindingClass::Buffer, 0, location);
@@ -60,10 +60,14 @@ pub(crate) fn access(module: &Module, function: &str) -> Option<AccessSet> {
             "air.texture" | "air.texture_buffer" => {
                 let binding = Binding::new(BindingClass::Texture, 0, location);
                 match argument.access {
-                    Access::Write | Access::ReadWrite => {
+                    Access::Write => {
                         writes.insert(binding);
                     }
-                    _ => {
+                    Access::ReadWrite => {
+                        reads.insert(binding);
+                        writes.insert(binding);
+                    }
+                    Access::Read | Access::Sample | Access::None => {
                         reads.insert(binding);
                     }
                 }

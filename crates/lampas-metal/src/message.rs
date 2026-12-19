@@ -1,5 +1,4 @@
-﻿use lampas_core::ObjectId;
-use lampas_model::metal as md;
+use lampas_core::ObjectId;
 use lampas_shader::message::{MAX_CAPACITY, Message, MessageSite, decode_records};
 use lampas_shader::metallib::air;
 use lampas_shader::metallib::container::{Library, replace_bitcode};
@@ -8,7 +7,7 @@ use lampas_shader::trace::TraceStage;
 
 use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
-use crate::probe::{IndirectTracePlan, reserved_buffers, resolve_target};
+use crate::probe::{IndirectTracePlan, event_stages, reserved_buffers, resolve_target};
 
 pub struct Report {
     pub event: u32,
@@ -33,214 +32,6 @@ pub struct StagePlan {
 
 fn metal(message: impl Into<String>) -> Error {
     Error::Metal(message.into())
-}
-
-fn is_render_draw(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::DrawPrimitives(_)
-            | md::Command::DrawIndexedPrimitives(_)
-            | md::Command::DrawPrimitivesIndirect { .. }
-            | md::Command::DrawIndexedPrimitivesIndirect { .. }
-    )
-}
-
-fn is_mesh_draw(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::DrawMeshThreadgroups { .. }
-            | md::Command::DrawMeshThreads { .. }
-            | md::Command::DrawMeshThreadgroupsIndirect { .. }
-    )
-}
-
-fn is_compute_dispatch(command: &md::Command) -> bool {
-    matches!(
-        command,
-        md::Command::DispatchThreadgroups { .. }
-            | md::Command::DispatchThreads { .. }
-            | md::Command::DispatchThreadgroupsIndirect { .. }
-            | md::Command::DispatchThreadsIndirect { .. }
-    )
-}
-
-fn pipeline_stages(capture: &Capture, pipeline: ObjectId) -> Result<Vec<TraceStage>, Error> {
-    let description = capture
-        .render_pipelines
-        .get(&pipeline)
-        .ok_or(Error::MissingObject {
-            kind: "render pipeline",
-            id: pipeline.raw(),
-        })?;
-    match description {
-        md::RenderPipelineDesc::Vertex(desc) => {
-            let mut stages = vec![TraceStage::Vertex];
-            if desc.fragment_function.is_some() {
-                stages.push(TraceStage::Fragment);
-            }
-            Ok(stages)
-        }
-        md::RenderPipelineDesc::Mesh(desc) => {
-            let mut stages = Vec::new();
-            if desc.object_function.is_some() {
-                stages.push(TraceStage::Object);
-            }
-            stages.push(TraceStage::Mesh);
-            if desc.fragment_function.is_some() {
-                stages.push(TraceStage::Fragment);
-            }
-            Ok(stages)
-        }
-        md::RenderPipelineDesc::Tile(_) => Ok(vec![TraceStage::Tile]),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EncoderKind {
-    None,
-    Render,
-    Compute,
-    Other,
-}
-
-fn event_stages(
-    capture: &Capture,
-    frame: u32,
-    event: u32,
-    requested: Option<TraceStage>,
-) -> Result<(ObjectId, Vec<TraceStage>), Error> {
-    let frame_entry = capture.check_replayable(frame)?;
-    let commands = &frame_entry.commands;
-    if event == 0 || event as usize > commands.len() {
-        return Err(Error::InvalidOverride(format!(
-            "event {event} does not exist in frame {frame} with {} event(s)",
-            commands.len()
-        )));
-    }
-    if let Some(stage) = requested {
-        if !matches!(
-            stage,
-            TraceStage::Vertex
-                | TraceStage::Fragment
-                | TraceStage::Compute
-                | TraceStage::Object
-                | TraceStage::Mesh
-                | TraceStage::Tile
-        ) {
-            return Err(metal(format!(
-                "Metal shader messages do not support {} shaders",
-                stage.name()
-            )));
-        }
-        let (pipeline, _, _) = resolve_target(capture, frame, event, stage)?;
-        return Ok((pipeline, vec![stage]));
-    }
-    let target = &commands[event as usize - 1];
-    if matches!(target, md::Command::ExecuteIndirect { .. }) {
-        let md::Command::ExecuteIndirect { buffer, .. } = target else {
-            unreachable!("indirect check matched");
-        };
-        let resource = capture
-            .resource(*buffer)
-            .map_err(|error| metal(error.to_string()))?;
-        let md::ResourceKind::IndirectCommandBuffer(desc) = resource.resource.kind else {
-            return Err(metal(format!(
-                "Metal shader messages event {event} resource {} is not an indirect command buffer",
-                buffer.raw()
-            )));
-        };
-        if desc.compute() {
-            let (pipeline, _, _) = resolve_target(capture, frame, event, TraceStage::Compute)?;
-            return Ok((pipeline, vec![TraceStage::Compute]));
-        }
-        let mut first_error = None;
-        for candidate in [TraceStage::Vertex, TraceStage::Object, TraceStage::Mesh] {
-            match resolve_target(capture, frame, event, candidate) {
-                Ok((pipeline, _, _)) => {
-                    let stages = pipeline_stages(capture, pipeline)?;
-                    return Ok((pipeline, stages));
-                }
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
-        return Err(first_error.expect("at least one indirect candidate stage was tried"));
-    }
-    let compute_dispatch = is_compute_dispatch(target);
-    let tile_dispatch = matches!(target, md::Command::DispatchThreadsPerTile { .. });
-    let render_draw = is_render_draw(target);
-    let mesh_draw = is_mesh_draw(target);
-    if !(compute_dispatch || tile_dispatch || render_draw || mesh_draw) {
-        return Err(metal(format!(
-            "Metal shader messages require a draw, dispatch or tile event, but event {event} is not"
-        )));
-    }
-    let mut kind = EncoderKind::None;
-    let mut render_pipeline = None;
-    let mut compute_pipeline = None;
-    for command in &commands[..event as usize - 1] {
-        match command {
-            md::Command::BeginRenderPass(_) => {
-                kind = EncoderKind::Render;
-                render_pipeline = None;
-            }
-            md::Command::BeginCompute => {
-                kind = EncoderKind::Compute;
-                compute_pipeline = None;
-            }
-            md::Command::BeginBlit
-            | md::Command::BeginAccelerationStructure
-            | md::Command::BeginMachineLearning => {
-                kind = EncoderKind::Other;
-            }
-            md::Command::EndEncoding => kind = EncoderKind::None,
-            md::Command::SetRenderPipelineState(pipeline) if kind == EncoderKind::Render => {
-                render_pipeline = *pipeline;
-            }
-            md::Command::SetComputePipelineState(pipeline) if kind == EncoderKind::Compute => {
-                compute_pipeline = *pipeline;
-            }
-            _ => {}
-        }
-    }
-    if compute_dispatch {
-        if kind != EncoderKind::Compute {
-            return Err(metal(format!(
-                "event {event} is not inside a compute command encoder"
-            )));
-        }
-        let pipeline = compute_pipeline
-            .ok_or_else(|| metal(format!("event {event} has no compute pipeline bound")))?;
-        return Ok((pipeline, vec![TraceStage::Compute]));
-    }
-    if kind != EncoderKind::Render {
-        return Err(metal(format!(
-            "event {event} is not inside a render command encoder"
-        )));
-    }
-    let pipeline = render_pipeline
-        .ok_or_else(|| metal(format!("event {event} has no render pipeline bound")))?;
-    if tile_dispatch {
-        let description = capture
-            .render_pipelines
-            .get(&pipeline)
-            .ok_or(Error::MissingObject {
-                kind: "render pipeline",
-                id: pipeline.raw(),
-            })?;
-        if !matches!(description, md::RenderPipelineDesc::Tile(_)) {
-            return Err(metal(format!(
-                "render pipeline {} is not a tile pipeline",
-                pipeline.raw()
-            )));
-        }
-        return Ok((pipeline, vec![TraceStage::Tile]));
-    }
-    let stages = pipeline_stages(capture, pipeline)?;
-    Ok((pipeline, stages))
 }
 
 fn instrument_bitcode(
@@ -373,7 +164,7 @@ pub fn collect(
             "shader message capacity {capacity} is outside 1..={MAX_CAPACITY}"
         )));
     }
-    let (pipeline, stages) = event_stages(capture, frame, event, stage)?;
+    let (pipeline, stages) = event_stages(capture, frame, event, stage, "Metal shader messages")?;
     if validate {
         let report = crate::validation::validate_frame(capture, frame, None);
         if report.errors > 0 {

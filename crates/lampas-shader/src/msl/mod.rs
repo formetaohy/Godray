@@ -1,4 +1,5 @@
 mod access;
+pub mod access_trace;
 pub mod counts;
 pub mod meshshading;
 pub mod message;

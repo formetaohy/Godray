@@ -623,6 +623,7 @@ enum DynamicApi {
     Vulkan,
     Direct3D12,
     Direct3D11,
+    Metal,
 }
 
 fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
@@ -630,7 +631,7 @@ fn dynamic_api(capture: &Path) -> Result<DynamicApi, Error> {
         GraphicsApi::Vulkan => Ok(DynamicApi::Vulkan),
         GraphicsApi::Direct3D12 => Ok(DynamicApi::Direct3D12),
         GraphicsApi::Direct3D11 => Ok(DynamicApi::Direct3D11),
-        api => Err(Error::DynamicAccessUnsupported { api: api.name() }),
+        GraphicsApi::Metal => Ok(DynamicApi::Metal),
     }
 }
 
@@ -670,6 +671,24 @@ fn direct3d11_usage(
     })
 }
 
+fn metal_usage(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: u32,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::Usage, Error> {
+    let data = session.metal(capture)?;
+    let index = data.select_frame(frame)?;
+    let traces = lampas_query::adapter::metal::probe_frame(&data, index)?;
+    let query = lampas_query::adapter::metal::query_frame_with_access(&data, index, &traces);
+    lampas_query::usage(&query, lampas_core::ObjectId::from_raw(resource)).map_err(|_| {
+        Error::MissingResource {
+            path: capture.to_path_buf(),
+            resource,
+        }
+    })
+}
+
 fn dynamic_usage_text(
     capture: &Path,
     frame: Option<u32>,
@@ -698,6 +717,10 @@ fn dynamic_usage_text(
         }
         DynamicApi::Direct3D11 => {
             let usage = direct3d11_usage(capture, frame, resource, session)?;
+            Ok(lampas_query::adapter::query_report::usage_text(&usage))
+        }
+        DynamicApi::Metal => {
+            let usage = metal_usage(capture, frame, resource, session)?;
             Ok(lampas_query::adapter::query_report::usage_text(&usage))
         }
     }
@@ -732,6 +755,10 @@ fn dynamic_usage_json(
         }
         DynamicApi::Direct3D11 => {
             let usage = direct3d11_usage(capture, frame, resource, session)?;
+            json(&usage)
+        }
+        DynamicApi::Metal => {
+            let usage = metal_usage(capture, frame, resource, session)?;
             json(&usage)
         }
     }
@@ -799,6 +826,23 @@ fn dynamic_constants(
                 event,
                 stage,
                 pdb_dirs,
+                Some(&dynamic),
+            )?;
+            if emit_json {
+                json(&report)
+            } else {
+                Ok(lampas_query::constants::constants_text(&report))
+            }
+        }
+        DynamicApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            let dynamic = lampas_query::adapter::metal::probe_event(&data, index, event)?;
+            let report = lampas_query::adapter::metal::constants_report_with_dynamic(
+                &data,
+                index,
+                event,
+                stage,
                 Some(&dynamic),
             )?;
             if emit_json {
@@ -930,6 +974,37 @@ fn dynamic_history(
                 )?)
             }
         }
+        DynamicApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            if emit_json {
+                Ok(lampas_query::adapter::metal::history_json_dynamic(
+                    &data,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                )?)
+            } else {
+                Ok(lampas_query::adapter::metal::history_text_dynamic(
+                    &data,
+                    index,
+                    x,
+                    y,
+                    resource,
+                    aspect,
+                    mip,
+                    layer,
+                    events_limit,
+                    validate,
+                )?)
+            }
+        }
     }
 }
 
@@ -979,6 +1054,12 @@ fn flow_view(
                 let index = data.select_frame(frame)?;
                 let traces = lampas_query::adapter::direct3d11::access::probe_frame(&data, index)?;
                 lampas_query::adapter::direct3d11::query_frame_with_access(&data, index, &traces)
+            }
+            DynamicApi::Metal => {
+                let data = session.metal(capture)?;
+                let index = data.select_frame(frame)?;
+                let traces = lampas_query::adapter::metal::probe_frame(&data, index)?;
+                lampas_query::adapter::metal::query_frame_with_access(&data, index, &traces)
             }
         }
     } else {

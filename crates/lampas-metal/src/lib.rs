@@ -5,6 +5,7 @@ use lampas_core::ObjectId;
 use lampas_image::{ImageAspect, PixelFormat};
 
 pub mod access;
+pub mod access_trace;
 pub mod file;
 pub mod instrumentation;
 pub mod layout;

@@ -3,9 +3,9 @@ use std::collections::{BTreeSet, HashMap};
 use crate::access::{AccessSet, Binding, BindingClass};
 use crate::trace::TraceStage;
 
-use super::{CompileOptions, Token, find_function, lex, param_has, preprocess};
+use super::{CompileOptions, Token, find_function, find_matching, lex, param_has, preprocess};
 
-fn is_assignment(text: &str) -> bool {
+pub(crate) fn is_assignment(text: &str) -> bool {
     matches!(
         text,
         "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
@@ -70,13 +70,13 @@ fn lvalue_start(source: &str, tokens: &[Token], assignment: usize, start: usize)
     start
 }
 
-fn writes_through_lvalue(
-    source: &str,
+pub(crate) fn lvalue_assignment_operator<'a>(
+    source: &'a str,
     tokens: &[Token],
     occurrence: usize,
     start: usize,
     end: usize,
-) -> bool {
+) -> Option<&'a str> {
     let mut cursor = occurrence;
     while cursor < end {
         let text = tokens[cursor].text(source);
@@ -89,10 +89,44 @@ fn writes_through_lvalue(
         {
             let lvalue = lvalue_start(source, tokens, cursor, start);
             if occurrence >= lvalue && occurrence < cursor {
-                return true;
+                return Some(text);
             }
         }
         cursor += 1;
+    }
+    None
+}
+
+pub(crate) fn increments_lvalue(
+    source: &str,
+    tokens: &[Token],
+    occurrence: usize,
+    start: usize,
+    end: usize,
+) -> bool {
+    if let Some(previous) = occurrence.checked_sub(1).filter(|cursor| *cursor >= start)
+        && matches!(tokens[previous].text(source), "++" | "--")
+    {
+        return true;
+    }
+    let mut cursor = occurrence + 1;
+    while cursor < end {
+        match tokens[cursor].text(source) {
+            "[" => {
+                let Some(close) = find_matching(source, tokens, cursor, "[", "]") else {
+                    return false;
+                };
+                cursor = close + 1;
+            }
+            "." | "->" => {
+                if cursor + 1 >= end {
+                    return false;
+                }
+                cursor += 2;
+            }
+            "++" | "--" => return true,
+            _ => return false,
+        }
     }
     false
 }
@@ -166,11 +200,12 @@ pub(crate) fn binding_access(
                 .filter(|_| next + 1 < end)
                 .map(|token| token.text(source));
             if let Some(method) = method {
-                if matches!(method, "write" | "store")
-                    || method.starts_with("atomic_store")
-                    || method.starts_with("atomic_exchange")
+                if matches!(method, "write" | "store") || method.starts_with("atomic_store") {
+                    writes.insert(*binding);
+                } else if method.starts_with("atomic_exchange")
                     || method.starts_with("atomic_fetch")
                 {
+                    reads.insert(*binding);
                     writes.insert(*binding);
                 } else {
                     reads.insert(*binding);
@@ -180,17 +215,15 @@ pub(crate) fn binding_access(
             }
             continue;
         }
-        if matches!(next_text, Some("++" | "--")) {
+        if let Some(operator) = lvalue_assignment_operator(source, &tokens, index, start, end) {
             writes.insert(*binding);
+            if operator != "=" {
+                reads.insert(*binding);
+            }
             continue;
         }
-        if let Some(previous) = index.checked_sub(1).filter(|cursor| *cursor >= start)
-            && matches!(tokens[previous].text(source), "++" | "--")
-        {
-            writes.insert(*binding);
-            continue;
-        }
-        if writes_through_lvalue(source, &tokens, index, start, end) {
+        if increments_lvalue(source, &tokens, index, start, end) {
+            reads.insert(*binding);
             writes.insert(*binding);
             continue;
         }

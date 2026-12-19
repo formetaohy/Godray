@@ -23,9 +23,15 @@ pub struct Instrumented {
     pub buffer_index: u32,
 }
 
-struct PendingBlock {
-    start: usize,
-    instructions: Vec<String>,
+pub(crate) struct PendingBlock {
+    pub(crate) start: usize,
+    pub(crate) instructions: Vec<String>,
+    pub(crate) spans: Vec<(usize, usize)>,
+}
+
+pub(crate) struct ParsedBody {
+    pub(crate) blocks: Vec<PendingBlock>,
+    pub(crate) wrappers: Vec<(usize, String)>,
 }
 
 struct Parser<'a> {
@@ -34,6 +40,7 @@ struct Parser<'a> {
     blocks: Vec<PendingBlock>,
     active_start: Option<usize>,
     active: Vec<String>,
+    active_spans: Vec<(usize, usize)>,
     wrappers: Vec<(usize, String)>,
 }
 
@@ -49,6 +56,7 @@ impl<'a> Parser<'a> {
         self.blocks.push(PendingBlock {
             start: self.active_start.take().expect("active block has a start"),
             instructions: std::mem::take(&mut self.active),
+            spans: std::mem::take(&mut self.active_spans),
         });
     }
 
@@ -61,6 +69,7 @@ impl<'a> Parser<'a> {
                 self.tokens[start].start,
                 self.tokens[end].end,
             )],
+            spans: vec![(start, end + 1)],
         });
     }
 
@@ -174,6 +183,7 @@ impl<'a> Parser<'a> {
                     self.tokens[start].start,
                     self.tokens[start].end,
                 )],
+                spans: Vec::new(),
             });
             let next = self.parse_substatement(start + 1, end)?;
             if next >= end || self.text(next) != "while" {
@@ -190,6 +200,7 @@ impl<'a> Parser<'a> {
         if self.active.is_empty() {
             self.active_start = Some(self.tokens[start].start);
         }
+        self.active_spans.push((start, semicolon + 1));
         self.active.push(normalize_statement(
             self.source,
             self.tokens[start].start,
@@ -244,6 +255,29 @@ fn reserved_buffers(params: &[Param]) -> BTreeSet<u32> {
     used
 }
 
+pub(crate) fn parse_blocks(
+    source: &str,
+    tokens: &[Token],
+    body_open: usize,
+    body_close: usize,
+) -> Result<ParsedBody> {
+    let mut parser = Parser {
+        source,
+        tokens,
+        blocks: Vec::new(),
+        active_start: None,
+        active: Vec::new(),
+        active_spans: Vec::new(),
+        wrappers: Vec::new(),
+    };
+    parser.parse_range(body_open + 1, body_close)?;
+    parser.flush();
+    Ok(ParsedBody {
+        blocks: parser.blocks,
+        wrappers: parser.wrappers,
+    })
+}
+
 pub fn instrument(
     source: &str,
     config: &Config,
@@ -283,17 +317,8 @@ pub fn instrument(
         format!(", {param}")
     };
 
-    let mut parser = Parser {
-        source,
-        tokens: &tokens,
-        blocks: Vec::new(),
-        active_start: None,
-        active: Vec::new(),
-        wrappers: Vec::new(),
-    };
-    parser.parse_range(found.body_open + 1, found.body_close)?;
-    parser.flush();
-    if parser.blocks.is_empty() {
+    let parsed = parse_blocks(source, &tokens, found.body_open, found.body_close)?;
+    if parsed.blocks.is_empty() {
         return Err(Error::MslUnsupported(format!(
             "shader function {} has no executable statements",
             config.function
@@ -301,7 +326,7 @@ pub fn instrument(
     }
 
     let mut plan = Plan::default();
-    let mut edits: Vec<(usize, u8, String)> = Vec::with_capacity(parser.blocks.len() * 2 + 3);
+    let mut edits: Vec<(usize, u8, String)> = Vec::with_capacity(parsed.blocks.len() * 2 + 3);
     edits.push((0, 0, "#include <metal_stdlib>\n".to_owned()));
     edits.push((tokens[found.param_close].start, 0, param_insertion));
     edits.push((
@@ -310,7 +335,7 @@ pub fn instrument(
         "\n  device metal::atomic_uint* __lampas_count_atomic = reinterpret_cast<device metal::atomic_uint*>(__lampas_count_buffer);\n"
             .to_owned(),
     ));
-    for block in &parser.blocks {
+    for block in &parsed.blocks {
         let index = plan.append_block(block.instructions.iter().cloned());
         edits.push((
             block.start,
@@ -320,7 +345,7 @@ pub fn instrument(
             ),
         ));
     }
-    for (offset, text) in parser.wrappers {
+    for (offset, text) in parsed.wrappers {
         let priority = if text.starts_with('{') { 0 } else { 2 };
         edits.push((offset, priority, text));
     }
