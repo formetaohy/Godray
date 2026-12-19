@@ -3,15 +3,15 @@ use std::path::Path;
 
 use crate::acceleration::{
     AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents, GeometryInput,
-    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput, Scene, StructureInput,
-    StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
+    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput, OmmLinkage, Scene,
+    StructureInput, StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
 };
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
 use lampas_image::PixelFormat;
 use lampas_model::vulkan::{
     AccelerationStructureBuild, BufferSlice as VulkanSlice, BuildGeometry, BuildRanges, Command,
-    Object,
+    MicromapBuild, MicromapGeometry, Object,
 };
 
 use crate::adapter::Error;
@@ -63,6 +63,32 @@ fn buffer_slice(slice: VulkanSlice) -> BufferSlice {
         buffer: slice.buffer,
         offset: slice.offset,
     }
+}
+
+fn omm_linkage(micromap: &MicromapGeometry) -> Result<OmmLinkage, Error> {
+    let index = if micromap.index_type == INDEX_TYPE_NONE {
+        None
+    } else {
+        micromap
+            .index_buffer
+            .filter(|slice| !slice.buffer.is_none())
+            .map(|slice| -> Result<IndexBuffer, Error> {
+                Ok(IndexBuffer {
+                    slice: buffer_slice(slice),
+                    format: index_format(micromap.index_type)?,
+                })
+            })
+            .transpose()?
+    };
+    Ok(OmmLinkage {
+        index,
+        index_format: micromap.index_type,
+        base_location: micromap.base_triangle,
+        array: (!micromap.micromap.is_none()).then_some(BufferSlice {
+            buffer: micromap.micromap,
+            offset: 0,
+        }),
+    })
 }
 
 struct Range {
@@ -166,7 +192,8 @@ fn structure_input(
                 index: index_buffer,
                 index_type,
                 transform,
-                ..
+                micromap,
+                max_vertex: _,
             } if kind == StructureKind::BottomLevel => {
                 let format = PixelFormat::from_vulkan_code(*vertex_format).ok_or_else(|| {
                     acceleration_error(crate::acceleration::Error::UnknownVertexFormat {
@@ -198,7 +225,7 @@ fn structure_input(
                         format,
                     })
                 };
-                geometries.push(GeometryInput::Triangles(TriangleGeometryInput {
+                let triangles = TriangleGeometryInput {
                     flags: *flags,
                     vertices: if vertex.buffer.is_none() {
                         Vec::new()
@@ -218,7 +245,14 @@ fn structure_input(
                     first_vertex: range.first_vertex,
                     transform_offset: range.transform_offset,
                     indirect: range.indirect,
-                }));
+                };
+                geometries.push(match micromap {
+                    Some(micromap) => GeometryInput::OmmTriangles {
+                        triangles,
+                        omm: omm_linkage(micromap)?,
+                    },
+                    None => GeometryInput::Triangles(triangles),
+                });
             }
             BuildGeometry::Aabbs {
                 flags,
@@ -273,13 +307,15 @@ fn structure_input(
     })
 }
 
-fn event_builds(
+fn collect_batches<T: Clone>(
     capture: &Capture,
     frame: &Frame,
-) -> Result<BTreeMap<(u32, u32), Vec<AccelerationStructureBuild>>, Error> {
+    label_prefix: &str,
+    extract: impl Fn(&Command) -> Option<Vec<T>>,
+) -> Result<BTreeMap<(u32, u32), Vec<T>>, Error> {
     let mut wanted: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for event in &frame.events {
-        if !event.label.starts_with("BuildAccelerationStructures(") {
+        if !event.label.starts_with(label_prefix) {
             continue;
         }
         let Some((recording, index)) = event.command else {
@@ -290,7 +326,7 @@ fn event_builds(
     if wanted.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut builds: BTreeMap<(u32, u32), Vec<AccelerationStructureBuild>> = BTreeMap::new();
+    let mut batches = BTreeMap::new();
     for (recording, indices) in wanted {
         let max = indices.iter().next_back().copied().unwrap_or(0);
         let mut stream = capture.command_stream(recording)?;
@@ -298,9 +334,9 @@ fn event_builds(
         while let Some(command) = stream.next_command() {
             let command = command?;
             if indices.contains(&index)
-                && let Command::BuildAccelerationStructures { builds: batch } = &*command
+                && let Some(batch) = extract(&command)
             {
-                builds.insert((recording, index), batch.clone());
+                batches.insert((recording, index), batch);
             }
             if index >= max {
                 break;
@@ -308,7 +344,47 @@ fn event_builds(
             index += 1;
         }
     }
-    Ok(builds)
+    Ok(batches)
+}
+
+fn event_builds(
+    capture: &Capture,
+    frame: &Frame,
+) -> Result<BTreeMap<(u32, u32), Vec<AccelerationStructureBuild>>, Error> {
+    collect_batches(
+        capture,
+        frame,
+        "BuildAccelerationStructures(",
+        |command| match command {
+            Command::BuildAccelerationStructures { builds } => Some(builds.clone()),
+            _ => None,
+        },
+    )
+}
+
+fn event_micromaps(
+    capture: &Capture,
+    frame: &Frame,
+) -> Result<BTreeMap<(u32, u32), Vec<MicromapBuild>>, Error> {
+    collect_batches(capture, frame, "BuildMicromaps(", |command| match command {
+        Command::BuildMicromaps { builds } => Some(builds.clone()),
+        _ => None,
+    })
+}
+
+fn micromap_structure_input(event: u32, build: &MicromapBuild) -> StructureInput {
+    StructureInput {
+        event,
+        key: StructureKey {
+            id: build.destination,
+            offset: 0,
+        },
+        kind: StructureKind::OpacityMicromap,
+        flags: build.flags,
+        geometries: Vec::new(),
+        instances: None,
+        source: None,
+    }
 }
 
 fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
@@ -348,17 +424,23 @@ fn scene_input(capture: &Capture, frame: &Frame) -> Result<Input, Error> {
         }
     }
     let builds = event_builds(capture, frame)?;
+    let micromaps = event_micromaps(capture, frame)?;
     let mut structures: BTreeMap<StructureKey, Vec<StructureInput>> = BTreeMap::new();
     for event in &frame.events {
         let Some(command) = event.command else {
             continue;
         };
-        let Some(batch) = builds.get(&command) else {
-            continue;
-        };
-        for build in batch {
-            let structure = structure_input(capture, event.id.raw(), build)?;
-            structures.entry(structure.key).or_default().push(structure);
+        if let Some(batch) = builds.get(&command) {
+            for build in batch {
+                let structure = structure_input(capture, event.id.raw(), build)?;
+                structures.entry(structure.key).or_default().push(structure);
+            }
+        }
+        if let Some(batch) = micromaps.get(&command) {
+            for build in batch {
+                let structure = micromap_structure_input(event.id.raw(), build);
+                structures.entry(structure.key).or_default().push(structure);
+            }
         }
     }
     input.structures = structures.into_values().flatten().collect();
@@ -471,6 +553,189 @@ mod tests {
         assert_eq!(
             structure_kind(&capture, &build(4)),
             StructureKind::BottomLevel
+        );
+    }
+
+    #[test]
+    fn vulkan_scene_reports_opacity_micromap_builds_and_omm_triangles() {
+        let mut capture = FrameCapture::blank(GraphicsApi::Vulkan);
+        for (raw, size) in [(1u32, 36u64), (2, 4)] {
+            capture
+                .objects
+                .insert(ObjectId::from_raw(raw), None, String::new(), buffer(size));
+        }
+        capture.objects.insert(
+            ObjectId::from_raw(3),
+            None,
+            String::new(),
+            Object::Micromap(mv::Micromap {
+                kind: 0,
+                flags: 0,
+                size: 1024,
+                device_address: 0x8000,
+                backing: None,
+                backing_offset: 0,
+            }),
+        );
+        capture.objects.insert(
+            ObjectId::from_raw(4),
+            None,
+            String::new(),
+            Object::AccelerationStructure(AccelerationStructure {
+                kind: 1,
+                flags: 0,
+                size: 1024,
+                device_address: 0x9000,
+                backing: None,
+                backing_offset: 0,
+                nv: None,
+            }),
+        );
+        let resource = ObjectId::from_raw(1);
+        let mut entry = lampas_frame::capture::ResourceContent::default();
+        entry.insert(ContentSnapshot {
+            stage: lampas_model::ContentStage::End,
+            layouts: Vec::new(),
+            content: Content::Buffer {
+                buffer: resource,
+                data: floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            },
+            completeness: Completeness::complete(),
+        });
+        capture.contents.insert((0, resource), entry);
+        let recording = 2u32;
+        capture.seed_commands(
+            recording,
+            ObjectId::from_raw(100),
+            vec![
+                Command::BuildMicromaps {
+                    builds: vec![MicromapBuild {
+                        destination: ObjectId::from_raw(3),
+                        kind: 0,
+                        flags: 1,
+                        mode: 0,
+                        usage_counts: vec![mv::MicromapUsageCount {
+                            format: 1,
+                            count: 1,
+                            subdivision_level: 0,
+                        }],
+                        data: VulkanSlice {
+                            buffer: ObjectId::NONE,
+                            offset: 0,
+                        },
+                        scratch: VulkanSlice {
+                            buffer: ObjectId::NONE,
+                            offset: 0,
+                        },
+                        triangle_array: VulkanSlice {
+                            buffer: ObjectId::NONE,
+                            offset: 0,
+                        },
+                        triangle_stride: 8,
+                    }],
+                },
+                Command::BuildAccelerationStructures {
+                    builds: vec![mv::AccelerationStructureBuild {
+                        destination: ObjectId::from_raw(4),
+                        source: None,
+                        flags: 0,
+                        mode: 0,
+                        geometries: vec![BuildGeometry::Triangles {
+                            flags: 1,
+                            vertex: VulkanSlice {
+                                buffer: ObjectId::from_raw(1),
+                                offset: 0,
+                            },
+                            vertex_format: 106,
+                            vertex_stride: 12,
+                            max_vertex: 2,
+                            index: None,
+                            index_type: INDEX_TYPE_NONE,
+                            transform: None,
+                            micromap: Some(MicromapGeometry {
+                                micromap: ObjectId::from_raw(3),
+                                index_type: INDEX_TYPE_UINT32,
+                                index_buffer: Some(VulkanSlice {
+                                    buffer: ObjectId::from_raw(2),
+                                    offset: 0,
+                                }),
+                                index_stride: 4,
+                                base_triangle: 2,
+                                usage_counts: Vec::new(),
+                            }),
+                        }],
+                        ranges: BuildRanges::Direct(vec![BuildRange {
+                            primitive_count: 1,
+                            primitive_offset: 0,
+                            first_vertex: 0,
+                            transform_offset: 0,
+                        }]),
+                        scratch: VulkanSlice {
+                            buffer: ObjectId::NONE,
+                            offset: 0,
+                        },
+                    }],
+                },
+            ],
+        );
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffers: vec![Recording {
+                buffer: ObjectId::from_raw(100),
+                recording,
+            }],
+            waits: Vec::new(),
+            signals: Vec::new(),
+            fence: ObjectId::NONE,
+        }));
+        let frame = Frame::build(&capture, 0).unwrap();
+        let scene = scene(&capture, &frame).unwrap();
+        assert_eq!(scene.structures.len(), 2);
+        let micromap = &scene.structures[0];
+        assert_eq!(micromap.kind, StructureKind::OpacityMicromap);
+        assert_eq!(micromap.event, 1);
+        assert_eq!(micromap.flags, 1);
+        let bottom = &scene.structures[1];
+        assert_eq!(bottom.kind, StructureKind::BottomLevel);
+        assert_eq!(bottom.event, 2);
+        let crate::acceleration::Geometry::Triangles(triangles) = &bottom.geometries[0] else {
+            panic!("expected triangles");
+        };
+        assert_eq!(
+            triangles.omm,
+            Some(OmmLinkage {
+                index: Some(IndexBuffer {
+                    slice: BufferSlice {
+                        buffer: ObjectId::from_raw(2),
+                        offset: 0,
+                    },
+                    format: IndexFormat::U32,
+                }),
+                index_format: INDEX_TYPE_UINT32,
+                base_location: 2,
+                array: Some(BufferSlice {
+                    buffer: ObjectId::from_raw(3),
+                    offset: 0,
+                }),
+            })
+        );
+        assert_eq!(triangles.triangles().len(), 1);
+        let report = crate::adapter::acceleration::report(&scene, Selection::default());
+        assert!(
+            report.contains("structure 3 offset 0 kind opacity-micromap flags 1 event 1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("geometry 0 omm-triangles flags 1"),
+            "{report}"
+        );
+        assert!(
+            report.contains("geometry 0 omm indices 2@0 index-format U32_UINT base 2 array 3@0"),
+            "{report}"
         );
     }
 
