@@ -1,6 +1,7 @@
 pub mod acceleration;
 pub mod access;
 pub mod constants;
+pub mod diagnostics;
 pub mod fault;
 pub mod geometry;
 pub mod history;
@@ -16,6 +17,7 @@ pub use acceleration::{acceleration_json, acceleration_text};
 pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
 };
+pub use diagnostics::diagnostics_report;
 pub use fault::{fault_text, fault_view};
 pub use geometry::{geometry_json, geometry_text};
 pub use history::{history_json, history_text};

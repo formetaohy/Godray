@@ -1,5 +1,6 @@
 pub mod access;
 pub mod constants;
+pub mod diagnostics;
 pub mod history;
 pub mod mesh;
 pub mod model;
@@ -15,6 +16,7 @@ pub use access::{probe_event, probe_frame};
 pub use constants::{
     constants_report, constants_report_with_dynamic, constants_text, constants_text_with_dynamic,
 };
+pub use diagnostics::diagnostics_report;
 pub use history::{history_json, history_json_dynamic, history_text, history_text_dynamic};
 pub use model::{command_contains_draw, command_description, is_draw_command, visit_expanded};
 pub use reflection::reflection_text;

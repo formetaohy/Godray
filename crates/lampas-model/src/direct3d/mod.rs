@@ -402,6 +402,7 @@ pub enum Record {
         stacks: Vec<u32>,
     },
     Fault(D3dFaultReport),
+    Diagnostic(crate::DiagnosticMessage),
     DebugFile(DebugFile),
 }
 
@@ -463,6 +464,7 @@ impl Record {
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
             Self::Fault(_) => ids::D3D_FAULT,
+            Self::Diagnostic(_) => ids::DIAGNOSTIC,
             Self::DebugFile(_) => ids::SHADER_DEBUG_FILE,
         }
     }
@@ -754,6 +756,7 @@ impl Record {
                 put_u32_slice(&mut writer, stacks)?;
             }
             Self::Fault(report) => report.encode(&mut writer)?,
+            Self::Diagnostic(message) => message.encode(&mut writer)?,
             Self::DebugFile(file) => file.encode(&mut writer)?,
         }
         Ok(writer.finish())
@@ -1057,6 +1060,8 @@ impl Record {
             }
         } else if id == ids::D3D_FAULT {
             Self::Fault(D3dFaultReport::decode(&mut reader)?)
+        } else if id == ids::DIAGNOSTIC {
+            Self::Diagnostic(crate::DiagnosticMessage::decode(&mut reader)?)
         } else if id == ids::SHADER_DEBUG_FILE {
             Self::DebugFile(DebugFile::decode(&mut reader)?)
         } else {

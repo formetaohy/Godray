@@ -201,7 +201,7 @@ fn live_environment_prepends_layer_path_and_sets_control_directory() {
     clear_environment();
     let directory = Path::new("layer_dir");
     let control = Path::new("control");
-    let live = live_environment(directory, control, true);
+    let live = live_environment(directory, control, true, false);
     assert_eq!(entry(&live, CAPTURE_ACTIVE_ENV), OsString::from("1"));
     assert_eq!(
         entry(&live, lampas_control::CONTROL_DIRECTORY_ENV),
@@ -218,7 +218,7 @@ fn live_environment_prepends_layer_path_and_sets_control_directory() {
     assert!(!has_entry(&live, "VK_LAYER_PATH"));
 
     layer_environment(Some("base"), Some("ignored"), Some("VK_LAYER_other"));
-    let environment = live_environment(directory, control, true);
+    let environment = live_environment(directory, control, true, false);
     assert!(!has_entry(&environment, "VK_ADD_LAYER_PATH"));
     assert_eq!(
         entry(&environment, "VK_LAYER_PATH"),
@@ -229,24 +229,38 @@ fn live_environment_prepends_layer_path_and_sets_control_directory() {
         OsString::from(format!("{LAYER_NAME}{}VK_LAYER_other", separator()))
     );
     layer_environment(None, Some("addbase"), None);
-    let environment = live_environment(directory, control, true);
+    let environment = live_environment(directory, control, true, false);
     assert!(!has_entry(&environment, "VK_LAYER_PATH"));
     assert_eq!(
         entry(&environment, "VK_ADD_LAYER_PATH"),
         prepended(directory, "addbase")
     );
     layer_environment(None, Some("addbase"), Some(""));
-    let environment = live_environment(directory, control, true);
+    let environment = live_environment(directory, control, true, false);
     assert_eq!(
         entry(&environment, "VK_INSTANCE_LAYERS"),
         OsString::from(LAYER_NAME)
     );
     layer_environment(Some(""), Some("addbase"), None);
-    let environment = live_environment(directory, control, true);
+    let environment = live_environment(directory, control, true, false);
     assert!(!has_entry(&environment, "VK_ADD_LAYER_PATH"));
     assert_eq!(
         entry(&environment, "VK_LAYER_PATH"),
         directory.as_os_str().to_owned()
+    );
+    let validation = live_environment(directory, control, true, true);
+    assert_eq!(
+        entry(&validation, lampas_capture::host::VALIDATION_ENV),
+        OsString::from("1")
+    );
+    assert_eq!(
+        entry(&validation, "VK_INSTANCE_LAYERS"),
+        OsString::from(format!(
+            "{}{}{}",
+            lampas_capture::host::VALIDATION_LAYER_NAME,
+            separator(),
+            LAYER_NAME
+        ))
     );
     clear_environment();
 }

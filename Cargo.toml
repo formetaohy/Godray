@@ -56,6 +56,12 @@ lampas-replay = { version = "0.1.0", path = "crates/lampas-replay" }
 lampas-shader = { version = "0.1.0", path = "crates/lampas-shader" }
 lampas-update = { version = "0.1.0", path = "crates/lampas-update" }
 
+[profile.dev.package.lampas-cli]
+opt-level = 1
+
+[profile.test.package.lampas-cli]
+opt-level = 1
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 warnings = "deny"

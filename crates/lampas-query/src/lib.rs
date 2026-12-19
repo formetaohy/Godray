@@ -2,6 +2,7 @@ pub mod acceleration;
 pub mod adapter;
 pub mod buffer;
 pub mod constants;
+pub mod diagnostics;
 pub mod event;
 pub mod flow;
 pub mod frame;
@@ -15,6 +16,10 @@ pub mod timing;
 pub mod view;
 
 pub use adapter::{AspectChoice, Selection};
+pub use diagnostics::{
+    DiagnosticCounts, DiagnosticFaultView, DiagnosticFilter, DiagnosticView, DiagnosticsView,
+    FaultSource, diagnostics_text, diagnostics_view,
+};
 pub use event::{AccessFilter, EventFilter, EventKindFilter, EventKindGroup};
 pub use flow::{Flow, FlowEdge, FlowError, flow, flow_resource};
 pub use frame::{

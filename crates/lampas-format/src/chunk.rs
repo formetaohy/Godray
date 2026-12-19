@@ -183,7 +183,7 @@ pub mod ids {
     pub const D3D11_SWAPCHAIN_RESIZE: ChunkId = chunk_id(b"D1SR");
     pub const D3D11_VIDEO: ChunkId = chunk_id(b"D1VD");
     pub const D3D11_FAULT: ChunkId = chunk_id(b"D1FT");
-    pub const D3D11_DEBUG_MESSAGE: ChunkId = chunk_id(b"D1DM");
+    pub const DIAGNOSTIC: ChunkId = chunk_id(b"DIAG");
     pub const METAL_CAPTURE_INFO: ChunkId = chunk_id(b"MTCI");
     pub const METAL_DEVICE: ChunkId = chunk_id(b"MTDV");
     pub const METAL_RESOURCE: ChunkId = chunk_id(b"MTRS");
@@ -368,7 +368,6 @@ pub mod ids {
         D3D11_SWAPCHAIN_RESIZE,
         D3D11_VIDEO,
         D3D11_FAULT,
-        D3D11_DEBUG_MESSAGE,
         METAL_CAPTURE_INFO,
         METAL_DEVICE,
         METAL_RESOURCE,
@@ -410,5 +409,6 @@ pub mod ids {
         EVENT_STACKS,
         COMMAND_STACK,
         SHADER_DEBUG_FILE,
+        DIAGNOSTIC,
     ];
 }

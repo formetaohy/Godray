@@ -1442,15 +1442,17 @@ fn direct3d11_fault_record_round_trips_removed_reason() {
     let decoded = md::Record::decode(lampas_format::ids::D3D11_FAULT, &bytes).unwrap();
     assert_eq!(decoded, md::Record::Fault(report));
     round_trip(md::Record::Fault(Default::default()));
-    let message = md::Record::DebugMessage(lampas_model::direct3d::D3dDebugMessage {
+    let message = md::Record::Diagnostic(lampas_model::DiagnosticMessage {
         frame: Some(1),
         event: Some(3),
-        severity: 2,
-        category: 7,
-        id: 43,
-        description: "application debug message".to_owned(),
+        recording: None,
+        command: None,
+        severity: lampas_model::DiagnosticSeverity::Warning,
+        category: "state-getting".to_owned(),
+        id: "43".to_owned(),
+        message: "application debug message".to_owned(),
     });
-    assert_eq!(message.chunk_id(), lampas_format::ids::D3D11_DEBUG_MESSAGE);
+    assert_eq!(message.chunk_id(), lampas_format::ids::DIAGNOSTIC);
     round_trip(message);
 }
 

@@ -2290,6 +2290,53 @@ unsafe extern "C-unwind" fn replacement_new_indirect_command_buffer(
     result
 }
 
+fn error_details(error: *mut *mut AnyObject) -> Option<(String, String)> {
+    if error.is_null() {
+        return None;
+    }
+    let value = unsafe { *error };
+    if value.is_null() {
+        return None;
+    }
+    let error = unsafe { &*(value as *const NSError) };
+    Some((
+        error.code().to_string(),
+        error.localizedDescription().to_string(),
+    ))
+}
+
+fn note_diagnostic(capturer: &mut state::Capturer, id: String, message: String) {
+    capturer.record(md::Record::Diagnostic(lampas_model::DiagnosticMessage {
+        frame: capturer.frame_capture.as_ref().map(|active| active.frame),
+        event: None,
+        recording: None,
+        command: None,
+        severity: lampas_model::DiagnosticSeverity::Error,
+        category: "metal-api".to_owned(),
+        id,
+        message,
+    }));
+}
+
+fn note_error(capturer: &mut state::Capturer, error: *mut *mut AnyObject) {
+    let Some((id, message)) = error_details(error) else {
+        return;
+    };
+    note_diagnostic(capturer, id, message);
+}
+
+fn note_ns_error(capturer: &mut state::Capturer, error: *mut NSError) {
+    if error.is_null() {
+        return;
+    }
+    let error = unsafe { &*error };
+    note_diagnostic(
+        capturer,
+        error.code().to_string(),
+        error.localizedDescription().to_string(),
+    );
+}
+
 unsafe extern "C-unwind" fn replacement_new_library_source(
     this: *mut AnyObject,
     sel: Sel,
@@ -2309,6 +2356,9 @@ unsafe extern "C-unwind" fn replacement_new_library_source(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, source, options, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         let text = unsafe { metadata::nsstring(source) }.to_string();
         state::observe(|capturer| {
@@ -2380,7 +2430,9 @@ unsafe extern "C-unwind" fn replacement_new_library_source_async(
     };
     let wrapper: DeviceLibraryCompletion = RcBlock::new(
         move |result: *mut ProtocolObject<dyn MTLLibrary>, error: *mut NSError| {
-            if !result.is_null() {
+            if result.is_null() {
+                state::observe(|capturer| note_ns_error(capturer, error));
+            } else {
                 let pointer = result as *mut AnyObject;
                 let data = text.clone().into_bytes();
                 let dynamic_libraries = captured
@@ -2434,6 +2486,9 @@ unsafe extern "C-unwind" fn replacement_new_library_url(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, url, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         let path = unsafe { &*(url as *const NSURL) }
             .path()
@@ -2475,6 +2530,9 @@ unsafe extern "C-unwind" fn replacement_new_dynamic_library(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, library, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(
             |capturer| match capturer.lookup(library as usize, ObjectKind::Library) {
@@ -2511,6 +2569,9 @@ unsafe extern "C-unwind" fn replacement_new_dynamic_library_url(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, url, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         let path = unsafe { &*(url as *const NSURL) }
             .path()
@@ -2578,6 +2639,9 @@ unsafe extern "C-unwind" fn replacement_new_default_library_bundle(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, bundle, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(
             |capturer| match metadata::default_library_data(Some(bundle)) {
@@ -2616,6 +2680,9 @@ unsafe extern "C-unwind" fn replacement_new_render_pipeline(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(
             |capturer| match metadata::render_pipeline_desc(capturer, descriptor) {
@@ -2663,6 +2730,9 @@ unsafe extern "C-unwind" fn replacement_new_render_pipeline_reflection(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(
             |capturer| match metadata::render_pipeline_desc(capturer, descriptor) {
@@ -2710,6 +2780,9 @@ unsafe extern "C-unwind" fn replacement_new_mesh_render_pipeline(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             match metadata::mesh_render_pipeline_desc(capturer, descriptor) {
@@ -2758,6 +2831,9 @@ unsafe extern "C-unwind" fn replacement_new_tile_render_pipeline(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             match metadata::tile_render_pipeline_desc(capturer, descriptor) {
@@ -2802,6 +2878,9 @@ unsafe extern "C-unwind" fn replacement_new_compute_pipeline(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, function, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             if let Some(function_id) = metadata::function_id(capturer, function) {
@@ -2838,6 +2917,9 @@ unsafe extern "C-unwind" fn replacement_new_compute_pipeline_reflection(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, function, options, reflection, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             if let Some(function_id) = metadata::function_id(capturer, function) {
@@ -2874,6 +2956,9 @@ unsafe extern "C-unwind" fn replacement_new_compute_pipeline_descriptor(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             match metadata::compute_pipeline_capture(capturer, descriptor, result) {
@@ -2906,6 +2991,9 @@ unsafe extern "C-unwind" fn replacement_compute_pipeline_additional_binary(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, functions, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             match metadata::compute_binary_pipeline_capture(capturer, this, result, functions) {
@@ -2939,6 +3027,9 @@ unsafe extern "C-unwind" fn replacement_render_pipeline_additional_binary(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             match metadata::render_binary_pipeline_capture(capturer, this, result, descriptor) {
@@ -3089,6 +3180,9 @@ unsafe extern "C-unwind" fn replacement_new_function_constants(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, name, values, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         let name = unsafe { metadata::nsstring(name) }.to_string();
         state::observe(|capturer| {
@@ -3123,6 +3217,9 @@ unsafe extern "C-unwind" fn replacement_new_function_descriptor(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
@@ -3156,6 +3253,9 @@ unsafe extern "C-unwind" fn replacement_new_intersection_function_descriptor(
         ) -> *mut AnyObject
     );
     let result = unsafe { call(this, sel, descriptor, error) };
+    if result.is_null() {
+        state::observe(|capturer| note_error(capturer, error));
+    }
     if !result.is_null() {
         state::observe(|capturer| {
             if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
@@ -3960,12 +4060,28 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
         let command_buffer = unsafe { &*(this as *const ProtocolObject<dyn MTLCommandBuffer>) };
         command_buffer.waitUntilCompleted();
         if command_buffer.status() != MTLCommandBufferStatus::Completed {
-            let detail = command_buffer
-                .error()
+            let error = command_buffer.error();
+            let code = error
+                .as_ref()
+                .map(|error| error.code().to_string())
+                .unwrap_or_default();
+            let detail = error
+                .as_ref()
                 .map(|error| error.localizedDescription().to_string())
                 .unwrap_or_else(|| format!("status {}", command_buffer.status().0));
+            let frame = plan_ref.frame;
             state::observe(|capturer| {
                 capturer.note_blocker(format!("Metal captured command buffer failed: {detail}"));
+                capturer.record(md::Record::Diagnostic(lampas_model::DiagnosticMessage {
+                    frame: Some(frame),
+                    event: None,
+                    recording: None,
+                    command: None,
+                    severity: lampas_model::DiagnosticSeverity::Error,
+                    category: "command-buffer".to_owned(),
+                    id: code.clone(),
+                    message: detail.clone(),
+                }));
             });
         }
         let gpu_timing = if command_buffer.status() == MTLCommandBufferStatus::Completed {

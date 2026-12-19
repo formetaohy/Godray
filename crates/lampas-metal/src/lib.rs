@@ -73,6 +73,7 @@ pub fn injection_environment(library: &Path) -> Vec<(OsString, OsString)> {
 pub fn apply_injection_environment(
     command: &mut std::process::Command,
     executable_dir: &Path,
+    validation: bool,
 ) -> Result<(), file::Error> {
     #[cfg(target_os = "macos")]
     {
@@ -84,7 +85,11 @@ pub fn apply_injection_environment(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (command, executable_dir);
+        let _ = executable_dir;
+    }
+    if validation {
+        command.env("MTL_DEBUG_LAYER", "1");
+        command.env("MTL_SHADER_VALIDATION", "1");
     }
     Ok(())
 }

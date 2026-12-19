@@ -15,6 +15,7 @@ mod deferred;
 mod descblob;
 mod dgc;
 mod dgctarget;
+mod diagnostic;
 mod dirty;
 mod dispatch;
 mod driver_state;

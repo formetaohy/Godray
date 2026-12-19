@@ -58,6 +58,7 @@ use crate::host::CaptureRequest;
 pub struct InstanceData {
     pub next: InstanceNext,
     pub api_version: u32,
+    pub debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1924,6 +1925,8 @@ pub struct Tables {
     pub update_templates: RwLock<HashMap<usize, UpdateTemplateData>>,
     pub warnings: Mutex<(HashSet<String>, Vec<String>)>,
     pub blockers: Mutex<(HashSet<String>, Vec<String>)>,
+    pub pending_diagnostics: Mutex<Vec<lampas_model::DiagnosticMessage>>,
+    pub diagnostic_frame: std::sync::atomic::AtomicU32,
     pub content: Mutex<Option<Arc<LiveWriter>>>,
     pub object_spools: [Mutex<lampas_format::ChunkSpool>; OBJECT_SPOOL_SHARDS],
     pub swapchains: RwLock<HashMap<usize, (SwapchainTemplate, Vec<ObjectId>)>>,
@@ -2048,6 +2051,8 @@ impl Tables {
             update_templates: RwLock::new(HashMap::new()),
             warnings: Mutex::new((HashSet::new(), Vec::new())),
             blockers: Mutex::new((HashSet::new(), Vec::new())),
+            pending_diagnostics: Mutex::new(Vec::new()),
+            diagnostic_frame: std::sync::atomic::AtomicU32::new(0),
             object_spools,
             swapchains: RwLock::new(HashMap::new()),
             linear_memory: RwLock::new(HashMap::new()),
@@ -2261,6 +2266,37 @@ impl Tables {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.1.get(mark..).unwrap_or(&[]).to_vec()
+    }
+
+    pub fn push_diagnostic(&self, message: lampas_model::DiagnosticMessage) {
+        self.pending_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(message);
+    }
+
+    pub fn take_diagnostics(&self) -> Vec<lampas_model::DiagnosticMessage> {
+        std::mem::take(
+            &mut *self
+                .pending_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub fn set_diagnostic_frame(&self, frame: u32) {
+        self.diagnostic_frame
+            .store(frame, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn diagnostic_frame(&self) -> Option<u32> {
+        match self
+            .diagnostic_frame
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0 => None,
+            frame => Some(frame),
+        }
     }
 
     pub fn capturing(&self) -> bool {
@@ -5188,8 +5224,30 @@ pub fn destroy_resource_shared(kind: ObjectKind, id: ObjectId) {
 pub fn register_instance_shared(instance: vk::Instance, next: InstanceNext, api_version: u32) {
     tables().registry_write().instances.insert(
         instance.as_raw() as usize,
-        InstanceData { next, api_version },
+        InstanceData {
+            next,
+            api_version,
+            debug_messenger: None,
+        },
     );
+}
+
+pub fn set_instance_debug_messenger(instance: vk::Instance, messenger: vk::DebugUtilsMessengerEXT) {
+    if let Some(data) = tables()
+        .registry_write()
+        .instances
+        .get_mut(&(instance.as_raw() as usize))
+    {
+        data.debug_messenger = Some(messenger);
+    }
+}
+
+pub fn take_instance_debug_messenger(instance: vk::Instance) -> Option<vk::DebugUtilsMessengerEXT> {
+    tables()
+        .registry_write()
+        .instances
+        .get_mut(&(instance.as_raw() as usize))
+        .and_then(|data| data.debug_messenger.take())
 }
 
 pub fn unregister_instance_shared(instance: vk::Instance) {

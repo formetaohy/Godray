@@ -357,6 +357,7 @@ struct State {
     fault_keys: BTreeSet<(String, i32)>,
     removed_watchers: BTreeMap<u32, RemovedWatcher>,
     info_queue_next: u64,
+    info_queue_available: Option<bool>,
     content_generations: BTreeMap<u32, u64>,
     content_baselines: BTreeMap<u32, ContentBaseline>,
 }
@@ -739,6 +740,7 @@ pub(crate) fn attach() -> Result<(), String> {
         fault_keys: BTreeSet::new(),
         removed_watchers: BTreeMap::new(),
         info_queue_next: 0,
+        info_queue_available: None,
         content_generations: BTreeMap::new(),
         content_baselines: BTreeMap::new(),
     };
@@ -776,7 +778,13 @@ pub(crate) unsafe extern "system" fn create_device_hook(
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
     let adapter = crate::windows::capture::unwrap_capture_pointer(adapter);
-    let result = unsafe {
+    let requested_flags = flags;
+    let flags = if validation_requested() {
+        flags | D3D11_CREATE_DEVICE_DEBUG
+    } else {
+        flags
+    };
+    let mut result = unsafe {
         original(
             adapter,
             driver_type,
@@ -790,6 +798,23 @@ pub(crate) unsafe extern "system" fn create_device_hook(
             immediate_context,
         )
     };
+    if result.0 < 0 && flags != requested_flags {
+        eprintln!("w Direct3D 11 debug layer is unavailable; retrying without validation");
+        result = unsafe {
+            original(
+                adapter,
+                driver_type,
+                software,
+                requested_flags,
+                feature_levels,
+                feature_levels_count,
+                sdk_version,
+                device,
+                feature_level,
+                immediate_context,
+            )
+        };
+    }
     if result.0 < 0 || device.is_null() {
         return result;
     }
@@ -853,7 +878,13 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
     let adapter = crate::windows::capture::unwrap_capture_pointer(adapter);
-    let result = unsafe {
+    let requested_flags = flags;
+    let flags = if validation_requested() {
+        flags | D3D11_CREATE_DEVICE_DEBUG
+    } else {
+        flags
+    };
+    let mut result = unsafe {
         original(
             adapter,
             driver_type,
@@ -869,6 +900,25 @@ pub(crate) unsafe extern "system" fn create_device_and_swap_chain_hook(
             immediate_context,
         )
     };
+    if result.0 < 0 && flags != requested_flags {
+        eprintln!("w Direct3D 11 debug layer is unavailable; retrying without validation");
+        result = unsafe {
+            original(
+                adapter,
+                driver_type,
+                software,
+                requested_flags,
+                feature_levels,
+                feature_levels_count,
+                sdk_version,
+                swapchain_desc,
+                swapchain,
+                device,
+                feature_level,
+                immediate_context,
+            )
+        };
+    }
     if result.0 < 0 || device.is_null() {
         return result;
     }
@@ -976,7 +1026,9 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
         let event = (!active.commands.is_empty()).then_some(active.commands.len() as u32);
         let messages = collect_debug_messages(guard, frame, event);
         for message in messages {
-            guard.records.push(md::Record::DebugMessage(message));
+            guard
+                .records
+                .push(md::Record::Diagnostic(diagnostic_from_d3d(message)));
         }
     }
     if let Some(mut active) = guard.active.take() {
@@ -1029,18 +1081,50 @@ fn finish_for_fault(guard: &mut State) -> Option<PendingWrite> {
     })
 }
 
+fn validation_requested() -> bool {
+    std::env::var_os("LAMPAS_VALIDATION").as_deref() == Some(OsStr::new("1"))
+}
+
+fn diagnostic_from_d3d(
+    message: lampas_model::direct3d::D3dDebugMessage,
+) -> lampas_model::DiagnosticMessage {
+    lampas_model::DiagnosticMessage {
+        frame: message.frame,
+        event: message.event,
+        recording: None,
+        command: None,
+        severity: lampas_model::DiagnosticSeverity::from_d3d(message.severity),
+        category: lampas_model::d3d_category_name(message.category),
+        id: message.id.to_string(),
+        message: message.description,
+    }
+}
+
+fn drain_diagnostics(guard: &mut State, frame: Option<u32>, event: Option<u32>) {
+    for message in collect_debug_messages(guard, frame, event) {
+        guard
+            .records
+            .push(md::Record::Diagnostic(diagnostic_from_d3d(message)));
+    }
+}
+
 fn collect_debug_messages(
     guard: &mut State,
     frame: Option<u32>,
     event: Option<u32>,
 ) -> Vec<lampas_model::direct3d::D3dDebugMessage> {
+    if guard.info_queue_available == Some(false) {
+        return Vec::new();
+    }
     let inner = guard.device_inner as *mut c_void;
     if inner.is_null() {
         return Vec::new();
     }
     let Some(raw) = (unsafe { raw_query_interface_object(inner, &ID3D11InfoQueue::IID) }) else {
+        guard.info_queue_available = Some(false);
         return Vec::new();
     };
+    guard.info_queue_available = Some(true);
     let queue = unsafe { ID3D11InfoQueue::from_raw(raw) };
     let count = unsafe { queue.GetNumStoredMessages() };
     if count < guard.info_queue_next {
@@ -2049,6 +2133,7 @@ fn append_active_command(command: md::Command) {
         return;
     }
     let frame = guard.frames + 1;
+    let mut recorded = None;
     if guard
         .active
         .as_ref()
@@ -2062,7 +2147,11 @@ fn append_active_command(command: md::Command) {
         if let Some(active) = guard.active.as_mut() {
             active.commands.push(command);
             active.command_stacks.push(stack);
+            recorded = Some(active.commands.len() as u32);
         }
+    }
+    if let Some(event) = recorded {
+        drain_diagnostics(&mut guard, Some(frame), Some(event));
     }
 }
 
@@ -6362,11 +6451,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     for &id in &writes {
         bump_content_generation(guard, id);
     }
-    let debug_messages = collect_debug_messages(
-        guard,
-        Some(frame),
-        (!active.commands.is_empty()).then_some(active.commands.len() as u32),
-    );
+    drain_diagnostics(guard, Some(frame), None);
     let device =
         ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
     let context = ManuallyDrop::new(unsafe {
@@ -6475,9 +6560,6 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     guard
         .records
         .push(md::Record::ContentStats { frame, stats });
-    for message in debug_messages {
-        guard.records.push(md::Record::DebugMessage(message));
-    }
     let ActiveFrame {
         start: mut start_data,
         mut start_reused,
@@ -6732,6 +6814,7 @@ fn append_context_command(wrapper: &Wrapper, command: md::Command) {
     if guard.finished {
         return;
     }
+    let mut recorded = None;
     if wrapper.object_id == 0 {
         let frame = guard.frames + 1;
         if guard
@@ -6754,6 +6837,7 @@ fn append_context_command(wrapper: &Wrapper, command: md::Command) {
             active.queries.track(&state.records, &command, event);
             active.commands.push(command);
             active.command_stacks.push(stack);
+            recorded = Some((Some(frame), Some(event)));
         }
     } else if guard
         .deferred_contexts
@@ -6764,6 +6848,10 @@ fn append_context_command(wrapper: &Wrapper, command: md::Command) {
             deferred.commands.push(command);
             deferred.command_stacks.push(stack);
         }
+        recorded = Some((None, None));
+    }
+    if let Some((frame, event)) = recorded {
+        drain_diagnostics(&mut guard, frame, event);
     }
 }
 

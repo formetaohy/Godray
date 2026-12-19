@@ -104,6 +104,7 @@ pub struct Capture {
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub annotations: Annotations,
+    pub diagnostics: Vec<lampas_model::DiagnosticMessage>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: CaptureStats,
@@ -157,6 +158,7 @@ impl Capture {
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
             annotations: Annotations::default(),
+            diagnostics: Vec::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             stats: CaptureStats {
@@ -541,6 +543,7 @@ impl Capture {
                         .or_insert(stats);
                 }
                 md::Record::Blocker(reason) => capture.blockers.push(reason),
+                md::Record::Diagnostic(message) => capture.diagnostics.push(message),
                 md::Record::Warning(reason) => capture.warnings.push(reason),
                 md::Record::CallStack { id, stack } => {
                     capture.stacks.insert(id, stack);

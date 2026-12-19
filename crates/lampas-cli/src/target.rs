@@ -20,6 +20,7 @@ pub struct LaunchArgs {
     pub apis: Vec<Api>,
     pub log: Option<PathBuf>,
     pub program: Vec<OsString>,
+    pub validation: bool,
 }
 
 pub struct CaptureArgs {
@@ -211,11 +212,17 @@ pub fn launch(args: LaunchArgs) -> Result<String, Error> {
     command.stdout(Stdio::from(log_file));
     command.stderr(Stdio::from(stderr_file));
     let vulkan = args.apis.contains(&Api::Vulkan);
-    for (key, value) in lampas_capture::live_environment(&layer_directory, &directory, vulkan) {
+    for (key, value) in
+        lampas_capture::live_environment(&layer_directory, &directory, vulkan, args.validation)
+    {
         command.env(key, value);
     }
     if args.apis.contains(&Api::Metal)
-        && let Err(error) = lampas_metal::apply_injection_environment(&mut command, &executable_dir)
+        && let Err(error) = lampas_metal::apply_injection_environment(
+            &mut command,
+            &executable_dir,
+            args.validation,
+        )
     {
         cleanup(&directory);
         return Err(error.into());

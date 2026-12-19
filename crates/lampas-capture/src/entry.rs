@@ -184,16 +184,9 @@ pub unsafe extern "system" fn create_instance(
     unsafe { advance_instance_link(next_pointer) };
     let original_info = unsafe { *create_info };
     let mut extension_pointers: Vec<*const c_char> = Vec::new();
-    let mut injected_extension: Option<std::ffi::CString> = None;
-    if state::tables().capturing()
-        && !instance_enables_extension(&original_info, crate::driver_state::EXTENSION)
-        && unsafe {
-            crate::translate::instance_extension_supported(
-                next_get_instance_proc_addr,
-                crate::driver_state::EXTENSION,
-            )
-        }
-    {
+    let mut inject_extensions = false;
+    let mut debug_utils = instance_enables_extension(&original_info, c"VK_EXT_debug_utils");
+    if state::tables().capturing() {
         let count = original_info.enabled_extension_count as usize;
         if count == 0 || !original_info.pp_enabled_extension_names.is_null() {
             if count != 0 {
@@ -201,13 +194,27 @@ pub unsafe extern "system" fn create_instance(
                     std::slice::from_raw_parts(original_info.pp_enabled_extension_names, count)
                 });
             }
-            let name = crate::driver_state::EXTENSION.to_owned();
-            extension_pointers.push(name.as_ptr());
-            injected_extension = Some(name);
+            for extension in [c"VK_EXT_debug_utils", crate::driver_state::EXTENSION] {
+                if instance_enables_extension(&original_info, extension) {
+                    continue;
+                }
+                if unsafe {
+                    crate::translate::instance_extension_supported(
+                        next_get_instance_proc_addr,
+                        extension,
+                    )
+                } {
+                    if extension == c"VK_EXT_debug_utils" {
+                        debug_utils = true;
+                    }
+                    extension_pointers.push(extension.as_ptr());
+                    inject_extensions = true;
+                }
+            }
         }
     }
     let patched_info;
-    let create_pointer = if injected_extension.is_some() {
+    let create_pointer = if inject_extensions {
         patched_info = vk::InstanceCreateInfo {
             enabled_extension_count: extension_pointers.len() as u32,
             pp_enabled_extension_names: extension_pointers.as_ptr(),
@@ -232,6 +239,12 @@ pub unsafe extern "system" fn create_instance(
         )
     };
     state::register_instance_shared(created, next, api_version);
+    if debug_utils && state::tables().capturing() {
+        match unsafe { crate::diagnostic::create_messenger(next.get_instance_proc_addr, created) } {
+            Some(messenger) => state::set_instance_debug_messenger(created, messenger),
+            None => eprintln!("w lampas capture could not create a Vulkan debug utils messenger"),
+        }
+    }
     state::tables().push_meta_record(Record::Instance(InstanceInfo {
         api_version,
         enabled_layers: crate::translate::instance_layers(info),
@@ -304,6 +317,15 @@ pub unsafe extern "system" fn destroy_instance(
 ) {
     let next = state::instance_next(instance);
     if let Some(next) = next {
+        if let Some(messenger) = state::take_instance_debug_messenger(instance) {
+            unsafe {
+                crate::diagnostic::destroy_messenger(
+                    next.get_instance_proc_addr,
+                    instance,
+                    messenger,
+                )
+            };
+        }
         unsafe { (next.destroy_instance)(instance, allocator) };
     }
     state::unregister_instance_shared(instance);

@@ -46,6 +46,7 @@ pub struct AndroidCaptureArgs {
     pub max_output_bytes: Option<u64>,
     pub layer: Option<PathBuf>,
     pub adb: Option<PathBuf>,
+    pub validate: bool,
 }
 
 pub fn run(args: AndroidCaptureArgs) -> Result<AndroidCaptureOutcome, Error> {
@@ -173,10 +174,15 @@ fn capture_remote<T: AdbTransport + ?Sized>(
         &run_as_shell(package, "rm -f cache/lampas.lcap cache/lampas.lcap.*"),
         "clear the previous Android capture",
     )?;
+    let debug_layers = if args.validate {
+        format!("VK_LAYER_KHRONOS_validation:{LAYER_NAME}")
+    } else {
+        LAYER_NAME.to_owned()
+    };
     for (key, value) in [
         ("enable_gpu_debug_layers", "1"),
         ("gpu_debug_app", package),
-        ("gpu_debug_layers", LAYER_NAME),
+        ("gpu_debug_layers", debug_layers.as_str()),
         ("gpu_debug_layer_app", package),
     ] {
         shell_checked(
@@ -971,6 +977,7 @@ mod tests {
             max_output_bytes: Some(4096),
             layer: Some(layer_file(dir)),
             adb: None,
+            validate: false,
         }
     }
 
@@ -1029,6 +1036,23 @@ mod tests {
                 .iter()
                 .any(|command| { command.contains("settings delete global gpu_debug_layer_app") })
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn android_capture_validate_stacks_validation_before_capture_layer() {
+        let dir = scratch("validate");
+        let output = dir.join("capture.lcap");
+        let mut fake = FakeAdb::new();
+        fake.capture_on_launch = Some(capture_fixture());
+        let mut capture = args(&dir, &output);
+        capture.validate = true;
+        run_with_transport(&mut fake, capture).expect("validated android capture succeeds");
+        assert!(fake.commands.iter().any(|command| {
+            command.contains(
+                "settings put global gpu_debug_layers 'VK_LAYER_KHRONOS_validation:VK_LAYER_LAMPAS_capture'",
+            )
+        }));
         let _ = std::fs::remove_dir_all(dir);
     }
 

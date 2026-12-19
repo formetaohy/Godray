@@ -208,6 +208,8 @@ pub enum Error {
     SourceFilter(String),
     #[error("event filter: {0}")]
     EventFilter(String),
+    #[error("diagnostic filter: {0}")]
+    DiagnosticFilter(String),
     #[error("sync filter: {0}")]
     SyncFilter(String),
     #[error("shader instrumentation selection: {0}")]
@@ -606,6 +608,11 @@ pub(crate) struct CaptureOptions {
         help = "Fail the capture if its output would exceed this many bytes"
     )]
     max_bytes: Option<u64>,
+    #[arg(
+        long,
+        help = "Enable the Vulkan validation layer in the captured application"
+    )]
+    validate: bool,
 }
 
 #[derive(Args)]
@@ -763,6 +770,11 @@ enum Command {
         )]
         log: Option<PathBuf>,
         #[arg(
+            long,
+            help = "Enable API validation layers in the launched program (Vulkan validation layer, Direct3D debug layer, Metal validation)"
+        )]
+        validate: bool,
+        #[arg(
             required = true,
             num_args = 1..,
             trailing_var_arg = true,
@@ -905,6 +917,34 @@ enum Command {
     #[command(about = "Show captured GPU device fault reports and shader abort messages")]
     Fault {
         capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "List captured API debug and validation messages")]
+    Diagnostics {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "SEVERITY",
+            help = "Only show messages with this severity; may be repeated or comma separated (verbose, info, warning, error, corruption)"
+        )]
+        severity: Vec<String>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "CATEGORY",
+            help = "Only show messages in this category; may be repeated or comma separated"
+        )]
+        category: Vec<String>,
+        #[arg(
+            long,
+            value_name = "EVENT",
+            help = "Only show messages recorded for this event id"
+        )]
+        event: Option<u32>,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -1751,7 +1791,8 @@ impl Command {
             | Self::Submissions { frame, .. }
             | Self::Timing { frame, .. }
             | Self::Minimize { frame, .. }
-            | Self::Diff { frame, .. } => frame.frame,
+            | Self::Diff { frame, .. }
+            | Self::Diagnostics { frame, .. } => frame.frame,
             Self::Buffer(arguments) => arguments.frame.frame,
             _ => None,
         }
@@ -1918,6 +1959,44 @@ pub(crate) fn finish_probe_json(
     Ok(text)
 }
 
+pub(crate) fn build_diagnostic_filter(
+    severities: &[String],
+    categories: &[String],
+    event: Option<u32>,
+) -> Result<lampas_query::DiagnosticFilter, Error> {
+    let mut parsed_severities = Vec::with_capacity(severities.len());
+    for name in severities {
+        let parsed = lampas_model::DiagnosticSeverity::parse(name).ok_or_else(|| {
+            Error::DiagnosticFilter(format!(
+                "unknown severity {name:?}; expected verbose, info, warning, error or corruption"
+            ))
+        })?;
+        if !parsed_severities.contains(&parsed) {
+            parsed_severities.push(parsed);
+        }
+    }
+    let mut parsed_categories = Vec::with_capacity(categories.len());
+    for name in categories {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::DiagnosticFilter(
+                "category filter must not be empty".to_owned(),
+            ));
+        }
+        if !parsed_categories
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            parsed_categories.push(trimmed.to_owned());
+        }
+    }
+    Ok(lampas_query::DiagnosticFilter {
+        severities: parsed_severities,
+        categories: parsed_categories,
+        event,
+    })
+}
+
 pub(crate) fn build_event_filter(
     kinds: &[String],
     find: Option<&str>,
@@ -1996,6 +2075,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             name,
             apis,
             log,
+            validate,
             program,
         } => target::launch(target::LaunchArgs {
             name,
@@ -2018,6 +2098,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 }),
             log,
             program,
+            validation: validate,
         })?,
         Command::Capture {
             target,
@@ -2059,6 +2140,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 max_output_bytes: options.max_bytes,
                 layer,
                 adb,
+                validate: options.validate,
             })?;
             format!("capture {}\n", outcome.path.display())
         }
@@ -2451,6 +2533,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Flow { .. }
         | Command::Sync { .. }
         | Command::Fault { .. }
+        | Command::Diagnostics { .. }
         | Command::Stack { .. }
         | Command::Messages { .. }
         | Command::Geometry { .. }

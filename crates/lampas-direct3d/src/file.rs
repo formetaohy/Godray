@@ -440,6 +440,7 @@ pub struct Capture {
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub annotations: Annotations,
     pub faults: Vec<md::D3dFaultReport>,
+    pub diagnostics: Vec<lampas_model::DiagnosticMessage>,
     pub debug_files: BTreeMap<String, Vec<u8>>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
@@ -503,6 +504,7 @@ impl Capture {
             resource_stacks: BTreeMap::new(),
             annotations: Annotations::default(),
             faults: Vec::new(),
+            diagnostics: Vec::new(),
             debug_files: BTreeMap::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
@@ -973,6 +975,7 @@ impl Capture {
                         .or_insert(stats);
                 }
                 md::Record::Fault(report) => capture.faults.push(report),
+                md::Record::Diagnostic(message) => capture.diagnostics.push(message),
                 md::Record::DebugFile(file) => {
                     if capture
                         .debug_files

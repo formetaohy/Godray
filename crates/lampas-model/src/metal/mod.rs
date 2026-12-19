@@ -264,6 +264,7 @@ pub enum Record {
     },
     Blocker(String),
     Warning(String),
+    Diagnostic(crate::DiagnosticMessage),
     CallStack {
         id: u32,
         stack: CallStack,
@@ -352,6 +353,7 @@ impl Record {
             Self::ContentStats { .. } => ids::CONTENT_STATS,
             Self::Blocker(_) => ids::METAL_BLOCKER,
             Self::Warning(_) => ids::METAL_WARNING,
+            Self::Diagnostic(_) => ids::DIAGNOSTIC,
             Self::CallStack { .. } => ids::CALL_STACK,
             Self::ResourceStack { .. } => ids::RESOURCE_STACK,
             Self::EventStacks { .. } => ids::EVENT_STACKS,
@@ -537,6 +539,7 @@ impl Record {
                 stats.encode(&mut writer);
             }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
+            Self::Diagnostic(message) => message.encode(&mut writer)?,
             Self::CallStack { id, stack } => {
                 writer.u32(*id);
                 stack.encode(&mut writer)?;
@@ -787,6 +790,8 @@ impl Record {
             Self::Blocker(reader.string()?)
         } else if id == ids::METAL_WARNING {
             Self::Warning(reader.string()?)
+        } else if id == ids::DIAGNOSTIC {
+            Self::Diagnostic(crate::DiagnosticMessage::decode(&mut reader)?)
         } else if id == ids::CALL_STACK {
             Self::CallStack {
                 id: reader.u32()?,

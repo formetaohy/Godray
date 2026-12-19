@@ -511,6 +511,7 @@ impl Layer {
             crate::writerproof::finish_frame();
             return;
         }
+        self.drain_diagnostics();
         for entry in &present.swapchains {
             if !entry.image.is_none() {
                 self.set_image_layouts(
@@ -1066,8 +1067,10 @@ impl Layer {
         if self.captures_frame() {
             if self.frame_open {
                 self.scan_watches();
+                self.drain_diagnostics();
                 self.extend_frame_stream(Record::FrameEnd(self.frame_index));
                 self.frame_open = false;
+                tables().set_diagnostic_frame(0);
             } else {
                 self.scan_watches();
                 self.boundary_taken = true;
@@ -1108,7 +1111,9 @@ impl Layer {
     fn rotate_frame(&mut self) {
         crate::state::clear_discovered_targets();
         if self.captures_frame() {
+            self.drain_diagnostics();
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
+            tables().set_diagnostic_frame(0);
             self.frame_recordings.clear();
             self.host_written.extend(self.frame.drain_host());
             self.frame.clear();
@@ -1814,10 +1819,14 @@ impl Layer {
             return;
         }
         if self.frame_open {
+            self.drain_diagnostics();
+        }
+        if self.frame_open {
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
             self.frame_open = false;
         }
         self.drain_warnings();
+        self.drain_diagnostics();
         self.flush_objects();
         let Some((path, max_bytes)) = self
             .request
@@ -1910,6 +1919,11 @@ impl Layer {
             crate::writerproof::finish_frame();
         }
         self.frame_index = self.present_count + 1;
+        tables().set_diagnostic_frame(if self.captures_frame() {
+            self.frame_index
+        } else {
+            0
+        });
         self.frame.clear();
         self.frame_queries.clear();
         self.clock_devices.clear();
@@ -2085,6 +2099,15 @@ impl Layer {
         }));
     }
 
+    fn drain_diagnostics(&mut self) {
+        if !self.capturing() {
+            return;
+        }
+        for message in tables().take_diagnostics() {
+            self.extend_frame_stream(Record::Diagnostic(message));
+        }
+    }
+
     fn drain_warnings(&mut self) {
         for message in tables().warnings_since(self.warning_mark) {
             self.warning_mark = self.warning_mark.saturating_add(1);
@@ -2133,9 +2156,11 @@ impl Layer {
             return;
         }
         if self.frame_open {
+            self.drain_diagnostics();
             self.extend_frame_stream(Record::FrameEnd(self.frame_index));
         }
         self.drain_warnings();
+        self.drain_diagnostics();
         self.record_micromap_prestate();
         self.record_acceleration_prestate();
         self.flush_objects();

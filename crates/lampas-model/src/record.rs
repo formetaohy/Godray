@@ -245,6 +245,7 @@ pub enum Record {
     CombinedImageSamplerIndex(crate::vulkan::CombinedImageSamplerIndex),
     InternalHandle(crate::vulkan::InternalHandle),
     DeviceFault(DeviceFaultEvent),
+    Diagnostic(crate::DiagnosticMessage),
     ShaderInstrumentationValues(crate::vulkan::ShaderInstrumentationValues),
     PresentTiming(PresentTimingEvent),
     DescriptorSetSnapshot {
@@ -376,6 +377,7 @@ impl Record {
             Self::CombinedImageSamplerIndex(_) => ids::COMBINED_IMAGE_SAMPLER_INDEX,
             Self::InternalHandle(_) => ids::INTERNAL_HANDLE,
             Self::DeviceFault(_) => ids::DEVICE_FAULT,
+            Self::Diagnostic(_) => ids::DIAGNOSTIC,
             Self::ShaderInstrumentationValues(_) => ids::SHADER_INSTRUMENTATION_VALUES,
             Self::PresentTiming(_) => ids::PRESENT_TIMING,
             Self::DescriptorSetSnapshot { .. } => ids::DESCRIPTOR_WRITE,
@@ -469,6 +471,7 @@ impl Record {
             Self::CombinedImageSamplerIndex(index) => index.encode(&mut writer),
             Self::InternalHandle(handle) => handle.encode(&mut writer)?,
             Self::DeviceFault(fault) => fault.encode(&mut writer)?,
+            Self::Diagnostic(message) => message.encode(&mut writer)?,
             Self::ShaderInstrumentationValues(values) => values.encode(&mut writer)?,
             Self::PresentTiming(timing) => timing.encode(&mut writer)?,
             Self::DescriptorSetSnapshot {
@@ -693,6 +696,8 @@ impl Record {
             Self::InternalHandle(crate::vulkan::InternalHandle::decode(&mut reader)?)
         } else if id == ids::DEVICE_FAULT {
             Self::DeviceFault(DeviceFaultEvent::decode(&mut reader)?)
+        } else if id == ids::DIAGNOSTIC {
+            Self::Diagnostic(crate::DiagnosticMessage::decode(&mut reader)?)
         } else if id == ids::SHADER_INSTRUMENTATION_VALUES {
             Self::ShaderInstrumentationValues(crate::vulkan::ShaderInstrumentationValues::decode(
                 &mut reader,

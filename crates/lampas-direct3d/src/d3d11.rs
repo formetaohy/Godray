@@ -63,7 +63,7 @@ pub struct Capture {
     pub stacks: BTreeMap<u32, CallStack>,
     pub resource_stacks: BTreeMap<ObjectId, u32>,
     pub annotations: Annotations,
-    pub debug_messages: Vec<lampas_model::direct3d::D3dDebugMessage>,
+    pub diagnostics: Vec<lampas_model::DiagnosticMessage>,
     pub faults: Vec<lampas_model::direct3d::D3dFaultReport>,
     pub debug_files: BTreeMap<String, Vec<u8>>,
     pub blockers: Vec<String>,
@@ -116,7 +116,7 @@ impl Capture {
             stacks: BTreeMap::new(),
             resource_stacks: BTreeMap::new(),
             annotations: Annotations::default(),
-            debug_messages: Vec::new(),
+            diagnostics: Vec::new(),
             faults: Vec::new(),
             debug_files: BTreeMap::new(),
             blockers: Vec::new(),
@@ -503,7 +503,7 @@ impl Capture {
                         .and_modify(|entry| entry.merge(&stats))
                         .or_insert(stats);
                 }
-                md::Record::DebugMessage(message) => capture.debug_messages.push(message),
+                md::Record::Diagnostic(message) => capture.diagnostics.push(message),
                 md::Record::Fault(report) => capture.faults.push(report),
                 md::Record::DebugFile(file) => {
                     if capture
@@ -1084,7 +1084,7 @@ pub fn summary(capture: &Capture) -> String {
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(out, "tileOperations {}\n", capture.tile_operations.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
-    let _ = writeln!(out, "debugMessages {}\n", capture.debug_messages.len());
+    let _ = writeln!(out, "diagnostics {}\n", capture.diagnostics.len());
     let _ = writeln!(out, "faults {}\n", capture.faults.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let _ = writeln!(out, "frames {}\n", capture.frames.len());
@@ -1146,7 +1146,7 @@ pub fn validate_text(capture: &Capture) -> String {
     let _ = writeln!(out, "video {}\n", capture.video_objects.len());
     let _ = writeln!(out, "tileOperations {}\n", capture.tile_operations.len());
     let _ = writeln!(out, "commandLists {}\n", capture.command_lists.len());
-    let _ = writeln!(out, "debugMessages {}\n", capture.debug_messages.len());
+    let _ = writeln!(out, "diagnostics {}\n", capture.diagnostics.len());
     let _ = writeln!(out, "swapchains {}\n", capture.swapchains.len());
     let content_bytes: u64 = capture
         .contents

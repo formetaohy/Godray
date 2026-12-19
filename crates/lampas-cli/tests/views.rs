@@ -136,13 +136,15 @@ fn write_capture(path: &Path) {
                 reused_bytes: 64,
             },
         },
-        md::Record::DebugMessage(lampas_model::direct3d::D3dDebugMessage {
+        md::Record::Diagnostic(lampas_model::DiagnosticMessage {
             frame: Some(1),
             event: Some(2),
-            severity: 2,
-            category: 7,
-            id: 42,
-            description: "debug probe warning".to_owned(),
+            recording: None,
+            command: None,
+            severity: lampas_model::DiagnosticSeverity::Warning,
+            category: "state-getting".to_owned(),
+            id: "42".to_owned(),
+            message: "debug probe warning".to_owned(),
         }),
         md::Record::Fault(lampas_model::direct3d::D3dFaultReport {
             frame: Some(1),
@@ -432,13 +434,46 @@ fn direct3d11_fault_output_includes_debug_messages_and_context() {
         "{}",
         reply.text
     );
-    assert!(reply.text.contains("debugMessages 1"), "{}", reply.text);
+    let diagnostics = run_command(format!("diagnostics {}", quoted(&capture)));
+    assert_eq!(diagnostics.code, 0, "{}", diagnostics.text);
     assert!(
-        reply
-            .text
-            .contains("debug-message index=0 frame=1 event=2 severity=warning category=7 id=42 message=\"debug probe warning\""),
+        diagnostics.text.contains(
+            "diagnostic index=0 frame=1 event=2 severity=warning category=state-getting id=42 fault=0 message=\"debug probe warning\""
+        ),
         "{}",
-        reply.text
+        diagnostics.text
+    );
+    assert!(
+        diagnostics
+            .text
+            .contains("diagnostic-fault index=0 frame=1 event=2 operation=DeviceRemovedEvent"),
+        "{}",
+        diagnostics.text
+    );
+    let filtered = run_command(format!(
+        "diagnostics {} --severity error --json",
+        quoted(&capture)
+    ));
+    assert_eq!(filtered.code, 0, "{}", filtered.text);
+    let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
+    assert_eq!(parsed["total"], 0);
+    let diagnostics_json = run_command(format!(
+        "diagnostics {} --severity warning --category state-getting --event 2 --json",
+        quoted(&capture)
+    ));
+    assert_eq!(diagnostics_json.code, 0, "{}", diagnostics_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&diagnostics_json.text).unwrap();
+    assert_eq!(parsed["total"], 1);
+    assert_eq!(parsed["diagnostics"][0]["event"], 2);
+    assert_eq!(parsed["diagnostics"][0]["fault"], 0);
+    assert_eq!(parsed["diagnostics"][0]["severity"], "warning");
+    assert_eq!(parsed["faults"][0]["diagnostics"], 1);
+    let bad_severity = run_command(format!("diagnostics {} --severity loud", quoted(&capture)));
+    assert_eq!(bad_severity.code, 1);
+    assert!(
+        bad_severity.text.contains("unknown severity \"loud\""),
+        "{}",
+        bad_severity.text
     );
     assert!(
         reply
@@ -467,8 +502,7 @@ fn direct3d11_fault_output_includes_debug_messages_and_context() {
         parsed["faults"][0]["debug_messages"][0]["message"],
         "fault probe warning"
     );
-    assert_eq!(parsed["debug_messages"][0]["id"], 42);
-    assert_eq!(parsed["debug_messages"][0]["severity_name"], "warning");
+    assert_eq!(parsed["debug_messages"].as_array().unwrap().len(), 0);
     assert_eq!(parsed["contexts"][0]["fault"], 0);
     assert_eq!(
         parsed["contexts"][0]["render_targets"],

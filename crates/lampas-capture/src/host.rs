@@ -13,6 +13,8 @@ pub const LAYER_IMPLEMENTATION_VERSION: &str = "1";
 
 pub const LAYER_LIBRARY_ENV: &str = "LAMPAS_LAYER_LIBRARY";
 pub const CAPTURE_ACTIVE_ENV: &str = "LAMPAS_CAPTURE";
+pub const VALIDATION_ENV: &str = "LAMPAS_VALIDATION";
+pub const VALIDATION_LAYER_NAME: &str = "VK_LAYER_KHRONOS_validation";
 
 pub const ANDROID_ACTIVE_PROPERTY: &str = "debug.lampas.capture";
 pub const ANDROID_PATH_PROPERTY: &str = "debug.lampas.capture_path";
@@ -243,12 +245,16 @@ pub fn live_environment(
     layer_directory: &Path,
     control_directory: &Path,
     vulkan: bool,
+    validation: bool,
 ) -> Vec<(OsString, OsString)> {
     let mut environment = match vulkan {
-        true => layer_environment(layer_directory),
+        true => layer_environment(layer_directory, validation),
         false => Vec::new(),
     };
     environment.push((OsString::from(CAPTURE_ACTIVE_ENV), OsString::from("1")));
+    if validation {
+        environment.push((OsString::from(VALIDATION_ENV), OsString::from("1")));
+    }
     environment.push((
         OsString::from(lampas_control::CONTROL_DIRECTORY_ENV),
         control_directory.as_os_str().to_owned(),
@@ -256,7 +262,7 @@ pub fn live_environment(
     environment
 }
 
-fn layer_environment(layer_directory: &Path) -> Vec<(OsString, OsString)> {
+fn layer_environment(layer_directory: &Path, validation: bool) -> Vec<(OsString, OsString)> {
     let mut environment = Vec::new();
     match std::env::var_os("VK_LAYER_PATH") {
         Some(existing) => environment.push((
@@ -271,16 +277,25 @@ fn layer_environment(layer_directory: &Path) -> Vec<(OsString, OsString)> {
             ));
         }
     }
-    let layers = match std::env::var_os("VK_INSTANCE_LAYERS") {
-        Some(existing) if !existing.is_empty() => {
-            let mut value = OsString::from(LAYER_NAME);
-            value.push(list_separator().to_string());
-            value.push(existing);
-            value
-        }
-        _ => OsString::from(LAYER_NAME),
-    };
-    environment.push((OsString::from("VK_INSTANCE_LAYERS"), layers));
+    let existing = std::env::var_os("VK_INSTANCE_LAYERS")
+        .filter(|existing| !existing.is_empty())
+        .map(|existing| existing.to_string_lossy().into_owned());
+    let mut names = Vec::new();
+    if validation
+        && !existing.as_deref().is_some_and(|existing| {
+            existing
+                .split(list_separator())
+                .any(|layer| layer == VALIDATION_LAYER_NAME)
+        })
+    {
+        names.push(VALIDATION_LAYER_NAME.to_owned());
+    }
+    names.push(LAYER_NAME.to_owned());
+    if let Some(existing) = existing {
+        names.push(existing);
+    }
+    let layers = names.join(&list_separator().to_string());
+    environment.push((OsString::from("VK_INSTANCE_LAYERS"), OsString::from(layers)));
     environment
 }
 

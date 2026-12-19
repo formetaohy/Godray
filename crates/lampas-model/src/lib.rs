@@ -1,5 +1,6 @@
 pub mod annotation;
 pub mod codec;
+pub mod diagnostic;
 pub mod direct3d;
 pub mod direct3d11;
 pub mod error;
@@ -18,6 +19,7 @@ pub use crate::stage::{
     validate_content_reuse,
 };
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
+pub use diagnostic::{DiagnosticMessage, DiagnosticSeverity, d3d_category_name};
 pub use error::{Error, Result};
 pub use record::{
     COMMAND_BLOCK_TARGET_BYTES, CommandBlockDecoder, CommandBlockEncoder, CommandBlockScanner,

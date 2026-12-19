@@ -886,11 +886,6 @@ pub fn fault_text(capture: &Capture) -> String {
     use std::fmt::Write as _;
 
     let mut out = crate::adapter::direct3d::fault_report_text(&capture.faults);
-    if !capture.debug_messages.is_empty() {
-        out.push_str(&crate::adapter::direct3d::debug_messages_text(
-            &capture.debug_messages,
-        ));
-    }
     for context in fault_contexts(capture) {
         let targets = if context.render_targets.is_empty() {
             "-".to_owned()
@@ -919,8 +914,6 @@ pub fn fault_text(capture: &Capture) -> String {
 
 pub fn fault_view(capture: &Capture) -> crate::adapter::direct3d::fault::FaultsView {
     let mut view = crate::adapter::direct3d::fault::fault_view(&capture.faults);
-    view.debug_messages =
-        crate::adapter::direct3d::fault::debug_message_views(&capture.debug_messages);
     view.contexts = fault_contexts(capture)
         .into_iter()
         .map(

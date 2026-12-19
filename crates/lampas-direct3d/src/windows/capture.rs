@@ -223,6 +223,7 @@ struct Wrapper {
     interfaces: Vec<GUID>,
     commands: Mutex<Vec<md::Command>>,
     command_stacks: Mutex<Vec<u32>>,
+    diagnostics: Mutex<Vec<PendingDiagnostic>>,
     descriptor_cursor: AtomicU64,
     self_pointer: AtomicUsize,
     proxies: Mutex<Vec<usize>>,
@@ -370,6 +371,11 @@ struct ContentBaseline {
     data: Arc<Vec<u8>>,
 }
 
+struct PendingDiagnostic {
+    local_command: u32,
+    message: lampas_model::DiagnosticMessage,
+}
+
 struct ActiveFrame {
     frame: u32,
     record_start: usize,
@@ -471,6 +477,8 @@ struct State {
     active_events: u32,
     stacks: BTreeMap<CallStack, u32>,
     fault_keys: BTreeSet<(String, i32)>,
+    info_queue_next: u64,
+    info_queue_available: Option<bool>,
     content_generations: BTreeMap<u32, u64>,
     content_baselines: BTreeMap<u32, ContentBaseline>,
     dxgi: dxgi::DxgiState,
@@ -695,6 +703,8 @@ pub extern "system" fn lampas_direct3d_attach() -> u32 {
         active_events: 0,
         stacks: BTreeMap::new(),
         fault_keys: BTreeSet::new(),
+        info_queue_next: 0,
+        info_queue_available: None,
         content_generations: BTreeMap::new(),
         content_baselines: BTreeMap::new(),
         dxgi: dxgi::DxgiState::default(),
@@ -1078,6 +1088,9 @@ unsafe extern "system" fn create_device_hook(
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(original) };
+    if validation_requested() {
+        unsafe { enable_debug_layer() };
+    }
     unsafe { force_dred_settings() };
     let adapter = unwrap_capture_pointer(adapter);
     let result = unsafe { original(adapter, level, riid, out) };
@@ -1140,6 +1153,9 @@ unsafe extern "system" fn device_factory_create_device(
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT = unsafe { std::mem::transmute(*original.add(9)) };
+    if validation_requested() {
+        unsafe { enable_debug_layer() };
+    }
     unsafe { force_dred_settings() };
     let adapter = unwrap_capture_pointer(adapter);
     let result = unsafe { function(wrapper.inner, adapter, level, riid, out) };
@@ -2423,6 +2439,7 @@ unsafe fn wrap_object(
         interfaces,
         commands: Mutex::new(Vec::new()),
         command_stacks: Mutex::new(Vec::new()),
+        diagnostics: Mutex::new(Vec::new()),
         descriptor_cursor: AtomicU64::new(0),
         self_pointer: AtomicUsize::new(0),
         proxies: Mutex::new(Vec::new()),
@@ -4329,6 +4346,7 @@ fn record_command(
                 return;
             }
             let stack = guard.capture_stack();
+            let diagnostics = drain_d3d12_diagnostics(&mut guard, None, None);
             let mut commands = wrapper
                 .commands
                 .lock()
@@ -4356,6 +4374,17 @@ fn record_command(
             }
             commands.push(command);
             stacks.push(stack);
+            if !diagnostics.is_empty() {
+                let local_command = commands.len().saturating_sub(1) as u32;
+                let mut pending = wrapper
+                    .diagnostics
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.extend(diagnostics.into_iter().map(|message| PendingDiagnostic {
+                    local_command,
+                    message,
+                }));
+            }
         }
         Err(message) => {
             if foreign_take() {
@@ -4364,6 +4393,107 @@ fn record_command(
             drop(guard);
             abort_capture(&message);
         }
+    }
+}
+
+fn validation_requested() -> bool {
+    std::env::var_os("LAMPAS_VALIDATION").as_deref() == Some(OsStr::new("1"))
+}
+
+unsafe fn enable_debug_layer() {
+    static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ENABLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut debug: Option<ID3D12Debug> = None;
+    match unsafe { D3D12GetDebugInterface(&mut debug) } {
+        Ok(()) => {
+            if let Some(debug) = debug {
+                unsafe { debug.EnableDebugLayer() };
+            }
+        }
+        Err(error) => {
+            eprintln!("w Direct3D 12 debug layer is unavailable: {error}");
+        }
+    }
+}
+
+fn drain_d3d12_diagnostics(
+    guard: &mut State,
+    frame: Option<u32>,
+    event: Option<u32>,
+) -> Vec<lampas_model::DiagnosticMessage> {
+    if guard.info_queue_available == Some(false) {
+        return Vec::new();
+    }
+    let inner = guard.device_inner as *mut c_void;
+    if inner.is_null() {
+        return Vec::new();
+    }
+    let Some(raw) = (unsafe { raw_query_interface_object(inner, &ID3D12InfoQueue::IID) }) else {
+        guard.info_queue_available = Some(false);
+        return Vec::new();
+    };
+    guard.info_queue_available = Some(true);
+    let queue = unsafe { ID3D12InfoQueue::from_raw(raw) };
+    let count = unsafe { queue.GetNumStoredMessages() };
+    if count < guard.info_queue_next {
+        guard.info_queue_next = 0;
+    }
+    let mut messages = Vec::new();
+    for index in guard.info_queue_next..count {
+        let mut length = 0usize;
+        let _ = unsafe { queue.GetMessage(index, None, &mut length) };
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u64; length.div_ceil(8)];
+        let message_pointer = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+        if unsafe { queue.GetMessage(index, Some(message_pointer), &mut length) }.is_err() {
+            continue;
+        }
+        let message = unsafe { &*message_pointer };
+        let description = if message.pDescription.is_null() || message.DescriptionByteLength == 0 {
+            String::new()
+        } else {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength)
+            };
+            let end = bytes
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        };
+        messages.push(lampas_model::DiagnosticMessage {
+            frame,
+            event,
+            recording: None,
+            command: None,
+            severity: lampas_model::DiagnosticSeverity::from_d3d(message.Severity.0 as u32),
+            category: lampas_model::d3d_category_name(message.Category.0 as u32),
+            id: message.ID.0.to_string(),
+            message: description,
+        });
+    }
+    guard.info_queue_next = count;
+    drop(queue);
+    messages
+}
+
+fn record_pending_diagnostics(
+    guard: &mut State,
+    frame: u32,
+    pending: &[(u32, lampas_model::DiagnosticMessage)],
+) {
+    for (index, message) in pending {
+        let mut message = message.clone();
+        message.frame = Some(frame);
+        message.event = guard
+            .active_events
+            .checked_add(1)
+            .and_then(|base| base.checked_add(*index));
+        guard.records.push(md::Record::Diagnostic(message));
     }
 }
 
@@ -13139,6 +13269,7 @@ unsafe extern "system" fn queue_execute_command_lists(
     let mut real_lists = Vec::with_capacity(list_pointers.len());
     let mut commands = Vec::new();
     let mut stacks = Vec::new();
+    let mut pending_diagnostics = Vec::new();
     for pointer in list_pointers {
         if pointer.is_null() {
             real_lists.push(std::ptr::null_mut());
@@ -13171,6 +13302,19 @@ unsafe extern "system" fn queue_execute_command_lists(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let recorded_diagnostics = std::mem::take(
+            &mut *list
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let offset = commands.len() as u32;
+        for diagnostic in recorded_diagnostics {
+            pending_diagnostics.push((
+                offset.saturating_add(diagnostic.local_command),
+                diagnostic.message,
+            ));
+        }
         commands.extend(recorded);
         stacks.extend(recorded_stacks);
     }
@@ -13212,6 +13356,7 @@ unsafe extern "system" fn queue_execute_command_lists(
             drop(guard);
             abort_capture(&message);
         }
+        record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
         apply_descriptor_copies(&mut guard.descriptors, &commands);
         let referenced = submission_references(&mut guard, &commands);
         let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
@@ -13263,6 +13408,14 @@ unsafe extern "system" fn queue_execute_command_lists(
     if let Err(message) = prepare_queue_operation(&mut guard) {
         drop(guard);
         abort_capture(&message);
+    }
+    if guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.frame == guard.frames.saturating_add(1))
+    {
+        let frame = guard.frames.saturating_add(1);
+        record_pending_diagnostics(&mut guard, frame, &pending_diagnostics);
     }
     apply_descriptor_copies(&mut guard.descriptors, &commands);
     let referenced = submission_references(&mut guard, &commands);
@@ -14123,6 +14276,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     ensure_internal(guard, guard.device_inner)?;
     wait_all_queues_idle(guard)?;
     flush_mapped_buffers(guard);
+    let _ = drain_d3d12_diagnostics(guard, None, None);
     compact_records(guard);
     let live: Vec<LiveSnapshot> = guard
         .resources
@@ -14515,6 +14669,9 @@ fn finish_frame(
     }
     if let Some(present) = present {
         guard.records.push(md::Record::Present { frame, present });
+    }
+    for message in drain_d3d12_diagnostics(guard, Some(frame), None) {
+        guard.records.push(md::Record::Diagnostic(message));
     }
     guard.records.push(md::Record::FrameEnd(frame));
     guard.records.push(md::Record::ContentStats {

@@ -382,6 +382,7 @@ pub struct Capture {
     pub combined_image_sampler_indices: BTreeMap<(u32, u64, u64), u64>,
     pub internal_handles: BTreeMap<lampas_model::vulkan::InternalHandleTarget, u64>,
     pub device_faults: Vec<DeviceFaultEvent>,
+    pub diagnostics: Vec<lampas_model::DiagnosticMessage>,
     pub shader_instrumentation_values: Vec<lampas_model::vulkan::ShaderInstrumentationValues>,
     pub present_timing: Vec<PresentTimingEvent>,
     pub host_descriptor_writes: Vec<HostDescriptorWrite>,
@@ -761,6 +762,7 @@ impl Capture {
             combined_image_sampler_indices: BTreeMap::new(),
             internal_handles: BTreeMap::new(),
             device_faults: Vec::new(),
+            diagnostics: Vec::new(),
             shader_instrumentation_values: Vec::new(),
             present_timing: Vec::new(),
             host_descriptor_writes: Vec::new(),
@@ -1259,6 +1261,7 @@ impl Capture {
                         .insert(handle.target, handle.handle);
                 }
                 Record::DeviceFault(fault) => capture.device_faults.push(fault),
+                Record::Diagnostic(message) => capture.diagnostics.push(message),
                 Record::ShaderInstrumentationValues(values) => {
                     capture.shader_instrumentation_values.push(values);
                 }

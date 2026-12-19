@@ -15,7 +15,7 @@ const DXGI_ERROR_OUT_OF_MEMORY: i32 = 0x887A_0002_u32 as i32;
 const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A_0003_u32 as i32;
 const ERROR_DEVICE_REMOVED: i32 = 0x8007_00EA_u32 as i32;
 
-fn reason_name(reason: i32) -> &'static str {
+pub(crate) fn reason_name(reason: i32) -> &'static str {
     match reason {
         S_OK => "s-ok",
         DXGI_ERROR_DEVICE_REMOVED => "dxgi-error-device-removed",

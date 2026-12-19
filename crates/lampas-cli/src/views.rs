@@ -119,6 +119,38 @@ fn passes(
     }
 }
 
+fn diagnostics(
+    capture: &Path,
+    frame: Option<u32>,
+    filter: &lampas_query::DiagnosticFilter,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::DiagnosticsView, Error> {
+    Ok(match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            lampas_query::adapter::vulkan::diagnostics_report(&data, &model, filter)
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            lampas_query::adapter::direct3d::diagnostics_report(&data, index, filter)
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            lampas_query::adapter::direct3d11::diagnostics_report(&data, index, filter)
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            lampas_query::adapter::metal::diagnostics_report(&data, index, filter)
+        }
+    })
+}
+
 fn sync(
     capture: &Path,
     frame: Option<u32>,
@@ -1407,6 +1439,22 @@ pub(crate) fn dispatch(
         } if *emit_json => {
             let view = timing_view(capture, frame, session)?;
             Ok(Some(json(&view)?))
+        }
+        Command::Diagnostics {
+            capture,
+            severity,
+            category,
+            event,
+            json: emit_json,
+            ..
+        } => {
+            let filter = crate::build_diagnostic_filter(severity, category, *event)?;
+            let view = diagnostics(capture, frame, &filter, session)?;
+            if *emit_json {
+                Ok(Some(json(&view)?))
+            } else {
+                Ok(Some(lampas_query::diagnostics_text(&view)))
+            }
         }
         Command::Sync {
             capture,
