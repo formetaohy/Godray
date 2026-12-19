@@ -182,6 +182,7 @@ fn build_input_with(path: &Path, run_offset: u64, keep_index: bool) {
         frame_index: 0,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: vec![
             Recording {
                 buffer: ObjectId::from_raw(1),
@@ -287,6 +288,7 @@ fn build_stream_input(path: &Path, corrupt_second: bool) {
         frame_index: 0,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: vec![Recording {
             buffer: ObjectId::from_raw(2),
             recording: 2,

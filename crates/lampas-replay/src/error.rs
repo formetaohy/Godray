@@ -49,6 +49,10 @@ pub enum Error {
     #[error("no Vulkan device")]
     NoDevice,
     #[error(
+        "the capture created its logical device from the Vulkan device group [{devices}], but this system offers no matching physical device group; replay cannot reproduce multi-device group memory, submissions or presentation"
+    )]
+    MissingDeviceGroup { devices: String },
+    #[error(
         "the capture spans {count} logical devices, but replay supports a single device; replaying it would need a multi-device replay that this build does not implement"
     )]
     MultipleDevices { count: usize },

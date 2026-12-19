@@ -62,6 +62,32 @@ impl MemoryBinding {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryDeviceGroup {
+    pub device_indices: Vec<u32>,
+    pub split_regions: Vec<Rect>,
+}
+
+impl MemoryDeviceGroup {
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        put_vec(writer, &self.device_indices, |writer, index| {
+            writer.u32(*index);
+            Ok(())
+        })?;
+        put_vec(writer, &self.split_regions, |writer, region| {
+            crate::vulkan::command::put_rect(writer, region);
+            Ok(())
+        })
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            device_indices: get_vec(reader, |reader| Ok(reader.u32()?))?,
+            split_regions: get_vec(reader, crate::vulkan::command::get_rect)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Object {
     Buffer(Buffer),
@@ -133,6 +159,22 @@ impl Object {
             Self::Image(image) => Some(image.memory),
             Self::Tensor(tensor) => Some(tensor.memory),
             Self::AccelerationStructure(structure) => structure.nv.as_ref().map(|nv| nv.memory),
+            _ => None,
+        }
+    }
+
+    pub fn set_memory_group(&mut self, group: Option<MemoryDeviceGroup>) {
+        match self {
+            Self::Buffer(buffer) => buffer.memory_group = group,
+            Self::Image(image) => image.memory_group = group,
+            _ => {}
+        }
+    }
+
+    pub fn memory_group(&self) -> Option<&MemoryDeviceGroup> {
+        match self {
+            Self::Buffer(buffer) => buffer.memory_group.as_ref(),
+            Self::Image(image) => image.memory_group.as_ref(),
             _ => None,
         }
     }
@@ -453,6 +495,7 @@ pub struct Buffer {
     pub external_handle_types: u32,
     pub device_address_alignment: Option<u32>,
     pub memory: MemoryBinding,
+    pub memory_group: Option<MemoryDeviceGroup>,
     pub video_profiles: Vec<VideoProfile>,
 }
 
@@ -478,6 +521,13 @@ impl Buffer {
         writer.u32(self.external_handle_types);
         put_option_u32(writer, self.device_address_alignment);
         self.memory.encode(writer);
+        match &self.memory_group {
+            Some(group) => {
+                writer.bool(true);
+                group.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
         put_vec(writer, &self.video_profiles, |writer, profile| {
             profile.encode(writer);
             Ok(())
@@ -496,6 +546,10 @@ impl Buffer {
             external_handle_types: reader.u32()?,
             device_address_alignment: get_option_u32(reader)?,
             memory: MemoryBinding::decode(reader)?,
+            memory_group: match reader.bool()? {
+                true => Some(MemoryDeviceGroup::decode(reader)?),
+                false => None,
+            },
             video_profiles: get_vec(reader, VideoProfile::decode)?,
         })
     }
@@ -563,6 +617,7 @@ pub struct Image {
     pub tiling_control: Option<u32>,
     pub initial_layout: u32,
     pub memory: MemoryBinding,
+    pub memory_group: Option<MemoryDeviceGroup>,
     pub video_profiles: Vec<VideoProfile>,
 }
 
@@ -628,6 +683,13 @@ impl Image {
         put_option_u32(writer, self.tiling_control);
         writer.u32(self.initial_layout);
         self.memory.encode(writer);
+        match &self.memory_group {
+            Some(group) => {
+                writer.bool(true);
+                group.encode(writer)?;
+            }
+            None => writer.bool(false),
+        }
         put_vec(writer, &self.video_profiles, |writer, profile| {
             profile.encode(writer);
             Ok(())
@@ -698,6 +760,10 @@ impl Image {
             tiling_control: get_option_u32(reader)?,
             initial_layout: reader.u32()?,
             memory: MemoryBinding::decode(reader)?,
+            memory_group: match reader.bool()? {
+                true => Some(MemoryDeviceGroup::decode(reader)?),
+                false => None,
+            },
             video_profiles: get_vec(reader, VideoProfile::decode)?,
         })
     }
@@ -3840,6 +3906,8 @@ pub struct Memory {
     pub dedicated: Option<DedicatedMemory>,
     pub external: Option<ExternalMemory>,
     pub device_address_alignment: Option<u32>,
+    pub allocation_flags: u32,
+    pub device_mask: u32,
 }
 
 impl Memory {
@@ -3858,6 +3926,8 @@ impl Memory {
             None => writer.bool(false),
         }
         put_option_u32(writer, self.device_address_alignment);
+        writer.u32(self.allocation_flags);
+        writer.u32(self.device_mask);
         Ok(())
     }
 
@@ -3871,6 +3941,8 @@ impl Memory {
                 false => None,
             },
             device_address_alignment: get_option_u32(reader)?,
+            allocation_flags: reader.u32()?,
+            device_mask: reader.u32()?,
         })
     }
 }
@@ -4796,6 +4868,7 @@ pub struct Swapchain {
     pub present_mode: u32,
     pub present_timing: bool,
     pub flags: u32,
+    pub device_group_modes: u32,
 }
 
 impl Swapchain {
@@ -4807,6 +4880,7 @@ impl Swapchain {
         writer.u32(self.present_mode);
         writer.bool(self.present_timing);
         writer.u32(self.flags);
+        writer.u32(self.device_group_modes);
         Ok(())
     }
 
@@ -4818,6 +4892,7 @@ impl Swapchain {
             present_mode: reader.u32()?,
             present_timing: reader.bool()?,
             flags: reader.u32()?,
+            device_group_modes: reader.u32()?,
         })
     }
 }

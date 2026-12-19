@@ -430,6 +430,7 @@ fn vulkan_stack_reports_command_and_resource_module_offsets() {
                     external_handle_types: 0,
                     device_address_alignment: None,
                     memory: MemoryBinding::default(),
+                    memory_group: None,
                     video_profiles: Vec::new(),
                 })),
             }
@@ -569,6 +570,7 @@ fn vulkan_stack_reports_command_and_resource_module_offsets() {
                 frame_index: 1,
                 descriptor_sequence: 0,
                 kind: SubmissionKind::Submit,
+                command_buffer_device_masks: Vec::new(),
                 command_buffers: vec![Recording {
                     buffer: lampas_core::ObjectId::from_raw(2),
                     recording: 2,
@@ -896,6 +898,7 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
                 external_handle_types: 0,
                 device_address_alignment: None,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             })),
         },
@@ -927,6 +930,7 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
                 tiling_control: None,
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             })),
         },

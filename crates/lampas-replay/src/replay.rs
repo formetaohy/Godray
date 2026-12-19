@@ -2406,8 +2406,14 @@ impl Replayer {
             ));
         }
         let begin = capture.recording_begin(recording).unwrap_or_default();
-        let begin_info = vk::CommandBufferBeginInfo::default()
+        let mut begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::from_raw(begin.usage));
+        let mut device_group = begin
+            .device_mask
+            .map(|mask| vk::DeviceGroupCommandBufferBeginInfo::default().device_mask(mask));
+        if let Some(group) = device_group.as_mut() {
+            begin_info = begin_info.push_next(group);
+        }
         if self.suspended.is_none() {
             self.active_attachments.clear();
         }
@@ -2610,6 +2616,7 @@ impl Replayer {
         }
         let begin = capture.recording_begin(recording);
         let recorded = begin.as_ref().and_then(|begin| begin.inheritance.clone());
+        let recorded_device_mask = begin.as_ref().and_then(|begin| begin.device_mask);
         let recorded_custom_resolve = recorded
             .as_ref()
             .and_then(|recorded| recorded.custom_resolve.clone());
@@ -2862,9 +2869,14 @@ impl Replayer {
         if let Some(index) = input_attachment_index_info.as_mut() {
             inheritance = inheritance.push_next(index);
         }
-        let begin = vk::CommandBufferBeginInfo::default()
+        let mut begin = vk::CommandBufferBeginInfo::default()
             .flags(flags)
             .inheritance_info(&inheritance);
+        let mut device_group = recorded_device_mask
+            .map(|mask| vk::DeviceGroupCommandBufferBeginInfo::default().device_mask(mask));
+        if let Some(group) = device_group.as_mut() {
+            begin = begin.push_next(group);
+        }
         self.scratch_mark = self.scene.scratch_mark(self.recording_realm);
         check("vkBeginCommandBuffer", unsafe {
             self.realm().device.begin_command_buffer(buffer, &begin)
@@ -7159,6 +7171,7 @@ impl Replayer {
             clear_values,
             attachments,
             sample_locations,
+            device_group,
         } = command
         else {
             unreachable!("render pass begin requires a begin render pass command");
@@ -7265,6 +7278,33 @@ impl Replayer {
         if let Some(locations) = begin_locations.as_mut() {
             info = info.push_next(locations);
         }
+        let device_group_areas: Vec<vk::Rect2D> = device_group
+            .as_ref()
+            .map(|group| {
+                group
+                    .render_areas
+                    .iter()
+                    .map(|area| vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: area.offset[0],
+                            y: area.offset[1],
+                        },
+                        extent: vk::Extent2D {
+                            width: area.extent[0],
+                            height: area.extent[1],
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut device_group_info = device_group.as_ref().map(|group| {
+            vk::DeviceGroupRenderPassBeginInfo::default()
+                .device_mask(group.device_mask)
+                .device_render_areas(&device_group_areas)
+        });
+        if let Some(group) = device_group_info.as_mut() {
+            info = info.push_next(group);
+        }
         unsafe {
             self.realm().device.cmd_begin_render_pass(
                 buffer,
@@ -7312,6 +7352,7 @@ impl Replayer {
             density_map,
             tile_shading,
             multisampled_render_to_single_sampled,
+            device_group,
         } = command
         else {
             unreachable!("dynamic rendering begin requires a begin rendering command");
@@ -7452,6 +7493,33 @@ impl Replayer {
             msaa.p_next = info.p_next;
             info.p_next =
                 (msaa as *const crate::address::MultisampledRenderToSingleSampledInfoExt).cast();
+        }
+        let device_group_areas: Vec<vk::Rect2D> = device_group
+            .as_ref()
+            .map(|group| {
+                group
+                    .render_areas
+                    .iter()
+                    .map(|area| vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: area.offset[0],
+                            y: area.offset[1],
+                        },
+                        extent: vk::Extent2D {
+                            width: area.extent[0],
+                            height: area.extent[1],
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut device_group_info = device_group.as_ref().map(|group| {
+            vk::DeviceGroupRenderPassBeginInfo::default()
+                .device_mask(group.device_mask)
+                .device_render_areas(&device_group_areas)
+        });
+        if let Some(group) = device_group_info.as_mut() {
+            info = info.push_next(group);
         }
         unsafe { self.realm().device.cmd_begin_rendering(buffer, &info) };
         self.in_rendering = true;
@@ -10424,6 +10492,15 @@ impl Replayer {
         if timeline {
             info = info.push_next(&mut timeline_info);
         }
+        let mut device_group_info =
+            (bind.resource_device_index != 0 || bind.memory_device_index != 0).then(|| {
+                vk::DeviceGroupBindSparseInfo::default()
+                    .resource_device_index(bind.resource_device_index)
+                    .memory_device_index(bind.memory_device_index)
+            });
+        if let Some(group) = device_group_info.as_mut() {
+            info = info.push_next(group);
+        }
         check("vkQueueBindSparse", unsafe {
             context
                 .device
@@ -10750,7 +10827,12 @@ impl Replayer {
                 let buffers: Vec<vk::CommandBufferSubmitInfo<'_>> = item
                     .buffers
                     .iter()
-                    .map(|buffer| vk::CommandBufferSubmitInfo::default().command_buffer(*buffer))
+                    .enumerate()
+                    .map(|(index, buffer)| {
+                        vk::CommandBufferSubmitInfo::default()
+                            .command_buffer(*buffer)
+                            .device_mask(submission.command_buffer_device_mask(index))
+                    })
                     .collect();
                 let info = vk::SubmitInfo2::default()
                     .command_buffer_infos(&buffers)
@@ -10787,9 +10869,31 @@ impl Replayer {
                 }
                 let signal_values: Vec<u64> =
                     local_signals.iter().map(|signal| signal.value).collect();
+                let mut wait_device_indices: Vec<u32> =
+                    local_waits.iter().map(|wait| wait.device_index).collect();
+                if injected.is_some() {
+                    wait_device_indices.push(0);
+                }
+                let signal_device_indices: Vec<u32> = local_signals
+                    .iter()
+                    .map(|signal| signal.device_index)
+                    .collect();
+                let command_buffer_device_masks: Vec<u32> = item
+                    .buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| submission.command_buffer_device_mask(index))
+                    .collect();
                 let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
                     .wait_semaphore_values(&wait_values)
                     .signal_semaphore_values(&signal_values);
+                let device_group = wait_device_indices.iter().any(|index| *index != 0)
+                    || signal_device_indices.iter().any(|index| *index != 0)
+                    || command_buffer_device_masks.iter().any(|mask| *mask != 1);
+                let mut device_group_info = vk::DeviceGroupSubmitInfo::default()
+                    .wait_semaphore_device_indices(&wait_device_indices)
+                    .command_buffer_device_masks(&command_buffer_device_masks)
+                    .signal_semaphore_device_indices(&signal_device_indices);
                 let mut info = vk::SubmitInfo::default()
                     .command_buffers(&item.buffers)
                     .wait_semaphores(&wait_semaphores)
@@ -10802,6 +10906,9 @@ impl Replayer {
                         .any(|signal| self.scene.timeline(signal.semaphore));
                 if timeline {
                     info = info.push_next(&mut timeline_info);
+                }
+                if device_group {
+                    info = info.push_next(&mut device_group_info);
                 }
                 unsafe {
                     self.federation.realm(item.realm).device.queue_submit(
@@ -10924,7 +11031,8 @@ impl Replayer {
         Ok(vk::SemaphoreSubmitInfo::default()
             .semaphore(handle)
             .value(signal.value)
-            .stage_mask(vk::PipelineStageFlags2::from_raw(signal.stage_mask)))
+            .stage_mask(vk::PipelineStageFlags2::from_raw(signal.stage_mask))
+            .device_index(signal.device_index))
     }
 
     fn read_buffers(
@@ -13325,6 +13433,7 @@ mod tests {
             semaphore,
             value: 0,
             stage_mask: 0,
+            device_index: 0,
         }
     }
 

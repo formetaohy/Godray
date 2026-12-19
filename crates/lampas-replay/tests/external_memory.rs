@@ -10,6 +10,8 @@ fn memory(external: Option<ExternalMemory>) -> Memory {
         dedicated: None,
         external,
         device_address_alignment: None,
+        allocation_flags: 0,
+        device_mask: 0,
     }
 }
 

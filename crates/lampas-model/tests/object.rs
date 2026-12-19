@@ -6,8 +6,8 @@ use lampas_model::vulkan::{
     Buffer, CuFunction, CuModule, CudaFunction, CudaModule, DedicatedMemory, DescriptorBinding,
     DescriptorBindingContent, DescriptorBufferLayout, DescriptorContent, DescriptorCounts,
     DescriptorKind, DescriptorSetLayout, ExternalFormatProperties, ExternalHandle,
-    ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, Object, OpticalFlowSession,
-    SamplerYcbcrConversion, Tensor, TensorView,
+    ExternalHandleKind, ExternalMemory, Image, Memory, MemoryBinding, MemoryDeviceGroup, Object,
+    OpticalFlowSession, Rect, SamplerYcbcrConversion, Tensor, TensorView,
 };
 
 fn round_trip_object(object: Object) -> Object {
@@ -60,6 +60,13 @@ fn sample_image() -> Image {
             offset: 128,
             size: 4096,
         },
+        memory_group: Some(MemoryDeviceGroup {
+            device_indices: vec![1, 0],
+            split_regions: vec![Rect {
+                offset: [0, 0],
+                extent: [16, 8],
+            }],
+        }),
         video_profiles: Vec::new(),
     }
 }
@@ -74,6 +81,16 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     };
     assert_eq!(decoded.extent, [16, 8, 1]);
     assert_eq!(decoded.external_format, Some(0xfeed_1234));
+    assert_eq!(
+        decoded.memory_group,
+        Some(MemoryDeviceGroup {
+            device_indices: vec![1, 0],
+            split_regions: vec![Rect {
+                offset: [0, 0],
+                extent: [16, 8],
+            }],
+        })
+    );
     assert_eq!(
         decoded.external_properties,
         Some(ExternalFormatProperties {
@@ -156,6 +173,8 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
             origin: Some(ObjectId::from_raw(11)),
         }),
         device_address_alignment: Some(0x10000),
+        allocation_flags: 0x3,
+        device_mask: 0x5,
     };
     let Object::Memory(decoded) = round_trip_object(Object::Memory(memory)) else {
         panic!("expected memory object");
@@ -163,6 +182,8 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
     assert_eq!(decoded.allocation_size, 4096);
     assert_eq!(decoded.memory_type_index, 3);
     assert_eq!(decoded.device_address_alignment, Some(0x10000));
+    assert_eq!(decoded.allocation_flags, 0x3);
+    assert_eq!(decoded.device_mask, 0x5);
     assert_eq!(
         decoded.dedicated,
         Some(DedicatedMemory::Buffer(ObjectId::from_raw(9)))
@@ -192,6 +213,8 @@ fn objects_round_trip_images_memory_and_descriptor_layouts() {
         dedicated: None,
         external: None,
         device_address_alignment: None,
+        allocation_flags: 0,
+        device_mask: 0,
     };
     let Object::Memory(decoded) = round_trip_object(Object::Memory(plain)) else {
         panic!("expected memory object");
@@ -252,6 +275,7 @@ fn buffer_round_trips_extended_usage_flags() {
         external_handle_types: 0,
         device_address_alignment: Some(0x10000),
         memory: MemoryBinding::default(),
+        memory_group: None,
         video_profiles: Vec::new(),
     };
     assert!(buffer.contains_usage(0x100));
@@ -384,6 +408,8 @@ fn object_decode_rejects_unknown_tags_out_of_range_fields_and_missing_dimensions
             origin: None,
         }),
         device_address_alignment: None,
+        allocation_flags: 0,
+        device_mask: 0,
     };
     let mut writer = Writer::new();
     Object::Memory(memory).encode(&mut writer).unwrap();
@@ -559,6 +585,8 @@ fn tensor_objects_views_descriptors_and_dedicated_memory_round_trip() {
         dedicated: Some(DedicatedMemory::Tensor(ObjectId::from_raw(12))),
         external: None,
         device_address_alignment: None,
+        allocation_flags: 0,
+        device_mask: 0,
     };
     let Object::Memory(decoded) = round_trip_object(Object::Memory(memory)) else {
         panic!("expected memory object");
@@ -1020,11 +1048,13 @@ fn custom_resolve_render_pass_and_shader_object_round_trip() {
         present_mode: 2,
         present_timing: false,
         flags: 0x100,
+        device_group_modes: 0x4,
     };
     let Object::Swapchain(decoded) = round_trip_object(Object::Swapchain(swapchain)) else {
         panic!("expected swapchain object");
     };
     assert_eq!(decoded.flags, 0x100);
+    assert_eq!(decoded.device_group_modes, 0x4);
     assert_eq!(
         lampas_model::vulkan::swapchain_image_flags(0x1 | 0x2 | 0x4 | 0x100),
         0x1 | 0x800 | 0x8 | 0x40000

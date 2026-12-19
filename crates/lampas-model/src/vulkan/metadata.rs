@@ -120,6 +120,7 @@ impl InstanceInfo {
 pub struct MemoryHeap {
     pub size: u64,
     pub device_local: bool,
+    pub multi_instance: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +169,7 @@ impl PhysicalDeviceInfo {
         for heap in &self.memory_heaps {
             writer.u64(heap.size);
             writer.bool(heap.device_local);
+            writer.bool(heap.multi_instance);
         }
         writer.count(self.memory_types.len())?;
         for memory_type in &self.memory_types {
@@ -234,6 +236,7 @@ impl PhysicalDeviceInfo {
             memory_heaps.push(MemoryHeap {
                 size: reader.u64()?,
                 device_local: reader.bool()?,
+                multi_instance: reader.bool()?,
             });
         }
         let type_count = reader.count()?;
@@ -477,6 +480,7 @@ impl DeviceQueue {
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
     pub physical_device: u32,
+    pub group_physical_devices: Vec<u32>,
     pub api_version: u32,
     pub flags: u32,
     pub reserved_external_compute_queues: Option<u32>,
@@ -505,6 +509,10 @@ impl DeviceInfo {
         for family in &self.queue_families {
             family.encode(writer)?;
         }
+        writer.count(self.group_physical_devices.len())?;
+        for physical_device in &self.group_physical_devices {
+            writer.u32(*physical_device);
+        }
         Ok(())
     }
 
@@ -529,8 +537,14 @@ impl DeviceInfo {
         for _ in 0..family_count {
             queue_families.push(DeviceQueue::decode(reader)?);
         }
+        let group_count = reader.count()?;
+        let mut group_physical_devices = Vec::with_capacity(group_count.min(64));
+        for _ in 0..group_count {
+            group_physical_devices.push(reader.u32()?);
+        }
         Ok(Self {
             physical_device,
+            group_physical_devices,
             api_version,
             flags,
             reserved_external_compute_queues,

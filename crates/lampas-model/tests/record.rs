@@ -94,6 +94,7 @@ fn simple_record_variants_round_trip_and_report_identity() {
         }),
         Record::Device(DeviceInfo {
             physical_device: 1,
+            group_physical_devices: vec![1, 0],
             api_version: 0x0042_0000,
             flags: 3,
             reserved_external_compute_queues: Some(2),
@@ -184,6 +185,7 @@ fn simple_record_variants_round_trip_and_report_identity() {
             begin: RecordingBegin {
                 usage: 2,
                 inheritance: None,
+                device_mask: None,
             },
         },
         Record::CommandIndex {
@@ -712,6 +714,7 @@ fn recording_inheritance_round_trips_tile_shading() {
         level: 1,
         begin: RecordingBegin {
             usage: 1,
+            device_mask: Some(3),
             inheritance: Some(RecordingInheritance {
                 render_pass: ObjectId::NONE,
                 subpass: 1,
@@ -752,6 +755,91 @@ fn recording_inheritance_round_trips_tile_shading() {
     };
     let decoded = round_trip(&record);
     assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
+    let Record::CommandBuffer { begin, .. } = decoded else {
+        panic!("expected command buffer record");
+    };
+    assert_eq!(begin.device_mask, Some(3));
+}
+
+#[test]
+fn device_group_records_round_trip_arches_and_present_bindings() {
+    use lampas_model::vulkan::{
+        Acquire, Present, PresentSwapchain, SemaphoreSignal, SparseBind, Submission, SubmissionKind,
+    };
+    let records = vec![
+        Record::Submit(Submission {
+            sequence: 1,
+            queue: 2,
+            frame_index: 3,
+            descriptor_sequence: 4,
+            kind: SubmissionKind::Submit2,
+            command_buffers: vec![lampas_model::vulkan::Recording {
+                buffer: ObjectId::from_raw(7),
+                recording: 8,
+            }],
+            command_buffer_device_masks: vec![0x3],
+            waits: vec![SemaphoreSignal {
+                semaphore: ObjectId::from_raw(9),
+                value: 5,
+                stage_mask: 0x10,
+                device_index: 1,
+            }],
+            signals: vec![SemaphoreSignal {
+                semaphore: ObjectId::from_raw(10),
+                value: 0,
+                stage_mask: 0x20,
+                device_index: 1,
+            }],
+            fence: ObjectId::NONE,
+        }),
+        Record::Acquire(Acquire {
+            sequence: 2,
+            queue: 0,
+            swapchain: ObjectId::from_raw(11),
+            image: ObjectId::from_raw(12),
+            image_index: 1,
+            semaphore: Some(ObjectId::from_raw(9)),
+            device_mask: 0x3,
+            frame_index: 3,
+        }),
+        Record::Present(Present {
+            sequence: 3,
+            queue: 0,
+            frame_index: 3,
+            present_id: 6,
+            device_group_mode: 0x8,
+            swapchains: vec![PresentSwapchain {
+                swapchain: ObjectId::from_raw(11),
+                image: ObjectId::from_raw(12),
+                image_index: 1,
+                device_mask: 0x2,
+                timing: None,
+            }],
+            waits: vec![SemaphoreSignal {
+                semaphore: ObjectId::from_raw(10),
+                value: 0,
+                stage_mask: 0,
+                device_index: 0,
+            }],
+        }),
+        Record::SparseBind(SparseBind {
+            sequence: 4,
+            queue: 0,
+            frame_index: 3,
+            resource_device_index: 1,
+            memory_device_index: 1,
+            buffers: Vec::new(),
+            opaque_images: Vec::new(),
+            images: Vec::new(),
+            waits: Vec::new(),
+            signals: Vec::new(),
+        }),
+    ];
+    for record in &records {
+        let decoded = round_trip(record);
+        assert_eq!(format!("{decoded:?}"), format!("{record:?}"));
+        assert_eq!(decoded.chunk_id(), record.chunk_id());
+    }
 }
 
 #[test]

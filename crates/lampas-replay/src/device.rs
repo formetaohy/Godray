@@ -1,6 +1,6 @@
 use std::ffi::{CStr, c_void};
 
-use ash::vk;
+use ash::vk::{self, Handle};
 use lampas_frame::Capture;
 use lampas_model::vulkan::{DeviceQueue, FeatureBlock};
 
@@ -50,6 +50,203 @@ pub fn enumerate_physical_choices(
         })
         .collect();
     Ok((devices, choices))
+}
+
+pub fn enumerate_physical_groups(
+    instance: &ash::Instance,
+    physical_devices: &[vk::PhysicalDevice],
+) -> Result<Vec<Vec<usize>>, Error> {
+    let count = unsafe { instance.enumerate_physical_device_groups_len() }.map_err(|source| {
+        Error::Vulkan {
+            call: "vkEnumeratePhysicalDeviceGroups",
+            source,
+        }
+    })?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut groups = vec![vk::PhysicalDeviceGroupProperties::default(); count];
+    unsafe { instance.enumerate_physical_device_groups(&mut groups) }.map_err(|source| {
+        Error::Vulkan {
+            call: "vkEnumeratePhysicalDeviceGroups",
+            source,
+        }
+    })?;
+    let indices: std::collections::BTreeMap<usize, usize> = physical_devices
+        .iter()
+        .enumerate()
+        .map(|(index, device)| (device.as_raw() as usize, index))
+        .collect();
+    Ok(groups
+        .iter()
+        .map(|group| {
+            group
+                .physical_devices_as_slice()
+                .iter()
+                .filter_map(|device| indices.get(&(device.as_raw() as usize)).copied())
+                .collect()
+        })
+        .collect())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAssignment {
+    pub members: Vec<usize>,
+    pub primary: usize,
+}
+
+pub struct DeviceTarget {
+    pub devices: Vec<Option<String>>,
+    pub primary: usize,
+}
+
+pub fn assign_device_groups(
+    targets: &[DeviceTarget],
+    available: &[PhysicalDeviceChoice],
+    groups: &[Vec<usize>],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<DeviceAssignment>, Error> {
+    if available.is_empty() {
+        return Err(Error::NoPhysicalDevice);
+    }
+    let mut used = vec![false; available.len()];
+    let mut assigned = Vec::with_capacity(targets.len());
+    for (plan_index, target) in targets.iter().enumerate() {
+        if target.devices.len() <= 1 {
+            let device_target = target.devices.first().and_then(|name| name.as_deref());
+            let physical = match device_target.and_then(|name| {
+                available
+                    .iter()
+                    .enumerate()
+                    .find(|(position, choice)| choice.name == name && !used[*position])
+                    .or_else(|| {
+                        available
+                            .iter()
+                            .enumerate()
+                            .find(|(_, choice)| choice.name == name)
+                    })
+                    .map(|(position, _)| position)
+            }) {
+                Some(position) => position,
+                None => available
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| !used[*position])
+                    .max_by_key(|(_, choice)| device_rank(choice.kind))
+                    .or_else(|| {
+                        available
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, choice)| device_rank(choice.kind))
+                    })
+                    .map(|(position, _)| position)
+                    .expect("lampas physical device choices are not empty"),
+            };
+            let reused = used[physical];
+            let name = available[physical].name.as_str();
+            match device_target {
+                Some(name_target) if available[physical].name != *name_target => {
+                    warnings.push(format!(
+                        "the captured device {name_target} is not available, so replay runs on {name}; rendering may differ"
+                    ));
+                }
+                None => warnings.push(format!(
+                    "capture device {plan_index} does not name a physical device, so replay runs on {name}"
+                )),
+                Some(_) => {}
+            }
+            if reused {
+                warnings.push(format!(
+                    "capture device {plan_index} reuses physical device {name}, which another captured device already uses; both realms share one GPU"
+                ));
+            }
+            used[physical] = true;
+            assigned.push(DeviceAssignment {
+                members: vec![physical],
+                primary: 0,
+            });
+            continue;
+        }
+        let count = target.devices.len();
+        let names: Vec<Option<&str>> = target.devices.iter().map(Option::as_deref).collect();
+        let mut candidates: Vec<&Vec<usize>> =
+            groups.iter().filter(|group| group.len() == count).collect();
+        if candidates.is_empty() {
+            let devices = names
+                .iter()
+                .map(|name| name.unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::MissingDeviceGroup { devices });
+        }
+        let score = |group: &Vec<usize>| -> (usize, i64) {
+            let mut matched = vec![false; group.len()];
+            let mut matches = 0usize;
+            for name in &names {
+                if let Some(name) = name
+                    && let Some((slot, _)) =
+                        group.iter().copied().enumerate().find(|(slot, position)| {
+                            !matched[*slot] && available[*position].name == *name
+                        })
+                {
+                    matched[slot] = true;
+                    matches += 1;
+                }
+            }
+            let rank = group
+                .iter()
+                .map(|position| i64::from(device_rank(available[*position].kind)))
+                .sum();
+            (matches, rank)
+        };
+        candidates.sort_by_key(|group| std::cmp::Reverse(score(group)));
+        let source = candidates[0].clone();
+        let mut selected = Vec::with_capacity(count);
+        let mut taken = vec![false; count];
+        for name in &names {
+            if let Some(target_name) = name
+                && let Some((slot, physical)) =
+                    source.iter().copied().enumerate().find(|(slot, physical)| {
+                        !taken[*slot] && available[*physical].name == *target_name
+                    })
+            {
+                taken[slot] = true;
+                selected.push(physical);
+                continue;
+            }
+            let slot = taken
+                .iter()
+                .position(|taken| !*taken)
+                .expect("lampas device group has an unused member");
+            taken[slot] = true;
+            selected.push(source[slot]);
+        }
+        for (position, physical) in selected.iter().copied().enumerate() {
+            let name = available[physical].name.as_str();
+            match names[position] {
+                Some(target_name) if available[physical].name != target_name => {
+                    warnings.push(format!(
+                        "captured device group member {position} device {target_name} is not available, so replay runs that member on {name}; rendering may differ"
+                    ));
+                }
+                None => warnings.push(format!(
+                    "captured device group member {position} does not name a physical device, so replay runs on {name}"
+                )),
+                Some(_) => {}
+            }
+            if used[physical] {
+                warnings.push(format!(
+                    "captured device group member {position} reuses physical device {name}, which another captured device already uses"
+                ));
+            }
+            used[physical] = true;
+        }
+        assigned.push(DeviceAssignment {
+            members: selected,
+            primary: target.primary.min(count.saturating_sub(1)),
+        });
+    }
+    Ok(assigned)
 }
 
 pub fn assign_physical_devices(
@@ -122,10 +319,14 @@ pub fn assign_physical_devices(
 pub struct DevicePlan {
     pub device_index: usize,
     pub physical_device: u32,
+    pub device_group: bool,
+    pub capture_physicals: Vec<u32>,
+    pub primary_position: usize,
     pub profile: Profile,
     pub queues: Vec<lampas_model::vulkan::QueueInfo>,
     pub target_physical_name: Option<String>,
-    pub driver_state: Option<lampas_model::vulkan::DriverState>,
+    pub group_target_names: Vec<Option<String>>,
+    pub driver_states: Vec<lampas_model::vulkan::DriverState>,
 }
 
 #[derive(Clone)]
@@ -145,9 +346,39 @@ impl DevicePlan {
     pub fn of(capture: &Capture, device_index: usize) -> Result<Self, Error> {
         let device = capture.devices.get(device_index).ok_or(Error::NoDevice)?;
         let physical_device = device.physical_device;
+        let device_group = !device.group_physical_devices.is_empty();
+        let mut capture_physicals = if device_group {
+            device.group_physical_devices.clone()
+        } else {
+            vec![physical_device]
+        };
+        let mut primary_position = capture_physicals
+            .iter()
+            .position(|index| *index == physical_device);
+        if primary_position.is_none() {
+            capture_physicals.push(physical_device);
+            primary_position = Some(capture_physicals.len() - 1);
+        }
+        let primary_position = primary_position.expect("primary physical device was inserted");
+        let group_target_names: Vec<Option<String>> = capture_physicals
+            .iter()
+            .map(|index| {
+                capture
+                    .physical_devices
+                    .get(*index as usize)
+                    .map(|physical| physical.name.clone())
+            })
+            .collect();
+        let driver_states: Vec<lampas_model::vulkan::DriverState> = capture_physicals
+            .iter()
+            .filter_map(|index| capture.driver_states.get(index).cloned())
+            .collect();
         Ok(Self {
             device_index,
             physical_device,
+            device_group,
+            capture_physicals,
+            primary_position,
             profile: Profile::of(capture, device_index)?,
             queues: capture
                 .queues
@@ -155,12 +386,17 @@ impl DevicePlan {
                 .filter(|info| info.device as usize == device_index)
                 .copied()
                 .collect(),
-            target_physical_name: capture
-                .physical_devices
-                .get(physical_device as usize)
-                .map(|physical| physical.name.clone()),
-            driver_state: capture.driver_states.get(&physical_device).cloned(),
+            target_physical_name: group_target_names.get(primary_position).cloned().flatten(),
+            group_target_names,
+            driver_states,
         })
+    }
+
+    pub fn target(&self) -> DeviceTarget {
+        DeviceTarget {
+            devices: self.group_target_names.clone(),
+            primary: self.primary_position,
+        }
     }
 }
 
@@ -892,6 +1128,49 @@ mod tests {
             name: name.to_owned(),
             kind,
         }
+    }
+
+    #[test]
+    fn physical_device_group_assignment_matches_capture_order_and_requires_matching_group() {
+        let available = [
+            choice("A", vk::PhysicalDeviceType::DISCRETE_GPU),
+            choice("B", vk::PhysicalDeviceType::INTEGRATED_GPU),
+            choice("C", vk::PhysicalDeviceType::DISCRETE_GPU),
+            choice("D", vk::PhysicalDeviceType::INTEGRATED_GPU),
+        ];
+        let groups = vec![vec![0, 1], vec![2, 3]];
+        let target = DeviceTarget {
+            devices: vec![Some("D".to_owned()), Some("C".to_owned())],
+            primary: 1,
+        };
+        let mut warnings = Vec::new();
+        let assigned = assign_device_groups(&[target], &available, &groups, &mut warnings).unwrap();
+        assert_eq!(
+            assigned,
+            vec![DeviceAssignment {
+                members: vec![3, 2],
+                primary: 1,
+            }]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let target = DeviceTarget {
+            devices: vec![Some("Missing".to_owned()), Some("C".to_owned())],
+            primary: 0,
+        };
+        let mut warnings = Vec::new();
+        let assigned = assign_device_groups(&[target], &available, &groups, &mut warnings).unwrap();
+        assert_eq!(assigned[0].members, vec![2, 3]);
+        assert!(warnings.iter().any(|warning| warning.contains("Missing")));
+
+        let target = DeviceTarget {
+            devices: vec![Some("A".to_owned()), Some("B".to_owned())],
+            primary: 0,
+        };
+        let mut warnings = Vec::new();
+        let error = assign_device_groups(&[target], &available, &[vec![0]], &mut warnings)
+            .expect_err("a multi-device group needs a matching physical device group");
+        assert!(error.to_string().contains("group [A, B]"), "{error}");
     }
 
     #[test]

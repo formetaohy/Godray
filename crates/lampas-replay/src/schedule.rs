@@ -278,6 +278,7 @@ mod tests {
             semaphore,
             value,
             stage_mask: 0,
+            device_index: 0,
         }
     }
 
@@ -293,6 +294,7 @@ mod tests {
             frame_index: 0,
             descriptor_sequence: 0,
             kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
             command_buffers: Vec::new(),
             waits,
             signals,
@@ -305,6 +307,7 @@ mod tests {
             semaphore,
             value: 0,
             stage_mask: 0,
+            device_index: 0,
         }
     }
 
@@ -367,7 +370,7 @@ mod tests {
             image: ObjectId::NONE,
             image_index: 0,
             semaphore: Some(semaphore),
-            device_group: false,
+            device_mask: 1,
             frame_index: 0,
         }));
         let consumer = submission(1, 0, vec![signal(semaphore, 0)], Vec::new());

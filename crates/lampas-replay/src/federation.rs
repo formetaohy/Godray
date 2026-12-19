@@ -1,6 +1,6 @@
 use std::ffi::CStr;
 
-use ash::vk::{self, Handle};
+use ash::vk;
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 
@@ -148,11 +148,12 @@ impl Federation {
         {
             instance_extension_names.push("VK_EXT_debug_utils".to_owned());
         }
-        let captured_with_driver_state: Vec<u32> = plans
+        let mut captured_with_driver_state: Vec<u32> = plans
             .iter()
-            .filter(|plan| plan.driver_state.is_some())
-            .map(|plan| plan.physical_device)
+            .flat_map(|plan| plan.driver_states.iter().map(|state| state.physical_device))
             .collect();
+        captured_with_driver_state.sort_unstable();
+        captured_with_driver_state.dedup();
         let driver_state_extension = !captured_with_driver_state.is_empty();
         if driver_state_extension {
             if available_instance_extensions
@@ -260,40 +261,50 @@ impl Federation {
             None
         };
         let (physical_devices, choices) = crate::device::enumerate_physical_choices(&instance)?;
-        let targets: Vec<Option<&str>> = plans
-            .iter()
-            .map(|plan| plan.target_physical_name.as_deref())
-            .collect();
-        let assigned = crate::device::assign_physical_devices(&targets, &choices, &mut warnings)?;
+        let groups = if plans.iter().any(|plan| plan.group_target_names.len() > 1) {
+            crate::device::enumerate_physical_groups(&instance, &physical_devices)?
+        } else {
+            Vec::new()
+        };
+        let targets: Vec<crate::device::DeviceTarget> =
+            plans.iter().map(|plan| plan.target()).collect();
+        let assigned =
+            crate::device::assign_device_groups(&targets, &choices, &groups, &mut warnings)?;
         if driver_state_extension
             && instance_extension_names
                 .iter()
                 .any(|extension| extension == crate::driver_state::EXTENSION)
         {
-            let mut restored = std::collections::BTreeSet::new();
-            for index in 0..plans.len() {
-                let physical = physical_devices[assigned[index]];
-                if !restored.insert(physical.as_raw()) {
-                    continue;
+            let mut restore_targets: std::collections::BTreeMap<
+                usize,
+                Vec<(u32, &lampas_model::vulkan::DriverState)>,
+            > = std::collections::BTreeMap::new();
+            for (plan, assignment) in plans.iter().zip(assigned.iter()) {
+                for (position, capture_physical) in plan.capture_physicals.iter().enumerate() {
+                    let Some(replay_physical) = assignment.members.get(position).copied() else {
+                        continue;
+                    };
+                    if let Some(state) = plan
+                        .driver_states
+                        .iter()
+                        .find(|state| state.physical_device == *capture_physical)
+                    {
+                        restore_targets
+                            .entry(replay_physical)
+                            .or_default()
+                            .push((*capture_physical, state));
+                    }
                 }
-                let candidates: Vec<(u32, &lampas_model::vulkan::DriverState)> = plans
-                    .iter()
-                    .enumerate()
-                    .filter(|(position, _)| assigned[*position] == assigned[index])
-                    .filter_map(|(_, candidate)| {
-                        candidate
-                            .driver_state
-                            .as_ref()
-                            .map(|state| (candidate.physical_device, state))
-                    })
-                    .collect();
+            }
+            for (physical_index, candidates) in restore_targets {
+                let physical = physical_devices[physical_index];
                 let Some((captured, state)) = candidates.first() else {
                     continue;
                 };
                 if candidates.iter().skip(1).any(|(_, other)| *other != *state) {
                     warnings.push(format!(
                         "the capture holds conflicting application driver states for physical device(s) mapped to {}, so replay restores only captured physical device {captured}",
-                        choices[assigned[index]].name
+                        choices[physical_index].name
                     ));
                 }
                 match crate::driver_state::restore(&entry, &instance, physical, state) {
@@ -305,7 +316,7 @@ impl Federation {
                         warnings.push(format!(
                             "captured application driver state for physical device {captured} has compatibility UUID {} but {} reports {}; replay continues without restored driver state",
                             crate::driver_state::uuid_text(&state.compat_uuid),
-                            choices[assigned[index]].name,
+                            choices[physical_index].name,
                             crate::driver_state::uuid_text(&actual)
                         ));
                     }
@@ -332,9 +343,22 @@ impl Federation {
             let entry_ref = &entry;
             let instance_ref = &instance;
             for (index, plan) in plans.iter().enumerate() {
-                let physical = physical_devices[assigned[index]];
+                let assignment = &assigned[index];
+                let selected: Vec<vk::PhysicalDevice> = assignment
+                    .members
+                    .iter()
+                    .map(|position| physical_devices[*position])
+                    .collect();
+                let primary = assignment.primary;
                 handles.push(scope.spawn(move || {
-                    Realm::create_planned(entry_ref, instance_ref, plan, physical, probe_features)
+                    Realm::create_planned(
+                        entry_ref,
+                        instance_ref,
+                        plan,
+                        &selected,
+                        primary,
+                        probe_features,
+                    )
                 }));
             }
             handles

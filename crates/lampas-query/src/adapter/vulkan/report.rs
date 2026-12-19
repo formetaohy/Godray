@@ -1540,6 +1540,25 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 if !submission.signals.is_empty() {
                     detail.push_str(&format!(" signal={}", signals_summary(&submission.signals)));
                 }
+                if submission
+                    .command_buffers
+                    .iter()
+                    .enumerate()
+                    .any(|(index, _)| submission.command_buffer_device_mask(index) != 1)
+                {
+                    detail.push_str(&format!(
+                        " deviceMasks={}",
+                        submission
+                            .command_buffers
+                            .iter()
+                            .enumerate()
+                            .map(|(index, _)| submission
+                                .command_buffer_device_mask(index)
+                                .to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
                 out.push_str(&format!(
                     "{} submit {} {} {detail}\n",
                     submission.sequence,
@@ -1565,6 +1584,23 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 ));
                 if !present.waits.is_empty() {
                     detail.push_str(&format!(" wait={}", signals_summary(&present.waits)));
+                }
+                if present.device_group_mode != 0
+                    || present
+                        .swapchains
+                        .iter()
+                        .any(|entry| entry.device_mask != 1)
+                {
+                    detail.push_str(&format!(
+                        " deviceMask={} presentMode={:#x}",
+                        present
+                            .swapchains
+                            .iter()
+                            .map(|entry| entry.device_mask.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        present.device_group_mode
+                    ));
                 }
                 out.push_str(&format!(
                     "{} present {} {} {detail}\n",
@@ -1869,8 +1905,13 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 rows += 1;
             }
             FrameOp::Acquire(acquire) => {
+                let mask = if acquire.device_mask != 1 {
+                    format!(" deviceMask={}", acquire.device_mask)
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "{} acquire {} {} {} image={} sem={}\n",
+                    "{} acquire {} {} {} image={} sem={}{mask}\n",
                     acquire.sequence,
                     queue_text(capture, acquire.queue),
                     queue_family(capture, acquire.queue),
@@ -1895,6 +1936,12 @@ pub fn submissions(capture: &Capture, frame: u32) -> String {
                 }
                 if !bind.signals.is_empty() {
                     detail.push_str(&format!(" signal={}", signals_summary(&bind.signals)));
+                }
+                if bind.resource_device_index != 0 || bind.memory_device_index != 0 {
+                    detail.push_str(&format!(
+                        " resourceDevice={} memoryDevice={}",
+                        bind.resource_device_index, bind.memory_device_index
+                    ));
                 }
                 out.push_str(&format!(
                     "{} sparse {} {} {detail}\n",
@@ -1924,11 +1971,15 @@ fn signals_summary(signals: &[lampas_model::vulkan::SemaphoreSignal]) -> String 
     signals
         .iter()
         .map(|signal| {
-            if signal.value == 0 {
+            let mut text = if signal.value == 0 {
                 signal.semaphore.raw().to_string()
             } else {
                 format!("{}:{}", signal.semaphore.raw(), signal.value)
+            };
+            if signal.device_index != 0 {
+                text.push_str(&format!("@d{}", signal.device_index));
             }
+            text
         })
         .collect::<Vec<_>>()
         .join(",")

@@ -70,6 +70,8 @@ fn base_capture() -> Capture {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -103,6 +105,7 @@ fn base_capture() -> Capture {
 
             initial_layout: 0,
             memory: MemoryBinding::default(),
+            memory_group: None,
             video_profiles: Vec::new(),
         }),
     );
@@ -135,6 +138,7 @@ fn submit(
         frame_index: frame,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: vec![Recording {
             buffer: id(100 + recording),
             recording,
@@ -159,6 +163,7 @@ fn signal(target: ObjectId) -> SemaphoreSignal {
         semaphore: target,
         value: 0,
         stage_mask: 0,
+        device_index: 0,
     }
 }
 
@@ -167,6 +172,7 @@ fn signal_value(target: ObjectId, value: u64) -> SemaphoreSignal {
         semaphore: target,
         value,
         stage_mask: 0,
+        device_index: 0,
     }
 }
 
@@ -241,7 +247,7 @@ fn acquire(sequence: u64, frame: u32, semaphore: Option<ObjectId>) -> FrameOp {
         image: ObjectId::NONE,
         image_index: 0,
         semaphore,
-        device_group: false,
+        device_mask: 1,
         frame_index: frame,
     })
 }
@@ -251,6 +257,8 @@ fn sparse_bind(sequence: u64, frame: u32) -> FrameOp {
         sequence,
         queue: 0,
         frame_index: frame,
+        resource_device_index: 0,
+        memory_device_index: 0,
         buffers: Vec::new(),
         opaque_images: Vec::new(),
         images: Vec::new(),
@@ -622,6 +630,8 @@ fn frame_frontier_orders_synchronized_waits_signals_and_ownership() {
         sequence: 2,
         queue: 0,
         frame_index: 1,
+        resource_device_index: 0,
+        memory_device_index: 0,
         buffers: Vec::new(),
         opaque_images: Vec::new(),
         images: Vec::new(),
@@ -657,6 +667,7 @@ fn frame_frontier_orders_synchronized_waits_signals_and_ownership() {
         frame_index: 0,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: Vec::new(),
         waits: Vec::new(),
         signals: vec![signal(semaphore())],
@@ -898,6 +909,8 @@ fn frame_analysis_stays_consistent_across_frames_sparse_ops_and_large_submission
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -1112,6 +1125,8 @@ fn video_decode_and_encode_barriers_use_vulkan_stage_and_access_bits() {
             device_address_alignment: None,
 
             memory: MemoryBinding::default(),
+
+            memory_group: None,
             video_profiles: Vec::new(),
         }),
     );

@@ -277,6 +277,8 @@ mod tests {
             device_address_alignment: None,
 
             memory: MemoryBinding::default(),
+
+            memory_group: None,
             video_profiles: Vec::new(),
         })
     }
@@ -434,6 +436,7 @@ mod tests {
             tiling_control: None,
             initial_layout: 0,
             memory: MemoryBinding::default(),
+            memory_group: None,
             video_profiles: Vec::new(),
         });
         let replacement: Vec<u8> = (0..20).collect();

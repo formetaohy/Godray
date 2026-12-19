@@ -38,6 +38,7 @@ fn validation() -> Validation {
 fn device_info() -> DeviceInfo {
     DeviceInfo {
         physical_device: 0,
+        group_physical_devices: Vec::new(),
         api_version: 0,
         flags: 0,
         reserved_external_compute_queues: None,
@@ -59,6 +60,7 @@ fn buffer(size: u64) -> Object {
         external_handle_types: 0,
         device_address_alignment: None,
         memory: MemoryBinding::default(),
+        memory_group: None,
         video_profiles: Vec::new(),
     })
 }
@@ -382,6 +384,7 @@ fn multi_device_capture_attributes_resources_and_submissions() {
             frame_index: 0,
             descriptor_sequence: 0,
             kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
             command_buffers: Vec::new(),
             waits: Vec::new(),
             signals: Vec::new(),

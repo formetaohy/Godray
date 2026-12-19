@@ -3226,6 +3226,7 @@ pub unsafe extern "system" fn get_swapchain_images(
             tiling_control: None,
             initial_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
             memory: lampas_model::vulkan::MemoryBinding::default(),
+            memory_group: None,
             video_profiles: Vec::new(),
         });
         let pixel_format = translate::pixel_format(format);
@@ -3313,7 +3314,7 @@ pub unsafe extern "system" fn acquire_next_image(
     let _stage = crate::order::stage_gate();
     let _order = crate::order::submission_order();
     let mut layer = state::layer();
-    layer.record_acquire(swapchain, index, semaphore, false, None);
+    layer.record_acquire(swapchain, index, semaphore, 1, None);
     result
 }
 
@@ -3354,14 +3355,7 @@ pub unsafe extern "system" fn acquire_next_image2(
     let _stage = crate::order::stage_gate();
     let _order = crate::order::submission_order();
     let mut layer = state::layer();
-    layer.record_acquire(
-        info.swapchain,
-        index,
-        semaphore,
-        info.device_mask != 0 && info.device_mask != 1,
-        None,
-    );
-    crate::capability::audit_acquire(info.device_mask);
+    layer.record_acquire(info.swapchain, index, semaphore, info.device_mask, None);
     result
 }
 
@@ -3407,12 +3401,15 @@ pub unsafe extern "system" fn allocate_memory(
         }
     }
     let created = unsafe { *memory };
+    let (allocation_flags, device_mask) = translate::chain_memory_allocate_flags(info.p_next);
     let object = Object::Memory(Memory {
         allocation_size: info.allocation_size,
         memory_type_index: info.memory_type_index,
         dedicated: dedicated_target(info.p_next),
         external,
         device_address_alignment: crate::translate::chain_device_address_alignment(info.p_next),
+        allocation_flags,
+        device_mask,
     });
     state::register_object_shared(
         device,
@@ -3919,9 +3916,9 @@ pub unsafe extern "system" fn bind_buffer_memory2(
         if !state::tables().capturing() {
             continue;
         }
-        crate::capability::audit_bind_memory(bind.p_next);
         let size = buffer_memory_size(&next, device, bind.buffer);
         state::bind_memory_shared(buffer, memory, bind.memory_offset, size);
+        state::set_memory_group_shared(buffer, buffer_memory_device_group(bind.p_next));
         audit_android_buffer(buffer, memory);
         state::probe_buffer_address_shared(device, bind.buffer);
     }
@@ -3948,17 +3945,99 @@ pub unsafe extern "system" fn bind_image_memory2(
     }
     let binds = unsafe { std::slice::from_raw_parts(binds, bind_count as usize) };
     for bind in binds {
-        crate::capability::audit_bind_memory(bind.p_next);
         let size = image_memory_size(&next, device, bind.image);
         let image = state::object_id_of(ObjectKind::Image, handle_of(bind.image));
         let memory = state::object_id_of(ObjectKind::Memory, handle_of(bind.memory));
         state::bind_memory_shared(image, memory, bind.memory_offset, size);
+        state::set_memory_group_shared(image, image_memory_device_group(bind.p_next));
         let android = crate::android::import_of_memory(memory);
         state::set_image_android_shared(image, android);
         audit_android_image(image, android);
         state::probe_linear_image_shared(device, image);
     }
     result
+}
+
+fn buffer_memory_device_group(
+    p_next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::MemoryDeviceGroup> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::BindBufferMemoryDeviceGroupInfo<'_>>(
+            p_next,
+            vk::StructureType::BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let device_indices = if info.device_index_count == 0 {
+        Vec::new()
+    } else if info.p_device_indices.is_null() {
+        state::blocker_now(
+            "vkBindBufferMemory2 carried VkBindBufferMemoryDeviceGroupInfo with a null device index array, so the capture is marked unsupported"
+                .to_owned(),
+        );
+        return None;
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_device_indices, info.device_index_count as usize)
+        }
+        .to_vec()
+    };
+    Some(lampas_model::vulkan::MemoryDeviceGroup {
+        device_indices,
+        split_regions: Vec::new(),
+    })
+}
+
+fn image_memory_device_group(
+    p_next: *const std::ffi::c_void,
+) -> Option<lampas_model::vulkan::MemoryDeviceGroup> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::BindImageMemoryDeviceGroupInfo<'_>>(
+            p_next,
+            vk::StructureType::BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let device_indices = if info.device_index_count == 0 {
+        Vec::new()
+    } else if info.p_device_indices.is_null() {
+        state::blocker_now(
+            "vkBindImageMemory2 carried VkBindImageMemoryDeviceGroupInfo with a null device index array, so the capture is marked unsupported"
+                .to_owned(),
+        );
+        return None;
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(info.p_device_indices, info.device_index_count as usize)
+        }
+        .to_vec()
+    };
+    let split_regions = if info.split_instance_bind_region_count == 0 {
+        Vec::new()
+    } else if info.p_split_instance_bind_regions.is_null() {
+        state::blocker_now(
+            "vkBindImageMemory2 carried VkBindImageMemoryDeviceGroupInfo with a null split instance bind region array, so the capture is marked unsupported"
+                .to_owned(),
+        );
+        return None;
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_split_instance_bind_regions,
+                info.split_instance_bind_region_count as usize,
+            )
+        }
+        .iter()
+        .map(|region| lampas_model::vulkan::Rect {
+            offset: [region.offset.x, region.offset.y],
+            extent: [region.extent.width, region.extent.height],
+        })
+        .collect()
+    };
+    Some(lampas_model::vulkan::MemoryDeviceGroup {
+        device_indices,
+        split_regions,
+    })
 }
 
 pub unsafe extern "system" fn map_memory(

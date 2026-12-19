@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 
-use ash::vk;
+use ash::vk::{self, Handle};
 use lampas_frame::Capture;
 use lampas_model::vulkan::SamplerCustomBorderColor;
 
@@ -69,10 +69,26 @@ impl Realm {
     ) -> Result<Self, Error> {
         let plan = DevicePlan::of(capture, device_index)?;
         let (devices, choices) = crate::device::enumerate_physical_choices(instance)?;
-        let target = plan.target_physical_name.as_deref();
-        let assigned = crate::device::assign_physical_devices(&[target], &choices, warnings)?;
-        let realm =
-            Self::create_planned(entry, instance, &plan, devices[assigned[0]], probe_features)?;
+        let target = plan.target();
+        let groups = if target.devices.len() > 1 {
+            crate::device::enumerate_physical_groups(instance, &devices)?
+        } else {
+            Vec::new()
+        };
+        let assigned = crate::device::assign_device_groups(&[target], &choices, &groups, warnings)?;
+        let selected: Vec<vk::PhysicalDevice> = assigned[0]
+            .members
+            .iter()
+            .map(|position| devices[*position])
+            .collect();
+        let realm = Self::create_planned(
+            entry,
+            instance,
+            &plan,
+            &selected,
+            assigned[0].primary,
+            probe_features,
+        )?;
         warnings.extend(realm.warnings.iter().cloned());
         Ok(realm)
     }
@@ -81,9 +97,16 @@ impl Realm {
         entry: &ash::Entry,
         instance: &ash::Instance,
         plan: &DevicePlan,
-        physical: vk::PhysicalDevice,
+        physical_devices: &[vk::PhysicalDevice],
+        primary: usize,
         probe_features: bool,
     ) -> Result<Self, Error> {
+        let Some(&physical) = physical_devices.get(primary) else {
+            return Err(Error::NoPhysicalDevice);
+        };
+        if physical_devices.is_empty() || primary >= physical_devices.len() {
+            return Err(Error::NoPhysicalDevice);
+        }
         let device_index = plan.device_index;
         let mut profile = plan.profile.clone();
         if probe_features {
@@ -109,6 +132,17 @@ impl Realm {
             return Err(Error::UnsupportedFeatures {
                 features: unsupported.join(", "),
             });
+        }
+        for &member in physical_devices {
+            if member.as_raw() == physical.as_raw() {
+                continue;
+            }
+            let unsupported = profile.missing_features(entry, instance, member)?;
+            if !unsupported.is_empty() {
+                return Err(Error::UnsupportedFeatures {
+                    features: unsupported.join(", "),
+                });
+            }
         }
         let format_capabilities = profile.format_capabilities();
         let family_properties =
@@ -231,17 +265,25 @@ impl Realm {
                 }
             });
         let feature_head = chain.head();
+        let mut device_group = if physical_devices.len() > 1 || plan.device_group {
+            Some(vk::DeviceGroupDeviceCreateInfo::default().physical_devices(physical_devices))
+        } else {
+            None
+        };
+        let mut head = feature_head;
+        if let Some(info) = external_compute.as_mut() {
+            info.p_next = head;
+            head = std::ptr::from_ref(info).cast();
+        }
+        if let Some(group) = device_group.as_mut() {
+            group.p_next = head;
+            head = std::ptr::from_ref(group).cast();
+        }
         let mut create_info = vk::DeviceCreateInfo::default()
             .flags(vk::DeviceCreateFlags::from_raw(profile.device_flags()))
             .queue_create_infos(&create_infos)
             .enabled_extension_names(&enabled_extension_pointers);
-        create_info.p_next = match external_compute.as_mut() {
-            Some(info) => {
-                info.p_next = feature_head;
-                std::ptr::from_ref(info).cast()
-            }
-            None => feature_head,
-        };
+        create_info.p_next = head;
         trace("creating device");
         let device =
             unsafe { instance.create_device(physical, &create_info, None) }.map_err(|source| {
@@ -749,6 +791,8 @@ impl Realm {
             None,
             None,
             None,
+            0,
+            0,
         )
     }
 
@@ -767,6 +811,8 @@ impl Realm {
             None,
             Some(tensor),
             None,
+            0,
+            0,
         )
     }
 
@@ -779,9 +825,19 @@ impl Realm {
         external: Option<crate::external::Allocation>,
         tensor_dedicated: Option<u64>,
         address_alignment: Option<u32>,
+        allocation_flags: u32,
+        device_mask: u32,
     ) -> Result<vk::DeviceMemory, Error> {
-        let mut flags =
-            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let needs_device_address = device_address || address_alignment.is_some();
+        let effective_flags = allocation_flags
+            | if needs_device_address {
+                vk::MemoryAllocateFlags::DEVICE_ADDRESS.as_raw()
+            } else {
+                0
+            };
+        let mut flags = vk::MemoryAllocateFlagsInfo::default()
+            .flags(vk::MemoryAllocateFlags::from_raw(effective_flags))
+            .device_mask(device_mask);
         let mut dedicated = dedicated;
         let mut tensor_dedicated = tensor_dedicated.map(|tensor| {
             lampas_model::vulkan::tensor::MemoryDedicatedAllocateInfoTensorArm {
@@ -866,7 +922,7 @@ impl Realm {
             raw.p_next = chain;
             chain = (raw as *const BufferDeviceAddressAlignmentAllocateInfoValve).cast();
         }
-        if device_address || address_alignment.is_some() {
+        if effective_flags != 0 || device_mask != 0 {
             flags.p_next = chain;
             chain = (&flags as *const vk::MemoryAllocateFlagsInfo<'_>).cast();
         }
@@ -1042,6 +1098,12 @@ fn load_optional(instance: &ash::Instance, handle: vk::Device) -> crate::context
             .map(|pointer| unsafe { std::mem::transmute(pointer) }),
         bind_index_buffer2: command_pointer(instance, handle, c"vkCmdBindIndexBuffer2")
             .or_else(|| command_pointer(instance, handle, c"vkCmdBindIndexBuffer2KHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+        bind_buffer_memory2: command_pointer(instance, handle, c"vkBindBufferMemory2")
+            .or_else(|| command_pointer(instance, handle, c"vkBindBufferMemory2KHR"))
+            .map(|pointer| unsafe { std::mem::transmute(pointer) }),
+        bind_image_memory2: command_pointer(instance, handle, c"vkBindImageMemory2")
+            .or_else(|| command_pointer(instance, handle, c"vkBindImageMemory2KHR"))
             .map(|pointer| unsafe { std::mem::transmute(pointer) }),
         set_depth_bias2: None,
         set_alpha_to_coverage_enable: None,

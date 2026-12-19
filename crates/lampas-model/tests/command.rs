@@ -3,12 +3,13 @@ use lampas_core::binary::{Reader, Writer};
 use lampas_image::ClearValue;
 use lampas_model::Error;
 use lampas_model::vulkan::command::tag;
+use lampas_model::vulkan::command::{put_device_group_render_pass, put_rect};
 use lampas_model::vulkan::{
     AccelerationStructureBuild, BufferSlice, BuildGeometry, BuildRange, BuildRanges, Command,
-    ComputePipeline, ExtGeneratedCommandsInfo, GeneratedCommandsInfo, HostEvent, HostEventKind,
-    Indirect2Dispatch, IndirectBuild, MicromapBuild, MicromapGeometry, MicromapUsageCount, Object,
-    PipelineLayout, PipelineStage, PushConstantRange, Rect, SbtRegion, Specialization,
-    SubresourceLayers, SubresourceRange,
+    ComputePipeline, DeviceGroupRenderPass, ExtGeneratedCommandsInfo, GeneratedCommandsInfo,
+    HostEvent, HostEventKind, Indirect2Dispatch, IndirectBuild, MicromapBuild, MicromapGeometry,
+    MicromapUsageCount, Object, PipelineLayout, PipelineStage, PushConstantRange, Rect, SbtRegion,
+    Specialization, SubresourceLayers, SubresourceRange,
 };
 
 fn sample_range() -> SubresourceRange {
@@ -1388,6 +1389,7 @@ fn begin_rendering_round_trips_tile_shading() {
     };
     writer.bool(true);
     multisampled.encode(&mut writer);
+    put_device_group_render_pass(&mut writer, &None).unwrap();
     let bytes = writer.finish();
     let mut reader = Reader::new(&bytes);
     let command = Command::decode(&mut reader).unwrap();
@@ -2431,4 +2433,59 @@ fn address_command_flags_and_strides_decode_and_label() {
         command => panic!("unexpected command {command:?}"),
     }
     reader.finish().unwrap();
+}
+
+#[test]
+fn begin_render_pass_decodes_device_group_mask_and_render_areas() {
+    let mut writer = Writer::new();
+    writer.u8(tag::BEGIN_RENDER_PASS);
+    writer.u32(3);
+    writer.u32(4);
+    put_rect(
+        &mut writer,
+        &Rect {
+            offset: [0, 0],
+            extent: [32, 16],
+        },
+    );
+    writer.u32(0);
+    writer.count(0).unwrap();
+    writer.count(0).unwrap();
+    writer.count(0).unwrap();
+    put_device_group_render_pass(
+        &mut writer,
+        &Some(DeviceGroupRenderPass {
+            device_mask: 0x3,
+            render_areas: vec![
+                Rect {
+                    offset: [0, 0],
+                    extent: [16, 16],
+                },
+                Rect {
+                    offset: [16, 0],
+                    extent: [16, 16],
+                },
+            ],
+        }),
+    )
+    .unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    match &command {
+        Command::BeginRenderPass {
+            framebuffer,
+            render_pass,
+            device_group,
+            ..
+        } => {
+            assert_eq!(*framebuffer, ObjectId::from_raw(3));
+            assert_eq!(*render_pass, ObjectId::from_raw(4));
+            assert_eq!(device_group.as_ref().unwrap().device_mask, 0x3);
+            assert_eq!(device_group.as_ref().unwrap().render_areas.len(), 2);
+        }
+        other => panic!("expected begin render pass, got {other:?}"),
+    }
+    assert!(command.to_string().contains("deviceMask=0x3"));
 }

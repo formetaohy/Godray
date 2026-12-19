@@ -469,6 +469,7 @@ mod tests {
                 present_mode: 2,
                 present_timing: true,
                 flags: 0x200,
+                device_group_modes: 0,
             }),
         );
         capture.frame_ops.push(FrameOp::Present(Present {
@@ -476,10 +477,12 @@ mod tests {
             queue: 0,
             frame_index: 1,
             present_id: 4,
+            device_group_mode: 0,
             swapchains: vec![PresentSwapchain {
                 swapchain,
                 image: ObjectId::NONE,
                 image_index: 0,
+                device_mask: 1,
                 timing: Some(PresentTimingRequest {
                     flags: 1,
                     target_time: 100,

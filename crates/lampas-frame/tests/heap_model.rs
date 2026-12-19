@@ -63,6 +63,7 @@ fn buffer(size: u64, memory: MemoryBinding) -> Object {
         external_handle_types: 0,
         device_address_alignment: None,
         memory,
+        memory_group: None,
         video_profiles: Vec::new(),
     })
 }
@@ -174,6 +175,7 @@ fn submit(capture: &mut Capture, sequence: u64, commands: Vec<Command>) {
         frame_index: 0,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: vec![Recording {
             buffer: id(101),
             recording: 1,

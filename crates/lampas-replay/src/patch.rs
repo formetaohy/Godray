@@ -2873,6 +2873,8 @@ mod tests {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -3352,6 +3354,8 @@ mod tests {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -3586,6 +3590,8 @@ mod tests {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -3753,6 +3759,8 @@ mod tests {
                     device_address_alignment: None,
 
                     memory: MemoryBinding::default(),
+
+                    memory_group: None,
                     video_profiles: Vec::new(),
                 }),
             );
@@ -4065,6 +4073,7 @@ mod tests {
                 external_handle_types: 0,
                 device_address_alignment: None,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );

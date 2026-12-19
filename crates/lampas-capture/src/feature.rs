@@ -29,6 +29,7 @@ impl FeatureChain {
                 || structure_type == LOADER_DEVICE_CREATE_INFO
                 || structure_type
                     == lampas_model::vulkan::external_compute::STRUCTURE_TYPE_EXTERNAL_COMPUTE_QUEUE_DEVICE_CREATE_INFO_NV
+                || structure_type == vk::StructureType::DEVICE_GROUP_DEVICE_CREATE_INFO.as_raw()
             {
                 continue;
             }

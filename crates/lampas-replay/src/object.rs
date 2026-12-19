@@ -423,6 +423,8 @@ fn allocate_dedicated(
                 None,
                 None,
                 None,
+                0,
+                0,
             )?
         }
         Resource::Tensor(tensor) => context.allocate_memory_tensor_dedicated(
@@ -3152,9 +3154,30 @@ impl Scene {
             device_address,
             warnings,
         )?;
-        check("vkBindBufferMemory", unsafe {
-            context.device.bind_buffer_memory(handle, memory, offset)
-        })?;
+        if let Some(group) = &buffer.memory_group {
+            let call = context
+                .optional
+                .bind_buffer_memory2
+                .ok_or(Error::MissingExtension("VK_KHR_bind_memory2"))?;
+            let mut group_info = vk::BindBufferMemoryDeviceGroupInfo::default()
+                .device_indices(&group.device_indices);
+            let mut info = vk::BindBufferMemoryInfo::default()
+                .buffer(handle)
+                .memory(memory)
+                .memory_offset(offset);
+            info = info.push_next(&mut group_info);
+            let result = unsafe { call(context.device.handle(), 1, &info) };
+            if result != vk::Result::SUCCESS {
+                return Err(Error::Vulkan {
+                    call: "vkBindBufferMemory2",
+                    source: result,
+                });
+            }
+        } else {
+            check("vkBindBufferMemory", unsafe {
+                context.device.bind_buffer_memory(handle, memory, offset)
+            })?;
+        }
         Ok(())
     }
 
@@ -3384,6 +3407,8 @@ impl Scene {
             allocation,
             tensor_dedicated,
             memory.device_address_alignment,
+            memory.allocation_flags,
+            memory.device_mask,
         )?;
         if export_required {
             if export_handle.is_none() && !self.external_fallback_warned {
@@ -3680,9 +3705,47 @@ impl Scene {
             false,
             warnings,
         )?;
-        check("vkBindImageMemory", unsafe {
-            context.device.bind_image_memory(handle, memory, offset)
-        })?;
+        if let Some(group) = &image.memory_group
+            && !emulated
+        {
+            let call = context
+                .optional
+                .bind_image_memory2
+                .ok_or(Error::MissingExtension("VK_KHR_bind_memory2"))?;
+            let regions: Vec<vk::Rect2D> = group
+                .split_regions
+                .iter()
+                .map(|region| vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: region.offset[0],
+                        y: region.offset[1],
+                    },
+                    extent: vk::Extent2D {
+                        width: region.extent[0],
+                        height: region.extent[1],
+                    },
+                })
+                .collect();
+            let mut group_info = vk::BindImageMemoryDeviceGroupInfo::default()
+                .device_indices(&group.device_indices)
+                .split_instance_bind_regions(&regions);
+            let mut info = vk::BindImageMemoryInfo::default()
+                .image(handle)
+                .memory(memory)
+                .memory_offset(offset);
+            info = info.push_next(&mut group_info);
+            let result = unsafe { call(context.device.handle(), 1, &info) };
+            if result != vk::Result::SUCCESS {
+                return Err(Error::Vulkan {
+                    call: "vkBindImageMemory2",
+                    source: result,
+                });
+            }
+        } else {
+            check("vkBindImageMemory", unsafe {
+                context.device.bind_image_memory(handle, memory, offset)
+            })?;
+        }
         Ok(())
     }
 

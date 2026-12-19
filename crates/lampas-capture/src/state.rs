@@ -2959,6 +2959,19 @@ pub fn bind_memory_shared(id: ObjectId, memory: ObjectId, offset: u64, size: u64
     }
 }
 
+pub fn set_memory_group_shared(
+    id: ObjectId,
+    group: Option<lampas_model::vulkan::MemoryDeviceGroup>,
+) {
+    let changed = tables()
+        .pending_read()
+        .get(&id)
+        .is_some_and(|entry| entry.object.memory_group() != group.as_ref());
+    if changed {
+        update_object_shared(id, |object| object.set_memory_group(group));
+    }
+}
+
 fn register_memory_owner(id: ObjectId, memory: ObjectId, offset: u64) {
     let _ = offset;
     if !matches!(
@@ -4070,7 +4083,7 @@ impl Layer {
         swapchain: vk::SwapchainKHR,
         image_index: u32,
         semaphore: Option<ObjectId>,
-        device_group: bool,
+        device_mask: u32,
         queue: Option<vk::Queue>,
     ) {
         if !self.capturing() {
@@ -4122,7 +4135,7 @@ impl Layer {
             image: image.unwrap_or(ObjectId::NONE),
             image_index,
             semaphore,
-            device_group,
+            device_mask,
             frame_index: self.present_count + 1,
         }));
     }
@@ -6594,6 +6607,7 @@ mod tests {
             semaphore: id,
             value: 0,
             stage_mask: 0,
+            device_index: 0,
         };
         note_binary_semaphores(&[], &[signal(semaphore)]);
         note_binary_semaphores(&[], &[signal(timeline)]);
@@ -6783,6 +6797,7 @@ mod tests {
                 offset: 0,
                 size: 1024,
             },
+            memory_group: None,
             video_profiles: Vec::new(),
         });
         insert_pending(buffer.raw(), buffer_object);
@@ -6917,6 +6932,7 @@ mod tests {
                         offset: 0,
                         size: 1024,
                     },
+                    memory_group: None,
                     video_profiles: Vec::new(),
                 }),
             );

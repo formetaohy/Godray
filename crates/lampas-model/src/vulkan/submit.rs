@@ -147,6 +147,7 @@ impl RecordingInheritance {
 pub struct RecordingBegin {
     pub usage: u32,
     pub inheritance: Option<RecordingInheritance>,
+    pub device_mask: Option<u32>,
 }
 
 impl RecordingBegin {
@@ -159,6 +160,7 @@ impl RecordingBegin {
             }
             None => writer.bool(false),
         }
+        put_option_u32(writer, self.device_mask);
         Ok(())
     }
 
@@ -170,6 +172,7 @@ impl RecordingBegin {
             } else {
                 None
             },
+            device_mask: get_option_u32(reader)?,
         })
     }
 }
@@ -313,6 +316,8 @@ pub struct SparseBind {
     pub sequence: u64,
     pub queue: u32,
     pub frame_index: u32,
+    pub resource_device_index: u32,
+    pub memory_device_index: u32,
     pub buffers: Vec<SparseBindBatch>,
     pub opaque_images: Vec<SparseBindBatch>,
     pub images: Vec<SparseImageBatch>,
@@ -325,6 +330,8 @@ impl SparseBind {
         writer.u64(self.sequence);
         writer.u32(self.queue);
         writer.u32(self.frame_index);
+        writer.u32(self.resource_device_index);
+        writer.u32(self.memory_device_index);
         put_vec(writer, &self.buffers, |writer, batch| batch.encode(writer))?;
         put_vec(writer, &self.opaque_images, |writer, batch| {
             batch.encode(writer)
@@ -345,6 +352,8 @@ impl SparseBind {
             sequence: reader.u64()?,
             queue: reader.u32()?,
             frame_index: reader.u32()?,
+            resource_device_index: reader.u32()?,
+            memory_device_index: reader.u32()?,
             buffers: get_vec(reader, SparseBindBatch::decode)?,
             opaque_images: get_vec(reader, SparseBindBatch::decode)?,
             images: get_vec(reader, SparseImageBatch::decode)?,
@@ -359,6 +368,7 @@ pub struct SemaphoreSignal {
     pub semaphore: ObjectId,
     pub value: u64,
     pub stage_mask: u64,
+    pub device_index: u32,
 }
 
 impl SemaphoreSignal {
@@ -366,6 +376,7 @@ impl SemaphoreSignal {
         writer.u32(self.semaphore.raw());
         writer.u64(self.value);
         writer.u64(self.stage_mask);
+        writer.u32(self.device_index);
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self> {
@@ -373,6 +384,7 @@ impl SemaphoreSignal {
             semaphore: ObjectId::from_raw(reader.u32()?),
             value: reader.u64()?,
             stage_mask: reader.u64()?,
+            device_index: reader.u32()?,
         })
     }
 }
@@ -411,12 +423,20 @@ pub struct Submission {
     pub descriptor_sequence: u64,
     pub kind: SubmissionKind,
     pub command_buffers: Vec<Recording>,
+    pub command_buffer_device_masks: Vec<u32>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
     pub fence: ObjectId,
 }
 
 impl Submission {
+    pub fn command_buffer_device_mask(&self, index: usize) -> u32 {
+        self.command_buffer_device_masks
+            .get(index)
+            .copied()
+            .unwrap_or(1)
+    }
+
     pub fn encode(&self, writer: &mut Writer) -> Result<()> {
         writer.u64(self.sequence);
         writer.u32(self.queue);
@@ -425,6 +445,10 @@ impl Submission {
         self.kind.encode(writer);
         put_vec(writer, &self.command_buffers, |writer, recording| {
             recording.encode(writer);
+            Ok(())
+        })?;
+        put_vec(writer, &self.command_buffer_device_masks, |writer, mask| {
+            writer.u32(*mask);
             Ok(())
         })?;
         put_vec(writer, &self.waits, |writer, wait| {
@@ -447,6 +471,7 @@ impl Submission {
             descriptor_sequence: reader.u64()?,
             kind: SubmissionKind::decode(reader)?,
             command_buffers: get_vec(reader, Recording::decode)?,
+            command_buffer_device_masks: get_vec(reader, |reader| Ok(reader.u32()?))?,
             waits: get_vec(reader, SemaphoreSignal::decode)?,
             signals: get_vec(reader, SemaphoreSignal::decode)?,
             fence: ObjectId::from_raw(reader.u32()?),
@@ -488,6 +513,7 @@ pub struct PresentSwapchain {
     pub swapchain: ObjectId,
     pub image: ObjectId,
     pub image_index: u32,
+    pub device_mask: u32,
     pub timing: Option<PresentTimingRequest>,
 }
 
@@ -499,7 +525,7 @@ pub struct Acquire {
     pub image: ObjectId,
     pub image_index: u32,
     pub semaphore: Option<ObjectId>,
-    pub device_group: bool,
+    pub device_mask: u32,
     pub frame_index: u32,
 }
 
@@ -511,7 +537,7 @@ impl Acquire {
         writer.u32(self.image.raw());
         writer.u32(self.image_index);
         put_option_object(writer, self.semaphore);
-        writer.bool(self.device_group);
+        writer.u32(self.device_mask);
         writer.u32(self.frame_index);
         Ok(())
     }
@@ -524,7 +550,7 @@ impl Acquire {
             image: ObjectId::from_raw(reader.u32()?),
             image_index: reader.u32()?,
             semaphore: get_option_object(reader)?,
-            device_group: reader.bool()?,
+            device_mask: reader.u32()?,
             frame_index: reader.u32()?,
         })
     }
@@ -536,6 +562,7 @@ pub struct Present {
     pub queue: u32,
     pub frame_index: u32,
     pub present_id: u64,
+    pub device_group_mode: u32,
     pub swapchains: Vec<PresentSwapchain>,
     pub waits: Vec<SemaphoreSignal>,
 }
@@ -550,10 +577,12 @@ impl Present {
         writer.u32(self.queue);
         writer.u32(self.frame_index);
         writer.u64(self.present_id);
+        writer.u32(self.device_group_mode);
         put_vec(writer, &self.swapchains, |writer, entry| {
             writer.u32(entry.swapchain.raw());
             writer.u32(entry.image.raw());
             writer.u32(entry.image_index);
+            writer.u32(entry.device_mask);
             match entry.timing {
                 Some(timing) => {
                     writer.bool(true);
@@ -575,11 +604,13 @@ impl Present {
             queue: reader.u32()?,
             frame_index: reader.u32()?,
             present_id: reader.u64()?,
+            device_group_mode: reader.u32()?,
             swapchains: get_vec(reader, |reader| {
                 Ok(PresentSwapchain {
                     swapchain: ObjectId::from_raw(reader.u32()?),
                     image: ObjectId::from_raw(reader.u32()?),
                     image_index: reader.u32()?,
+                    device_mask: reader.u32()?,
                     timing: match reader.bool()? {
                         true => Some(PresentTimingRequest::decode(reader)?),
                         false => None,

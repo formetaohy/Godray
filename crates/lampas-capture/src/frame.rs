@@ -106,6 +106,7 @@ fn rendering_inheritance(p_next: *const std::ffi::c_void) -> Option<RenderingInh
 
 pub struct SubmitCapture {
     pub recordings: Vec<Recording>,
+    pub command_buffer_masks: Vec<u32>,
     pub waits: Vec<SemaphoreSignal>,
     pub signals: Vec<SemaphoreSignal>,
     pub kind: SubmissionKind,
@@ -795,6 +796,8 @@ impl Layer {
     pub fn record_sparse_bind(
         &mut self,
         queue: vk::Queue,
+        resource_device_index: u32,
+        memory_device_index: u32,
         buffers: Vec<lampas_model::vulkan::SparseBindBatch>,
         opaque_images: Vec<lampas_model::vulkan::SparseBindBatch>,
         images: Vec<lampas_model::vulkan::SparseImageBatch>,
@@ -858,6 +861,8 @@ impl Layer {
             sequence,
             queue: queue_id,
             frame_index: self.frame_index,
+            resource_device_index,
+            memory_device_index,
             buffers,
             opaque_images,
             images,
@@ -908,6 +913,7 @@ impl Layer {
                 descriptor_sequence,
                 kind: submit.kind,
                 command_buffers: submit.recordings,
+                command_buffer_device_masks: submit.command_buffer_masks,
                 waits: submit.waits,
                 signals: submit.signals,
                 fence: if position == last {
@@ -2030,6 +2036,8 @@ impl Layer {
             sequence,
             queue: queue_id,
             frame_index: self.frame_index,
+            resource_device_index: 0,
+            memory_device_index: 0,
             buffers,
             opaque_images,
             images,
@@ -2355,8 +2363,18 @@ pub fn begin_recording_shared(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         .checked_add(1)
         .expect("lampas recording ids exhausted");
+    let device_mask = begin.and_then(|begin| {
+        let pointer = unsafe {
+            crate::ffi::chain_find::<vk::DeviceGroupCommandBufferBeginInfo<'_>>(
+                begin.p_next,
+                vk::StructureType::DEVICE_GROUP_COMMAND_BUFFER_BEGIN_INFO.as_raw(),
+            )
+        }?;
+        Some(unsafe { (*pointer).device_mask })
+    });
     let begin = begin.map(|begin| RecordingBegin {
         usage: begin.flags.as_raw(),
+        device_mask,
         inheritance: (!begin.p_inheritance_info.is_null()).then(|| {
             let inheritance = unsafe { &*begin.p_inheritance_info };
             RecordingInheritance {

@@ -890,12 +890,22 @@ pub unsafe extern "system" fn create_device(
     else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    state::register_physical_devices_shared(instance.instance, std::iter::once(physical_device));
-    crate::driver_state::capture(instance.instance, &[physical_device]);
+    let original_info = create_info;
+    let group_devices =
+        crate::capability::device_group_physical_devices(unsafe { &*original_info })
+            .unwrap_or_default();
+    let mut device_physical_devices = group_devices.clone();
+    if !device_physical_devices.contains(&physical_device) {
+        device_physical_devices.push(physical_device);
+    }
+    state::register_physical_devices_shared(
+        instance.instance,
+        device_physical_devices.iter().copied(),
+    );
+    crate::driver_state::capture(instance.instance, &device_physical_devices);
     let device_api_version = state::physical_device_data(physical_device)
         .map(|data| data.api_version.min(instance_api_version))
         .unwrap_or(instance_api_version);
-    let original_info = create_info;
     let chain_state = unsafe { crate::translate::timeline_features_in_chain(&*original_info) };
     let timeline_extension = unsafe {
         crate::translate::device_extension_supported(
@@ -946,20 +956,22 @@ pub unsafe extern "system" fn create_device(
         None => create_info,
     };
     let physical_device_index = state::physical_device_index_shared(physical_device);
+    let group_physical_devices: Vec<u32> = group_devices
+        .iter()
+        .map(|device| state::physical_device_index_shared(*device))
+        .collect();
     let set_device_loader_data =
         unsafe { crate::ffi::find_device_loader_data_callback(next_pointer) };
     let extensions = crate::translate::device_extensions(unsafe { &*original_info });
     let features_chain = crate::feature::FeatureChain::read(unsafe { &*original_info });
-    {
+    for &physical in &device_physical_devices {
         let mut properties = vk::PhysicalDeviceProperties::default();
-        unsafe { (instance.get_physical_device_properties)(physical_device, &mut properties) };
-        record_properties(physical_device, &properties);
-    }
-    {
+        unsafe { (instance.get_physical_device_properties)(physical, &mut properties) };
+        record_properties(physical, &properties);
         let mut family_count = 0u32;
         unsafe {
             (instance.get_physical_device_queue_family_properties)(
-                physical_device,
+                physical,
                 &mut family_count,
                 std::ptr::null_mut(),
             )
@@ -968,28 +980,27 @@ pub unsafe extern "system" fn create_device(
             let mut families = vec![vk::QueueFamilyProperties::default(); family_count as usize];
             unsafe {
                 (instance.get_physical_device_queue_family_properties)(
-                    physical_device,
+                    physical,
                     &mut family_count,
                     families.as_mut_ptr(),
                 )
             };
             families.truncate(family_count as usize);
-            record_queue_families(physical_device, &families);
+            record_queue_families(physical, &families);
         }
-    }
-    {
         let mut memory = vk::PhysicalDeviceMemoryProperties::default();
-        unsafe { (instance.get_physical_device_memory_properties)(physical_device, &mut memory) };
-        record_memory_properties(physical_device, &memory);
-    }
-    probe_device_identity(physical_device, &instance);
-    probe_extension_properties(physical_device, &instance);
-    let needs_resolve_modes = {
-        state::physical_device_data(physical_device)
-            .is_none_or(|data| !data.resolve_modes_known && data.api_version >= vk::API_VERSION_1_2)
-    };
-    if needs_resolve_modes {
-        probe_resolve_modes(physical_device, &instance);
+        unsafe { (instance.get_physical_device_memory_properties)(physical, &mut memory) };
+        record_memory_properties(physical, &memory);
+        probe_device_identity(physical, &instance);
+        probe_extension_properties(physical, &instance);
+        let needs_resolve_modes = {
+            state::physical_device_data(physical).is_none_or(|data| {
+                !data.resolve_modes_known && data.api_version >= vk::API_VERSION_1_2
+            })
+        };
+        if needs_resolve_modes {
+            probe_resolve_modes(physical, &instance);
+        }
     }
     let families = crate::translate::device_queues(unsafe { &*create_info });
     let mut features = crate::translate::device_features(unsafe { &*original_info });
@@ -1037,6 +1048,7 @@ pub unsafe extern "system" fn create_device(
         },
         DeviceInfo {
             physical_device: physical_device_index,
+            group_physical_devices,
             api_version: device_api_version,
             flags: unsafe { (*original_info).flags.as_raw() },
             reserved_external_compute_queues,

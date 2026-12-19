@@ -135,15 +135,23 @@ impl DeviceSync {
     }
 }
 
+struct DeviceGroupChain {
+    wait_indices: Vec<u32>,
+    command_masks: Vec<u32>,
+    signal_indices: Vec<u32>,
+}
+
 struct BatchChain {
     keep: Vec<vk::BaseInStructure<'static>>,
     rest: *const std::ffi::c_void,
     timeline: Option<(Vec<u64>, Vec<u64>)>,
+    device_group: Option<DeviceGroupChain>,
 }
 
 fn batch_chain(p_next: *const std::ffi::c_void) -> Result<BatchChain, ()> {
     let mut keep: Vec<vk::BaseInStructure<'static>> = Vec::new();
     let mut timeline = None;
+    let mut device_group = None;
     let mut current = p_next;
     while !current.is_null() {
         let node = unsafe { &*(current as *const vk::BaseInStructure<'_>) };
@@ -162,6 +170,25 @@ fn batch_chain(p_next: *const std::ffi::c_void) -> Result<BatchChain, ()> {
                     info.signal_semaphore_value_count,
                 ),
             ));
+        } else if node.s_type == vk::StructureType::DEVICE_GROUP_SUBMIT_INFO {
+            if device_group.is_some() {
+                return Err(());
+            }
+            let info = unsafe { &*(current as *const vk::DeviceGroupSubmitInfo<'_>) };
+            device_group = Some(DeviceGroupChain {
+                wait_indices: u32_values(
+                    info.p_wait_semaphore_device_indices,
+                    info.wait_semaphore_count,
+                ),
+                command_masks: u32_values(
+                    info.p_command_buffer_device_masks,
+                    info.command_buffer_count,
+                ),
+                signal_indices: u32_values(
+                    info.p_signal_semaphore_device_indices,
+                    info.signal_semaphore_count,
+                ),
+            });
         } else {
             let mut header: vk::BaseInStructure<'static> =
                 unsafe { std::ptr::read(current as *const vk::BaseInStructure<'static>) };
@@ -184,7 +211,15 @@ fn batch_chain(p_next: *const std::ffi::c_void) -> Result<BatchChain, ()> {
         keep,
         rest,
         timeline,
+        device_group,
     })
+}
+
+fn u32_values(pointer: *const u32, count: u32) -> Vec<u32> {
+    if pointer.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(pointer, count as usize) }.to_vec()
 }
 
 fn u64_values(pointer: *const u64, count: u32) -> Vec<u64> {
@@ -194,6 +229,13 @@ fn u64_values(pointer: *const u64, count: u32) -> Vec<u64> {
     unsafe { std::slice::from_raw_parts(pointer, count as usize) }.to_vec()
 }
 
+struct LegacyDeviceGroup {
+    wait_indices: Vec<u32>,
+    command_masks: Vec<u32>,
+    signal_indices: Vec<u32>,
+    info: Box<vk::DeviceGroupSubmitInfo<'static>>,
+}
+
 struct LegacyBatch {
     keep: Vec<vk::BaseInStructure<'static>>,
     waits: Vec<vk::Semaphore>,
@@ -201,6 +243,7 @@ struct LegacyBatch {
     signals: Vec<vk::Semaphore>,
     wait_values: Vec<u64>,
     signal_values: Vec<u64>,
+    device_group: Option<LegacyDeviceGroup>,
     timeline: Box<vk::TimelineSemaphoreSubmitInfo<'static>>,
     info: Box<vk::SubmitInfo<'static>>,
 }
@@ -214,11 +257,17 @@ impl InjectedSubmits {
     pub fn infos(&self) -> &[vk::SubmitInfo<'static>] {
         debug_assert_eq!(self.batches.len(), self.infos.len());
         for batch in &self.batches {
-            let head = batch
+            let keep_head = batch
                 .keep
                 .first()
                 .map(|node| std::ptr::from_ref(node).cast::<std::ffi::c_void>())
                 .unwrap_or(std::ptr::null());
+            let head = match &batch.device_group {
+                Some(group) => {
+                    (group.info.as_ref() as *const vk::DeviceGroupSubmitInfo<'static>).cast()
+                }
+                None => keep_head,
+            };
             debug_assert_eq!(
                 batch.timeline.p_next, head,
                 "the injected timeline chain reaches every preserved structure"
@@ -243,6 +292,34 @@ impl InjectedSubmits {
                 batch.waits.len(),
                 "every wait carries a timeline value"
             );
+            if let Some(group) = &batch.device_group {
+                debug_assert_eq!(
+                    group.wait_indices.len(),
+                    batch.waits.len(),
+                    "device group wait indices match submitted waits"
+                );
+                debug_assert_eq!(
+                    group.signal_indices.len(),
+                    batch.signals.len(),
+                    "device group signal indices match submitted signals"
+                );
+                debug_assert_eq!(
+                    group.info.p_wait_semaphore_device_indices,
+                    group.wait_indices.as_ptr()
+                );
+                debug_assert_eq!(
+                    group.info.p_command_buffer_device_masks,
+                    group.command_masks.as_ptr()
+                );
+                debug_assert_eq!(
+                    group.info.p_signal_semaphore_device_indices,
+                    group.signal_indices.as_ptr()
+                );
+                debug_assert_eq!(
+                    group.info.p_next, keep_head,
+                    "device group submit info reaches preserved structures"
+                );
+            }
         }
         &self.infos
     }
@@ -319,10 +396,39 @@ impl InjectedSubmits {
                 signals.push(semaphore);
                 signal_values.push(value);
             }
+            let device_group = chain.device_group.map(|group| {
+                let mut wait_indices = group.wait_indices;
+                wait_indices.resize(waits.len(), 0);
+                let command_masks = group.command_masks;
+                let mut signal_indices = group.signal_indices;
+                signal_indices.resize(signals.len(), 0);
+                let info = Box::new(vk::DeviceGroupSubmitInfo {
+                    s_type: vk::StructureType::DEVICE_GROUP_SUBMIT_INFO,
+                    p_next: chain.rest,
+                    wait_semaphore_count: wait_indices.len() as u32,
+                    p_wait_semaphore_device_indices: wait_indices.as_ptr(),
+                    command_buffer_count: command_masks.len() as u32,
+                    p_command_buffer_device_masks: command_masks.as_ptr(),
+                    signal_semaphore_count: signal_indices.len() as u32,
+                    p_signal_semaphore_device_indices: signal_indices.as_ptr(),
+                    _marker: std::marker::PhantomData,
+                });
+                LegacyDeviceGroup {
+                    wait_indices,
+                    command_masks,
+                    signal_indices,
+                    info,
+                }
+            });
             let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&wait_values)
                 .signal_semaphore_values(&signal_values);
-            timeline.p_next = chain.rest;
+            timeline.p_next = match &device_group {
+                Some(group) => {
+                    (group.info.as_ref() as *const vk::DeviceGroupSubmitInfo<'static>).cast()
+                }
+                None => chain.rest,
+            };
             let timeline: vk::TimelineSemaphoreSubmitInfo<'static> = unsafe {
                 std::mem::transmute::<
                     vk::TimelineSemaphoreSubmitInfo<'_>,
@@ -355,6 +461,7 @@ impl InjectedSubmits {
                 signals,
                 wait_values,
                 signal_values,
+                device_group,
                 timeline,
                 info: Box::new(info),
             });
@@ -479,5 +586,65 @@ impl InjectedSubmits2 {
         let infos: Vec<vk::SubmitInfo2<'static>> =
             batches.iter().map(|batch| *batch.info).collect();
         Self { batches, infos }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injected_submit_extends_device_group_arrays_with_default_device_zero() {
+        let wait_indices = [1u32];
+        let command_masks = [0x3u32];
+        let signal_indices = [0u32];
+        let command_buffers = [vk::CommandBuffer::from_raw(0x10)];
+        let wait_semaphores = [vk::Semaphore::from_raw(0x100)];
+        let wait_masks = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let signal_semaphores = [vk::Semaphore::from_raw(0x200)];
+        let mut group = vk::DeviceGroupSubmitInfo::default()
+            .wait_semaphore_device_indices(&wait_indices)
+            .command_buffer_device_masks(&command_masks)
+            .signal_semaphore_device_indices(&signal_indices);
+        let mut submit = vk::SubmitInfo::default()
+            .command_buffers(&command_buffers)
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_masks)
+            .signal_semaphores(&signal_semaphores);
+        submit = submit.push_next(&mut group);
+        let built = InjectedSubmits::build(
+            &[submit],
+            &[(vk::Semaphore::from_raw(0x300), 7)],
+            Some((vk::Semaphore::from_raw(0x400), 9)),
+            &[],
+        )
+        .expect("device group submit chain is injectable");
+        let infos = built.infos();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].wait_semaphore_count, 2);
+        assert_eq!(infos[0].signal_semaphore_count, 2);
+        assert_eq!(infos[0].command_buffer_count, 1);
+        let group = built.batches[0]
+            .device_group
+            .as_ref()
+            .expect("device group submit info is preserved");
+        assert_eq!(group.wait_indices, vec![1, 0]);
+        assert_eq!(group.signal_indices, vec![0, 0]);
+        assert_eq!(group.command_masks, vec![0x3]);
+        assert_eq!(group.info.wait_semaphore_count, 2);
+        assert_eq!(group.info.signal_semaphore_count, 2);
+        assert_eq!(group.info.command_buffer_count, 1);
+        assert_eq!(
+            group.info.p_command_buffer_device_masks,
+            group.command_masks.as_ptr()
+        );
+        assert_eq!(
+            group.info.p_wait_semaphore_device_indices,
+            group.wait_indices.as_ptr()
+        );
+        assert_eq!(
+            group.info.p_signal_semaphore_device_indices,
+            group.signal_indices.as_ptr()
+        );
     }
 }

@@ -2424,6 +2424,7 @@ mod tests {
 
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -2496,6 +2497,8 @@ mod tests {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -2528,6 +2531,7 @@ mod tests {
 
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -2616,6 +2620,7 @@ mod tests {
             frame_index: 0,
             descriptor_sequence: 0,
             kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
             command_buffers: vec![Recording {
                 buffer: ObjectId::from_raw(101),
                 recording: 1,

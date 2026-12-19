@@ -253,6 +253,20 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
                     .sum::<usize>()
             ),
         );
+        if !device.group_physical_devices.is_empty() {
+            fact(
+                "deviceGroup",
+                format!(
+                    "{prefix}physical=[{}]",
+                    device
+                        .group_physical_devices
+                        .iter()
+                        .map(|index| index.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            );
+        }
     }
     for queue in capture.queues.values() {
         fact(
@@ -698,6 +712,33 @@ fn memory_label(capture: &Capture, binding: &MemoryBinding) -> String {
     }
 }
 
+fn device_group_binding_text(group: &lampas_model::vulkan::MemoryDeviceGroup) -> String {
+    let mut text = format!(
+        " bindDevices=[{}]",
+        group
+            .device_indices
+            .iter()
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    if !group.split_regions.is_empty() {
+        text.push_str(&format!(
+            " splitRegions=[{}]",
+            group
+                .split_regions
+                .iter()
+                .map(|region| format!(
+                    "{}x{}+{}+{}",
+                    region.extent[0], region.extent[1], region.offset[0], region.offset[1]
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    text
+}
+
 pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
     match &entry.object {
         Object::Buffer(buffer) => {
@@ -709,6 +750,9 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             );
             if let Some(memory) = capture.sparse_buffers.get(&entry.id) {
                 text.push_str(&format!(" sparsePage={}", bytes(memory.block_bytes)));
+            }
+            if let Some(group) = &buffer.memory_group {
+                text.push_str(&device_group_binding_text(group));
             }
             text
         }
@@ -751,6 +795,9 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             }
             if let Some(memory) = capture.sparse_images.get(&entry.id) {
                 text.push_str(&sparse_image_detail(memory));
+            }
+            if let Some(group) = &image.memory_group {
+                text.push_str(&device_group_binding_text(group));
             }
             text
         }
@@ -1146,7 +1193,7 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             }
         }
         Object::Swapchain(swapchain) => format!(
-            "size={}x{} format={} images={} present={}{}{}",
+            "size={}x{} format={} images={} present={}{}{}{}",
             swapchain.extent[0],
             swapchain.extent[1],
             names::format(swapchain.format).unwrap_or("?"),
@@ -1159,6 +1206,11 @@ pub fn detail(capture: &Capture, frame: u32, entry: &ObjectEntry) -> String {
             },
             if swapchain.flags != 0 {
                 format!(" flags={}", names::swapchain_create(swapchain.flags))
+            } else {
+                String::new()
+            },
+            if swapchain.device_group_modes != 0 {
+                format!(" deviceGroupModes={:#x}", swapchain.device_group_modes)
             } else {
                 String::new()
             }

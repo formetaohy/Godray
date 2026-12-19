@@ -3,9 +3,9 @@ use lampas_core::{ObjectId, ObjectKind};
 use lampas_image::ClearValue;
 use lampas_model::codec::put_clear;
 use lampas_model::vulkan::command::{
-    put_attachment, put_fragment_density_offsets, put_object, put_optional_attachment,
-    put_optional_rate, put_optional_shading_rate, put_optional_tile_shading, put_pass_locations,
-    put_rect, tag,
+    put_attachment, put_device_group_render_pass, put_fragment_density_offsets, put_object,
+    put_optional_attachment, put_optional_rate, put_optional_shading_rate,
+    put_optional_tile_shading, put_pass_locations, put_rect, tag,
 };
 use lampas_model::vulkan::{
     Attachment, Object, Offset2D, PassSampleLocations, Rect, SampleLocation,
@@ -180,6 +180,7 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
     });
     let tile_shading = crate::translate::tile_shading(info.p_next);
     let multisampled = crate::translate::multisampled_render_to_single_sampled(info.p_next);
+    let device_group = crate::translate::device_group_render_pass(info.p_next);
     let flags = info.flags.as_raw();
     let layer_count = info.layer_count;
     let view_mask = info.view_mask;
@@ -256,6 +257,8 @@ pub fn begin_rendering(entry: &crate::state::RecordingEntry, info: &vk::Renderin
             }
             None => writer.bool(false),
         }
+        put_device_group_render_pass(writer, &device_group)
+            .expect("lampas device group render pass fits the capture format");
         state.colors = ColorState::Views(color_views);
     });
 }
@@ -424,6 +427,7 @@ pub fn begin_render_pass(
     };
     let attachments = attachment_chain(info.p_next);
     let sample_locations = sample_location_chain(info.p_next);
+    let device_group = crate::translate::device_group_render_pass(info.p_next);
     emit_command(entry, |state, writer| {
         writer.u8(tag::BEGIN_RENDER_PASS);
         put_object(writer, framebuffer);
@@ -461,6 +465,8 @@ pub fn begin_render_pass(
             )
             .expect("lampas pass locations fit the capture format");
         }
+        put_device_group_render_pass(writer, &device_group)
+            .expect("lampas device group render pass fits the capture format");
         let views = framebuffer_views_shared(framebuffer, &attachments);
         let (pass_attachment_count, pass_layouts) = {
             let pending = tables().pending_read();

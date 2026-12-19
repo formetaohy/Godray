@@ -15,14 +15,14 @@ use lampas_model::vulkan::mapping::{
 use lampas_model::vulkan::{
     AccelerationStructure, AttachmentReference, Buffer, BufferSlice, BufferView, BuildGeometry,
     BuildRange, ColorBlendAttachment, ComputePipeline, ConservativeRasterization,
-    DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, DeviceQueue, FragmentShadingRate,
-    Framebuffer, FramebufferAttachmentImage, GraphicsPipeline, GraphicsShaderGroup, Image,
-    ImageView, MemoryHeap, MemoryType, NvAccelerationStructure, Object, PipelineIndirectBuffer,
-    PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo, RayTracingPipeline, Rect,
-    RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler, SamplerCustomBorderColor,
-    SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject, ShadingRateReference,
-    Specialization, SpecializationConstant, StencilOpState, SubpassDependency, Swapchain,
-    VertexAttribute, VertexBinding, Viewport, pipeline_state,
+    DepthStencilResolve, DescriptorBinding, DescriptorSetLayout, DeviceGroupRenderPass,
+    DeviceQueue, FragmentShadingRate, Framebuffer, FramebufferAttachmentImage, GraphicsPipeline,
+    GraphicsShaderGroup, Image, ImageView, MemoryHeap, MemoryType, NvAccelerationStructure, Object,
+    PipelineIndirectBuffer, PipelineLayout, PipelineStage, PushConstantRange, QueueFamilyInfo,
+    RayTracingPipeline, Rect, RenderPass, RenderPassAttachment, RenderPassSubpass, Sampler,
+    SamplerCustomBorderColor, SamplerYcbcrConversion, Shader, ShaderGroup, ShaderObject,
+    ShadingRateReference, Specialization, SpecializationConstant, StencilOpState,
+    SubpassDependency, Swapchain, VertexAttribute, VertexBinding, Viewport, pipeline_state,
 };
 
 pub fn c_string(pointer: *const std::ffi::c_char) -> String {
@@ -344,6 +344,7 @@ pub fn buffer(info: &vk::BufferCreateInfo<'_>) -> Buffer {
         external_handle_types,
         device_address_alignment: chain_device_address_alignment(info.p_next),
         memory: lampas_model::vulkan::MemoryBinding::default(),
+        memory_group: None,
         video_profiles: unsafe {
             crate::video::capture_video_profile_list(info.p_next).unwrap_or_default()
         },
@@ -395,6 +396,52 @@ pub(crate) fn chain_device_address_alignment(p_next: *const std::ffi::c_void) ->
     }?;
     let alignment = unsafe { (*pointer).alignment };
     (alignment != 0).then_some(alignment)
+}
+
+pub(crate) fn chain_memory_allocate_flags(p_next: *const std::ffi::c_void) -> (u32, u32) {
+    let Some(pointer) = (unsafe {
+        crate::ffi::chain_find::<vk::MemoryAllocateFlagsInfo<'_>>(
+            p_next,
+            vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO.as_raw(),
+        )
+    }) else {
+        return (0, 0);
+    };
+    let info = unsafe { &*pointer };
+    (info.flags.as_raw(), info.device_mask)
+}
+
+pub(crate) fn device_group_render_pass(
+    p_next: *const std::ffi::c_void,
+) -> Option<DeviceGroupRenderPass> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::DeviceGroupRenderPassBeginInfo<'_>>(
+            p_next,
+            vk::StructureType::DEVICE_GROUP_RENDER_PASS_BEGIN_INFO.as_raw(),
+        )
+    }?;
+    let info = unsafe { &*pointer };
+    let render_areas = if info.device_render_area_count == 0 || info.p_device_render_areas.is_null()
+    {
+        Vec::new()
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(
+                info.p_device_render_areas,
+                info.device_render_area_count as usize,
+            )
+        }
+        .iter()
+        .map(|area| Rect {
+            offset: [area.offset.x, area.offset.y],
+            extent: [area.extent.width, area.extent.height],
+        })
+        .collect()
+    };
+    Some(DeviceGroupRenderPass {
+        device_mask: info.device_mask,
+        render_areas,
+    })
 }
 
 pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
@@ -493,6 +540,7 @@ pub fn image(info: &vk::ImageCreateInfo<'_>) -> Image {
         tiling_control,
         initial_layout: info.initial_layout.as_raw() as u32,
         memory: lampas_model::vulkan::MemoryBinding::default(),
+        memory_group: None,
         video_profiles: unsafe {
             crate::video::capture_video_profile_list(info.p_next).unwrap_or_default()
         },
@@ -3495,6 +3543,14 @@ fn specialization(info: *const vk::SpecializationInfo<'_>) -> Specialization {
 }
 
 pub fn swapchain(info: &vk::SwapchainCreateInfoKHR<'_>) -> Swapchain {
+    let device_group_modes = unsafe {
+        crate::ffi::chain_find::<vk::DeviceGroupSwapchainCreateInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::DEVICE_GROUP_SWAPCHAIN_CREATE_INFO_KHR.as_raw(),
+        )
+    }
+    .map(|pointer| unsafe { (*pointer).modes.as_raw() })
+    .unwrap_or(0);
     Swapchain {
         format: info.image_format.as_raw() as u32,
         extent: [info.image_extent.width, info.image_extent.height],
@@ -3504,6 +3560,7 @@ pub fn swapchain(info: &vk::SwapchainCreateInfoKHR<'_>) -> Swapchain {
             info.flags.as_raw(),
         ),
         flags: info.flags.as_raw(),
+        device_group_modes,
     }
 }
 
@@ -3514,6 +3571,7 @@ pub fn memory_heaps(properties: &vk::PhysicalDeviceMemoryProperties) -> Vec<Memo
         .map(|heap| MemoryHeap {
             size: heap.size,
             device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            multi_instance: heap.flags.contains(vk::MemoryHeapFlags::MULTI_INSTANCE),
         })
         .collect()
 }

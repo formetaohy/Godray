@@ -62,6 +62,8 @@ fn base_capture() -> Capture {
             device_address_alignment: None,
 
             memory: MemoryBinding::default(),
+
+            memory_group: None,
             video_profiles: Vec::new(),
         }),
     );
@@ -128,6 +130,7 @@ fn submit(capture: &mut Capture, commands: Vec<Command>) {
         frame_index: 0,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: vec![Recording {
             buffer: id(101),
             recording: 1,
@@ -325,6 +328,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
 
             initial_layout: 1,
             memory: MemoryBinding::default(),
+            memory_group: None,
             video_profiles: Vec::new(),
         }),
     );
@@ -410,6 +414,7 @@ fn attachment_layout_transitions_and_edges_follow_render_pass_state() {
                 clear_values: vec![ClearValue::ZERO],
                 attachments: Vec::new(),
                 sample_locations: Vec::new(),
+                device_group: None,
             },
             Command::EndRenderPass {
                 fragment_density_offsets: Vec::new(),
@@ -494,6 +499,8 @@ fn memory_indirect_and_decompression_commands_drive_frame_edges() {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -743,6 +750,7 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
 
                 initial_layout: 0,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -824,6 +832,7 @@ fn optical_flow_bind_sparse_events_drive_later_frame_edges() {
         frame_index: 1,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: vec![Recording {
             buffer: id(101),
             recording: 1,
@@ -912,6 +921,7 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
 
             initial_layout: 0,
             memory: MemoryBinding::default(),
+            memory_group: None,
             video_profiles: Vec::new(),
         }),
     );
@@ -971,6 +981,8 @@ fn vendor_commands_bind_subpass_shading_cluster_draws_and_invocation_mask() {
             dedicated: None,
             external: None,
             device_address_alignment: None,
+            allocation_flags: 0,
+            device_mask: 0,
         }),
     );
     submit(
@@ -1421,6 +1433,8 @@ fn cluster_and_partitioned_acceleration_builds_use_resolved_layout_edges() {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -1922,6 +1936,8 @@ fn execution_graph_binds_dispatches_and_records_scratch_and_indirect_edges() {
                 device_address_alignment: None,
 
                 memory: MemoryBinding::default(),
+
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -2271,6 +2287,7 @@ fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
                 tiling_control: None,
                 initial_layout: 1,
                 memory: MemoryBinding::default(),
+                memory_group: None,
                 video_profiles: Vec::new(),
             }),
         );
@@ -2329,6 +2346,7 @@ fn begin_custom_resolve_redirects_draw_writes_to_the_resolve_attachment() {
                 density_map: None,
                 tile_shading: None,
                 multisampled_render_to_single_sampled: None,
+                device_group: None,
             },
             Command::Draw {
                 vertex_count: 3,

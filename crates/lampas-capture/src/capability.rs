@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_void};
+use std::ffi::CStr;
 
 use ash::vk;
 use lampas_core::{ObjectId, ObjectKind};
@@ -7,16 +7,6 @@ use crate::state;
 
 const DESCRIPTOR_HEAP_EXTENSIONS: [&[u8]; 2] =
     [b"VK_EXT_descriptor_heap", b"VK_KHR_descriptor_heap"];
-
-const DEVICE_GROUP_SUBMIT: &str = "the captured program submitted work with vk device-group masks or semaphore device indices that reach a device other than the captured one; replay cannot route that submission, so the capture is marked unsupported";
-
-const DEVICE_GROUP_BIND: &str = "the captured program bound memory with vk device-group indices that reach a device other than the captured one; replay would bind it to the wrong memory, so the capture is marked unsupported";
-
-const DEVICE_GROUP_SPARSE: &str = "the captured program bound sparse memory across vk device-group devices; replay cannot reproduce the per-device binding, so the capture is marked unsupported";
-
-const DEVICE_GROUP_PRESENT: &str = "the captured program presented with vk device-group masks that reach a device other than the captured one; replay cannot reproduce the presentation, so the capture is marked unsupported";
-
-const DEVICE_GROUP_ACQUIRE: &str = "the captured program acquired a swapchain image for several vk device-group devices at once; replay cannot reproduce the acquisition, so the capture is marked unsupported";
 
 #[derive(Clone, Copy)]
 pub enum ExternalSync {
@@ -62,24 +52,6 @@ pub fn external_sync_blocker(
     )
 }
 
-pub fn device_group_count(p_next: *const c_void) -> u32 {
-    let group = unsafe {
-        crate::ffi::chain_find::<vk::DeviceGroupDeviceCreateInfo<'static>>(
-            p_next,
-            vk::StructureType::DEVICE_GROUP_DEVICE_CREATE_INFO.as_raw(),
-        )
-    };
-    group.map_or(1, |group| unsafe { (*group).physical_device_count })
-}
-
-pub fn device_group_blocker(count: u32) -> Option<String> {
-    (count > 1).then(|| {
-        format!(
-            "the captured program created a vk device group over {count} physical devices; lampas replays one physical device per realm and cannot reproduce device-group memory or multi-device submissions, so the capture is marked unsupported"
-        )
-    })
-}
-
 pub fn descriptor_heap_extension(info: &vk::DeviceCreateInfo<'_>) -> Option<&'static str> {
     if info.pp_enabled_extension_names.is_null() {
         return None;
@@ -111,9 +83,6 @@ pub fn descriptor_heap_command_blocker_detail(function: &str, detail: Option<&st
 }
 
 pub fn audit_device_create(info: &vk::DeviceCreateInfo<'_>) {
-    if let Some(message) = device_group_blocker(device_group_count(info.p_next)) {
-        state::blocker_now(message);
-    }
     if let Some(name) = descriptor_heap_extension(info) {
         state::warning_now(format!(
             "the captured program enabled {name}; resource descriptor types other than buffer, texel, image and acceleration structure will mark the capture unsupported"
@@ -128,129 +97,28 @@ pub fn audit_descriptor_heap_command_detail(function: &str, detail: Option<Strin
     ));
 }
 
-pub fn submit_reaches_foreign_device(p_next: *const c_void) -> bool {
-    let Some(info) = (unsafe {
-        crate::ffi::chain_find::<vk::DeviceGroupSubmitInfo<'static>>(
-            p_next,
-            vk::StructureType::DEVICE_GROUP_SUBMIT_INFO.as_raw(),
+pub fn device_group_physical_devices(
+    info: &vk::DeviceCreateInfo<'_>,
+) -> Option<Vec<vk::PhysicalDevice>> {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<vk::DeviceGroupDeviceCreateInfo<'static>>(
+            info.p_next,
+            vk::StructureType::DEVICE_GROUP_DEVICE_CREATE_INFO.as_raw(),
         )
-    }) else {
-        return false;
-    };
-    let info = unsafe { &*info };
-    indices_reach_foreign_device(
-        info.p_wait_semaphore_device_indices,
-        info.wait_semaphore_count,
-    ) || indices_reach_foreign_device(
-        info.p_signal_semaphore_device_indices,
-        info.signal_semaphore_count,
-    ) || masks_reach_foreign_device(
-        info.p_command_buffer_device_masks,
-        info.command_buffer_count,
+    }?;
+    let group = unsafe { &*pointer };
+    if group.p_physical_devices.is_null() || group.physical_device_count == 0 {
+        return Some(Vec::new());
+    }
+    Some(
+        unsafe {
+            std::slice::from_raw_parts(
+                group.p_physical_devices,
+                group.physical_device_count as usize,
+            )
+        }
+        .to_vec(),
     )
-}
-
-pub fn audit_submit(p_next: *const c_void) {
-    if submit_reaches_foreign_device(p_next) {
-        state::blocker_now(DEVICE_GROUP_SUBMIT.to_owned());
-    }
-}
-
-pub fn bind_memory_reaches_foreign_device(p_next: *const c_void) -> bool {
-    let buffer = unsafe {
-        crate::ffi::chain_find::<vk::BindBufferMemoryDeviceGroupInfo<'static>>(
-            p_next,
-            vk::StructureType::BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO.as_raw(),
-        )
-    };
-    let buffer = buffer.is_some_and(|info| {
-        let info = unsafe { &*info };
-        indices_reach_foreign_device(info.p_device_indices, info.device_index_count)
-    });
-    let image = unsafe {
-        crate::ffi::chain_find::<vk::BindImageMemoryDeviceGroupInfo<'static>>(
-            p_next,
-            vk::StructureType::BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO.as_raw(),
-        )
-    };
-    let image = image.is_some_and(|info| {
-        let info = unsafe { &*info };
-        indices_reach_foreign_device(info.p_device_indices, info.device_index_count)
-            || info.split_instance_bind_region_count != 0
-    });
-    buffer || image
-}
-
-pub fn audit_bind_memory(p_next: *const c_void) {
-    if bind_memory_reaches_foreign_device(p_next) {
-        state::blocker_now(DEVICE_GROUP_BIND.to_owned());
-    }
-}
-
-pub fn bind_sparse_reaches_foreign_device(p_next: *const c_void) -> bool {
-    let Some(info) = (unsafe {
-        crate::ffi::chain_find::<vk::DeviceGroupBindSparseInfo<'static>>(
-            p_next,
-            vk::StructureType::DEVICE_GROUP_BIND_SPARSE_INFO.as_raw(),
-        )
-    }) else {
-        return false;
-    };
-    let info = unsafe { &*info };
-    info.resource_device_index != 0 || info.memory_device_index != 0
-}
-
-pub fn audit_bind_sparse(p_next: *const c_void) {
-    if bind_sparse_reaches_foreign_device(p_next) {
-        state::blocker_now(DEVICE_GROUP_SPARSE.to_owned());
-    }
-}
-
-pub fn present_reaches_foreign_device(p_next: *const c_void) -> bool {
-    let Some(info) = (unsafe {
-        crate::ffi::chain_find::<vk::DeviceGroupPresentInfoKHR<'static>>(
-            p_next,
-            vk::StructureType::DEVICE_GROUP_PRESENT_INFO_KHR.as_raw(),
-        )
-    }) else {
-        return false;
-    };
-    let info = unsafe { &*info };
-    masks_reach_foreign_device(info.p_device_masks, info.swapchain_count)
-}
-
-pub fn audit_present(p_next: *const c_void) {
-    if present_reaches_foreign_device(p_next) {
-        state::blocker_now(DEVICE_GROUP_PRESENT.to_owned());
-    }
-}
-
-pub fn acquire_reaches_foreign_device(device_mask: u32) -> bool {
-    device_mask & !1 != 0
-}
-
-pub fn audit_acquire(device_mask: u32) {
-    if acquire_reaches_foreign_device(device_mask) {
-        state::blocker_now(DEVICE_GROUP_ACQUIRE.to_owned());
-    }
-}
-
-fn indices_reach_foreign_device(indices: *const u32, count: u32) -> bool {
-    if indices.is_null() || count == 0 {
-        return false;
-    }
-    unsafe { std::slice::from_raw_parts(indices, count as usize) }
-        .iter()
-        .any(|index| *index != 0)
-}
-
-fn masks_reach_foreign_device(masks: *const u32, count: u32) -> bool {
-    if masks.is_null() || count == 0 {
-        return false;
-    }
-    unsafe { std::slice::from_raw_parts(masks, count as usize) }
-        .iter()
-        .any(|mask| *mask != 1)
 }
 
 #[cfg(test)]
@@ -258,84 +126,17 @@ mod tests {
     use super::*;
     use ash::vk::Handle;
 
-    fn physical_devices() -> [vk::PhysicalDevice; 2] {
-        [
+    #[test]
+    fn descriptor_heap_extension_and_device_group_extraction_follow_capture_scope() {
+        let devices = [
             vk::PhysicalDevice::from_raw(0x1000),
             vk::PhysicalDevice::from_raw(0x2000),
-        ]
-    }
-
-    #[test]
-    fn device_group_guards_and_descriptor_heap_extension_blocking_enforce_capture_scope() {
-        let devices = physical_devices();
+        ];
         let mut group = vk::DeviceGroupDeviceCreateInfo::default().physical_devices(&devices);
         let info = vk::DeviceCreateInfo::default().push_next(&mut group);
-        assert_eq!(device_group_count(info.p_next), 2);
-        assert!(device_group_blocker(2).is_some());
-        let single_devices = [devices[0]];
-        let mut single_group =
-            vk::DeviceGroupDeviceCreateInfo::default().physical_devices(&single_devices);
-        let single = vk::DeviceCreateInfo::default().push_next(&mut single_group);
-        assert_eq!(device_group_count(single.p_next), 1);
-        assert!(device_group_blocker(1).is_none());
-        assert_eq!(device_group_count(std::ptr::null()), 1);
-
-        let own_masks = [1u32, 1];
-        let foreign_masks = [1u32, 3];
-        let own = vk::DeviceGroupSubmitInfo::default()
-            .command_buffer_device_masks(&own_masks)
-            .wait_semaphore_device_indices(&[0u32])
-            .signal_semaphore_device_indices(&[0u32]);
-        assert!(!submit_reaches_foreign_device(
-            (&own as *const vk::DeviceGroupSubmitInfo<'_>).cast()
-        ));
-        let foreign =
-            vk::DeviceGroupSubmitInfo::default().command_buffer_device_masks(&foreign_masks);
-        assert!(submit_reaches_foreign_device(
-            (&foreign as *const vk::DeviceGroupSubmitInfo<'_>).cast()
-        ));
-        let foreign_wait =
-            vk::DeviceGroupSubmitInfo::default().wait_semaphore_device_indices(&[1u32]);
-        assert!(submit_reaches_foreign_device(
-            (&foreign_wait as *const vk::DeviceGroupSubmitInfo<'_>).cast()
-        ));
-        assert!(!submit_reaches_foreign_device(std::ptr::null()));
-
-        let own = vk::BindBufferMemoryDeviceGroupInfo::default().device_indices(&[0u32]);
-        assert!(!bind_memory_reaches_foreign_device(
-            (&own as *const vk::BindBufferMemoryDeviceGroupInfo<'_>).cast()
-        ));
-        let foreign = vk::BindBufferMemoryDeviceGroupInfo::default().device_indices(&[2u32]);
-        assert!(bind_memory_reaches_foreign_device(
-            (&foreign as *const vk::BindBufferMemoryDeviceGroupInfo<'_>).cast()
-        ));
-        let regions = [vk::Rect2D::default()];
-        let split =
-            vk::BindImageMemoryDeviceGroupInfo::default().split_instance_bind_regions(&regions);
-        assert!(bind_memory_reaches_foreign_device(
-            (&split as *const vk::BindImageMemoryDeviceGroupInfo<'_>).cast()
-        ));
-
-        let own = vk::DeviceGroupBindSparseInfo::default()
-            .resource_device_index(0)
-            .memory_device_index(0);
-        assert!(!bind_sparse_reaches_foreign_device(
-            (&own as *const vk::DeviceGroupBindSparseInfo<'_>).cast()
-        ));
-        let foreign = vk::DeviceGroupBindSparseInfo::default().memory_device_index(1);
-        assert!(bind_sparse_reaches_foreign_device(
-            (&foreign as *const vk::DeviceGroupBindSparseInfo<'_>).cast()
-        ));
-        let own_present = vk::DeviceGroupPresentInfoKHR::default().device_masks(&[1u32]);
-        assert!(!present_reaches_foreign_device(
-            (&own_present as *const vk::DeviceGroupPresentInfoKHR<'_>).cast()
-        ));
-        let foreign_present = vk::DeviceGroupPresentInfoKHR::default().device_masks(&[5u32]);
-        assert!(present_reaches_foreign_device(
-            (&foreign_present as *const vk::DeviceGroupPresentInfoKHR<'_>).cast()
-        ));
-        assert!(!acquire_reaches_foreign_device(1));
-        assert!(acquire_reaches_foreign_device(2));
+        assert_eq!(device_group_physical_devices(&info), Some(devices.to_vec()));
+        let plain = vk::DeviceCreateInfo::default();
+        assert_eq!(device_group_physical_devices(&plain), None);
 
         let ext = [c"VK_EXT_descriptor_heap".as_ptr()];
         let info = vk::DeviceCreateInfo::default().enabled_extension_names(&ext);

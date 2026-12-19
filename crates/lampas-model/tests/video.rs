@@ -137,6 +137,7 @@ fn sample_image() -> Image {
         tiling_control: None,
         initial_layout: 0,
         memory: MemoryBinding::default(),
+        memory_group: None,
         video_profiles: Vec::new(),
     }
 }
@@ -853,6 +854,7 @@ fn buffer_and_image_round_trip_video_profiles() {
         external_handle_types: 0,
         device_address_alignment: Some(0x10000),
         memory: MemoryBinding::default(),
+        memory_group: None,
         video_profiles: profiles.clone(),
     };
     let Object::Buffer(decoded) = round_trip_object(Object::Buffer(buffer)) else {

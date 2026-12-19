@@ -7,7 +7,12 @@ use lampas_model::vulkan::{Present, PresentSwapchain, SemaphoreSignal};
 use crate::frame::SubmitCapture;
 use crate::state::{self, tables};
 
-fn semaphore_signal(semaphore: vk::Semaphore, value: u64, stage_mask: u64) -> SemaphoreSignal {
+fn semaphore_signal_with_device(
+    semaphore: vk::Semaphore,
+    value: u64,
+    stage_mask: u64,
+    device_index: u32,
+) -> SemaphoreSignal {
     SemaphoreSignal {
         semaphore: state::resolve_semaphore_alias(state::object_id_or_none(
             ObjectKind::Semaphore,
@@ -15,6 +20,7 @@ fn semaphore_signal(semaphore: vk::Semaphore, value: u64, stage_mask: u64) -> Se
         )),
         value,
         stage_mask,
+        device_index,
     }
 }
 
@@ -23,6 +29,7 @@ fn binary_signals(
     semaphores: *const vk::Semaphore,
     values: &[u64],
     stage_masks: &[u64],
+    device_indices: &[u32],
 ) -> Vec<SemaphoreSignal> {
     if semaphores.is_null() || count == 0 {
         return Vec::new();
@@ -34,9 +41,17 @@ fn binary_signals(
         .map(|(index, semaphore)| {
             let value = values.get(index).copied().unwrap_or(0);
             let stage_mask = stage_masks.get(index).copied().unwrap_or(0);
-            semaphore_signal(semaphore, value, stage_mask)
+            let device_index = device_indices.get(index).copied().unwrap_or(0);
+            semaphore_signal_with_device(semaphore, value, stage_mask, device_index)
         })
         .collect()
+}
+
+fn u32_array(pointer: *const u32, count: u32) -> Vec<u32> {
+    if pointer.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(pointer, count as usize) }.to_vec()
 }
 
 struct TimelineValues {
@@ -108,10 +123,48 @@ fn scan_submit_captures(
             }
             .to_vec()
         };
+        let group = unsafe {
+            crate::ffi::chain_find::<vk::DeviceGroupSubmitInfo<'_>>(
+                submit.p_next,
+                vk::StructureType::DEVICE_GROUP_SUBMIT_INFO.as_raw(),
+            )
+        };
+        let wait_device_indices = group
+            .map(|pointer| {
+                let info = unsafe { &*pointer };
+                u32_array(
+                    info.p_wait_semaphore_device_indices,
+                    info.wait_semaphore_count,
+                )
+            })
+            .unwrap_or_default();
+        let command_buffer_device_masks = group
+            .map(|pointer| {
+                let info = unsafe { &*pointer };
+                u32_array(
+                    info.p_command_buffer_device_masks,
+                    info.command_buffer_count,
+                )
+            })
+            .unwrap_or_default();
+        let signal_device_indices = group
+            .map(|pointer| {
+                let info = unsafe { &*pointer };
+                u32_array(
+                    info.p_signal_semaphore_device_indices,
+                    info.signal_semaphore_count,
+                )
+            })
+            .unwrap_or_default();
         let mut recordings = Vec::with_capacity(command_buffers.len());
-        for command_buffer in command_buffers {
+        let mut command_buffer_masks = Vec::with_capacity(command_buffers.len());
+        for (index, command_buffer) in command_buffers.into_iter().enumerate() {
             match crate::frame::recording_of_shared(command_buffer) {
-                Some(recording) => recordings.push(recording),
+                Some(recording) => {
+                    recordings.push(recording);
+                    command_buffer_masks
+                        .push(command_buffer_device_masks.get(index).copied().unwrap_or(1));
+                }
                 None => state::warning_now(
                     "capture submitted a command buffer that was never recorded".to_owned(),
                 ),
@@ -123,15 +176,18 @@ fn scan_submit_captures(
             submit.p_wait_semaphores,
             &timeline.waits,
             &wait_stage_masks(submit),
+            &wait_device_indices,
         );
         let signals = binary_signals(
             submit.signal_semaphore_count,
             submit.p_signal_semaphores,
             &timeline.signals,
             &[],
+            &signal_device_indices,
         );
         captures.push(SubmitCapture {
             recordings,
+            command_buffer_masks,
             waits,
             signals,
             kind,
@@ -144,6 +200,7 @@ fn scan_semaphore_captures(submits: &[vk::SubmitInfo2<'_>]) -> Vec<SubmitCapture
     let mut captures = Vec::with_capacity(submits.len());
     for submit in submits {
         let mut recordings = Vec::new();
+        let mut command_buffer_masks = Vec::new();
         if !submit.p_command_buffer_infos.is_null() {
             let infos = unsafe {
                 std::slice::from_raw_parts(
@@ -156,7 +213,10 @@ fn scan_semaphore_captures(submits: &[vk::SubmitInfo2<'_>]) -> Vec<SubmitCapture
                     continue;
                 }
                 match crate::frame::recording_of_shared(info.command_buffer) {
-                    Some(recording) => recordings.push(recording),
+                    Some(recording) => {
+                        recordings.push(recording);
+                        command_buffer_masks.push(info.device_mask);
+                    }
                     None => state::warning_now(
                         "capture submitted a command buffer that was never recorded".to_owned(),
                     ),
@@ -173,6 +233,7 @@ fn scan_semaphore_captures(submits: &[vk::SubmitInfo2<'_>]) -> Vec<SubmitCapture
         );
         captures.push(SubmitCapture {
             recordings,
+            command_buffer_masks,
             waits,
             signals,
             kind: lampas_model::vulkan::SubmissionKind::Submit2,
@@ -334,21 +395,6 @@ impl SubmitSlice<'_> {
         match self {
             SubmitSlice::Legacy(submits) => submits.len() as u32,
             SubmitSlice::Extended(submits) => submits.len() as u32,
-        }
-    }
-
-    fn audit_capability(&self) {
-        match self {
-            SubmitSlice::Legacy(submits) => {
-                for submit in *submits {
-                    crate::capability::audit_submit(submit.p_next);
-                }
-            }
-            SubmitSlice::Extended(submits) => {
-                for submit in *submits {
-                    crate::capability::audit_submit(submit.p_next);
-                }
-            }
         }
     }
 }
@@ -595,7 +641,6 @@ unsafe fn submit_impl(
     fence: vk::Fence,
 ) -> vk::Result {
     let submit_count = submits.len();
-    submits.audit_capability();
     let mut scan = crate::scan::scan_submit(&captures);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
@@ -878,7 +923,17 @@ pub unsafe extern "system" fn bind_sparse(
         let infos = unsafe { std::slice::from_raw_parts(bind_info, bind_count as usize) };
         let mut batch_records = Vec::with_capacity(infos.len());
         for info in infos {
-            crate::capability::audit_bind_sparse(info.p_next);
+            let (resource_device_index, memory_device_index) = unsafe {
+                crate::ffi::chain_find::<vk::DeviceGroupBindSparseInfo<'_>>(
+                    info.p_next,
+                    vk::StructureType::DEVICE_GROUP_BIND_SPARSE_INFO.as_raw(),
+                )
+            }
+            .map(|pointer| {
+                let group = unsafe { &*pointer };
+                (group.resource_device_index, group.memory_device_index)
+            })
+            .unwrap_or((0, 0));
             let timeline = sparse_timeline_values(info);
             let buffers = sparse_batch(
                 ObjectKind::Buffer,
@@ -893,14 +948,24 @@ pub unsafe extern "system" fn bind_sparse(
                 info.p_wait_semaphores,
                 &timeline.waits,
                 &[],
+                &[],
             );
             let signals = binary_signals(
                 info.signal_semaphore_count,
                 info.p_signal_semaphores,
                 &timeline.signals,
                 &[],
+                &[],
             );
-            batch_records.push((buffers, opaque_images, images, waits, signals));
+            batch_records.push((
+                resource_device_index,
+                memory_device_index,
+                buffers,
+                opaque_images,
+                images,
+                waits,
+                signals,
+            ));
         }
         Some(batch_records)
     } else {
@@ -921,9 +986,20 @@ pub unsafe extern "system" fn bind_sparse(
     let _order = crate::order::submission_order();
     let fence_id = crate::state::object_id_of(ObjectKind::Fence, fence.as_raw() as usize);
     let mut layer = state::layer();
-    for (buffers, opaque_images, images, waits, signals) in records {
+    for (
+        resource_device_index,
+        memory_device_index,
+        buffers,
+        opaque_images,
+        images,
+        waits,
+        signals,
+    ) in records
+    {
         layer.record_sparse_bind(
             queue,
+            resource_device_index,
+            memory_device_index,
             buffers,
             opaque_images,
             images,
@@ -972,7 +1048,14 @@ fn semaphore_submits(
     entries
         .iter()
         .filter(|info| !info.semaphore.is_null())
-        .map(|info| semaphore_signal(info.semaphore, info.value, info.stage_mask.as_raw()))
+        .map(|info| {
+            semaphore_signal_with_device(
+                info.semaphore,
+                info.value,
+                info.stage_mask.as_raw(),
+                info.device_index,
+            )
+        })
         .collect()
 }
 
@@ -983,6 +1066,7 @@ fn present_id(info: &vk::PresentInfoKHR<'_>) -> u64 {
 struct PresentScan {
     swapchains: Vec<PresentSwapchain>,
     waits: Vec<SemaphoreSignal>,
+    device_group_mode: u32,
 }
 
 fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
@@ -997,6 +1081,21 @@ fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
         unsafe { std::slice::from_raw_parts(info.p_image_indices, info.swapchain_count as usize) }
             .to_vec()
     };
+    let device_group = unsafe {
+        crate::ffi::chain_find::<vk::DeviceGroupPresentInfoKHR<'_>>(
+            info.p_next,
+            vk::StructureType::DEVICE_GROUP_PRESENT_INFO_KHR.as_raw(),
+        )
+    };
+    let device_masks = device_group
+        .map(|pointer| {
+            let group = unsafe { &*pointer };
+            u32_array(group.p_device_masks, group.swapchain_count)
+        })
+        .unwrap_or_default();
+    let device_group_mode = device_group
+        .map(|pointer| unsafe { (*pointer).mode.as_raw() })
+        .unwrap_or(0);
     let timings = crate::present_timing::present_timings(info);
     let mut swapchains = Vec::with_capacity(swapchain_handles.len());
     let mut images = Vec::new();
@@ -1019,11 +1118,22 @@ fn scan_present(info: &vk::PresentInfoKHR<'_>) -> Option<PresentScan> {
             swapchain: swapchain_id,
             image,
             image_index,
+            device_mask: device_masks.get(index).copied().unwrap_or(1),
             timing: timings.get(index).copied().flatten(),
         });
     }
-    let waits = binary_signals(info.wait_semaphore_count, info.p_wait_semaphores, &[], &[]);
-    Some(PresentScan { swapchains, waits })
+    let waits = binary_signals(
+        info.wait_semaphore_count,
+        info.p_wait_semaphores,
+        &[],
+        &[],
+        &[],
+    );
+    Some(PresentScan {
+        swapchains,
+        waits,
+        device_group_mode,
+    })
 }
 
 pub unsafe extern "system" fn present(
@@ -1057,7 +1167,6 @@ pub unsafe extern "system" fn present(
         return unsafe { next_present(queue, present_info) };
     };
     let _stage = crate::order::stage_gate();
-    crate::capability::audit_present(info.p_next);
     state::note_dirty_queue(queue);
     gate_readbacks(queue);
     let order = crate::order::submission_order();
@@ -1070,6 +1179,7 @@ pub unsafe extern "system" fn present(
             queue: layer.queue_id_or_none(queue),
             frame_index,
             present_id: present_id(info),
+            device_group_mode: scan.device_group_mode,
             swapchains: scan.swapchains.clone(),
             waits: scan.waits.clone(),
         };

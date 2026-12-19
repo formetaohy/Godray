@@ -242,6 +242,8 @@ pub type FnCmdEndRenderPass2 =
     for<'a> unsafe extern "system" fn(vk::CommandBuffer, *const vk::SubpassEndInfo<'a>);
 
 pub struct OptionalCommands {
+    pub bind_buffer_memory2: Option<vk::PFN_vkBindBufferMemory2>,
+    pub bind_image_memory2: Option<vk::PFN_vkBindImageMemory2>,
     pub set_logic_op: Option<FnCmdSetLogicOp>,
     pub set_color_write_enable: Option<FnCmdSetColorWriteEnable>,
     pub bind_index_buffer2: Option<FnCmdBindIndexBuffer2>,

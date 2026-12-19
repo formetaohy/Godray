@@ -31,6 +31,7 @@ fn add_buffer(capture: &mut Capture, raw: u32, size: u64, address: u64) {
             external_handle_types: 0,
             device_address_alignment: None,
             memory: MemoryBinding::default(),
+            memory_group: None,
             video_profiles: Vec::new(),
         }),
     );

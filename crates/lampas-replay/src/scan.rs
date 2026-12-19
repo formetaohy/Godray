@@ -849,6 +849,7 @@ mod tests {
             frame_index: 0,
             descriptor_sequence: 0,
             kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
             command_buffers: vec![Recording {
                 buffer,
                 recording: 1,

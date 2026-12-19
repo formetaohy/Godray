@@ -3255,6 +3255,7 @@ impl<'a> Walker<'a> {
                 density_map,
                 tile_shading: _,
                 multisampled_render_to_single_sampled: _,
+                device_group: _,
             } => {
                 self.current_render_pass = None;
                 self.current_framebuffer = None;

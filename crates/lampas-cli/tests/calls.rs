@@ -34,6 +34,7 @@ fn capture_with(roots: &[u32], seeded: &[(u32, Vec<Command>)]) -> Capture {
         frame_index: 0,
         descriptor_sequence: 0,
         kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
         command_buffers: roots.iter().copied().map(recording_of).collect(),
         waits: vec![],
         signals: vec![],

@@ -40,6 +40,12 @@ pub struct Rect {
     pub extent: [u32; 2],
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceGroupRenderPass {
+    pub device_mask: u32,
+    pub render_areas: Vec<Rect>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Offset2D {
     pub x: i32,
@@ -639,6 +645,7 @@ pub enum Command {
         clear_values: Vec<ClearValue>,
         attachments: Vec<ObjectId>,
         sample_locations: Vec<PassSampleLocations>,
+        device_group: Option<DeviceGroupRenderPass>,
     },
     NextSubpass {
         subpass_contents: u32,
@@ -659,6 +666,7 @@ pub enum Command {
         density_map: Option<RateAttachment>,
         tile_shading: Option<RenderPassTileShading>,
         multisampled_render_to_single_sampled: Option<MultisampledRenderToSingleSampled>,
+        device_group: Option<DeviceGroupRenderPass>,
     },
     EndRendering {
         fragment_density_offsets: Vec<Offset2D>,
@@ -1409,11 +1417,39 @@ pub fn put_rect(writer: &mut Writer, rect: &Rect) {
     put_uints(writer, &rect.extent);
 }
 
-fn get_rect(reader: &mut Reader<'_>) -> Result<Rect> {
+pub(crate) fn get_rect(reader: &mut Reader<'_>) -> Result<Rect> {
     Ok(Rect {
         offset: get_ints(reader)?,
         extent: get_uints(reader)?,
     })
+}
+
+pub fn put_device_group_render_pass(
+    writer: &mut Writer,
+    device_group: &Option<DeviceGroupRenderPass>,
+) -> Result<()> {
+    match device_group {
+        Some(group) => {
+            writer.bool(true);
+            writer.u32(group.device_mask);
+            put_vec(writer, &group.render_areas, |writer, area| {
+                put_rect(writer, area);
+                Ok(())
+            })?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn get_device_group_render_pass(reader: &mut Reader<'_>) -> Result<Option<DeviceGroupRenderPass>> {
+    if !reader.bool()? {
+        return Ok(None);
+    }
+    Ok(Some(DeviceGroupRenderPass {
+        device_mask: reader.u32()?,
+        render_areas: get_vec(reader, get_rect)?,
+    }))
 }
 
 pub fn put_fragment_density_offsets(writer: &mut Writer, offsets: &[Offset2D]) -> Result<()> {
@@ -2656,14 +2692,30 @@ impl Command {
                 clear_values,
                 attachments,
                 sample_locations,
+                device_group,
                 ..
-            } => sample_locations.iter().fold(
-                heap_vec(clear_values)
-                    .saturating_add(heap_vec(attachments))
-                    .saturating_add(heap_vec(sample_locations)),
-                |total, sample| total.saturating_add(heap_vec(&sample.locations)),
+            } => sample_locations
+                .iter()
+                .fold(
+                    heap_vec(clear_values)
+                        .saturating_add(heap_vec(attachments))
+                        .saturating_add(heap_vec(sample_locations)),
+                    |total, sample| total.saturating_add(heap_vec(&sample.locations)),
+                )
+                .saturating_add(
+                    device_group
+                        .as_ref()
+                        .map_or(0, |group| heap_vec(&group.render_areas)),
+                ),
+            Self::BeginRendering {
+                colors,
+                device_group,
+                ..
+            } => heap_vec(colors).saturating_add(
+                device_group
+                    .as_ref()
+                    .map_or(0, |group| heap_vec(&group.render_areas)),
             ),
-            Self::BeginRendering { colors, .. } => heap_vec(colors),
             Self::NextSubpass {
                 fragment_density_offsets,
                 ..
@@ -2979,6 +3031,7 @@ impl Command {
                 clear_values: get_vec(reader, get_clear)?,
                 attachments: get_vec(reader, get_object)?,
                 sample_locations: get_vec(reader, get_pass_locations)?,
+                device_group: get_device_group_render_pass(reader)?,
             },
             tag::END_RENDER_PASS => Self::EndRenderPass {
                 fragment_density_offsets: get_fragment_density_offsets(reader)?,
@@ -2999,6 +3052,7 @@ impl Command {
                 } else {
                     None
                 },
+                device_group: get_device_group_render_pass(reader)?,
             },
             tag::END_RENDERING => Self::EndRendering {
                 fragment_density_offsets: get_fragment_density_offsets(reader)?,
@@ -3747,6 +3801,7 @@ impl std::fmt::Display for Command {
                 render_pass,
                 render_area,
                 attachments,
+                device_group,
                 ..
             } => {
                 write!(
@@ -3759,6 +3814,9 @@ impl std::fmt::Display for Command {
                 )?;
                 if !attachments.is_empty() {
                     write!(formatter, " with {} attachment views", attachments.len())?;
+                }
+                if let Some(group) = device_group {
+                    write!(formatter, " deviceMask={:#x}", group.device_mask)?;
                 }
                 Ok(())
             }
@@ -3781,6 +3839,7 @@ impl std::fmt::Display for Command {
                 depth,
                 stencil,
                 multisampled_render_to_single_sampled,
+                device_group,
                 ..
             } => {
                 write!(
@@ -3800,6 +3859,9 @@ impl std::fmt::Display for Command {
                         " msaaToSingle enabled={} samples={}",
                         samples.enabled, samples.rasterization_samples
                     )?;
+                }
+                if let Some(group) = device_group {
+                    write!(formatter, " deviceMask={:#x}", group.device_mask)?;
                 }
                 Ok(())
             }
