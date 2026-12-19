@@ -26,16 +26,18 @@ use objc2_metal::{
     MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor,
     MTLAccelerationStructureMotionTriangleGeometryDescriptor,
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLCompileOptions,
-    MTLDepthStencilDescriptor, MTLDevice, MTLDynamicLibrary, MTLFunction,
-    MTLFunctionStitchingAttributeAlwaysInline, MTLFunctionStitchingFunctionNode,
-    MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode, MTLIndirectCommandBuffer,
-    MTLIndirectCommandBufferDescriptor, MTLIndirectInstanceAccelerationStructureDescriptor,
-    MTLInstanceAccelerationStructureDescriptor, MTLIntersectionFunctionTableDescriptor, MTLLibrary,
+    MTLComputePipelineDescriptor, MTLDepthStencilDescriptor, MTLDevice, MTLDynamicLibrary,
+    MTLFunction, MTLFunctionDescriptor, MTLFunctionStitchingAttributeAlwaysInline,
+    MTLFunctionStitchingFunctionNode, MTLFunctionStitchingGraph, MTLFunctionStitchingInputNode,
+    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
+    MTLIndirectInstanceAccelerationStructureDescriptor, MTLInstanceAccelerationStructureDescriptor,
+    MTLIntersectionFunctionTableDescriptor, MTLLibrary, MTLLinkedFunctions,
     MTLMeshRenderPipelineDescriptor, MTLPrimitiveAccelerationStructureDescriptor,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDepthAttachmentDescriptor,
     MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor,
-    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
-    MTLResourceID, MTLSamplerDescriptor, MTLSamplerState, MTLStencilDescriptor, MTLTexture,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineFunctionsDescriptor, MTLResource, MTLResourceID, MTLSamplerDescriptor,
+    MTLSamplerState, MTLStencilDescriptor, MTLTexture,
     MTLTileRenderPipelineColorAttachmentDescriptorArray, MTLTileRenderPipelineDescriptor,
     MTLVertexDescriptor, MTLVisibleFunctionTableDescriptor,
 };
@@ -1633,6 +1635,453 @@ pub fn register_function_descriptor(
     descriptor: md::FunctionDescriptor,
 ) {
     capturer.record(md::Record::FunctionDescriptor { id, descriptor });
+}
+
+fn legacy_function_ids(
+    capturer: &Capturer,
+    array: &NSArray<ProtocolObject<dyn MTLFunction>>,
+    what: &str,
+) -> Result<Vec<ObjectId>, String> {
+    let mut ids = Vec::with_capacity(array.count());
+    for index in 0..array.count() {
+        let function = array.objectAtIndex(index);
+        let id = function_id(capturer, raw_pointer(&*function)).ok_or_else(|| {
+            format!("Metal {what} function #{index} was not created through a captured library")
+        })?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn legacy_function_ids_optional(
+    capturer: &Capturer,
+    array: Option<Retained<NSArray<ProtocolObject<dyn MTLFunction>>>>,
+    what: &str,
+) -> Result<Vec<ObjectId>, String> {
+    match array {
+        Some(array) => legacy_function_ids(capturer, &array, what),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn legacy_dynamic_library_ids(
+    capturer: &Capturer,
+    libraries: &NSArray<ProtocolObject<dyn MTLDynamicLibrary>>,
+    what: &str,
+) -> Result<Vec<ObjectId>, String> {
+    let mut ids = Vec::with_capacity(libraries.count());
+    for index in 0..libraries.count() {
+        let library = libraries.objectAtIndex(index);
+        let id = capturer
+            .lookup(raw_pointer(&*library) as usize, ObjectKind::DynamicLibrary)
+            .ok_or_else(|| {
+                format!("Metal {what} preloaded dynamic library #{index} was not captured")
+            })?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub fn legacy_linked_functions(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+    what: &str,
+) -> Result<Option<Box<md::LinkedFunctionSet>>, String> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    let linked = unsafe { &*(pointer as *const MTLLinkedFunctions) };
+    let functions = match linked.functions() {
+        Some(array) => legacy_function_ids(capturer, &array, what)?,
+        None => Vec::new(),
+    };
+    let binary_functions = match linked.binaryFunctions() {
+        Some(array) => legacy_function_ids(capturer, &array, what)?,
+        None => Vec::new(),
+    };
+    let private_functions = match linked.privateFunctions() {
+        Some(array) => legacy_function_ids(capturer, &array, what)?,
+        None => Vec::new(),
+    };
+    let mut groups = Vec::new();
+    if let Some(dictionary) = linked.groups() {
+        let keys = dictionary.allKeys();
+        for index in 0..keys.count() {
+            let key = keys.objectAtIndex(index);
+            let array: Retained<NSArray<ProtocolObject<dyn MTLFunction>>> = dictionary
+                .objectForKey(&key)
+                .ok_or_else(|| format!("Metal {what} linked function group has no functions"))?;
+            groups.push(md::FunctionGroup {
+                name: key.to_string(),
+                functions: legacy_function_ids(capturer, &array, what)?,
+            });
+        }
+        groups.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    let set = md::LinkedFunctionSet {
+        functions,
+        binary_functions,
+        private_functions,
+        groups,
+    };
+    Ok((!set.is_empty()).then(|| Box::new(set)))
+}
+
+pub fn render_pipeline_linking_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<Option<md::PipelineLinkingDesc>, String> {
+    if pointer.is_null() {
+        return Err("Metal render pipeline descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { render_pipeline_descriptor(pointer) };
+    let vertex = legacy_linked_functions(
+        capturer,
+        raw_pointer(&descriptor.vertexLinkedFunctions()),
+        "render pipeline vertex",
+    )?;
+    let fragment = legacy_linked_functions(
+        capturer,
+        raw_pointer(&descriptor.fragmentLinkedFunctions()),
+        "render pipeline fragment",
+    )?;
+    let support_adding_vertex_binary_functions = descriptor.supportAddingVertexBinaryFunctions();
+    let support_adding_fragment_binary_functions =
+        descriptor.supportAddingFragmentBinaryFunctions();
+    if vertex.is_none()
+        && fragment.is_none()
+        && !support_adding_vertex_binary_functions
+        && !support_adding_fragment_binary_functions
+    {
+        return Ok(None);
+    }
+    Ok(Some(md::PipelineLinkingDesc::LinkedRender {
+        vertex,
+        fragment,
+        tile: None,
+        object: None,
+        mesh: None,
+        support_adding_vertex_binary_functions,
+        support_adding_fragment_binary_functions,
+        support_adding_binary_functions: false,
+        max_call_stack_depth: 0,
+        preloaded_libraries: Vec::new(),
+    }))
+}
+
+pub fn mesh_render_pipeline_linking_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<Option<md::PipelineLinkingDesc>, String> {
+    if pointer.is_null() {
+        return Err("Metal mesh render pipeline descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(pointer as *const MTLMeshRenderPipelineDescriptor) };
+    let object = legacy_linked_functions(
+        capturer,
+        raw_pointer(&descriptor.objectLinkedFunctions()),
+        "mesh render pipeline object",
+    )?;
+    let mesh = legacy_linked_functions(
+        capturer,
+        raw_pointer(&descriptor.meshLinkedFunctions()),
+        "mesh render pipeline mesh",
+    )?;
+    let fragment = legacy_linked_functions(
+        capturer,
+        raw_pointer(&descriptor.fragmentLinkedFunctions()),
+        "mesh render pipeline fragment",
+    )?;
+    if object.is_none() && mesh.is_none() && fragment.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(md::PipelineLinkingDesc::LinkedRender {
+        vertex: None,
+        fragment,
+        tile: None,
+        object,
+        mesh,
+        support_adding_vertex_binary_functions: false,
+        support_adding_fragment_binary_functions: false,
+        support_adding_binary_functions: false,
+        max_call_stack_depth: 0,
+        preloaded_libraries: Vec::new(),
+    }))
+}
+
+pub fn tile_render_pipeline_linking_desc(
+    capturer: &Capturer,
+    pointer: *mut AnyObject,
+) -> Result<Option<md::PipelineLinkingDesc>, String> {
+    if pointer.is_null() {
+        return Err("Metal tile render pipeline descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(pointer as *const MTLTileRenderPipelineDescriptor) };
+    let tile = legacy_linked_functions(
+        capturer,
+        raw_pointer(&descriptor.linkedFunctions()),
+        "tile render pipeline tile",
+    )?;
+    let support_adding_binary_functions = descriptor.supportAddingBinaryFunctions();
+    let max_call_stack_depth = descriptor.maxCallStackDepth() as u64;
+    let preloaded_libraries = legacy_dynamic_library_ids(
+        capturer,
+        &descriptor.preloadedLibraries(),
+        "tile render pipeline",
+    )?;
+    if tile.is_none()
+        && !support_adding_binary_functions
+        && max_call_stack_depth == 0
+        && preloaded_libraries.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(md::PipelineLinkingDesc::LinkedRender {
+        vertex: None,
+        fragment: None,
+        tile,
+        object: None,
+        mesh: None,
+        support_adding_vertex_binary_functions: false,
+        support_adding_fragment_binary_functions: false,
+        support_adding_binary_functions,
+        max_call_stack_depth,
+        preloaded_libraries,
+    }))
+}
+
+fn captured_function_constants(
+    capturer: &Capturer,
+    values: usize,
+    what: &str,
+) -> Result<Vec<md::FunctionConstant>, String> {
+    let constants = capturer
+        .function_constants
+        .get(&values)
+        .cloned()
+        .unwrap_or_default();
+    for constant in &constants {
+        let expected = md::function_constant_data_size(constant.data_type).ok_or_else(|| {
+            format!(
+                "Metal {what} function constant type {} is not supported",
+                constant.data_type
+            )
+        })?;
+        if constant.data.len() != expected {
+            return Err(format!(
+                "Metal {what} function constant holds {} bytes, expected {expected}",
+                constant.data.len()
+            ));
+        }
+    }
+    Ok(constants)
+}
+
+pub fn register_function_with_constants(
+    capturer: &mut Capturer,
+    pointer: *mut AnyObject,
+    library: ObjectId,
+    name: String,
+    values: *mut AnyObject,
+) -> Result<ObjectId, String> {
+    let constants = if values.is_null() {
+        Vec::new()
+    } else {
+        captured_function_constants(capturer, values as usize, "specialized")?
+    };
+    let id = if constants.is_empty() {
+        register_library_function(capturer, pointer, library, name.clone())
+    } else {
+        register_function(capturer, pointer, library, name.clone())
+    };
+    if !constants.is_empty() {
+        register_function_descriptor(
+            capturer,
+            id,
+            md::FunctionDescriptor::Legacy {
+                name,
+                specialized_name: None,
+                options: 0,
+                constants,
+                intersection: false,
+            },
+        );
+    }
+    Ok(id)
+}
+
+pub fn register_legacy_function_descriptor(
+    capturer: &mut Capturer,
+    result: *mut AnyObject,
+    library: ObjectId,
+    descriptor: *mut AnyObject,
+    intersection: bool,
+) -> Result<ObjectId, String> {
+    if descriptor.is_null() {
+        return Err("Metal function descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTLFunctionDescriptor) };
+    let specialized_name = descriptor.specializedName().map(|name| name.to_string());
+    let name = descriptor
+        .name()
+        .map(|name| name.to_string())
+        .or_else(|| specialized_name.clone())
+        .ok_or_else(|| "Metal function descriptor has no function name".to_owned())?;
+    let constants = match descriptor.constantValues() {
+        Some(values) => captured_function_constants(
+            capturer,
+            raw_pointer(&*values) as usize,
+            "function descriptor",
+        )?,
+        None => Vec::new(),
+    };
+    let options = descriptor.options().0 as u64;
+    let id = register_function(capturer, result, library, name.clone());
+    register_function_descriptor(
+        capturer,
+        id,
+        md::FunctionDescriptor::Legacy {
+            name,
+            specialized_name,
+            options,
+            constants,
+            intersection,
+        },
+    );
+    Ok(id)
+}
+
+pub fn compute_pipeline_capture(
+    capturer: &mut Capturer,
+    descriptor: *mut AnyObject,
+    result: *mut AnyObject,
+) -> Result<(), String> {
+    if descriptor.is_null() {
+        return Err("Metal compute pipeline descriptor is null".to_owned());
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTLComputePipelineDescriptor) };
+    let function = descriptor
+        .computeFunction()
+        .ok_or_else(|| "Metal compute pipeline descriptor has no function".to_owned())?;
+    let function = function_id(capturer, raw_pointer(&*function))
+        .ok_or_else(|| "Metal compute pipeline function was not captured".to_owned())?;
+    let linked = match descriptor.linkedFunctions() {
+        Some(linked) => {
+            legacy_linked_functions(capturer, raw_pointer(&*linked), "compute pipeline linked")?
+        }
+        None => None,
+    };
+    let preloaded_libraries = legacy_dynamic_library_ids(
+        capturer,
+        &descriptor.preloadedLibraries(),
+        "compute pipeline",
+    )?;
+    let required = descriptor.requiredThreadsPerThreadgroup();
+    let id = register_compute_pipeline(capturer, result, function);
+    register_pipeline_linking(
+        capturer,
+        id,
+        md::PipelineLinkingDesc::LinkedCompute {
+            thread_group_size_is_multiple_of_thread_execution_width: descriptor
+                .threadGroupSizeIsMultipleOfThreadExecutionWidth(),
+            max_total_threads_per_threadgroup: descriptor.maxTotalThreadsPerThreadgroup() as u32,
+            required_threads_per_threadgroup: [
+                required.width as u32,
+                required.height as u32,
+                required.depth as u32,
+            ],
+            support_indirect_command_buffers: descriptor.supportIndirectCommandBuffers(),
+            support_adding_binary_functions: descriptor.supportAddingBinaryFunctions(),
+            max_call_stack_depth: descriptor.maxCallStackDepth() as u64,
+            linked,
+            preloaded_libraries,
+        },
+    );
+    Ok(())
+}
+
+pub fn compute_binary_pipeline_capture(
+    capturer: &mut Capturer,
+    base: *mut AnyObject,
+    result: *mut AnyObject,
+    functions: *mut AnyObject,
+) -> Result<(), String> {
+    let base_id = capturer
+        .lookup(base as usize, ObjectKind::ComputePipeline)
+        .ok_or_else(|| {
+            "Metal compute pipeline was created from an uncaptured pipeline".to_owned()
+        })?;
+    let desc = capturer
+        .compute_pipeline_descs
+        .get(&base_id)
+        .cloned()
+        .ok_or_else(|| "Metal base compute pipeline was not captured".to_owned())?;
+    if functions.is_null() {
+        return Err("Metal compute pipeline additional binary functions array is null".to_owned());
+    }
+    let array = unsafe { &*(functions as *const NSArray<ProtocolObject<dyn MTLFunction>>) };
+    let ids = legacy_function_ids(capturer, array, "compute pipeline additional binary")?;
+    let id = register_compute_pipeline(capturer, result, desc.function);
+    register_pipeline_linking(
+        capturer,
+        id,
+        md::PipelineLinkingDesc::BinaryCompute {
+            base: base_id,
+            functions: ids,
+        },
+    );
+    Ok(())
+}
+
+pub fn render_binary_pipeline_capture(
+    capturer: &mut Capturer,
+    base: *mut AnyObject,
+    result: *mut AnyObject,
+    descriptor: *mut AnyObject,
+) -> Result<(), String> {
+    let base_id = capturer
+        .lookup(base as usize, ObjectKind::RenderPipeline)
+        .ok_or_else(|| {
+            "Metal render pipeline was created from an uncaptured pipeline".to_owned()
+        })?;
+    let desc = capturer
+        .render_pipeline_descs
+        .get(&base_id)
+        .cloned()
+        .ok_or_else(|| "Metal base render pipeline was not captured".to_owned())?;
+    if descriptor.is_null() {
+        return Err(
+            "Metal render pipeline additional binary functions descriptor is null".to_owned(),
+        );
+    }
+    let descriptor = unsafe { &*(descriptor as *const MTLRenderPipelineFunctionsDescriptor) };
+    let vertex = legacy_function_ids_optional(
+        capturer,
+        descriptor.vertexAdditionalBinaryFunctions(),
+        "render pipeline vertex additional binary",
+    )?;
+    let fragment = legacy_function_ids_optional(
+        capturer,
+        descriptor.fragmentAdditionalBinaryFunctions(),
+        "render pipeline fragment additional binary",
+    )?;
+    let tile = legacy_function_ids_optional(
+        capturer,
+        descriptor.tileAdditionalBinaryFunctions(),
+        "render pipeline tile additional binary",
+    )?;
+    let id = register_render_pipeline(capturer, result, desc);
+    register_pipeline_linking(
+        capturer,
+        id,
+        md::PipelineLinkingDesc::BinaryRender {
+            base: base_id,
+            vertex,
+            fragment,
+            tile,
+        },
+    );
+    Ok(())
 }
 
 pub fn register_binary_function(

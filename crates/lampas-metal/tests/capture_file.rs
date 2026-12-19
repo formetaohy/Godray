@@ -448,6 +448,165 @@ fn metal_capture_validates_binary_functions_and_pipeline_linking() {
     );
 }
 
+fn legacy_linked_records() -> Vec<md::Record> {
+    let mut records = records();
+    records.extend([
+        md::Record::Function {
+            id: id(20),
+            function: md::Function {
+                library: id(3),
+                name: "intersect".to_owned(),
+            },
+        },
+        md::Record::FunctionDescriptor {
+            id: id(20),
+            descriptor: md::FunctionDescriptor::Legacy {
+                name: "intersect".to_owned(),
+                specialized_name: None,
+                options: 0,
+                constants: vec![md::FunctionConstant {
+                    location: md::FunctionConstantLocation::Index(0),
+                    data_type: 3,
+                    data: 2.0f32.to_le_bytes().to_vec(),
+                }],
+                intersection: true,
+            },
+        },
+        md::Record::ComputePipeline {
+            id: id(21),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(5),
+            linking: md::PipelineLinkingDesc::LinkedRender {
+                vertex: Some(Box::new(md::LinkedFunctionSet {
+                    functions: vec![id(4)],
+                    binary_functions: vec![id(20)],
+                    private_functions: Vec::new(),
+                    groups: vec![md::FunctionGroup {
+                        name: "triangle".to_owned(),
+                        functions: vec![id(20)],
+                    }],
+                })),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_adding_vertex_binary_functions: true,
+                support_adding_fragment_binary_functions: false,
+                support_adding_binary_functions: false,
+                max_call_stack_depth: 0,
+                preloaded_libraries: Vec::new(),
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(21),
+            linking: md::PipelineLinkingDesc::LinkedCompute {
+                thread_group_size_is_multiple_of_thread_execution_width: true,
+                max_total_threads_per_threadgroup: 512,
+                required_threads_per_threadgroup: [16, 16, 1],
+                support_indirect_command_buffers: false,
+                support_adding_binary_functions: true,
+                max_call_stack_depth: 4,
+                linked: Some(Box::new(md::LinkedFunctionSet {
+                    functions: vec![id(4)],
+                    binary_functions: Vec::new(),
+                    private_functions: vec![id(20)],
+                    groups: Vec::new(),
+                })),
+                preloaded_libraries: Vec::new(),
+            },
+        },
+    ]);
+    records
+}
+
+#[test]
+fn metal_capture_validates_linked_functions_and_legacy_function_descriptors() {
+    let dir = TempDir::new("linked-functions");
+    let path = dir.path().join("capture.lcap");
+    file::write(&path, &legacy_linked_records()).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert!(matches!(
+        capture.pipeline_linking[&id(5)],
+        md::PipelineLinkingDesc::LinkedRender { .. }
+    ));
+    assert!(matches!(
+        capture.pipeline_linking[&id(21)],
+        md::PipelineLinkingDesc::LinkedCompute { .. }
+    ));
+    assert!(matches!(
+        capture.function_descriptors[&id(20)],
+        md::FunctionDescriptor::Legacy {
+            intersection: true,
+            ..
+        }
+    ));
+    let summary = file::summary(&capture);
+    assert!(summary.contains("pipelineLinking 2"), "{summary}");
+    let validation = file::validate_text(&capture);
+    assert!(validation.contains("pipelineLinking 2"), "{validation}");
+
+    let write_and_load = |name: &str, records: Vec<md::Record>| {
+        let path = dir.path().join(name);
+        file::write(&path, &records).unwrap();
+        Capture::load(&path, Verification::Complete).unwrap_err()
+    };
+
+    let mut missing_linked = legacy_linked_records();
+    for record in &mut missing_linked {
+        if let md::Record::PipelineLinking {
+            linking: md::PipelineLinkingDesc::LinkedRender { vertex, .. },
+            ..
+        } = record
+            && let Some(set) = vertex
+        {
+            set.functions = vec![id(99)];
+        }
+    }
+    let error = write_and_load("missing-linked.lcap", missing_linked);
+    assert!(
+        matches!(error, file::Error::MissingObject { id, .. } if id == 99),
+        "{error}"
+    );
+
+    let mut wrong_kind = legacy_linked_records();
+    for record in &mut wrong_kind {
+        if let md::Record::PipelineLinking { pipeline, linking } = record
+            && *pipeline == id(5)
+        {
+            *linking = md::PipelineLinkingDesc::LinkedCompute {
+                thread_group_size_is_multiple_of_thread_execution_width: false,
+                max_total_threads_per_threadgroup: 0,
+                required_threads_per_threadgroup: [0, 0, 0],
+                support_indirect_command_buffers: false,
+                support_adding_binary_functions: false,
+                max_call_stack_depth: 0,
+                linked: None,
+                preloaded_libraries: Vec::new(),
+            };
+        }
+    }
+    let error = write_and_load("wrong-kind.lcap", wrong_kind);
+    assert!(
+        error.to_string().contains("not a compute pipeline"),
+        "{error}"
+    );
+
+    let mut bad_constants = legacy_linked_records();
+    for record in &mut bad_constants {
+        if let md::Record::FunctionDescriptor {
+            descriptor: md::FunctionDescriptor::Legacy { constants, .. },
+            ..
+        } = record
+        {
+            constants[0].data = vec![0; 3];
+        }
+    }
+    let error = write_and_load("bad-constants.lcap", bad_constants);
+    assert!(error.to_string().contains("expected 4"), "{error}");
+}
+
 #[test]
 fn metal_capture_layout_reports_subresources() {
     let slices = layout::texture_layout(&texture_desc()).unwrap();

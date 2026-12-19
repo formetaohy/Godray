@@ -296,6 +296,94 @@ fn metal_replay_validation_reports_errors_in_cli() {
 }
 
 #[test]
+fn metal_pipelines_report_linked_functions_and_legacy_compute_linkage() {
+    let dir = TempDir::new("linked-pipelines");
+    let capture = dir.path().join("metal.lcap");
+    let mut records = capture_records();
+    records.extend([
+        md::Record::ComputePipeline {
+            id: id(8),
+            desc: md::ComputePipelineDesc { function: id(4) },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(5),
+            linking: md::PipelineLinkingDesc::LinkedRender {
+                vertex: Some(Box::new(md::LinkedFunctionSet {
+                    functions: vec![id(4)],
+                    binary_functions: Vec::new(),
+                    private_functions: Vec::new(),
+                    groups: vec![md::FunctionGroup {
+                        name: "hit".to_owned(),
+                        functions: vec![id(4)],
+                    }],
+                })),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_adding_vertex_binary_functions: true,
+                support_adding_fragment_binary_functions: false,
+                support_adding_binary_functions: false,
+                max_call_stack_depth: 0,
+                preloaded_libraries: Vec::new(),
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(8),
+            linking: md::PipelineLinkingDesc::LinkedCompute {
+                thread_group_size_is_multiple_of_thread_execution_width: true,
+                max_total_threads_per_threadgroup: 256,
+                required_threads_per_threadgroup: [8, 8, 1],
+                support_indirect_command_buffers: false,
+                support_adding_binary_functions: true,
+                max_call_stack_depth: 2,
+                linked: Some(Box::new(md::LinkedFunctionSet {
+                    functions: vec![id(4)],
+                    binary_functions: Vec::new(),
+                    private_functions: Vec::new(),
+                    groups: Vec::new(),
+                })),
+                preloaded_libraries: Vec::new(),
+            },
+        },
+    ]);
+    metal_file::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+
+    let pipelines = run_command(format!("pipelines {quoted_capture}"));
+    assert_eq!(pipelines.code, 0, "{}", pipelines.text);
+    assert!(
+        pipelines
+            .text
+            .contains("vertexLinked=functions=4:main|groups=hit=4:main"),
+        "{}",
+        pipelines.text
+    );
+    assert!(
+        pipelines
+            .text
+            .contains("supportAddingVertexBinaryFunctions=true"),
+        "{}",
+        pipelines.text
+    );
+    assert!(
+        pipelines
+            .text
+            .contains("8 compute function=4:main threadgroupMultiple=true maxThreads=256 requiredThreads=8x8x1 supportIndirect=false supportAddingBinaryFunctions=true maxCallStackDepth=2 linked=functions=4:main"),
+        "{}",
+        pipelines.text
+    );
+
+    let validation = run_command(format!("validate {quoted_capture}"));
+    assert_eq!(validation.code, 0, "{}", validation.text);
+    assert!(
+        validation.text.contains("pipelineLinking 2"),
+        "{}",
+        validation.text
+    );
+}
+
+#[test]
 fn metal_capture_reports_summary_resources_events_and_validation() {
     let dir = TempDir::new("summary");
     let capture = dir.path().join("metal.lcap");

@@ -1229,6 +1229,94 @@ fn metal_pipeline_linking_variants_round_trip() {
 }
 
 #[test]
+fn metal_linked_function_pipeline_variants_round_trip() {
+    let set = md::LinkedFunctionSet {
+        functions: vec![id(4), id(5)],
+        binary_functions: vec![id(6)],
+        private_functions: vec![id(7)],
+        groups: vec![md::FunctionGroup {
+            name: "hit".to_owned(),
+            functions: vec![id(8), id(9)],
+        }],
+    };
+    let records = vec![
+        md::Record::FunctionDescriptor {
+            id: id(50),
+            descriptor: md::FunctionDescriptor::Legacy {
+                name: "intersect".to_owned(),
+                specialized_name: Some("intersect_spec".to_owned()),
+                options: 3,
+                constants: vec![
+                    md::FunctionConstant {
+                        location: md::FunctionConstantLocation::Index(1),
+                        data_type: 3,
+                        data: 1.5f32.to_le_bytes().to_vec(),
+                    },
+                    md::FunctionConstant {
+                        location: md::FunctionConstantLocation::Name("flag".to_owned()),
+                        data_type: 53,
+                        data: vec![1, 0, 1, 0],
+                    },
+                ],
+                intersection: true,
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(60),
+            linking: md::PipelineLinkingDesc::LinkedRender {
+                vertex: Some(Box::new(set.clone())),
+                fragment: None,
+                tile: None,
+                object: None,
+                mesh: None,
+                support_adding_vertex_binary_functions: true,
+                support_adding_fragment_binary_functions: false,
+                support_adding_binary_functions: false,
+                max_call_stack_depth: 0,
+                preloaded_libraries: Vec::new(),
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(61),
+            linking: md::PipelineLinkingDesc::LinkedCompute {
+                thread_group_size_is_multiple_of_thread_execution_width: true,
+                max_total_threads_per_threadgroup: 1024,
+                required_threads_per_threadgroup: [32, 32, 1],
+                support_indirect_command_buffers: true,
+                support_adding_binary_functions: true,
+                max_call_stack_depth: 8,
+                linked: Some(Box::new(set)),
+                preloaded_libraries: vec![id(70)],
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(62),
+            linking: md::PipelineLinkingDesc::BinaryCompute {
+                base: id(60),
+                functions: vec![id(4), id(5)],
+            },
+        },
+        md::Record::PipelineLinking {
+            pipeline: id(63),
+            linking: md::PipelineLinkingDesc::BinaryRender {
+                base: id(61),
+                vertex: vec![id(4)],
+                fragment: vec![id(5)],
+                tile: vec![id(6)],
+            },
+        },
+    ];
+    for record in records {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
+}
+
+#[test]
 fn metal_mesh_and_tile_pipelines_and_stage_bindings_round_trip() {
     let mesh = md::Record::RenderPipeline {
         id: id(70),

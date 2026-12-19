@@ -238,6 +238,12 @@ fn install_device(device: *mut AnyObject) {
     );
     let _ = install_optional(
         device,
+        "newRenderPipelineStateWithDescriptor:options:reflection:error:",
+        sel!(newRenderPipelineStateWithDescriptor:options:reflection:error:),
+        replacement_new_render_pipeline_reflection as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
         "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
         sel!(newRenderPipelineStateWithMeshDescriptor:options:reflection:error:),
         replacement_new_mesh_render_pipeline as *const () as usize,
@@ -253,6 +259,18 @@ fn install_device(device: *mut AnyObject) {
         "newComputePipelineStateWithFunction:error:",
         sel!(newComputePipelineStateWithFunction:error:),
         replacement_new_compute_pipeline as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newComputePipelineStateWithFunction:options:reflection:error:",
+        sel!(newComputePipelineStateWithFunction:options:reflection:error:),
+        replacement_new_compute_pipeline_reflection as *const () as usize,
+    );
+    let _ = install_optional(
+        device,
+        "newComputePipelineStateWithDescriptor:options:reflection:error:",
+        sel!(newComputePipelineStateWithDescriptor:options:reflection:error:),
+        replacement_new_compute_pipeline_descriptor as *const () as usize,
     );
     let _ = install(
         device,
@@ -371,6 +389,18 @@ pub(super) fn install_library(library: *mut AnyObject) {
         sel!(newFunctionWithName:constantValues:error:),
         replacement_new_function_constants as *const () as usize,
     );
+    let _ = install_optional(
+        library,
+        "newFunctionWithDescriptor:error:",
+        sel!(newFunctionWithDescriptor:error:),
+        replacement_new_function_descriptor as *const () as usize,
+    );
+    let _ = install_optional(
+        library,
+        "newIntersectionFunctionWithDescriptor:error:",
+        sel!(newIntersectionFunctionWithDescriptor:error:),
+        replacement_new_intersection_function_descriptor as *const () as usize,
+    );
 }
 
 fn install_compute_pipeline_state(pipeline: *mut AnyObject) {
@@ -404,6 +434,12 @@ fn install_compute_pipeline_state(pipeline: *mut AnyObject) {
         sel!(newIntersectionFunctionTableWithDescriptor:),
         replacement_new_intersection_function_table_compute as *const () as usize,
     );
+    let _ = install_optional(
+        pipeline,
+        "newComputePipelineStateWithAdditionalBinaryFunctions:error:",
+        sel!(newComputePipelineStateWithAdditionalBinaryFunctions:error:),
+        replacement_compute_pipeline_additional_binary as *const () as usize,
+    );
 }
 
 fn install_render_pipeline_state(pipeline: *mut AnyObject) {
@@ -436,6 +472,12 @@ fn install_render_pipeline_state(pipeline: *mut AnyObject) {
         "newIntersectionFunctionTableWithDescriptor:stage:",
         sel!(newIntersectionFunctionTableWithDescriptor:stage:),
         replacement_new_intersection_function_table_render as *const () as usize,
+    );
+    let _ = install_optional(
+        pipeline,
+        "newRenderPipelineStateWithAdditionalBinaryFunctions:error:",
+        sel!(newRenderPipelineStateWithAdditionalBinaryFunctions:error:),
+        replacement_render_pipeline_additional_binary as *const () as usize,
     );
 }
 
@@ -2233,7 +2275,63 @@ unsafe extern "C-unwind" fn replacement_new_render_pipeline(
         state::observe(
             |capturer| match metadata::render_pipeline_desc(capturer, descriptor) {
                 Ok(desc) => {
-                    metadata::register_render_pipeline(capturer, result, desc);
+                    let id = metadata::register_render_pipeline(capturer, result, desc);
+                    match metadata::render_pipeline_linking_desc(capturer, descriptor) {
+                        Ok(Some(linking)) => {
+                            metadata::register_pipeline_linking(capturer, id, linking);
+                        }
+                        Ok(None) => {}
+                        Err(message) => capturer.note_blocker(format!(
+                            "Metal render pipeline linking is not captured: {message}"
+                        )),
+                    }
+                }
+                Err(message) => {
+                    capturer
+                        .note_blocker(format!("Metal render pipeline is not captured: {message}"));
+                }
+            },
+        );
+        install_render_pipeline_state(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_render_pipeline_reflection(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    options: usize,
+    reflection: *mut *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newRenderPipelineStateWithDescriptor:options:reflection:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if !result.is_null() {
+        state::observe(
+            |capturer| match metadata::render_pipeline_desc(capturer, descriptor) {
+                Ok(desc) => {
+                    let id = metadata::register_render_pipeline(capturer, result, desc);
+                    match metadata::render_pipeline_linking_desc(capturer, descriptor) {
+                        Ok(Some(linking)) => {
+                            metadata::register_pipeline_linking(capturer, id, linking);
+                        }
+                        Ok(None) => {}
+                        Err(message) => capturer.note_blocker(format!(
+                            "Metal render pipeline linking is not captured: {message}"
+                        )),
+                    }
                 }
                 Err(message) => {
                     capturer
@@ -2271,7 +2369,16 @@ unsafe extern "C-unwind" fn replacement_new_mesh_render_pipeline(
         state::observe(|capturer| {
             match metadata::mesh_render_pipeline_desc(capturer, descriptor) {
                 Ok(desc) => {
-                    metadata::register_render_pipeline(capturer, result, desc);
+                    let id = metadata::register_render_pipeline(capturer, result, desc);
+                    match metadata::mesh_render_pipeline_linking_desc(capturer, descriptor) {
+                        Ok(Some(linking)) => {
+                            metadata::register_pipeline_linking(capturer, id, linking);
+                        }
+                        Ok(None) => {}
+                        Err(message) => capturer.note_blocker(format!(
+                            "Metal mesh render pipeline linking is not captured: {message}"
+                        )),
+                    }
                 }
                 Err(message) => {
                     capturer.note_blocker(format!(
@@ -2310,7 +2417,16 @@ unsafe extern "C-unwind" fn replacement_new_tile_render_pipeline(
         state::observe(|capturer| {
             match metadata::tile_render_pipeline_desc(capturer, descriptor) {
                 Ok(desc) => {
-                    metadata::register_render_pipeline(capturer, result, desc);
+                    let id = metadata::register_render_pipeline(capturer, result, desc);
+                    match metadata::tile_render_pipeline_linking_desc(capturer, descriptor) {
+                        Ok(Some(linking)) => {
+                            metadata::register_pipeline_linking(capturer, id, linking);
+                        }
+                        Ok(None) => {}
+                        Err(message) => capturer.note_blocker(format!(
+                            "Metal tile render pipeline linking is not captured: {message}"
+                        )),
+                    }
                 }
                 Err(message) => {
                     capturer.note_blocker(format!(
@@ -2352,6 +2468,144 @@ unsafe extern "C-unwind" fn replacement_new_compute_pipeline(
             }
         });
         install_compute_pipeline_state(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_compute_pipeline_reflection(
+    this: *mut AnyObject,
+    sel: Sel,
+    function: *mut AnyObject,
+    options: usize,
+    reflection: *mut *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newComputePipelineStateWithFunction:options:reflection:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, function, options, reflection, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if let Some(function_id) = metadata::function_id(capturer, function) {
+                metadata::register_compute_pipeline(capturer, result, function_id);
+            } else {
+                capturer.note_blocker(
+                    "Metal compute pipeline function is not captured by the Metal backend yet",
+                );
+            }
+        });
+        install_compute_pipeline_state(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_compute_pipeline_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    options: usize,
+    reflection: *mut *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newComputePipelineStateWithDescriptor:options:reflection:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            usize,
+            *mut *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, options, reflection, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::compute_pipeline_capture(capturer, descriptor, result) {
+                Ok(()) => {}
+                Err(message) => {
+                    capturer
+                        .note_blocker(format!("Metal compute pipeline is not captured: {message}"));
+                }
+            }
+        });
+        install_compute_pipeline_state(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_compute_pipeline_additional_binary(
+    this: *mut AnyObject,
+    sel: Sel,
+    functions: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newComputePipelineStateWithAdditionalBinaryFunctions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, functions, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::compute_binary_pipeline_capture(capturer, this, result, functions) {
+                Ok(()) => {}
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal compute pipeline additional binary functions are not captured: {message}"
+                    ));
+                }
+            }
+        });
+        install_compute_pipeline_state(result);
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_render_pipeline_additional_binary(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newRenderPipelineStateWithAdditionalBinaryFunctions:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            match metadata::render_binary_pipeline_capture(capturer, this, result, descriptor) {
+                Ok(()) => {}
+                Err(message) => {
+                    capturer.note_blocker(format!(
+                        "Metal render pipeline additional binary functions are not captured: {message}"
+                    ));
+                }
+            }
+        });
+        install_render_pipeline_state(result);
     }
     result
 }
@@ -2494,7 +2748,77 @@ unsafe extern "C-unwind" fn replacement_new_function_constants(
         let name = unsafe { metadata::nsstring(name) }.to_string();
         state::observe(|capturer| {
             if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
-                metadata::register_library_function(capturer, result, library, name);
+                if let Err(message) = metadata::register_function_with_constants(
+                    capturer, result, library, name, values,
+                ) {
+                    capturer.note_blocker(message);
+                }
+            } else {
+                capturer.note_blocker("Metal function was created from an uncaptured library");
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_function_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newFunctionWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
+                if let Err(message) = metadata::register_legacy_function_descriptor(
+                    capturer, result, library, descriptor, false,
+                ) {
+                    capturer.note_blocker(message);
+                }
+            } else {
+                capturer.note_blocker("Metal function was created from an uncaptured library");
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C-unwind" fn replacement_new_intersection_function_descriptor(
+    this: *mut AnyObject,
+    sel: Sel,
+    descriptor: *mut AnyObject,
+    error: *mut *mut AnyObject,
+) -> *mut AnyObject {
+    let call = original!(
+        "newIntersectionFunctionWithDescriptor:error:",
+        this,
+        unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut *mut AnyObject,
+        ) -> *mut AnyObject
+    );
+    let result = unsafe { call(this, sel, descriptor, error) };
+    if !result.is_null() {
+        state::observe(|capturer| {
+            if let Some(library) = capturer.lookup(this as usize, ObjectKind::Library) {
+                if let Err(message) = metadata::register_legacy_function_descriptor(
+                    capturer, result, library, descriptor, true,
+                ) {
+                    capturer.note_blocker(message);
+                }
             } else {
                 capturer.note_blocker("Metal function was created from an uncaptured library");
             }

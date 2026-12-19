@@ -37,10 +37,11 @@ pub use pipeline::{
     BLEND_FACTOR_UNSPECIALIZED, BLEND_OPERATION_UNSPECIALIZED, BLEND_STATE_DISABLED,
     BLEND_STATE_ENABLED, BLEND_STATE_UNSPECIALIZED, ColorAttachmentDesc,
     ColorAttachmentSpecialization, ComputePipelineDesc, DepthStencilDesc, FunctionGroup,
-    MeshPipelineDesc, PIXEL_FORMAT_UNSPECIALIZED, PipelineLinkingDesc, RenderBinaryAdditions,
-    RenderPipelineDesc, RenderPipelineSpecialization, SamplerDesc, StageLinkingDesc,
-    StageStaticLinking, StencilDesc, TessellationDesc, TilePipelineDesc, VertexAttributeDesc,
-    VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc, WRITE_MASK_UNSPECIALIZED,
+    LinkedFunctionSet, MeshPipelineDesc, PIXEL_FORMAT_UNSPECIALIZED, PipelineLinkingDesc,
+    RenderBinaryAdditions, RenderPipelineDesc, RenderPipelineSpecialization, SamplerDesc,
+    StageLinkingDesc, StageStaticLinking, StencilDesc, TessellationDesc, TilePipelineDesc,
+    VertexAttributeDesc, VertexBufferLayoutDesc, VertexDescriptorDesc, VertexPipelineDesc,
+    WRITE_MASK_UNSPECIALIZED,
 };
 pub use resource::{
     ArgumentTableDesc, BinaryFunction, BufferDesc, CompileOptions, DynamicLibrary,

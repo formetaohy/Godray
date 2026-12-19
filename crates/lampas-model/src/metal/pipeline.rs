@@ -866,6 +866,74 @@ pub struct FunctionGroup {
     pub functions: Vec<ObjectId>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkedFunctionSet {
+    pub functions: Vec<ObjectId>,
+    pub binary_functions: Vec<ObjectId>,
+    pub private_functions: Vec<ObjectId>,
+    pub groups: Vec<FunctionGroup>,
+}
+
+impl LinkedFunctionSet {
+    pub fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+            && self.binary_functions.is_empty()
+            && self.private_functions.is_empty()
+            && self.groups.is_empty()
+    }
+
+    pub fn encode(&self, writer: &mut Writer) -> Result<()> {
+        encode_objects(writer, &self.functions)?;
+        encode_objects(writer, &self.binary_functions)?;
+        encode_objects(writer, &self.private_functions)?;
+        writer.count(self.groups.len())?;
+        for group in &self.groups {
+            writer.string(&group.name)?;
+            encode_objects(writer, &group.functions)?;
+        }
+        Ok(())
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        let functions = decode_objects(reader)?;
+        let binary_functions = decode_objects(reader)?;
+        let private_functions = decode_objects(reader)?;
+        let count = reader.count()?;
+        let mut groups = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            groups.push(FunctionGroup {
+                name: reader.string()?,
+                functions: decode_objects(reader)?,
+            });
+        }
+        Ok(Self {
+            functions,
+            binary_functions,
+            private_functions,
+            groups,
+        })
+    }
+}
+
+fn encode_option_linked(writer: &mut Writer, value: &Option<Box<LinkedFunctionSet>>) -> Result<()> {
+    match value {
+        Some(set) => {
+            writer.bool(true);
+            set.encode(writer)?;
+        }
+        None => writer.bool(false),
+    }
+    Ok(())
+}
+
+fn decode_option_linked(reader: &mut Reader<'_>) -> Result<Option<Box<LinkedFunctionSet>>> {
+    Ok(if reader.bool()? {
+        Some(Box::new(LinkedFunctionSet::decode(reader)?))
+    } else {
+        None
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageStaticLinking {
     pub function_descriptors: Vec<ObjectId>,
@@ -975,6 +1043,38 @@ pub enum PipelineLinkingDesc {
         base: ObjectId,
         binary_functions: Vec<ObjectId>,
     },
+    LinkedRender {
+        vertex: Option<Box<LinkedFunctionSet>>,
+        fragment: Option<Box<LinkedFunctionSet>>,
+        tile: Option<Box<LinkedFunctionSet>>,
+        object: Option<Box<LinkedFunctionSet>>,
+        mesh: Option<Box<LinkedFunctionSet>>,
+        support_adding_vertex_binary_functions: bool,
+        support_adding_fragment_binary_functions: bool,
+        support_adding_binary_functions: bool,
+        max_call_stack_depth: u64,
+        preloaded_libraries: Vec<ObjectId>,
+    },
+    LinkedCompute {
+        thread_group_size_is_multiple_of_thread_execution_width: bool,
+        max_total_threads_per_threadgroup: u32,
+        required_threads_per_threadgroup: [u32; 3],
+        support_indirect_command_buffers: bool,
+        support_adding_binary_functions: bool,
+        max_call_stack_depth: u64,
+        linked: Option<Box<LinkedFunctionSet>>,
+        preloaded_libraries: Vec<ObjectId>,
+    },
+    BinaryCompute {
+        base: ObjectId,
+        functions: Vec<ObjectId>,
+    },
+    BinaryRender {
+        base: ObjectId,
+        vertex: Vec<ObjectId>,
+        fragment: Vec<ObjectId>,
+        tile: Vec<ObjectId>,
+    },
 }
 
 impl PipelineLinkingDesc {
@@ -1056,6 +1156,67 @@ impl PipelineLinkingDesc {
                 writer.u32(base.raw());
                 encode_objects(writer, binary_functions)?;
             }
+            Self::LinkedRender {
+                vertex,
+                fragment,
+                tile,
+                object,
+                mesh,
+                support_adding_vertex_binary_functions,
+                support_adding_fragment_binary_functions,
+                support_adding_binary_functions,
+                max_call_stack_depth,
+                preloaded_libraries,
+            } => {
+                writer.u8(4);
+                encode_option_linked(writer, vertex)?;
+                encode_option_linked(writer, fragment)?;
+                encode_option_linked(writer, tile)?;
+                encode_option_linked(writer, object)?;
+                encode_option_linked(writer, mesh)?;
+                writer.bool(*support_adding_vertex_binary_functions);
+                writer.bool(*support_adding_fragment_binary_functions);
+                writer.bool(*support_adding_binary_functions);
+                writer.u64(*max_call_stack_depth);
+                encode_objects(writer, preloaded_libraries)?;
+            }
+            Self::LinkedCompute {
+                thread_group_size_is_multiple_of_thread_execution_width,
+                max_total_threads_per_threadgroup,
+                required_threads_per_threadgroup,
+                support_indirect_command_buffers,
+                support_adding_binary_functions,
+                max_call_stack_depth,
+                linked,
+                preloaded_libraries,
+            } => {
+                writer.u8(5);
+                writer.bool(*thread_group_size_is_multiple_of_thread_execution_width);
+                writer.u32(*max_total_threads_per_threadgroup);
+                encode_vec3(writer, *required_threads_per_threadgroup);
+                writer.bool(*support_indirect_command_buffers);
+                writer.bool(*support_adding_binary_functions);
+                writer.u64(*max_call_stack_depth);
+                encode_option_linked(writer, linked)?;
+                encode_objects(writer, preloaded_libraries)?;
+            }
+            Self::BinaryCompute { base, functions } => {
+                writer.u8(6);
+                writer.u32(base.raw());
+                encode_objects(writer, functions)?;
+            }
+            Self::BinaryRender {
+                base,
+                vertex,
+                fragment,
+                tile,
+            } => {
+                writer.u8(7);
+                writer.u32(base.raw());
+                encode_objects(writer, vertex)?;
+                encode_objects(writer, fragment)?;
+                encode_objects(writer, tile)?;
+            }
         }
         Ok(())
     }
@@ -1099,6 +1260,38 @@ impl PipelineLinkingDesc {
             3 => Ok(Self::DerivedCompute {
                 base: ObjectId::from_raw(reader.u32()?),
                 binary_functions: decode_objects(reader)?,
+            }),
+            4 => Ok(Self::LinkedRender {
+                vertex: decode_option_linked(reader)?,
+                fragment: decode_option_linked(reader)?,
+                tile: decode_option_linked(reader)?,
+                object: decode_option_linked(reader)?,
+                mesh: decode_option_linked(reader)?,
+                support_adding_vertex_binary_functions: reader.bool()?,
+                support_adding_fragment_binary_functions: reader.bool()?,
+                support_adding_binary_functions: reader.bool()?,
+                max_call_stack_depth: reader.u64()?,
+                preloaded_libraries: decode_objects(reader)?,
+            }),
+            5 => Ok(Self::LinkedCompute {
+                thread_group_size_is_multiple_of_thread_execution_width: reader.bool()?,
+                max_total_threads_per_threadgroup: reader.u32()?,
+                required_threads_per_threadgroup: decode_vec3(reader)?,
+                support_indirect_command_buffers: reader.bool()?,
+                support_adding_binary_functions: reader.bool()?,
+                max_call_stack_depth: reader.u64()?,
+                linked: decode_option_linked(reader)?,
+                preloaded_libraries: decode_objects(reader)?,
+            }),
+            6 => Ok(Self::BinaryCompute {
+                base: ObjectId::from_raw(reader.u32()?),
+                functions: decode_objects(reader)?,
+            }),
+            7 => Ok(Self::BinaryRender {
+                base: ObjectId::from_raw(reader.u32()?),
+                vertex: decode_objects(reader)?,
+                fragment: decode_objects(reader)?,
+                tile: decode_objects(reader)?,
             }),
             value => Err(unknown_tag("metal pipeline linking", value)),
         }

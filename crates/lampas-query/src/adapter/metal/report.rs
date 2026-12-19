@@ -2245,10 +2245,203 @@ fn geometry_input(
     })
 }
 
+fn function_labels(capture: &Capture, ids: &[ObjectId]) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+    ids.iter()
+        .map(|id| function_label(capture, *id))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn linked_set_label(capture: &Capture, set: &md::LinkedFunctionSet) -> String {
+    let mut parts = Vec::new();
+    if !set.functions.is_empty() {
+        parts.push(format!(
+            "functions={}",
+            function_labels(capture, &set.functions)
+        ));
+    }
+    if !set.binary_functions.is_empty() {
+        parts.push(format!(
+            "binary={}",
+            function_labels(capture, &set.binary_functions)
+        ));
+    }
+    if !set.private_functions.is_empty() {
+        parts.push(format!(
+            "private={}",
+            function_labels(capture, &set.private_functions)
+        ));
+    }
+    if !set.groups.is_empty() {
+        let groups = set
+            .groups
+            .iter()
+            .map(|group| {
+                format!(
+                    "{}={}",
+                    group.name,
+                    function_labels(capture, &group.functions)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        parts.push(format!("groups={groups}"));
+    }
+    parts.join("|")
+}
+
+fn append_linking_fields(
+    capture: &Capture,
+    linking: &md::PipelineLinkingDesc,
+    fields: &mut Vec<(String, String)>,
+) {
+    match linking {
+        md::PipelineLinkingDesc::LinkedRender {
+            vertex,
+            fragment,
+            tile,
+            object,
+            mesh,
+            support_adding_vertex_binary_functions,
+            support_adding_fragment_binary_functions,
+            support_adding_binary_functions,
+            max_call_stack_depth,
+            preloaded_libraries,
+        } => {
+            for (name, set) in [
+                ("vertexLinked", vertex),
+                ("fragmentLinked", fragment),
+                ("tileLinked", tile),
+                ("objectLinked", object),
+                ("meshLinked", mesh),
+            ] {
+                if let Some(set) = set {
+                    fields.push((name.to_owned(), linked_set_label(capture, set)));
+                }
+            }
+            if *support_adding_vertex_binary_functions {
+                fields.push((
+                    "supportAddingVertexBinaryFunctions".to_owned(),
+                    "true".to_owned(),
+                ));
+            }
+            if *support_adding_fragment_binary_functions {
+                fields.push((
+                    "supportAddingFragmentBinaryFunctions".to_owned(),
+                    "true".to_owned(),
+                ));
+            }
+            if *support_adding_binary_functions {
+                fields.push(("supportAddingBinaryFunctions".to_owned(), "true".to_owned()));
+            }
+            if *max_call_stack_depth != 0 {
+                fields.push((
+                    "maxCallStackDepth".to_owned(),
+                    max_call_stack_depth.to_string(),
+                ));
+            }
+            if !preloaded_libraries.is_empty() {
+                fields.push((
+                    "preloadedLibraries".to_owned(),
+                    preloaded_libraries
+                        .iter()
+                        .map(|id| id.raw().to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ));
+            }
+        }
+        md::PipelineLinkingDesc::LinkedCompute {
+            thread_group_size_is_multiple_of_thread_execution_width,
+            max_total_threads_per_threadgroup,
+            required_threads_per_threadgroup,
+            support_indirect_command_buffers,
+            support_adding_binary_functions,
+            max_call_stack_depth,
+            linked,
+            preloaded_libraries,
+        } => {
+            fields.push((
+                "threadgroupMultiple".to_owned(),
+                thread_group_size_is_multiple_of_thread_execution_width.to_string(),
+            ));
+            fields.push((
+                "maxThreads".to_owned(),
+                max_total_threads_per_threadgroup.to_string(),
+            ));
+            if *required_threads_per_threadgroup != [0, 0, 0] {
+                fields.push((
+                    "requiredThreads".to_owned(),
+                    format!(
+                        "{}x{}x{}",
+                        required_threads_per_threadgroup[0],
+                        required_threads_per_threadgroup[1],
+                        required_threads_per_threadgroup[2]
+                    ),
+                ));
+            }
+            fields.push((
+                "supportIndirect".to_owned(),
+                support_indirect_command_buffers.to_string(),
+            ));
+            if *support_adding_binary_functions {
+                fields.push(("supportAddingBinaryFunctions".to_owned(), "true".to_owned()));
+            }
+            if *max_call_stack_depth != 0 {
+                fields.push((
+                    "maxCallStackDepth".to_owned(),
+                    max_call_stack_depth.to_string(),
+                ));
+            }
+            if let Some(linked) = linked {
+                fields.push(("linked".to_owned(), linked_set_label(capture, linked)));
+            }
+            if !preloaded_libraries.is_empty() {
+                fields.push((
+                    "preloadedLibraries".to_owned(),
+                    preloaded_libraries
+                        .iter()
+                        .map(|id| id.raw().to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ));
+            }
+        }
+        md::PipelineLinkingDesc::BinaryCompute { base, functions } => {
+            fields.push(("binaryBase".to_owned(), base.raw().to_string()));
+            fields.push((
+                "binaryFunctions".to_owned(),
+                function_labels(capture, functions),
+            ));
+        }
+        md::PipelineLinkingDesc::BinaryRender {
+            base,
+            vertex,
+            fragment,
+            tile,
+        } => {
+            fields.push(("binaryBase".to_owned(), base.raw().to_string()));
+            for (name, ids) in [
+                ("vertexBinary", vertex),
+                ("fragmentBinary", fragment),
+                ("tileBinary", tile),
+            ] {
+                if !ids.is_empty() {
+                    fields.push((name.to_owned(), function_labels(capture, ids)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
     let mut pipelines = Vec::new();
     for (id, pipeline) in &capture.render_pipelines {
-        let (kind, fields) = match pipeline {
+        let (kind, mut fields) = match pipeline {
             md::RenderPipelineDesc::Vertex(pipeline) => {
                 let vertex = function_label(capture, pipeline.vertex_function);
                 let fragment = pipeline
@@ -2363,6 +2556,9 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                 )
             }
         };
+        if let Some(linking) = capture.pipeline_linking.get(id) {
+            append_linking_fields(capture, linking, &mut fields);
+        }
         pipelines.push(PipelineInfo {
             id: *id,
             kind: kind.to_owned(),
@@ -2370,13 +2566,17 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
         });
     }
     for (id, pipeline) in &capture.compute_pipelines {
+        let mut fields = vec![(
+            "function".to_owned(),
+            function_label(capture, pipeline.function),
+        )];
+        if let Some(linking) = capture.pipeline_linking.get(id) {
+            append_linking_fields(capture, linking, &mut fields);
+        }
         pipelines.push(PipelineInfo {
             id: *id,
             kind: "compute".to_owned(),
-            fields: vec![(
-                "function".to_owned(),
-                function_label(capture, pipeline.function),
-            )],
+            fields,
         });
     }
     pipelines

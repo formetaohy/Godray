@@ -772,6 +772,13 @@ pub enum FunctionDescriptor {
         functions: Vec<ObjectId>,
         graph: FunctionGraph,
     },
+    Legacy {
+        name: String,
+        specialized_name: Option<String>,
+        options: u64,
+        constants: Vec<FunctionConstant>,
+        intersection: bool,
+    },
 }
 
 impl FunctionDescriptor {
@@ -803,6 +810,29 @@ impl FunctionDescriptor {
                     writer.u32(function.raw());
                 }
                 graph.encode(writer)?;
+            }
+            Self::Legacy {
+                name,
+                specialized_name,
+                options,
+                constants,
+                intersection,
+            } => {
+                writer.u8(2);
+                writer.string(name)?;
+                match specialized_name {
+                    Some(name) => {
+                        writer.bool(true);
+                        writer.string(name)?;
+                    }
+                    None => writer.bool(false),
+                }
+                writer.u64(*options);
+                writer.bool(*intersection);
+                writer.count(constants.len())?;
+                for constant in constants {
+                    constant.encode(writer)?;
+                }
             }
         }
         Ok(())
@@ -836,6 +866,28 @@ impl FunctionDescriptor {
                 }
                 let graph = FunctionGraph::decode(reader)?;
                 Ok(Self::Stitched { functions, graph })
+            }
+            2 => {
+                let name = reader.string()?;
+                let specialized_name = if reader.bool()? {
+                    Some(reader.string()?)
+                } else {
+                    None
+                };
+                let options = reader.u64()?;
+                let intersection = reader.bool()?;
+                let count = reader.count()?;
+                let mut constants = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    constants.push(FunctionConstant::decode(reader)?);
+                }
+                Ok(Self::Legacy {
+                    name,
+                    specialized_name,
+                    options,
+                    constants,
+                    intersection,
+                })
             }
             value => Err(unknown_tag("metal function descriptor", value)),
         }

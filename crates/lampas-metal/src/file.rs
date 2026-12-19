@@ -553,6 +553,23 @@ impl Capture {
                         }
                     }
                 }
+                md::FunctionDescriptor::Legacy { constants, .. } => {
+                    for constant in constants {
+                        let expected = md::function_constant_data_size(constant.data_type)
+                            .ok_or_else(|| {
+                                Error::Metal(format!(
+                                    "metal function constant type {} is not supported",
+                                    constant.data_type
+                                ))
+                            })?;
+                        if constant.data.len() != expected {
+                            return Err(Error::Metal(format!(
+                                "metal function constant holds {} bytes, expected {expected}",
+                                constant.data.len()
+                            )));
+                        }
+                    }
+                }
                 md::FunctionDescriptor::Stitched { functions, graph } => {
                     if functions.is_empty() {
                         return Err(Error::Metal(format!(
@@ -656,6 +673,40 @@ impl Capture {
                     }
                     Ok(())
                 };
+            let require_linked = |stage: &Option<Box<md::LinkedFunctionSet>>,
+                                  what: &'static str|
+             -> Result<(), Error> {
+                if let Some(set) = stage {
+                    for function in set
+                        .functions
+                        .iter()
+                        .chain(&set.binary_functions)
+                        .chain(&set.private_functions)
+                        .chain(set.groups.iter().flat_map(|group| &group.functions))
+                    {
+                        self.require_function(*function, what)?;
+                    }
+                    for group in &set.groups {
+                        if group.name.is_empty() {
+                            return Err(Error::Metal(
+                                "metal linked function group has an empty name".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let require_libraries = |libraries: &[ObjectId]| -> Result<(), Error> {
+                for &library in libraries {
+                    if !self.dynamic_libraries.contains_key(&library) {
+                        return Err(Error::MissingObject {
+                            kind: "dynamic library",
+                            id: library.raw(),
+                        });
+                    }
+                }
+                Ok(())
+            };
             match linking {
                 md::PipelineLinkingDesc::DynamicRender {
                     vertex,
@@ -739,6 +790,92 @@ impl Capture {
                     }
                     for function in binary_functions {
                         require_binary(*function)?;
+                    }
+                }
+                md::PipelineLinkingDesc::LinkedRender {
+                    vertex,
+                    fragment,
+                    tile,
+                    object,
+                    mesh,
+                    preloaded_libraries,
+                    ..
+                } => {
+                    let Some(desc) = self.render_pipelines.get(&pipeline) else {
+                        return Err(Error::Metal(format!(
+                            "metal pipeline linking for pipeline {} describes a render pipeline, but it is not a render pipeline",
+                            pipeline.raw()
+                        )));
+                    };
+                    require_linked(vertex, "vertex linked function")?;
+                    require_linked(fragment, "fragment linked function")?;
+                    require_linked(tile, "tile linked function")?;
+                    require_linked(object, "object linked function")?;
+                    require_linked(mesh, "mesh linked function")?;
+                    require_libraries(preloaded_libraries)?;
+                    let (allows_vertex, allows_tile, allows_mesh) = match desc {
+                        md::RenderPipelineDesc::Vertex(_) => (true, false, false),
+                        md::RenderPipelineDesc::Mesh(_) => (false, false, true),
+                        md::RenderPipelineDesc::Tile(_) => (false, true, false),
+                    };
+                    if !allows_vertex && (vertex.is_some() || fragment.is_some()) {
+                        return Err(Error::Metal(format!(
+                            "metal linked render pipeline {} binds vertex or fragment functions to a non-vertex pipeline",
+                            pipeline.raw()
+                        )));
+                    }
+                    if !allows_mesh && (object.is_some() || mesh.is_some()) {
+                        return Err(Error::Metal(format!(
+                            "metal linked render pipeline {} binds object or mesh functions to a non-mesh pipeline",
+                            pipeline.raw()
+                        )));
+                    }
+                    if !allows_tile && tile.is_some() {
+                        return Err(Error::Metal(format!(
+                            "metal linked render pipeline {} binds tile functions to a non-tile pipeline",
+                            pipeline.raw()
+                        )));
+                    }
+                }
+                md::PipelineLinkingDesc::LinkedCompute {
+                    linked,
+                    preloaded_libraries,
+                    ..
+                } => {
+                    if !compute {
+                        return Err(Error::Metal(format!(
+                            "metal pipeline linking for pipeline {} describes a compute pipeline, but it is not a compute pipeline",
+                            pipeline.raw()
+                        )));
+                    }
+                    require_linked(linked, "compute linked function")?;
+                    require_libraries(preloaded_libraries)?;
+                }
+                md::PipelineLinkingDesc::BinaryCompute { base, functions } => {
+                    if !compute || !self.compute_pipelines.contains_key(base) {
+                        return Err(Error::MissingObject {
+                            kind: "compute pipeline",
+                            id: if compute { base.raw() } else { pipeline.raw() },
+                        });
+                    }
+                    for function in functions {
+                        self.require_function(*function, "additional binary function")?;
+                    }
+                }
+                md::PipelineLinkingDesc::BinaryRender {
+                    base,
+                    vertex,
+                    fragment,
+                    tile,
+                } => {
+                    if !render || !self.render_pipelines.contains_key(base) {
+                        return Err(Error::MissingObject {
+                            kind: "render pipeline",
+                            id: if render { base.raw() } else { pipeline.raw() },
+                        });
+                    }
+                    for function in vertex.iter().chain(fragment).chain(tile) {
+                        self.require_function(*function, "additional binary function")?;
                     }
                 }
             }
@@ -2604,6 +2741,7 @@ impl Capture {
                     self.validate_function_descriptor_chain(function, visiting, visited)?;
                 }
             }
+            md::FunctionDescriptor::Legacy { .. } => {}
         }
         visiting.pop();
         visited.insert(id);
@@ -2869,6 +3007,7 @@ pub fn summary(capture: &Capture) -> String {
         "pipelineSpecializations {}\n",
         capture.pipeline_specializations.len()
     );
+    let _ = writeln!(out, "pipelineLinking {}\n", capture.pipeline_linking.len());
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
         out,
@@ -2935,6 +3074,7 @@ pub fn validate_text(capture: &Capture) -> String {
         "pipelineSpecializations {}\n",
         capture.pipeline_specializations.len()
     );
+    let _ = writeln!(out, "pipelineLinking {}\n", capture.pipeline_linking.len());
     let _ = writeln!(out, "renderPipelines {}\n", capture.render_pipelines.len());
     let _ = writeln!(
         out,
