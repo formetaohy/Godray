@@ -1,4 +1,6 @@
 use lampas_shader::dxbc::message::instrument;
+use lampas_shader::dxbc::message::instrument_with_lines;
+use lampas_shader::dxbc::spdb::LineTable;
 use lampas_shader::message::decode_records;
 use lampas_shader::reflect::ShaderStage;
 use lampas_shader::trace::ScalarKind;
@@ -6,6 +8,7 @@ use lampas_shader::trace::ScalarKind;
 const PS: &[u8] = include_bytes!("fixtures/dxbc_message_probe.cso");
 const PLAIN_PS: &[u8] = include_bytes!("fixtures/dxbc_debug_embedded.cso");
 const DOMAIN: &[u8] = include_bytes!("fixtures/dxbc_domain_message_probe.cso");
+const FLOW_PDB: &[u8] = include_bytes!("fixtures/dxbc_flow_probe.pdb");
 
 #[test]
 fn instruments_dxbc_printf_sites_and_preserves_reflection() {
@@ -88,6 +91,40 @@ fn instruments_domain_printf_with_system_value_arguments() {
     assert!(!truncated);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].text, "domain patch=3 uv=0.25,0.75");
+}
+
+#[test]
+fn dxbc_message_sites_use_external_pdb_source_lines() {
+    let table = LineTable::from_lines(
+        vec![
+            lampas_shader::debug::ShaderLine {
+                offset: 0x34,
+                file: Some("shaders/message.hlsl".to_owned()),
+                line: 42,
+                column: 7,
+            },
+            lampas_shader::debug::ShaderLine {
+                offset: 0x94,
+                file: Some("shaders/message.hlsl".to_owned()),
+                line: 43,
+                column: 5,
+            },
+        ],
+        Some("hlsl".to_owned()),
+        Some("float4 main() : SV_Target { return 0; }".to_owned()),
+    );
+    let instrumented = instrument_with_lines(PS, ShaderStage::Fragment, 16, Some(&table))
+        .expect("instrumentation")
+        .expect("shader has printf");
+    let site = &instrumented.sites[0];
+    let source = site.source.as_ref().expect("message source location");
+    assert_eq!(source.file.as_deref(), Some("shaders/message.hlsl"));
+    assert_eq!((source.line, source.column), (42, 7));
+    let table = LineTable::parse(FLOW_PDB).expect("line table");
+    let instrumented = instrument_with_lines(PS, ShaderStage::Fragment, 16, Some(&table))
+        .expect("instrumentation")
+        .expect("shader has printf");
+    assert!(instrumented.sites[0].source.is_none());
 }
 
 #[test]

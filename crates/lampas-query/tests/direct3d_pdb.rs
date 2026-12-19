@@ -430,6 +430,57 @@ fn pipeline_capture_records(dxil: Vec<u8>) -> Vec<md::Record> {
 }
 
 #[test]
+fn direct3d11_shaders_view_exposes_source_language_source_and_line_table() {
+    use lampas_direct3d::d3d11::{Capture as Capture11, write as write11};
+    use lampas_model::direct3d11 as md11;
+
+    let scratch = Scratch::new("shader-debug");
+    let bytecode = std::fs::read(fixture("dxbc_debug_stripped.cso")).unwrap();
+    let name = lampas_shader::direct3d::debug_path(&bytecode).expect("DXBC debug path");
+    let pdb = std::fs::read(fixture("dxbc_debug.pdb")).unwrap();
+    let records = vec![
+        md11::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md11::Record::Shader {
+            id: ObjectId::from_raw(5),
+            shader: md11::Shader {
+                stage: md11::ShaderStage::Pixel,
+                bytecode,
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md11::Record::DebugFile(lampas_model::direct3d::DebugFile {
+            path: name,
+            data: pdb,
+        }),
+    ];
+    let path = scratch.dir.join("probe11.lcap");
+    write11(&path, &records).unwrap();
+    let capture = Capture11::load(&path, Verification::Complete).unwrap();
+    let view = lampas_query::adapter::direct3d11::shaders_view(&capture);
+    let json = serde_json::to_value(&view).unwrap();
+    let shader = &json["shaders"][0];
+    assert_eq!(shader["language"], "hlsl");
+    assert!(
+        shader["source"]
+            .as_str()
+            .is_some_and(|source| source.contains("cbuffer Frame")),
+        "{shader}"
+    );
+    let table = shader["line_table"].as_array().expect("line table");
+    assert_eq!(table.len(), 25);
+    assert_eq!(table[0]["offset"], 0xa8);
+    assert_eq!(table[0]["line"], 24);
+    assert_eq!(table[0]["column"], 5);
+    assert!(
+        table[0]["file"]
+            .as_str()
+            .is_some_and(|file| file.ends_with("dxbc_debug_probe.hlsl")),
+        "{shader}"
+    );
+}
+
+#[test]
 fn direct3d11_reflection_uses_embedded_pdb_without_sidecar() {
     use lampas_direct3d::d3d11::{Capture as Capture11, write as write11};
     use lampas_model::direct3d11 as md11;

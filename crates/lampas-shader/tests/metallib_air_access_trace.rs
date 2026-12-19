@@ -202,6 +202,7 @@ fn build_module(texture_array: bool, escaped_call: bool) -> (Module, u32) {
         local_types,
         instructions,
         instruction_values,
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     });

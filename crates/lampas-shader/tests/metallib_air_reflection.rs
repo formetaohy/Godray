@@ -112,6 +112,7 @@ impl Builder {
             local_types: Vec::new(),
             instructions: vec![Instruction::Ret { operand: None }],
             instruction_values: vec![None],
+            instruction_sources: Vec::new(),
             value_names: Vec::new(),
             block_names: Vec::new(),
         });

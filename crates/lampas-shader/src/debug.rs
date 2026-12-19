@@ -26,6 +26,39 @@ impl SourceLocation {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderLine {
+    pub offset: u32,
+    pub file: Option<String>,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl ShaderLine {
+    pub fn location(&self) -> SourceLocation {
+        SourceLocation::new(self.file.clone(), self.line, self.column)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShaderDebugInfo {
+    pub language: Option<String>,
+    pub source: Option<String>,
+    pub line_table: Vec<ShaderLine>,
+}
+
+impl ShaderDebugInfo {
+    pub fn merge(&mut self, other: ShaderDebugInfo) {
+        if self.language.is_none() {
+            self.language = other.language;
+        }
+        if self.source.is_none() {
+            self.source = other.source;
+        }
+        self.line_table.extend(other.line_table);
+    }
+}
+
 pub struct LineIndex {
     starts: Vec<usize>,
 }
@@ -150,6 +183,88 @@ pub fn update_spirv_location(
     }
 }
 
+fn spirv_literal_string(words: &[u32], start: usize) -> String {
+    let mut bytes = Vec::new();
+    for word in words.get(start..).unwrap_or_default() {
+        let raw = word.to_le_bytes();
+        if let Some(end) = raw.iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&raw[..end]);
+            break;
+        }
+        bytes.extend_from_slice(&raw);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn spirv_language_name(language: u32) -> Option<&'static str> {
+    match language {
+        1 | 2 => Some("glsl"),
+        3 | 4 | 6 => Some("opencl"),
+        5 => Some("hlsl"),
+        7 => Some("sycl"),
+        8 => Some("hero-c"),
+        _ => None,
+    }
+}
+
+pub fn spirv_debug_info(words: &[u32]) -> ShaderDebugInfo {
+    let mut files: HashMap<u32, String> = HashMap::new();
+    let mut language_code = None;
+    let mut source = None;
+    let mut line_table = Vec::new();
+    let mut cursor = 5usize;
+    while cursor < words.len() {
+        let header = words[cursor];
+        let length = (header >> 16) as usize;
+        let opcode = header & 0xffff;
+        if length == 0 || cursor + length > words.len() {
+            break;
+        }
+        let operands = &words[cursor + 1..cursor + length];
+        match opcode {
+            7 if operands.len() >= 2 => {
+                files.insert(operands[0], spirv_literal_string(operands, 1));
+            }
+            3 if operands.len() >= 2 => {
+                let language = operands[0] & 0xffff;
+                if language_code.is_none() {
+                    language_code = Some(language);
+                }
+                if operands.len() >= 4 {
+                    let text = spirv_literal_string(operands, 3);
+                    if !text.is_empty() {
+                        source.get_or_insert_with(String::new).push_str(&text);
+                    }
+                }
+            }
+            4 if !operands.is_empty() => {
+                let piece = spirv_literal_string(operands, 0);
+                source.get_or_insert_with(String::new).push_str(&piece);
+            }
+            8 if operands.len() >= 3 => {
+                line_table.push(ShaderLine {
+                    offset: cursor as u32,
+                    file: files.get(&operands[0]).cloned(),
+                    line: operands[1],
+                    column: operands[2],
+                });
+            }
+            _ => {}
+        }
+        cursor += length;
+    }
+    ShaderDebugInfo {
+        language: Some(
+            language_code
+                .and_then(spirv_language_name)
+                .unwrap_or("spirv")
+                .to_owned(),
+        ),
+        source,
+        line_table,
+    }
+}
+
 pub(crate) fn metadata_location_fields(value: &str) -> Option<(u32, u32, Option<u32>)> {
     let open = value.find('(')?;
     let close = value.rfind(')')?;
@@ -233,7 +348,7 @@ pub(crate) fn resolve_metadata_file(
     None
 }
 
-fn join_file_path(directory: Option<&str>, filename: &str) -> String {
+pub(crate) fn join_file_path(directory: Option<&str>, filename: &str) -> String {
     let absolute = filename.starts_with('/')
         || filename.starts_with('\\')
         || filename.as_bytes().get(1) == Some(&b':');

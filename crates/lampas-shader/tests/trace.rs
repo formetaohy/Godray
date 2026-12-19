@@ -317,6 +317,15 @@ fn instrument_attaches_spirv_source_locations_and_extracts_sources() {
     assert_eq!(sources[0].version, 450);
     assert_eq!(sources[0].file.as_deref(), Some("shader.comp"));
     assert_eq!(sources[0].text.as_deref(), Some("void main() {}"));
+    let debug = lampas_shader::debug::spirv_debug_info(&source);
+    assert_eq!(debug.language.as_deref(), Some("opencl"));
+    assert_eq!(debug.source.as_deref(), Some("void main() {}"));
+    assert_eq!(debug.line_table.len(), 1);
+    assert_eq!(debug.line_table[0].file.as_deref(), Some("shader.comp"));
+    assert_eq!(
+        (debug.line_table[0].line, debug.line_table[0].column),
+        (12, 3)
+    );
 
     let instrumented = instrument(
         &source,

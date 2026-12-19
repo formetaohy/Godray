@@ -1176,7 +1176,8 @@ pub(crate) fn dispatch(
 
 fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<String, Error> {
     use std::fmt::Write as _;
-    let mut out = String::from("owner stage bytes detail\n");
+    let mut out = String::from("owner stage bytes detail language source lines\n");
+    let mut line_rows = Vec::new();
     for (id, library) in &capture.libraries {
         let functions: Vec<String> = capture
             .functions
@@ -1196,14 +1197,24 @@ fn shaders_text(capture: &Capture, dump: Option<&Path>, force: bool) -> Result<S
         } else {
             "metallib"
         };
+        let debug_info = lampas_query::adapter::metal::shader_debug_info(capture, *id, library);
         let _ = writeln!(
             out,
-            "library:{} {} {} {}",
+            "library:{} {} {} {} {}",
             id.raw(),
             stage,
             library.data.len(),
-            detail
+            detail,
+            lampas_query::view::debug_columns(debug_info.as_ref())
         );
+        line_rows.extend(lampas_query::view::debug_line_rows(
+            &format!("library:{}", id.raw()),
+            debug_info.as_ref(),
+        ));
+    }
+    for row in line_rows {
+        out.push_str(&row);
+        out.push('\n');
     }
     let _ = writeln!(out, "shaders {}", capture.libraries.len());
     if let Some(directory) = dump {

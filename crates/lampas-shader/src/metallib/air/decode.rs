@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use crate::dxil::bitcode::{self, Block, Entry, Record};
 use crate::error::{Error, Result};
 
 use super::ir::*;
+use crate::debug::SourceLocation;
 
 const MODULE_BLOCK: u32 = bitcode::MODULE_BLOCK;
 const PARAMATTR_BLOCK: u32 = bitcode::PARAMATTR_BLOCK;
@@ -724,7 +727,7 @@ pub fn decode(data: &[u8]) -> Result<Module> {
         }
     }
 
-    decode_metadata(&mut module, module_block);
+    let debug = decode_metadata(&mut module, module_block);
 
     let mut functions = Vec::new();
     let mut body_index = 0usize;
@@ -737,7 +740,7 @@ pub fn decode(data: &[u8]) -> Result<Module> {
             return Err(malformed("function body has no matching declaration"));
         };
         body_index += 1;
-        let body = decode_function(block, &mut module, slot)?;
+        let body = decode_function(block, &mut module, slot, &debug)?;
         functions.push(body);
     }
     module.functions = functions;
@@ -802,12 +805,13 @@ fn decode_metadata_strings(fields: &[u64], strings: &mut Vec<String>) -> Result<
     Ok(())
 }
 
-fn decode_metadata(module: &mut Module, module_block: &Block) {
+fn decode_metadata(module: &mut Module, module_block: &Block) -> DebugResolver {
     let mut strings: Vec<String> = Vec::new();
     let mut items: Vec<MetadataItem> = Vec::new();
     let mut abs_refs: Vec<MdRef> = Vec::new();
     let mut named_raw: Vec<(String, Vec<u64>)> = Vec::new();
     let mut raw_nodes: Vec<(usize, bool, Vec<u64>)> = Vec::new();
+    let mut raw_debug: Vec<(u32, u32, Vec<u64>)> = Vec::new();
     let mut pending_name: Option<String> = None;
     for entry in &module_block.entries {
         let Entry::Block(block) = entry else { continue };
@@ -867,10 +871,14 @@ fn decode_metadata(module: &mut Module, module_block: &Block) {
                 }
                 code => {
                     let index = items.len() as u32;
+                    let metadata_id = abs_refs.len() as u32;
                     items.push(MetadataItem::Other {
                         code,
                         fields: record.fields.clone(),
                     });
+                    if code == 7 || (12..=32).contains(&code) {
+                        raw_debug.push((metadata_id, code, record.fields.clone()));
+                    }
                     abs_refs.push(MdRef::Item(index));
                 }
             }
@@ -898,11 +906,206 @@ fn decode_metadata(module: &mut Module, module_block: &Block) {
                 .collect::<Vec<_>>(),
         ));
     }
-    module.metadata = Metadata {
+    let metadata = Metadata {
         strings,
         items,
         named,
+        refs: abs_refs,
     };
+    let resolver = DebugResolver::new(&metadata, raw_debug, &module.source_filename);
+    module.metadata = metadata;
+    resolver
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AirDebugNode {
+    Location {
+        line: u32,
+        column: u32,
+        scope: Option<usize>,
+        inlined_at: Option<usize>,
+    },
+    File {
+        filename: Option<usize>,
+        directory: Option<usize>,
+    },
+    Subprogram {
+        file: Option<usize>,
+        scope: Option<usize>,
+    },
+    CompileUnit {
+        file: Option<usize>,
+    },
+    LexicalBlock {
+        file: Option<usize>,
+        scope: Option<usize>,
+    },
+    Other,
+}
+
+struct DebugResolver {
+    strings: Vec<String>,
+    items: Vec<MetadataItem>,
+    refs: Vec<MdRef>,
+    nodes: HashMap<usize, AirDebugNode>,
+    source_filename: String,
+}
+
+fn debug_metadata_operand(fields: &[u64], index: usize) -> Option<usize> {
+    let raw = *fields.get(index)?;
+    (raw > 0).then(|| usize::try_from(raw - 1).ok()).flatten()
+}
+
+fn parse_debug_node(code: u32, fields: &[u64]) -> AirDebugNode {
+    match code {
+        7 if fields.len() >= 5 => AirDebugNode::Location {
+            line: (fields[1] & 0xffff_ffff) as u32,
+            column: {
+                let column = (fields[2] & 0xffff_ffff) as u32;
+                if column < 1 << 16 { column } else { 0 }
+            },
+            scope: usize::try_from(fields[3]).ok(),
+            inlined_at: debug_metadata_operand(fields, 4),
+        },
+        16 if fields.len() >= 3 => AirDebugNode::File {
+            filename: debug_metadata_operand(fields, 1),
+            directory: debug_metadata_operand(fields, 2),
+        },
+        20 if fields.len() >= 3 => AirDebugNode::CompileUnit {
+            file: debug_metadata_operand(fields, 2),
+        },
+        21 if fields.len() >= 5 => AirDebugNode::Subprogram {
+            file: debug_metadata_operand(fields, 4),
+            scope: debug_metadata_operand(fields, 1),
+        },
+        22 | 23 if fields.len() >= 3 => AirDebugNode::LexicalBlock {
+            file: debug_metadata_operand(fields, 2),
+            scope: debug_metadata_operand(fields, 1),
+        },
+        _ => AirDebugNode::Other,
+    }
+}
+
+impl DebugResolver {
+    fn new(
+        metadata: &Metadata,
+        raw_debug: Vec<(u32, u32, Vec<u64>)>,
+        source_filename: &str,
+    ) -> Self {
+        let mut nodes = HashMap::new();
+        for (metadata_id, code, fields) in raw_debug {
+            nodes.insert(metadata_id as usize, parse_debug_node(code, &fields));
+        }
+        Self {
+            strings: metadata.strings.clone(),
+            items: metadata.items.clone(),
+            refs: metadata.refs.clone(),
+            nodes,
+            source_filename: source_filename.to_owned(),
+        }
+    }
+
+    fn metadata_string(&self, metadata_id: usize) -> Option<String> {
+        match self.refs.get(metadata_id)? {
+            MdRef::String(index) => self.strings.get(*index as usize).cloned(),
+            MdRef::Item(index) => self.item_path(*index as usize, 0),
+            MdRef::Null => None,
+        }
+    }
+
+    fn item_path(&self, item_index: usize, depth: u32) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match self.items.get(item_index)? {
+            MetadataItem::Node { operands, .. } => {
+                operands.iter().find_map(|operand| match operand {
+                    MdRef::String(index) => {
+                        let text = self.strings.get(*index as usize)?;
+                        looks_like_path(text).then(|| text.clone())
+                    }
+                    MdRef::Item(child) => self.item_path(*child as usize, depth + 1),
+                    MdRef::Null => None,
+                })
+            }
+            MetadataItem::Value { .. } | MetadataItem::Other { .. } => None,
+        }
+    }
+
+    fn file_path(&self, metadata_id: usize) -> Option<String> {
+        match self.nodes.get(&metadata_id) {
+            Some(AirDebugNode::File {
+                filename,
+                directory,
+            }) => {
+                let filename = filename.and_then(|id| self.metadata_string(id))?;
+                let directory = directory.and_then(|id| self.metadata_string(id));
+                Some(crate::debug::join_file_path(
+                    directory.as_deref(),
+                    &filename,
+                ))
+            }
+            _ => match self.refs.get(metadata_id)? {
+                MdRef::String(index) => self.strings.get(*index as usize).cloned(),
+                MdRef::Item(index) => {
+                    let path = self.item_path(*index as usize, 0)?;
+                    Some(path)
+                }
+                MdRef::Null => None,
+            },
+        }
+    }
+
+    fn scope_file(&self, metadata_id: usize, depth: u32) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        match self.nodes.get(&metadata_id) {
+            Some(AirDebugNode::File { .. }) => self.file_path(metadata_id),
+            Some(AirDebugNode::Subprogram { file, scope })
+            | Some(AirDebugNode::LexicalBlock { file, scope }) => {
+                if let Some(path) = file.and_then(|id| self.file_path(id)) {
+                    return Some(path);
+                }
+                scope.and_then(|id| self.scope_file(id, depth + 1))
+            }
+            Some(AirDebugNode::CompileUnit { file }) => file.and_then(|id| self.file_path(id)),
+            Some(AirDebugNode::Location { scope, .. }) => {
+                scope.and_then(|id| self.scope_file(id, depth + 1))
+            }
+            Some(AirDebugNode::Other) | None => {
+                let fallback = self.file_path(metadata_id);
+                fallback.or_else(|| {
+                    let source = self.source_filename.clone();
+                    (!source.is_empty() && looks_like_path(&source)).then_some(source)
+                })
+            }
+        }
+    }
+
+    fn location(
+        &self,
+        line: u32,
+        column: u32,
+        scope: Option<usize>,
+    ) -> Option<crate::debug::SourceLocation> {
+        let file = scope.and_then(|id| self.scope_file(id, 0));
+        if line == 0 && file.is_none() {
+            return None;
+        }
+        Some(crate::debug::SourceLocation::new(file, line, column))
+    }
+}
+
+fn looks_like_path(text: &str) -> bool {
+    text.ends_with(".hlsl")
+        || text.ends_with(".h")
+        || text.ends_with(".inc")
+        || text.ends_with(".metal")
+        || text.ends_with(".cpp")
+        || text.ends_with(".c")
+        || text.contains('/')
+        || text.contains('\\')
 }
 
 struct Decoder<'a> {
@@ -989,7 +1192,12 @@ fn pointer_type_for(types: &mut Vec<Type>, pointee: u32, address_space: u32) -> 
     types.len() as u32 - 1
 }
 
-fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<FunctionBody> {
+fn decode_function(
+    block: &Block,
+    module: &mut Module,
+    slot: u32,
+    debug: &DebugResolver,
+) -> Result<FunctionBody> {
     let global_index = match module.value_kinds.get(slot as usize) {
         Some(ValueKind::Global(index)) => *index,
         _ => return Err(malformed("function body slot is not a function")),
@@ -1023,10 +1231,12 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
         local_types: Vec::new(),
         instructions: Vec::new(),
         instruction_values: Vec::new(),
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
     let mut bundles: Vec<(u64, Vec<u32>)> = Vec::new();
+    let mut last_location: Option<SourceLocation> = None;
     for entry in &block.entries {
         match entry {
             Entry::Block(sub) => match sub.id {
@@ -1066,7 +1276,28 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
                     block_count = record.fields.first().copied().unwrap_or(0) as u32;
                     continue;
                 }
-                if matches!(record.code, FUNC_DEBUG_LOC | FUNC_DEBUG_LOC_AGAIN | 61..=66) {
+                if record.code == FUNC_DEBUG_LOC {
+                    if let [line, column, scope, _, ..] = record.fields.as_slice() {
+                        let line = (*line & 0xffff_ffff) as u32;
+                        let column = (*column & 0xffff_ffff) as u32;
+                        let column = if column < 1 << 16 { column } else { 0 };
+                        let scope = (*scope > 0)
+                            .then(|| usize::try_from(*scope - 1).ok())
+                            .flatten();
+                        last_location = debug.location(line, column, scope);
+                        if let Some(slot) = body.instruction_sources.last_mut() {
+                            *slot = last_location.clone();
+                        }
+                    }
+                    continue;
+                }
+                if record.code == FUNC_DEBUG_LOC_AGAIN {
+                    if let Some(slot) = body.instruction_sources.last_mut() {
+                        *slot = last_location.clone();
+                    }
+                    continue;
+                }
+                if matches!(record.code, 61..=66) {
                     continue;
                 }
                 let next = types_all.len() as u32;
@@ -1086,6 +1317,7 @@ fn decode_function(block: &Block, module: &mut Module, slot: u32) -> Result<Func
                 });
                 body.instructions.push(instruction);
                 body.instruction_values.push(value);
+                body.instruction_sources.push(None);
             }
         }
     }

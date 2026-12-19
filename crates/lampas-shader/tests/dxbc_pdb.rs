@@ -1,13 +1,19 @@
 use lampas_shader::BindingKind;
-use lampas_shader::direct3d::{reflection, reflection_with_pdb, reflection_with_search_path};
+use lampas_shader::direct3d::{
+    debug_line_table, debug_path, reflection, reflection_with_pdb, reflection_with_search_path,
+};
+use lampas_shader::dxbc::spdb::LineTable;
 use lampas_shader::dxil::pdb;
 use lampas_shader::layout::{LayoutOrigin, LayoutType};
 use lampas_shader::reflect::ShaderStage;
+use lampas_shader::trace::Invocation;
 use lampas_shader::{ScalarKind, ScalarType};
 
 const EMBEDDED: &[u8] = include_bytes!("fixtures/dxbc_debug_embedded.cso");
 const STRIPPED: &[u8] = include_bytes!("fixtures/dxbc_debug_stripped.cso");
 const PDB: &[u8] = include_bytes!("fixtures/dxbc_debug.pdb");
+const FLOW: &[u8] = include_bytes!("fixtures/dxbc_flow_probe.cso");
+const FLOW_PDB: &[u8] = include_bytes!("fixtures/dxbc_flow_probe.pdb");
 
 fn scalar(kind: ScalarKind, width: u32) -> ScalarType {
     ScalarType { kind, width }
@@ -245,6 +251,84 @@ fn stripped_dxbc_loads_external_pdb_next_to_capture() {
         .expect("reflection is present");
     assert_probe_reflection(&restored);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pdb_line_table_maps_program_offsets_source_and_language() {
+    let table = LineTable::parse(PDB).expect("line table");
+    assert_eq!(table.language(), Some("hlsl"));
+    let source = table.source().expect("embedded source");
+    assert!(source.contains("cbuffer Frame"), "{source}");
+    assert!(source.contains("float4 main"), "{source}");
+    let location = table.lookup(0xa8).expect("statement location");
+    assert_eq!(location.line, 24);
+    assert_eq!(location.column, 5);
+    assert!(
+        location
+            .file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("dxbc_debug_probe.hlsl"))
+    );
+    assert_eq!(table.lookup(0x1d0).expect("second line").line, 25);
+    assert_eq!(table.lookup(0x28c).expect("third line").line, 26);
+    assert!(table.lookup(0).is_none());
+    assert_eq!(table.entries().len(), 25);
+}
+
+#[test]
+fn embedded_spdb_and_external_pdb_resolve_line_tables() {
+    let embedded = debug_line_table(EMBEDDED, &[], &[]).expect("embedded spdb lines");
+    assert_eq!(embedded.language(), Some("hlsl"));
+    assert!(
+        embedded
+            .source()
+            .is_some_and(|source| source.contains("cbuffer Frame"))
+    );
+    assert_eq!(embedded.lookup(0xa8).expect("embedded location").line, 24);
+    let name = debug_path(STRIPPED).expect("debug path");
+    let external = debug_line_table(STRIPPED, &[(&name, PDB)], &[]).expect("external pdb lines");
+    assert_eq!(external.lookup(0xa8).expect("external location").line, 24);
+    assert!(
+        external
+            .source()
+            .is_some_and(|source| source.contains("cbuffer Frame"))
+    );
+}
+
+#[test]
+fn dxbc_trace_points_use_external_pdb_source_lines() {
+    let table = LineTable::parse(FLOW_PDB).expect("flow line table");
+    let instrumented = lampas_shader::dxbc::trace::instrument_with_lines(
+        FLOW,
+        Invocation::Fragment { x: 0, y: 0 },
+        8,
+        Some(&table),
+    )
+    .expect("trace instrumentation");
+    assert!(!instrumented.points.is_empty());
+    let lines: Vec<u32> = instrumented
+        .points
+        .iter()
+        .filter_map(|point| point.source.as_ref().map(|source| source.line))
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().all(|line| (8..=27).contains(line)),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&8), "{lines:?}");
+    assert!(lines.contains(&27), "{lines:?}");
+    for point in &instrumented.points {
+        if let Some(source) = &point.source {
+            assert!(
+                source
+                    .file
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with("dxbc_flow_probe.hlsl")),
+                "{source:?}"
+            );
+        }
+    }
 }
 
 #[test]

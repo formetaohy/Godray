@@ -296,6 +296,10 @@ impl<'a> BodyEditor<'a> {
                     id
                 }
             })?;
+            let aligned = body.instruction_sources.len() == body.instructions.len();
+            if aligned {
+                body.instruction_sources.insert(position, None);
+            }
             body.instructions.insert(position, instruction);
             if let Some(ty) = pending.result_ty {
                 let value = threshold + ordinal;

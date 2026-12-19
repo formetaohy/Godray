@@ -3976,6 +3976,63 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
     GpuProfile::new(spans)
 }
 
+pub fn shader_debug_info(
+    capture: &Capture,
+    id: ObjectId,
+    library: &md::Library,
+) -> Option<lampas_shader::debug::ShaderDebugInfo> {
+    let mut info = lampas_shader::debug::ShaderDebugInfo {
+        language: Some("msl".to_owned()),
+        ..Default::default()
+    };
+    if library.source {
+        info.source = Some(String::from_utf8_lossy(&library.data).into_owned());
+        return Some(info);
+    }
+    if library.metadata_only() {
+        return None;
+    }
+    let parsed = lampas_shader::metallib::container::Library::parse(&library.data).ok()?;
+    for function in capture
+        .functions
+        .iter()
+        .filter(|(_, function)| function.library == id)
+    {
+        let Some(entry) = parsed
+            .functions
+            .iter()
+            .find(|entry| entry.name == function.1.name)
+        else {
+            continue;
+        };
+        let Some(bitcode) = &entry.bitcode else {
+            continue;
+        };
+        let Ok(module) = lampas_shader::metallib::air::decode(bitcode) else {
+            continue;
+        };
+        let mut matched = false;
+        for body in &module.functions {
+            let global_name = module
+                .globals
+                .get(body.slot as usize)
+                .map(|global| global.name.as_str());
+            if global_name.is_some_and(|name| name != function.1.name) {
+                continue;
+            }
+            matched = true;
+            let body_info = lampas_shader::metallib::air::instruction_debug_info(body);
+            info.merge(body_info);
+        }
+        if !matched {
+            for body in &module.functions {
+                info.merge(lampas_shader::metallib::air::instruction_debug_info(body));
+            }
+        }
+    }
+    Some(info)
+}
+
 pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
     let shaders = capture
         .libraries
@@ -4008,7 +4065,7 @@ pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
             } else {
                 "metallib"
             };
-            crate::view::ShaderView {
+            let view = crate::view::ShaderView {
                 id: Some(id.raw()),
                 owner: format!("library:{}", id.raw()),
                 stage: Some(stage.to_owned()),
@@ -4026,7 +4083,12 @@ pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
                 stream_output: None,
                 class_linkage: None,
                 issue: None,
-            }
+                language: None,
+                source: None,
+                line_table: Vec::new(),
+            };
+            let debug_info = crate::adapter::metal::shader_debug_info(capture, *id, library);
+            view.with_debug_info(debug_info.as_ref())
         })
         .collect();
     crate::view::ShadersView { shaders }

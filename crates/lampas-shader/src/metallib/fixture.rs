@@ -725,6 +725,7 @@ pub fn air_kernel_bitcode() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![Some(extract), Some(gep), Some(loaded), None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     });

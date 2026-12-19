@@ -2936,7 +2936,7 @@ pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
                     Some(detail.join(","))
                 }
             };
-            crate::view::ShaderView {
+            let view = crate::view::ShaderView {
                 id: Some(id.raw()),
                 owner: format!("shader:{}", id.raw()),
                 stage: Some(shader.stage.name().to_owned()),
@@ -2954,7 +2954,16 @@ pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
                 stream_output: Some(shader.stream_output.is_some()),
                 class_linkage: shader.class_linkage.map(|linkage| linkage.raw()),
                 issue: None,
-            }
+                language: None,
+                source: None,
+                line_table: Vec::new(),
+            };
+            let debug_info = lampas_direct3d::debug::shader_debug_info(
+                &capture.path,
+                &capture.debug_files,
+                &shader.bytecode,
+            );
+            view.with_debug_info(debug_info.as_ref())
         })
         .collect();
     crate::view::ShadersView { shaders }

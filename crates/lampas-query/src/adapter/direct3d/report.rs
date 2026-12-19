@@ -3855,31 +3855,54 @@ pub fn shader_disassembly(capture: &Capture) -> Result<Vec<crate::adapter::Shade
     Ok(shaders)
 }
 
+pub fn shader_debug_info(
+    capture: &Capture,
+    bytecode: &[u8],
+) -> Option<lampas_shader::debug::ShaderDebugInfo> {
+    if !lampas_shader::dxil::is_dxil_container(bytecode) {
+        return lampas_direct3d::debug::shader_debug_info(
+            &capture.path,
+            &capture.debug_files,
+            bytecode,
+        );
+    }
+    let ir = lampas_direct3d::windows::disassemble_dxil(bytecode).ok()?;
+    let info = lampas_shader::dxil::debug_info(&ir);
+    (info.language.is_some() || !info.line_table.is_empty()).then_some(info)
+}
+
 pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
     let shaders = shader_entries(capture)
         .into_iter()
-        .map(|entry| crate::view::ShaderView {
-            id: None,
-            owner: entry.owner.clone(),
-            stage: Some(entry.stage.to_owned()),
-            bytes: entry.bytes.len() as u64,
-            detail: Some(entry.detail.clone()),
-            words: None,
-            label: None,
-            entries: Vec::new(),
-            bindings: Vec::new(),
-            heap_bindings: Vec::new(),
-            push_constant_bytes: None,
-            used_by: Vec::new(),
-            functions: Vec::new(),
-            exports: if entry.stage == "library" && entry.detail != "-" {
-                entry.detail.split(',').map(str::to_owned).collect()
-            } else {
-                Vec::new()
-            },
-            stream_output: None,
-            class_linkage: None,
-            issue: None,
+        .map(|entry| {
+            let view = crate::view::ShaderView {
+                id: None,
+                owner: entry.owner.clone(),
+                stage: Some(entry.stage.to_owned()),
+                bytes: entry.bytes.len() as u64,
+                detail: Some(entry.detail.clone()),
+                words: None,
+                label: None,
+                entries: Vec::new(),
+                bindings: Vec::new(),
+                heap_bindings: Vec::new(),
+                push_constant_bytes: None,
+                used_by: Vec::new(),
+                functions: Vec::new(),
+                exports: if entry.stage == "library" && entry.detail != "-" {
+                    entry.detail.split(',').map(str::to_owned).collect()
+                } else {
+                    Vec::new()
+                },
+                stream_output: None,
+                class_linkage: None,
+                issue: None,
+                language: None,
+                source: None,
+                line_table: Vec::new(),
+            };
+            let debug_info = crate::adapter::direct3d::shader_debug_info(capture, entry.bytes);
+            view.with_debug_info(debug_info.as_ref())
         })
         .collect();
     crate::view::ShadersView { shaders }
@@ -3893,16 +3916,27 @@ pub fn shaders_text(
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
     let entries = shader_entries(capture);
-    let mut out = String::from("owner stage bytes detail\n");
+    let mut out = String::from("owner stage bytes detail language source lines\n");
+    let mut line_rows = Vec::new();
     for entry in &entries {
+        let debug_info = shader_debug_info(capture, entry.bytes);
         let _ = writeln!(
             out,
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             entry.owner,
             entry.stage,
             entry.bytes.len(),
-            entry.detail
+            entry.detail,
+            crate::view::debug_columns(debug_info.as_ref())
         );
+        line_rows.extend(crate::view::debug_line_rows(
+            &format!("{}:{}", entry.owner, entry.stage),
+            debug_info.as_ref(),
+        ));
+    }
+    for row in line_rows {
+        out.push_str(&row);
+        out.push('\n');
     }
     let _ = writeln!(out, "shaders {}", entries.len());
     if let Some(directory) = dump {

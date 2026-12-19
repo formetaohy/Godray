@@ -40,6 +40,45 @@ pub fn is_dxil_container(code: &[u8]) -> bool {
     false
 }
 
+pub fn debug_info(ir: &str) -> crate::debug::ShaderDebugInfo {
+    let lines: Vec<&str> = ir.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("target datalayout"))
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.starts_with("target triple"))
+        })
+        .unwrap_or(0);
+    let Ok(module) = text::ModuleText::parse(&lines[start..]) else {
+        return crate::debug::ShaderDebugInfo::default();
+    };
+    let debug = module.debug_resolver();
+    let mut line_table = Vec::new();
+    let mut ordinal = 0u32;
+    for line in &lines[start..] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(';') || trimmed.is_empty() || !line.starts_with("  ") {
+            continue;
+        }
+        if let Some(location) = debug.location(line) {
+            line_table.push(crate::debug::ShaderLine {
+                offset: ordinal,
+                file: location.file,
+                line: location.line,
+                column: location.column,
+            });
+        }
+        ordinal += 1;
+    }
+    crate::debug::ShaderDebugInfo {
+        language: Some("hlsl".to_owned()),
+        source: None,
+        line_table,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_dxil_container;

@@ -1719,7 +1719,9 @@ fn plan_instrumented(
         })?;
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
-    let instrumented = instrument_pipeline_shader(stage, &bytecode, occupied, mode)?;
+    let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, &bytecode);
+    let instrumented =
+        instrument_pipeline_shader(stage, &bytecode, occupied, mode, lines.as_ref())?;
     let static_access = matches!(mode, PlanMode::Access { .. })
         .then(|| super::shader_access(&bytecode))
         .flatten();
@@ -1745,6 +1747,7 @@ fn instrument_pipeline_shader(
     bytecode: &[u8],
     occupied: u32,
     mode: PlanMode,
+    lines: Option<&lampas_shader::dxbc::spdb::LineTable>,
 ) -> Result<TracedShader, Error> {
     if lampas_shader::dxil::is_dxil_container(bytecode) {
         let ir = super::dxc::disassemble_ir(bytecode).map_err(windows_error)?;
@@ -1870,11 +1873,10 @@ fn instrument_pipeline_shader(
                 invocation,
                 capacity,
             } => {
-                let instrumented =
-                    dxbc_trace::instrument_reserved(bytecode, invocation, capacity, occupied)
-                        .map_err(|error| {
-                            windows_error(format!("{}: {error}", mode.error_prefix()))
-                        })?;
+                let instrumented = dxbc_trace::instrument_reserved_with_lines(
+                    bytecode, invocation, capacity, occupied, lines,
+                )
+                .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 Ok(TracedShader {
                     bytecode: instrumented.bytecode,
                     points: instrumented.points,
@@ -1913,12 +1915,13 @@ fn instrument_pipeline_shader(
                 site_base,
                 capacity,
             } => {
-                let instrumented = lampas_shader::dxbc::message::instrument_reserved(
+                let instrumented = lampas_shader::dxbc::message::instrument_reserved_with_lines(
                     bytecode,
                     stage.shader_stage(),
                     site_base,
                     capacity,
                     occupied,
+                    lines,
                 )
                 .map_err(|error| windows_error(format!("{}: {error}", mode.error_prefix())))?;
                 let Some(instrumented) = instrumented else {
@@ -2813,6 +2816,7 @@ pub(super) fn plan_messages(
         })?;
     let root_blob = root_signature::resolve_root_signature_blob(root).map_err(windows_error)?;
     let (root_parameter, occupied) = inspect_root_signature(&root_blob)?;
+    let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, bytecode);
     let instrumented = instrument_pipeline_shader(
         stage,
         bytecode,
@@ -2822,6 +2826,7 @@ pub(super) fn plan_messages(
             site_base,
             capacity,
         },
+        lines.as_ref(),
     )?;
     if instrumented.message_sites.is_empty() {
         return unreachable();

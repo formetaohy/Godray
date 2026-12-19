@@ -96,12 +96,15 @@ pub fn messages(
             continue;
         };
         let stage_kind = message_stage(stage);
-        let Some(instrumented) = lampas_shader::dxbc::message::instrument_reserved(
+        let lines =
+            crate::debug::shader_lines(&capture.path, &capture.debug_files, &shader.bytecode);
+        let Some(instrumented) = lampas_shader::dxbc::message::instrument_reserved_with_lines(
             &shader.bytecode,
             stage_kind,
             sites.len() as u32,
             capacity,
             0,
+            lines.as_ref(),
         )
         .map_err(|error| {
             windows_error(format!(

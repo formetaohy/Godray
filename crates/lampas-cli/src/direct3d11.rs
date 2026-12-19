@@ -1210,28 +1210,26 @@ fn shaders_text(
     force: bool,
 ) -> Result<String, Error> {
     use std::fmt::Write as _;
-    let mut out = String::from("owner stage bytes detail\n");
-    for (id, shader) in &capture.shaders {
-        let mut detail = Vec::new();
-        if shader.stream_output.is_some() {
-            detail.push("stream-output".to_owned());
-        }
-        if let Some(linkage) = shader.class_linkage {
-            detail.push(format!("linkage={}", linkage.raw()));
-        }
-        let detail = if detail.is_empty() {
-            "-".to_owned()
-        } else {
-            detail.join(",")
-        };
+    let mut out = String::from("owner stage bytes detail language source lines\n");
+    let mut line_rows = Vec::new();
+    for shader in lampas_query::adapter::direct3d11::shaders_view(capture)
+        .shaders
+        .iter()
+    {
         let _ = writeln!(
             out,
-            "shader:{} {} {} {}",
-            id.raw(),
-            shader.stage.name(),
-            shader.bytecode.len(),
-            detail
+            "{} {} {} {} {}",
+            shader.owner,
+            shader.stage.as_deref().unwrap_or("-"),
+            shader.bytes,
+            shader.detail.as_deref().unwrap_or("-"),
+            shader.debug_columns()
         );
+        line_rows.extend(shader.line_rows(&shader.owner));
+    }
+    for row in line_rows {
+        out.push_str(&row);
+        out.push('\n');
     }
     let _ = writeln!(out, "shaders {}", capture.shaders.len());
     if let Some(directory) = dump {

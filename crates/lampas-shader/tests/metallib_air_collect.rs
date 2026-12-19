@@ -264,6 +264,7 @@ fn build_message_module() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -294,6 +295,7 @@ fn build_message_module() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![Some(extracted), None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -535,6 +537,7 @@ fn build_materialized_message_module() -> Vec<u8> {
             None,
             None,
         ],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -669,6 +672,7 @@ fn build_literal_wrapper_message_module() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -692,6 +696,7 @@ fn build_literal_wrapper_message_module() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -934,6 +939,7 @@ fn build_mesh_module() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![None, None, None, None, None, None, None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -1215,6 +1221,7 @@ fn build_object_module() -> Vec<u8> {
             Instruction::Ret { operand: None },
         ],
         instruction_values: vec![Some(gep_result), None, None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -1394,6 +1401,7 @@ fn build_tess_module() -> Vec<u8> {
             operand: Some(result),
         }],
         instruction_values: vec![None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     };

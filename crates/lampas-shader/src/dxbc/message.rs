@@ -141,6 +141,7 @@ fn parse_messages(
     instructions: &[Instruction],
     stage: ShaderStage,
     site_base: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Vec<RawMessage>> {
     let mut messages = Vec::new();
     for instruction in instructions {
@@ -218,7 +219,12 @@ fn parse_messages(
                 stage,
                 format,
                 arguments,
-                source: None,
+                source: lines.and_then(|table| {
+                    u32::try_from(instruction.start)
+                        .ok()
+                        .and_then(|offset| offset.checked_mul(4))
+                        .and_then(|offset| table.lookup(offset))
+                }),
             },
             operands,
             operand_words,
@@ -625,7 +631,16 @@ pub fn sanitize(code: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn instrument(code: &[u8], stage: ShaderStage, capacity: u32) -> Result<Option<Instrumented>> {
-    instrument_reserved(code, stage, 0, capacity, 0)
+    instrument_reserved_with_lines(code, stage, 0, capacity, 0, None)
+}
+
+pub fn instrument_with_lines(
+    code: &[u8],
+    stage: ShaderStage,
+    capacity: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
+) -> Result<Option<Instrumented>> {
+    instrument_reserved_with_lines(code, stage, 0, capacity, 0, lines)
 }
 
 pub fn instrument_reserved(
@@ -634,6 +649,17 @@ pub fn instrument_reserved(
     site_base: u32,
     capacity: u32,
     reserved_uav_slots: u32,
+) -> Result<Option<Instrumented>> {
+    instrument_reserved_with_lines(code, stage, site_base, capacity, reserved_uav_slots, None)
+}
+
+pub fn instrument_reserved_with_lines(
+    code: &[u8],
+    stage: ShaderStage,
+    site_base: u32,
+    capacity: u32,
+    reserved_uav_slots: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Option<Instrumented>> {
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(Error::MessageCapacity {
@@ -685,7 +711,7 @@ pub fn instrument_reserved(
         ResourceModel::Legacy
     };
     let instructions = parse_instructions(&tokens)?;
-    let raw_messages = parse_messages(&tokens, &instructions, stage, site_base)?;
+    let raw_messages = parse_messages(&tokens, &instructions, stage, site_base, lines)?;
     if raw_messages.is_empty() {
         return Ok(None);
     }

@@ -1019,7 +1019,16 @@ fn invocation_program_type(invocation: Invocation) -> Result<u32> {
 }
 
 pub fn instrument(code: &[u8], invocation: Invocation, capacity: u32) -> Result<Instrumented> {
-    instrument_reserved(code, invocation, capacity, 0)
+    instrument_reserved_with_lines(code, invocation, capacity, 0, None)
+}
+
+pub fn instrument_with_lines(
+    code: &[u8],
+    invocation: Invocation,
+    capacity: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
+) -> Result<Instrumented> {
+    instrument_reserved_with_lines(code, invocation, capacity, 0, lines)
 }
 
 pub fn instrument_reserved(
@@ -1027,6 +1036,16 @@ pub fn instrument_reserved(
     invocation: Invocation,
     capacity: u32,
     reserved_uav_slots: u32,
+) -> Result<Instrumented> {
+    instrument_reserved_with_lines(code, invocation, capacity, reserved_uav_slots, None)
+}
+
+pub fn instrument_reserved_with_lines(
+    code: &[u8],
+    invocation: Invocation,
+    capacity: u32,
+    reserved_uav_slots: u32,
+    lines: Option<&crate::dxbc::spdb::LineTable>,
 ) -> Result<Instrumented> {
     if capacity == 0 || capacity > MAX_CAPACITY {
         return Err(Error::TraceCapacity {
@@ -1267,7 +1286,12 @@ pub fn instrument_reserved(
             instruction: point_text(instruction.opcode, dest),
             kind,
             components,
-            source: None,
+            source: lines.and_then(|table| {
+                u32::try_from(instruction.start)
+                    .ok()
+                    .and_then(|offset| offset.checked_mul(4))
+                    .and_then(|offset| table.lookup(offset))
+            }),
         });
         emit(&mut output, OP_IF, 0, &[src_temp_component(match_temp, 0)]);
         emit_point(

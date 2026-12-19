@@ -616,6 +616,7 @@ pub struct Metadata {
     pub strings: Vec<String>,
     pub items: Vec<MetadataItem>,
     pub named: Vec<(String, Vec<MdRef>)>,
+    pub refs: Vec<MdRef>,
 }
 
 impl Metadata {
@@ -690,6 +691,7 @@ pub struct FunctionBody {
     pub local_types: Vec<u32>,
     pub instructions: Vec<Instruction>,
     pub instruction_values: Vec<Option<u32>>,
+    pub instruction_sources: Vec<Option<crate::debug::SourceLocation>>,
     pub value_names: Vec<(u32, String)>,
     pub block_names: Vec<(u32, String)>,
 }

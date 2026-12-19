@@ -40,6 +40,32 @@ fn push_debug_path(bytecode: &[u8], paths: &mut BTreeSet<String>) {
     }
 }
 
+pub fn shader_lines(
+    capture_path: &Path,
+    debug_files: &BTreeMap<String, Vec<u8>>,
+    bytecode: &[u8],
+) -> Option<lampas_shader::dxbc::spdb::LineTable> {
+    let files: Vec<(&str, &[u8])> = debug_files
+        .iter()
+        .map(|(path, data)| (path.as_str(), data.as_slice()))
+        .collect();
+    let roots: Vec<PathBuf> = capture_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    lampas_shader::direct3d::debug_line_table(bytecode, &files, &roots)
+}
+
+pub fn shader_debug_info(
+    capture_path: &Path,
+    debug_files: &BTreeMap<String, Vec<u8>>,
+    bytecode: &[u8],
+) -> Option<lampas_shader::debug::ShaderDebugInfo> {
+    shader_lines(capture_path, debug_files, bytecode).map(|lines| lines.debug_info())
+}
+
 fn pipeline_paths(pipeline: &d12::PipelineDesc, paths: &mut BTreeSet<String>) {
     match pipeline {
         d12::PipelineDesc::Graphics(graphics) => {

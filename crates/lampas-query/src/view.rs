@@ -32,8 +32,9 @@ pub use profile::{GpuProfileView, ProfilePhaseView, ProfileSpanView, ProfileView
 pub use shader::{
     BindingReflectionView, EntryReflectionView, HeapBindingReflectionView, LayoutEntryView,
     PushConstantReflectionView, ReflectionView, ShaderBindingView, ShaderEntryPointView,
-    ShaderFunctionView, ShaderHeapBindingView, ShaderMatchView, ShaderReflectionView,
-    ShaderSearchView, ShaderView, ShadersView,
+    ShaderFunctionView, ShaderHeapBindingView, ShaderLineView, ShaderMatchView,
+    ShaderReflectionView, ShaderSearchView, ShaderView, ShadersView, debug_columns,
+    debug_line_rows,
 };
 pub use stack::{StackFrameView, StackView};
 pub use trace::{

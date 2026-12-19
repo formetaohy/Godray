@@ -1397,8 +1397,11 @@ pub fn shader_usage(capture: &Capture, id: lampas_core::ObjectId) -> Vec<String>
 }
 
 pub fn shaders(capture: &Capture) -> String {
-    let mut out = String::from("id words label entries bindings pushConstants usedBy\n");
+    let mut out = String::from(
+        "id words label entries bindings pushConstants usedBy language source lines\n",
+    );
     let mut rows = 0usize;
+    let mut line_rows = Vec::new();
     for entry in capture.objects.iter() {
         let (words, code, fallback_entry) = match &entry.object {
             Object::Shader(shader) => (shader.code.clone(), None, None),
@@ -1471,8 +1474,19 @@ pub fn shaders(capture: &Capture) -> String {
                 Err(error) => (format!("error:{error}"), "-".to_owned(), "-".to_owned()),
             }
         };
+        let debug_info =
+            (!words.is_empty()).then(|| lampas_shader::debug::spirv_debug_info(&words));
+        let owner = if matches!(entry.object, Object::ShaderObject(_)) {
+            format!("shaderObject:{}", entry.id.raw())
+        } else {
+            format!("shader:{}", entry.id.raw())
+        };
+        line_rows.extend(lampas_query::view::debug_line_rows(
+            &owner,
+            debug_info.as_ref(),
+        ));
         out.push_str(&format!(
-            "{} {} {} {} {} {} {}\n",
+            "{} {} {} {} {} {} {} {}\n",
             entry.id.raw(),
             code.unwrap_or(words.len()),
             if entry.name.is_empty() {
@@ -1487,9 +1501,14 @@ pub fn shaders(capture: &Capture) -> String {
                 "-".to_owned()
             } else {
                 used.join(",")
-            }
+            },
+            lampas_query::view::debug_columns(debug_info.as_ref())
         ));
         rows += 1;
+    }
+    for row in line_rows {
+        out.push_str(&row);
+        out.push('\n');
     }
     if rows == 0 {
         out.push_str("shaders 0\n");
@@ -1543,7 +1562,14 @@ pub fn shaders_view(capture: &Capture) -> lampas_query::view::ShadersView {
             stream_output: None,
             class_linkage: None,
             issue: None,
+            language: None,
+            source: None,
+            line_table: Vec::new(),
         };
+        let debug_info = words
+            .as_ref()
+            .filter(|words| !words.is_empty())
+            .map(|words| lampas_shader::debug::spirv_debug_info(words));
         match words {
             None => {
                 if let Some(entry) = fallback_entry {
@@ -1587,7 +1613,7 @@ pub fn shaders_view(capture: &Capture) -> lampas_query::view::ShadersView {
                 Err(error) => view.issue = Some(format!("error:{error}")),
             },
         }
-        shaders.push(view);
+        shaders.push(view.with_debug_info(debug_info.as_ref()));
     }
     lampas_query::view::ShadersView { shaders }
 }

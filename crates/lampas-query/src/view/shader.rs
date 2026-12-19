@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use lampas_shader::LayoutType;
+use lampas_shader::debug::{ShaderDebugInfo, ShaderLine};
 
 use crate::reflection::{
     BindingReflection, EntryReflection, HeapBindingReflection, PushConstantReflection,
@@ -203,6 +204,41 @@ pub struct ShaderFunctionView {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShaderLineView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    pub offset: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl ShaderLineView {
+    pub fn new(line: &ShaderLine, function: Option<&str>) -> Self {
+        Self {
+            function: function.map(str::to_owned),
+            offset: line.offset,
+            file: line.file.clone(),
+            line: line.line,
+            column: line.column,
+        }
+    }
+
+    pub fn push_info(
+        out: &mut Vec<ShaderLineView>,
+        info: &ShaderDebugInfo,
+        function: Option<&str>,
+    ) {
+        out.extend(
+            info.line_table
+                .iter()
+                .map(|line| ShaderLineView::new(line, function)),
+        );
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ShaderView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,6 +273,106 @@ pub struct ShaderView {
     pub class_linkage: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub line_table: Vec<ShaderLineView>,
+}
+
+fn quote_debug(text: &str) -> String {
+    let bare = !text.is_empty()
+        && text.chars().all(|character| {
+            !character.is_whitespace() && character != '"' && !character.is_control()
+        });
+    if bare {
+        return text.to_owned();
+    }
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+pub fn debug_columns(info: Option<&ShaderDebugInfo>) -> String {
+    match info {
+        Some(info) => format!(
+            "{} {} {}",
+            info.language.as_deref().unwrap_or("-"),
+            info.source
+                .as_deref()
+                .map(quote_debug)
+                .unwrap_or_else(|| "-".to_owned()),
+            info.line_table.len()
+        ),
+        None => "- - 0".to_owned(),
+    }
+}
+
+pub fn debug_line_rows(owner: &str, info: Option<&ShaderDebugInfo>) -> Vec<String> {
+    let Some(info) = info else {
+        return Vec::new();
+    };
+    let mut view = ShaderView::default();
+    ShaderLineView::push_info(&mut view.line_table, info, None);
+    view.line_rows(owner)
+}
+
+impl ShaderView {
+    pub fn debug_columns(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.language.as_deref().unwrap_or("-"),
+            self.source
+                .as_deref()
+                .map(quote_debug)
+                .unwrap_or_else(|| "-".to_owned()),
+            self.line_table.len()
+        )
+    }
+
+    pub fn line_rows(&self, owner: &str) -> Vec<String> {
+        self.line_table
+            .iter()
+            .map(|line| {
+                let function = line
+                    .function
+                    .as_deref()
+                    .map(|function| format!(" function={}", quote_debug(function)))
+                    .unwrap_or_default();
+                format!(
+                    "line owner={} offset={} file={} line={} column={}{function}",
+                    quote_debug(owner),
+                    line.offset,
+                    line.file
+                        .as_deref()
+                        .map(quote_debug)
+                        .unwrap_or_else(|| "-".to_owned()),
+                    line.line,
+                    line.column
+                )
+            })
+            .collect()
+    }
+
+    pub fn with_debug_info(mut self, info: Option<&ShaderDebugInfo>) -> Self {
+        if let Some(info) = info {
+            self.language = info.language.clone();
+            self.source = info.source.clone();
+            ShaderLineView::push_info(&mut self.line_table, info, None);
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

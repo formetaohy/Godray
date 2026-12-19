@@ -1154,6 +1154,62 @@ fn direct3d11_replay_validates_content_override_shape() {
 }
 
 #[test]
+fn direct3d11_shaders_report_external_pdb_source_info_and_line_table() {
+    let dir = TempDir::new("shaders-pdb");
+    let capture = dir.path().join("capture.lcap");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lampas-shader/tests/fixtures");
+    let bytecode = std::fs::read(fixture.join("dxbc_debug_stripped.cso")).unwrap();
+    let name = lampas_shader::direct3d::debug_path(&bytecode).expect("DXBC debug path");
+    let pdb = std::fs::read(fixture.join("dxbc_debug.pdb")).unwrap();
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Shader {
+            id: id(7),
+            shader: md::Shader {
+                stage: md::ShaderStage::Pixel,
+                bytecode,
+                stream_output: None,
+                class_linkage: None,
+            },
+        },
+        md::Record::DebugFile(lampas_model::direct3d::DebugFile {
+            path: name,
+            data: pdb,
+        }),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+    let text = run_command(format!("shaders {quoted_capture}"));
+    assert_eq!(text.code, 0, "{}", text.text);
+    assert!(text.text.contains(" hlsl "), "{}", text.text);
+    assert!(
+        text.text.contains("source=") || text.text.contains("cbuffer Frame"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text.contains("line owner=shader:7 offset=168 file="),
+        "{}",
+        text.text
+    );
+    assert!(text.text.contains("line=24 column=5"), "{}", text.text);
+    let json = run_command(format!("shaders {quoted_capture} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    let shader = &parsed["shaders"][0];
+    assert_eq!(shader["language"], "hlsl");
+    assert!(
+        shader["source"]
+            .as_str()
+            .is_some_and(|source| source.contains("cbuffer Frame")),
+        "{shader}"
+    );
+    assert_eq!(shader["line_table"][0]["offset"], 0xa8);
+    assert_eq!(shader["line_table"][0]["line"], 24);
+    assert_eq!(shader["line_table"][0]["column"], 5);
+}
+
+#[test]
 fn direct3d11_lists_and_dumps_shaders() {
     let dir = TempDir::new("shaders");
     let capture = dir.path().join("capture.lcap");

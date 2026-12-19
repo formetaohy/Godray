@@ -452,18 +452,47 @@ impl<'a> Encode<'a> {
         if strings == 0 && metadata.named.is_empty() && metadata.items.is_empty() {
             return Ok(());
         }
+        let mut valid = vec![true; metadata.items.len()];
+        for (index, item) in metadata.items.iter().enumerate() {
+            if matches!(item, MetadataItem::Other { .. }) {
+                valid[index] = false;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (index, item) in metadata.items.iter().enumerate() {
+                if !valid[index] {
+                    continue;
+                }
+                if let MetadataItem::Node { operands, .. } = item {
+                    let intact = operands.iter().all(|operand| match operand {
+                        MdRef::Item(child) => valid.get(*child as usize).copied().unwrap_or(false),
+                        MdRef::Null | MdRef::String(_) => true,
+                    });
+                    if !intact {
+                        valid[index] = false;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut reachable = vec![false; metadata.items.len()];
         let mut stack: Vec<u32> = Vec::new();
         for (_, operands) in &metadata.named {
             for reference in operands {
-                if let MdRef::Item(index) = reference {
+                if let MdRef::Item(index) = reference
+                    && valid.get(*index as usize).copied().unwrap_or(false)
+                {
                     stack.push(*index);
                 }
             }
         }
         while let Some(index) = stack.pop() {
             let slot = index as usize;
-            if slot >= metadata.items.len() || reachable[slot] {
+            if slot >= metadata.items.len() || reachable[slot] || !valid[slot] {
                 continue;
             }
             reachable[slot] = true;
@@ -477,13 +506,10 @@ impl<'a> Encode<'a> {
         }
         let mut item_ids: Vec<Option<u32>> = vec![None; metadata.items.len()];
         let mut next_item = strings as u32;
-        for (index, item) in metadata.items.iter().enumerate() {
-            if reachable[index] {
+        for (index, reachable) in reachable.iter().enumerate() {
+            if *reachable {
                 item_ids[index] = Some(next_item + 1);
                 next_item += 1;
-                if matches!(item, MetadataItem::Other { .. }) {
-                    return Err(unsupported("AIR metadata node kind cannot be re-encoded"));
-                }
             }
         }
         let resolve = |reference: &MdRef| -> Option<u64> {
@@ -555,7 +581,7 @@ impl<'a> Encode<'a> {
             self.writer.align32();
         }
         for (index, item) in metadata.items.iter().enumerate() {
-            if !reachable[index] {
+            if item_ids[index].is_none() {
                 continue;
             }
             match item {
@@ -572,20 +598,26 @@ impl<'a> Encode<'a> {
                     }
                     self.writer.record(if *distinct { 5 } else { 3 }, &fields);
                 }
-                MetadataItem::Other { .. } => unreachable!("checked above"),
+                MetadataItem::Other { .. } => unreachable!("skipped above"),
             }
         }
         for (name, operands) in &metadata.named {
-            self.writer.record(4, &string_bytes(name));
             let mut fields = Vec::with_capacity(operands.len());
+            let mut complete = true;
             for operand in operands {
-                let id = resolve(operand)
-                    .ok_or_else(|| unsupported("named metadata reference is invalid"))?;
+                let Some(id) = resolve(operand) else {
+                    complete = false;
+                    break;
+                };
                 fields.push(
                     id.checked_sub(1)
                         .ok_or_else(|| unsupported("invalid named metadata reference"))?,
                 );
             }
+            if !complete {
+                continue;
+            }
+            self.writer.record(4, &string_bytes(name));
             self.writer.record(10, &fields);
         }
         self.writer.end_block();

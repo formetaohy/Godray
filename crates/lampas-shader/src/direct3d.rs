@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+use crate::debug::ShaderDebugInfo;
 use crate::dxbc::reflect::{self as dxbc, Reflection};
-use crate::dxbc::spdb;
+use crate::dxbc::spdb::{self, LineTable};
 use crate::dxil::pdb;
 use crate::dxil::reflect as dxil;
 use crate::error::Result;
@@ -320,6 +321,35 @@ pub fn reflection_with_pdb(
         return Ok(Some(merge(base, debug, stage)));
     }
     Ok(base)
+}
+
+fn resolve_pdb_bytes(
+    bytecode: &[u8],
+    files: &[(&str, &[u8])],
+    search_roots: &[PathBuf],
+) -> Option<Vec<u8>> {
+    if let Some(chunk) = crate::dxbc::reflect::container_chunk(bytecode, b"SPDB") {
+        return Some(chunk.to_vec());
+    }
+    let path = pdb::debug_path(bytecode)?;
+    resolve_debug_bytes(&path, files, search_roots).map(Cow::into_owned)
+}
+
+pub fn debug_line_table(
+    bytecode: &[u8],
+    files: &[(&str, &[u8])],
+    search_roots: &[PathBuf],
+) -> Option<LineTable> {
+    let bytes = resolve_pdb_bytes(bytecode, files, search_roots)?;
+    LineTable::parse(&bytes)
+}
+
+pub fn debug_info(
+    bytecode: &[u8],
+    files: &[(&str, &[u8])],
+    search_roots: &[PathBuf],
+) -> Option<ShaderDebugInfo> {
+    debug_line_table(bytecode, files, search_roots).map(|table| table.debug_info())
 }
 
 #[cfg(test)]

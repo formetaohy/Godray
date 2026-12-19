@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 
+use pdb::FallibleIterator;
+
 use crate::binding::BindingKind;
+use crate::debug::{ShaderDebugInfo, ShaderLine, SourceLocation};
 use crate::error::Result;
 use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
@@ -1127,4 +1130,181 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
 
 pub fn reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Result<Option<Reflection>> {
     Ok(build_reflection(pdb_bytes, stage))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineTable {
+    entries: Vec<ShaderLine>,
+    language: Option<String>,
+    source: Option<String>,
+}
+
+impl LineTable {
+    pub fn from_lines(
+        mut entries: Vec<ShaderLine>,
+        language: Option<String>,
+        source: Option<String>,
+    ) -> Self {
+        entries.sort_by_key(|entry| entry.offset);
+        Self {
+            entries,
+            language,
+            source,
+        }
+    }
+
+    pub fn parse(pdb_bytes: &[u8]) -> Option<Self> {
+        let mut pdb = pdb::PDB::open(Cursor::new(pdb_bytes)).ok()?;
+        let strings = pdb.string_table().ok();
+        let language = pdb_language(&mut pdb);
+        let mut entries: BTreeMap<u32, (bool, ShaderLine)> = BTreeMap::new();
+        let mut files: Vec<String> = Vec::new();
+        {
+            let dbi = pdb.debug_information().ok()?;
+            let mut modules = dbi.modules().ok()?;
+            while let Ok(Some(module)) = modules.next() {
+                let Ok(Some(info)) = pdb.module_info(&module) else {
+                    continue;
+                };
+                let Ok(program) = info.line_program() else {
+                    continue;
+                };
+                let mut lines = program.lines();
+                while let Ok(Some(line)) = lines.next() {
+                    let offset = line.offset.offset;
+                    let statement = line.kind == pdb::LineInfoKind::Statement;
+                    if let Some((existing_statement, _)) = entries.get(&offset)
+                        && (*existing_statement || !statement)
+                    {
+                        continue;
+                    }
+                    let file = strings.as_ref().and_then(|strings| {
+                        program
+                            .get_file_info(line.file_index)
+                            .ok()
+                            .and_then(|info| info.name.to_string_lossy(strings).ok())
+                            .map(|name| name.into_owned())
+                    });
+                    if let Some(file) = &file
+                        && !files.iter().any(|existing| existing == file)
+                    {
+                        files.push(file.clone());
+                    }
+                    entries.insert(
+                        offset,
+                        (
+                            statement,
+                            ShaderLine {
+                                offset,
+                                file,
+                                line: line.line_start,
+                                column: line.column_start.unwrap_or(0),
+                            },
+                        ),
+                    );
+                }
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let source = pdb_source(&mut pdb, &files);
+        Some(Self {
+            entries: entries.into_values().map(|(_, line)| line).collect(),
+            language,
+            source,
+        })
+    }
+
+    pub fn lookup(&self, offset: u32) -> Option<SourceLocation> {
+        let index = self.entries.partition_point(|entry| entry.offset <= offset);
+        index
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index))
+            .map(ShaderLine::location)
+    }
+
+    pub fn entries(&self) -> &[ShaderLine] {
+        &self.entries
+    }
+
+    pub fn language(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+
+    pub fn debug_info(&self) -> ShaderDebugInfo {
+        ShaderDebugInfo {
+            language: self.language.clone(),
+            source: self.source.clone(),
+            line_table: self.entries.clone(),
+        }
+    }
+}
+
+fn pdb_language<'a>(pdb: &mut pdb::PDB<'a, Cursor<&'a [u8]>>) -> Option<String> {
+    let dbi = pdb.debug_information().ok()?;
+    let mut modules = dbi.modules().ok()?;
+    while let Ok(Some(module)) = modules.next() {
+        let Ok(Some(info)) = pdb.module_info(&module) else {
+            continue;
+        };
+        let mut symbols = info.symbols().ok()?;
+        while let Ok(Some(symbol)) = symbols.next() {
+            if let Ok(pdb::SymbolData::CompileFlags(flags)) = symbol.parse() {
+                let name = format!("{:?}", flags.language).to_lowercase();
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pdb_source<'a>(pdb: &mut pdb::PDB<'a, Cursor<&'a [u8]>>, files: &[String]) -> Option<String> {
+    let named = {
+        let info = pdb.pdb_information().ok()?;
+        let names = info.stream_names().ok()?;
+        names
+            .iter()
+            .filter_map(|stream| {
+                let name = stream.name.to_string().into_owned();
+                let path = name
+                    .strip_prefix("/src/files/")
+                    .unwrap_or(name.as_str())
+                    .to_owned();
+                (!path.is_empty() && !path.starts_with('/')).then_some((path, stream.stream_id))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut candidates = Vec::new();
+    for (path, index) in named {
+        let Ok(Some(stream)) = pdb.raw_stream(index) else {
+            continue;
+        };
+        let data = stream.as_ref();
+        if data.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(data);
+        if text.contains('\0') {
+            continue;
+        }
+        let lower_path = path.to_lowercase();
+        let matches = files.iter().any(|file| {
+            let lower_file = file.to_lowercase();
+            lower_file == lower_path
+                || lower_file
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|basename| lower_path.ends_with(basename))
+        });
+        candidates.push((matches, text.len(), text.into_owned()));
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    candidates.into_iter().next().map(|(_, _, text)| text)
 }

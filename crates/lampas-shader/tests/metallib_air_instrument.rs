@@ -119,6 +119,7 @@ fn build_kernel_module() -> (air::ir::Module, u32) {
         local_types: vec![ptr1, vec3, i32_ty, ptr1, i32_ty],
         instructions,
         instruction_values: vec![Some(extract), Some(gep), Some(loaded), None, None],
+        instruction_sources: Vec::new(),
         value_names: Vec::new(),
         block_names: Vec::new(),
     });

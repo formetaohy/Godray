@@ -633,6 +633,11 @@ pub fn instrument_messages(
                 .checked_add(plans.len() as u32)
                 .ok_or_else(|| metal("shader message site overflow"))?;
             let arguments: Vec<MessageArgument> = specs.iter().map(|spec| spec.argument).collect();
+            let source = snapshot
+                .instruction_sources
+                .get(instruction_index)
+                .cloned()
+                .flatten();
             plans.push(SitePlan {
                 instruction: instruction_index,
                 site: MessageSite {
@@ -640,7 +645,7 @@ pub fn instrument_messages(
                     stage: stage.shader_stage(),
                     format,
                     arguments,
-                    source: None,
+                    source,
                 },
                 specs,
                 payload,
@@ -676,6 +681,11 @@ pub fn instrument_messages(
             .checked_add(plans.len() as u32)
             .ok_or_else(|| metal("shader message site overflow"))?;
         let arguments: Vec<MessageArgument> = specs.iter().map(|spec| spec.argument).collect();
+        let source = snapshot
+            .instruction_sources
+            .get(instruction_index)
+            .cloned()
+            .flatten();
         plans.push(SitePlan {
             instruction: instruction_index,
             site: MessageSite {
@@ -683,7 +693,7 @@ pub fn instrument_messages(
                 stage: stage.shader_stage(),
                 format,
                 arguments,
-                source: None,
+                source,
             },
             specs,
             payload: SitePayload::Varargs,

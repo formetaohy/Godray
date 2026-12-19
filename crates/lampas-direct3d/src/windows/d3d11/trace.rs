@@ -29,8 +29,10 @@ pub fn shader_trace(
     }
     let (shader_id, shader) =
         resolve_stage_shader(capture, frame, event, stage, "Direct3D 11 shader trace")?;
+    let lines = crate::debug::shader_lines(&capture.path, &capture.debug_files, &shader.bytecode);
     let instrumented =
-        dxbc_trace::instrument(&shader.bytecode, invocation, capacity).map_err(|error| {
+        dxbc_trace::instrument_with_lines(&shader.bytecode, invocation, capacity, lines.as_ref())
+            .map_err(|error| {
             windows_error(format!("Direct3D 11 shader trace instrumentation: {error}"))
         })?;
     let frame_entry = capture.check_replayable(frame)?;
