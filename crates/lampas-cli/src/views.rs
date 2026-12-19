@@ -6,7 +6,7 @@ use lampas_format::RawFile;
 use lampas_model::ContentStage;
 use lampas_query::view::{EventsView, FramesView, PassesView, ResourcesView, TimingView};
 use lampas_query::{
-    DrawReport, Frame as QueryFrame, PipelineInfo, ResourceInfo, SubmissionInfo, Usage,
+    DrawReport, Frame as QueryFrame, PipelineInfo, ResourceInfo, SubmissionInfo, SyncReport, Usage,
 };
 use serde::Serialize;
 
@@ -116,6 +116,40 @@ fn passes(
             Ok(lampas_query::adapter::metal::passes_view(&data, index))
         }
     }
+}
+
+fn sync(
+    capture: &Path,
+    frame: Option<u32>,
+    resource: Option<u32>,
+    event: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<SyncReport, Error> {
+    let report = match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            lampas_query::adapter::vulkan::sync_report(&data, &model)
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            lampas_query::adapter::direct3d::sync_report(&data, index)
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            lampas_query::adapter::direct3d11::sync_report(&data, index)
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            lampas_query::adapter::metal::sync_report(&data, index)
+        }
+    };
+    Ok(report.filtered(resource, event))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1371,6 +1405,20 @@ pub(crate) fn dispatch(
         } if *emit_json => {
             let view = timing_view(capture, frame, session)?;
             Ok(Some(json(&view)?))
+        }
+        Command::Sync {
+            capture,
+            resource,
+            event,
+            json: emit_json,
+            ..
+        } => {
+            let report = sync(capture, frame, *resource, *event, session)?;
+            if *emit_json {
+                Ok(Some(json(&report)?))
+            } else {
+                Ok(Some(report.text()))
+            }
         }
         _ => Ok(None),
     }

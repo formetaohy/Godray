@@ -756,6 +756,18 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
+    #[command(about = "List resource barriers, layout transitions and ownership transfers")]
+    Sync {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(long, help = "Only show operations on this resource id")]
+        resource: Option<u32>,
+        #[arg(long, help = "Only show operations issued at this event id")]
+        event: Option<u32>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Export captured buffer or image content")]
     Content {
         #[command(flatten)]
@@ -1485,6 +1497,7 @@ impl Command {
             | Self::Resources { frame, .. }
             | Self::Usage { frame, .. }
             | Self::Flow { frame, .. }
+            | Self::Sync { frame, .. }
             | Self::Content { frame, .. }
             | Self::Stats { frame, .. }
             | Self::Replay { frame, .. }
@@ -2143,6 +2156,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Draw { .. }
         | Command::Usage { .. }
         | Command::Flow { .. }
+        | Command::Sync { .. }
         | Command::Fault { .. }
         | Command::Stack { .. }
         | Command::Messages { .. }

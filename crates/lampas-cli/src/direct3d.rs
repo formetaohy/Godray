@@ -1326,7 +1326,8 @@ pub(crate) fn dispatch(
         | Command::Frames { .. }
         | Command::Passes { .. }
         | Command::Update
-        | Command::Flow { .. } => Ok(None),
+        | Command::Flow { .. }
+        | Command::Sync { .. } => Ok(None),
     }
 }
 

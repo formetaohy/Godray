@@ -8,6 +8,7 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub(crate) mod stageio;
+pub mod sync;
 pub mod timing;
 pub mod view;
 
@@ -26,6 +27,7 @@ pub use report::{
     pipelines_info, pipelines_text, shader_instrumentation_text, submissions_info,
     submissions_text, usage_dynamic, usage_text, usage_text_dynamic,
 };
+pub use sync::sync_report;
 pub use timing::timing_text;
 pub use view::{events_view, frame_view, frames_view, passes_view};
 

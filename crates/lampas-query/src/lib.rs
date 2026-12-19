@@ -8,6 +8,7 @@ pub mod history;
 pub mod reflection;
 mod serde_support;
 pub mod statistics;
+pub mod sync;
 pub mod timing;
 pub mod view;
 
@@ -26,6 +27,7 @@ pub use history::{
     QueryError, history,
 };
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
+pub use sync::{SyncOperation, SyncReport};
 pub use timing::{
     QueryValues, TimestampSample, TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan,
 };

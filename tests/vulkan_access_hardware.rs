@@ -254,6 +254,22 @@ fn dynamic_shader_access_traces_descriptor_arrays_and_device_addresses_hardware(
     }
     drop(target);
     run_ok(&registry, &["validate", &capture_arg], "capture validation");
+    let sync = run_ok(&registry, &["sync", &capture_arg, "--json"], "sync");
+    let parsed: serde_json::Value = serde_json::from_str(&sync).unwrap();
+    assert!(
+        parsed["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|operation| {
+                operation["kind"] == "barrier"
+                    && operation["before"] == "UNDEFINED"
+                    && operation["after"] == "GENERAL"
+                    && operation["source_stage"] == "TOP_OF_PIPE"
+                    && operation["destination_stage"] == "COMPUTE_SHADER"
+            }),
+        "sync misses the probe image transition:\n{sync}"
+    );
 
     let mut capture = Capture::load_verified(&capture_path).unwrap();
     let frame = *capture.frames.first().expect("capture holds a frame");

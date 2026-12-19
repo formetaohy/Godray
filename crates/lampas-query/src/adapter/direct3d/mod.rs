@@ -13,6 +13,7 @@ pub mod sampling;
 pub(crate) mod scope;
 pub mod state;
 pub mod stateobject;
+pub mod sync;
 pub mod view;
 
 pub use crate::adapter::direct3d::fault::debug_message_line;
@@ -29,6 +30,7 @@ pub use model::{
 pub use reflection::reflection_text;
 pub use report::shader_disassembly;
 pub use report::*;
+pub use sync::sync_report;
 
 pub(crate) fn reflect_bytecode(
     bytecode: &[u8],

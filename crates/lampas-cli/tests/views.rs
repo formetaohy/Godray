@@ -580,3 +580,96 @@ fn direct3d11_flow_traces_producers_and_consumers() {
         dynamic_usage.text
     );
 }
+
+fn write_sync_capture(path: &Path) {
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md::Record::Resource {
+            id: id(1),
+            resource: md::ResourceDesc {
+                kind: md::ResourceKind::Buffer(md::BufferDesc {
+                    byte_width: 64,
+                    usage: 0,
+                    bind_flags: 0,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                    structure_byte_stride: 0,
+                }),
+                initial: None,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::TiledResourceBarrier {
+                    before: Some(id(1)),
+                    after: None,
+                },
+                md::Command::DrawInstanced {
+                    vertex_count_per_instance: 3,
+                    instance_count: 1,
+                    start_vertex: 0,
+                    start_instance: 0,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(path, &records).unwrap();
+}
+
+#[test]
+fn direct3d11_sync_reports_tiled_barriers_with_filters_and_json() {
+    let directory = TempDir::new("sync");
+    let capture = directory.path().join("capture.lcap");
+    write_sync_capture(&capture);
+    let path = quoted(&capture);
+
+    let text = run_command(format!("sync {path}"));
+    assert_eq!(text.code, 0, "{}", text.text);
+    assert!(
+        text.text.contains("sync frame=1 operations=1"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text
+            .contains("op event=1 kind=tiled-resource-barrier resource=1"),
+        "{}",
+        text.text
+    );
+    assert!(
+        text.text.contains("detail=\"before=1 after=none\""),
+        "{}",
+        text.text
+    );
+
+    let json = run_command(format!("sync {path} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["operations"][0]["event"], 1);
+    assert_eq!(parsed["operations"][0]["kind"], "tiled-resource-barrier");
+    assert_eq!(parsed["operations"][0]["resource"], 1);
+    assert_eq!(parsed["operations"][0]["resource_kind"], "buffer");
+    assert_eq!(parsed["operations"][0]["detail"], "before=1 after=none");
+
+    let filtered = run_command(format!("sync {path} --resource 1 --event 1 --json"));
+    assert_eq!(filtered.code, 0, "{}", filtered.text);
+    let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
+    assert_eq!(parsed["operations"].as_array().unwrap().len(), 1);
+    let empty = run_command(format!("sync {path} --resource 2 --json"));
+    assert_eq!(empty.code, 0, "{}", empty.text);
+    let parsed: serde_json::Value = serde_json::from_str(&empty.text).unwrap();
+    assert!(parsed["operations"].as_array().unwrap().is_empty());
+    let other_event = run_command(format!("sync {path} --event 2 --json"));
+    assert_eq!(other_event.code, 0, "{}", other_event.text);
+    let parsed: serde_json::Value = serde_json::from_str(&other_event.text).unwrap();
+    assert!(parsed["operations"].as_array().unwrap().is_empty());
+}

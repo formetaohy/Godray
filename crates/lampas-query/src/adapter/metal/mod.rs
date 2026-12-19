@@ -5,6 +5,7 @@ pub mod meshgeom;
 pub mod model;
 pub mod reflection;
 pub mod report;
+pub mod sync;
 
 pub use acceleration::{acceleration_json, acceleration_text};
 pub use access::{probe_event, probe_frame};
@@ -14,3 +15,4 @@ pub use constants::{
 pub use model::command_description;
 pub use reflection::reflection_text;
 pub use report::*;
+pub use sync::sync_report;

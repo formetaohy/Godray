@@ -6,6 +6,7 @@ pub mod model;
 pub mod reflection;
 pub mod report;
 pub mod sampling;
+pub mod sync;
 
 pub use crate::adapter::direct3d::fault_report_text;
 pub use crate::adapter::direct3d::instrumentation_text;
@@ -18,3 +19,4 @@ pub use history::{history_json, history_json_dynamic, history_text, history_text
 pub use model::{command_contains_draw, command_description, is_draw_command, visit_expanded};
 pub use reflection::reflection_text;
 pub use report::*;
+pub use sync::sync_report;

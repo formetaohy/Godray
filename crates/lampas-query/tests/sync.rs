@@ -1,0 +1,397 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lampas_core::{GraphicsApi, ObjectId};
+use lampas_direct3d::d3d11;
+use lampas_direct3d::file as d3d12_file;
+use lampas_format::Verification;
+use lampas_frame::access::{bits, stage};
+use lampas_frame::capture::FrameOp;
+use lampas_frame::{Capture as VkCapture, Frame as VkFrame};
+use lampas_metal::file as metal_file;
+use lampas_model::direct3d as md12;
+use lampas_model::direct3d11 as md11;
+use lampas_model::metal as mdmetal;
+use lampas_model::vulkan::{
+    Buffer, BufferBarrier, Command, MemoryBarrier, MemoryBinding, Object, QueueInfo, Recording,
+    SemaphoreSignal, Submission, SubmissionKind,
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lampas-query-sync-{name}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::from_raw(raw)
+}
+
+fn buffer_object() -> Object {
+    Object::Buffer(Buffer {
+        size: 128,
+        usage: 0,
+        usage_flags2: false,
+        flags: 0,
+        sharing_mode: 0,
+        queue_families: Vec::new(),
+        external_handle_types: 0,
+        device_address_alignment: None,
+        memory: MemoryBinding::default(),
+        memory_group: None,
+        video_profiles: Vec::new(),
+    })
+}
+
+fn vulkan_capture() -> VkCapture {
+    let mut capture = VkCapture::blank(GraphicsApi::Vulkan);
+    capture.queues.insert(
+        0,
+        QueueInfo {
+            id: 0,
+            device: 0,
+            family: 0,
+            index: 0,
+        },
+    );
+    capture
+        .objects
+        .insert(id(21), Some(0), "constants".to_owned(), buffer_object());
+    let commands = vec![Command::Barrier {
+        dependency_flags: 0,
+        memory_barriers: vec![MemoryBarrier {
+            source_stage: stage::TRANSFER,
+            source_access: bits::TRANSFER_WRITE,
+            destination_stage: stage::VERTEX_SHADER,
+            destination_access: bits::UNIFORM_READ,
+        }],
+        buffer_barriers: vec![BufferBarrier {
+            buffer: Some(id(21)),
+            offset: 16,
+            size: 32,
+            source_stage: stage::TRANSFER,
+            source_access: bits::TRANSFER_WRITE,
+            destination_stage: stage::VERTEX_SHADER,
+            destination_access: bits::UNIFORM_READ,
+            source_queue_family: u32::MAX,
+            destination_queue_family: u32::MAX,
+        }],
+        image_barriers: Vec::new(),
+        tensor_barriers: Vec::new(),
+        sync2: true,
+    }];
+    capture.seed_commands(1, id(101), commands);
+    capture.frame_ops.push(FrameOp::Submit(Submission {
+        sequence: 1,
+        queue: 0,
+        frame_index: 0,
+        descriptor_sequence: 0,
+        kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
+        command_buffers: vec![Recording {
+            buffer: id(101),
+            recording: 1,
+        }],
+        waits: Vec::<SemaphoreSignal>::new(),
+        signals: Vec::<SemaphoreSignal>::new(),
+        fence: ObjectId::NONE,
+    }));
+    capture
+}
+
+#[test]
+fn vulkan_sync_lists_memory_and_buffer_barriers() {
+    let capture = vulkan_capture();
+    let frame = VkFrame::build(&capture, 0).unwrap();
+    let report = lampas_query::adapter::vulkan::sync_report(&capture, &frame);
+    assert_eq!(report.frame, 0);
+    assert_eq!(report.operations.len(), 2);
+    let global = &report.operations[0];
+    assert_eq!(global.kind, "global-barrier");
+    assert!(global.resource.is_none());
+    assert_eq!(global.range.as_deref(), Some("*"));
+    assert_eq!(global.source_stage.as_deref(), Some("TRANSFER"));
+    assert_eq!(global.source_access.as_deref(), Some("TRANSFER_WRITE"));
+    assert_eq!(global.destination_stage.as_deref(), Some("VERTEX_SHADER"));
+    assert_eq!(global.destination_access.as_deref(), Some("UNIFORM_READ"));
+    let buffer = &report.operations[1];
+    assert_eq!(buffer.kind, "barrier");
+    assert_eq!(buffer.resource, Some(id(21)));
+    assert_eq!(buffer.resource_kind.as_deref(), Some("buffer"));
+    assert_eq!(buffer.resource_name.as_deref(), Some("constants"));
+    assert_eq!(buffer.range.as_deref(), Some("16+32"));
+    assert_eq!(buffer.source_stage.as_deref(), Some("TRANSFER"));
+    assert_eq!(buffer.destination_stage.as_deref(), Some("VERTEX_SHADER"));
+
+    let filtered = report.clone().filtered(Some(21), None);
+    assert_eq!(filtered.operations.len(), 1);
+    assert_eq!(filtered.operations[0].resource, Some(id(21)));
+    let by_event = report.clone().filtered(None, Some(0));
+    assert!(by_event.operations.is_empty());
+    let text = report.text();
+    assert!(text.contains("sync frame=0 operations=2"), "{text}");
+    assert!(
+        text.contains("kind=barrier resource=21 resource_kind=buffer name=constants range=16+32"),
+        "{text}"
+    );
+}
+
+fn direct3d12_records(commands: Vec<md12::Command>) -> Vec<md12::Record> {
+    vec![
+        md12::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md12::Record::CaptureInfo(md12::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md12::Record::Device(md12::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md12::Record::Resource {
+            id: id(1),
+            created: 1,
+            resource: md12::ResourceDesc {
+                name: "target".to_owned(),
+                heap: md12::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md12::ResourceKind::Buffer { size: 64 },
+                placement: md12::ResourcePlacement::Committed,
+            },
+        },
+        md12::Record::Queue {
+            id: id(20),
+            queue: md12::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md12::Record::FrameBegin(1),
+        md12::Record::Submission {
+            frame: 1,
+            submission: md12::Submission::Execute {
+                queue: id(20),
+                commands,
+            },
+        },
+        md12::Record::FrameEnd(1),
+    ]
+}
+
+#[test]
+fn direct3d12_sync_lists_classic_and_enhanced_barriers() {
+    let scratch = Scratch::new("d3d12");
+    let path = scratch.0.join("capture.lcap");
+    let records = direct3d12_records(vec![
+        md12::Command::Barrier(md12::ResourceBarrier::Transition {
+            resource: id(1),
+            subresource: u32::MAX,
+            before: 0x40 | 0x80,
+            after: 0x4,
+            flags: 0,
+        }),
+        md12::Command::Barrier(md12::ResourceBarrier::Uav {
+            resource: Some(id(1)),
+        }),
+        md12::Command::EnhancedBarriers {
+            barriers: vec![
+                md12::EnhancedBarrier::Texture {
+                    resource: id(1),
+                    range: md12::BarrierSubresourceRange {
+                        index_or_first_mip: 0,
+                        num_mip_levels: 1,
+                        first_array_slice: 0,
+                        num_array_slices: 1,
+                        first_plane: 0,
+                        num_planes: 1,
+                    },
+                    sync_before: 0x200,
+                    sync_after: 0x40,
+                    access_before: 0x800,
+                    access_after: 0x4,
+                    layout_before: 7,
+                    layout_after: 2,
+                    flags: 1,
+                },
+                md12::EnhancedBarrier::Buffer {
+                    resource: id(1),
+                    offset: 16,
+                    size: 32,
+                    sync_before: 0x80,
+                    sync_after: 0x10,
+                    access_before: 0x10,
+                    access_after: 0x80,
+                },
+                md12::EnhancedBarrier::Global {
+                    sync_before: 0x1,
+                    sync_after: 0x1,
+                    access_before: 0,
+                    access_after: 0,
+                },
+            ],
+        },
+        md12::Command::Barrier(md12::ResourceBarrier::Aliasing {
+            before: Some(id(1)),
+            after: None,
+        }),
+    ]);
+    d3d12_file::write(&path, &records).unwrap();
+    let capture = d3d12_file::Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_query::adapter::direct3d::sync_report(&capture, 1);
+    assert_eq!(report.frame, 1);
+    assert_eq!(report.operations.len(), 6);
+    let transition = &report.operations[0];
+    assert_eq!(transition.event, 1);
+    assert_eq!(transition.kind, "transition");
+    assert_eq!(transition.resource, Some(id(1)));
+    assert_eq!(transition.resource_kind.as_deref(), Some("buffer"));
+    assert_eq!(transition.resource_name.as_deref(), Some("target"));
+    assert_eq!(transition.range.as_deref(), Some("all"));
+    assert_eq!(transition.before.as_deref(), Some("ALL_SHADER_RESOURCE"));
+    assert_eq!(transition.after.as_deref(), Some("RENDER_TARGET"));
+    assert_eq!(report.operations[1].kind, "uav-barrier");
+    assert_eq!(report.operations[2].kind, "enhanced-texture");
+    assert_eq!(report.operations[2].before.as_deref(), Some("COPY_SOURCE"));
+    assert_eq!(report.operations[2].after.as_deref(), Some("RENDER_TARGET"));
+    assert_eq!(report.operations[2].source_stage.as_deref(), Some("COPY"));
+    assert_eq!(
+        report.operations[2].destination_stage.as_deref(),
+        Some("RENDER_TARGET")
+    );
+    assert_eq!(
+        report.operations[2].source_access.as_deref(),
+        Some("COPY_SOURCE")
+    );
+    assert_eq!(report.operations[2].flags.as_deref(), Some("DISCARD"));
+    assert_eq!(report.operations[3].kind, "enhanced-buffer");
+    assert_eq!(report.operations[3].range.as_deref(), Some("offset=16+32"));
+    assert_eq!(report.operations[4].kind, "global-barrier");
+    assert!(report.operations[4].resource.is_none());
+    assert_eq!(report.operations[5].kind, "aliasing-barrier");
+    assert_eq!(
+        report.operations[5].detail.as_deref(),
+        Some("before=1 after=global")
+    );
+
+    let filtered = report.text();
+    assert!(
+        filtered.contains(
+            "op event=1 kind=transition resource=1 resource_kind=buffer name=target range=all"
+        ),
+        "{filtered}"
+    );
+    assert!(
+        filtered.contains("source_stage=COPY source_access=COPY_SOURCE"),
+        "{filtered}"
+    );
+}
+
+#[test]
+fn direct3d11_sync_lists_tiled_resource_barriers() {
+    let scratch = Scratch::new("d3d11");
+    let path = scratch.0.join("capture.lcap");
+    let resource = |size: u64| md11::ResourceDesc {
+        kind: md11::ResourceKind::Buffer(md11::BufferDesc {
+            byte_width: size as u32,
+            usage: 0,
+            bind_flags: 0,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            structure_byte_stride: 0,
+        }),
+        initial: None,
+    };
+    let records = vec![
+        md11::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md11::Record::Device(md11::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+            feature_level: 0xb000,
+        }),
+        md11::Record::Resource {
+            id: id(1),
+            resource: resource(64),
+        },
+        md11::Record::FrameBegin(1),
+        md11::Record::Commands {
+            frame: 1,
+            commands: vec![md11::Command::TiledResourceBarrier {
+                before: Some(id(1)),
+                after: None,
+            }],
+        },
+        md11::Record::FrameEnd(1),
+    ];
+    d3d11::write(&path, &records).unwrap();
+    let capture = d3d11::Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_query::adapter::direct3d11::sync_report(&capture, 1);
+    assert_eq!(report.operations.len(), 1);
+    let row = &report.operations[0];
+    assert_eq!(row.event, 1);
+    assert_eq!(row.kind, "tiled-resource-barrier");
+    assert_eq!(row.resource, Some(id(1)));
+    assert_eq!(row.resource_kind.as_deref(), Some("buffer"));
+    assert_eq!(row.detail.as_deref(), Some("before=1 after=none"));
+}
+
+#[test]
+fn metal_sync_lists_barrier_stages_and_visibility() {
+    let scratch = Scratch::new("metal");
+    let path = scratch.0.join("capture.lcap");
+    let records = vec![
+        mdmetal::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        mdmetal::Record::Device(mdmetal::DeviceInfo {
+            name: "Apple GPU".to_owned(),
+            registry_id: 1,
+        }),
+        mdmetal::Record::FrameBegin(1),
+        mdmetal::Record::Commands {
+            frame: 1,
+            commands: vec![mdmetal::Command::Barrier(mdmetal::Barrier {
+                kind: mdmetal::BARRIER_CONSUMER,
+                after_stages: 1,
+                before_stages: 1 << 27,
+                visibility: 3,
+            })],
+        },
+        mdmetal::Record::FrameEnd(1),
+    ];
+    metal_file::write(&path, &records).unwrap();
+    let capture = metal_file::Capture::load(&path, Verification::Complete).unwrap();
+    let report = lampas_query::adapter::metal::sync_report(&capture, 1);
+    assert_eq!(report.operations.len(), 1);
+    let row = &report.operations[0];
+    assert_eq!(row.event, 1);
+    assert_eq!(row.kind, "metal-consumer-barrier");
+    assert!(row.resource.is_none());
+    assert_eq!(row.source_stage.as_deref(), Some("0x8000000"));
+    assert_eq!(row.destination_stage.as_deref(), Some("0x1"));
+    assert_eq!(row.flags.as_deref(), Some("visibility=0x3"));
+}
