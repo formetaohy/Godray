@@ -5,6 +5,7 @@ use lampas_core::{CallStack, CaptureEnvironment, GraphicsApi, ObjectId};
 use lampas_format::{
     CaptureReader, CaptureStats, ChunkSpool, Section, SectionKind, SpoolTarget, Verification,
 };
+use lampas_model::ContentCaptureStats;
 use lampas_model::ContentStage;
 use lampas_model::annotation::Annotations;
 use lampas_model::metal as md;
@@ -92,6 +93,8 @@ pub struct Capture {
     pub residency_set_attached: BTreeSet<ObjectId>,
     pub frames: BTreeMap<u32, Frame>,
     pub contents: BTreeMap<(u32, ObjectId, ContentStage), Vec<u8>>,
+    pub content_reuses_start: BTreeSet<(u32, ObjectId)>,
+    pub content_stats: BTreeMap<u32, ContentCaptureStats>,
     pub shader_overrides: BTreeSet<ObjectId>,
     pub event_edits: BTreeMap<(u32, u32, ObjectId), Vec<u8>>,
     pub stacks: BTreeMap<u32, CallStack>,
@@ -141,6 +144,8 @@ impl Capture {
             residency_set_attached: BTreeSet::new(),
             frames: BTreeMap::new(),
             contents: BTreeMap::new(),
+            content_reuses_start: BTreeSet::new(),
+            content_stats: BTreeMap::new(),
             shader_overrides: BTreeSet::new(),
             event_edits: BTreeMap::new(),
             stacks: BTreeMap::new(),
@@ -158,7 +163,15 @@ impl Capture {
             chunks: 0,
             path: path.to_owned(),
         };
+        struct PendingBlock {
+            frame: u32,
+            stage: ContentStage,
+            resource: ObjectId,
+            data_len: u64,
+            keys: Vec<[u8; 16]>,
+        }
         let mut environment = None;
+        let mut pending_blocks: Vec<PendingBlock> = Vec::new();
         while let Some(chunk) = reader.next_metadata_chunk()? {
             capture.chunks += 1;
             if chunk.id == lampas_format::ids::ANNOTATION {
@@ -412,6 +425,47 @@ impl Capture {
                         });
                     }
                 }
+                md::Record::ContentBlocks {
+                    frame,
+                    stage,
+                    resource,
+                    data_len,
+                    keys,
+                } => {
+                    pending_blocks.push(PendingBlock {
+                        frame,
+                        stage,
+                        resource,
+                        data_len,
+                        keys,
+                    });
+                }
+                md::Record::ContentReuse(reuse) => {
+                    if reuse.stage != ContentStage::End || reuse.source != ContentStage::Start {
+                        return Err(Error::Metal(format!(
+                            "metal content reuse for resource {} names unsupported stages {} <- {}",
+                            reuse.resource.raw(),
+                            reuse.stage,
+                            reuse.source
+                        )));
+                    }
+                    if !capture
+                        .content_reuses_start
+                        .insert((reuse.frame, reuse.resource))
+                    {
+                        return Err(Error::DuplicateFramePart {
+                            frame: reuse.frame,
+                            part: "content reuse",
+                        });
+                    }
+                }
+                md::Record::ContentStats { frame, stats } => {
+                    capture
+                        .content_stats
+                        .entry(frame)
+                        .and_modify(|entry| entry.merge(&stats))
+                        .or_insert(stats);
+                }
                 md::Record::Blocker(reason) => capture.blockers.push(reason),
                 md::Record::Warning(reason) => capture.warnings.push(reason),
                 md::Record::CallStack { id, stack } => {
@@ -490,6 +544,26 @@ impl Capture {
                         capture.residency_set_attached.remove(&set);
                     }
                 }
+            }
+        }
+        for PendingBlock {
+            frame,
+            stage,
+            resource,
+            data_len,
+            keys,
+        } in pending_blocks
+        {
+            let data = lampas_format::content::resolve_dedup_content(&mut reader, data_len, &keys)?;
+            if capture
+                .contents
+                .insert((frame, resource, stage), data)
+                .is_some()
+            {
+                return Err(Error::DuplicateFramePart {
+                    frame,
+                    part: "content",
+                });
             }
         }
         for (object, name) in capture.annotations.renames() {
@@ -1372,6 +1446,34 @@ impl Capture {
                     kind: "residency set",
                     id: set.raw(),
                 });
+            }
+        }
+        for &(frame, resource) in &self.content_reuses_start {
+            if !self.frames.contains_key(&frame) {
+                return Err(Error::MissingFrame { frame });
+            }
+            let entry = self.require_resource(resource)?;
+            if matches!(
+                entry.resource.kind,
+                md::ResourceKind::IndirectCommandBuffer(_)
+                    | md::ResourceKind::AccelerationStructure(_)
+                    | md::ResourceKind::VisibleFunctionTable(_)
+                    | md::ResourceKind::IntersectionFunctionTable(_)
+                    | md::ResourceKind::Heap(_)
+            ) {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} reuses content for resource {} that carries no content",
+                    resource.raw()
+                )));
+            }
+            if !self
+                .contents
+                .contains_key(&(frame, resource, ContentStage::Start))
+            {
+                return Err(Error::Metal(format!(
+                    "metal frame {frame} reuses missing start content for resource {}",
+                    resource.raw()
+                )));
             }
         }
         for ((frame, resource, _), data) in &self.contents {
@@ -3759,9 +3861,16 @@ impl Capture {
     }
 
     pub fn content(&self, frame: u32, resource: ObjectId, stage: ContentStage) -> Option<&[u8]> {
-        self.contents
-            .get(&(frame, resource, stage))
-            .map(Vec::as_slice)
+        if let Some(data) = self.contents.get(&(frame, resource, stage)) {
+            return Some(data.as_slice());
+        }
+        if stage == ContentStage::End && self.content_reuses_start.contains(&(frame, resource)) {
+            return self
+                .contents
+                .get(&(frame, resource, ContentStage::Start))
+                .map(Vec::as_slice);
+        }
+        None
     }
 
     pub fn override_start_content(
@@ -3906,6 +4015,22 @@ impl Capture {
         self.frames.get(&frame).and_then(|entry| entry.present)
     }
 
+    pub fn content_end_resources(&self, frame: u32) -> BTreeSet<ObjectId> {
+        let mut ids: BTreeSet<ObjectId> = self
+            .contents
+            .keys()
+            .filter_map(|&(candidate, resource, stage)| {
+                (candidate == frame && stage == ContentStage::End).then_some(resource)
+            })
+            .collect();
+        ids.extend(
+            self.content_reuses_start
+                .iter()
+                .filter_map(|&(candidate, resource)| (candidate == frame).then_some(resource)),
+        );
+        ids
+    }
+
     pub fn check_replayable(&self, frame: u32) -> Result<&Frame, Error> {
         if let Some(blocker) = self.blockers.first() {
             return Err(Error::Blocker(blocker.clone()));
@@ -3927,9 +4052,34 @@ pub fn write(path: &Path, records: &[md::Record]) -> Result<lampas_format::Writt
     let mut recordings = ChunkSpool::new(&target);
     let mut frames = ChunkSpool::new(&target);
     for record in records {
+        if let md::Record::Content {
+            frame,
+            stage,
+            resource,
+            data,
+        } = record
+        {
+            let keys =
+                lampas_format::content::push_dedup_content(&mut contents, record.category(), data)?;
+            let blocks = md::Record::ContentBlocks {
+                frame: *frame,
+                stage: *stage,
+                resource: *resource,
+                data_len: data.len() as u64,
+                keys,
+            };
+            let payload = blocks.encode()?;
+            contents.push(blocks.chunk_id(), blocks.category(), &payload)?;
+            continue;
+        }
+        if let md::Record::ContentBlocks { .. } = record {
+            return Err(Error::Metal(
+                "metal content blocks are generated from content records".to_owned(),
+            ));
+        }
         let payload = record.encode()?;
         let spool = match record {
-            md::Record::Content { .. } => &mut contents,
+            md::Record::ContentReuse(_) => &mut contents,
             md::Record::Commands { .. }
             | md::Record::IndirectCommands { .. }
             | md::Record::Present { .. } => &mut recordings,
@@ -4047,6 +4197,17 @@ pub fn summary(capture: &Capture) -> String {
         .map(|data| data.len() as u64)
         .sum();
     let _ = writeln!(out, "contentBytes {content_bytes}\n");
+    let stats = content_capture_stats(capture);
+    let _ = writeln!(
+        out,
+        "contentCapture captured={} capturedBytes={} skipped={} skippedBytes={} reused={} reusedBytes={}\n",
+        stats.captured,
+        stats.captured_bytes,
+        stats.skipped,
+        stats.skipped_bytes,
+        stats.reused,
+        stats.reused_bytes
+    );
     for warning in &capture.warnings {
         let _ = writeln!(out, "warning {warning}\n");
     }
@@ -4054,6 +4215,41 @@ pub fn summary(capture: &Capture) -> String {
         let _ = writeln!(out, "blocker {blocker}\n");
     }
     out
+}
+
+pub fn content_capture_stats(capture: &Capture) -> ContentCaptureStats {
+    if !capture.content_stats.is_empty() {
+        let mut stats = ContentCaptureStats::default();
+        for entry in capture.content_stats.values() {
+            stats.merge(entry);
+        }
+        return stats;
+    }
+    let mut resources: BTreeSet<(u32, ObjectId)> = capture
+        .contents
+        .keys()
+        .map(|&(frame, resource, _)| (frame, resource))
+        .collect();
+    resources.extend(capture.content_reuses_start.iter().copied());
+    let mut stats = ContentCaptureStats {
+        captured: u32::try_from(resources.len()).unwrap_or(u32::MAX),
+        captured_bytes: capture
+            .contents
+            .values()
+            .map(|data| data.len() as u64)
+            .sum(),
+        ..ContentCaptureStats::default()
+    };
+    for &(frame, resource) in &capture.content_reuses_start {
+        if let Some(start) = capture
+            .contents
+            .get(&(frame, resource, ContentStage::Start))
+        {
+            stats.reused = stats.reused.saturating_add(1);
+            stats.reused_bytes = stats.reused_bytes.saturating_add(start.len() as u64);
+        }
+    }
+    stats
 }
 
 pub fn validate_text(capture: &Capture) -> String {

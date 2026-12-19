@@ -10220,15 +10220,7 @@ pub fn replay(
         run_commands(&mut state, capture, frame, frame_ref)?;
         let mut ids: BTreeSet<ObjectId> = requested.clone();
         if options.compare {
-            ids.extend(
-                capture
-                    .contents
-                    .keys()
-                    .filter(|(candidate, _, stage)| {
-                        *candidate == frame && *stage == ContentStage::End
-                    })
-                    .map(|(_, resource, _)| *resource),
-            );
+            ids.extend(crate::file::content_end_resources(capture, frame));
         }
         let ids: Vec<ObjectId> = ids.into_iter().collect();
         let actual = read_contents(&mut state, &ids)?;

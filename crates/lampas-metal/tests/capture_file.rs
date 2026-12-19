@@ -397,6 +397,73 @@ fn metal_capture_file_round_trips_and_validates() {
 }
 
 #[test]
+fn metal_capture_file_reuses_start_content_and_reports_stats() {
+    let dir = TempDir::new("reuse");
+    let mut records = records();
+    records.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::End,
+                resource,
+                ..
+            } if *resource == id(1)
+        )
+    });
+    let stats = lampas_model::ContentCaptureStats {
+        captured: 2,
+        captured_bytes: 44,
+        skipped: 1,
+        skipped_bytes: 20,
+        reused: 1,
+        reused_bytes: 8,
+    };
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: id(1),
+        source: ContentStage::Start,
+    }));
+    records.push(md::Record::ContentStats { frame: 1, stats });
+    let path = dir.path().join("reuse.lcap");
+    file::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(
+        capture.content(1, id(1), ContentStage::End).unwrap(),
+        &[0u8; 8]
+    );
+    assert!(capture.content_end_resources(1).contains(&id(1)));
+    assert_eq!(capture.content_stats.get(&1), Some(&stats));
+    let text = file::summary(&capture);
+    assert!(
+        text.contains(
+            "contentCapture captured=2 capturedBytes=44 skipped=1 skippedBytes=20 reused=1 reusedBytes=8"
+        ),
+        "{text}"
+    );
+    let mut invalid = records;
+    invalid.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 1,
+                stage: ContentStage::Start,
+                resource,
+                ..
+            } if *resource == id(1)
+        )
+    });
+    let invalid_path = dir.path().join("invalid-reuse.lcap");
+    file::write(&invalid_path, &invalid).unwrap();
+    let error = Capture::load(&invalid_path, Verification::Complete).unwrap_err();
+    assert!(
+        error.to_string().contains("reuses missing start content"),
+        "{error}"
+    );
+}
+
+#[test]
 fn metal_capture_validates_metal4_attachment_views_barriers_and_store_actions() {
     let dir = TempDir::new("metal4-views");
     let write_and_load = |name: &str, records: Vec<md::Record>| {

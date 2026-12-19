@@ -9,7 +9,7 @@ use lampas_query::Access;
 
 use crate::backend::Plan;
 use crate::oracle::Error;
-use crate::records::{Spools, transform_section};
+use crate::records::{Spools, transform_contents_section, transform_section};
 use crate::scan::{Selection, Unit};
 use crate::transform::Rewrite;
 
@@ -249,6 +249,7 @@ impl Plan for Direct3D11Plan {
                 }
                 let keep = match &record {
                     md::Record::TileOperation { frame, .. } => *frame < self.frame,
+                    md::Record::ContentStats { frame, .. } => *frame == self.frame,
                     md::Record::Commands { .. }
                     | md::Record::Present { .. }
                     | md::Record::Content { .. }
@@ -263,26 +264,32 @@ impl Plan for Direct3D11Plan {
                 Ok(Some((record.chunk_id(), record.category(), payload)))
             },
         )?;
-        transform_section(
-            &mut source,
-            SectionKind::Contents,
-            &mut spools.contents,
-            |id, payload| {
-                let record = md::Record::decode(id, &payload)?;
-                if let md::Record::Content {
+        transform_contents_section(&mut source, &mut spools.contents, |id, payload| {
+            let record = md::Record::decode(id, &payload)?;
+            let keep = match &record {
+                md::Record::Content {
                     frame, resource, ..
-                } = &record
-                {
-                    let keep = *frame == self.frame
-                        && live.as_ref().is_none_or(|live| live.contains(resource));
-                    if !keep {
-                        return Ok(None);
-                    }
                 }
-                let payload = record.encode()?;
-                Ok(Some((record.chunk_id(), record.category(), payload)))
-            },
-        )?;
+                | md::Record::ContentBlocks {
+                    frame, resource, ..
+                } => {
+                    *frame == self.frame && live.as_ref().is_none_or(|live| live.contains(resource))
+                }
+                md::Record::ContentReuse(reuse) => {
+                    reuse.frame == self.frame
+                        && live
+                            .as_ref()
+                            .is_none_or(|live| live.contains(&reuse.resource))
+                }
+                md::Record::ContentStats { frame, .. } => *frame == self.frame,
+                _ => true,
+            };
+            if !keep {
+                return Ok(None);
+            }
+            let payload = record.encode()?;
+            Ok(Some((record.chunk_id(), record.category(), payload)))
+        })?;
         transform_section(
             &mut source,
             SectionKind::Recordings,

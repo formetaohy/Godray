@@ -3283,6 +3283,10 @@ fn mtl4_commit(
             let current_tables = capturer.function_table_states.clone();
             let mut changed_tables = Vec::new();
             let mut changed = Vec::new();
+            let mut writes = BTreeSet::new();
+            for command in &commands {
+                metadata::collect_command_write_ids(capturer, command, &mut writes);
+            }
             let active = capturer.frame_capture.get_or_insert_with(|| FrameCapture {
                 frame,
                 ..FrameCapture::default()
@@ -3304,6 +3308,7 @@ fn mtl4_commit(
             active.commands.extend(commands);
             active.command_stacks.extend(command_stacks);
             active.start_contents.extend(contents);
+            active.writes.extend(writes);
             for entry in new_resources {
                 active.resource_ids.insert(entry.0);
                 active.resources.push(entry);
@@ -3434,6 +3439,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
             ..FrameCapture::default()
         });
         active.present_texture = Some(texture_id);
+        active.writes.insert(texture_id);
         needs_finish = true;
     });
     if !needs_finish {
@@ -3444,7 +3450,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
         if let Some(active) = capturer.frame_capture.as_ref()
             && active.present_texture.is_some()
         {
-            finish = Some((active.frame, capturer.device_ptr, active.resources.clone()));
+            finish = Some((active.frame, capturer.device_ptr, active.end_resources()));
         }
     });
     let Some((frame, device, resources)) = finish else {
@@ -3470,6 +3476,13 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                     capturer.fail("Metal 4 capture frame has no presented texture");
                     return;
                 };
+                let stats = active.content_capture_stats();
+                let reused: Vec<ObjectId> = active
+                    .start_contents
+                    .keys()
+                    .copied()
+                    .filter(|resource| active.reuses_start(*resource))
+                    .collect();
                 capturer.record(md::Record::FrameBegin(frame));
                 let table_states: Vec<(ObjectId, md::FunctionTableState)> = capturer
                     .function_table_states
@@ -3518,6 +3531,14 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                         });
                     }
                 }
+                for resource in reused {
+                    capturer.record(md::Record::ContentReuse(lampas_model::ContentReuse {
+                        frame,
+                        stage: ContentStage::End,
+                        resource,
+                        source: ContentStage::Start,
+                    }));
+                }
                 for (resource, data) in &end_snapshot.contents {
                     if !data.is_empty() {
                         capturer.record(md::Record::Content {
@@ -3528,6 +3549,7 @@ unsafe extern "C-unwind" fn replacement_mtl4_signal_drawable(
                         });
                     }
                 }
+                capturer.record(md::Record::ContentStats { frame, stats });
                 capturer.record(md::Record::FrameEnd(frame));
                 capturer.frames_presented = frame;
                 if frame == capturer.last_frame {

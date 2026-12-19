@@ -277,6 +277,10 @@ pub enum Record {
         source_samples: u32,
         samples: ContentSamples,
     },
+    ContentStats {
+        frame: u32,
+        stats: crate::ContentCaptureStats,
+    },
     CommandBuffer {
         id: ObjectId,
         recording: u32,
@@ -383,6 +387,7 @@ impl Record {
             Self::Content(_) => ids::CONTENT,
             Self::ContentHeader { .. } => ids::CONTENT_HEADER,
             Self::ContentSummary { .. } => ids::CONTENT_SUMMARY,
+            Self::ContentStats { .. } => ids::CONTENT_STATS,
             Self::CommandBuffer { .. } => ids::COMMAND_BUFFER,
             Self::CommandIndex { .. } => ids::COMMAND_INDEX,
             Self::Submit(_) => ids::SUBMIT,
@@ -518,6 +523,10 @@ impl Record {
                 writer.u64(*bytes);
                 writer.u32(*source_samples);
                 samples.encode(&mut writer);
+            }
+            Self::ContentStats { frame, stats } => {
+                writer.u32(*frame);
+                stats.encode(&mut writer);
             }
             Self::CommandBuffer {
                 id,
@@ -735,6 +744,11 @@ impl Record {
                 bytes,
                 source_samples,
                 samples: ContentSamples::decode(&mut reader, source_samples)?,
+            }
+        } else if id == ids::CONTENT_STATS {
+            Self::ContentStats {
+                frame: reader.u32()?,
+                stats: crate::ContentCaptureStats::decode(&mut reader)?,
             }
         } else if id == ids::COMMAND_BUFFER {
             Self::CommandBuffer {

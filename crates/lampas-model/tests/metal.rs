@@ -1,4 +1,4 @@
-﻿use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
+use lampas_core::{Architecture, CaptureEnvironment, ObjectId, OperatingSystem};
 use lampas_format::ids;
 use lampas_model::ContentStage;
 use lampas_model::metal as md;
@@ -1822,6 +1822,43 @@ fn metal_function_descriptors_and_static_linking_round_trip() {
         },
     ];
     for record in records {
+        let payload = record.encode().unwrap();
+        assert_eq!(
+            md::Record::decode(record.chunk_id(), &payload).unwrap(),
+            record
+        );
+        assert!(ids::KNOWN.contains(&record.chunk_id()));
+    }
+}
+
+#[test]
+fn metal_content_records_round_trip() {
+    for record in [
+        md::Record::ContentBlocks {
+            frame: 1,
+            stage: ContentStage::Start,
+            resource: id(5),
+            data_len: 65 << 10,
+            keys: vec![[3; 16], [4; 16]],
+        },
+        md::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: id(5),
+            source: ContentStage::Start,
+        }),
+        md::Record::ContentStats {
+            frame: 1,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 2,
+                captured_bytes: 80,
+                skipped: 1,
+                skipped_bytes: 8,
+                reused: 1,
+                reused_bytes: 40,
+            },
+        },
+    ] {
         let payload = record.encode().unwrap();
         assert_eq!(
             md::Record::decode(record.chunk_id(), &payload).unwrap(),

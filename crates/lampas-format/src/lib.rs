@@ -1,5 +1,6 @@
 mod append;
 pub mod chunk;
+pub mod content;
 pub mod cursor;
 mod digest;
 pub mod error;

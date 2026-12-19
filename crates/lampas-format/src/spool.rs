@@ -384,6 +384,20 @@ impl ChunkSpool {
         self.append_encoded(encoded)
     }
 
+    pub fn push_dedup_block_unique(
+        &mut self,
+        category: Category,
+        block: DedupBlock<'_>,
+    ) -> Result<bool, Error> {
+        self.ensure_healthy()?;
+        if self.dedup_seen.contains(&block.key()) {
+            return Ok(false);
+        }
+        let encoded = Self::encode_dedup_block(category, block)?;
+        self.append_encoded(encoded)?;
+        Ok(true)
+    }
+
     pub fn encode_dedup_block(category: Category, block: DedupBlock<'_>) -> Result<Encoded, Error> {
         let DedupBlock { data, key } = block;
         let raw = DEDUP_KEY_BYTES.saturating_add(data.len());

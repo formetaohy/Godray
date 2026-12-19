@@ -365,6 +365,19 @@ pub fn summary(capture: &Capture, path: &Path, frame: &Frame) -> String {
             bytes(capture.content_bytes())
         ),
     );
+    let content_stats = capture.content_capture_stats();
+    fact(
+        "contentCapture",
+        format!(
+            "captured={} capturedBytes={} skipped={} skippedBytes={} reused={} reusedBytes={}",
+            content_stats.captured,
+            content_stats.captured_bytes,
+            content_stats.skipped,
+            content_stats.skipped_bytes,
+            content_stats.reused,
+            content_stats.reused_bytes
+        ),
+    );
     let lossy = capture.lossy_content(frame.frame);
     if !lossy.is_empty() {
         fact("fidelity", lossy_summary(&lossy));

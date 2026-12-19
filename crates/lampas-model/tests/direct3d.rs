@@ -530,6 +530,34 @@ fn all_commands() -> Vec<md::Command> {
 }
 
 #[test]
+fn direct3d_content_records_round_trip() {
+    round_trip(md::Record::ContentBlocks {
+        frame: 3,
+        stage: ContentStage::Start,
+        resource: id(4),
+        data_len: (64 << 10) + 1,
+        keys: vec![[1; 16], [2; 16]],
+    });
+    round_trip(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 3,
+        stage: ContentStage::End,
+        resource: id(4),
+        source: ContentStage::Start,
+    }));
+    round_trip(md::Record::ContentStats {
+        frame: 3,
+        stats: lampas_model::ContentCaptureStats {
+            captured: 4,
+            captured_bytes: 1024,
+            skipped: 2,
+            skipped_bytes: 512,
+            reused: 3,
+            reused_bytes: 768,
+        },
+    });
+}
+
+#[test]
 fn direct3d_records_round_trip() {
     round_trip(md::Record::CaptureInfo(md::CaptureInfo {
         tool_version: "0.1.0".to_owned(),

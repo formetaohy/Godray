@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use lampas_core::GraphicsApi;
 use lampas_format::{
-    Category, ChunkId, ChunkSpool, OwnedSection, RawFile, SectionKind, SpoolTarget,
+    Category, ChunkId, ChunkSpool, OwnedSection, RawFile, SectionKind, SpoolTarget, ids,
     write_owned_limited,
 };
 
@@ -112,6 +112,73 @@ where
             spool.push(id, category, &payload)?;
         }
         index += consumed;
+    }
+    Ok(())
+}
+
+fn content_block_keys(id: ChunkId, payload: &[u8]) -> Result<Vec<[u8; 16]>, Error> {
+    if !matches!(
+        id,
+        ids::D3D_CONTENT_BLOCKS | ids::D3D11_CONTENT_BLOCKS | ids::METAL_CONTENT_BLOCKS
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut reader = lampas_core::binary::Reader::new(payload);
+    reader.u32()?;
+    reader.u8()?;
+    reader.u32()?;
+    let data_len = reader.u64()?;
+    Ok(lampas_format::content::decode_keys(&mut reader, data_len)?)
+}
+
+pub(super) fn transform_contents_section<F>(
+    source: &mut RawFile,
+    spool: &mut ChunkSpool,
+    mut transform: F,
+) -> Result<(), Error>
+where
+    F: FnMut(ChunkId, Vec<u8>) -> Result<Option<(ChunkId, Category, Vec<u8>)>, Error>,
+{
+    let Some(section) = source.directory.find(SectionKind::Contents) else {
+        return Ok(());
+    };
+    let chunks = source.scan(section)?;
+    let mut index = 0usize;
+    let mut dedup_blocks: Vec<(usize, Vec<u8>, [u8; 16])> = Vec::new();
+    let mut needed_keys: HashSet<[u8; 16]> = HashSet::new();
+    while index < chunks.len() {
+        let chunk = &chunks[index];
+        if chunk.id == ids::DEDUP_INDEX {
+            index += 1;
+            continue;
+        }
+        if chunk.id == ids::DEDUP_BLOCK {
+            let payload = source.chunk_payload(chunk)?;
+            let key: [u8; 16] = payload
+                .get(..lampas_format::content::DEDUP_KEY_BYTES)
+                .ok_or(Error::Model(lampas_model::Error::Binary(
+                    lampas_core::binary::Error::LengthOverflow(payload.len()),
+                )))?
+                .try_into()
+                .expect("lampas dedup key length is fixed");
+            let bytes = source.read_range(chunk.offset, chunk.end() - chunk.offset)?;
+            dedup_blocks.push((index, bytes, key));
+            index += 1;
+            continue;
+        }
+        let (payload, consumed) = source.assembled_payload(&chunks, index)?;
+        if let Some((id, category, payload)) = transform(chunk.id, payload)? {
+            for key in content_block_keys(id, &payload)? {
+                needed_keys.insert(key);
+            }
+            spool.push(id, category, &payload)?;
+        }
+        index += consumed;
+    }
+    for (position, bytes, key) in dedup_blocks {
+        if needed_keys.contains(&key) {
+            spool.append_verbatim(&chunks[position], &bytes)?;
+        }
     }
     Ok(())
 }

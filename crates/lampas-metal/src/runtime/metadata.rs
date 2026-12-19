@@ -354,14 +354,206 @@ pub fn collect_command_resource_ids(
     let mut ids = BTreeSet::new();
     hook::collect_resource_ids(command, &mut ids);
     for id in ids {
-        if let Some(view) = capturer.texture_view_descs.get(&id) {
-            out.insert(match &view.source {
-                md::TextureViewSource::Texture { texture, .. } => *texture,
-                md::TextureViewSource::Buffer { buffer, .. } => *buffer,
-            });
-        } else {
-            out.insert(id);
+        out.insert(resolve_view_resource(capturer, id));
+    }
+}
+
+fn resolve_view_resource(capturer: &Capturer, id: ObjectId) -> ObjectId {
+    if let Some(view) = capturer.texture_view_descs.get(&id) {
+        match &view.source {
+            md::TextureViewSource::Texture { texture, .. } => *texture,
+            md::TextureViewSource::Buffer { buffer, .. } => *buffer,
         }
+    } else {
+        id
+    }
+}
+
+fn mark_write(capturer: &Capturer, out: &mut BTreeSet<ObjectId>, resource: ObjectId) {
+    if !resource.is_none() {
+        out.insert(resolve_view_resource(capturer, resource));
+    }
+}
+
+fn mark_table_write(capturer: &Capturer, out: &mut BTreeSet<ObjectId>, table: ObjectId) {
+    let Some(runtime) = capturer.argument_table_runtime.get(&table) else {
+        return;
+    };
+    for binding in runtime.buffers.values() {
+        match binding {
+            md::ArgumentBufferBinding::Cleared => {}
+            md::ArgumentBufferBinding::Resource { resource } => {
+                mark_write(capturer, out, *resource);
+            }
+            md::ArgumentBufferBinding::Address { buffer, .. } => {
+                mark_write(capturer, out, *buffer);
+            }
+        }
+    }
+    for texture in runtime.textures.values().flatten() {
+        mark_write(capturer, out, *texture);
+    }
+}
+
+pub fn collect_command_write_ids(
+    capturer: &Capturer,
+    command: &md::Command,
+    out: &mut BTreeSet<ObjectId>,
+) {
+    match command {
+        md::Command::BeginRenderPass(desc) => {
+            for attachment in desc.color_attachments.iter().flatten() {
+                mark_write(capturer, out, attachment.texture);
+                if let Some(resolve) = attachment.resolve_texture {
+                    mark_write(capturer, out, resolve);
+                }
+            }
+            if let Some(attachment) = &desc.depth_attachment {
+                mark_write(capturer, out, attachment.texture);
+                if let Some(resolve) = attachment.resolve_texture {
+                    mark_write(capturer, out, resolve);
+                }
+            }
+            if let Some(attachment) = &desc.stencil_attachment {
+                mark_write(capturer, out, attachment.texture);
+                if let Some(resolve) = attachment.resolve_texture {
+                    mark_write(capturer, out, resolve);
+                }
+            }
+            if let Some(buffer) = desc.visibility_result_buffer {
+                mark_write(capturer, out, buffer);
+            }
+        }
+        md::Command::SetVertexBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetFragmentBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetObjectBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetMeshBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetTileBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeBuffer {
+            resource: Some(resource),
+            ..
+        }
+        | md::Command::SetVertexTexture {
+            texture: Some(resource),
+            ..
+        }
+        | md::Command::SetFragmentTexture {
+            texture: Some(resource),
+            ..
+        }
+        | md::Command::SetObjectTexture {
+            texture: Some(resource),
+            ..
+        }
+        | md::Command::SetMeshTexture {
+            texture: Some(resource),
+            ..
+        }
+        | md::Command::SetTileTexture {
+            texture: Some(resource),
+            ..
+        }
+        | md::Command::SetComputeTexture {
+            texture: Some(resource),
+            ..
+        } => mark_write(capturer, out, *resource),
+        md::Command::SetRenderArgumentTable { table, .. } => {
+            mark_table_write(capturer, out, *table);
+        }
+        md::Command::SetComputeArgumentTable(Some(table))
+        | md::Command::SetMachineLearningArgumentTable(Some(table)) => {
+            mark_table_write(capturer, out, *table);
+        }
+        md::Command::SetArgumentTableState { state, .. } => {
+            for (_, binding) in &state.buffers {
+                match binding {
+                    md::ArgumentBufferBinding::Cleared => {}
+                    md::ArgumentBufferBinding::Resource { resource } => {
+                        mark_write(capturer, out, *resource);
+                    }
+                    md::ArgumentBufferBinding::Address { buffer, .. } => {
+                        mark_write(capturer, out, *buffer);
+                    }
+                }
+            }
+            for (_, texture) in &state.textures {
+                if let Some(texture) = texture {
+                    mark_write(capturer, out, *texture);
+                }
+            }
+        }
+        md::Command::CopyBufferToBuffer { destination, .. } => {
+            mark_write(capturer, out, *destination);
+        }
+        md::Command::FillBuffer { buffer, .. } => mark_write(capturer, out, *buffer),
+        md::Command::CopyTextureToTexture { destination, .. }
+        | md::Command::CopyTextureToBuffer { destination, .. }
+        | md::Command::CopyBufferToTexture { destination, .. }
+        | md::Command::CopyTextureWhole { destination, .. }
+        | md::Command::CopyTextureSlices { destination, .. } => {
+            mark_write(capturer, out, *destination);
+        }
+        md::Command::GenerateMipmaps { texture } => mark_write(capturer, out, *texture),
+        md::Command::CopyTensor { destination, .. } => mark_write(capturer, out, *destination),
+        md::Command::DispatchNetwork { intermediates_heap } => {
+            mark_write(capturer, out, *intermediates_heap);
+        }
+        md::Command::ExecuteIndirect { buffer, .. } => {
+            if let Some(slots) = capturer.indirect_commands.get(buffer) {
+                let mut resources = BTreeSet::new();
+                for commands in slots.values() {
+                    for command in commands {
+                        hook::collect_indirect_resources(command, &mut resources);
+                    }
+                }
+                for resource in resources {
+                    mark_write(capturer, out, resource);
+                }
+            }
+        }
+        md::Command::BuildAccelerationStructure {
+            destination,
+            scratch_buffer,
+            ..
+        } => {
+            mark_write(capturer, out, *destination);
+            mark_write(capturer, out, *scratch_buffer);
+        }
+        md::Command::RefitAccelerationStructure {
+            source,
+            destination,
+            scratch_buffer,
+            ..
+        } => {
+            mark_write(capturer, out, destination.unwrap_or(*source));
+            if let Some(scratch_buffer) = scratch_buffer {
+                mark_write(capturer, out, *scratch_buffer);
+            }
+        }
+        md::Command::CopyAccelerationStructure { destination, .. }
+        | md::Command::CopyAndCompactAccelerationStructure { destination, .. }
+        | md::Command::WriteCompactedAccelerationStructureSize {
+            buffer: destination,
+            ..
+        } => {
+            mark_write(capturer, out, *destination);
+        }
+        _ => {}
     }
 }
 

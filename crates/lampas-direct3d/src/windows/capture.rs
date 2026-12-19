@@ -367,6 +367,7 @@ struct ActiveFrame {
     record_start: usize,
     live: Vec<LiveSnapshot>,
     start: BTreeMap<u32, Vec<u8>>,
+    writes: BTreeSet<u32>,
     states: BTreeMap<u32, Vec<u32>>,
     layouts: BTreeMap<u32, Vec<Option<u32>>>,
     queries: query::QueryCapture,
@@ -7261,6 +7262,7 @@ fn record_mapped_texture_changes(
     if previous.is_none() {
         return;
     }
+    mark_active_write(state, resource_id);
     state.records.push(md::Record::Submission {
         frame,
         submission: md::Submission::HostTextureWrite {
@@ -7317,6 +7319,9 @@ fn record_mapped_changes(
     };
     let changes = sync_mapped_changes(state, resource_id, subresource, begin, end);
     let resource = ObjectId::from_raw(resource_id);
+    if !changes.is_empty() {
+        mark_active_write(state, resource_id);
+    }
     for (offset, data) in changes {
         state.records.push(md::Record::Submission {
             frame,
@@ -7734,6 +7739,7 @@ unsafe extern "system" fn resource_write_to_subresource(
             data: captured.data,
         },
     });
+    mark_active_write(&mut guard, wrapper.object_id);
     result
 }
 
@@ -13182,10 +13188,18 @@ unsafe extern "system" fn queue_execute_command_lists(
         }
         apply_descriptor_copies(&mut guard.descriptors, &commands);
         let referenced = submission_references(&guard, &commands);
-        if let Err(message) = ensure_start_resources(&mut guard, &referenced) {
+        let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+        if let Err(message) = ensure_start_resources(&mut guard, &start_ids) {
             drop(guard);
             abort_capture(&message);
         }
+        mark_active_writes(
+            &mut guard,
+            referenced
+                .iter()
+                .filter(|(_, access)| access.writes())
+                .map(|(resource, _)| *resource),
+        );
         if let State {
             active, resources, ..
         } = &mut *guard
@@ -13226,10 +13240,18 @@ unsafe extern "system" fn queue_execute_command_lists(
     }
     apply_descriptor_copies(&mut guard.descriptors, &commands);
     let referenced = submission_references(&guard, &commands);
-    if let Err(message) = ensure_start_resources(&mut guard, &referenced) {
+    let start_ids: BTreeSet<ObjectId> = referenced.keys().copied().collect();
+    if let Err(message) = ensure_start_resources(&mut guard, &start_ids) {
         drop(guard);
         abort_capture(&message);
     }
+    mark_active_writes(
+        &mut guard,
+        referenced
+            .iter()
+            .filter(|(_, access)| access.writes())
+            .map(|(resource, _)| *resource),
+    );
     record_present_submission(&mut guard, submission, &stacks);
     drop(guard);
     unsafe { execute_queue(wrapper.inner, &real_lists) };
@@ -13417,9 +13439,15 @@ fn record_queue_tile_operation(
         }
         let submission = match operation {
             md::TileMappingOperation::Update(update) => {
+                mark_active_write(guard, update.resource.raw());
+                if let Some(pool) = update.heap {
+                    mark_active_write(guard, pool.raw());
+                }
                 md::Submission::UpdateTileMappings { queue, update }
             }
             md::TileMappingOperation::Copy(copy) => {
+                mark_active_write(guard, copy.destination.raw());
+                mark_active_write(guard, copy.source.raw());
                 md::Submission::CopyTileMappings { queue, copy }
             }
         };
@@ -14086,6 +14114,7 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         record_start,
         live,
         start: BTreeMap::new(),
+        writes: BTreeSet::new(),
         states,
         layouts,
         queries: query::QueryCapture::default(),
@@ -14124,15 +14153,57 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn submission_references(guard: &State, commands: &[md::Command]) -> BTreeSet<ObjectId> {
-    references::collect_submission_references(
+fn submission_references(
+    guard: &State,
+    commands: &[md::Command],
+) -> BTreeMap<ObjectId, lampas_model::ResourceAccess> {
+    references::collect_submission_accesses(
         &guard.descriptors,
         &guard.root_signature_blobs,
         commands,
     )
     .into_iter()
-    .filter(|resource| guard.resources.contains_key(&resource.raw()))
+    .filter(|(resource, _)| guard.resources.contains_key(&resource.raw()))
     .collect()
+}
+
+fn mark_active_writes(guard: &mut State, resources: impl IntoIterator<Item = ObjectId>) {
+    let Some(active) = guard.active.as_mut() else {
+        return;
+    };
+    for resource in resources {
+        if !resource.is_none() {
+            active.writes.insert(resource.raw());
+        }
+    }
+}
+
+fn mark_active_write(guard: &mut State, resource: u32) {
+    if let Some(active) = guard.active.as_mut() {
+        active.writes.insert(resource);
+    }
+}
+
+fn estimated_resource_size(desc: &md::ResourceDesc) -> u64 {
+    if let Some(size) = desc.buffer_size() {
+        return size;
+    }
+    if desc.sample_count() > 1 {
+        return crate::layout::msaa_layout(desc)
+            .map(|layout| layout.total_bytes)
+            .unwrap_or(0);
+    }
+    let mut total = 0u64;
+    for subresource in 0..desc.subresource_count() {
+        if let Ok(layout) = crate::subresource::layout(desc, subresource) {
+            total = total.saturating_add(
+                u64::from(layout.row_bytes)
+                    .saturating_mul(u64::from(layout.rows))
+                    .saturating_mul(u64::from(layout.depth)),
+            );
+        }
+    }
+    total
 }
 
 fn ensure_start_resources(guard: &mut State, resources: &BTreeSet<ObjectId>) -> Result<(), String> {
@@ -14174,7 +14245,9 @@ fn finish_frame(
     if let Some(present) = &present
         && !present.image.is_none()
     {
-        ensure_start_resources(guard, &BTreeSet::from([present.image]))?;
+        let image = present.image;
+        ensure_start_resources(guard, &BTreeSet::from([image]))?;
+        mark_active_writes(guard, [image]);
     }
     flush_mapped_buffers(guard);
     let Some(active) = guard.active.take() else {
@@ -14184,6 +14257,7 @@ fn finish_frame(
         frame,
         live,
         mut start,
+        writes,
         states,
         layouts,
         mut queries,
@@ -14195,7 +14269,7 @@ fn finish_frame(
     let query_results = queries.take_results();
     let end_requests: Vec<ReadRequest> = live
         .iter()
-        .filter(|resource| start.contains_key(&resource.id))
+        .filter(|resource| start.contains_key(&resource.id) && writes.contains(&resource.id))
         .map(|resource| {
             let mut request = ReadRequest::new(resource);
             if let Some(current) = states.get(&resource.id) {
@@ -14208,12 +14282,36 @@ fn finish_frame(
         })
         .collect();
     let mut end = read_live(guard, &end_requests)?;
+    let mut capture_stats = lampas_model::ContentCaptureStats::default();
+    for resource in &live {
+        if let Some(data) = start.get(&resource.id) {
+            capture_stats.captured = capture_stats.captured.saturating_add(1);
+            capture_stats.captured_bytes = capture_stats
+                .captured_bytes
+                .saturating_add(data.len() as u64);
+            if !writes.contains(&resource.id) {
+                capture_stats.reused = capture_stats.reused.saturating_add(1);
+                capture_stats.reused_bytes =
+                    capture_stats.reused_bytes.saturating_add(data.len() as u64);
+            }
+        } else {
+            capture_stats.skipped = capture_stats.skipped.saturating_add(1);
+            capture_stats.skipped_bytes = capture_stats
+                .skipped_bytes
+                .saturating_add(estimated_resource_size(&resource.desc));
+        }
+    }
     if let Some(present) = present {
         guard.records.push(md::Record::Present { frame, present });
     }
     guard.records.push(md::Record::FrameEnd(frame));
+    guard.records.push(md::Record::ContentStats {
+        frame,
+        stats: capture_stats,
+    });
     for resource in &live {
         let id = ObjectId::from_raw(resource.id);
+        let had_start = start.contains_key(&resource.id);
         if let Some(data) = start.remove(&resource.id) {
             guard.records.push(md::Record::Content {
                 frame,
@@ -14229,6 +14327,15 @@ fn finish_frame(
                 resource: id,
                 data,
             });
+        } else if had_start && !writes.contains(&resource.id) {
+            guard
+                .records
+                .push(md::Record::ContentReuse(lampas_model::ContentReuse {
+                    frame,
+                    stage: ContentStage::End,
+                    resource: id,
+                    source: ContentStage::Start,
+                }));
         }
     }
     for result in query_results {

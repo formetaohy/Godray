@@ -1684,38 +1684,52 @@ impl Snapshot {
         busy: u64,
     ) -> Staged {
         let mut plan = self.plan();
-        let mut aliased = Vec::new();
+        let mut aliased: Vec<(ObjectId, u64)> = Vec::new();
         let mut sparse = BTreeSet::new();
         if stage == ContentStage::End {
             plan.buffers.retain_mut(|placement| {
-                if placement.route != Route::Device
-                    || !crate::dirty::start_captured(placement.request.id, frame_index)
-                {
-                    return true;
-                }
-                if crate::dirty::start_reuses(placement.request.id, frame_index) {
-                    aliased.push(placement.clone());
-                    return false;
-                }
-                if let Some(ranges) =
-                    crate::dirty::sparse_ranges(placement.request.id, placement.size, frame_index)
-                {
-                    if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {
-                        let bytes: u64 = ranges.iter().map(|&(_, len)| len).sum();
-                        eprintln!(
-                            "w capture sparse buffer #{} ranges {} bytes {}",
-                            placement.request.id,
-                            ranges.len(),
-                            bytes
-                        );
+                let id = placement.request.id;
+                if crate::dirty::start_captured(id, frame_index) {
+                    if crate::dirty::start_reuses(id, frame_index) {
+                        aliased.push((id, placement.size));
+                        return false;
                     }
-                    placement.segments = ranges;
-                    sparse.insert(placement.request.id);
-                } else if placement.segments.is_empty() {
-                    placement.segments = Placement::<BufferRequest>::full_segments(placement.size);
+                    if placement.route == Route::Device {
+                        if let Some(ranges) =
+                            crate::dirty::sparse_ranges(id, placement.size, frame_index)
+                        {
+                            if std::env::var_os("LAMPAS_CAPTURE_TRACE").is_some() {
+                                let bytes: u64 = ranges.iter().map(|&(_, len)| len).sum();
+                                eprintln!(
+                                    "w capture sparse buffer #{} ranges {} bytes {}",
+                                    id,
+                                    ranges.len(),
+                                    bytes
+                                );
+                            }
+                            placement.segments = ranges;
+                            sparse.insert(id);
+                        } else if placement.segments.is_empty() {
+                            placement.segments =
+                                Placement::<BufferRequest>::full_segments(placement.size);
+                        }
+                    }
                 }
                 true
             });
+            let mut image_aliases: BTreeMap<ObjectId, u64> = BTreeMap::new();
+            plan.images.retain(|placement| {
+                let id = placement.request.id;
+                if crate::dirty::start_captured(id, frame_index)
+                    && crate::dirty::start_reuses(id, frame_index)
+                {
+                    let bytes = image_aliases.entry(id).or_insert(0);
+                    *bytes = bytes.saturating_add(placement.size);
+                    return false;
+                }
+                true
+            });
+            aliased.extend(image_aliases);
         }
         let tier = Packer::tier(&plan);
         let Plan {
@@ -1730,15 +1744,15 @@ impl Snapshot {
         let mut items: Vec<Option<Item>> =
             Vec::with_capacity(buffers.len() + images.len() + memories.len() + aliased.len());
         let mut alias_items = Vec::with_capacity(aliased.len());
-        for placement in &aliased {
+        for (resource, bytes) in &aliased {
             alias_items.push(items.len());
             items.push(Some(Item {
                 captured: Captured {
                     completeness: lampas_model::vulkan::Completeness::complete(),
                     content: Content::Alias {
-                        resource: placement.request.id,
+                        resource: *resource,
                         source: ContentStage::Start,
-                        bytes: placement.size,
+                        bytes: *bytes,
                     },
                     layouts: Vec::new(),
                 },
@@ -2019,23 +2033,56 @@ impl Snapshot {
                 }
             }
         }
-        let start_generations: Vec<(ObjectId, u64, u64)> =
-            if stage == ContentStage::Start && index.is_some() {
-                buffers
-                    .iter()
-                    .filter(|placement| {
-                        placement.route == Route::Device
-                            && placement.segments.len() == 1
-                            && placement.segments[0] == (0, placement.size)
-                    })
-                    .map(|placement| {
-                        (
-                            placement.request.id,
-                            placement.size,
-                            crate::dirty::generation(placement.request.id),
-                        )
-                    })
-                    .collect()
+        let full_start_candidates: Vec<(usize, ObjectId, u64, u64, bool)> =
+            if stage == ContentStage::Start {
+                let mut candidates = Vec::new();
+                for (position, placement) in buffers.iter().enumerate() {
+                    let id = placement.request.id;
+                    let full = placement.size > 0
+                        && placement.segments.len() == 1
+                        && placement.segments[0] == (0, placement.size);
+                    if !full {
+                        continue;
+                    }
+                    let item_index = buffer_items[position];
+                    let Some(Some(item)) = items.get(item_index) else {
+                        continue;
+                    };
+                    if !matches!(item.captured.content, Content::Buffer { .. }) {
+                        continue;
+                    }
+                    candidates.push((
+                        item_index,
+                        id,
+                        placement.size,
+                        crate::dirty::generation(id),
+                        placement.route == Route::Device,
+                    ));
+                }
+                for (id, (first, group)) in &group_items {
+                    let full = !group.placements.is_empty()
+                        && group.placements.iter().all(|placement| {
+                            placement.size > 0
+                                && placement.segments.len() == 1
+                                && placement.segments[0] == (0, placement.size)
+                        });
+                    if !full {
+                        continue;
+                    }
+                    let Some(Some(item)) = items.get(*first) else {
+                        continue;
+                    };
+                    if !matches!(item.captured.content, Content::Image { .. }) {
+                        continue;
+                    }
+                    let bytes = group
+                        .placements
+                        .iter()
+                        .map(|placement| placement.size)
+                        .fold(0u64, u64::saturating_add);
+                    candidates.push((*first, *id, bytes, crate::dirty::generation(*id), false));
+                }
+                candidates
             } else {
                 Vec::new()
             };
@@ -2067,14 +2114,6 @@ impl Snapshot {
             )
         });
         let recorded = recorded.flatten();
-        if recorded.is_some() {
-            for &(resource, size, generation) in &start_generations {
-                if crate::dirty::generation(resource) == generation {
-                    crate::dirty::mark_full_start(frame_index, resource, generation);
-                    crate::dirty::consume_buffer(resource, size);
-                }
-            }
-        }
         for placement in &memories {
             if placement.route != Route::Device {
                 continue;
@@ -2407,6 +2446,24 @@ impl Snapshot {
                 {
                     Some(item) => item.claims.push(claim),
                     None => claim.commit(),
+                }
+            }
+        }
+        if stage == ContentStage::Start && (index.is_none() || recorded.is_some()) {
+            for (item_index, resource, bytes, generation, device_buffer) in full_start_candidates {
+                if crate::dirty::generation(resource) != generation {
+                    continue;
+                }
+                let complete = items
+                    .get(item_index)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|item| item.gaps.is_empty() && item.structurally_complete());
+                if !complete {
+                    continue;
+                }
+                crate::dirty::mark_full_start(frame_index, resource, generation, bytes);
+                if device_buffer {
+                    crate::dirty::consume_buffer(resource, bytes);
                 }
             }
         }

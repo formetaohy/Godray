@@ -360,6 +360,18 @@ pub enum Record {
         resource: ObjectId,
         data: Vec<u8>,
     },
+    ContentBlocks {
+        frame: u32,
+        stage: ContentStage,
+        resource: ObjectId,
+        data_len: u64,
+        keys: Vec<[u8; 16]>,
+    },
+    ContentReuse(crate::ContentReuse),
+    ContentStats {
+        frame: u32,
+        stats: crate::ContentCaptureStats,
+    },
     Blocker(String),
     Warning(String),
     CallStack {
@@ -409,6 +421,9 @@ impl Record {
             Self::Commands { .. } => ids::D3D11_COMMANDS,
             Self::Present { .. } => ids::D3D11_PRESENT,
             Self::Content { .. } => ids::D3D11_CONTENT,
+            Self::ContentBlocks { .. } => ids::D3D11_CONTENT_BLOCKS,
+            Self::ContentReuse(_) => ids::CONTENT_REUSE,
+            Self::ContentStats { .. } => ids::CONTENT_STATS,
             Self::Blocker(_) => ids::D3D11_BLOCKER,
             Self::Warning(_) => ids::D3D11_WARNING,
             Self::CallStack { .. } => ids::CALL_STACK,
@@ -423,7 +438,7 @@ impl Record {
     pub fn category(&self) -> lampas_format::Category {
         match self {
             Self::Commands { .. } => lampas_format::Category::Command,
-            Self::Content { .. } => lampas_format::Category::Texture,
+            Self::Content { .. } | Self::ContentBlocks { .. } => lampas_format::Category::Texture,
             Self::Resource {
                 resource: ResourceDesc {
                     initial: Some(_), ..
@@ -533,6 +548,24 @@ impl Record {
                 writer.u32(resource.raw());
                 writer.count(data.len())?;
                 writer.bytes(data);
+            }
+            Self::ContentBlocks {
+                frame,
+                stage,
+                resource,
+                data_len,
+                keys,
+            } => {
+                writer.u32(*frame);
+                stage.encode(&mut writer);
+                writer.u32(resource.raw());
+                writer.u64(*data_len);
+                lampas_format::content::encode_keys(&mut writer, *data_len, keys)?;
+            }
+            Self::ContentReuse(reuse) => reuse.encode(&mut writer),
+            Self::ContentStats { frame, stats } => {
+                writer.u32(*frame);
+                stats.encode(&mut writer);
             }
             Self::Blocker(reason) | Self::Warning(reason) => writer.string(reason)?,
             Self::CallStack { id, stack } => {
@@ -684,6 +717,26 @@ impl Record {
                 stage,
                 resource,
                 data,
+            }
+        } else if id == ids::D3D11_CONTENT_BLOCKS {
+            let frame = reader.u32()?;
+            let stage = ContentStage::decode(&mut reader)?;
+            let resource = ObjectId::from_raw(reader.u32()?);
+            let data_len = reader.u64()?;
+            let keys = lampas_format::content::decode_keys(&mut reader, data_len)?;
+            Self::ContentBlocks {
+                frame,
+                stage,
+                resource,
+                data_len,
+                keys,
+            }
+        } else if id == ids::CONTENT_REUSE {
+            Self::ContentReuse(crate::ContentReuse::decode(&mut reader)?)
+        } else if id == ids::CONTENT_STATS {
+            Self::ContentStats {
+                frame: reader.u32()?,
+                stats: crate::ContentCaptureStats::decode(&mut reader)?,
             }
         } else if id == ids::D3D11_BLOCKER {
             Self::Blocker(reader.string()?)

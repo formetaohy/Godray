@@ -4,6 +4,7 @@ use lampas_core::ObjectId;
 
 use super as md;
 use super::DescriptorRef;
+use crate::ResourceAccess;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandReference {
@@ -13,13 +14,26 @@ pub enum CommandReference {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandReferences {
-    references: Vec<CommandReference>,
+    references: Vec<(CommandReference, ResourceAccess)>,
 }
 
 impl CommandReferences {
     pub fn push(&mut self, resource: ObjectId) {
+        self.push_access(resource, ResourceAccess::ReadWrite);
+    }
+
+    pub fn read(&mut self, resource: ObjectId) {
+        self.push_access(resource, ResourceAccess::Read);
+    }
+
+    pub fn write(&mut self, resource: ObjectId) {
+        self.push_access(resource, ResourceAccess::Write);
+    }
+
+    fn push_access(&mut self, resource: ObjectId, access: ResourceAccess) {
         if !resource.is_none() {
-            self.references.push(CommandReference::Resource(resource));
+            self.references
+                .push((CommandReference::Resource(resource), access));
         }
     }
 
@@ -29,13 +43,51 @@ impl CommandReferences {
         }
     }
 
+    pub fn read_extend(&mut self, resources: impl IntoIterator<Item = impl Borrow<ObjectId>>) {
+        for resource in resources {
+            self.read(*resource.borrow());
+        }
+    }
+
+    pub fn write_extend(&mut self, resources: impl IntoIterator<Item = impl Borrow<ObjectId>>) {
+        for resource in resources {
+            self.write(*resource.borrow());
+        }
+    }
+
     pub fn descriptor(&mut self, reference: DescriptorRef) {
+        self.descriptor_access(reference, ResourceAccess::ReadWrite);
+    }
+
+    pub fn read_descriptor(&mut self, reference: DescriptorRef) {
+        self.descriptor_access(reference, ResourceAccess::Read);
+    }
+
+    pub fn write_descriptor(&mut self, reference: DescriptorRef) {
+        self.descriptor_access(reference, ResourceAccess::Write);
+    }
+
+    fn descriptor_access(&mut self, reference: DescriptorRef, access: ResourceAccess) {
         self.references
-            .push(CommandReference::Descriptor(reference));
+            .push((CommandReference::Descriptor(reference), access));
     }
 
     pub fn into_references(self) -> Vec<CommandReference> {
         self.references
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect()
+    }
+
+    pub fn into_accesses(self) -> Vec<(CommandReference, ResourceAccess)> {
+        self.references
+    }
+}
+
+fn copy_location_resource(location: &md::TextureCopyLocation) -> ObjectId {
+    match location {
+        md::TextureCopyLocation::Resource { resource, .. }
+        | md::TextureCopyLocation::PlacedFootprint { resource, .. } => *resource,
     }
 }
 
@@ -50,63 +102,61 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             destination,
             source,
         } => {
-            out.push(*destination);
-            out.push(*source);
+            out.write(*destination);
+            out.read(*source);
         }
         md::Command::CopyTextureRegion {
             destination,
             source,
             ..
         } => {
-            for location in [destination, source] {
-                match location {
-                    md::TextureCopyLocation::Resource { resource, .. }
-                    | md::TextureCopyLocation::PlacedFootprint { resource, .. } => {
-                        out.push(*resource);
-                    }
-                }
-            }
+            out.write(copy_location_resource(destination));
+            out.read(copy_location_resource(source));
         }
         md::Command::Barrier(barrier) => match barrier {
-            md::ResourceBarrier::Transition { resource, .. } => out.push(*resource),
+            md::ResourceBarrier::Transition { resource, .. } => out.read(*resource),
             md::ResourceBarrier::Uav { resource } => {
                 if let Some(resource) = resource {
-                    out.push(*resource);
+                    out.read(*resource);
                 }
             }
             md::ResourceBarrier::Aliasing { before, after } => {
-                out.extend(before);
-                out.extend(after);
+                out.read_extend(before);
+                out.read_extend(after);
             }
         },
-        md::Command::SetGraphicsRootBufferView { resource, .. }
-        | md::Command::SetComputeRootBufferView { resource, .. } => {
+        md::Command::SetGraphicsRootBufferView { kind, resource, .. }
+        | md::Command::SetComputeRootBufferView { kind, resource, .. } => {
             if !resource.is_none() {
-                out.push(*resource);
+                match kind {
+                    md::RootBufferViewKind::UnorderedAccess => out.write(*resource),
+                    md::RootBufferViewKind::ConstantBuffer
+                    | md::RootBufferViewKind::ShaderResource => out.read(*resource),
+                }
             }
         }
         md::Command::IASetVertexBuffers { views, .. } => {
-            out.extend(views.iter().map(|view| view.resource));
+            out.read_extend(views.iter().map(|view| view.resource));
         }
-        md::Command::IASetIndexBuffer { view } => out.push(view.resource),
+        md::Command::IASetIndexBuffer { view } => out.read(view.resource),
         md::Command::SetGraphicsRootDescriptorTable { base, .. }
         | md::Command::SetComputeRootDescriptorTable { base, .. } => {
-            out.descriptor(*base);
+            out.read_descriptor(*base);
         }
         md::Command::OMSetRenderTargets {
             render_targets,
             depth_stencil,
         } => {
             for target in render_targets {
-                out.descriptor(*target);
+                out.write_descriptor(*target);
             }
             if let Some(target) = depth_stencil {
-                out.descriptor(*target);
+                out.write_descriptor(*target);
             }
         }
         md::Command::ClearDepthStencilView { view, .. }
         | md::Command::ClearRenderTargetView { view, .. } => {
-            out.descriptor(*view);
+            out.write_descriptor(*view);
         }
         md::Command::ClearUnorderedAccessViewUint {
             gpu_view,
@@ -120,39 +170,39 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             resource,
             ..
         } => {
-            out.descriptor(*gpu_view);
-            out.descriptor(*cpu_view);
-            out.push(*resource);
+            out.write_descriptor(*gpu_view);
+            out.read_descriptor(*cpu_view);
+            out.write(*resource);
         }
         md::Command::ResolveSubresource {
             destination,
             source,
             ..
         } => {
-            out.push(*destination);
-            out.push(*source);
+            out.write(*destination);
+            out.read(*source);
         }
         md::Command::ExecuteIndirect {
             argument_buffer,
             count_buffer,
             ..
         } => {
-            out.push(*argument_buffer);
+            out.read(*argument_buffer);
             if let Some(buffer) = count_buffer {
-                out.push(*buffer);
+                out.read(*buffer);
             }
         }
         md::Command::SOSetTargets { targets, .. } => {
             for target in targets {
-                out.push(target.buffer);
-                out.push(target.filled_size_buffer);
+                out.write(target.buffer);
+                out.write(target.filled_size_buffer);
             }
         }
-        md::Command::ResolveQueryData { destination, .. } => out.push(*destination),
+        md::Command::ResolveQueryData { destination, .. } => out.write(*destination),
         md::Command::SetPredication {
             buffer: Some(buffer),
             ..
-        } => out.push(*buffer),
+        } => out.read(*buffer),
         md::Command::CopyTiles {
             resource, buffer, ..
         } => {
@@ -163,7 +213,7 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             for barrier in barriers {
                 match barrier {
                     md::EnhancedBarrier::Texture { resource, .. }
-                    | md::EnhancedBarrier::Buffer { resource, .. } => out.push(*resource),
+                    | md::EnhancedBarrier::Buffer { resource, .. } => out.read(*resource),
                     md::EnhancedBarrier::Global { .. }
                     | md::EnhancedBarrier::DescriptorHeap { .. } => {}
                 }
@@ -174,32 +224,32 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             source,
             ..
         } => {
-            out.push(*destination);
-            out.push(*source);
+            out.write(*destination);
+            out.read(*source);
         }
         md::Command::RSSetShadingRateImage {
             resource: Some(resource),
         } => {
-            out.push(*resource);
+            out.read(*resource);
         }
         md::Command::WriteBufferImmediate { values, .. } => {
-            out.extend(values.iter().map(|value| value.resource));
+            out.write_extend(values.iter().map(|value| value.resource));
         }
         md::Command::BuildRaytracingAccelerationStructure { build } => {
-            out.push(build.destination.resource);
+            out.write(build.destination.resource);
             if let Some(source) = build.source {
-                out.push(source.resource);
+                out.read(source.resource);
             }
             if let Some(scratch) = build.scratch {
                 out.push(scratch.resource);
             }
             for info in &build.postbuild {
-                out.push(info.destination.resource);
+                out.write(info.destination.resource);
             }
             match &build.inputs {
                 md::AccelerationStructureInputs::TopLevel { instance_descs, .. } => {
                     if let Some(address) = instance_descs {
-                        out.push(address.resource);
+                        out.read(address.resource);
                     }
                 }
                 md::AccelerationStructureInputs::BottomLevel { geometries, .. } => {
@@ -210,15 +260,15 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                                     .into_iter()
                                     .flatten()
                                 {
-                                    out.push(address.resource);
+                                    out.read(address.resource);
                                 }
                                 if let Some(buffer) = triangles.vertex_buffer {
-                                    out.push(buffer.address.resource);
+                                    out.read(buffer.address.resource);
                                 }
                             }
                             md::AccelerationStructureGeometry::Aabbs { aabbs, .. } => {
                                 if let Some(buffer) = aabbs.aabbs {
-                                    out.push(buffer.address.resource);
+                                    out.read(buffer.address.resource);
                                 }
                             }
                             md::AccelerationStructureGeometry::OmmTriangles {
@@ -230,16 +280,16 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                                     .into_iter()
                                     .flatten()
                                 {
-                                    out.push(address.resource);
+                                    out.read(address.resource);
                                 }
                                 if let Some(buffer) = triangles.vertex_buffer {
-                                    out.push(buffer.address.resource);
+                                    out.read(buffer.address.resource);
                                 }
                                 if let Some(buffer) = linkage.index_buffer {
-                                    out.push(buffer.address.resource);
+                                    out.read(buffer.address.resource);
                                 }
                                 if let Some(address) = linkage.array {
-                                    out.push(address.resource);
+                                    out.read(address.resource);
                                 }
                             }
                         }
@@ -251,21 +301,21 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                     ..
                 } => {
                     if let Some(address) = input_buffer {
-                        out.push(address.resource);
+                        out.read(address.resource);
                     }
                     if let Some(buffer) = per_omm_descs {
-                        out.push(buffer.address.resource);
+                        out.read(buffer.address.resource);
                     }
                 }
             }
         }
         md::Command::EmitRaytracingPostbuildInfo { emit } => {
-            out.push(emit.destination.resource);
-            out.extend(emit.sources.iter().map(|source| source.resource));
+            out.write(emit.destination.resource);
+            out.read_extend(emit.sources.iter().map(|source| source.resource));
         }
         md::Command::CopyRaytracingAccelerationStructure { copy } => {
-            out.push(copy.destination.resource);
-            out.push(copy.source.resource);
+            out.write(copy.destination.resource);
+            out.read(copy.source.resource);
         }
         md::Command::DispatchRays { desc } => {
             for address in [
@@ -277,7 +327,7 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             .into_iter()
             .flatten()
             {
-                out.push(address.resource);
+                out.read(address.resource);
             }
         }
         md::Command::SetProgram {
@@ -292,13 +342,13 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                 out.push(range.address.resource);
             }
             if let Some(range) = node_local_root_arguments_table {
-                out.push(range.address.resource);
+                out.read(range.address.resource);
             }
         }
         md::Command::DispatchGraph { input } => match input {
             md::DispatchGraphInput::NodeGpu(address)
             | md::DispatchGraphInput::MultiNodeGpu(address) => {
-                out.push(address.resource);
+                out.read(address.resource);
             }
             md::DispatchGraphInput::NodeCpu(_) | md::DispatchGraphInput::MultiNodeCpu(_) => {}
             md::DispatchGraphInput::MlirProgram(bindings) => {
@@ -328,18 +378,18 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             ..
         } => {
             for target in render_targets {
-                out.descriptor(target.view);
+                out.write_descriptor(target.view);
                 if let md::RenderPassEndingAccess::Resolve(resolve) = &target.ending {
-                    out.push(resolve.source);
-                    out.push(resolve.destination);
+                    out.read(resolve.source);
+                    out.write(resolve.destination);
                 }
             }
             if let Some(depth) = depth_stencil {
-                out.descriptor(depth.view);
+                out.write_descriptor(depth.view);
                 for ending in [&depth.depth_ending, &depth.stencil_ending] {
                     if let md::RenderPassEndingAccess::Resolve(resolve) = ending {
-                        out.push(resolve.source);
-                        out.push(resolve.destination);
+                        out.read(resolve.source);
+                        out.write(resolve.destination);
                     }
                 }
             }
@@ -350,11 +400,11 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             dependencies,
             ..
         } => {
-            out.push(*destination);
-            out.push(*source);
-            out.extend(dependencies.iter().map(|dependency| dependency.resource));
+            out.write(*destination);
+            out.read(*source);
+            out.read_extend(dependencies.iter().map(|dependency| dependency.resource));
         }
-        md::Command::DiscardResource { resource, .. } => out.push(*resource),
+        md::Command::DiscardResource { resource, .. } => out.write(*resource),
         md::Command::InitializeMetaCommand { payload, .. }
         | md::Command::ExecuteMetaCommand { payload, .. } => {
             for reference in &payload.references {
@@ -365,8 +415,8 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
         }
         md::Command::CopyBufferRegions { regions } => {
             for region in regions {
-                out.push(region.destination);
-                out.push(region.source);
+                out.write(region.destination);
+                out.read(region.source);
             }
         }
         md::Command::CopyTextureRegions { copies } => {
@@ -377,25 +427,28 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                         source,
                         ..
                     } => {
-                        out.push(*destination);
-                        out.push(*source);
+                        out.write(*destination);
+                        out.read(*source);
                     }
                     md::TextureCopyDesc::BufferToTexture {
                         buffer, texture, ..
+                    } => {
+                        out.read(*buffer);
+                        out.write(*texture);
                     }
-                    | md::TextureCopyDesc::TextureToBuffer {
+                    md::TextureCopyDesc::TextureToBuffer {
                         buffer, texture, ..
                     } => {
-                        out.push(*buffer);
-                        out.push(*texture);
+                        out.read(*texture);
+                        out.write(*buffer);
                     }
                 }
             }
         }
         md::Command::CopyResources { pairs } => {
             for pair in pairs {
-                out.push(pair.destination);
-                out.push(pair.source);
+                out.write(pair.destination);
+                out.read(pair.source);
             }
         }
         md::Command::CopyTilesAsync {
@@ -409,22 +462,22 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             source,
             ..
         } => {
-            out.push(*destination);
-            out.push(*source);
+            out.write(*destination);
+            out.read(*source);
         }
-        md::Command::ResolveQueryDataAsync { destination, .. } => out.push(*destination),
+        md::Command::ResolveQueryDataAsync { destination, .. } => out.write(*destination),
         md::Command::ClearTextureSubresources { clears } => {
-            out.extend(clears.iter().map(|clear| clear.texture));
+            out.write_extend(clears.iter().map(|clear| clear.texture));
         }
         md::Command::FillBuffers { fills } => {
-            out.extend(fills.iter().map(|fill| fill.buffer));
+            out.write_extend(fills.iter().map(|fill| fill.buffer));
         }
         md::Command::FenceWaitBarrier { barriers, .. }
         | md::Command::FenceSignalBarrier { barriers, .. } => {
             for barrier in barriers {
                 match barrier {
                     md::EnhancedBarrier::Texture { resource, .. }
-                    | md::EnhancedBarrier::Buffer { resource, .. } => out.push(*resource),
+                    | md::EnhancedBarrier::Buffer { resource, .. } => out.read(*resource),
                     md::EnhancedBarrier::Global { .. }
                     | md::EnhancedBarrier::DescriptorHeap { .. } => {}
                 }
@@ -432,44 +485,47 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
         }
         md::Command::LinearAlgebraMatrixConversion { conversions } => {
             for conversion in conversions {
-                out.push(conversion.source.resource);
-                out.push(conversion.destination.resource);
+                out.read(conversion.source.resource);
+                out.write(conversion.destination.resource);
             }
         }
         md::Command::VideoDecodeFrame { output, input, .. } => {
-            out.extend(
-                input
-                    .reference_frames
-                    .iter()
-                    .filter_map(|frame| frame.texture),
-            );
-            if let Some(buffer) = input.compressed_bitstream.buffer {
-                out.push(buffer);
+            for frame in &input.reference_frames {
+                if let Some(texture) = frame.texture {
+                    out.read(texture);
+                }
             }
-            if let Some(texture) = output.texture {
-                out.push(texture);
+            if let Some(buffer) = input.compressed_bitstream.buffer {
+                out.read(buffer);
             }
             if let Some(texture) = output.conversion.reference_texture {
-                out.push(texture);
+                out.read(texture);
+            }
+            if let Some(texture) = output.texture {
+                out.write(texture);
             }
             if let Some(histograms) = &output.histograms {
-                out.extend(histograms.iter().filter_map(|histogram| histogram.buffer));
+                for histogram in histograms {
+                    if let Some(buffer) = histogram.buffer {
+                        out.write(buffer);
+                    }
+                }
             }
         }
         md::Command::VideoProcessFrames { output, inputs, .. } => {
             for input in inputs {
                 for stream in &input.streams {
                     if let Some(texture) = stream.texture {
-                        out.push(texture);
+                        out.read(texture);
                     }
                     for frame in stream.past_frames.iter().chain(stream.future_frames.iter()) {
                         if let Some(texture) = frame.texture {
-                            out.push(texture);
+                            out.read(texture);
                         }
                     }
                 }
                 if let Some(lut) = &input.lut {
-                    out.extend(
+                    out.read_extend(
                         [
                             lut.transform_1dlut,
                             lut.input_spacing_1dlut,
@@ -482,25 +538,25 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
             }
             for stream in &output.streams {
                 if let Some(texture) = stream.texture {
-                    out.push(texture);
+                    out.write(texture);
                 }
             }
         }
         md::Command::VideoEstimateMotion { input, .. } => {
             if let Some(texture) = input.input_texture {
-                out.push(texture);
+                out.read(texture);
             }
             if let Some(texture) = input.reference_texture {
-                out.push(texture);
+                out.read(texture);
             }
         }
         md::Command::VideoResolveMotionVectorHeap { output, .. } => {
             if let Some(texture) = output.motion_vector_texture {
-                out.push(texture);
+                out.write(texture);
             }
         }
         md::Command::VideoEncodeFrame { input, output, .. } => {
-            out.extend(
+            out.read_extend(
                 input
                     .picture
                     .reference_frames
@@ -508,30 +564,30 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                     .filter_map(|frame| frame.texture),
             );
             if let Some(frame) = input.input_frame {
-                out.push(frame);
+                out.read(frame);
             }
             if let Some(buffer) = output.bitstream.buffer {
-                out.push(buffer);
+                out.write(buffer);
             }
             if let Some(texture) = output.reconstructed_picture.texture {
-                out.push(texture);
+                out.write(texture);
             }
             if let Some(buffer) = output.output_metadata.buffer {
-                out.push(buffer);
+                out.write(buffer);
             }
         }
         md::Command::VideoEncodeFrame1 { input, output, .. } => {
             push_picture_control1_resources(&input.picture, out);
             if let Some(frame) = input.input_frame {
-                out.push(frame);
+                out.read(frame);
             }
             match &output.bitstream {
                 md::VideoEncoderBitstreamOutput::FullFrame { buffer, .. } => {
-                    out.extend(buffer);
+                    out.write_extend(buffer);
                 }
                 md::VideoEncoderBitstreamOutput::Subregions { subregions, .. } => {
                     for subregion in subregions {
-                        out.extend(
+                        out.write_extend(
                             [subregion.bitstream, subregion.size, subregion.offset_buffer]
                                 .into_iter()
                                 .flatten(),
@@ -540,26 +596,26 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
                 }
             }
             if let Some(texture) = output.reconstructed_picture.texture {
-                out.push(texture);
+                out.write(texture);
             }
             if let Some(picture) = output.frame_analysis_reconstructed_picture
                 && let Some(texture) = picture.texture
             {
-                out.push(texture);
+                out.write(texture);
             }
             if let Some(buffer) = output.output_metadata.buffer {
-                out.push(buffer);
+                out.write(buffer);
             }
         }
         md::Command::VideoResolveEncoderOutputMetadata { input, output } => {
-            out.extend(
+            out.write_extend(
                 [input.hw_metadata.buffer, output.resolved_layout.buffer]
                     .into_iter()
                     .flatten(),
             );
         }
         md::Command::VideoResolveEncoderOutputMetadata1 { input, output } => {
-            out.extend(
+            out.write_extend(
                 [
                     input.hw_metadata.buffer,
                     output.resolved_layout.buffer,
@@ -578,19 +634,19 @@ pub fn collect_command_references(command: &md::Command, out: &mut CommandRefere
         md::Command::VideoResolveEncoderInputParamLayout { output, input } => {
             match &input.data {
                 md::VideoEncoderInputMapData::QuantizationMatrix { quantization_map } => {
-                    out.extend(quantization_map);
+                    out.read_extend(quantization_map);
                 }
                 md::VideoEncoderInputMapData::DirtyRegions {
                     dirty_regions_map, ..
                 } => {
-                    out.extend(dirty_regions_map);
+                    out.read_extend(dirty_regions_map);
                 }
                 md::VideoEncoderInputMapData::MotionVectors(map) => {
-                    out.extend(map.motion_vector_maps.iter().flatten());
-                    out.extend(map.motion_vector_maps_metadata.iter().flatten());
+                    out.read_extend(map.motion_vector_maps.iter().flatten());
+                    out.read_extend(map.motion_vector_maps_metadata.iter().flatten());
                 }
             }
-            out.extend(output.layout_buffer);
+            out.write_extend(output.layout_buffer);
         }
         md::Command::VideoInitializeExtensionCommand { parameters, .. }
         | md::Command::VideoExecuteExtensionCommand { parameters, .. } => {
@@ -613,22 +669,22 @@ fn push_picture_control1_resources(
     picture: &md::VideoEncoderPictureControl1,
     out: &mut CommandReferences,
 ) {
-    out.extend(
+    out.read_extend(
         picture
             .reference_frames
             .iter()
             .filter_map(|frame| frame.texture),
     );
     if let Some(md::VideoEncoderFrameMotionVectors::Gpu(resource)) = &picture.motion_vectors {
-        out.push(*resource);
+        out.read(*resource);
     }
     if let Some(md::VideoEncoderDirtyRegions::Gpu(resource)) = &picture.dirty_regions {
-        out.push(*resource);
+        out.read(*resource);
     }
-    out.extend(picture.quantization_texture_map);
+    out.read_extend(picture.quantization_texture_map);
     if let Some(analysis) = &picture.frame_analysis {
-        out.extend(analysis.downscaled_frame);
-        out.extend(
+        out.read_extend(analysis.downscaled_frame);
+        out.read_extend(
             analysis
                 .downscaled_references
                 .iter()

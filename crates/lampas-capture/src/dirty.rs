@@ -218,6 +218,12 @@ impl ImageDirty {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FullStart {
+    generation: u64,
+    bytes: u64,
+}
+
 #[derive(Default)]
 pub struct DirtyTracker {
     resources: BTreeMap<ObjectId, DirtyRanges>,
@@ -225,7 +231,7 @@ pub struct DirtyTracker {
     unproven: BTreeSet<ObjectId>,
     generations: BTreeMap<ObjectId, u64>,
     clock: u64,
-    full_start: BTreeMap<(u32, ObjectId), u64>,
+    full_start: BTreeMap<(u32, ObjectId), FullStart>,
 }
 
 impl DirtyTracker {
@@ -516,6 +522,13 @@ pub fn start_captured(resource: ObjectId, frame: u32) -> bool {
     tracker_read().full_start.contains_key(&(frame, resource))
 }
 
+pub fn start_bytes(resource: ObjectId, frame: u32) -> Option<u64> {
+    tracker_read()
+        .full_start
+        .get(&(frame, resource))
+        .map(|entry| entry.bytes)
+}
+
 pub fn sparse_ranges(resource: ObjectId, size: u64, frame: u32) -> Option<Vec<(u64, u64)>> {
     let tracker = tracker_read();
     if !tracker.full_start.contains_key(&(frame, resource))
@@ -564,10 +577,10 @@ pub fn consume_buffer(resource: ObjectId, size: u64) {
     tracker_write().consume_buffer_ranges(resource, size);
 }
 
-pub fn mark_full_start(frame: u32, resource: ObjectId, generation: u64) {
+pub fn mark_full_start(frame: u32, resource: ObjectId, generation: u64, bytes: u64) {
     tracker_write()
         .full_start
-        .insert((frame, resource), generation);
+        .insert((frame, resource), FullStart { generation, bytes });
 }
 
 pub fn start_reuses(resource: ObjectId, frame: u32) -> bool {
@@ -583,7 +596,7 @@ pub fn start_reuses(resource: ObjectId, frame: u32) -> bool {
     tracker
         .full_start
         .get(&(frame, resource))
-        .is_some_and(|&generation| generation == tracker.generation_locked(resource))
+        .is_some_and(|entry| entry.generation == tracker.generation_locked(resource))
 }
 
 pub fn clear_full_start() {

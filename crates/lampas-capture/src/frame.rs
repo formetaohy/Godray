@@ -1205,6 +1205,38 @@ impl Layer {
             available,
         } = request;
         let mut grouped: BTreeMap<(usize, Option<u32>), SnapshotGroup> = BTreeMap::new();
+        if stage == ContentStage::End {
+            let sizes: Vec<(ObjectId, u64)> = {
+                let resources = tables().resources_read();
+                targets
+                    .iter()
+                    .filter_map(|id| {
+                        let entry = resources.get(id)?;
+                        resource_content_bytes(entry).map(|bytes| (*id, bytes))
+                    })
+                    .collect()
+            };
+            let mut stats = lampas_model::ContentCaptureStats::default();
+            for (id, bytes) in sizes {
+                if crate::dirty::start_captured(id, frame_index) {
+                    if let Some(captured) = crate::dirty::start_bytes(id, frame_index) {
+                        stats.captured = stats.captured.saturating_add(1);
+                        stats.captured_bytes = stats.captured_bytes.saturating_add(captured);
+                        if crate::dirty::start_reuses(id, frame_index) {
+                            stats.reused = stats.reused.saturating_add(1);
+                            stats.reused_bytes = stats.reused_bytes.saturating_add(captured);
+                        }
+                    } else {
+                        stats.skipped = stats.skipped.saturating_add(1);
+                        stats.skipped_bytes = stats.skipped_bytes.saturating_add(bytes);
+                    }
+                } else {
+                    stats.skipped = stats.skipped.saturating_add(1);
+                    stats.skipped_bytes = stats.skipped_bytes.saturating_add(bytes);
+                }
+            }
+            self.content_stats.insert(frame_index, stats);
+        }
         let queries = if stage == ContentStage::End {
             crate::query::Request::requests(&self.frame_queries)
         } else {
@@ -2150,6 +2182,10 @@ impl Layer {
             watch_slow_bytes: watch.slow_bytes,
             watch_nanos: watch.nanos,
         };
+        let content_stats = std::mem::take(&mut self.content_stats);
+        for (frame, stats) in content_stats {
+            self.record(Record::ContentStats { frame, stats });
+        }
         self.record(Record::CaptureOverhead(overhead));
         tables().finish_capture();
         let capture_id = self.capture_id.take();
@@ -2254,6 +2290,7 @@ impl Layer {
         self.acquired_semaphores.clear();
         self.frame_used_resources.clear();
         self.frame_waited_semaphores.clear();
+        self.content_stats.clear();
         crate::hostpointer::clear();
         crate::state::reset_external_semaphores();
         crate::state::reset_external_memory_handles();
@@ -2320,6 +2357,34 @@ fn image_aspects(
         .into_iter()
         .filter_map(|aspect| format.aspect_layout(aspect).map(|layout| (aspect, layout)))
         .collect()
+}
+
+fn resource_content_bytes(entry: &ResourceEntry) -> Option<u64> {
+    match entry {
+        ResourceEntry::Buffer { size, .. } => Some(*size),
+        ResourceEntry::Image {
+            pixel_format,
+            extent,
+            mip_levels,
+            array_layers,
+            samples,
+            ..
+        } => {
+            let format = (*pixel_format)?;
+            let mut bytes = 0u64;
+            for aspect in lampas_image::ImageAspect::ALL {
+                if let Some(layout) = format.aspect_layout(aspect) {
+                    bytes = bytes.saturating_add(layout.size_of_extent(
+                        *extent,
+                        *mip_levels,
+                        *array_layers,
+                    ));
+                }
+            }
+            Some(bytes.saturating_mul(u64::from((*samples).max(1))))
+        }
+        _ => None,
+    }
 }
 
 pub fn view_range_shared(view: ObjectId) -> Option<(ObjectId, SubresourceRange)> {

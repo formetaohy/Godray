@@ -87,6 +87,25 @@ fn streaming_dedup_blocks_match_payload_pushes() {
 }
 
 #[test]
+fn content_dedup_skips_repeated_blocks_across_resources() {
+    let directory = scratch("content");
+    let target = SpoolTarget::beside(&directory.join("capture.lcap"));
+    let mut spool = ChunkSpool::new(&target);
+    let data: Vec<u8> = (0..(64 << 10) + 13)
+        .map(|value| (value * 7) as u8)
+        .collect();
+    let first =
+        lampas_format::content::push_dedup_content(&mut spool, Category::Texture, &data).unwrap();
+    let second =
+        lampas_format::content::push_dedup_content(&mut spool, Category::Texture, &data).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 2);
+    assert_eq!(spool.chunk_count(), 2);
+    assert_eq!(spool.dedup_index().len(), 2);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn dedup_index_merge_batch_and_compressed_payload_behaviour() {
     let directory = scratch("index");
     let target = SpoolTarget::beside(&directory.join("capture.lcap"));

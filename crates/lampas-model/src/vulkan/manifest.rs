@@ -2,8 +2,8 @@ use lampas_core::binary::{Reader, Writer};
 
 use crate::error::{Error, Result};
 
-pub const DEDUP_BLOCK_BYTES: u64 = 64 << 10;
-pub const DEDUP_KEY_BYTES: usize = 16;
+pub const DEDUP_BLOCK_BYTES: u64 = lampas_format::content::DEDUP_BLOCK_BYTES;
+pub const DEDUP_KEY_BYTES: usize = lampas_format::content::DEDUP_KEY_BYTES;
 
 pub enum ManifestStep {
     Bytes {

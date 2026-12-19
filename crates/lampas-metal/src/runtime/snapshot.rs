@@ -121,6 +121,19 @@ pub struct Snapshot {
     pub blockers: Vec<String>,
 }
 
+pub fn resource_content_bytes(kind: &md::ResourceKind) -> Option<u64> {
+    match kind {
+        md::ResourceKind::Buffer(desc) => Some(desc.length),
+        md::ResourceKind::Texture(desc) => Some(
+            layout::texture_layout(desc)
+                .map(|slices| slices.iter().map(|slice| slice.len).sum())
+                .unwrap_or(0),
+        ),
+        md::ResourceKind::Tensor(desc) => Some(desc.byte_len().unwrap_or(0)),
+        _ => None,
+    }
+}
+
 unsafe fn raw_command_buffer(queue: *mut AnyObject) -> *mut AnyObject {
     let imp = hook::original_imp("commandBuffer", queue);
     let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject =

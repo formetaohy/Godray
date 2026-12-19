@@ -1,22 +1,40 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use lampas_core::ObjectId;
+use lampas_model::ResourceAccess;
 use lampas_model::direct3d as md;
 
 use crate::windows::root_signature::{RootParameterBody, RootSignatureDesc, parse_root_signature};
 
-fn descriptor_resources(descriptor: &md::Descriptor, out: &mut BTreeSet<ObjectId>) {
+fn insert_access(
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
+    resource: ObjectId,
+    access: ResourceAccess,
+) {
+    if resource.is_none() {
+        return;
+    }
+    out.entry(resource)
+        .and_modify(|existing| *existing = existing.combine(access))
+        .or_insert(access);
+}
+
+fn descriptor_resources(descriptor: &md::Descriptor, out: &mut BTreeMap<ObjectId, ResourceAccess>) {
     match descriptor {
         md::Descriptor::ConstantBufferView { buffer, .. } => {
             if let Some(buffer) = buffer {
-                out.insert(*buffer);
+                insert_access(out, *buffer, ResourceAccess::Read);
             }
         }
-        md::Descriptor::ShaderResourceView { resource, .. }
-        | md::Descriptor::RenderTargetView { resource, .. }
+        md::Descriptor::ShaderResourceView { resource, .. } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, ResourceAccess::Read);
+            }
+        }
+        md::Descriptor::RenderTargetView { resource, .. }
         | md::Descriptor::DepthStencilView { resource, .. } => {
             if let Some(resource) = resource {
-                out.insert(*resource);
+                insert_access(out, *resource, ResourceAccess::Write);
             }
         }
         md::Descriptor::UnorderedAccessView {
@@ -25,18 +43,18 @@ fn descriptor_resources(descriptor: &md::Descriptor, out: &mut BTreeSet<ObjectId
             ..
         } => {
             if let Some(resource) = resource {
-                out.insert(*resource);
+                insert_access(out, *resource, ResourceAccess::Write);
             }
             if let Some(counter) = counter_resource {
-                out.insert(*counter);
+                insert_access(out, *counter, ResourceAccess::Write);
             }
         }
         md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
             if let Some(resource) = resource {
-                out.insert(*resource);
+                insert_access(out, *resource, ResourceAccess::Write);
             }
             if let Some(feedback) = feedback {
-                out.insert(*feedback);
+                insert_access(out, *feedback, ResourceAccess::Write);
             }
         }
         md::Descriptor::Sampler(_) => {}
@@ -46,7 +64,7 @@ fn descriptor_resources(descriptor: &md::Descriptor, out: &mut BTreeSet<ObjectId
 fn add_descriptor(
     descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
     reference: md::DescriptorRef,
-    out: &mut BTreeSet<ObjectId>,
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
     if let Some(descriptor) = descriptors.get(&(reference.heap.raw(), reference.index)) {
         descriptor_resources(descriptor, out);
@@ -58,7 +76,7 @@ fn add_descriptor_range(
     reference: md::DescriptorRef,
     start: u32,
     end: Option<u32>,
-    out: &mut BTreeSet<ObjectId>,
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
     let heap = reference.heap.raw();
     for (&(candidate_heap, index), descriptor) in
@@ -103,7 +121,7 @@ fn add_table(
     root: Option<ObjectId>,
     parameter: u32,
     base: md::DescriptorRef,
-    out: &mut BTreeSet<ObjectId>,
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
 ) {
     let mut expanded = false;
     if let Some(root) = root
@@ -137,12 +155,12 @@ fn is_draw_or_dispatch(command: &md::Command) -> bool {
     )
 }
 
-pub(super) fn collect_submission_references(
+pub(super) fn collect_submission_accesses(
     descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
     root_blobs: &BTreeMap<u32, Vec<u8>>,
     commands: &[md::Command],
-) -> BTreeSet<ObjectId> {
-    let mut out = BTreeSet::new();
+) -> BTreeMap<ObjectId, ResourceAccess> {
+    let mut out = BTreeMap::new();
     let mut roots = RootCache::new(root_blobs);
     let mut graphics_root = None;
     let mut compute_root = None;
@@ -158,10 +176,10 @@ pub(super) fn collect_submission_references(
         );
         let mut references = md::CommandReferences::default();
         md::collect_command_references(command, &mut references);
-        for reference in references.into_references() {
+        for (reference, access) in references.into_accesses() {
             match reference {
                 md::CommandReference::Resource(resource) => {
-                    out.insert(resource);
+                    insert_access(&mut out, resource, access);
                 }
                 md::CommandReference::Descriptor(descriptor) if !table_binding => {
                     add_descriptor(descriptors, descriptor, &mut out);
@@ -280,7 +298,7 @@ pub(super) fn collect_submission_references(
             }
         }
     }
-    out.retain(|resource| !resource.is_none());
+    out.retain(|resource, _| !resource.is_none());
     out
 }
 
@@ -289,12 +307,7 @@ mod tests {
     use super::*;
 
     fn table_root_signature() -> Vec<u8> {
-        let words: &[u32] = &[
-            1, 1, 24, 0, 0, 0, // header
-            0, 0, 36, // parameter 0: descriptor table
-            1, 44, // table payload: one range at byte 44
-            2, 2, 0, 0, 1, // range: srv, count 2, base register 0, space 0, offset 1
-        ];
+        let words: &[u32] = &[1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 2, 2, 0, 0, 1];
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
@@ -343,11 +356,13 @@ mod tests {
                 },
             },
         ];
-        let references = collect_submission_references(&descriptors, &root_blobs, &commands);
+        let accesses = collect_submission_accesses(&descriptors, &root_blobs, &commands);
         assert_eq!(
-            references,
-            BTreeSet::from([buffer(103), buffer(104)]),
-            "table range offset one count two resolves descriptors 3 and 4"
+            accesses,
+            BTreeMap::from([
+                (buffer(103), ResourceAccess::Read),
+                (buffer(104), ResourceAccess::Read),
+            ])
         );
     }
 
@@ -361,10 +376,14 @@ mod tests {
                 index: 2,
             },
         }];
-        let references = collect_submission_references(&descriptors, &BTreeMap::new(), &commands);
+        let accesses = collect_submission_accesses(&descriptors, &BTreeMap::new(), &commands);
         assert_eq!(
-            references,
-            BTreeSet::from([buffer(102), buffer(103), buffer(104)])
+            accesses,
+            BTreeMap::from([
+                (buffer(102), ResourceAccess::Read),
+                (buffer(103), ResourceAccess::Read),
+                (buffer(104), ResourceAccess::Read),
+            ])
         );
     }
 
@@ -406,7 +425,29 @@ mod tests {
                 }],
             },
         ];
-        let references = collect_submission_references(&descriptors, &BTreeMap::new(), &commands);
-        assert_eq!(references, BTreeSet::from([buffer(200)]));
+        let accesses = collect_submission_accesses(&descriptors, &BTreeMap::new(), &commands);
+        assert_eq!(
+            accesses,
+            BTreeMap::from([(buffer(200), ResourceAccess::Write)])
+        );
+    }
+
+    #[test]
+    fn classifies_copy_sources_as_readable_and_destinations_as_written() {
+        let commands = vec![md::Command::CopyBufferRegion {
+            destination: buffer(2),
+            destination_offset: 0,
+            source: buffer(1),
+            source_offset: 0,
+            size: 64,
+        }];
+        let accesses = collect_submission_accesses(&BTreeMap::new(), &BTreeMap::new(), &commands);
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(1), ResourceAccess::Read),
+                (buffer(2), ResourceAccess::Write),
+            ])
+        );
     }
 }

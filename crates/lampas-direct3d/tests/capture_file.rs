@@ -3121,3 +3121,40 @@ fn direct3d12_capture_file_loads_dred_faults() {
     );
     assert!(summary(&capture).contains("faults 1"));
 }
+
+#[test]
+fn direct3d12_capture_file_reuses_start_content_and_reports_stats() {
+    let scratch = Scratch::new("reuse");
+    let mut records = sample_records();
+    let stats = lampas_model::ContentCaptureStats {
+        captured: 2,
+        captured_bytes: 128,
+        skipped: 1,
+        skipped_bytes: 64,
+        reused: 1,
+        reused_bytes: 64,
+    };
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 1,
+        stage: ContentStage::End,
+        resource: id(1),
+        source: ContentStage::Start,
+    }));
+    records.push(md::Record::ContentStats { frame: 1, stats });
+    let capture = load_records(&scratch.dir, "reuse", &records).unwrap();
+    assert_eq!(
+        capture.content(1, id(1), ContentStage::End),
+        Some(&[7u8; 64][..])
+    );
+    assert_eq!(capture.content_stats.get(&1), Some(&stats));
+    let end_resources = lampas_direct3d::file::content_end_resources(&capture, 1);
+    assert!(end_resources.contains(&id(1)));
+    assert!(end_resources.contains(&id(2)));
+    let text = summary(&capture);
+    assert!(
+        text.contains(
+            "contentCapture captured=2 capturedBytes=128 skipped=1 skippedBytes=64 reused=1 reusedBytes=64"
+        ),
+        "{text}"
+    );
+}

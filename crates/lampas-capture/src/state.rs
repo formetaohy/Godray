@@ -3909,6 +3909,7 @@ pub struct Layer {
     pub acquired_semaphores: HashMap<ObjectId, AcquiredSemaphore>,
     pub frame_used_resources: BTreeSet<ObjectId>,
     pub frame_waited_semaphores: BTreeMap<usize, BTreeSet<ObjectId>>,
+    pub content_stats: BTreeMap<u32, lampas_model::ContentCaptureStats>,
 }
 
 #[derive(Clone, Copy)]
@@ -4006,6 +4007,7 @@ impl Layer {
             acquired_semaphores: HashMap::new(),
             frame_used_resources: BTreeSet::new(),
             frame_waited_semaphores: BTreeMap::new(),
+            content_stats: BTreeMap::new(),
         }
     }
 

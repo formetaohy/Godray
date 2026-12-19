@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use lampas_core::{CallStack, ObjectId};
-use lampas_model::ContentStage;
 use lampas_model::direct3d::{Box3D, Rect, Viewport};
 use lampas_model::direct3d11 as md;
+use lampas_model::{ContentStage, ResourceAccess};
 
 use windows::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
@@ -289,6 +289,7 @@ struct DeferredContextState {
 struct ActiveFrame {
     frame: u32,
     start: BTreeMap<u32, Vec<u8>>,
+    writes: BTreeSet<u32>,
     commands: Vec<md::Command>,
     command_stacks: Vec<u32>,
     queries: QueryTracker,
@@ -387,18 +388,7 @@ fn state() -> MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn capture_start_ids(guard: &mut State, ids: &[ObjectId]) -> Result<(), String> {
-    if guard.finished {
-        return Ok(());
-    }
-    let expected = guard.frames.saturating_add(1);
-    if !guard
-        .active
-        .as_ref()
-        .is_some_and(|active| active.frame == expected)
-    {
-        return Ok(());
-    }
+fn resolve_resource_ids(guard: &State, ids: &[ObjectId]) -> Vec<u32> {
     let mut resources = Vec::new();
     for id in ids {
         let raw = id.raw();
@@ -417,6 +407,21 @@ fn capture_start_ids(guard: &mut State, ids: &[ObjectId]) -> Result<(), String> 
             resources.push(resource);
         }
     }
+    resources
+}
+
+fn capture_start_resources(guard: &mut State, resources: &[u32]) -> Result<(), String> {
+    if guard.finished {
+        return Ok(());
+    }
+    let expected = guard.frames.saturating_add(1);
+    if !guard
+        .active
+        .as_ref()
+        .is_some_and(|active| active.frame == expected)
+    {
+        return Ok(());
+    }
     let device =
         ManuallyDrop::new(unsafe { ID3D11Device::from_raw(guard.device_inner as *mut c_void) });
     let context = ManuallyDrop::new(unsafe {
@@ -426,10 +431,11 @@ fn capture_start_ids(guard: &mut State, ids: &[ObjectId]) -> Result<(), String> 
         if guard
             .active
             .as_ref()
-            .is_some_and(|active| active.start.contains_key(&id))
+            .is_some_and(|active| active.start.contains_key(id))
         {
             continue;
         }
+        let id = *id;
         let Some((inner, desc)) = guard
             .resources
             .get(&id)
@@ -479,12 +485,62 @@ fn capture_start_ids(guard: &mut State, ids: &[ObjectId]) -> Result<(), String> 
     Ok(())
 }
 
+fn capture_start_ids(guard: &mut State, ids: &[ObjectId]) -> Result<(), String> {
+    let resources = resolve_resource_ids(guard, ids);
+    capture_start_resources(guard, &resources)
+}
+
+fn capture_accesses(
+    guard: &mut State,
+    accesses: &[(ObjectId, ResourceAccess)],
+) -> Result<(), String> {
+    let ids: Vec<ObjectId> = accesses.iter().map(|(id, _)| *id).collect();
+    let resources = resolve_resource_ids(guard, &ids);
+    let mut writes = Vec::new();
+    for (id, access) in accesses {
+        if !access.writes() {
+            continue;
+        }
+        let raw = id.raw();
+        let resource = if guard.resources.contains_key(&raw) {
+            Some(raw)
+        } else {
+            guard
+                .view_resources
+                .get(&raw)
+                .copied()
+                .filter(|resource| guard.resources.contains_key(resource))
+        };
+        if let Some(resource) = resource
+            && !writes.contains(&resource)
+        {
+            writes.push(resource);
+        }
+    }
+    capture_start_resources(guard, &resources)?;
+    if let Some(active) = guard.active.as_mut() {
+        active.writes.extend(writes);
+    }
+    Ok(())
+}
+
 fn touch_active_resources(ids: &[ObjectId]) {
     if ids.is_empty() {
         return;
     }
     let mut guard = state();
     if let Err(message) = capture_start_ids(&mut guard, ids) {
+        drop(guard);
+        abort_capture(&message);
+    }
+}
+
+fn touch_accesses(accesses: &[(ObjectId, ResourceAccess)]) {
+    if accesses.is_empty() {
+        return;
+    }
+    let mut guard = state();
+    if let Err(message) = capture_accesses(&mut guard, accesses) {
         drop(guard);
         abort_capture(&message);
     }
@@ -497,9 +553,9 @@ fn touch_immediate_resources(wrapper: &Wrapper, ids: &[ObjectId]) {
 }
 
 fn touch_command_resources(guard: &mut State, command: &md::Command) -> Result<(), String> {
-    let mut ids = Vec::new();
-    reference::command_resources(command, &mut ids);
-    capture_start_ids(guard, &ids)
+    let mut accesses = Vec::new();
+    reference::command_accesses(command, &mut accesses);
+    capture_accesses(guard, &accesses)
 }
 
 fn failure_message(message: &str) {
@@ -6158,20 +6214,21 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
         ID3D11DeviceContext::from_raw(guard.context_inner as *mut c_void)
     });
     let initial_commands = super::snapshot::capture(&guard.objects, &context)?;
-    let mut initial_ids = Vec::new();
+    let mut initial_accesses = Vec::new();
     for command in &initial_commands {
-        reference::command_resources(command, &mut initial_ids);
+        reference::command_accesses(command, &mut initial_accesses);
     }
     guard.records.push(md::Record::FrameBegin(frame));
     let initial_stacks = vec![0; initial_commands.len()];
     guard.active = Some(ActiveFrame {
         frame,
         start: BTreeMap::new(),
+        writes: BTreeSet::new(),
         commands: initial_commands,
         command_stacks: initial_stacks,
         queries: QueryTracker::new(),
     });
-    capture_start_ids(guard, &initial_ids)?;
+    capture_accesses(guard, &initial_accesses)?;
     let mapped: Vec<ObjectId> = guard
         .mapped
         .iter()
@@ -6183,6 +6240,9 @@ fn begin_frame(guard: &mut State, frame: u32) -> Result<(), String> {
 
 fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<PendingWrite>, String> {
     capture_start_ids(guard, &[present.image])?;
+    if let Some(active) = guard.active.as_mut() {
+        active.writes.insert(present.image.raw());
+    }
     let Some(active) = guard.active.take() else {
         return Ok(None);
     };
@@ -6200,6 +6260,7 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     let resources: Vec<(u32, usize, md::ResourceDesc)> = active
         .start
         .keys()
+        .filter(|id| active.writes.contains(id))
         .filter_map(|id| {
             guard
                 .resources
@@ -6211,6 +6272,24 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
                 && (!content::is_tile_pool(desc) || !guard.pool_texture_mapped(*id))
         })
         .collect();
+    let mut stats = lampas_model::ContentCaptureStats::default();
+    for (id, data) in &active.start {
+        stats.captured = stats.captured.saturating_add(1);
+        stats.captured_bytes = stats.captured_bytes.saturating_add(data.len() as u64);
+        if !active.writes.contains(id) {
+            stats.reused = stats.reused.saturating_add(1);
+            stats.reused_bytes = stats.reused_bytes.saturating_add(data.len() as u64);
+        }
+    }
+    for (id, resource) in &guard.resources {
+        if active.start.contains_key(id) || !content::snapshot_supported(&resource.desc) {
+            continue;
+        }
+        stats.skipped = stats.skipped.saturating_add(1);
+        stats.skipped_bytes = stats
+            .skipped_bytes
+            .saturating_add(crate::d3d11::canonical_size(&resource.desc).unwrap_or(0));
+    }
     let mut end = BTreeMap::new();
     for (id, inner, desc) in &resources {
         let data = if content::is_tile_pool(desc) {
@@ -6270,6 +6349,9 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
     }
     guard.records.push(md::Record::Present { frame, present });
     guard.records.push(md::Record::FrameEnd(frame));
+    guard
+        .records
+        .push(md::Record::ContentStats { frame, stats });
     for message in debug_messages {
         guard.records.push(md::Record::DebugMessage(message));
     }
@@ -6280,6 +6362,16 @@ fn finish_frame(guard: &mut State, present: md::Present) -> Result<Option<Pendin
             resource: ObjectId::from_raw(id),
             data,
         });
+        if !active.writes.contains(&id) {
+            guard
+                .records
+                .push(md::Record::ContentReuse(lampas_model::ContentReuse {
+                    frame,
+                    stage: ContentStage::End,
+                    resource: ObjectId::from_raw(id),
+                    source: ContentStage::Start,
+                }));
+        }
     }
     for (id, data) in end {
         guard.records.push(md::Record::Content {
@@ -10894,17 +10986,21 @@ unsafe extern "system" fn context_execute_command_list(
     };
     prepare_context(wrapper);
     if wrapper.object_id == 0 {
-        let resource_ids = {
+        let accesses = {
             let guard = state();
             if guard.finished {
                 Vec::new()
             } else {
-                let mut ids = Vec::new();
-                reference::command_list_resources(&guard.records, ObjectId::from_raw(id), &mut ids);
-                ids
+                let mut accesses = Vec::new();
+                reference::command_list_accesses(
+                    &guard.records,
+                    ObjectId::from_raw(id),
+                    &mut accesses,
+                );
+                accesses
             }
         };
-        touch_active_resources(&resource_ids);
+        touch_accesses(&accesses);
     }
     unsafe { (vtable.ExecuteCommandList)(wrapper.inner, inner as *mut c_void, restore_state) };
     append_context_command(

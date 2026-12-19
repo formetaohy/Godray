@@ -220,6 +220,59 @@ fn direct3d11_capture_file_round_trips_and_summarizes() {
 }
 
 #[test]
+fn direct3d11_capture_file_reuses_start_content_and_reports_stats() {
+    let scratch = Scratch::new("reuse");
+    let mut records = records();
+    records.retain(|record| {
+        !matches!(
+            record,
+            md::Record::Content {
+                frame: 2,
+                stage: ContentStage::End,
+                resource,
+                ..
+            } if *resource == id(2)
+        )
+    });
+    let stats = lampas_model::ContentCaptureStats {
+        captured: 1,
+        captured_bytes: 160,
+        skipped: 1,
+        skipped_bytes: 16,
+        reused: 1,
+        reused_bytes: 160,
+    };
+    records.push(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(2),
+        source: ContentStage::Start,
+    }));
+    records.push(md::Record::ContentStats { frame: 2, stats });
+    let path = scratch.file("reuse");
+    d3d11::write(&path, &records).unwrap();
+    let capture = Capture::load(&path, Verification::Complete).unwrap();
+    assert_eq!(
+        capture.content(2, id(2), ContentStage::End).unwrap(),
+        vec![1u8; 160].as_slice()
+    );
+    assert!(
+        !capture
+            .contents
+            .contains_key(&(2, id(2), ContentStage::End))
+    );
+    assert!(d3d11::content_end_resources(&capture, 2).contains(&id(2)));
+    assert_eq!(capture.content_stats.get(&2), Some(&stats));
+    let text = d3d11::summary(&capture);
+    assert!(
+        text.contains(
+            "contentCapture captured=1 capturedBytes=160 skipped=1 skippedBytes=16 reused=1 reusedBytes=160"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn direct3d11_capture_file_round_trips_video_objects_and_commands() {
     let scratch = Scratch::new("video");
     let path = scratch.file("capture");

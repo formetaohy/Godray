@@ -5921,15 +5921,7 @@ pub fn replay(
     } else {
         let mut ids: BTreeSet<ObjectId> = requested.clone();
         if options.compare {
-            ids.extend(
-                capture
-                    .contents
-                    .keys()
-                    .filter(|(candidate, _, stage)| {
-                        *candidate == frame && *stage == lampas_model::ContentStage::End
-                    })
-                    .map(|(_, resource, _)| *resource),
-            );
+            ids.extend(crate::d3d11::content_end_resources(capture, frame));
         }
         let ids: Vec<ObjectId> = ids.into_iter().collect();
         let actual = read_scene_contents(&scene, &ids)?;

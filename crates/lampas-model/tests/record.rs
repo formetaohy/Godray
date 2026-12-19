@@ -32,6 +32,28 @@ fn request(size: u64) -> HostDescriptorRange {
 }
 
 #[test]
+fn content_capture_records_round_trip() {
+    let record = Record::ContentStats {
+        frame: 2,
+        stats: lampas_model::ContentCaptureStats {
+            captured: 3,
+            captured_bytes: 300,
+            skipped: 1,
+            skipped_bytes: 100,
+            reused: 2,
+            reused_bytes: 200,
+        },
+    };
+    round_trip(&record);
+    assert_eq!(
+        lampas_model::ResourceAccess::Read.combine(lampas_model::ResourceAccess::Write),
+        lampas_model::ResourceAccess::ReadWrite
+    );
+    assert!(lampas_model::ResourceAccess::ReadWrite.writes());
+    assert!(!lampas_model::ResourceAccess::Read.writes());
+}
+
+#[test]
 fn simple_record_variants_round_trip_and_report_identity() {
     let records = vec![
         Record::CaptureInfo(CaptureInfo {

@@ -44,14 +44,8 @@ impl lampas_frame::diff::ContentSource for Source<'_> {
         }
         match self {
             Self::D3D12(capture) => capture.content(frame, resource, stage),
-            Self::D3D11(capture) => capture
-                .contents
-                .get(&(frame, resource, stage))
-                .map(Vec::as_slice),
-            Self::Metal(capture) => capture
-                .contents
-                .get(&(frame, resource, stage))
-                .map(Vec::as_slice),
+            Self::D3D11(capture) => capture.content(frame, resource, stage),
+            Self::Metal(capture) => capture.content(frame, resource, stage),
             Self::Vulkan(capture) => lampas_frame::diff::ContentSource::segment_bytes(
                 *capture, resource, frame, stage, slot,
             ),
@@ -621,7 +615,7 @@ fn d3d11_digest(
             ("initial".to_owned(), initial),
         ];
         let content = if content {
-            content_for(|stage| capture.contents.get(&(frame, id, stage)).map(Vec::as_slice))
+            content_for(|stage| capture.content(frame, id, stage))
         } else {
             Vec::new()
         };
@@ -792,7 +786,7 @@ fn metal_digest(capture: &lampas_metal::file::Capture, frame: u32, content: bool
             ),
         ];
         let content = if content {
-            content_for(|stage| capture.contents.get(&(frame, id, stage)).map(Vec::as_slice))
+            content_for(|stage| capture.content(frame, id, stage))
         } else {
             Vec::new()
         };

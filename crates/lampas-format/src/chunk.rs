@@ -67,6 +67,8 @@ pub mod ids {
     pub const CONTENT: ChunkId = chunk_id(b"CONT");
     pub const CONTENT_HEADER: ChunkId = chunk_id(b"CNTH");
     pub const CONTENT_SUMMARY: ChunkId = chunk_id(b"CNTS");
+    pub const CONTENT_STATS: ChunkId = chunk_id(b"CNST");
+    pub const CONTENT_REUSE: ChunkId = chunk_id(b"CREU");
     pub const QUEUE: ChunkId = chunk_id(b"QUEU");
     pub const WARNING: ChunkId = chunk_id(b"WARN");
     pub const COMMAND_BUFFER: ChunkId = chunk_id(b"CMDB");
@@ -114,6 +116,7 @@ pub mod ids {
     pub const D3D_FRAME_BEGIN: ChunkId = chunk_id(b"D3FB");
     pub const D3D_FRAME_END: ChunkId = chunk_id(b"D3FE");
     pub const D3D_CONTENT: ChunkId = chunk_id(b"D3DC");
+    pub const D3D_CONTENT_BLOCKS: ChunkId = chunk_id(b"D3CB");
     pub const D3D_BLOCKER: ChunkId = chunk_id(b"D3DB");
     pub const D3D_WARNING: ChunkId = chunk_id(b"D3DW");
     pub const D3D_QUEUE: ChunkId = chunk_id(b"D3Q ");
@@ -159,6 +162,7 @@ pub mod ids {
     pub const D3D11_FRAME_BEGIN: ChunkId = chunk_id(b"D1FB");
     pub const D3D11_FRAME_END: ChunkId = chunk_id(b"D1FE");
     pub const D3D11_CONTENT: ChunkId = chunk_id(b"D1DC");
+    pub const D3D11_CONTENT_BLOCKS: ChunkId = chunk_id(b"D1CB");
     pub const D3D11_PRESENT: ChunkId = chunk_id(b"D1PR");
     pub const D3D11_BLOCKER: ChunkId = chunk_id(b"D1DB");
     pub const D3D11_WARNING: ChunkId = chunk_id(b"D1DW");
@@ -205,6 +209,7 @@ pub mod ids {
     pub const METAL_INDIRECT_COMMANDS: ChunkId = chunk_id(b"MTIC");
     pub const METAL_PRESENT: ChunkId = chunk_id(b"MTPR");
     pub const METAL_CONTENT: ChunkId = chunk_id(b"MTCT");
+    pub const METAL_CONTENT_BLOCKS: ChunkId = chunk_id(b"MTCB");
     pub const METAL_BLOCKER: ChunkId = chunk_id(b"MTBL");
     pub const METAL_WARNING: ChunkId = chunk_id(b"MTWN");
     pub const METAL_GPU_TIMING: ChunkId = chunk_id(b"MTGT");
@@ -214,7 +219,7 @@ pub mod ids {
     pub const COMMAND_STACK: ChunkId = chunk_id(b"CSTK");
     pub const SHADER_DEBUG_FILE: ChunkId = chunk_id(b"SHDB");
 
-    pub const KNOWN: [ChunkId; 171] = [
+    pub const KNOWN: [ChunkId; 176] = [
         CAPTURE_INFO,
         CAPTURE_ENVIRONMENT,
         INSTANCE,
@@ -241,6 +246,8 @@ pub mod ids {
         CONTENT,
         CONTENT_HEADER,
         CONTENT_SUMMARY,
+        CONTENT_STATS,
+        CONTENT_REUSE,
         QUEUE,
         WARNING,
         COMMAND_BUFFER,
@@ -287,6 +294,7 @@ pub mod ids {
         D3D_FRAME_BEGIN,
         D3D_FRAME_END,
         D3D_CONTENT,
+        D3D_CONTENT_BLOCKS,
         D3D_BLOCKER,
         D3D_WARNING,
         D3D_QUEUE,
@@ -332,6 +340,7 @@ pub mod ids {
         D3D11_FRAME_BEGIN,
         D3D11_FRAME_END,
         D3D11_CONTENT,
+        D3D11_CONTENT_BLOCKS,
         D3D11_PRESENT,
         D3D11_BLOCKER,
         D3D11_WARNING,
@@ -378,6 +387,7 @@ pub mod ids {
         METAL_INDIRECT_COMMANDS,
         METAL_PRESENT,
         METAL_CONTENT,
+        METAL_CONTENT_BLOCKS,
         METAL_BLOCKER,
         METAL_WARNING,
         METAL_GPU_TIMING,

@@ -10,13 +10,13 @@ pub mod stage;
 pub mod state_override;
 pub mod vulkan;
 
+pub use crate::stage::{ContentCaptureStats, ContentReuse, ContentStage, ResourceAccess};
 pub use annotation::{Annotation, AnnotationRecord, AnnotationTarget, Annotations};
 pub use error::{Error, Result};
 pub use record::{
     COMMAND_BLOCK_TARGET_BYTES, CommandBlockDecoder, CommandBlockEncoder, CommandBlockScanner,
     CommandRun, Record,
 };
-pub use stage::ContentStage;
 pub use state_override::{
     COLOR_MASK_ALL, COLOR_MASK_ALPHA, COLOR_MASK_BLUE, COLOR_MASK_GREEN, COLOR_MASK_RED, CompareOp,
     FaceCull, SlotOverride, StateOverride, metal_color_write_mask,

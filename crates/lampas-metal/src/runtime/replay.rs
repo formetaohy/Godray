@@ -11323,11 +11323,11 @@ pub fn replay(
         warnings: capture.warnings.clone(),
     };
     if options.compare && options.boundary.is_none() {
-        for ((content_frame, resource, stage), expected) in &capture.contents {
-            if *content_frame != frame || *stage != ContentStage::End {
+        for resource in capture.content_end_resources(frame) {
+            let Some(expected) = capture.content(frame, resource, ContentStage::End) else {
                 continue;
-            }
-            let actual = replay.read_resource(capture, *resource).map_err(metal)?;
+            };
+            let actual = replay.read_resource(capture, resource).map_err(metal)?;
             let mut differing = 0u64;
             let common = actual.len().min(expected.len());
             for index in 0..common {

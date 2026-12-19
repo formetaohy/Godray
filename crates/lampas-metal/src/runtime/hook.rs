@@ -3989,6 +3989,13 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             let current_tables = capturer.function_table_states.clone();
             let mut changed_tables = Vec::new();
             let mut changed = Vec::new();
+            let mut writes = BTreeSet::new();
+            for command in &commands {
+                metadata::collect_command_write_ids(capturer, command, &mut writes);
+            }
+            if let Some(present) = present_texture {
+                writes.insert(present);
+            }
             let active = capturer
                 .frame_capture
                 .get_or_insert_with(|| state::FrameCapture {
@@ -4011,6 +4018,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             active.commands.extend(commands);
             active.command_stacks.extend(command_stacks);
             active.start_contents.extend(contents);
+            active.writes.extend(writes);
             for entry in new_resources {
                 active.resource_ids.insert(entry.0);
                 active.resources.push(entry);
@@ -4055,7 +4063,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
             let mut finish: Option<(u32, usize, Vec<CapturedResource>)> = None;
             state::observe(|capturer| {
                 if let Some(active) = capturer.frame_capture.as_ref() {
-                    finish = Some((active.frame, capturer.device_ptr, active.resources.clone()));
+                    finish = Some((active.frame, capturer.device_ptr, active.end_resources()));
                 }
             });
             let Some((_, device, resources)) = finish else {
@@ -4081,6 +4089,13 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                             capturer.fail("Metal capture frame has no presented texture");
                             return;
                         };
+                        let stats = active.content_capture_stats();
+                        let reused: Vec<lampas_core::ObjectId> = active
+                            .start_contents
+                            .keys()
+                            .copied()
+                            .filter(|resource| active.reuses_start(*resource))
+                            .collect();
                         capturer.record(md::Record::FrameBegin(frame));
                         let table_states: Vec<(lampas_core::ObjectId, md::FunctionTableState)> =
                             capturer
@@ -4130,6 +4145,14 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                                 });
                             }
                         }
+                        for resource in reused {
+                            capturer.record(md::Record::ContentReuse(lampas_model::ContentReuse {
+                                frame,
+                                stage: ContentStage::End,
+                                resource,
+                                source: ContentStage::Start,
+                            }));
+                        }
                         for (resource, data) in &end_snapshot.contents {
                             if !data.is_empty() {
                                 capturer.record(md::Record::Content {
@@ -4140,6 +4163,7 @@ unsafe extern "C-unwind" fn replacement_commit(this: *mut AnyObject, sel: Sel) {
                                 });
                             }
                         }
+                        capturer.record(md::Record::ContentStats { frame, stats });
                         capturer.record(md::Record::FrameEnd(frame));
                         capturer.frames_presented = frame;
                         if frame == capturer.last_frame {

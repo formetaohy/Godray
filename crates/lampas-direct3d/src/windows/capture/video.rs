@@ -188,6 +188,21 @@ fn record_video_host_submission(submission: md::Submission) {
             "Direct3D 12 video host operation ran outside an active captured frame, which lampas cannot record",
         );
     };
+    let writes: Vec<u32> = match &submission {
+        md::Submission::VideoDeviceExecuteExtensionCommand {
+            parameters, output, ..
+        } => parameters
+            .references
+            .iter()
+            .chain(output.references.iter())
+            .map(|reference| reference.resource.raw())
+            .filter(|resource| *resource != 0)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if let Some(active) = guard.active.as_mut() {
+        active.writes.extend(writes);
+    }
     guard
         .records
         .push(md::Record::Submission { frame, submission });

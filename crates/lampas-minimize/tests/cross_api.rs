@@ -145,6 +145,23 @@ fn write_d3d12_capture(path: &Path) {
             resource: third,
             data: vec![3; 32],
         },
+        d3d12::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: source,
+            source: ContentStage::Start,
+        }),
+        d3d12::Record::ContentStats {
+            frame: 1,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 2,
+                captured_bytes: 64,
+                skipped: 0,
+                skipped_bytes: 0,
+                reused: 1,
+                reused_bytes: 32,
+            },
+        },
         d3d12::Record::FrameBegin(2),
         d3d12::Record::Submission {
             frame: 2,
@@ -165,6 +182,23 @@ fn write_d3d12_capture(path: &Path) {
             stage: ContentStage::End,
             resource: second,
             data: vec![5; 32],
+        },
+        d3d12::Record::ContentReuse(lampas_model::ContentReuse {
+            frame: 2,
+            stage: ContentStage::End,
+            resource: source,
+            source: ContentStage::Start,
+        }),
+        d3d12::Record::ContentStats {
+            frame: 2,
+            stats: lampas_model::ContentCaptureStats {
+                captured: 1,
+                captured_bytes: 32,
+                skipped: 0,
+                skipped_bytes: 0,
+                reused: 1,
+                reused_bytes: 32,
+            },
         },
         d3d12::Record::Fault(d3d12::D3dFaultReport {
             frame: Some(2),
@@ -234,6 +268,15 @@ fn direct3d_plan_prunes_frames_actions_and_dead_content() {
             .contents
             .keys()
             .all(|(frame, resource, _)| *frame == 1 && *resource != id(2))
+    );
+    assert_eq!(
+        capture.content(1, id(1), ContentStage::End),
+        Some(&[1u8; 32][..])
+    );
+    assert_eq!(capture.content_reuses_start, BTreeSet::from([(1, id(1))]));
+    assert_eq!(
+        capture.content_stats.keys().copied().collect::<Vec<_>>(),
+        vec![1]
     );
     assert_eq!(capture.faults.len(), 1);
     assert_eq!(capture.faults[0].operation, "GetDeviceRemovedReason");

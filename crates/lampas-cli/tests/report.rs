@@ -184,6 +184,17 @@ fn report_summary_and_resources_expose_capture_structure() {
         "vs".to_owned(),
         Object::Shader(Shader { code: vec![0; 4] }),
     );
+    capture.content_stats.insert(
+        2,
+        lampas_model::ContentCaptureStats {
+            captured: 2,
+            captured_bytes: 16,
+            skipped: 1,
+            skipped_bytes: 8,
+            reused: 1,
+            reused_bytes: 8,
+        },
+    );
     let frame = Frame::build(&capture, 2).unwrap();
     let text = summary(&capture, Path::new("capture.lcap"), &frame);
     for expected in [
@@ -195,6 +206,7 @@ fn report_summary_and_resources_expose_capture_structure() {
         "objects 2 buffer=1 shader=1\n",
         "shaders 1 16B\n",
         "content 0 start=0 end=0 size=0B\n",
+        "contentCapture captured=2 capturedBytes=16 skipped=1 skippedBytes=8 reused=1 reusedBytes=8\n",
         "submits 0 presents=0\n",
         "driverState physical=0 bytes=12B uuid=abababababababababababababababab\n",
         "warnings 1\nw warn\n",

@@ -120,6 +120,47 @@ pub struct FrameCapture {
     pub resource_ids: BTreeSet<ObjectId>,
     pub function_tables: BTreeMap<ObjectId, md::FunctionTableState>,
     pub start_contents: BTreeMap<ObjectId, Vec<u8>>,
+    pub writes: BTreeSet<ObjectId>,
+}
+
+impl FrameCapture {
+    pub fn reuses_start(&self, resource: ObjectId) -> bool {
+        self.start_contents
+            .get(&resource)
+            .is_some_and(|data| !data.is_empty())
+            && !self.writes.contains(&resource)
+    }
+
+    pub fn end_resources(&self) -> Vec<(ObjectId, md::ResourceKind, usize)> {
+        self.resources
+            .iter()
+            .filter(|(resource, _, _)| !self.reuses_start(*resource))
+            .cloned()
+            .collect()
+    }
+
+    pub fn content_capture_stats(&self) -> lampas_model::ContentCaptureStats {
+        let mut stats = lampas_model::ContentCaptureStats::default();
+        for (resource, kind, _) in &self.resources {
+            if let Some(data) = self
+                .start_contents
+                .get(resource)
+                .filter(|data| !data.is_empty())
+            {
+                stats.captured = stats.captured.saturating_add(1);
+                let bytes = data.len() as u64;
+                stats.captured_bytes = stats.captured_bytes.saturating_add(bytes);
+                if !self.writes.contains(resource) {
+                    stats.reused = stats.reused.saturating_add(1);
+                    stats.reused_bytes = stats.reused_bytes.saturating_add(bytes);
+                }
+            } else if let Some(bytes) = super::snapshot::resource_content_bytes(kind) {
+                stats.skipped = stats.skipped.saturating_add(1);
+                stats.skipped_bytes = stats.skipped_bytes.saturating_add(bytes);
+            }
+        }
+        stats
+    }
 }
 
 pub struct Capturer {

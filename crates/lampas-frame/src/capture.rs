@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use lampas_core::{CallStack, CaptureEnvironment, GraphicsApi, ObjectId};
 use lampas_format::{CaptureReader, Verification};
+use lampas_model::ContentCaptureStats;
 use lampas_model::Record;
 use lampas_model::annotation::Annotations;
 use lampas_model::vulkan::{
@@ -347,6 +348,7 @@ pub struct Capture {
     pub contents: BTreeMap<(u32, ObjectId), ResourceContent>,
     pub content_summaries: BTreeMap<(u32, ObjectId, ContentStage), ContentSummary>,
     pub content_resources: BTreeSet<ObjectId>,
+    pub content_stats: BTreeMap<u32, ContentCaptureStats>,
     pub image_layouts: BTreeMap<ObjectId, Vec<LayoutRange>>,
     pub linear_images: BTreeMap<ObjectId, lampas_model::vulkan::LinearImageMemory>,
     pub sparse_images: BTreeMap<ObjectId, lampas_model::vulkan::SparseImageMemory>,
@@ -721,6 +723,7 @@ impl Capture {
             contents: BTreeMap::new(),
             content_summaries: BTreeMap::new(),
             content_resources: BTreeSet::new(),
+            content_stats: BTreeMap::new(),
             image_layouts: BTreeMap::new(),
             linear_images: BTreeMap::new(),
             sparse_images: BTreeMap::new(),
@@ -1124,6 +1127,13 @@ impl Capture {
                         samples,
                     );
                     capture.content_resources.insert(resource);
+                }
+                Record::ContentStats { frame, stats } => {
+                    capture
+                        .content_stats
+                        .entry(frame)
+                        .and_modify(|entry| entry.merge(&stats))
+                        .or_insert(stats);
                 }
                 Record::Content(_) | Record::ContentHeader { .. } => {}
                 Record::CommandBuffer {
@@ -1616,6 +1626,34 @@ impl Capture {
             .values()
             .map(|summary| summary.bytes)
             .sum()
+    }
+
+    pub fn content_capture_stats(&self) -> ContentCaptureStats {
+        if !self.content_stats.is_empty() {
+            let mut stats = ContentCaptureStats::default();
+            for entry in self.content_stats.values() {
+                stats.merge(entry);
+            }
+            return stats;
+        }
+        let mut stats = ContentCaptureStats {
+            captured: u32::try_from(self.content_resources.len()).unwrap_or(u32::MAX),
+            captured_bytes: self.content_bytes(),
+            ..ContentCaptureStats::default()
+        };
+        if !self.contents.is_empty() {
+            let resources: BTreeSet<(u32, ObjectId)> = self.contents.keys().copied().collect();
+            stats.captured = u32::try_from(resources.len()).unwrap_or(u32::MAX);
+        }
+        for ((_, _), content) in &self.contents {
+            if content.end_reuses_start {
+                stats.reused = stats.reused.saturating_add(1);
+                if let Some(start) = content.start.as_ref() {
+                    stats.reused_bytes = stats.reused_bytes.saturating_add(start.byte_len());
+                }
+            }
+        }
+        stats
     }
 
     pub fn content_count(&self) -> usize {

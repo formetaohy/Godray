@@ -795,6 +795,34 @@ fn sample_commands() -> Vec<md::Command> {
 }
 
 #[test]
+fn direct3d11_content_records_round_trip() {
+    round_trip(md::Record::ContentBlocks {
+        frame: 2,
+        stage: ContentStage::Start,
+        resource: id(4),
+        data_len: 65 << 10,
+        keys: vec![[7; 16], [8; 16]],
+    });
+    round_trip(md::Record::ContentReuse(lampas_model::ContentReuse {
+        frame: 2,
+        stage: ContentStage::End,
+        resource: id(4),
+        source: ContentStage::Start,
+    }));
+    round_trip(md::Record::ContentStats {
+        frame: 2,
+        stats: lampas_model::ContentCaptureStats {
+            captured: 1,
+            captured_bytes: 40,
+            skipped: 2,
+            skipped_bytes: 20,
+            reused: 1,
+            reused_bytes: 40,
+        },
+    });
+}
+
+#[test]
 fn direct3d11_records_round_trip_every_variant() {
     let buffer = md::ResourceDesc {
         kind: md::ResourceKind::Buffer(md::BufferDesc {
