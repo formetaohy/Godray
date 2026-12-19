@@ -365,7 +365,12 @@ pub fn read_buffers(
 ) -> Result<ProbeResult<Vec<BufferRead>>, Error> {
     let (mut replayer, model) = execute(capture, options)?;
     let validation = validation_report(&replayer.federation);
-    let value = replayer.read_buffers(capture, model.frame, ranges)?;
+    let mut value = replayer.read_buffers(capture, model.frame, ranges)?;
+    for read in &mut value {
+        replayer
+            .patcher
+            .restore_captured(read.buffer, read.offset, &mut read.data);
+    }
     Ok(ProbeResult { value, validation })
 }
 
@@ -6423,7 +6428,16 @@ impl Replayer {
                         let Some(preprocess) = self.realm().indirect.preprocess_nv else {
                             return Err(Error::MissingExtension("VK_NV_device_generated_commands"));
                         };
-                        unsafe { preprocess(buffer, &raw) };
+                        let queue = self
+                            .realm()
+                            .family_queues
+                            .get(&family)
+                            .copied()
+                            .ok_or(Error::MissingQueueFamily(family))?;
+                        self.realm().one_shot(queue, family, |command| {
+                            unsafe { preprocess(command, &raw) };
+                            Ok::<(), Error>(())
+                        })??;
                     }
                     unsafe { execute(buffer, u32::from(info.is_preprocessed), &raw) };
                     if !info.preprocess.buffer.is_none() && info.preprocess_size != 0 {

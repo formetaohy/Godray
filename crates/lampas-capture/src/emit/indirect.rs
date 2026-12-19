@@ -1,9 +1,10 @@
+use lampas_core::ObjectId;
 use lampas_model::vulkan::GeneratedCommandsInfo;
 use lampas_model::vulkan::Object;
 use lampas_model::vulkan::command::tag;
 
 use crate::emit::emit_command;
-use crate::state::{self, tables};
+use crate::state::{self, DGC_TOKEN_BIND, DGC_TOKEN_COUNT, DgcTokenRange, tables};
 
 pub fn execute_generated_commands(
     entry: &crate::state::RecordingEntry,
@@ -18,6 +19,41 @@ pub fn execute_generated_commands(
         _ => None,
     });
     let dgc_tokens = match info {
+        GeneratedCommandsInfo::Ext(info) => {
+            let mut ranges = Vec::new();
+            if let Some(Object::IndirectCommandsLayoutExt(layout)) =
+                state::object_clone_of(info.layout)
+                && !info.indirect.buffer.is_none()
+                && info.max_sequence_count != 0
+            {
+                for token in &layout.tokens {
+                    let kind = match token.kind {
+                        lampas_model::vulkan::indirect::TOKEN_INDEX_BUFFER
+                        | lampas_model::vulkan::indirect::TOKEN_VERTEX_BUFFER => DGC_TOKEN_BIND,
+                        lampas_model::vulkan::indirect::TOKEN_DRAW_COUNT
+                        | lampas_model::vulkan::indirect::TOKEN_DRAW_INDEXED_COUNT => {
+                            DGC_TOKEN_COUNT
+                        }
+                        _ => continue,
+                    };
+                    ranges.push(DgcTokenRange {
+                        stream: info.indirect.buffer,
+                        base: info.indirect.offset,
+                        stride: u64::from(layout.stride),
+                        sequences: info.max_sequence_count,
+                        token_offset: token.offset,
+                        count_buffer: info
+                            .sequence_count
+                            .map_or(ObjectId::NONE, |slice| slice.buffer),
+                        count_offset: info.sequence_count.map_or(0, |slice| slice.offset),
+                        index_buffer: ObjectId::NONE,
+                        index_offset: 0,
+                        kind,
+                    });
+                }
+            }
+            ranges
+        }
         GeneratedCommandsInfo::Nv(info) => {
             let mut ranges = Vec::new();
             if let Some(Object::IndirectCommandsLayoutNv(layout)) =
@@ -30,6 +66,9 @@ pub fn execute_generated_commands(
                     let Some(stride) = layout.stream_strides.get(index).copied() else {
                         continue;
                     };
+                    let indexed_sequences = layout.flags
+                        & lampas_model::vulkan::indirect::LAYOUT_NV_INDEXED_SEQUENCES
+                        != 0;
                     for token in layout
                         .tokens
                         .iter()
@@ -42,24 +81,45 @@ pub fn execute_generated_commands(
                             )
                         })
                     {
-                        ranges.push(state::DgcTokenRange {
+                        let index_buffer = if indexed_sequences {
+                            info.index_buffer
+                                .unwrap_or(lampas_model::vulkan::BufferSlice {
+                                    buffer: ObjectId::NONE,
+                                    offset: 0,
+                                })
+                        } else {
+                            lampas_model::vulkan::BufferSlice {
+                                buffer: ObjectId::NONE,
+                                offset: 0,
+                            }
+                        };
+                        ranges.push(DgcTokenRange {
                             stream: stream.buffer,
                             base: stream.offset,
                             stride: u64::from(stride),
                             sequences: info.sequences_count,
                             token_offset: token.offset,
+                            count_buffer: info
+                                .count_buffer
+                                .map_or(ObjectId::NONE, |slice| slice.buffer),
+                            count_offset: info.count_buffer.map_or(0, |slice| slice.offset),
+                            index_buffer: index_buffer.buffer,
+                            index_offset: index_buffer.offset,
+                            kind: DGC_TOKEN_BIND,
                         });
                     }
                 }
             }
             ranges
         }
-        GeneratedCommandsInfo::Ext(_) => Vec::new(),
     };
     emit_command(entry, |state, writer| {
         writer.u8(tag::EXECUTE_GENERATED_COMMANDS);
         info.encode(writer)
             .expect("lampas generated commands info fits the capture format");
+        for range in &dgc_tokens {
+            state.dgc_tokens.push(*range);
+        }
         match info {
             GeneratedCommandsInfo::Ext(info) => {
                 if !info.indirect.buffer.is_none() {
@@ -84,9 +144,6 @@ pub fn execute_generated_commands(
                     if !buffer.buffer.is_none() {
                         state.use_resource(buffer.buffer);
                     }
-                }
-                for range in dgc_tokens {
-                    state.dgc_tokens.push(range);
                 }
             }
         }

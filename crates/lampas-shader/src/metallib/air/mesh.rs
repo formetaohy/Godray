@@ -90,9 +90,17 @@ fn descriptor_field(
             .unwrap_or_else(|| match descriptor.kind.as_str() {
                 "air.position" => "float4".to_owned(),
                 "air.point_size" => "float".to_owned(),
+                "air.clip_distance" => "float".to_owned(),
                 _ => String::new(),
             });
-    let (scalar, components) = leaf_kind(&type_name)?;
+    let (scalar, mut components) = leaf_kind(&type_name)?;
+    if descriptor.kind == "air.clip_distance" {
+        let size = descriptor.clip_distance_array_size.unwrap_or(1);
+        if size == 0 {
+            return Err(metal("mesh clip distance output has zero array size"));
+        }
+        components = size;
+    }
     Ok(SlotField {
         descriptor_kind: descriptor.kind.clone(),
         data_index: descriptor.data_index,
@@ -271,6 +279,7 @@ enum MeshAction {
         primitive: bool,
         value_arg: usize,
         index_arg: usize,
+        array_index_arg: Option<usize>,
         scalar: crate::interface::ScalarType,
         components: u32,
     },
@@ -379,7 +388,9 @@ fn analyze_mesh(
                 } else {
                     kind.ok_or_else(|| metal("mesh vertex intrinsic kind is missing"))?
                 };
-                let (data_index, index_arg, value_arg) = if category == "vertex_data" {
+                let (data_index, index_arg, value_arg, array_index_arg) = if category
+                    == "vertex_data"
+                {
                     let data_index = args
                         .get(1)
                         .copied()
@@ -388,22 +399,35 @@ fn analyze_mesh(
                         .ok_or_else(|| {
                             metal("mesh set_vertex_data intrinsic has a non-constant data index")
                         })?;
-                    (Some(data_index), 2usize, 3usize)
+                    (Some(data_index), 2usize, 3usize, None)
                 } else if kind == "air.clip_distance" {
-                    return Err(metal("mesh clip distance capture is not supported yet"));
+                    (None, 2usize, 3usize, Some(1usize))
                 } else {
-                    (None, 1usize, 2usize)
+                    (None, 1usize, 2usize, None)
                 };
                 let slot = find_slot(vertex_fields, kind, data_index).ok_or_else(|| {
                     metal(format!(
                         "mesh shader writes {kind} but mesh type metadata does not declare it"
                     ))
                 })?;
+                if let Some(index_arg) = array_index_arg
+                    && let Some(index) = args
+                        .get(index_arg)
+                        .copied()
+                        .and_then(|id| body_integer(module, body, id))
+                    && (index < 0 || index >= i64::from(vertex_fields[slot].components))
+                {
+                    return Err(metal(format!(
+                        "mesh clip distance index {index} is outside the declared array size {}",
+                        vertex_fields[slot].components
+                    )));
+                }
                 MeshAction::Field {
                     slot,
                     primitive: false,
                     value_arg,
                     index_arg,
+                    array_index_arg,
                     scalar: vertex_fields[slot].scalar,
                     components: vertex_fields[slot].components,
                 }
@@ -414,9 +438,6 @@ fn analyze_mesh(
                 } else {
                     kind.ok_or_else(|| metal("mesh primitive intrinsic kind is missing"))?
                 };
-                if kind == "air.primitive_id" {
-                    return Err(metal("mesh primitive_id capture is not supported yet"));
-                }
                 let (data_index, value_arg) = if category == "primitive_data" {
                     let data_index = args
                         .get(1)
@@ -440,6 +461,7 @@ fn analyze_mesh(
                     primitive: true,
                     value_arg,
                     index_arg: 1,
+                    array_index_arg: None,
                     scalar: primitive_fields[slot].scalar,
                     components: primitive_fields[slot].components,
                 }
@@ -720,6 +742,7 @@ pub fn instrument_mesh_output(
                 primitive,
                 value_arg,
                 index_arg,
+                array_index_arg,
                 scalar,
                 components,
             } => {
@@ -766,13 +789,45 @@ pub fn instrument_mesh_output(
                         i64::from(leaf_offset),
                     )?
                 };
+                let (offset, write_components) = match array_index_arg {
+                    Some(array_index_arg) => {
+                        let element_index = *args
+                            .get(*array_index_arg)
+                            .ok_or_else(|| metal("mesh output array index argument is missing"))?;
+                        let element_ty =
+                            writer
+                                .module
+                                .value_type(Some(&snapshot), element_index)
+                                .ok_or_else(|| metal("mesh output array index type is missing"))?;
+                        let element_index = match writer.module.types.get(element_ty as usize) {
+                            Some(Type::Integer(32)) => element_index,
+                            Some(Type::Integer(width)) if *width < 32 => {
+                                code.cast(1, i32_ty, element_index)
+                            }
+                            Some(Type::Integer(_)) => code.cast(0, i32_ty, element_index),
+                            _ => {
+                                return Err(metal("mesh output array index is not an integer"));
+                            }
+                        };
+                        let element_offset = binop_mul(
+                            writer.module,
+                            &mut code,
+                            i32_ty,
+                            element_index,
+                            i64::from(scalar.size()),
+                        )?;
+                        let offset = code.binop(BinopKind::Add, i32_ty, offset, element_offset);
+                        (offset, 1u32)
+                    }
+                    None => (offset, *components),
+                };
                 writer.write_components(
                     &mut code,
                     offset,
                     value,
                     value_ty,
                     *scalar,
-                    *components,
+                    write_components,
                 )?;
             }
             MeshAction::Index {

@@ -334,7 +334,11 @@ impl Builder<'_> {
                 "clusterIndirect(buffer={} offset={offset})",
                 self.catalog.label(*buffer)
             ),
-            DrawCall::Generated { sequences, action } => {
+            DrawCall::Generated {
+                sequences,
+                action,
+                invocation: _,
+            } => {
                 format!("generated(sequences={sequences} action={})", action.name())
             }
         }

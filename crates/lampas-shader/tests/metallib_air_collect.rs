@@ -5,12 +5,16 @@ macro_rules! md_node {
     }};
 }
 
+use lampas_shader::interface::{MeshBuiltIn, ScalarKind as InterfaceScalarKind, ScalarType};
+use lampas_shader::meshout::LeafKind;
+use lampas_shader::message::MessageArgument;
 use lampas_shader::metallib::air;
 use lampas_shader::metallib::air::ir::*;
 use lampas_shader::metallib::container::{Library, replace_bitcode};
 use lampas_shader::metallib::fixture::{FixtureFunctionBitcode, library_with_bitcode};
 use lampas_shader::msltess::TessInstrumentSpec;
 use lampas_shader::reflect::ShaderStage;
+use lampas_shader::trace::ScalarKind;
 use lampas_shader::trace::TraceStage;
 
 fn add_type(module: &mut Module, ty: Type) -> u32 {
@@ -343,6 +347,388 @@ fn air_message_instrumentation_captures_os_log_wrapper_calls() {
     air::decode(&reencoded).unwrap();
 }
 
+fn build_materialized_message_module() -> Vec<u8> {
+    let mut module = Module {
+        triple: "air64_v27-apple-macosx15.0.0".to_owned(),
+        datalayout: "e-p:64:64:64".to_owned(),
+        ..Module::default()
+    };
+    let void_ty = add_type(&mut module, Type::Void);
+    let i8_ty = add_type(&mut module, Type::Integer(8));
+    let i32_ty = add_type(&mut module, Type::Integer(32));
+    let i64_ty = add_type(&mut module, Type::Integer(64));
+    let f32_ty = add_type(&mut module, Type::Float);
+    let ptr2_i8 = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: i8_ty,
+            address_space: 2,
+        },
+    );
+    let ptr0_i8 = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: i8_ty,
+            address_space: 0,
+        },
+    );
+    let args_struct = add_type(
+        &mut module,
+        Type::Struct {
+            name: "Args".to_owned(),
+            packed: false,
+            elements: vec![i32_ty, f32_ty],
+            opaque: false,
+        },
+    );
+    let ptr0_args = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: args_struct,
+            address_space: 0,
+        },
+    );
+    let ptr0_i32 = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: i32_ty,
+            address_space: 0,
+        },
+    );
+    let ptr0_f32 = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: f32_ty,
+            address_space: 0,
+        },
+    );
+    let (os_log_slot, os_log_ty) = add_global_function(
+        &mut module,
+        "air.os_log",
+        void_ty,
+        vec![ptr2_i8, ptr2_i8, i32_ty, ptr2_i8, ptr0_i8, i64_ty],
+        false,
+    );
+    let (main_slot, main_ty) = add_global_function(&mut module, "main", void_ty, vec![], false);
+    let format_global = add_string_global(&mut module, ".str", b"value=%d f=%.2f\n\0", i8_ty);
+    let null_ptr2 = add_constant(&mut module, ptr2_i8, Constant::Null);
+    let zero = i32_const(&mut module, i32_ty, 0);
+    let one = i32_const(&mut module, i32_ty, 1);
+    let seven = add_constant(
+        &mut module,
+        i32_ty,
+        Constant::Integer {
+            value: 7,
+            width: 32,
+        },
+    );
+    let float_bits = 1.5f32.to_bits();
+    let half = add_constant(
+        &mut module,
+        f32_ty,
+        Constant::Float {
+            bits: u64::from(float_bits),
+            width: 32,
+        },
+    );
+    let arg_size = add_constant(
+        &mut module,
+        i64_ty,
+        Constant::Integer {
+            value: 8,
+            width: 64,
+        },
+    );
+    let format_id = module
+        .value_kinds
+        .iter()
+        .position(|kind| matches!(kind, ValueKind::Global(g) if *g == format_global as usize))
+        .unwrap() as u32;
+    let module_count = module.module_value_count();
+    let alloca_result = module_count;
+    let field_zero = module_count + 1;
+    let field_one = module_count + 2;
+    let args_pointer = module_count + 3;
+    let main_body = FunctionBody {
+        slot: main_slot,
+        first_local: module_count,
+        block_count: 1,
+        local_constants: Vec::new(),
+        local_kinds: vec![
+            ValueKind::Instruction,
+            ValueKind::Instruction,
+            ValueKind::Instruction,
+            ValueKind::Instruction,
+        ],
+        local_types: vec![ptr0_args, ptr0_i32, ptr0_f32, ptr0_i8],
+        instructions: vec![
+            Instruction::Alloca {
+                ty: args_struct,
+                size_ty: i32_ty,
+                size: 1,
+                alignment: 8,
+                in_alloca: false,
+                swift_error: false,
+                address_space: 0,
+                result_ty: ptr0_args,
+            },
+            Instruction::Gep {
+                flags: 1,
+                pointee_ty: args_struct,
+                result_type: ptr0_i32,
+                operands: vec![alloca_result, zero, zero],
+            },
+            Instruction::Gep {
+                flags: 1,
+                pointee_ty: args_struct,
+                result_type: ptr0_f32,
+                operands: vec![alloca_result, zero, one],
+            },
+            Instruction::Store {
+                value: seven,
+                pointer: field_zero,
+                alignment: 4,
+                volatile: false,
+                ordering: 0,
+                syncscope: 0,
+            },
+            Instruction::Store {
+                value: half,
+                pointer: field_one,
+                alignment: 4,
+                volatile: false,
+                ordering: 0,
+                syncscope: 0,
+            },
+            Instruction::Cast {
+                opcode: 11,
+                flags: 0,
+                source_ty: ptr0_args,
+                operand: alloca_result,
+                result_ty: ptr0_i8,
+            },
+            Instruction::Call {
+                calling_convention: 0,
+                tail_kind: 0,
+                fast_math: 0,
+                function_ty: os_log_ty,
+                callee: os_log_slot,
+                args: vec![
+                    null_ptr2,
+                    null_ptr2,
+                    zero,
+                    format_id,
+                    args_pointer,
+                    arg_size,
+                ],
+                varargs: Vec::new(),
+            },
+            Instruction::Ret { operand: None },
+        ],
+        instruction_values: vec![
+            Some(alloca_result),
+            Some(field_zero),
+            Some(field_one),
+            None,
+            None,
+            Some(args_pointer),
+            None,
+            None,
+        ],
+        value_names: Vec::new(),
+        block_names: Vec::new(),
+    };
+    module.functions.push(main_body);
+    module.globals[main_slot as usize].is_proto = false;
+    let outputs = module.metadata.node(Vec::new());
+    let inputs = module.metadata.node(Vec::new());
+    let function = make_function_value(&mut module, main_ty, main_slot);
+    let entry = entry_node(&mut module, function, outputs, inputs);
+    module
+        .metadata
+        .named
+        .push(("air.kernel".to_owned(), vec![MdRef::Item(entry)]));
+    air::encode(&module).unwrap()
+}
+
+#[test]
+fn air_message_instrumentation_decodes_materialized_os_log_arguments() {
+    let bitcode = build_materialized_message_module();
+    let instrumented =
+        air::message::instrument_messages(&bitcode, "main", TraceStage::Compute, 0, 8, &[])
+            .expect("instrument materialized os_log");
+    assert_eq!(instrumented.sites.len(), 1);
+    assert_eq!(instrumented.sites[0].format, "value=%d f=%.2f\n");
+    assert_eq!(
+        instrumented.sites[0].arguments,
+        vec![
+            MessageArgument {
+                kind: ScalarKind::Int32,
+                components: 1,
+            },
+            MessageArgument {
+                kind: ScalarKind::Float32,
+                components: 1,
+            },
+        ]
+    );
+    let decoded = air::decode(&instrumented.bitcode).expect("decode instrumented");
+    let reencoded = air::encode(&decoded).expect("reencode instrumented");
+    air::decode(&reencoded).expect("decode reencoded");
+}
+
+fn build_literal_wrapper_message_module() -> Vec<u8> {
+    let mut module = Module {
+        triple: "air64_v27-apple-macosx15.0.0".to_owned(),
+        datalayout: "e-p:64:64:64".to_owned(),
+        ..Module::default()
+    };
+    let void_ty = add_type(&mut module, Type::Void);
+    let i8_ty = add_type(&mut module, Type::Integer(8));
+    let i32_ty = add_type(&mut module, Type::Integer(32));
+    let i64_ty = add_type(&mut module, Type::Integer(64));
+    let ptr2_i8 = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: i8_ty,
+            address_space: 2,
+        },
+    );
+    let ptr0_i8 = add_type(
+        &mut module,
+        Type::TypedPointer {
+            pointee: i8_ty,
+            address_space: 0,
+        },
+    );
+    let (os_log_slot, os_log_ty) = add_global_function(
+        &mut module,
+        "air.os_log",
+        void_ty,
+        vec![ptr2_i8, ptr2_i8, i32_ty, ptr2_i8, ptr0_i8, i64_ty],
+        false,
+    );
+    let (wrapper_slot, wrapper_ty) = add_global_function(
+        &mut module,
+        "_log_literal",
+        void_ty,
+        vec![ptr2_i8, i64_ty],
+        true,
+    );
+    let (main_slot, main_ty) = add_global_function(&mut module, "main", void_ty, vec![], false);
+    let format_global = add_string_global(&mut module, ".str", b"value=%d\n\0", i8_ty);
+    let null_ptr2 = add_constant(&mut module, ptr2_i8, Constant::Null);
+    let null_ptr = add_constant(&mut module, ptr0_i8, Constant::Null);
+    let zero = i32_const(&mut module, i32_ty, 0);
+    let forty_two = add_constant(
+        &mut module,
+        i32_ty,
+        Constant::Integer {
+            value: 42,
+            width: 32,
+        },
+    );
+    let arg_size = add_constant(
+        &mut module,
+        i64_ty,
+        Constant::Integer {
+            value: 4,
+            width: 64,
+        },
+    );
+    let format_id = module
+        .value_kinds
+        .iter()
+        .position(|kind| matches!(kind, ValueKind::Global(g) if *g == format_global as usize))
+        .unwrap() as u32;
+    let module_count = module.module_value_count();
+    let wrapper_body = FunctionBody {
+        slot: wrapper_slot,
+        first_local: module_count,
+        block_count: 1,
+        local_constants: Vec::new(),
+        local_kinds: vec![ValueKind::Argument, ValueKind::Argument],
+        local_types: vec![ptr2_i8, i64_ty],
+        instructions: vec![
+            Instruction::Call {
+                calling_convention: 0,
+                tail_kind: 0,
+                fast_math: 0,
+                function_ty: os_log_ty,
+                callee: os_log_slot,
+                args: vec![
+                    null_ptr2,
+                    null_ptr2,
+                    zero,
+                    format_id,
+                    null_ptr,
+                    module_count + 1,
+                ],
+                varargs: Vec::new(),
+            },
+            Instruction::Ret { operand: None },
+        ],
+        instruction_values: vec![None, None],
+        value_names: Vec::new(),
+        block_names: Vec::new(),
+    };
+    let main_body = FunctionBody {
+        slot: main_slot,
+        first_local: module_count,
+        block_count: 1,
+        local_constants: Vec::new(),
+        local_kinds: Vec::new(),
+        local_types: Vec::new(),
+        instructions: vec![
+            Instruction::Call {
+                calling_convention: 0,
+                tail_kind: 0,
+                fast_math: 0,
+                function_ty: wrapper_ty,
+                callee: wrapper_slot,
+                args: vec![null_ptr2, arg_size],
+                varargs: vec![forty_two],
+            },
+            Instruction::Ret { operand: None },
+        ],
+        instruction_values: vec![None, None],
+        value_names: Vec::new(),
+        block_names: Vec::new(),
+    };
+    module.functions.push(wrapper_body);
+    module.functions.push(main_body);
+    module.globals[wrapper_slot as usize].is_proto = false;
+    module.globals[main_slot as usize].is_proto = false;
+    let outputs = module.metadata.node(Vec::new());
+    let inputs = module.metadata.node(Vec::new());
+    let function = make_function_value(&mut module, main_ty, main_slot);
+    let entry = entry_node(&mut module, function, outputs, inputs);
+    module
+        .metadata
+        .named
+        .push(("air.kernel".to_owned(), vec![MdRef::Item(entry)]));
+    air::encode(&module).unwrap()
+}
+
+#[test]
+fn air_message_instrumentation_decodes_constant_format_os_log_wrappers() {
+    let bitcode = build_literal_wrapper_message_module();
+    let instrumented =
+        air::message::instrument_messages(&bitcode, "main", TraceStage::Compute, 0, 8, &[])
+            .expect("instrument literal os_log wrapper");
+    assert_eq!(instrumented.sites.len(), 1);
+    assert_eq!(instrumented.sites[0].format, "value=%d\n");
+    assert_eq!(
+        instrumented.sites[0].arguments,
+        vec![MessageArgument {
+            kind: ScalarKind::Int32,
+            components: 1,
+        }]
+    );
+    let decoded = air::decode(&instrumented.bitcode).expect("decode instrumented");
+    air::encode(&decoded).expect("reencode instrumented");
+}
+
 fn build_mesh_module() -> Vec<u8> {
     let mut module = Module {
         triple: "air64_v27-apple-macosx15.0.0".to_owned(),
@@ -399,6 +785,20 @@ fn build_mesh_module() -> Vec<u8> {
         vec![ptr7_mesh, i32_ty, i32_ty, vec4_ty],
         false,
     );
+    let (clip_fn, clip_ty) = add_global_function(
+        &mut module,
+        "air.set_clip_distance_mesh",
+        void_ty,
+        vec![ptr7_mesh, i32_ty, i32_ty, f32_ty],
+        false,
+    );
+    let (pid_fn, pid_ty) = add_global_function(
+        &mut module,
+        "air.set_primitive_id_mesh",
+        void_ty,
+        vec![ptr7_mesh, i32_ty, i32_ty],
+        false,
+    );
     let (pdata_fn, pdata_ty) = add_global_function(
         &mut module,
         "air.set_primitive_data_mesh.v4f32",
@@ -428,6 +828,7 @@ fn build_mesh_module() -> Vec<u8> {
         false,
     );
     let zero = i32_const(&mut module, i32_ty, 0);
+    let _ = i32_const(&mut module, i32_ty, 1);
     let two = i32_const(&mut module, i32_ty, 2);
     let _ = i32_const(&mut module, i32_ty, 4);
     let _ = i32_const(&mut module, i32_ty, 7);
@@ -512,9 +913,27 @@ fn build_mesh_module() -> Vec<u8> {
                 args: vec![mesh_arg, two],
                 varargs: Vec::new(),
             },
+            Instruction::Call {
+                calling_convention: 0,
+                tail_kind: 0,
+                fast_math: 0,
+                function_ty: clip_ty,
+                callee: clip_fn,
+                args: vec![mesh_arg, zero, zero, f1],
+                varargs: Vec::new(),
+            },
+            Instruction::Call {
+                calling_convention: 0,
+                tail_kind: 0,
+                fast_math: 0,
+                function_ty: pid_ty,
+                callee: pid_fn,
+                args: vec![mesh_arg, zero, tid_arg],
+                varargs: Vec::new(),
+            },
             Instruction::Ret { operand: None },
         ],
-        instruction_values: vec![None, None, None, None, None, None],
+        instruction_values: vec![None, None, None, None, None, None, None, None],
         value_names: Vec::new(),
         block_names: Vec::new(),
     };
@@ -554,10 +973,30 @@ fn build_mesh_module() -> Vec<u8> {
         string(&mut module, "air.arg_name"),
         string(&mut module, "tint"),
     );
-    let vertex_list = module
-        .metadata
-        .node(vec![MdRef::Item(pos_out), MdRef::Item(col_out)]);
-    let prim_list = md_node!(module, MdRef::Item(tint_out));
+    let clip_out = md_node!(
+        module,
+        string(&mut module, "air.clip_distance"),
+        string(&mut module, "air.clip_distance_array_size"),
+        metadata_int(&mut module, i32_ty, 2),
+        string(&mut module, "air.arg_type_name"),
+        string(&mut module, "float"),
+        string(&mut module, "air.arg_name"),
+        string(&mut module, "clip"),
+    );
+    let pid_out = md_node!(
+        module,
+        string(&mut module, "air.primitive_id"),
+        string(&mut module, "air.arg_type_name"),
+        string(&mut module, "uint"),
+        string(&mut module, "air.arg_name"),
+        string(&mut module, "primitive_id"),
+    );
+    let vertex_list = module.metadata.node(vec![
+        MdRef::Item(pos_out),
+        MdRef::Item(col_out),
+        MdRef::Item(clip_out),
+    ]);
+    let prim_list = md_node!(module, MdRef::Item(tint_out), MdRef::Item(pid_out));
     let mesh_type = md_node!(
         module,
         string(&mut module, "air.mesh_type_info"),
@@ -607,10 +1046,31 @@ fn air_mesh_instrumentation_mirrors_vertex_primitive_and_index_writes() {
     assert_eq!(instrumented.buffer_index, 1);
     assert_eq!(instrumented.output.max_vertices, 8);
     assert_eq!(instrumented.output.max_primitives, 4);
-    assert_eq!(instrumented.output.vertex_slot.len(), 2);
+    assert_eq!(instrumented.output.vertex_slot.len(), 3);
     assert_eq!(instrumented.output.vertex_slot[0].name, "position");
     assert_eq!(instrumented.output.vertex_slot[1].name, "color");
+    assert_eq!(instrumented.output.vertex_slot[2].name, "clip");
+    assert_eq!(
+        instrumented.output.vertex_slot[2].built_in,
+        Some(MeshBuiltIn::ClipDistance)
+    );
+    assert_eq!(
+        instrumented.output.vertex_slot[2].leaf[0].kind,
+        LeafKind::Vector {
+            scalar: ScalarType {
+                kind: InterfaceScalarKind::Float,
+                width: 32,
+            },
+            count: 2,
+        }
+    );
+    assert_eq!(instrumented.output.primitive_slot.len(), 2);
     assert_eq!(instrumented.output.primitive_slot[0].name, "tint");
+    assert_eq!(instrumented.output.primitive_slot[1].name, "primitive_id");
+    assert_eq!(
+        instrumented.output.primitive_slot[1].built_in,
+        Some(MeshBuiltIn::PrimitiveId)
+    );
     assert!(instrumented.output.index_slot.is_some());
     let decoded = air::decode(&instrumented.bitcode).expect("decode instrumented");
     let interface = air::interface::parse(&decoded);

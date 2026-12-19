@@ -202,6 +202,7 @@ pub enum DrawCall {
     Generated {
         sequences: u32,
         action: lampas_model::vulkan::GeneratedAction,
+        invocation: std::sync::Arc<crate::dgc::GeneratedInvocation>,
     },
 }
 
@@ -6195,6 +6196,28 @@ impl<'a> Walker<'a> {
                         (action, label, reads)
                     }
                 };
+                let invocation = match info {
+                    lampas_model::vulkan::GeneratedCommandsInfo::Ext(info) => {
+                        std::sync::Arc::new(crate::dgc::GeneratedInvocation::Ext {
+                            layout: layout_id,
+                            execution_set: info.execution_set,
+                            indirect: info.indirect,
+                            indirect_size: info.indirect_size,
+                            max_sequence_count: info.max_sequence_count,
+                            sequence_count: info.sequence_count,
+                            max_draw_count: info.max_draw_count,
+                        })
+                    }
+                    lampas_model::vulkan::GeneratedCommandsInfo::Nv(info) => {
+                        std::sync::Arc::new(crate::dgc::GeneratedInvocation::Nv {
+                            layout: layout_id,
+                            streams: info.streams.clone(),
+                            sequences_count: info.sequences_count,
+                            count_buffer: info.count_buffer,
+                            index_buffer: info.index_buffer,
+                        })
+                    }
+                };
                 if action.is_dispatch() {
                     let mut edges = self.dispatch_edges(COMPUTE_BIND_POINT)?;
                     edges.extend(reads);
@@ -6219,7 +6242,11 @@ impl<'a> Walker<'a> {
                         label,
                         action.indexed(),
                         reads,
-                        DrawCall::Generated { sequences, action },
+                        DrawCall::Generated {
+                            sequences,
+                            action,
+                            invocation,
+                        },
                     )?;
                 }
             }

@@ -138,6 +138,18 @@ impl AddressSpace {
         (address < range.end).then_some((range.buffer, address - range.base))
     }
 
+    fn restore(&self, address: u64, device: usize) -> Option<u64> {
+        let ranges = self.captured.get(&device)?;
+        for range in ranges {
+            let replay = *self.replay.get(&range.buffer)?;
+            let size = range.end.checked_sub(range.base)?;
+            if address >= replay && address < replay.checked_add(size)? {
+                return Some(range.base + (address - replay));
+            }
+        }
+        None
+    }
+
     fn replay_address(&self, buffer: ObjectId) -> Result<u64, Error> {
         self.replay
             .get(&buffer)
@@ -789,6 +801,82 @@ impl Patcher {
 
     pub fn relocated(&self) -> &BTreeMap<ObjectId, Vec<Span>> {
         &self.spans
+    }
+
+    pub fn restore_captured(&self, buffer: ObjectId, offset: u64, data: &mut [u8]) {
+        let Some(entries) = self.positions.get(&buffer) else {
+            return;
+        };
+        let end = offset.saturating_add(data.len() as u64);
+        let handle_size = self.handle_size_for(buffer);
+        for position in entries {
+            let width = position.width(handle_size);
+            if width == 0 || position.offset < offset || position.offset.saturating_add(width) > end
+            {
+                continue;
+            }
+            let start = (position.offset - offset) as usize;
+            let slice = &mut data[start..start + width as usize];
+            match position.kind {
+                PatchKind::Address | PatchKind::AddressOptional => {
+                    if width != DEVICE_ADDRESS_BYTES {
+                        continue;
+                    }
+                    let value = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
+                    if value == 0 {
+                        continue;
+                    }
+                    let restored = self
+                        .references
+                        .iter()
+                        .find_map(|(captured, replay)| (*replay == value).then_some(*captured));
+                    let restored = restored.or_else(|| {
+                        let device = self.addresses.device_of(buffer)?;
+                        self.addresses.restore(value, device)
+                    });
+                    if let Some(captured) = restored {
+                        slice.copy_from_slice(&captured.to_le_bytes());
+                    }
+                }
+                PatchKind::Reference => {
+                    if width != DEVICE_ADDRESS_BYTES {
+                        continue;
+                    }
+                    let value = u64::from_le_bytes(slice.try_into().expect("eight bytes"));
+                    if value == 0 {
+                        continue;
+                    }
+                    let restored = self
+                        .references
+                        .iter()
+                        .find_map(|(captured, replay)| (*replay == value).then_some(*captured));
+                    let restored = restored.or_else(|| {
+                        let device = self.addresses.device_of(buffer)?;
+                        self.addresses.restore(value, device)
+                    });
+                    if let Some(captured) = restored {
+                        slice.copy_from_slice(&captured.to_le_bytes());
+                    }
+                }
+                PatchKind::Handle => {
+                    let Some(table) = self
+                        .addresses
+                        .device_of(buffer)
+                        .and_then(|device| self.handle_tables.get(&device))
+                    else {
+                        continue;
+                    };
+                    if let Some((captured, _)) = table
+                        .tokens
+                        .iter()
+                        .find(|(_, replay)| replay.as_slice() == slice)
+                    {
+                        slice.copy_from_slice(captured);
+                    }
+                }
+                PatchKind::NodeIndex => {}
+            }
+        }
     }
 }
 
@@ -1479,6 +1567,8 @@ fn dgc_positions(
                     token.kind,
                     lampas_model::vulkan::indirect::TOKEN_INDEX_BUFFER
                         | lampas_model::vulkan::indirect::TOKEN_VERTEX_BUFFER
+                        | lampas_model::vulkan::indirect::TOKEN_DRAW_COUNT
+                        | lampas_model::vulkan::indirect::TOKEN_DRAW_INDEXED_COUNT
                 ) {
                     continue;
                 }

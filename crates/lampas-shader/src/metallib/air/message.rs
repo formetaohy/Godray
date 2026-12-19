@@ -24,14 +24,25 @@ pub struct MessageInstrumented {
 }
 
 struct WrapperInfo {
-    format_param: Option<u32>,
+    format: WrapperFormat,
+}
+
+enum WrapperFormat {
+    Parameter(u32),
+    Literal(String),
+}
+
+enum SitePayload {
+    Empty,
+    Varargs,
+    Materialized,
 }
 
 struct SitePlan {
     instruction: usize,
     site: MessageSite,
     specs: Vec<MessageFormatArgument>,
-    wrapper_format: Option<u32>,
+    payload: SitePayload,
 }
 
 fn constant_value(module: &Module, id: u32) -> Option<&Constant> {
@@ -179,7 +190,6 @@ fn collect_wrappers(module: &Module) -> BTreeMap<usize, WrapperInfo> {
             continue;
         };
         let param_count = params.len();
-        let mut found = false;
         for instruction in &body.instructions {
             let Instruction::Call { callee, args, .. } = instruction else {
                 continue;
@@ -190,17 +200,302 @@ fn collect_wrappers(module: &Module) -> BTreeMap<usize, WrapperInfo> {
             if callee_value.name != "air.os_log" {
                 continue;
             }
-            found = true;
-            let format_param = args.get(3).and_then(|format| {
-                let local = format.checked_sub(module_count)?;
-                (usize::try_from(local).ok()? < param_count).then_some(local)
-            });
-            wrappers.insert(global_index, WrapperInfo { format_param });
+            let Some(format_value) = args.get(3).copied() else {
+                continue;
+            };
+            let format = match format_value
+                .checked_sub(module_count)
+                .and_then(|local| usize::try_from(local).ok())
+                .filter(|local| *local < param_count)
+            {
+                Some(param) => WrapperFormat::Parameter(param as u32),
+                None => match local_string(module, body, format_value, 0) {
+                    Some(text) => WrapperFormat::Literal(text),
+                    None => continue,
+                },
+            };
+            wrappers.insert(global_index, WrapperInfo { format });
             break;
         }
-        let _ = found;
     }
     wrappers
+}
+
+fn is_pointer_type(module: &Module, ty: u32) -> bool {
+    matches!(
+        module.types.get(ty as usize),
+        Some(Type::TypedPointer { .. } | Type::Pointer { .. })
+    )
+}
+
+fn body_integer(module: &Module, body: &FunctionBody, id: u32) -> Option<i64> {
+    if let Some(value) = module.integer_value(id) {
+        return Some(value);
+    }
+    if id >= module.module_value_count()
+        && let Some(entry) = body
+            .local_constants
+            .get((id - module.module_value_count()) as usize)
+        && let Constant::Integer { value, .. } = &entry.constant
+    {
+        return Some(*value);
+    }
+    None
+}
+
+fn llvm_size_align(module: &Module, ty: u32, depth: u32) -> Option<(i64, i64)> {
+    if depth > 32 {
+        return None;
+    }
+    Some(match module.types.get(ty as usize)? {
+        Type::Void => (0, 1),
+        Type::Integer(1 | 8) => (1, 1),
+        Type::Integer(16) | Type::Half | Type::BFloat => (2, 2),
+        Type::Integer(32) | Type::Float => (4, 4),
+        Type::Integer(64) | Type::Double => (8, 8),
+        Type::TypedPointer { .. } | Type::Pointer { .. } => (8, 8),
+        Type::Vector {
+            count,
+            element,
+            scalable: false,
+        } => {
+            let (element_size, element_align) = llvm_size_align(module, *element, depth + 1)?;
+            let size = element_size.checked_mul(i64::try_from(*count).ok()?)?;
+            let align = element_align.max(
+                i64::try_from(u64::try_from(size.max(1)).ok()?.next_power_of_two().min(16)).ok()?,
+            );
+            (size, align)
+        }
+        Type::Array { count, element } => {
+            let (size, align) = llvm_size_align(module, *element, depth + 1)?;
+            (size.checked_mul(i64::try_from(*count).ok()?)?, align)
+        }
+        Type::Struct {
+            elements, packed, ..
+        } => {
+            let mut offset = 0i64;
+            let mut max_align = 1i64;
+            for element in elements {
+                let (size, align) = llvm_size_align(module, *element, depth + 1)?;
+                max_align = max_align.max(align);
+                if !packed {
+                    let remainder = offset % align;
+                    if remainder != 0 {
+                        offset += align - remainder;
+                    }
+                }
+                offset = offset.checked_add(size)?;
+            }
+            if !packed {
+                let remainder = offset % max_align;
+                if remainder != 0 {
+                    offset += max_align - remainder;
+                }
+            }
+            (offset, max_align)
+        }
+        _ => return None,
+    })
+}
+
+fn instruction_position(body: &FunctionBody, id: u32) -> Option<usize> {
+    body.instruction_values
+        .iter()
+        .position(|value| *value == Some(id))
+}
+
+fn gep_offset(
+    module: &Module,
+    body: &FunctionBody,
+    pointee_ty: u32,
+    operands: &[u32],
+) -> Option<i64> {
+    let first = *operands.first()?;
+    let first_index = body_integer(module, body, first)?;
+    let (size, _) = llvm_size_align(module, pointee_ty, 0)?;
+    let mut offset = first_index.checked_mul(size)?;
+    let mut ty = pointee_ty;
+    for operand in &operands[1..] {
+        let index = body_integer(module, body, *operand)?;
+        match module.types.get(ty as usize)? {
+            Type::Struct {
+                elements, packed, ..
+            } => {
+                let field = usize::try_from(index).ok()?;
+                let mut cursor = 0i64;
+                let mut field_ty = None;
+                for (candidate, element) in elements.iter().enumerate() {
+                    let (element_size, align) = llvm_size_align(module, *element, 0)?;
+                    if !packed {
+                        let remainder = cursor % align;
+                        if remainder != 0 {
+                            cursor += align - remainder;
+                        }
+                    }
+                    if candidate == field {
+                        offset = offset.checked_add(cursor)?;
+                        field_ty = Some(*element);
+                        break;
+                    }
+                    cursor = cursor.checked_add(element_size)?;
+                }
+                ty = field_ty?;
+            }
+            Type::Array { element, .. } | Type::Vector { element, .. } => {
+                let (element_size, _) = llvm_size_align(module, *element, 0)?;
+                offset = offset.checked_add(index.checked_mul(element_size)?)?;
+                ty = *element;
+            }
+            _ => return None,
+        }
+    }
+    Some(offset)
+}
+
+fn trace_pointer(
+    module: &Module,
+    body: &FunctionBody,
+    id: u32,
+    before: usize,
+    depth: u32,
+) -> Option<(u32, i64)> {
+    if depth > 16 || id < module.module_value_count() {
+        return None;
+    }
+    let position = instruction_position(body, id)?;
+    if position >= before {
+        return None;
+    }
+    match body.instructions.get(position)? {
+        Instruction::Alloca { result_ty, .. } => {
+            is_pointer_type(module, *result_ty).then_some((id, 0))
+        }
+        Instruction::Gep {
+            pointee_ty,
+            result_type,
+            operands,
+            ..
+        } => {
+            if !is_pointer_type(module, *result_type) {
+                return None;
+            }
+            let base_id = *operands.first()?;
+            let (base, base_offset) = trace_pointer(module, body, base_id, position, depth + 1)?;
+            let delta = gep_offset(module, body, *pointee_ty, &operands[1..])?;
+            Some((base, base_offset.checked_add(delta)?))
+        }
+        Instruction::Cast {
+            opcode,
+            operand,
+            result_ty,
+            ..
+        } => {
+            if !matches!(*opcode, 11 | 12) || !is_pointer_type(module, *result_ty) {
+                return None;
+            }
+            trace_pointer(module, body, *operand, position, depth + 1)
+        }
+        Instruction::Load {
+            result_ty, pointer, ..
+        } => {
+            if !is_pointer_type(module, *result_ty) {
+                return None;
+            }
+            let (slot_base, slot_offset) =
+                trace_pointer(module, body, *pointer, position, depth + 1)?;
+            let mut stored = None;
+            for (store_position, instruction) in body.instructions.iter().enumerate().take(position)
+            {
+                let Instruction::Store { value, pointer, .. } = instruction else {
+                    continue;
+                };
+                if let Some((store_base, store_offset)) =
+                    trace_pointer(module, body, *pointer, store_position, depth + 1)
+                    && store_base == slot_base
+                    && store_offset == slot_offset
+                {
+                    stored = Some((*value, store_position));
+                }
+            }
+            let (value, store_position) = stored?;
+            trace_pointer(module, body, value, store_position, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn collect_materialized_values(
+    module: &Module,
+    body: &FunctionBody,
+    call_index: usize,
+    base: u32,
+    base_offset: i64,
+    specs: &[MessageFormatArgument],
+    depth: u32,
+) -> Option<Vec<u32>> {
+    if depth > 8 {
+        return None;
+    }
+    let mut stores: BTreeMap<i64, u32> = BTreeMap::new();
+    let mut pointer_stores: Vec<(u32, usize)> = Vec::new();
+    for (position, instruction) in body.instructions.iter().enumerate().take(call_index) {
+        let Instruction::Store { value, pointer, .. } = instruction else {
+            continue;
+        };
+        let Some((store_base, store_offset)) = trace_pointer(module, body, *pointer, position, 0)
+        else {
+            continue;
+        };
+        if store_base != base {
+            continue;
+        }
+        let Some(relative) = store_offset.checked_sub(base_offset) else {
+            continue;
+        };
+        if relative < 0 {
+            continue;
+        }
+        let value_ty = module.value_type(Some(body), *value)?;
+        if is_pointer_type(module, value_ty) {
+            pointer_stores.push((*value, position));
+        } else {
+            stores.insert(relative, *value);
+        }
+    }
+    if stores.len() == specs.len() && (!stores.is_empty() || specs.is_empty()) {
+        return Some(stores.into_values().collect());
+    }
+    if !stores.is_empty() {
+        return None;
+    }
+    for (value, position) in pointer_stores.into_iter().rev() {
+        if let Some((nested_base, nested_offset)) = trace_pointer(module, body, value, position, 0)
+            && let Some(values) = collect_materialized_values(
+                module,
+                body,
+                call_index,
+                nested_base,
+                nested_offset,
+                specs,
+                depth + 1,
+            )
+        {
+            return Some(values);
+        }
+    }
+    None
+}
+
+fn materialized_arguments(
+    module: &Module,
+    body: &FunctionBody,
+    call_index: usize,
+    args: &[u32],
+    specs: &[MessageFormatArgument],
+) -> Option<Vec<u32>> {
+    let pointer = *args.get(4)?;
+    let (base, base_offset) = trace_pointer(module, body, pointer, call_index, 0)?;
+    collect_materialized_values(module, body, call_index, base, base_offset, specs, 0)
 }
 
 struct BuiltinSpec {
@@ -316,39 +611,54 @@ pub fn instrument_messages(
             let format = local_string(&module, &snapshot, format_value, 0)
                 .ok_or_else(|| metal("air.os_log format string is not a constant literal"))?;
             let specs = parse_format(&format)?;
-            if !specs.is_empty() {
-                return Err(metal(
-                    "air.os_log calls with format arguments must be intercepted at their variadic wrapper call site",
-                ));
-            }
+            let payload = if specs.is_empty() {
+                SitePayload::Empty
+            } else {
+                materialized_arguments(
+                    &module,
+                    &snapshot,
+                    instruction_index,
+                    args,
+                    &specs,
+                )
+                .ok_or_else(|| {
+                    metal(format!(
+                        "air.os_log format declares {} argument(s), but they are not materialized as local stores or passed through a variadic os_log wrapper",
+                        specs.len()
+                    ))
+                })?;
+                SitePayload::Materialized
+            };
             let site = site_base
                 .checked_add(plans.len() as u32)
                 .ok_or_else(|| metal("shader message site overflow"))?;
+            let arguments: Vec<MessageArgument> = specs.iter().map(|spec| spec.argument).collect();
             plans.push(SitePlan {
                 instruction: instruction_index,
                 site: MessageSite {
                     site,
                     stage: stage.shader_stage(),
                     format,
-                    arguments: Vec::new(),
+                    arguments,
                 },
                 specs,
-                wrapper_format: None,
+                payload,
             });
             continue;
         }
         let Some(info) = wrappers.get(&callee_index) else {
             continue;
         };
-        let format_param = info.format_param.ok_or_else(|| {
-            metal("os_log wrapper does not pass a format parameter to air.os_log")
-        })?;
-        let format_value = args
-            .get(format_param as usize)
-            .copied()
-            .ok_or_else(|| metal("os_log wrapper call has fewer arguments than its signature"))?;
-        let format = local_string(&module, &snapshot, format_value, 0)
-            .ok_or_else(|| metal("os_log format argument is not a constant literal"))?;
+        let format = match &info.format {
+            WrapperFormat::Parameter(format_param) => {
+                let format_value = args.get(*format_param as usize).copied().ok_or_else(|| {
+                    metal("os_log wrapper call has fewer arguments than its signature")
+                })?;
+                local_string(&module, &snapshot, format_value, 0)
+                    .ok_or_else(|| metal("os_log format argument is not a constant literal"))?
+            }
+            WrapperFormat::Literal(format) => format.clone(),
+        };
         let specs = parse_format(&format)?;
         let payload = match instruction {
             Instruction::Call { varargs, .. } => varargs,
@@ -374,7 +684,7 @@ pub fn instrument_messages(
                 arguments,
             },
             specs,
-            wrapper_format: Some(format_param),
+            payload: SitePayload::Varargs,
         });
     }
     if plans.is_empty() {
@@ -468,17 +778,21 @@ pub fn instrument_messages(
         .clone();
     let mut writes: Vec<(usize, Code)> = Vec::with_capacity(plans.len());
     for plan in &plans {
-        let Instruction::Call { varargs, .. } = snapshot
-            .instructions
-            .get(plan.instruction)
-            .ok_or_else(|| metal("message call instruction is missing"))?
+        let Instruction::Call { args, varargs, .. } =
+            snapshot
+                .instructions
+                .get(plan.instruction)
+                .ok_or_else(|| metal("message call instruction is missing"))?
         else {
             return Err(metal("message call instruction changed"));
         };
-        let payload_values: Vec<u32> = if plan.wrapper_format.is_some() {
-            varargs.clone()
-        } else {
-            Vec::new()
+        let payload_values: Vec<u32> = match &plan.payload {
+            SitePayload::Empty => Vec::new(),
+            SitePayload::Varargs => varargs.clone(),
+            SitePayload::Materialized => {
+                materialized_arguments(&module, &snapshot, plan.instruction, args, &plan.specs)
+                    .ok_or_else(|| metal("materialized os_log arguments changed"))?
+            }
         };
         if payload_values.len() != plan.specs.len() {
             return Err(metal("message call payload changed"));

@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::geometry::{Attribute, Binding, IndexBinding, IndexFormat, Input, Selection};
+use crate::geometry::{Attribute, Binding, DrawState, IndexBinding, IndexFormat, Input, Selection};
 use lampas_core::ObjectId;
+use lampas_frame::dgc::{GeneratedDraw, GeneratedIndexFormat, GeneratedInvocation};
 use lampas_frame::geometry::Error as GeometryError;
-use lampas_frame::{Capture, DrawCall, EventKind, Frame};
+use lampas_frame::{Capture, DrawCall, EventKind, Frame, VertexBindingState};
 use lampas_model::ContentStage;
-use lampas_model::vulkan::{DynamicKind, DynamicState, Object};
+use lampas_model::vulkan::{DynamicKind, DynamicState, GeneratedAction, Object};
 use lampas_replay::{Boundary, BufferRange, Options};
 
 use crate::adapter::Error;
@@ -58,11 +59,22 @@ struct ByteCountPlan {
     first_instance: u32,
 }
 
+struct GeneratedBase {
+    vertex_buffers: Vec<VertexBindingState>,
+    pipeline: Option<ObjectId>,
+    dynamic_restart_enable: Option<bool>,
+    dynamic_restart_index: Option<u32>,
+}
+
 enum Sequence {
     Direct(Draw),
     Multi(Vec<Draw>),
     Indirect(IndirectPlan),
     ByteCount(ByteCountPlan),
+    Generated {
+        invocation: std::sync::Arc<GeneratedInvocation>,
+        base: GeneratedBase,
+    },
 }
 
 struct Plan {
@@ -75,6 +87,7 @@ struct Plan {
     indexed: bool,
     restart: Option<u32>,
     ranges: Vec<BufferRange>,
+    pipeline: Option<ObjectId>,
 }
 
 fn attribute_plan(
@@ -95,6 +108,44 @@ fn attribute_plan(
         offset: u64::from(attribute.offset),
         format,
     })
+}
+
+fn index_format(kind: u32) -> Option<(IndexFormat, u32)> {
+    match kind {
+        0 => Some((IndexFormat::U16, 0xffff)),
+        1 => Some((IndexFormat::U32, 0xffff_ffff)),
+        1_000_264_000 => Some((IndexFormat::U8, 0xff)),
+        _ => None,
+    }
+}
+
+fn generated_index_format(format: GeneratedIndexFormat) -> IndexFormat {
+    match format {
+        GeneratedIndexFormat::U8 => IndexFormat::U8,
+        GeneratedIndexFormat::U16 => IndexFormat::U16,
+        GeneratedIndexFormat::U32 => IndexFormat::U32,
+    }
+}
+
+fn pipeline_restart_enable(
+    dynamic: Option<bool>,
+    pipeline: Option<&lampas_model::vulkan::GraphicsPipeline>,
+) -> bool {
+    match pipeline {
+        Some(pipeline) => {
+            let gated = pipeline.dynamic_states.contains(
+                &DynamicKind::PrimitiveRestartEnable
+                    .vulkan()
+                    .expect("dynamic state"),
+            );
+            if gated {
+                dynamic.unwrap_or(pipeline.primitive_restart)
+            } else {
+                pipeline.primitive_restart
+            }
+        }
+        None => dynamic.unwrap_or(false),
+    }
 }
 
 impl Plan {
@@ -118,6 +169,8 @@ impl Plan {
             .state
             .as_ref()
             .ok_or(GeometryError::MissingState { event })?;
+        let generated = matches!(&call, DrawCall::Generated { .. });
+        let mut pipeline_id = entry.pipeline;
         let pipeline = match entry.pipeline {
             Some(pipeline_id) => {
                 let Some(Object::GraphicsPipeline(pipeline)) =
@@ -131,9 +184,39 @@ impl Plan {
             }
             None => {
                 if state.shader_objects.is_empty() {
-                    return Err(GeometryError::MissingPipeline { event });
+                    let fallback = match &call {
+                        DrawCall::Generated { invocation, .. } => match invocation.as_ref() {
+                            GeneratedInvocation::Ext { execution_set, .. } => capture
+                                .objects
+                                .get(*execution_set)
+                                .map(|entry| &entry.object)
+                                .and_then(|object| match object {
+                                    Object::IndirectExecutionSet(set)
+                                        if set.kind
+                                            == lampas_model::vulkan::indirect::EXECUTION_SET_PIPELINES =>
+                                    {
+                                        set.pipelines.first().copied().filter(|id| !id.is_none())
+                                    }
+                                    _ => None,
+                                }),
+                            GeneratedInvocation::Nv { .. } => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(id) = fallback {
+                        let Some(Object::GraphicsPipeline(pipeline)) =
+                            capture.objects.get(id).map(|entry| &entry.object)
+                        else {
+                            return Err(GeometryError::MissingPipelineObject { pipeline: id });
+                        };
+                        pipeline_id = Some(id);
+                        Some(pipeline)
+                    } else {
+                        return Err(GeometryError::MissingPipeline { event });
+                    }
+                } else {
+                    None
                 }
-                None
             }
         };
         let dynamic = state.dynamic.iter().rev().find_map(|state| match state {
@@ -171,6 +254,9 @@ impl Plan {
                 .iter()
                 .find(|candidate| candidate.binding == binding.binding)
             else {
+                if generated {
+                    continue;
+                }
                 return Err(GeometryError::MissingVertexBinding {
                     location: attributes
                         .iter()
@@ -181,6 +267,9 @@ impl Plan {
                 });
             };
             if vertex.buffer.is_none() {
+                if generated {
+                    continue;
+                }
                 return Err(GeometryError::MissingVertexBinding {
                     location: attributes
                         .iter()
@@ -231,27 +320,32 @@ impl Plan {
                 _ => false,
             },
         };
+        let dynamic_restart_enable = match state.dynamic(DynamicKind::PrimitiveRestartEnable) {
+            Some(DynamicState::PrimitiveRestartEnable(value)) => Some(*value),
+            _ => None,
+        };
+        let dynamic_restart_index = match state.dynamic(DynamicKind::PrimitiveRestartIndex) {
+            Some(DynamicState::PrimitiveRestartIndex(value)) => Some(*value),
+            _ => None,
+        };
+        let indexed_call = match &call {
+            DrawCall::Indexed { .. }
+            | DrawCall::Indirect { indexed: true, .. }
+            | DrawCall::IndirectCount { indexed: true, .. }
+            | DrawCall::Multi { indexed: true, .. } => true,
+            DrawCall::Generated { action, .. } => action.indexed(),
+            _ => false,
+        };
         let mut index_restart = None;
-        let index = match (&call, &state.index_buffer) {
-            (
-                DrawCall::Indexed { .. }
-                | DrawCall::Indirect { indexed: true, .. }
-                | DrawCall::IndirectCount { indexed: true, .. }
-                | DrawCall::Multi { indexed: true, .. },
-                Some(binding),
-            ) => {
-                let (format, restart) = match binding.index_type {
-                    0 => (IndexFormat::U16, 0xffffu32),
-                    1 => (IndexFormat::U32, 0xffff_ffff),
-                    1_000_264_000 => (IndexFormat::U8, 0xff),
-                    kind => {
-                        return Err(GeometryError::UnsupportedIndexType { event, kind });
-                    }
+        let index = match (indexed_call, &state.index_buffer) {
+            (true, Some(binding)) => {
+                let Some((format, restart)) = index_format(binding.index_type) else {
+                    return Err(GeometryError::UnsupportedIndexType {
+                        event,
+                        kind: binding.index_type,
+                    });
                 };
-                let restart = match state.dynamic(DynamicKind::PrimitiveRestartIndex) {
-                    Some(DynamicState::PrimitiveRestartIndex(value)) => *value,
-                    _ => restart,
-                };
+                let restart = dynamic_restart_index.unwrap_or(restart);
                 note(binding.buffer)?;
                 index_restart = restart_enable.then_some(restart);
                 Some(IndexBinding {
@@ -404,14 +498,46 @@ impl Plan {
                     false,
                 )
             }
-            DrawCall::Generated { .. } => {
-                return Err(GeometryError::UnsupportedGenerated { event });
+            DrawCall::Generated {
+                invocation, action, ..
+            } => {
+                let indexed = match action {
+                    GeneratedAction::Draw
+                    | GeneratedAction::DrawIndexed
+                    | GeneratedAction::DrawCount
+                    | GeneratedAction::DrawIndexedCount => action.indexed(),
+                    GeneratedAction::MeshTasks
+                    | GeneratedAction::MeshTasksCount
+                    | GeneratedAction::MeshTasksCountNv => {
+                        return Err(GeometryError::UnsupportedDraw("mesh tasks"));
+                    }
+                    GeneratedAction::Dispatch | GeneratedAction::TraceRays => {
+                        return Err(GeometryError::UnsupportedDraw(
+                            "compute or ray tracing commands",
+                        ));
+                    }
+                };
+                for buffer in invocation.primary_buffers() {
+                    note(buffer)?;
+                }
+                (
+                    Sequence::Generated {
+                        invocation,
+                        base: GeneratedBase {
+                            vertex_buffers: state.vertex_buffers.clone(),
+                            pipeline: entry.pipeline,
+                            dynamic_restart_enable,
+                            dynamic_restart_index,
+                        },
+                    },
+                    indexed,
+                )
             }
             DrawCall::Cluster { .. } | DrawCall::ClusterIndirect { .. } => {
                 return Err(GeometryError::UnsupportedDraw("cluster culling"));
             }
         };
-        if indexed && index.is_none() {
+        if indexed && index.is_none() && !generated {
             return Err(GeometryError::UnsupportedDraw(
                 "an indexed draw without an index buffer",
             ));
@@ -426,11 +552,42 @@ impl Plan {
             indexed,
             restart: index_restart,
             ranges,
+            pipeline: pipeline_id,
         })
     }
 
     fn ranges(&self) -> &[BufferRange] {
         &self.ranges
+    }
+
+    fn extra_buffers(
+        &self,
+        capture: &Capture,
+        contents: &BTreeMap<ObjectId, Vec<u8>>,
+    ) -> Result<Vec<BufferRange>, GeometryError> {
+        let Sequence::Generated { invocation, .. } = &self.sequence else {
+            return Ok(Vec::new());
+        };
+        let referenced = invocation
+            .referenced_buffers(capture, contents)
+            .map_err(GeometryError::Generated)?;
+        let mut ranges = Vec::new();
+        for buffer in referenced {
+            if contents.contains_key(&buffer) {
+                continue;
+            }
+            let Some(Object::Buffer(object)) =
+                capture.objects.get(buffer).map(|entry| &entry.object)
+            else {
+                return Err(GeometryError::MissingBuffer { buffer });
+            };
+            ranges.push(BufferRange {
+                buffer,
+                offset: 0,
+                size: object.size,
+            });
+        }
+        Ok(ranges)
     }
 
     fn draws(&self, contents: &BTreeMap<ObjectId, Vec<u8>>) -> Result<Vec<Draw>, GeometryError> {
@@ -443,6 +600,9 @@ impl Plan {
         match &self.sequence {
             Sequence::Direct(draw) => Ok(vec![*draw]),
             Sequence::Multi(draws) => Ok(draws.clone()),
+            Sequence::Generated { .. } => Err(GeometryError::UnsupportedDraw(
+                "generated commands require buffer decoding",
+            )),
             Sequence::Indirect(indirect) => {
                 let count = self.indirect_count(buffer, *indirect)?;
                 let data = buffer(indirect.buffer)?;
@@ -589,10 +749,151 @@ impl Plan {
         }
     }
 
+    fn generated_state(
+        &self,
+        capture: &Capture,
+        base: &GeneratedBase,
+        draw: &GeneratedDraw,
+    ) -> Result<DrawState, GeometryError> {
+        let selected_id = draw.pipeline.or(base.pipeline).or(self.pipeline);
+        let selected_pipeline = match selected_id {
+            Some(id) => match capture.objects.get(id).map(|entry| &entry.object) {
+                Some(Object::GraphicsPipeline(pipeline)) => Some(pipeline.as_ref()),
+                _ => return Err(GeometryError::MissingPipelineObject { pipeline: id }),
+            },
+            None => None,
+        };
+        let generated_attributes = if selected_id != self.pipeline
+            && let Some(pipeline) = selected_pipeline
+        {
+            Some(
+                pipeline
+                    .vertex_attributes
+                    .iter()
+                    .map(attribute_plan)
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
+        let attributes = generated_attributes
+            .as_deref()
+            .unwrap_or(self.attributes.as_slice());
+        let mut raw: BTreeMap<u32, (ObjectId, u64, Option<u64>)> = base
+            .vertex_buffers
+            .iter()
+            .map(|binding| {
+                (
+                    binding.binding,
+                    (binding.buffer, binding.offset, binding.stride),
+                )
+            })
+            .collect();
+        for (&binding, override_binding) in &draw.bindings {
+            let stride = override_binding
+                .stride
+                .or_else(|| raw.get(&binding).and_then(|(_, _, stride)| *stride));
+            raw.insert(
+                binding,
+                (override_binding.buffer, override_binding.offset, stride),
+            );
+        }
+        let mut bindings: BTreeMap<u32, Binding> = BTreeMap::new();
+        for attribute in attributes {
+            if bindings.contains_key(&attribute.binding) {
+                continue;
+            }
+            let Some((buffer, offset, stride)) = raw.get(&attribute.binding).copied() else {
+                continue;
+            };
+            let pipeline_binding = selected_pipeline.and_then(|pipeline| {
+                pipeline
+                    .vertex_bindings
+                    .iter()
+                    .find(|binding| binding.binding == attribute.binding)
+            });
+            bindings.insert(
+                attribute.binding,
+                Binding {
+                    binding: attribute.binding,
+                    buffer,
+                    offset,
+                    stride: stride
+                        .or_else(|| pipeline_binding.map(|binding| u64::from(binding.stride)))
+                        .unwrap_or(0),
+                    per_instance: pipeline_binding.is_some_and(|binding| binding.input_rate == 1),
+                    divisor: pipeline_binding.map_or(1, |binding| binding.divisor.max(1)),
+                },
+            );
+        }
+        let index = draw.index.map_or(self.index, |binding| {
+            Some(IndexBinding {
+                buffer: binding.buffer,
+                offset: binding.offset,
+                format: generated_index_format(binding.format),
+            })
+        });
+        let restart_enabled =
+            pipeline_restart_enable(base.dynamic_restart_enable, selected_pipeline);
+        let restart = restart_enabled.then(|| match draw.index {
+            Some(index) => index.format.restart(),
+            None => base
+                .dynamic_restart_index
+                .or_else(|| self.index.map(|index| index.format.default_restart()))
+                .unwrap_or(0xffff_ffff),
+        });
+        Ok(DrawState {
+            indexed: draw.indexed,
+            attributes: generated_attributes,
+            bindings: bindings.into_values().collect(),
+            index,
+            restart,
+        })
+    }
+
     fn input(
         &self,
+        capture: &Capture,
         contents: &BTreeMap<ObjectId, Vec<u8>>,
     ) -> Result<(Input, Vec<crate::DrawParameters>), GeometryError> {
+        if let Sequence::Generated { invocation, base } = &self.sequence {
+            let decoded = invocation
+                .decode(capture, contents)
+                .map_err(GeometryError::Generated)?;
+            let mut draws = Vec::with_capacity(decoded.len());
+            let mut draw_states = BTreeMap::new();
+            for generated in &decoded {
+                draws.push(Draw {
+                    vertex_count: generated.vertex_count,
+                    index_count: generated.index_count,
+                    instance_count: generated.instance_count,
+                    first_vertex: generated.first_vertex,
+                    first_index: generated.first_index,
+                    vertex_offset: generated.vertex_offset,
+                    first_instance: generated.first_instance,
+                    sub: generated.sub,
+                });
+                draw_states.insert(
+                    generated.sub,
+                    self.generated_state(capture, base, generated)?,
+                );
+            }
+            let parameters: Vec<crate::DrawParameters> =
+                draws.iter().copied().map(Draw::parameters).collect();
+            let input = Input {
+                event: self.event,
+                label: self.label.clone(),
+                indexed: self.indexed,
+                indirect: true,
+                draws: parameters.clone(),
+                attributes: self.attributes.clone(),
+                bindings: self.bindings.clone(),
+                index: self.index,
+                restart: self.restart,
+                draw_states,
+            };
+            return Ok((input, parameters));
+        }
         let draws: Vec<Draw> = self.draws(contents)?;
         let parameters: Vec<crate::DrawParameters> =
             draws.into_iter().map(Draw::parameters).collect();
@@ -1215,31 +1516,37 @@ pub fn geometry_text(
         .iter()
         .find(|candidate| candidate.id.raw() == event)
         .expect("geometry event checked present");
-    let probe = lampas_replay::read_buffers(
-        capture,
-        &Options {
-            compare: false,
-            validate,
-            profile: false,
-            boundary: Some(Boundary {
-                event,
-                depth: entry.depth,
-                resource: None,
-                probe: None,
-            }),
-            target: None,
-            frame: Some(frame_index),
-            variant: None,
-            overrides: Default::default(),
-        },
-        plan.ranges(),
-    )?;
-    let contents: BTreeMap<ObjectId, Vec<u8>> = probe
+    let options = || Options {
+        compare: false,
+        validate,
+        profile: false,
+        boundary: Some(Boundary {
+            event,
+            depth: entry.depth,
+            resource: None,
+            probe: None,
+        }),
+        target: None,
+        frame: Some(frame_index),
+        variant: None,
+        overrides: Default::default(),
+    };
+    let probe = lampas_replay::read_buffers(capture, &options(), plan.ranges())?;
+    let mut validation = probe.validation;
+    let mut contents: BTreeMap<ObjectId, Vec<u8>> = probe
         .value
         .into_iter()
         .map(|read| (read.buffer, read.data))
         .collect();
-    let (input, list) = plan.input(&contents)?;
+    let extra = plan.extra_buffers(capture, &contents)?;
+    if !extra.is_empty() {
+        let extra_read = lampas_replay::read_buffers(capture, &options(), &extra)?;
+        lampas_replay::merge_validation(&mut validation, extra_read.validation);
+        for read in extra_read.value {
+            contents.insert(read.buffer, read.data);
+        }
+    }
+    let (input, list) = plan.input(capture, &contents)?;
     let mut text = String::new();
     match sub {
         Some(sub) => {
@@ -1271,7 +1578,10 @@ pub fn geometry_text(
                 event,
                 plan.label.as_str(),
                 plan.indexed,
-                matches!(&plan.sequence, Sequence::Indirect(_)),
+                matches!(
+                    &plan.sequence,
+                    Sequence::Indirect(_) | Sequence::Generated { .. }
+                ),
                 &list,
             ));
             if let Some(count) = count {
@@ -1292,6 +1602,6 @@ pub fn geometry_text(
     }
     Ok(lampas_replay::ProbeResult {
         value: text,
-        validation: probe.validation,
+        validation,
     })
 }

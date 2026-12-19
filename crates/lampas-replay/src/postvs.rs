@@ -43,7 +43,143 @@ pub(crate) struct Sub {
     pub(crate) stream: Vec<u32>,
 }
 
+pub(crate) fn complete_generated_contents(
+    capture: &Capture,
+    options: &Options,
+    call: &DrawCall,
+    contents: &mut BTreeMap<ObjectId, Vec<u8>>,
+    validation: &mut Option<ValidationReport>,
+) -> Result<(), Error> {
+    let DrawCall::Generated { invocation, .. } = call else {
+        return Ok(());
+    };
+    let referenced = invocation
+        .referenced_buffers(capture, contents)
+        .map_err(|error| Error::UnsupportedCapture(format!("generated commands: {error}")))?;
+    let mut ranges = Vec::new();
+    for buffer in referenced {
+        if contents.contains_key(&buffer) {
+            continue;
+        }
+        let Some(entry) = capture.objects.get(buffer) else {
+            return Err(Error::MissingObject(buffer.raw()));
+        };
+        let Object::Buffer(object) = &entry.object else {
+            return Err(Error::MissingObject(buffer.raw()));
+        };
+        ranges.push(crate::replay::BufferRange {
+            buffer,
+            offset: 0,
+            size: object.size,
+        });
+    }
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let read = crate::replay::read_buffers(capture, options, &ranges)?;
+    merge_validation(validation, read.validation);
+    for read in read.value {
+        contents.insert(read.buffer, read.data);
+    }
+    Ok(())
+}
+
+fn read_index_stream(
+    contents: &BTreeMap<ObjectId, Vec<u8>>,
+    buffer: ObjectId,
+    offset: u64,
+    width: u64,
+    count: u32,
+    first_index: u32,
+    restart: Option<u32>,
+) -> Result<(u32, Vec<u32>), Error> {
+    let data = contents
+        .get(&buffer)
+        .ok_or(Error::MissingObject(buffer.raw()))?;
+    let mut stream = Vec::with_capacity(count as usize);
+    let mut highest = 0u32;
+    for position in 0..count {
+        let byte = offset
+            .saturating_add(u64::from(first_index).saturating_add(u64::from(position)) * width);
+        let Some(value) = read_index(data, byte, width) else {
+            break;
+        };
+        if restart == Some(value) {
+            stream.push(u32::MAX);
+            continue;
+        }
+        highest = highest.max(value);
+        stream.push(value);
+    }
+    Ok((highest, stream))
+}
+
+fn expand_generated(
+    capture: &Capture,
+    invocation: &lampas_frame::dgc::GeneratedInvocation,
+    contents: &BTreeMap<ObjectId, Vec<u8>>,
+    index_buffer: Option<ObjectId>,
+    restart: Option<u32>,
+    index_offset: u64,
+    index_type: u32,
+) -> Result<Vec<Sub>, Error> {
+    let decoded = invocation
+        .decode(capture, contents)
+        .map_err(|error| Error::UnsupportedCapture(format!("generated commands: {error}")))?;
+    let mut subs = Vec::new();
+    for draw in decoded {
+        if draw.instance_count == 0
+            || (draw.indexed && draw.index_count == 0)
+            || (!draw.indexed && draw.vertex_count == 0)
+        {
+            continue;
+        }
+        let mut max_index = draw.vertex_count.saturating_sub(1);
+        let mut stream = Vec::new();
+        if draw.indexed {
+            let (buffer, offset, width, restart) = match draw.index {
+                Some(index) => (
+                    index.buffer,
+                    index.offset,
+                    u64::from(index.format.bytes()),
+                    restart.map(|_| index.format.restart()),
+                ),
+                None => {
+                    let buffer = index_buffer.ok_or(Error::MissingObject(0))?;
+                    (buffer, index_offset, index_width(index_type)?, restart)
+                }
+            };
+            let (highest, values) = read_index_stream(
+                contents,
+                buffer,
+                offset,
+                width,
+                draw.index_count,
+                draw.first_index,
+                restart,
+            )?;
+            max_index = highest;
+            stream = values;
+        }
+        subs.push(Sub {
+            sub: draw.sub,
+            vertex_count: draw.vertex_count,
+            index_count: draw.index_count,
+            instance_count: draw.instance_count,
+            first_vertex: draw.first_vertex,
+            first_index: draw.first_index,
+            vertex_offset: draw.vertex_offset,
+            first_instance: draw.first_instance,
+            indexed: draw.indexed,
+            max_index,
+            stream,
+        });
+    }
+    Ok(subs)
+}
+
 pub(crate) fn expand(
+    capture: &Capture,
     index_buffer: Option<ObjectId>,
     call: &DrawCall,
     indexed: bool,
@@ -52,6 +188,17 @@ pub(crate) fn expand(
     index_offset: u64,
     index_type: u32,
 ) -> Result<Vec<Sub>, Error> {
+    if let DrawCall::Generated { invocation, .. } = call {
+        return expand_generated(
+            capture,
+            invocation,
+            contents,
+            index_buffer,
+            restart,
+            index_offset,
+            index_type,
+        );
+    }
     let mut raw: Vec<(u32, u32, u32, u32, u32, i32, u32)> = Vec::new();
     match call {
         DrawCall::Vertices {
@@ -172,26 +319,18 @@ pub(crate) fn expand(
         let mut stream = Vec::new();
         if indexed {
             let index_buffer = index_buffer.ok_or(Error::MissingObject(0))?;
-            let data = contents
-                .get(&index_buffer)
-                .ok_or(Error::MissingObject(index_buffer.raw()))?;
             let width = index_width(index_type)?;
-            let mut highest = 0u32;
-            for position in 0..index_count {
-                let byte = index_offset.saturating_add(
-                    u64::from(first_index).saturating_add(u64::from(position)) * width,
-                );
-                let Some(value) = read_index(data, byte, width) else {
-                    break;
-                };
-                if restart == Some(value) {
-                    stream.push(u32::MAX);
-                    continue;
-                }
-                highest = highest.max(value);
-                stream.push(value);
-            }
+            let (highest, values) = read_index_stream(
+                contents,
+                index_buffer,
+                index_offset,
+                width,
+                index_count,
+                first_index,
+                restart,
+            )?;
             max_index = highest;
+            stream = values;
         }
         subs.push(Sub {
             sub: sub_index as u32,
@@ -349,25 +488,54 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<VertexPlan, Error> 
             | DrawCall::Indirect { indexed: true, .. }
             | DrawCall::IndirectCount { indexed: true, .. }
             | DrawCall::Multi { indexed: true, .. }
-    );
+    ) || match &call {
+        DrawCall::Generated { action, .. } => action.indexed(),
+        _ => false,
+    };
+    let generated = matches!(&call, DrawCall::Generated { .. });
     let mut read_buffers = Vec::new();
-    if indexed {
-        let buffer = index_buffer.ok_or_else(|| {
-            Error::UnsupportedCapture(
-                "vertex export of an indexed draw without an index buffer".to_owned(),
-            )
-        })?;
-        read_buffers.push(buffer);
+    let mut push_buffer = |buffer: ObjectId| {
+        if !read_buffers.contains(&buffer) {
+            read_buffers.push(buffer);
+        }
+    };
+    if let Some(buffer) = index_buffer
+        && (indexed || generated)
+    {
+        push_buffer(buffer);
+    }
+    if indexed && index_buffer.is_none() && !generated {
+        return Err(Error::UnsupportedCapture(
+            "vertex export of an indexed draw without an index buffer".to_owned(),
+        ));
     }
     match &call {
-        DrawCall::Indirect { buffer, .. } => read_buffers.push(*buffer),
+        DrawCall::Indirect { buffer, .. } => push_buffer(*buffer),
         DrawCall::IndirectCount {
             buffer,
             count_buffer,
             ..
         } => {
-            read_buffers.push(*buffer);
-            read_buffers.push(*count_buffer);
+            push_buffer(*buffer);
+            push_buffer(*count_buffer);
+        }
+        DrawCall::Generated {
+            invocation, action, ..
+        } => {
+            if !matches!(
+                action,
+                lampas_model::vulkan::GeneratedAction::Draw
+                    | lampas_model::vulkan::GeneratedAction::DrawIndexed
+                    | lampas_model::vulkan::GeneratedAction::DrawCount
+                    | lampas_model::vulkan::GeneratedAction::DrawIndexedCount
+            ) {
+                return Err(Error::UnsupportedCapture(
+                    "vertex export of this draw shape".to_owned(),
+                ));
+            }
+            for buffer in invocation.primary_buffers() {
+                push_buffer(buffer);
+            }
         }
         _ => {}
     }
@@ -432,7 +600,15 @@ pub fn extract_vertex(
             contents.insert(read.buffer, read.data);
         }
     }
+    complete_generated_contents(
+        capture,
+        &options(),
+        &plan.call,
+        &mut contents,
+        &mut validation,
+    )?;
     let subs = expand(
+        capture,
         plan.index_buffer,
         &plan.call,
         plan.indexed,

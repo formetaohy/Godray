@@ -41,6 +41,7 @@ pub struct OutputDescriptor {
     pub location_count: Option<u32>,
     pub render_target: Option<u32>,
     pub data_index: Option<u32>,
+    pub clip_distance_array_size: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +308,7 @@ fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescri
     let mut location_count = None;
     let mut render_target = None;
     let mut data_index = None;
+    let mut clip_distance_array_size = None;
     let mut index = 0usize;
     while index < fields.len() {
         let reference = fields[index];
@@ -368,6 +370,13 @@ fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescri
                     }
                     index += 2;
                 }
+                "air.clip_distance_array_size" => {
+                    clip_distance_array_size = fields
+                        .get(index + 1)
+                        .and_then(|value| md_integer(module, *value))
+                        .and_then(|value| u32::try_from(value).ok());
+                    index += 2;
+                }
                 "air.raster_order_group" => index += 2,
                 _ => index += 1,
             }
@@ -383,6 +392,7 @@ fn parse_output_fields(module: &Module, fields: &[MdRef]) -> Option<OutputDescri
         location_count,
         render_target,
         data_index,
+        clip_distance_array_size,
     })
 }
 

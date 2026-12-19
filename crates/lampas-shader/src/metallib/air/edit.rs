@@ -291,12 +291,13 @@ impl Module {
     pub fn append_global(&mut self, global: GlobalValue) -> Result<u32> {
         let old_globals = self.globals.len() as u32;
         self.remap_value_ids(|id| if id < old_globals { id } else { id + 1 })?;
-        let id = self.globals.len() as u32;
+        let id = old_globals;
         let type_id = global.type_id;
         let address_space = global.address_space;
         let kind = global.kind;
         self.globals.push(global);
-        self.value_kinds.push(ValueKind::Global(id as usize));
+        self.value_kinds
+            .insert(id as usize, ValueKind::Global(id as usize));
         let pointer = self.ensure_type(Type::TypedPointer {
             pointee: type_id,
             address_space: if kind == GlobalKind::Variable {
@@ -305,7 +306,7 @@ impl Module {
                 0
             },
         });
-        self.value_types.push(pointer);
+        self.value_types.insert(id as usize, pointer);
         let module_count = self.module_value_count();
         for body in &mut self.functions {
             body.first_local = module_count;

@@ -98,27 +98,56 @@ fn plan(capture: &Capture, frame: u32, event: u32) -> Result<GeometryPlan, Error
             | DrawCall::Indirect { indexed: true, .. }
             | DrawCall::IndirectCount { indexed: true, .. }
             | DrawCall::Multi { indexed: true, .. }
-    );
+    ) || match &call {
+        DrawCall::Generated { action, .. } => action.indexed(),
+        _ => false,
+    };
+    let generated = matches!(&call, DrawCall::Generated { .. });
     let mut read_buffers = Vec::new();
-    if indexed {
-        let buffer = index_buffer.ok_or_else(|| {
-            Error::UnsupportedCapture(
-                "geometry extraction of an indexed draw without an index buffer".to_owned(),
-            )
-        })?;
-        read_buffers.push(buffer);
+    let mut push_buffer = |buffer: ObjectId| {
+        if !read_buffers.contains(&buffer) {
+            read_buffers.push(buffer);
+        }
+    };
+    if let Some(buffer) = index_buffer
+        && (indexed || generated)
+    {
+        push_buffer(buffer);
+    }
+    if indexed && index_buffer.is_none() && !generated {
+        return Err(Error::UnsupportedCapture(
+            "geometry extraction of an indexed draw without an index buffer".to_owned(),
+        ));
     }
     match &call {
-        DrawCall::Indirect { buffer, .. } => read_buffers.push(*buffer),
+        DrawCall::Indirect { buffer, .. } => push_buffer(*buffer),
         DrawCall::IndirectCount {
             buffer,
             count_buffer,
             ..
         } => {
-            read_buffers.push(*buffer);
-            read_buffers.push(*count_buffer);
+            push_buffer(*buffer);
+            push_buffer(*count_buffer);
         }
         DrawCall::Vertices { .. } | DrawCall::Indexed { .. } | DrawCall::Multi { .. } => {}
+        DrawCall::Generated {
+            invocation, action, ..
+        } => {
+            if !matches!(
+                action,
+                lampas_model::vulkan::GeneratedAction::Draw
+                    | lampas_model::vulkan::GeneratedAction::DrawIndexed
+                    | lampas_model::vulkan::GeneratedAction::DrawCount
+                    | lampas_model::vulkan::GeneratedAction::DrawIndexedCount
+            ) {
+                return Err(Error::UnsupportedCapture(
+                    "geometry extraction of this draw shape".to_owned(),
+                ));
+            }
+            for buffer in invocation.primary_buffers() {
+                push_buffer(buffer);
+            }
+        }
         _ => {
             return Err(Error::UnsupportedCapture(
                 "geometry extraction of this draw shape".to_owned(),
@@ -265,7 +294,15 @@ pub fn extract_geometry(
             contents.insert(read.buffer, read.data);
         }
     }
+    crate::postvs::complete_generated_contents(
+        capture,
+        &options(),
+        &plan.call,
+        &mut contents,
+        &mut validation,
+    )?;
     let subs = crate::postvs::expand(
+        capture,
         plan.index_buffer,
         &plan.call,
         plan.indexed,

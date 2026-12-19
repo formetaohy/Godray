@@ -691,6 +691,9 @@ impl QueryJournal {
     }
 }
 
+pub const DGC_TOKEN_BIND: u8 = 0;
+pub const DGC_TOKEN_COUNT: u8 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DgcTokenRange {
     pub stream: lampas_core::ObjectId,
@@ -698,6 +701,11 @@ pub struct DgcTokenRange {
     pub stride: u64,
     pub sequences: u32,
     pub token_offset: u32,
+    pub count_buffer: lampas_core::ObjectId,
+    pub count_offset: u64,
+    pub index_buffer: lampas_core::ObjectId,
+    pub index_offset: u64,
+    pub kind: u8,
 }
 
 pub struct RecordingScan {

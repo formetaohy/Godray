@@ -77,6 +77,14 @@ impl IndexFormat {
             _ => None,
         }
     }
+
+    pub const fn default_restart(self) -> u32 {
+        match self {
+            Self::U8 => 0xff,
+            Self::U16 => 0xffff,
+            Self::U32 => 0xffff_ffff,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
