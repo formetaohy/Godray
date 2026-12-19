@@ -178,7 +178,9 @@ fn direct3d12_views_cover_events_frames_and_explicit_passes() {
     d3d12_file::write(&path, &records).unwrap();
     let capture = d3d12_file::Capture::load(&path, Verification::Complete).unwrap();
 
-    let events = lampas_query::adapter::direct3d::view::events_view(&capture, 1, false, Some(2));
+    let filter = lampas_query::EventFilter::default();
+    let events =
+        lampas_query::adapter::direct3d::view::events_view(&capture, 1, &filter, false, Some(2));
     assert_eq!(events.frame, 1);
     assert_eq!(events.total, 4);
     assert_eq!(events.events.len(), 2);
@@ -186,7 +188,8 @@ fn direct3d12_views_cover_events_frames_and_explicit_passes() {
     assert_eq!(events.events[0].kind, "render-pass");
     assert_eq!(events.events[1].kind, "draw");
     assert_eq!(events.events[1].draw.as_ref().unwrap().vertex_count, 3);
-    let draws = lampas_query::adapter::direct3d::view::events_view(&capture, 1, true, None);
+    let draws =
+        lampas_query::adapter::direct3d::view::events_view(&capture, 1, &filter, true, None);
     assert_eq!(draws.total, 2);
     assert_eq!(draws.events[0].id, 2);
     assert_eq!(draws.events[1].id, 4);
@@ -333,7 +336,13 @@ fn direct3d11_views_derive_passes_and_summarize_frames() {
     ];
     d3d11::write(&path, &records).unwrap();
     let capture = d3d11::Capture::load(&path, Verification::Complete).unwrap();
-    let events = lampas_query::adapter::direct3d11::events_view(&capture, 1, true, None);
+    let events = lampas_query::adapter::direct3d11::events_view(
+        &capture,
+        1,
+        &lampas_query::EventFilter::default(),
+        true,
+        None,
+    );
     assert_eq!(events.total, 2);
     assert_eq!(events.events[0].id, 2);
     assert_eq!(events.events[0].draw.as_ref().unwrap().vertex_count, 3);
@@ -435,7 +444,13 @@ fn metal_views_report_render_pass_attachments_and_events() {
     ];
     metal_file::write(&path, &records).unwrap();
     let capture = metal_file::Capture::load(&path, Verification::Complete).unwrap();
-    let events = lampas_query::adapter::metal::events_view(&capture, 1, true, None);
+    let events = lampas_query::adapter::metal::events_view(
+        &capture,
+        1,
+        &lampas_query::EventFilter::default(),
+        true,
+        None,
+    );
     assert_eq!(events.total, 1);
     assert_eq!(events.events.len(), 1);
     assert_eq!(events.events[0].id, 2);

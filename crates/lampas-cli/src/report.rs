@@ -508,17 +508,34 @@ pub fn lossy_summary(lossy: &[lampas_frame::LossyContent]) -> String {
         .join("; ")
 }
 
-pub fn events(capture: &Capture, frame: &Frame, only_draws: bool, limit: Option<usize>) -> String {
+pub fn events(
+    capture: &Capture,
+    frame: &Frame,
+    filter: &lampas_query::EventFilter,
+    only_draws: bool,
+    limit: Option<usize>,
+) -> String {
+    let query = lampas_query::adapter::vulkan::query_frame(capture, frame);
+    let allowed: Option<BTreeSet<u32>> = (!filter.is_empty()).then(|| {
+        query
+            .events
+            .iter()
+            .filter(|event| filter.matches(event))
+            .map(|event| event.id)
+            .collect()
+    });
+    let matches = |event: &lampas_frame::Event| {
+        (!only_draws || matches!(event.kind, EventKind::Draw | EventKind::Dispatch))
+            && allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&event.id.raw()))
+    };
     let mut out = String::new();
     out.push_str("event depth kind queue submit [p=] [dep=] label\n");
     let mut shown = 0usize;
-    let total = frame
-        .events
-        .iter()
-        .filter(|event| !only_draws || matches!(event.kind, EventKind::Draw | EventKind::Dispatch))
-        .count();
+    let total = frame.events.iter().filter(|event| matches(event)).count();
     for (position, event) in frame.events.iter().enumerate() {
-        if only_draws && !matches!(event.kind, EventKind::Draw | EventKind::Dispatch) {
+        if !matches(event) {
             continue;
         }
         if let Some(limit) = limit

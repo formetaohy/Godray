@@ -1,13 +1,60 @@
-use lampas_frame::access::{bits, stage};
-use lampas_frame::{Capture, EventKind, Frame, SyncPoint};
+use std::collections::BTreeMap;
 
-use crate::sync::{SyncOperation, SyncReport, flags_name};
+use lampas_core::ObjectId;
+use lampas_frame::access::{bits, stage};
+use lampas_frame::{Capture, EventKind, Frame, ResourceSpan, SyncPoint};
+use lampas_image::PixelFormat;
+use lampas_model::vulkan::Object;
+use lampas_model::vulkan::layout::{ALL_ASPECTS, aspect_mask};
+
+use crate::sync::{SyncDiagnostic, SyncOperation, SyncReport, flags_name};
 use lampas_model::vulkan::names;
 
 fn layout_name(layout: u32) -> String {
     names::image_layout(layout)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{layout:#x}"))
+}
+
+fn resource_metadata(capture: &Capture, resource: ObjectId) -> (Option<String>, Option<String>) {
+    let kind = capture
+        .objects
+        .get(resource)
+        .map(|entry| entry.object.kind().name().replace(' ', "-"));
+    let name = capture
+        .objects
+        .name_of(resource)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    (kind, name)
+}
+
+fn covers_whole_image(capture: &Capture, resource: ObjectId, span: ResourceSpan) -> bool {
+    match span {
+        ResourceSpan::Whole => true,
+        ResourceSpan::Subresource(range) => {
+            let Some(Object::Image(image)) =
+                capture.objects.get(resource).map(|entry| &entry.object)
+            else {
+                return false;
+            };
+            if range.base_mip_level != 0 || range.base_array_layer != 0 {
+                return false;
+            }
+            if range.level_count < image.mip_levels.max(1)
+                || range.layer_count < image.array_layers.max(1)
+            {
+                return false;
+            }
+            let Some(format) = PixelFormat::from_vulkan_raw(image.effective_format()) else {
+                return false;
+            };
+            let aspects = aspect_mask(format);
+            let aspects = if aspects == 0 { ALL_ASPECTS } else { aspects };
+            range.aspect & aspects == aspects
+        }
+        _ => false,
+    }
 }
 
 fn operation_kind(event_kind: EventKind, point: &SyncPoint) -> &'static str {
@@ -145,12 +192,73 @@ const ACCESSES: &[(u64, &str)] = &[
     (bits::VIDEO_ENCODE_WRITE, "VIDEO_ENCODE_WRITE"),
 ];
 
+fn state_points(syncs: &[SyncPoint]) -> Vec<&SyncPoint> {
+    let mut by_resource: BTreeMap<ObjectId, Vec<&SyncPoint>> = BTreeMap::new();
+    for point in syncs {
+        if point.resource.is_none() || (point.transition.is_none() && point.ownership.is_none()) {
+            continue;
+        }
+        by_resource.entry(point.resource).or_default().push(point);
+    }
+    let mut ordered = Vec::new();
+    for (_, points) in by_resource {
+        let mut pending = points;
+        while !pending.is_empty() {
+            let root = pending
+                .iter()
+                .position(|point| {
+                    point.transition.is_some_and(|transition| {
+                        !pending.iter().any(|other| {
+                            other
+                                .transition
+                                .is_some_and(|candidate| candidate.next == transition.previous)
+                        })
+                    })
+                })
+                .or_else(|| pending.iter().position(|point| point.transition.is_none()))
+                .unwrap_or(0);
+            ordered.push(pending.remove(root));
+        }
+    }
+    ordered
+}
+
 pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
-    let mut report = SyncReport {
-        frame: frame.frame,
-        operations: Vec::new(),
-    };
+    let mut report = SyncReport::new(frame.frame);
+    let mut tracked_layouts: BTreeMap<ObjectId, u32> = BTreeMap::new();
     for event in &frame.events {
+        for point in state_points(&event.syncs) {
+            let resource = point.resource;
+            if let Some(transition) = point.transition {
+                if point.ownership.is_some() || !covers_whole_image(capture, resource, point.span) {
+                    tracked_layouts.remove(&resource);
+                } else {
+                    if let Some(&tracked) = tracked_layouts.get(&resource)
+                        && tracked != transition.previous
+                    {
+                        let expected = layout_name(tracked);
+                        let declared = layout_name(transition.previous);
+                        let (kind, name) = resource_metadata(capture, resource);
+                        report.diagnostics.push(
+                            SyncDiagnostic::new(
+                                event.id.raw(),
+                                "layout-mismatch",
+                                Some(resource),
+                                Some(expected.clone()),
+                                Some(declared.clone()),
+                                format!(
+                                    "transition declares before {declared} but tracked layout is {expected}"
+                                ),
+                            )
+                            .with_resource(kind, name),
+                        );
+                    }
+                    tracked_layouts.insert(resource, transition.next);
+                }
+            } else if point.ownership.is_some() {
+                tracked_layouts.remove(&resource);
+            }
+        }
         for point in &event.syncs {
             let mut row = SyncOperation::new(
                 event.id.raw(),

@@ -145,11 +145,17 @@ pub fn is_dispatch(kind: EventKind) -> bool {
     )
 }
 
-pub fn events_view(frame: &Frame, only_draws: bool, limit: Option<usize>) -> EventsView {
+pub fn events_view(
+    frame: &Frame,
+    filter: &crate::EventFilter,
+    only_draws: bool,
+    limit: Option<usize>,
+) -> EventsView {
     let matching: Vec<&Event> = frame
         .events
         .iter()
         .filter(|event| !only_draws || is_draw(event.kind))
+        .filter(|event| filter.matches(event))
         .collect();
     let total = matching.len();
     let events = matching
@@ -581,6 +587,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::event::{AccessFilter, EventFilter, EventKindFilter};
     use crate::frame::{Event, EventKind, Frame, ResourceAccess};
     use lampas_core::ObjectId;
 
@@ -610,11 +617,12 @@ mod tests {
     #[test]
     fn events_view_filters_draws_and_applies_limits() {
         let frame = sample_frame();
-        let all = events_view(&frame, false, None);
+        let empty = EventFilter::default();
+        let all = events_view(&frame, &empty, false, None);
         assert_eq!(all.frame, 3);
         assert_eq!(all.total, 4);
         assert_eq!(all.events.len(), 4);
-        let draws = events_view(&frame, true, None);
+        let draws = events_view(&frame, &empty, true, None);
         assert_eq!(draws.total, 2);
         assert_eq!(draws.events[0].id, 2);
         assert_eq!(draws.events[0].pipeline, Some(9));
@@ -623,10 +631,40 @@ mod tests {
         assert_eq!(draws.events[0].draw.as_ref().unwrap().index_count, 3);
         assert_eq!(draws.events[0].accesses[0].resource, 4);
         assert_eq!(draws.events[1].kind, "dispatch");
-        let limited = events_view(&frame, true, Some(1));
+        let limited = events_view(&frame, &empty, true, Some(1));
         assert_eq!(limited.total, 2);
         assert_eq!(limited.events.len(), 1);
         assert_eq!(limited.events[0].id, 2);
+        let filtered = EventFilter {
+            kinds: vec![EventKindFilter::parse("dispatch").unwrap()],
+            from: Some(3),
+            to: Some(4),
+            ..Default::default()
+        };
+        let result = events_view(&frame, &filtered, false, None);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.events[0].id, 3);
+        let by_resource = EventFilter {
+            resources: vec![4],
+            access: Some(AccessFilter::Write),
+            ..Default::default()
+        };
+        let result = events_view(&frame, &by_resource, false, None);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.events[0].id, 2);
+        let read_only = EventFilter {
+            resources: vec![4],
+            access: Some(AccessFilter::Read),
+            ..Default::default()
+        };
+        assert_eq!(events_view(&frame, &read_only, false, None).total, 0);
+        let by_text = EventFilter {
+            find: Some("INDEXED".to_owned()),
+            ..Default::default()
+        };
+        let result = events_view(&frame, &by_text, false, None);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.events[0].id, 2);
     }
 
     #[test]

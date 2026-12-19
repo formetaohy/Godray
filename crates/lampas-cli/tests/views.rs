@@ -182,6 +182,42 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(parsed["events"][0]["kind"], "draw");
     assert_eq!(parsed["events"][0]["draw"]["vertex_count"], 3);
     assert_eq!(parsed["events"][0]["draw"]["instance_count"], 2);
+    let kind = run_command(format!(
+        "events {path} --kind draw --resource 1 --access write --from 2 --to 2 --json"
+    ));
+    assert_eq!(kind.code, 0, "{}", kind.text);
+    let parsed: serde_json::Value = serde_json::from_str(&kind.text).unwrap();
+    assert_eq!(parsed["total"], 1);
+    assert_eq!(parsed["events"][0]["id"], 2);
+    let found = run_command(format!("events {path} --find DRAW --json"));
+    assert_eq!(found.code, 0, "{}", found.text);
+    let parsed: serde_json::Value = serde_json::from_str(&found.text).unwrap();
+    assert_eq!(parsed["total"], 1);
+    assert_eq!(parsed["events"][0]["id"], 2);
+    let text_filtered = run_command(format!("events {path} --kind draw"));
+    assert_eq!(text_filtered.code, 0, "{}", text_filtered.text);
+    assert!(
+        text_filtered.text.contains("event 2"),
+        "{}",
+        text_filtered.text
+    );
+    assert!(
+        !text_filtered.text.contains("event 1"),
+        "{}",
+        text_filtered.text
+    );
+    assert!(
+        text_filtered.text.contains("events 1"),
+        "{}",
+        text_filtered.text
+    );
+    let bad_kind = run_command(format!("events {path} --kind nonsense"));
+    assert_eq!(bad_kind.code, 1);
+    assert!(
+        bad_kind.text.contains("unknown event kind \"nonsense\""),
+        "{}",
+        bad_kind.text
+    );
 
     let frames = run_command(format!("frames {path}"));
     assert_eq!(frames.code, 0, "{}", frames.text);
@@ -659,11 +695,31 @@ fn direct3d11_sync_reports_tiled_barriers_with_filters_and_json() {
     assert_eq!(parsed["operations"][0]["resource"], 1);
     assert_eq!(parsed["operations"][0]["resource_kind"], "buffer");
     assert_eq!(parsed["operations"][0]["detail"], "before=1 after=none");
+    assert!(parsed["diagnostics"].as_array().unwrap().is_empty());
 
     let filtered = run_command(format!("sync {path} --resource 1 --event 1 --json"));
     assert_eq!(filtered.code, 0, "{}", filtered.text);
     let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
     assert_eq!(parsed["operations"].as_array().unwrap().len(), 1);
+    let by_kind = run_command(format!(
+        "sync {path} --kind tiled-resource-barrier --from 1 --to 1 --json"
+    ));
+    assert_eq!(by_kind.code, 0, "{}", by_kind.text);
+    let parsed: serde_json::Value = serde_json::from_str(&by_kind.text).unwrap();
+    assert_eq!(parsed["operations"].as_array().unwrap().len(), 1);
+    let out_of_range = run_command(format!("sync {path} --from 2 --json"));
+    assert_eq!(out_of_range.code, 0, "{}", out_of_range.text);
+    let parsed: serde_json::Value = serde_json::from_str(&out_of_range.text).unwrap();
+    assert!(parsed["operations"].as_array().unwrap().is_empty());
+    let bad_range = run_command(format!("sync {path} --from 3 --to 1"));
+    assert_eq!(bad_range.code, 1);
+    assert!(
+        bad_range
+            .text
+            .contains("event range start 3 is after end 1"),
+        "{}",
+        bad_range.text
+    );
     let empty = run_command(format!("sync {path} --resource 2 --json"));
     assert_eq!(empty.code, 0, "{}", empty.text);
     let parsed: serde_json::Value = serde_json::from_str(&empty.text).unwrap();

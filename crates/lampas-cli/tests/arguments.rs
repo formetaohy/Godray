@@ -35,6 +35,44 @@ fn accepts_shader_pdb_search_directories() {
 fn accepts_view_commands_and_json_output() {
     accepted(&["lampas", "events", "capture.lcap", "--draws", "--json"]);
     accepted(&["lampas", "events", "capture.lcap", "--json", "--limit", "3"]);
+    accepted(&[
+        "lampas",
+        "events",
+        "capture.lcap",
+        "--kind",
+        "draw,copy",
+        "--kind",
+        "dispatch-mesh",
+        "--find",
+        "scene",
+        "--resource",
+        "4",
+        "--pipeline",
+        "9",
+        "--access",
+        "write",
+        "--from",
+        "2",
+        "--to",
+        "8",
+        "--json",
+    ]);
+    accepted(&[
+        "lampas",
+        "sync",
+        "capture.lcap",
+        "--resource",
+        "4",
+        "--from",
+        "2",
+        "--to",
+        "8",
+        "--kind",
+        "transition",
+        "--layout",
+        "RENDER_TARGET",
+        "--json",
+    ]);
     accepted(&["lampas", "frames", "capture.lcap"]);
     accepted(&["lampas", "frames", "capture.lcap", "--json"]);
     accepted(&["lampas", "passes", "capture.lcap", "--frame", "2"]);
@@ -798,6 +836,7 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
             "middle",
         ],
         &["lampas", "trace", "capture.lcap", "1", "--stage", "middle"],
+        &["lampas", "events", "capture.lcap", "--access", "both"],
         &[
             "lampas",
             "geometry",
@@ -858,6 +897,7 @@ fn rejects_missing_extra_invalid_and_conflicting_arguments() {
             "1",
         ],
         &["lampas", "events", "capture.lcap", "--draws", "--calls"],
+        &["lampas", "events", "capture.lcap", "--calls", "--find", "x"],
         &[
             "lampas",
             "geometry",

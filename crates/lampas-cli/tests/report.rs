@@ -245,7 +245,13 @@ fn report_summary_and_resources_expose_capture_structure() {
     assert!(filtered.contains("2 shader"), "{filtered}");
     assert!(!filtered.contains("1 buffer"), "{filtered}");
     assert_eq!(
-        events(&capture, &frame, false, None),
+        events(
+            &capture,
+            &frame,
+            &lampas_query::EventFilter::default(),
+            false,
+            None
+        ),
         "event depth kind queue submit [p=] [dep=] label\nevents 0\n"
     );
     assert_eq!(api_version(0), "0.0.0");

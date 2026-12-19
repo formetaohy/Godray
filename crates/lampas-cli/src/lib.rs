@@ -199,6 +199,10 @@ pub enum Error {
     ShaderTraceSelection(&'static str),
     #[error("source filter: {0}")]
     SourceFilter(String),
+    #[error("event filter: {0}")]
+    EventFilter(String),
+    #[error("sync filter: {0}")]
+    SyncFilter(String),
     #[error("shader instrumentation selection: {0}")]
     ShaderInstrumentationSelection(&'static str),
     #[error("shader message limit must be between 1 and {max}")]
@@ -406,6 +410,137 @@ enum AspectArg {
     Plane2,
     /// Recombine every plane of a multi-planar image into RGB.
     Planes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum EventAccessArg {
+    Read,
+    Write,
+    State,
+}
+
+impl From<EventAccessArg> for lampas_query::AccessFilter {
+    fn from(value: EventAccessArg) -> Self {
+        match value {
+            EventAccessArg::Read => Self::Read,
+            EventAccessArg::Write => Self::Write,
+            EventAccessArg::State => Self::State,
+        }
+    }
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct EventFilterArgs {
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "KIND",
+        help = "Only list events of this kind or group; may be repeated or comma separated (draw, dispatch, copy, resolve, clear, barrier, pass, marker, present, query, execute, build, state, discard, action, other or an exact event kind name)"
+    )]
+    pub(crate) kind: Vec<String>,
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "Only list events whose label contains this text (case-insensitive)"
+    )]
+    pub(crate) find: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Only list events accessing this resource; may be repeated"
+    )]
+    pub(crate) resource: Vec<u32>,
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Only list events using this pipeline or state object; may be repeated"
+    )]
+    pub(crate) pipeline: Vec<u32>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Only list events with an access of this kind"
+    )]
+    pub(crate) access: Option<EventAccessArg>,
+    #[arg(
+        long,
+        value_name = "EVENT",
+        help = "Only list events with this event id or later"
+    )]
+    pub(crate) from: Option<u32>,
+    #[arg(
+        long,
+        value_name = "EVENT",
+        help = "Only list events up to this event id"
+    )]
+    pub(crate) to: Option<u32>,
+}
+
+impl EventFilterArgs {
+    pub(crate) fn build(&self) -> Result<lampas_query::EventFilter, Error> {
+        build_event_filter(
+            &self.kind,
+            self.find.as_deref(),
+            &self.resource,
+            &self.pipeline,
+            self.access,
+            self.from,
+            self.to,
+        )
+    }
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct SyncFilterArgs {
+    #[arg(long, help = "Only show operations on this resource id")]
+    pub(crate) resource: Option<u32>,
+    #[arg(long, help = "Only show operations issued at this event id")]
+    pub(crate) event: Option<u32>,
+    #[arg(
+        long,
+        value_name = "EVENT",
+        help = "Only show operations at or after this event id"
+    )]
+    pub(crate) from: Option<u32>,
+    #[arg(
+        long,
+        value_name = "EVENT",
+        help = "Only show operations at or before this event id"
+    )]
+    pub(crate) to: Option<u32>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "KIND",
+        help = "Only show operations of this kind; may be repeated or comma separated"
+    )]
+    pub(crate) kind: Vec<String>,
+    #[arg(
+        long,
+        value_name = "LAYOUT",
+        help = "Only show operations or diagnostics involving this state or layout name (case-insensitive)"
+    )]
+    pub(crate) layout: Option<String>,
+}
+
+impl SyncFilterArgs {
+    pub(crate) fn build(&self) -> Result<lampas_query::SyncFilter, Error> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(Error::SyncFilter(format!(
+                "event range start {from} is after end {to}"
+            )));
+        }
+        Ok(lampas_query::SyncFilter {
+            resource: self.resource,
+            event: self.event,
+            from: self.from,
+            to: self.to,
+            kinds: self.kind.clone(),
+            layout: self.layout.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -632,8 +767,14 @@ enum Command {
             help = "Only list draw and dispatch events"
         )]
         draws: bool,
-        #[arg(long, help = "List API calls instead of frame events")]
+        #[arg(
+            long,
+            conflicts_with_all = ["kind", "find", "resource", "pipeline", "access", "from", "to"],
+            help = "List API calls instead of frame events"
+        )]
         calls: bool,
+        #[command(flatten)]
+        filter: EventFilterArgs,
         #[arg(long, help = "Stop after this many entries")]
         limit: Option<usize>,
         #[arg(long, help = "Emit machine readable json")]
@@ -761,10 +902,8 @@ enum Command {
         #[command(flatten)]
         frame: FrameArg,
         capture: PathBuf,
-        #[arg(long, help = "Only show operations on this resource id")]
-        resource: Option<u32>,
-        #[arg(long, help = "Only show operations issued at this event id")]
-        event: Option<u32>,
+        #[command(flatten)]
+        filter: SyncFilterArgs,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -1678,6 +1817,53 @@ pub(crate) fn finish_probe_json(
     Ok(text)
 }
 
+pub(crate) fn build_event_filter(
+    kinds: &[String],
+    find: Option<&str>,
+    resources: &[u32],
+    pipelines: &[u32],
+    access: Option<EventAccessArg>,
+    from: Option<u32>,
+    to: Option<u32>,
+) -> Result<lampas_query::EventFilter, Error> {
+    let mut parsed_kinds = Vec::with_capacity(kinds.len());
+    for name in kinds {
+        let parsed = lampas_query::EventKindFilter::parse(name).ok_or_else(|| {
+            Error::EventFilter(format!(
+                "unknown event kind {name:?}; expected an exact event kind name or one of draw, dispatch, copy, resolve, clear, barrier, pass, marker, present, query, execute, build, state, discard, action, other"
+            ))
+        })?;
+        if !parsed_kinds.contains(&parsed) {
+            parsed_kinds.push(parsed);
+        }
+    }
+    if let Some(from) = from
+        && let Some(to) = to
+        && from > to
+    {
+        return Err(Error::EventFilter(format!(
+            "event range start {from} is after end {to}"
+        )));
+    }
+    let find = match find {
+        Some("") => {
+            return Err(Error::EventFilter(
+                "label search text must not be empty".to_owned(),
+            ));
+        }
+        other => other.map(str::to_owned),
+    };
+    Ok(lampas_query::EventFilter {
+        kinds: parsed_kinds,
+        find,
+        resources: resources.to_vec(),
+        pipelines: pipelines.to_vec(),
+        access: access.map(Into::into),
+        from,
+        to,
+    })
+}
+
 pub(crate) fn execute(command: Command, session: &mut session::Session) -> Result<String, Error> {
     if let Some(output) = annotations::dispatch(&command, session)? {
         return Ok(output);
@@ -1784,6 +1970,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             capture,
             draws,
             calls,
+            filter,
             limit,
             ..
         } => {
@@ -1793,10 +1980,11 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 let data = entry.borrow();
                 crate::calls::text(&data, index)?
             } else {
+                let filter = filter.build()?;
                 let frame = session.frame(&capture, index)?;
                 let data = entry.borrow();
                 report::issues(&frame);
-                report::events(&data, &frame, draws, limit)
+                report::events(&data, &frame, &filter, draws, limit)
             }
         }
         Command::Resources {

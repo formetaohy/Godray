@@ -67,28 +67,141 @@ impl SyncOperation {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SyncDiagnostic {
+    pub event: u32,
+    pub kind: &'static str,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::serde_support::option_object_id"
+    )]
+    pub resource: Option<ObjectId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<String>,
+    pub message: String,
+}
+
+impl SyncDiagnostic {
+    pub fn new(
+        event: u32,
+        kind: &'static str,
+        resource: Option<ObjectId>,
+        expected: Option<String>,
+        declared: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            event,
+            kind,
+            resource,
+            resource_kind: None,
+            resource_name: None,
+            expected,
+            declared,
+            message: message.into(),
+        }
+    }
+
+    pub fn with_resource(mut self, kind: Option<String>, name: Option<String>) -> Self {
+        self.resource_kind = kind;
+        self.resource_name = name;
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncFilter {
+    pub resource: Option<u32>,
+    pub event: Option<u32>,
+    pub from: Option<u32>,
+    pub to: Option<u32>,
+    pub kinds: Vec<String>,
+    pub layout: Option<String>,
+}
+
+impl SyncFilter {
+    fn matches_scope(&self, event: u32, resource: Option<ObjectId>) -> bool {
+        self.resource
+            .is_none_or(|expected| resource.is_some_and(|candidate| candidate.raw() == expected))
+            && self.event.is_none_or(|expected| event == expected)
+            && self.from.is_none_or(|from| event >= from)
+            && self.to.is_none_or(|to| event <= to)
+    }
+
+    fn matches_operation(&self, row: &SyncOperation) -> bool {
+        if !self.matches_scope(row.event, row.resource) {
+            return false;
+        }
+        if !self.kinds.is_empty()
+            && !self
+                .kinds
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case(row.kind))
+        {
+            return false;
+        }
+        if let Some(layout) = self.layout.as_deref() {
+            let matches = [row.before.as_deref(), row.after.as_deref()]
+                .into_iter()
+                .any(|value| value.is_some_and(|value| value.eq_ignore_ascii_case(layout)));
+            if !matches {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_diagnostic(&self, row: &SyncDiagnostic) -> bool {
+        if !self.matches_scope(row.event, row.resource) {
+            return false;
+        }
+        if let Some(layout) = self.layout.as_deref() {
+            let matches = [row.expected.as_deref(), row.declared.as_deref()]
+                .into_iter()
+                .any(|value| value.is_some_and(|value| value.eq_ignore_ascii_case(layout)));
+            if !matches {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub frame: u32,
     pub operations: Vec<SyncOperation>,
+    pub diagnostics: Vec<SyncDiagnostic>,
 }
 
 impl SyncReport {
-    pub fn filtered(mut self, resource: Option<u32>, event: Option<u32>) -> Self {
-        self.operations.retain(|row| {
-            resource.is_none_or(|resource| {
-                row.resource
-                    .is_some_and(|candidate| candidate.raw() == resource)
-            }) && event.is_none_or(|event| row.event == event)
-        });
+    pub fn new(frame: u32) -> Self {
+        Self {
+            frame,
+            operations: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    pub fn filtered(mut self, filter: &SyncFilter) -> Self {
+        self.operations.retain(|row| filter.matches_operation(row));
+        self.diagnostics
+            .retain(|row| filter.matches_diagnostic(row));
         self
     }
 
     pub fn text(&self) -> String {
         let mut out = format!(
-            "sync frame={} operations={}\n",
+            "sync frame={} operations={} diagnostics={}\n",
             self.frame,
-            self.operations.len()
+            self.operations.len(),
+            self.diagnostics.len()
         );
         for row in &self.operations {
             let _ = write!(out, "op event={} kind={}", row.event, row.kind);
@@ -129,6 +242,25 @@ impl SyncReport {
                 let _ = write!(out, " detail={}", quote(detail));
             }
             let _ = writeln!(out, " command={}", quote(&row.command));
+        }
+        for row in &self.diagnostics {
+            let _ = write!(out, "diagnostic event={} kind={}", row.event, row.kind);
+            if let Some(resource) = row.resource {
+                let _ = write!(out, " resource={}", resource.raw());
+            }
+            if let Some(kind) = &row.resource_kind {
+                let _ = write!(out, " resource_kind={}", quote(kind));
+            }
+            if let Some(name) = row.resource_name.as_deref().filter(|name| !name.is_empty()) {
+                let _ = write!(out, " name={}", quote(name));
+            }
+            if let Some(expected) = &row.expected {
+                let _ = write!(out, " expected={}", quote(expected));
+            }
+            if let Some(declared) = &row.declared {
+                let _ = write!(out, " declared={}", quote(declared));
+            }
+            let _ = writeln!(out, " message={}", quote(&row.message));
         }
         out
     }

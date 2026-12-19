@@ -19,6 +19,7 @@ fn capture_api(path: &Path) -> Result<GraphicsApi, Error> {
 fn events(
     capture: &Path,
     frame: Option<u32>,
+    filter: &lampas_query::EventFilter,
     draws: bool,
     limit: Option<usize>,
     session: &mut crate::session::Session,
@@ -30,28 +31,28 @@ fn events(
             let model = session.frame(capture, index)?;
             let data = entry.borrow();
             Ok(lampas_query::adapter::vulkan::events_view(
-                &data, &model, draws, limit,
+                &data, &model, filter, draws, limit,
             ))
         }
         GraphicsApi::Direct3D12 => {
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             Ok(lampas_query::adapter::direct3d::view::events_view(
-                &data, index, draws, limit,
+                &data, index, filter, draws, limit,
             ))
         }
         GraphicsApi::Direct3D11 => {
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             Ok(lampas_query::adapter::direct3d11::events_view(
-                &data, index, draws, limit,
+                &data, index, filter, draws, limit,
             ))
         }
         GraphicsApi::Metal => {
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             Ok(lampas_query::adapter::metal::events_view(
-                &data, index, draws, limit,
+                &data, index, filter, draws, limit,
             ))
         }
     }
@@ -121,8 +122,7 @@ fn passes(
 fn sync(
     capture: &Path,
     frame: Option<u32>,
-    resource: Option<u32>,
-    event: Option<u32>,
+    filter: &lampas_query::SyncFilter,
     session: &mut crate::session::Session,
 ) -> Result<SyncReport, Error> {
     let report = match capture_api(capture)? {
@@ -149,7 +149,7 @@ fn sync(
             lampas_query::adapter::metal::sync_report(&data, index)
         }
     };
-    Ok(report.filtered(resource, event))
+    Ok(report.filtered(filter))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1242,11 +1242,13 @@ pub(crate) fn dispatch(
             capture,
             draws,
             calls,
+            filter,
             limit,
             json: emit_json,
             ..
         } if *emit_json && !*calls => {
-            let view = events(capture, frame, *draws, *limit, session)?;
+            let filter = filter.build()?;
+            let view = events(capture, frame, &filter, *draws, *limit, session)?;
             Ok(Some(json(&view)?))
         }
         Command::Events {
@@ -1408,12 +1410,12 @@ pub(crate) fn dispatch(
         }
         Command::Sync {
             capture,
-            resource,
-            event,
+            filter,
             json: emit_json,
             ..
         } => {
-            let report = sync(capture, frame, *resource, *event, session)?;
+            let filter = filter.build()?;
+            let report = sync(capture, frame, &filter, session)?;
             if *emit_json {
                 Ok(Some(json(&report)?))
             } else {

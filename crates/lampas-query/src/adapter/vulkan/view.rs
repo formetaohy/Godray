@@ -16,11 +16,12 @@ fn store_op(op: u32) -> Option<String> {
 pub fn events_view(
     capture: &Capture,
     frame: &Frame,
+    filter: &crate::EventFilter,
     only_draws: bool,
     limit: Option<usize>,
 ) -> EventsView {
     let query = query_frame(capture, frame);
-    crate::view::events_view(&query, only_draws, limit)
+    crate::view::events_view(&query, filter, only_draws, limit)
 }
 
 pub fn passes_view(_capture: &Capture, frame: &Frame) -> PassesView {

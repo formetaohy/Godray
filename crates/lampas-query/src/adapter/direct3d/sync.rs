@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
+
 use lampas_core::ObjectId;
 use lampas_direct3d::file::Capture;
 use lampas_model::direct3d as md;
 
-use crate::sync::{SyncOperation, SyncReport, flags_u32};
+use crate::sync::{SyncDiagnostic, SyncOperation, SyncReport, flags_u32};
 
 const LEGACY_STATES: &[(u32, &str)] = &[
     (0x1, "VERTEX_AND_CONSTANT_BUFFER"),
@@ -175,8 +177,253 @@ fn subresource_range(value: u32) -> String {
     }
 }
 
+fn resource_metadata(capture: &Capture, resource: ObjectId) -> (Option<String>, Option<String>) {
+    let Some(entry) = capture.resources.get(&resource) else {
+        return (None, None);
+    };
+    (
+        Some(entry.resource.kind.kind_name().replace(' ', "-")),
+        (!entry.name.is_empty()).then(|| entry.name.clone()),
+    )
+}
+
+fn subresource_indices(desc: &md::ResourceDesc, subresource: u32) -> Vec<usize> {
+    let count = desc.subresource_count() as usize;
+    if subresource == u32::MAX {
+        return (0..count).collect();
+    }
+    let index = subresource as usize;
+    (index < count).then_some(index).into_iter().collect()
+}
+
+fn texture_range_indices(
+    desc: &md::ResourceDesc,
+    range: md::BarrierSubresourceRange,
+) -> Vec<usize> {
+    let md::ResourceKind::Texture(texture) = &desc.kind else {
+        return Vec::new();
+    };
+    let count = desc.subresource_count() as usize;
+    let mips = u32::from(texture.mip_levels.max(1));
+    let arrays = if texture.dimension == md::TextureDimension::Texture3D {
+        1
+    } else {
+        u32::from(texture.depth_or_array_size.max(1))
+    };
+    let planes = desc.plane_count();
+    let first_mip = range.index_or_first_mip.min(mips);
+    let mip_count = if range.num_mip_levels == 0 {
+        mips.saturating_sub(first_mip)
+    } else {
+        range.num_mip_levels.min(mips.saturating_sub(first_mip))
+    };
+    let first_array = range.first_array_slice.min(arrays);
+    let array_count = if range.num_array_slices == 0 {
+        arrays.saturating_sub(first_array)
+    } else {
+        range
+            .num_array_slices
+            .min(arrays.saturating_sub(first_array))
+    };
+    let first_plane = range.first_plane.min(planes);
+    let plane_count = if range.num_planes == 0 {
+        planes.saturating_sub(first_plane)
+    } else {
+        range.num_planes.min(planes.saturating_sub(first_plane))
+    };
+    let mut indices = Vec::new();
+    for plane in first_plane..first_plane.saturating_add(plane_count) {
+        for array in first_array..first_array.saturating_add(array_count) {
+            for mip in first_mip..first_mip.saturating_add(mip_count) {
+                let index = (mip + array * mips + plane * mips * arrays) as usize;
+                if index < count {
+                    indices.push(index);
+                }
+            }
+        }
+    }
+    indices
+}
+
+struct StateTracker<'a> {
+    capture: &'a Capture,
+    frame_states: Option<&'a BTreeMap<ObjectId, Vec<u32>>>,
+    frame_layouts: Option<&'a BTreeMap<ObjectId, Vec<Option<u32>>>>,
+    legacy: BTreeMap<ObjectId, Vec<Option<u32>>>,
+    layouts: BTreeMap<ObjectId, Vec<Option<u32>>>,
+}
+
+impl<'a> StateTracker<'a> {
+    fn new(capture: &'a Capture, frame: Option<&'a lampas_direct3d::file::Frame>) -> Self {
+        Self {
+            capture,
+            frame_states: frame.map(|entry| &entry.resource_states),
+            frame_layouts: frame.map(|entry| &entry.resource_layouts),
+            legacy: BTreeMap::new(),
+            layouts: BTreeMap::new(),
+        }
+    }
+
+    fn legacy_states(&mut self, resource: ObjectId) -> Option<&mut Vec<Option<u32>>> {
+        if !self.legacy.contains_key(&resource) {
+            let entry = self.capture.resources.get(&resource)?;
+            let count = entry.resource.subresource_count() as usize;
+            let initial = entry.resource.initial_state;
+            let states = match self
+                .frame_states
+                .and_then(|states| states.get(&resource))
+                .filter(|states| states.len() == count)
+            {
+                Some(states) => states.iter().copied().map(Some).collect(),
+                None => vec![Some(initial); count],
+            };
+            self.legacy.insert(resource, states);
+        }
+        self.legacy.get_mut(&resource)
+    }
+
+    fn layout_states(&mut self, resource: ObjectId) -> Option<&mut Vec<Option<u32>>> {
+        if !self.layouts.contains_key(&resource) {
+            let entry = self.capture.resources.get(&resource)?;
+            let count = entry.resource.subresource_count() as usize;
+            let initial = entry.resource.initial_layout;
+            let layouts = match self
+                .frame_layouts
+                .and_then(|layouts| layouts.get(&resource))
+                .filter(|layouts| layouts.len() == count)
+            {
+                Some(layouts) => layouts.clone(),
+                None => vec![initial; count],
+            };
+            self.layouts.insert(resource, layouts);
+        }
+        self.layouts.get_mut(&resource)
+    }
+
+    fn diagnose_legacy(
+        &mut self,
+        report: &mut SyncReport,
+        event: u32,
+        resource: ObjectId,
+        subresource: u32,
+        before: u32,
+        after: u32,
+        flags: u32,
+    ) {
+        let Some(indices) = self
+            .capture
+            .resources
+            .get(&resource)
+            .map(|entry| subresource_indices(&entry.resource, subresource))
+        else {
+            return;
+        };
+        let Some(states) = self.legacy_states(resource) else {
+            return;
+        };
+        if flags & 3 != 0 {
+            for index in indices {
+                if let Some(slot) = states.get_mut(index) {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+        let mut expected = Vec::new();
+        for index in indices {
+            let Some(slot) = states.get_mut(index) else {
+                continue;
+            };
+            if let Some(tracked) = *slot {
+                let name = legacy_state_name(tracked);
+                if tracked != before && !expected.contains(&name) {
+                    expected.push(name);
+                }
+            }
+            *slot = Some(after);
+        }
+        if expected.is_empty() {
+            return;
+        }
+        let expected = expected.join(",");
+        let declared = legacy_state_name(before);
+        let (kind, name) = resource_metadata(self.capture, resource);
+        report.diagnostics.push(
+            SyncDiagnostic::new(
+                event,
+                "state-mismatch",
+                Some(resource),
+                Some(expected.clone()),
+                Some(declared.clone()),
+                format!(
+                    "barrier before state {declared} differs from tracked {expected} for {}",
+                    subresource_range(subresource)
+                ),
+            )
+            .with_resource(kind, name),
+        );
+    }
+
+    fn diagnose_enhanced_texture(
+        &mut self,
+        report: &mut SyncReport,
+        event: u32,
+        resource: ObjectId,
+        range: md::BarrierSubresourceRange,
+        layout_before: u32,
+        layout_after: u32,
+        flags: u32,
+    ) {
+        let Some(desc) = self
+            .capture
+            .resources
+            .get(&resource)
+            .map(|entry| entry.resource.clone())
+        else {
+            return;
+        };
+        let indices = texture_range_indices(&desc, range);
+        let Some(layouts) = self.layout_states(resource) else {
+            return;
+        };
+        let mut expected = Vec::new();
+        for index in indices {
+            let Some(slot) = layouts.get_mut(index) else {
+                continue;
+            };
+            if let Some(tracked) = *slot
+                && flags & 1 == 0
+            {
+                let name = barrier_layout_name(tracked);
+                if tracked != layout_before && !expected.contains(&name) {
+                    expected.push(name);
+                }
+            }
+            *slot = Some(layout_after);
+        }
+        if expected.is_empty() {
+            return;
+        }
+        let expected = expected.join(",");
+        let declared = barrier_layout_name(layout_before);
+        let (kind, name) = resource_metadata(self.capture, resource);
+        report.diagnostics.push(
+            SyncDiagnostic::new(
+                event,
+                "layout-mismatch",
+                Some(resource),
+                Some(expected.clone()),
+                Some(declared.clone()),
+                format!("enhanced barrier layout {declared} differs from tracked {expected}"),
+            )
+            .with_resource(kind, name),
+        );
+    }
+}
+
 fn push_barrier(
     capture: &Capture,
+    tracker: &mut StateTracker<'_>,
     report: &mut SyncReport,
     event: u32,
     command: &str,
@@ -197,6 +444,15 @@ fn push_barrier(
             row.after = Some(legacy_state_name(*after));
             row.flags = flags_u32(*flags, TRANSITION_FLAGS);
             report.operations.push(row);
+            tracker.diagnose_legacy(
+                report,
+                event,
+                *resource,
+                *subresource,
+                *before,
+                *after,
+                *flags,
+            );
         }
         md::ResourceBarrier::Uav { resource } => {
             let mut row = SyncOperation::new(event, "uav-barrier", command.to_owned());
@@ -224,6 +480,7 @@ fn push_barrier(
 
 fn push_enhanced(
     capture: &Capture,
+    tracker: &mut StateTracker<'_>,
     report: &mut SyncReport,
     event: u32,
     command: &str,
@@ -276,6 +533,15 @@ fn push_enhanced(
             row.flags = flags_u32(*flags, TEXTURE_BARRIER_FLAGS);
             row.detail = detail;
             report.operations.push(row);
+            tracker.diagnose_enhanced_texture(
+                report,
+                event,
+                *resource,
+                *range,
+                *layout_before,
+                *layout_after,
+                *flags,
+            );
         }
         md::EnhancedBarrier::Buffer {
             resource,
@@ -321,28 +587,42 @@ fn push_enhanced(
 }
 
 pub fn sync_report(capture: &Capture, frame: u32) -> SyncReport {
-    let mut report = SyncReport {
-        frame,
-        operations: Vec::new(),
-    };
+    let mut report = SyncReport::new(frame);
     let Some(entry) = capture.frames.get(&frame) else {
         return report;
     };
+    let mut tracker = StateTracker::new(capture, Some(entry));
     for (index, command) in entry.commands().enumerate() {
         let event = index as u32 + 1;
         let label = super::command_description(command);
         match command {
             md::Command::Barrier(barrier) => {
-                push_barrier(capture, &mut report, event, &label, barrier);
+                push_barrier(capture, &mut tracker, &mut report, event, &label, barrier);
             }
             md::Command::EnhancedBarriers { barriers } => {
                 for barrier in barriers {
-                    push_enhanced(capture, &mut report, event, &label, barrier, None);
+                    push_enhanced(
+                        capture,
+                        &mut tracker,
+                        &mut report,
+                        event,
+                        &label,
+                        barrier,
+                        None,
+                    );
                 }
             }
             md::Command::FenceWaitBarrier { barriers, fences } => {
                 for barrier in barriers {
-                    push_enhanced(capture, &mut report, event, &label, barrier, None);
+                    push_enhanced(
+                        capture,
+                        &mut tracker,
+                        &mut report,
+                        event,
+                        &label,
+                        barrier,
+                        None,
+                    );
                 }
                 let list = fences
                     .iter()
@@ -361,6 +641,7 @@ pub fn sync_report(capture: &Capture, frame: u32) -> SyncReport {
                 for barrier in barriers {
                     push_enhanced(
                         capture,
+                        &mut tracker,
                         &mut report,
                         event,
                         &label,

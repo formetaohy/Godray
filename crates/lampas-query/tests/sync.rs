@@ -13,8 +13,8 @@ use lampas_model::direct3d as md12;
 use lampas_model::direct3d11 as md11;
 use lampas_model::metal as mdmetal;
 use lampas_model::vulkan::{
-    Buffer, BufferBarrier, Command, MemoryBarrier, MemoryBinding, Object, QueueInfo, Recording,
-    SemaphoreSignal, Submission, SubmissionKind,
+    Buffer, BufferBarrier, Command, Image, ImageBarrier, MemoryBarrier, MemoryBinding, Object,
+    QueueInfo, Recording, SemaphoreSignal, Submission, SubmissionKind, SubresourceRange,
 };
 
 struct Scratch(PathBuf);
@@ -139,10 +139,18 @@ fn vulkan_sync_lists_memory_and_buffer_barriers() {
     assert_eq!(buffer.source_stage.as_deref(), Some("TRANSFER"));
     assert_eq!(buffer.destination_stage.as_deref(), Some("VERTEX_SHADER"));
 
-    let filtered = report.clone().filtered(Some(21), None);
+    let by_resource = lampas_query::SyncFilter {
+        resource: Some(21),
+        ..Default::default()
+    };
+    let filtered = report.clone().filtered(&by_resource);
     assert_eq!(filtered.operations.len(), 1);
     assert_eq!(filtered.operations[0].resource, Some(id(21)));
-    let by_event = report.clone().filtered(None, Some(0));
+    let by_event = lampas_query::SyncFilter {
+        event: Some(0),
+        ..Default::default()
+    };
+    let by_event = report.clone().filtered(&by_event);
     assert!(by_event.operations.is_empty());
     let text = report.text();
     assert!(text.contains("sync frame=0 operations=2"), "{text}");
@@ -299,8 +307,26 @@ fn direct3d12_sync_lists_classic_and_enhanced_barriers() {
         report.operations[5].detail.as_deref(),
         Some("before=1 after=global")
     );
-
+    assert_eq!(report.diagnostics.len(), 1);
+    let diagnostic = &report.diagnostics[0];
+    assert_eq!(diagnostic.event, 1);
+    assert_eq!(diagnostic.kind, "state-mismatch");
+    assert_eq!(diagnostic.resource, Some(id(1)));
+    assert_eq!(diagnostic.resource_kind.as_deref(), Some("buffer"));
+    assert_eq!(diagnostic.resource_name.as_deref(), Some("target"));
+    assert_eq!(diagnostic.expected.as_deref(), Some("COMMON"));
+    assert_eq!(diagnostic.declared.as_deref(), Some("ALL_SHADER_RESOURCE"));
     let filtered = report.text();
+    assert!(
+        filtered.contains("sync frame=1 operations=6 diagnostics=1"),
+        "{filtered}"
+    );
+    assert!(
+        filtered.contains(
+            "diagnostic event=1 kind=state-mismatch resource=1 resource_kind=buffer name=target"
+        ),
+        "{filtered}"
+    );
     assert!(
         filtered.contains(
             "op event=1 kind=transition resource=1 resource_kind=buffer name=target range=all"
@@ -311,6 +337,165 @@ fn direct3d12_sync_lists_classic_and_enhanced_barriers() {
         filtered.contains("source_stage=COPY source_access=COPY_SOURCE"),
         "{filtered}"
     );
+}
+
+#[test]
+fn vulkan_sync_diagnoses_layout_mismatches_and_filters_timeline() {
+    let mut capture = VkCapture::blank(GraphicsApi::Vulkan);
+    capture.queues.insert(
+        0,
+        QueueInfo {
+            id: 0,
+            device: 0,
+            family: 0,
+            index: 0,
+        },
+    );
+    capture.objects.insert(
+        id(22),
+        Some(0),
+        "color".to_owned(),
+        Object::Image(Image {
+            extent: [64, 64, 1],
+            format: 37,
+            external_format: None,
+            external_properties: None,
+            migration_format: None,
+            migration_sampled: false,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0,
+            flags: 0,
+            tiling: 0,
+            image_type: 0,
+            sharing_mode: 0,
+            queue_families: Vec::new(),
+            view_formats: Vec::new(),
+            stencil_usage: None,
+            external_handle_types: 0,
+            downsample_factors: None,
+            optical_flow_usage: None,
+            tiling_control: None,
+            compression: None,
+            initial_layout: 0,
+            memory: MemoryBinding::default(),
+            memory_group: None,
+            video_profiles: Vec::new(),
+        }),
+    );
+    let range = SubresourceRange {
+        aspect: 1,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let barrier = |old_layout, new_layout| Command::Barrier {
+        dependency_flags: 0,
+        memory_barriers: Vec::new(),
+        buffer_barriers: Vec::new(),
+        image_barriers: vec![ImageBarrier {
+            image: Some(id(22)),
+            old_layout,
+            new_layout,
+            range,
+            source_stage: stage::TRANSFER,
+            source_access: bits::TRANSFER_WRITE,
+            destination_stage: stage::FRAGMENT_SHADER,
+            destination_access: bits::SHADER_READ,
+            source_queue_family: u32::MAX,
+            destination_queue_family: u32::MAX,
+        }],
+        tensor_barriers: Vec::new(),
+        sync2: true,
+    };
+    capture.seed_commands(1, id(101), vec![barrier(0, 5), barrier(7, 6)]);
+    capture.frame_ops.push(FrameOp::Submit(Submission {
+        sequence: 1,
+        queue: 0,
+        frame_index: 0,
+        descriptor_sequence: 0,
+        kind: SubmissionKind::Submit,
+        command_buffer_device_masks: Vec::new(),
+        command_buffers: vec![Recording {
+            buffer: id(101),
+            recording: 1,
+        }],
+        waits: Vec::<SemaphoreSignal>::new(),
+        signals: Vec::<SemaphoreSignal>::new(),
+        fence: ObjectId::NONE,
+    }));
+    let frame = VkFrame::build(&capture, 0).unwrap();
+    let report = lampas_query::adapter::vulkan::sync_report(&capture, &frame);
+    assert_eq!(report.operations.len(), 2);
+    assert_eq!(report.operations[0].before.as_deref(), Some("UNDEFINED"));
+    assert_eq!(
+        report.operations[0].after.as_deref(),
+        Some("SHADER_READ_ONLY_OPTIMAL")
+    );
+    assert_eq!(
+        report.operations[1].before.as_deref(),
+        Some("TRANSFER_DST_OPTIMAL")
+    );
+    assert_eq!(
+        report.operations[1].after.as_deref(),
+        Some("TRANSFER_SRC_OPTIMAL")
+    );
+    assert_eq!(report.diagnostics.len(), 1);
+    let diagnostic = &report.diagnostics[0];
+    assert_eq!(diagnostic.event, report.operations[1].event);
+    assert_eq!(diagnostic.kind, "layout-mismatch");
+    assert_eq!(diagnostic.resource, Some(id(22)));
+    assert_eq!(diagnostic.resource_kind.as_deref(), Some("image"));
+    assert_eq!(diagnostic.resource_name.as_deref(), Some("color"));
+    assert_eq!(
+        diagnostic.expected.as_deref(),
+        Some("SHADER_READ_ONLY_OPTIMAL")
+    );
+    assert_eq!(diagnostic.declared.as_deref(), Some("TRANSFER_DST_OPTIMAL"));
+    assert!(
+        diagnostic
+            .message
+            .contains("tracked layout is SHADER_READ_ONLY_OPTIMAL")
+    );
+    let text = report.text();
+    assert!(
+        text.contains("sync frame=0 operations=2 diagnostics=1"),
+        "{text}"
+    );
+    assert!(text.contains("diagnostic event="), "{text}");
+    assert!(
+        text.contains("expected=SHADER_READ_ONLY_OPTIMAL declared=TRANSFER_DST_OPTIMAL"),
+        "{text}"
+    );
+
+    let transition = report.clone().filtered(&lampas_query::SyncFilter {
+        kinds: vec!["barrier".to_owned()],
+        ..Default::default()
+    });
+    assert_eq!(transition.operations.len(), 2);
+    assert_eq!(transition.diagnostics.len(), 1);
+    let read_only = report.clone().filtered(&lampas_query::SyncFilter {
+        layout: Some("shader_read_only_optimal".to_owned()),
+        ..Default::default()
+    });
+    assert_eq!(read_only.operations.len(), 1);
+    assert_eq!(read_only.diagnostics.len(), 1);
+    let event = report.diagnostics[0].event;
+    let by_range = report.clone().filtered(&lampas_query::SyncFilter {
+        from: Some(event),
+        to: Some(event),
+        ..Default::default()
+    });
+    assert_eq!(by_range.operations.len(), 1);
+    assert_eq!(by_range.diagnostics.len(), 1);
+    let empty = report.clone().filtered(&lampas_query::SyncFilter {
+        kinds: vec!["global-barrier".to_owned()],
+        ..Default::default()
+    });
+    assert!(empty.operations.is_empty());
+    assert_eq!(empty.diagnostics.len(), 1);
 }
 
 #[test]

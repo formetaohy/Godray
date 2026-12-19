@@ -13,10 +13,7 @@ fn barrier_kind(kind: u8) -> &'static str {
 }
 
 pub fn sync_report(capture: &Capture, frame: u32) -> SyncReport {
-    let mut report = SyncReport {
-        frame,
-        operations: Vec::new(),
-    };
+    let mut report = SyncReport::new(frame);
     let Some(entry) = capture.frames.get(&frame) else {
         return report;
     };

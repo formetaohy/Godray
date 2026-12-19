@@ -992,11 +992,12 @@ fn attachment_key(attachments: &[AttachmentView]) -> Vec<(u32, String)> {
 pub fn events_view(
     capture: &Capture,
     frame: u32,
+    filter: &crate::EventFilter,
     only_draws: bool,
     limit: Option<usize>,
 ) -> EventsView {
     let query = query_frame(capture, frame);
-    crate::view::events_view(&query, only_draws, limit)
+    crate::view::events_view(&query, filter, only_draws, limit)
 }
 
 pub fn frames_view(capture: &Capture) -> FramesView {

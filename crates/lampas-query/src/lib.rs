@@ -1,6 +1,7 @@
 pub mod acceleration;
 pub mod adapter;
 pub mod constants;
+pub mod event;
 pub mod flow;
 pub mod frame;
 pub mod geometry;
@@ -13,6 +14,7 @@ pub mod timing;
 pub mod view;
 
 pub use adapter::{AspectChoice, Selection};
+pub use event::{AccessFilter, EventFilter, EventKindFilter, EventKindGroup};
 pub use flow::{Flow, FlowEdge, FlowError, flow, flow_resource};
 pub use frame::{
     Access, AccessRange, AttachmentReport, BindingAccess, BindingReport, BlendStateReport,
@@ -27,7 +29,7 @@ pub use history::{
     QueryError, history,
 };
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
-pub use sync::{SyncOperation, SyncReport};
+pub use sync::{SyncDiagnostic, SyncFilter, SyncOperation, SyncReport};
 pub use timing::{
     QueryValues, TimestampSample, TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan,
 };

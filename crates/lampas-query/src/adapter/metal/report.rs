@@ -3928,11 +3928,12 @@ fn render_chain_end(commands: &[md::Command], start: usize) -> Option<usize> {
 pub fn events_view(
     capture: &Capture,
     frame: u32,
+    filter: &crate::EventFilter,
     only_draws: bool,
     limit: Option<usize>,
 ) -> EventsView {
     let query = query_frame(capture, frame);
-    crate::view::events_view(&query, only_draws, limit)
+    crate::view::events_view(&query, filter, only_draws, limit)
 }
 
 pub fn frames_view(capture: &Capture) -> FramesView {

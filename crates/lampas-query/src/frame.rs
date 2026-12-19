@@ -133,6 +133,44 @@ impl EventKind {
             Self::Other => "event",
         }
     }
+
+    pub const ALL: &'static [Self] = &[
+        Self::Draw,
+        Self::Dispatch,
+        Self::DispatchMesh,
+        Self::DispatchRays,
+        Self::DispatchGraph,
+        Self::Clear,
+        Self::Copy,
+        Self::CopyTexture,
+        Self::CopyTiles,
+        Self::Resolve,
+        Self::ResolveRegion,
+        Self::ResolveQuery,
+        Self::WriteImmediate,
+        Self::ExecuteIndirect,
+        Self::StreamOutput,
+        Self::RenderPass,
+        Self::AtomicCopy,
+        Self::Discard,
+        Self::BuildAccelerationStructure,
+        Self::EmitPostbuild,
+        Self::CopyAccelerationStructure,
+        Self::State,
+        Self::Barrier,
+        Self::Convert,
+        Self::CopyDescriptors,
+        Self::AccelerationStructureOperation,
+        Self::Query,
+        Self::Marker,
+        Self::Present,
+        Self::Execute,
+        Self::Other,
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.name() == name)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

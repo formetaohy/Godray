@@ -55,6 +55,7 @@ pub(crate) fn dispatch(
             capture,
             draws,
             calls,
+            filter,
             limit,
             ..
         } => {
@@ -66,7 +67,8 @@ pub(crate) fn dispatch(
             Ok(Some(if *calls {
                 calls_text(&data, index)
             } else {
-                events_text(&data, index, *draws, *limit)
+                let filter = filter.build()?;
+                events_text(&data, index, &filter, *draws, *limit)
             }))
         }
         Command::Resources {
@@ -1288,9 +1290,23 @@ fn shaders_text(
     Ok(out)
 }
 
-fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<usize>) -> String {
+fn events_text(
+    capture: &d3d11::Capture,
+    frame: u32,
+    filter: &lampas_query::EventFilter,
+    draws: bool,
+    limit: Option<usize>,
+) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
+    let allowed: Option<std::collections::BTreeSet<u32>> = (!filter.is_empty()).then(|| {
+        lampas_query::adapter::direct3d11::query_frame(capture, frame)
+            .events
+            .iter()
+            .filter(|event| filter.matches(event))
+            .map(|event| event.id)
+            .collect()
+    });
     let commands: Vec<&md::Command> = capture
         .frames
         .get(&frame)
@@ -1298,14 +1314,20 @@ fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<
         .unwrap_or_default();
     let mut written = 0usize;
     for (index, command) in commands.iter().enumerate() {
+        let event = index + 1;
         if draws && !command_contains_draw(capture, command) {
+            continue;
+        }
+        if allowed
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&(event as u32)))
+        {
             continue;
         }
         if limit.is_some_and(|limit| written >= limit) {
             break;
         }
         written += 1;
-        let event = index + 1;
         let _ = writeln!(out, "event {event} {}", command_description(command));
     }
     if limit.is_none() || written < limit.unwrap_or(usize::MAX) {
