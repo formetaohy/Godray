@@ -1200,6 +1200,21 @@ fn direct3d11_lists_and_dumps_shaders() {
         std::fs::read(dump.join("shader-7-vs.dxbc")).unwrap(),
         shader
     );
+    let json = run_command(format!("shaders {quoted_capture} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["shaders"][0]["id"], 7);
+    assert_eq!(parsed["shaders"][0]["owner"], "shader:7");
+    assert_eq!(parsed["shaders"][0]["stage"], "vs");
+    assert_eq!(parsed["shaders"][0]["bytes"], 32);
+    assert_eq!(parsed["shaders"][0]["stream_output"], false);
+    assert!(parsed["shaders"][0]["class_linkage"].is_null());
+    let reflection = run_command(format!("reflection {quoted_capture} --json"));
+    assert_eq!(reflection.code, 0, "{}", reflection.text);
+    let parsed: serde_json::Value = serde_json::from_str(&reflection.text).unwrap();
+    assert_eq!(parsed["shaders"][0]["label"], "shader:7");
+    assert_eq!(parsed["shaders"][0]["stage"], "vertex");
+    assert!(parsed["shaders"][0]["issue"].is_string());
 }
 
 fn write_minimal_capture(path: &Path, fill: u8) {
@@ -1548,6 +1563,28 @@ fn direct3d11_reports_neutral_draw_usage_history_geometry_pipelines_and_submissi
             geometry.text
         );
     }
+    let json = run_command(format!("geometry {quoted_capture} 9 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["event"], 9);
+    assert_eq!(parsed["draw"]["indexed"], true);
+    assert_eq!(parsed["draw"]["indirect"], false);
+    assert_eq!(parsed["draw"]["sub"], 0);
+    assert_eq!(parsed["draw"]["subdraws"], 1);
+    assert_eq!(parsed["draw"]["elements"], 3);
+    assert_eq!(parsed["draw"]["instances"], 1);
+    assert_eq!(parsed["draw"]["shown"], 3);
+    assert_eq!(parsed["draw"]["columns"][0]["location"], 0);
+    assert_eq!(parsed["draw"]["columns"][0]["binding"], 0);
+    assert_eq!(
+        parsed["draw"]["columns"][0]["format"],
+        "VK_FORMAT_R32G32B32_SFLOAT"
+    );
+    assert_eq!(parsed["draw"]["columns"][0]["components"], 3);
+    assert_eq!(parsed["draw"]["rows"][0]["index"], 2);
+    assert_eq!(parsed["draw"]["rows"][0]["vertex"], 2);
+    assert_eq!(parsed["draw"]["rows"][0]["values"][0][0], 7.0);
+    assert_eq!(parsed["draw"]["rows"][0]["values"][0][2], 9.0);
 
     let pipelines = run_command(format!("pipelines {quoted_capture}"));
     assert!(
@@ -1939,6 +1976,23 @@ fn direct3d11_geometry_expands_command_lists_with_per_draw_layouts() {
             listing.text
         );
     }
+    let json = run_command(format!("geometry {quoted_capture} 1 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["event"], 1);
+    assert_eq!(parsed["draw_list"]["indexed"], false);
+    assert_eq!(parsed["draw_list"]["draws"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["draw_list"]["draws"][0]["sub"], 0);
+    assert_eq!(parsed["draw_list"]["draws"][0]["vertex_count"], 2);
+    assert!(parsed["geometries"].is_null());
+    let json = run_command(format!("geometry {quoted_capture} 1 --count 2 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["draw_list"]["draws"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["geometries"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["geometries"][0]["sub"], 0);
+    assert_eq!(parsed["geometries"][1]["sub"], 1);
+    assert_eq!(parsed["geometries"][1]["rows"][0]["values"][0][0], 7.0);
     let first_draw = run_command(format!("geometry {quoted_capture} 1 --sub 0 --count 2"));
     assert_eq!(first_draw.code, 0, "{}", first_draw.text);
     for expected in [

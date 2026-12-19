@@ -1226,7 +1226,7 @@ fn mesh_geometry_text(
     index: u32,
     validate: bool,
     sub: Option<u32>,
-) -> Result<Option<lampas_replay::ProbeResult<String>>, Error> {
+) -> Result<Option<lampas_replay::ProbeResult<(String, crate::view::GeometryView)>>, Error> {
     let Ok(shape) = lampas_frame::meshgeom::MeshShape::of(data, model, event) else {
         return Ok(None);
     };
@@ -1272,7 +1272,10 @@ fn mesh_geometry_text(
         lampas_frame::meshgeom::decode_mesh(mesh_output, &extraction.bytes, extraction.meshlets)?;
     geometry.event = event;
     Ok(Some(lampas_replay::ProbeResult {
-        value: mesh_geometry_output(&geometry),
+        value: (
+            mesh_geometry_output(&geometry),
+            crate::view::GeometryView::mesh(event, &geometry),
+        ),
         validation: extraction.validation,
     }))
 }
@@ -1289,7 +1292,7 @@ fn export_obj_text(
     out: &Path,
     cage: bool,
     force: bool,
-) -> Result<lampas_replay::ProbeResult<String>, Error> {
+) -> Result<lampas_replay::ProbeResult<(String, crate::view::GeometryExportView)>, Error> {
     use std::fmt::Write as _;
     capture.attach_content(path, |frame_id, _, stage| {
         frame_id == frame_index && stage == ContentStage::Start
@@ -1306,7 +1309,7 @@ fn export_obj_text(
     let mesh_pipeline = lampas_frame::meshgeom::MeshShape::of(capture, frame, event).is_ok();
     let tessellation_pipeline = lampas_replay::posttes::event_has_tessellation(capture, entry);
     let geometry_pipeline = lampas_replay::postgs::event_has_geometry(capture, entry);
-    let (export, note, validation) = if cage {
+    let (export, note, mut export_view, validation) = if cage {
         let extraction =
             lampas_replay::cage::extract_cage(capture, event, depth, frame_index, validate)?;
         let export = lampas_frame::vsgeom::decode_export_cage(
@@ -1323,6 +1326,13 @@ fn export_obj_text(
                 "patches={} controlPoints={} instances={}",
                 extraction.patches, extraction.output.output_vertices, extraction.instances
             ),
+            crate::view::GeometryExportView {
+                stage: Some("cage".to_owned()),
+                patches: Some(extraction.patches as usize),
+                control_points: Some(extraction.output.output_vertices),
+                instances: Some(extraction.instances),
+                ..Default::default()
+            },
             extraction.validation,
         )
     } else if mesh_pipeline {
@@ -1366,6 +1376,12 @@ fn export_obj_text(
         (
             export,
             format!("meshlets={} sub={chosen}", extraction.meshlets),
+            crate::view::GeometryExportView {
+                stage: Some("mesh".to_owned()),
+                meshlets: Some(extraction.meshlets as usize),
+                sub: Some(chosen),
+                ..Default::default()
+            },
             extraction.validation,
         )
     } else if geometry_pipeline {
@@ -1383,6 +1399,13 @@ fn export_obj_text(
                 "invocations={} emits={} instance={instance}",
                 extraction.invocations, stream.records
             ),
+            crate::view::GeometryExportView {
+                stage: Some("geometry".to_owned()),
+                invocations: Some(extraction.invocations as usize),
+                emits: Some(stream.records as usize),
+                instance: Some(instance),
+                ..Default::default()
+            },
             extraction.validation,
         )
     } else if tessellation_pipeline {
@@ -1416,6 +1439,14 @@ fn export_obj_text(
                 "patches={} matched={} unmatchedLattice={orphans}",
                 extraction.patches, matched
             ),
+            crate::view::GeometryExportView {
+                stage: Some("tessellation".to_owned()),
+                patches: Some(extraction.patches as usize),
+                matched: Some(matched as usize),
+                unmatched_lattice: Some(orphans as usize),
+                instance: Some(instance),
+                ..Default::default()
+            },
             extraction.validation,
         )
     } else {
@@ -1436,28 +1467,40 @@ fn export_obj_text(
         (
             export,
             format!("draws={} instance={instance}", extraction.draws.len()),
+            crate::view::GeometryExportView {
+                stage: Some("vertex".to_owned()),
+                draws: Some(extraction.draws.len()),
+                instance: Some(instance),
+                ..Default::default()
+            },
             extraction.validation,
         )
     };
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let bytes = text_obj.len() as u64;
+    export_view.path = out.display().to_string();
+    export_view.bytes = bytes;
+    export_view.vertices = export.position.len();
+    export_view.primitives = export.primitive.len();
     let mut text = String::new();
     let _ = writeln!(
         text,
         "wrote {} {} obj vertices={} primitives={} {}",
         out.display(),
-        crate::adapter::format::bytes(text_obj.len() as u64),
+        crate::adapter::format::bytes(bytes),
         export.position.len(),
         export.primitive.len(),
         note
     );
     Ok(lampas_replay::ProbeResult {
-        value: text,
+        value: (text, export_view),
         validation,
     })
 }
 
-pub fn geometry_text(
+#[allow(clippy::too_many_arguments)]
+fn geometry_output(
     capture: &mut Capture,
     path: &Path,
     frame: &Frame,
@@ -1471,6 +1514,7 @@ pub fn geometry_text(
     out: Option<&Path>,
     cage: bool,
     force: bool,
+    json: bool,
 ) -> Result<lampas_replay::ProbeResult<String>, Error> {
     if !frame
         .events
@@ -1488,7 +1532,7 @@ pub fn geometry_text(
         ));
     }
     if let Some(out) = out {
-        return export_obj_text(
+        let result = export_obj_text(
             capture,
             path,
             frame,
@@ -1500,12 +1544,31 @@ pub fn geometry_text(
             out,
             cage,
             force,
-        );
+        )?;
+        let validation = result.validation;
+        let value = if json {
+            let view = crate::view::GeometryView::export(event, result.value.1)
+                .with_validation(validation.as_ref().map(crate::view::validation_view));
+            crate::serde_support::pretty_json(&view)?
+        } else {
+            result.value.0
+        };
+        return Ok(lampas_replay::ProbeResult { value, validation });
     }
     if let Some(result) =
         mesh_geometry_text(capture, path, frame, event, frame_index, validate, sub)?
     {
-        return Ok(result);
+        let validation = result.validation;
+        let value = if json {
+            let view = result
+                .value
+                .1
+                .with_validation(validation.as_ref().map(crate::view::validation_view));
+            crate::serde_support::pretty_json(&view)?
+        } else {
+            result.value.0
+        };
+        return Ok(lampas_replay::ProbeResult { value, validation });
     }
     let plan = Plan::of(capture, frame, event)?;
     capture.attach_content(path, |frame_id, _, stage| {
@@ -1548,8 +1611,7 @@ pub fn geometry_text(
         }
     }
     let (input, list) = plan.input(capture, &contents)?;
-    let mut text = String::new();
-    match sub {
+    let (text, view) = match sub {
         Some(sub) => {
             let geometry = input.decode(
                 &contents,
@@ -1560,7 +1622,10 @@ pub fn geometry_text(
                     count,
                 },
             )?;
-            text.push_str(&geometry_draw_text(&geometry));
+            (
+                geometry_draw_text(&geometry),
+                crate::view::GeometryView::draw(&geometry),
+            )
         }
         None if list.len() == 1 => {
             let geometry = input.decode(
@@ -1572,10 +1637,13 @@ pub fn geometry_text(
                     count,
                 },
             )?;
-            text.push_str(&geometry_draw_text(&geometry));
+            (
+                geometry_draw_text(&geometry),
+                crate::view::GeometryView::draw(&geometry),
+            )
         }
         None => {
-            text.push_str(&draw_list_text(
+            let mut text = draw_list_text(
                 event,
                 plan.label.as_str(),
                 plan.indexed,
@@ -1584,7 +1652,8 @@ pub fn geometry_text(
                     Sequence::Indirect(_) | Sequence::Generated { .. }
                 ),
                 &list,
-            ));
+            );
+            let mut geometries = Vec::new();
             if let Some(count) = count {
                 for sub in 0..list.len() as u32 {
                     let geometry = input.decode(
@@ -1597,12 +1666,88 @@ pub fn geometry_text(
                         },
                     )?;
                     text.push_str(&geometry_draw_text(&geometry));
+                    geometries.push((&geometry).into());
                 }
             }
+            (
+                text,
+                crate::view::GeometryView::draw_list(&input.draw_list(), geometries),
+            )
         }
-    }
-    Ok(lampas_replay::ProbeResult {
-        value: text,
-        validation,
-    })
+    };
+    let value = if json {
+        let view = view.with_validation(validation.as_ref().map(crate::view::validation_view));
+        crate::serde_support::pretty_json(&view)?
+    } else {
+        text
+    };
+    Ok(lampas_replay::ProbeResult { value, validation })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn geometry_json(
+    capture: &mut Capture,
+    path: &Path,
+    frame: &Frame,
+    frame_index: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+    out: Option<&Path>,
+    cage: bool,
+    force: bool,
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
+    geometry_output(
+        capture,
+        path,
+        frame,
+        frame_index,
+        event,
+        validate,
+        instance,
+        sub,
+        first,
+        count,
+        out,
+        cage,
+        force,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn geometry_text(
+    capture: &mut Capture,
+    path: &Path,
+    frame: &Frame,
+    frame_index: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+    out: Option<&Path>,
+    cage: bool,
+    force: bool,
+) -> Result<lampas_replay::ProbeResult<String>, Error> {
+    geometry_output(
+        capture,
+        path,
+        frame,
+        frame_index,
+        event,
+        validate,
+        instance,
+        sub,
+        first,
+        count,
+        out,
+        cage,
+        force,
+        false,
+    )
 }

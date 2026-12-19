@@ -1436,6 +1436,101 @@ pub fn shaders(capture: &Capture) -> String {
     out
 }
 
+pub fn shaders_view(capture: &Capture) -> lampas_query::view::ShadersView {
+    let mut shaders = Vec::new();
+    for entry in capture.objects.iter() {
+        let (words, code_bytes, fallback_entry) = match &entry.object {
+            Object::Shader(shader) => (Some(shader.code.clone()), None, None),
+            Object::ShaderObject(object) => {
+                match lampas_query::adapter::vulkan::shader_object_words(object) {
+                    Some(words) => (Some(words), Some(object.code.len() as u64), None),
+                    None => (
+                        None,
+                        Some(object.code.len() as u64),
+                        Some(lampas_query::view::ShaderEntryPointView {
+                            stage: names::shader_stage(object.stage),
+                            name: object.entry_point.clone(),
+                            workgroup: None,
+                        }),
+                    ),
+                }
+            }
+            _ => continue,
+        };
+        let used = shader_usage(capture, entry.id);
+        let mut view = lampas_query::view::ShaderView {
+            id: Some(entry.id.raw()),
+            owner: if matches!(entry.object, Object::ShaderObject(_)) {
+                format!("shaderObject:{}", entry.id.raw())
+            } else {
+                format!("shader:{}", entry.id.raw())
+            },
+            stage: None,
+            bytes: code_bytes
+                .or_else(|| words.as_ref().map(|words| words.len() as u64 * 4))
+                .unwrap_or(0),
+            detail: None,
+            words: words.as_ref().map(|words| words.len() as u64),
+            label: (!entry.name.is_empty()).then(|| entry.name.clone()),
+            entries: Vec::new(),
+            bindings: Vec::new(),
+            heap_bindings: Vec::new(),
+            push_constant_bytes: None,
+            used_by: used,
+            functions: Vec::new(),
+            exports: Vec::new(),
+            stream_output: None,
+            class_linkage: None,
+            issue: None,
+        };
+        match words {
+            None => {
+                if let Some(entry) = fallback_entry {
+                    view.entries.push(entry);
+                }
+            }
+            Some(words) if words.is_empty() => {}
+            Some(words) => match Reflection::parse(&words) {
+                Ok(reflection) => {
+                    view.entries = reflection
+                        .entry_points
+                        .iter()
+                        .map(|point| lampas_query::view::ShaderEntryPointView {
+                            stage: point.stage.name().replace(' ', "_"),
+                            name: point.name.clone(),
+                            workgroup: match point.workgroup_size {
+                                [x, y, z] if x != 0 || y != 0 || z != 0 => Some([x, y, z]),
+                                _ => None,
+                            },
+                        })
+                        .collect();
+                    view.bindings = reflection
+                        .bindings
+                        .iter()
+                        .map(|binding| lampas_query::view::ShaderBindingView {
+                            set: binding.group,
+                            binding: binding.binding,
+                            kind: binding.kind.name().replace(' ', "_"),
+                        })
+                        .collect();
+                    view.heap_bindings = reflection
+                        .heap_bindings
+                        .iter()
+                        .map(|binding| lampas_query::view::ShaderHeapBindingView {
+                            heap: binding.heap.name().to_owned(),
+                            kind: binding.kind.name().replace(' ', "_"),
+                        })
+                        .collect();
+                    view.push_constant_bytes = Some(reflection.push_constant_bytes);
+                }
+                Err(error) => view.issue = Some(format!("error:{error}")),
+            },
+        }
+        shaders.push(view);
+    }
+    lampas_query::view::ShadersView { shaders }
+}
+
 pub fn vulkan_shader_disassembly(
     capture: &Capture,
 ) -> Result<Vec<lampas_query::adapter::ShaderText>, crate::Error> {

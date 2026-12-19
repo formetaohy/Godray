@@ -348,6 +348,31 @@ fn direct3d11_cli_exposes_unified_event_frame_and_pass_json_views() {
     assert_eq!(parsed["submissions"][0]["queue"], "0");
     assert!(parsed["submissions"][0]["family"].is_null());
     assert_eq!(parsed["submissions"][0]["detail"], "commands 2");
+
+    let calls = run_command(format!("events {path} --calls --json"));
+    assert_eq!(calls.code, 0, "{}", calls.text);
+    let parsed: serde_json::Value = serde_json::from_str(&calls.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["calls"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["calls"][0]["sequence"], 1);
+    assert_eq!(parsed["calls"][0]["queue"], "q0");
+    assert_eq!(parsed["calls"][0]["depth"], 0);
+    assert!(
+        parsed["calls"][0]["call"]
+            .as_str()
+            .unwrap()
+            .contains("render")
+    );
+
+    let shaders = run_command(format!("shaders {path} --json"));
+    assert_eq!(shaders.code, 0, "{}", shaders.text);
+    let parsed: serde_json::Value = serde_json::from_str(&shaders.text).unwrap();
+    assert_eq!(parsed["shaders"].as_array().unwrap().len(), 0);
+
+    let reflection = run_command(format!("reflection {path} --json"));
+    assert_eq!(reflection.code, 0, "{}", reflection.text);
+    let parsed: serde_json::Value = serde_json::from_str(&reflection.text).unwrap();
+    assert_eq!(parsed["shaders"].as_array().unwrap().len(), 0);
 }
 
 #[test]

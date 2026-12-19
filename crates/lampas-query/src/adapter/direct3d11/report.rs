@@ -1860,6 +1860,110 @@ pub fn draw_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Er
 }
 
 #[allow(clippy::too_many_arguments)]
+fn geometry_output(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+    out: Option<&std::path::Path>,
+    cage: bool,
+    force: bool,
+    json: bool,
+) -> Result<String, Error> {
+    if cage && out.is_none() {
+        return Err(Error::UnsupportedQuery(
+            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
+        ));
+    }
+    if let Some(out) = out {
+        let (text, export) = crate::adapter::direct3d11::mesh::export_obj_text(
+            capture, frame, event, validate, instance, out, cage, force,
+        )?;
+        if json {
+            let view = crate::view::GeometryView::export(event, export);
+            return Ok(crate::serde_support::pretty_json(&view)?);
+        }
+        return Ok(text);
+    }
+    let mut buffers = EventBuffers::new(capture, frame, event);
+    let input = geometry_input(capture, frame, event, &mut buffers)?;
+    let contents = geometry_contents(&mut buffers, &input)?;
+    let selection = crate::geometry::Selection {
+        instance,
+        sub: sub.unwrap_or(0),
+        first,
+        count,
+    };
+    let (text, view) = match sub {
+        Some(_) => {
+            let geometry = input.decode(&contents, selection)?;
+            (
+                crate::adapter::query_report::geometry_text(&geometry),
+                crate::view::GeometryView::draw(&geometry),
+            )
+        }
+        None if input.draws.len() == 1 => {
+            let geometry = input.decode(&contents, selection)?;
+            (
+                crate::adapter::query_report::geometry_text(&geometry),
+                crate::view::GeometryView::draw(&geometry),
+            )
+        }
+        None => {
+            let list = input.draw_list();
+            let mut text = crate::adapter::query_report::geometry_draws_text(&list);
+            let mut geometries = Vec::new();
+            if let Some(count) = count {
+                for sub in 0..input.draws.len() as u32 {
+                    let geometry = input.decode(
+                        &contents,
+                        crate::geometry::Selection {
+                            instance,
+                            sub,
+                            first,
+                            count: Some(count),
+                        },
+                    )?;
+                    text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
+                    geometries.push((&geometry).into());
+                }
+            }
+            (
+                text,
+                crate::view::GeometryView::draw_list(&list, geometries),
+            )
+        }
+    };
+    if json {
+        Ok(crate::serde_support::pretty_json(&view)?)
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn geometry_json(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+    out: Option<&std::path::Path>,
+    cage: bool,
+    force: bool,
+) -> Result<String, Error> {
+    geometry_output(
+        capture, frame, event, validate, instance, sub, first, count, out, cage, force, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn geometry_text(
     capture: &Capture,
     frame: u32,
@@ -1873,52 +1977,9 @@ pub fn geometry_text(
     cage: bool,
     force: bool,
 ) -> Result<String, Error> {
-    if cage && out.is_none() {
-        return Err(Error::UnsupportedQuery(
-            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
-        ));
-    }
-    if let Some(out) = out {
-        return crate::adapter::direct3d11::mesh::export_obj_text(
-            capture, frame, event, validate, instance, out, cage, force,
-        );
-    }
-    let mut buffers = EventBuffers::new(capture, frame, event);
-    let input = geometry_input(capture, frame, event, &mut buffers)?;
-    let contents = geometry_contents(&mut buffers, &input)?;
-    let selection = crate::geometry::Selection {
-        instance,
-        sub: sub.unwrap_or(0),
-        first,
-        count,
-    };
-    let text = match sub {
-        Some(_) => {
-            crate::adapter::query_report::geometry_text(&input.decode(&contents, selection)?)
-        }
-        None if input.draws.len() == 1 => {
-            crate::adapter::query_report::geometry_text(&input.decode(&contents, selection)?)
-        }
-        None => {
-            let mut text = crate::adapter::query_report::geometry_draws_text(&input.draw_list());
-            if let Some(count) = count {
-                for sub in 0..input.draws.len() as u32 {
-                    let geometry = input.decode(
-                        &contents,
-                        crate::geometry::Selection {
-                            instance,
-                            sub,
-                            first,
-                            count: Some(count),
-                        },
-                    )?;
-                    text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
-                }
-            }
-            text
-        }
-    };
-    Ok(text)
+    geometry_output(
+        capture, frame, event, validate, instance, sub, first, count, out, cage, force, false,
+    )
 }
 
 struct EventBuffers<'a> {
@@ -2633,6 +2694,76 @@ fn profile_gpu(capture: &Capture, frame: u32, samples: &[ProfileSample]) -> GpuP
         }
     }
     GpuProfile::new(spans)
+}
+
+pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
+    let shaders = capture
+        .shaders
+        .iter()
+        .map(|(id, shader)| {
+            let detail = {
+                let mut detail = Vec::new();
+                if shader.stream_output.is_some() {
+                    detail.push("stream-output".to_owned());
+                }
+                if let Some(linkage) = shader.class_linkage {
+                    detail.push(format!("linkage={}", linkage.raw()));
+                }
+                if detail.is_empty() {
+                    None
+                } else {
+                    Some(detail.join(","))
+                }
+            };
+            crate::view::ShaderView {
+                id: Some(id.raw()),
+                owner: format!("shader:{}", id.raw()),
+                stage: Some(shader.stage.name().to_owned()),
+                bytes: shader.bytecode.len() as u64,
+                detail,
+                words: None,
+                label: None,
+                entries: Vec::new(),
+                bindings: Vec::new(),
+                heap_bindings: Vec::new(),
+                push_constant_bytes: None,
+                used_by: Vec::new(),
+                functions: Vec::new(),
+                exports: Vec::new(),
+                stream_output: Some(shader.stream_output.is_some()),
+                class_linkage: shader.class_linkage.map(|linkage| linkage.raw()),
+                issue: None,
+            }
+        })
+        .collect();
+    crate::view::ShadersView { shaders }
+}
+
+pub fn profile_view(
+    capture: &Capture,
+    frame: u32,
+    profile: &lampas_direct3d::windows::Profile,
+) -> crate::view::ProfileView {
+    let gpu = profile
+        .samples
+        .as_ref()
+        .map(|samples| crate::view::GpuProfileView::new(&profile_gpu(capture, frame, samples)));
+    crate::view::ProfileView::new(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|validation| crate::view::ValidationView {
+                errors: validation.errors,
+                messages: validation.messages.clone(),
+            }),
+        gpu,
+    )
 }
 
 pub fn profile_text(

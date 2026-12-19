@@ -463,6 +463,21 @@ trace pipeline 16 shader 15 stage fragment invocation pixel 3,4 records 2 capaci
 2 %8 = OpCompositeConstruct %uint => 7,-2
 ";
     assert_eq!(text, expected);
+    let view = lampas_query::view::ShaderTraceView::from_trace(&trace);
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["pipeline"], 16);
+    assert_eq!(json["shader"], 15);
+    assert_eq!(json["shader_object"], false);
+    assert_eq!(json["stage"], "fragment");
+    assert_eq!(json["invocation"]["kind"], "fragment");
+    assert_eq!(json["invocation"]["x"], 3);
+    assert_eq!(json["invocation"]["y"], 4);
+    assert_eq!(json["points"][0]["kind"], "float32");
+    assert_eq!(json["records"][0]["index"], 1);
+    assert_eq!(json["records"][0]["values"][0], 1.5);
+    assert_eq!(json["records"][1]["values"][0], 7);
+    assert_eq!(json["records"][1]["values"][1], -2);
+    assert_eq!(json["truncated"], true);
 
     let trace = lampas_replay::trace::Trace {
         pipeline: ObjectId::from_raw(16),
@@ -518,6 +533,30 @@ messages event=8 pipeline=16 sites=1 count=1 capacity=1024 truncated 1
 message 1 site=0 stage=fragment pixel 3,4 text=\"line one\\nx=7\"
 ";
     assert_eq!(text, expected);
+    let view = lampas_query::view::MessagesView::new(
+        messages.event,
+        messages.pipeline.raw(),
+        messages.shader_object,
+        messages.group,
+        &messages.sites,
+        &messages.records,
+        messages.capacity,
+        messages.truncated,
+        messages.validation.as_ref(),
+    );
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["event"], 8);
+    assert_eq!(json["pipeline"], 16);
+    assert_eq!(json["capacity"], 1024);
+    assert_eq!(json["truncated"], true);
+    assert_eq!(json["sites"][0]["site"], 0);
+    assert_eq!(json["sites"][0]["stage"], "fragment");
+    assert_eq!(json["sites"][0]["format"], "x=%d");
+    assert_eq!(json["sites"][0]["arguments"][0]["kind"], "int32");
+    assert_eq!(json["records"][0]["index"], 1);
+    assert_eq!(json["records"][0]["invocation"]["kind"], "fragment");
+    assert_eq!(json["records"][0]["invocation"]["x"], 3.5);
+    assert_eq!(json["records"][0]["text"], "line one\nx=7");
 }
 
 #[test]

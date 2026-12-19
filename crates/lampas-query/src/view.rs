@@ -4,6 +4,44 @@ use serde::Serialize;
 
 use crate::{DrawParameters, Event, EventKind, Frame, ResourceInfo, TimingInfo};
 
+pub mod acceleration;
+pub mod calls;
+pub mod database;
+pub mod geometry;
+pub mod profile;
+pub mod shader;
+pub mod stack;
+pub mod trace;
+
+pub use acceleration::{
+    AccelerationExportView, AccelerationGeometryView, AccelerationIndexView,
+    AccelerationInstanceView, AccelerationKeyView, AccelerationMotionView, AccelerationOmmView,
+    AccelerationSliceView, AccelerationStrideView, AccelerationStructureView, AccelerationView,
+};
+pub use calls::{CallView, CallsView};
+pub use database::{
+    DatabaseApplicationView, DatabaseCaptureView, DatabaseGroupView, DatabaseOperationView,
+    DatabasePipelineView, DatabaseStateObjectView, DatabaseView, DatabasesView,
+};
+pub use geometry::{
+    GeometryColumnView, GeometryDrawListView, GeometryDrawParametersView, GeometryDrawView,
+    GeometryExportView, GeometryRowView, GeometryView, MeshGeometryView, MeshPrimitiveView,
+    MeshVertexView, MeshletView, TessellationGeometryView,
+};
+pub use profile::{GpuProfileView, ProfilePhaseView, ProfileSpanView, ProfileView};
+pub use shader::{
+    BindingReflectionView, EntryReflectionView, HeapBindingReflectionView, LayoutEntryView,
+    PushConstantReflectionView, ReflectionView, ShaderBindingView, ShaderEntryPointView,
+    ShaderFunctionView, ShaderHeapBindingView, ShaderMatchView, ShaderReflectionView,
+    ShaderSearchView, ShaderView, ShadersView,
+};
+pub use stack::{StackFrameView, StackView};
+pub use trace::{
+    InvocationView, MessageArgumentView, MessageInvocationView, MessageRecordView, MessageSiteView,
+    MessagesView, ScalarValueView, ShaderTraceRecordView, ShaderTraceView, TracePointView,
+    validation_view,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DrawView {
     pub vertex_count: u32,
@@ -285,7 +323,7 @@ impl TimingView {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ValidationView {
     pub errors: usize,
     pub messages: Vec<String>,
@@ -319,6 +357,8 @@ pub struct ShaderInstrumentationView {
     pub blocks: Vec<CounterBlockView>,
     pub instructions: Vec<CounterInstructionView>,
     pub validation: Option<ValidationView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::view::ShaderTraceView>,
 }
 
 impl ShaderInstrumentationView {
@@ -372,11 +412,17 @@ impl ShaderInstrumentationView {
             blocks,
             instructions,
             validation: None,
+            trace: None,
         }
     }
 
     pub fn with_validation(mut self, validation: Option<ValidationView>) -> Self {
         self.validation = validation;
+        self
+    }
+
+    pub fn with_trace(mut self, trace: Option<crate::view::ShaderTraceView>) -> Self {
+        self.trace = trace;
         self
     }
 }

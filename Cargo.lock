@@ -1242,6 +1242,7 @@ dependencies = [
  "lampas-query",
  "lampas-replay",
  "lampas-shader",
+ "serde_json",
  "windows",
  "windows-sys 0.61.2",
 ]

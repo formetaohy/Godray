@@ -65,8 +65,6 @@ pub enum Error {
     Capture(#[from] lampas_format::Error),
     #[error("json encoding failure: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("{command} does not support --json output")]
-    JsonUnsupported { command: &'static str },
     #[error("{command} is not supported for {api} captures")]
     UnsupportedCommand {
         command: &'static str,
@@ -660,6 +658,8 @@ enum Command {
             help = "Directory or file containing module PDB, ELF, Mach-O or DWARF symbols; may be repeated"
         )]
         symbols: Vec<PathBuf>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "List captured resources")]
     Resources {
@@ -859,6 +859,8 @@ enum Command {
         capture: PathBuf,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -897,6 +899,8 @@ enum Command {
         cage: bool,
         #[arg(long, help = "Overwrite an existing export file instead of failing")]
         force: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -913,6 +917,8 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite the destination file if it already exists")]
         force: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1010,6 +1016,8 @@ enum Command {
         records: u32,
         #[arg(long, help = "Enable the validation layer during tracing")]
         validate: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1040,6 +1048,8 @@ enum Command {
         limit: u32,
         #[arg(long, help = "Enable the validation layer during replay")]
         validate: bool,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         target: ReplayTargetArgs,
     },
@@ -1076,12 +1086,16 @@ enum Command {
             help = "Keep at most this many matching lines"
         )]
         limit: usize,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
     },
     #[command(about = "Show shader reflection layouts and resource bindings")]
     Reflection {
         capture: PathBuf,
         #[arg(long, help = "Only show the shader with this id or label")]
         shader: Option<String>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
         #[command(flatten)]
         debug: ShaderDebugArgs,
     },
@@ -1108,7 +1122,11 @@ enum Command {
         json: bool,
     },
     #[command(about = "Show Direct3D 12 state object database capture state and operations")]
-    Databases { capture: PathBuf },
+    Databases {
+        capture: PathBuf,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Report shader instrumentation metrics and captured values")]
     Instrumentation {
         #[command(flatten)]
@@ -1976,7 +1994,10 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             text
         }
         Command::Profile {
-            capture, validate, ..
+            capture,
+            validate,
+            json,
+            ..
         } => {
             let entry = session.load(&capture)?;
             let index = select_frame(&entry.borrow(), &capture, frame)?;
@@ -1998,6 +2019,12 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                     state: Default::default(),
                 },
             )?;
+            if json {
+                let view = lampas_query::view::ProfileView::gpu_only(index, &profile)
+                    .with_validation(validation.as_ref().map(lampas_query::view::validation_view));
+                let text = crate::views::json(&view)?;
+                return crate::finish_probe_json(text, validation.as_ref());
+            }
             let mut out = report::profile(&profile);
             let errors = report::validation(&mut out, validation.as_ref());
             if errors > 0 {
@@ -2037,6 +2064,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if export.is_some() {
@@ -2066,6 +2094,14 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let trace = lampas_replay::trace::trace(
                 &data, index, event, invocation, group, validate, records,
             )?;
+            if json {
+                let view = lampas_query::view::ShaderTraceView::new(
+                    &trace.value,
+                    trace.validation.as_ref(),
+                );
+                let text = crate::views::json(&view)?;
+                return crate::finish_probe_json(text, trace.validation.as_ref());
+            }
             crate::finish_probe(
                 report::shader_trace(&trace.value),
                 trace.validation.as_ref(),
@@ -2079,14 +2115,24 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             find,
             stage,
             limit,
+            json,
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
             if let Some(pattern) = find {
                 let shaders = report::vulkan_shader_disassembly(&data)?;
-                search::text(&pattern, limit, stage.map(search::trace_stage), &shaders)
+                if json {
+                    search::json(&pattern, limit, stage.map(search::trace_stage), &shaders)?
+                } else {
+                    search::text(&pattern, limit, stage.map(search::trace_stage), &shaders)
+                }
             } else {
-                let text = report::shaders(&data);
+                let view = report::shaders_view(&data);
+                let text = if json {
+                    crate::views::json(&view)?
+                } else {
+                    report::shaders(&data)
+                };
                 if let Some(directory) = dump {
                     let written = report::dump_shaders(&data, &directory, force)?;
                     note(format!("spirv {} files={written}", directory.display()));
@@ -2101,11 +2147,20 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Reflection {
             capture,
             shader,
+            json,
             debug: _,
         } => {
             let entry = session.load(&capture)?;
             let data = entry.borrow();
-            lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
+            if json {
+                let shaders = lampas_query::reflection::filtered(
+                    lampas_query::adapter::vulkan::reflection::reflection(&data),
+                    shader.as_deref(),
+                );
+                crate::views::json(&lampas_query::view::ReflectionView::new(&shaders))?
+            } else {
+                lampas_query::adapter::vulkan::vulkan_reflection_text(&data, shader.as_deref())
+            }
         }
         Command::Validate { capture, .. } => {
             let data = Capture::load_verified(&capture)?;
@@ -2168,7 +2223,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         Command::Annotations { .. } | Command::Annotate { .. } => {
             unreachable!("annotations dispatch before backend adapters")
         }
-        Command::Databases { capture } => {
+        Command::Databases { capture, .. } => {
             let api = lampas_format::RawFile::open(&capture)?.api;
             return Err(Error::UnsupportedCommand {
                 command: "databases",

@@ -123,17 +123,36 @@ fn walk(
     Ok(())
 }
 
-pub fn text(capture: &Capture, frame: u32) -> Result<String, lampas_frame::Error> {
-    let mut output = String::from("seq queue depth call\n");
-    let mut count = 0usize;
+pub fn view(
+    capture: &Capture,
+    frame: u32,
+) -> Result<lampas_query::view::CallsView, lampas_frame::Error> {
+    let mut view = lampas_query::view::CallsView::new(frame);
     visit(capture, frame, &mut |call| {
-        output.push_str(&format!(
-            "{} q{} {} {}\n",
-            call.sequence, call.queue, call.depth, call.command
-        ));
-        count += 1;
+        view.push(
+            call.sequence,
+            format!("q{}", call.queue),
+            call.depth,
+            call.command.to_string(),
+        );
     })?;
-    if count == 0 {
+    Ok(view)
+}
+
+pub fn json(capture: &Capture, frame: u32) -> Result<String, crate::Error> {
+    crate::views::json(&view(capture, frame)?)
+}
+
+pub fn text(capture: &Capture, frame: u32) -> Result<String, lampas_frame::Error> {
+    let view = view(capture, frame)?;
+    let mut output = String::from("seq queue depth call\n");
+    for call in &view.calls {
+        output.push_str(&format!(
+            "{} {} {} {}\n",
+            call.sequence, call.queue, call.depth, call.call
+        ));
+    }
+    if view.calls.is_empty() {
         output.push_str("calls 0\n");
     }
     Ok(output)

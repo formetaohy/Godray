@@ -401,13 +401,7 @@ pub fn reflection_text(
     filter: Option<&str>,
     pdb_dirs: &[std::path::PathBuf],
 ) -> String {
-    let shaders: Vec<_> = reflection(capture, pdb_dirs)
-        .into_iter()
-        .filter(|shader| match filter {
-            Some(filter) => crate::reflection::matches_filter(&shader.label, filter),
-            None => true,
-        })
-        .collect();
+    let shaders = crate::reflection::filtered(reflection(capture, pdb_dirs), filter);
     crate::reflection::reflection_text(&shaders)
 }
 

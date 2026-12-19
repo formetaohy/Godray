@@ -4,16 +4,15 @@ use lampas_query::adapter::ShaderText;
 use lampas_query::adapter::format::quote;
 use lampas_shader::reflect::ShaderStage;
 
-pub fn text(
+pub fn view(
     pattern: &str,
     limit: usize,
     stage: Option<ShaderStage>,
     shaders: &[ShaderText],
-) -> String {
+) -> lampas_query::view::ShaderSearchView {
     let needle = pattern.to_lowercase();
-    let mut out = String::new();
+    let mut matches = Vec::new();
     let mut total = 0usize;
-    let mut shown = 0usize;
     for shader in shaders {
         if stage.is_some_and(|stage| !shader.stages.contains(&stage)) {
             continue;
@@ -23,23 +22,55 @@ pub fn text(
                 continue;
             }
             total += 1;
-            if shown < limit {
-                let _ = writeln!(
-                    out,
-                    "match shader={} stage={} line={} text={}",
-                    quote(&shader.label),
-                    quote(&shader.stage),
-                    index + 1,
-                    quote(line.trim())
-                );
-                shown += 1;
+            if matches.len() < limit {
+                matches.push(lampas_query::view::ShaderMatchView {
+                    shader: shader.label.clone(),
+                    stage: shader.stage.clone(),
+                    line: index + 1,
+                    text: line.trim().to_owned(),
+                });
             }
         }
     }
-    if shown < total {
-        let _ = writeln!(out, "matches {total} shown={shown}");
+    let shown = matches.len();
+    lampas_query::view::ShaderSearchView {
+        total,
+        shown,
+        matches,
+    }
+}
+
+pub fn json(
+    pattern: &str,
+    limit: usize,
+    stage: Option<ShaderStage>,
+    shaders: &[ShaderText],
+) -> Result<String, crate::Error> {
+    crate::views::json(&view(pattern, limit, stage, shaders))
+}
+
+pub fn text(
+    pattern: &str,
+    limit: usize,
+    stage: Option<ShaderStage>,
+    shaders: &[ShaderText],
+) -> String {
+    let view = view(pattern, limit, stage, shaders);
+    let mut out = String::new();
+    for row in &view.matches {
+        let _ = writeln!(
+            out,
+            "match shader={} stage={} line={} text={}",
+            quote(&row.shader),
+            quote(&row.stage),
+            row.line,
+            quote(&row.text)
+        );
+    }
+    if view.shown < view.total {
+        let _ = writeln!(out, "matches {} shown={}", view.total, view.shown);
     } else {
-        let _ = writeln!(out, "matches {total}");
+        let _ = writeln!(out, "matches {}", view.total);
     }
     out
 }

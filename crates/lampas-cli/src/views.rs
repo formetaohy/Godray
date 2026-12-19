@@ -483,6 +483,36 @@ fn validate_view(
     })
 }
 
+fn calls(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::view::CallsView, Error> {
+    let api = capture_api(capture)?;
+    match api {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            Ok(crate::calls::view(&entry.borrow(), index)?)
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(crate::direct3d::calls_view(&data, index))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(crate::direct3d11::calls_view(&data, index))
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            Ok(crate::metal::calls_view(&data, index))
+        }
+    }
+}
+
 fn query_frame(
     capture: &Path,
     frame: Option<u32>,
@@ -728,13 +758,17 @@ pub(crate) fn dispatch(
             limit,
             json: emit_json,
             ..
-        } if *emit_json => {
-            if *calls {
-                return Err(Error::JsonUnsupported {
-                    command: "events --calls",
-                });
-            }
+        } if *emit_json && !*calls => {
             let view = events(capture, frame, *draws, *limit, session)?;
+            Ok(Some(json(&view)?))
+        }
+        Command::Events {
+            capture,
+            calls: true,
+            json: true,
+            ..
+        } => {
+            let view = calls(capture, frame, session)?;
             Ok(Some(json(&view)?))
         }
         Command::Frames {

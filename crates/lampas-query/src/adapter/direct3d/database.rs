@@ -4,17 +4,35 @@ use lampas_direct3d::file::Capture;
 use lampas_model::direct3d as md;
 
 use crate::adapter::format::quote;
+use crate::view::{
+    DatabaseApplicationView, DatabaseCaptureView, DatabaseGroupView, DatabaseOperationView,
+    DatabasePipelineView, DatabaseStateObjectView, DatabaseView, DatabasesView,
+};
+
+fn key_hex(key: &[u8]) -> String {
+    let mut out = String::from("0x");
+    for byte in key {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn key_value(key: &[u8]) -> String {
+    if !key.is_empty() && key.iter().all(|byte| (0x20..0x7f).contains(byte)) {
+        std::str::from_utf8(key)
+            .expect("printable ascii is valid utf-8")
+            .to_owned()
+    } else {
+        key_hex(key)
+    }
+}
 
 fn key_text(key: &[u8]) -> String {
     if !key.is_empty() && key.iter().all(|byte| (0x20..0x7f).contains(byte)) {
         let text = std::str::from_utf8(key).expect("printable ascii is valid utf-8");
         quote(text)
     } else {
-        let mut out = String::from("0x");
-        for byte in key {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
+        key_hex(key)
     }
 }
 
@@ -33,62 +51,228 @@ fn groups_text(groups: &[md::StateObjectDatabaseGroup]) -> String {
         .join(",")
 }
 
-fn pipeline_summary(pipeline: &md::PipelineDesc) -> String {
+fn pipeline_view(pipeline: &md::PipelineDesc) -> DatabasePipelineView {
     match pipeline {
-        md::PipelineDesc::Graphics(graphics) => format!(
-            "graphics(vs={},ps={},ds={},hs={},gs={},root={})",
-            graphics.vs.len(),
-            graphics.ps.len(),
-            graphics.ds.len(),
-            graphics.hs.len(),
-            graphics.gs.len(),
-            graphics
-                .root_signature
-                .map_or_else(|| "-".to_owned(), |root| root.raw().to_string())
-        ),
-        md::PipelineDesc::Compute(compute) => format!(
-            "compute(cs={},root={})",
-            compute.cs.len(),
-            compute
-                .root_signature
-                .map_or_else(|| "-".to_owned(), |root| root.raw().to_string())
-        ),
-        md::PipelineDesc::Stream(stream) => {
-            format!("stream(subobjects={})", stream.subobjects.len())
-        }
+        md::PipelineDesc::Graphics(graphics) => DatabasePipelineView {
+            kind: "graphics".to_owned(),
+            detail: format!(
+                "vs={},ps={},ds={},hs={},gs={},root={}",
+                graphics.vs.len(),
+                graphics.ps.len(),
+                graphics.ds.len(),
+                graphics.hs.len(),
+                graphics.gs.len(),
+                graphics
+                    .root_signature
+                    .map_or_else(|| "-".to_owned(), |root| root.raw().to_string())
+            ),
+        },
+        md::PipelineDesc::Compute(compute) => DatabasePipelineView {
+            kind: "compute".to_owned(),
+            detail: format!(
+                "cs={},root={}",
+                compute.cs.len(),
+                compute
+                    .root_signature
+                    .map_or_else(|| "-".to_owned(), |root| root.raw().to_string())
+            ),
+        },
+        md::PipelineDesc::Stream(stream) => DatabasePipelineView {
+            kind: "stream".to_owned(),
+            detail: format!("subobjects={}", stream.subobjects.len()),
+        },
     }
 }
 
-fn state_object_summary(state_object: &md::StateObjectDesc) -> String {
-    let mut libraries = 0usize;
-    let mut exports = 0usize;
-    let mut hit_groups = 0usize;
-    let mut work_graphs = 0usize;
-    let mut programs = 0usize;
+fn pipeline_summary(pipeline: &md::PipelineDesc) -> String {
+    let view = pipeline_view(pipeline);
+    format!("{}({})", view.kind, view.detail)
+}
+
+fn state_object_view(state_object: &md::StateObjectDesc) -> DatabaseStateObjectView {
+    let mut view = DatabaseStateObjectView {
+        object_type: state_object.object_type,
+        roots: state_object.roots.len(),
+        subobjects: state_object.subobjects.len(),
+        libraries: 0,
+        exports: 0,
+        hit_groups: 0,
+        work_graphs: 0,
+        programs: 0,
+    };
     for subobject in &state_object.subobjects {
         match subobject {
             md::StateSubobject::DxilLibrary { exports: names, .. } => {
-                libraries += 1;
-                exports += names.len();
+                view.libraries += 1;
+                view.exports += names.len();
             }
-            md::StateSubobject::HitGroup { .. } => hit_groups += 1,
-            md::StateSubobject::WorkGraph { .. } => work_graphs += 1,
+            md::StateSubobject::HitGroup { .. } => view.hit_groups += 1,
+            md::StateSubobject::WorkGraph { .. } => view.work_graphs += 1,
             md::StateSubobject::GenericProgram { .. }
             | md::StateSubobject::PartialGraphicsProgram { .. }
-            | md::StateSubobject::MlirProgram { .. } => programs += 1,
+            | md::StateSubobject::MlirProgram { .. } => view.programs += 1,
             _ => {}
         }
     }
+    view
+}
+
+fn state_object_summary(state_object: &md::StateObjectDesc) -> String {
+    let view = state_object_view(state_object);
     format!(
-        "type={} roots={} subobjects={} libraries={libraries} exports={exports} hitGroups={hit_groups} workGraphs={work_graphs} programs={programs}",
-        state_object.object_type,
-        state_object.roots.len(),
-        state_object.subobjects.len()
+        "type={} roots={} subobjects={} libraries={} exports={} hitGroups={} workGraphs={} programs={}",
+        view.object_type,
+        view.roots,
+        view.subobjects,
+        view.libraries,
+        view.exports,
+        view.hit_groups,
+        view.work_graphs,
+        view.programs
     )
 }
 
 fn optional_object_text(object: Option<lampas_core::ObjectId>) -> String {
     object.map_or_else(|| "-".to_owned(), |id| id.raw().to_string())
+}
+
+fn groups_view(groups: &[md::StateObjectDatabaseGroup]) -> Vec<DatabaseGroupView> {
+    groups
+        .iter()
+        .map(|group| DatabaseGroupView {
+            key: key_value(&group.key),
+            version: group.version,
+        })
+        .collect()
+}
+
+fn operation_view(
+    index: usize,
+    operation: &md::StateObjectDatabaseOperation,
+) -> DatabaseOperationView {
+    let mut view = DatabaseOperationView {
+        index,
+        kind: String::new(),
+        application: None,
+        key: None,
+        version: None,
+        groups: None,
+        pipeline: None,
+        state_object: None,
+        parent: None,
+        parent_group: None,
+        created: None,
+        grow_from: None,
+        transaction_type: None,
+        mode: None,
+        journal_mode: None,
+        previous_journal_mode: None,
+    };
+    match operation {
+        md::StateObjectDatabaseOperation::SetApplicationDesc { application } => {
+            view.kind = "set-application".to_owned();
+            view.application = Some(DatabaseApplicationView {
+                executable: application.executable.clone(),
+                name: application.name.clone(),
+                version: application.version,
+                engine: application.engine.clone(),
+                engine_version: application.engine_version,
+                app_id: application.app_id.map(|value| key_hex(&value)),
+            });
+        }
+        md::StateObjectDatabaseOperation::StorePipelineStateDesc {
+            key,
+            version,
+            pipeline,
+        } => {
+            view.kind = "store-pipeline".to_owned();
+            view.key = Some(key_value(key));
+            view.version = Some(*version);
+            view.pipeline = Some(pipeline_view(pipeline));
+        }
+        md::StateObjectDatabaseOperation::StorePipelineStateDesc1 { groups, pipeline } => {
+            view.kind = "store-pipeline-groups".to_owned();
+            view.groups = Some(groups_view(groups));
+            view.pipeline = Some(pipeline_view(pipeline));
+        }
+        md::StateObjectDatabaseOperation::StoreStateObjectDesc {
+            key,
+            version,
+            state_object,
+            parent_key,
+        } => {
+            view.kind = "store-state-object".to_owned();
+            view.key = Some(key_value(key));
+            view.version = Some(*version);
+            view.parent = parent_key.as_ref().map(|key| key_value(key));
+            view.state_object = Some(state_object_view(state_object));
+        }
+        md::StateObjectDatabaseOperation::StoreStateObjectDesc1 {
+            groups,
+            state_object,
+            parent_group_key,
+            created_object,
+            grow_from_object,
+        } => {
+            view.kind = "store-state-object-groups".to_owned();
+            view.groups = Some(groups_view(groups));
+            view.parent_group = parent_group_key.as_ref().map(|key| key_value(key));
+            view.created = created_object.map(|object| object.raw());
+            view.grow_from = grow_from_object.map(|object| object.raw());
+            view.state_object = Some(state_object_view(state_object));
+        }
+        md::StateObjectDatabaseOperation::BeginTransaction { kind } => {
+            view.kind = "begin-transaction".to_owned();
+            view.transaction_type = Some(*kind);
+        }
+        md::StateObjectDatabaseOperation::CommitTransaction => {
+            view.kind = "commit-transaction".to_owned();
+        }
+        md::StateObjectDatabaseOperation::RollbackTransaction => {
+            view.kind = "rollback-transaction".to_owned();
+        }
+        md::StateObjectDatabaseOperation::Checkpoint {
+            mode,
+            journal_mode,
+            previous_journal_mode,
+        } => {
+            view.kind = "checkpoint".to_owned();
+            view.mode = Some(*mode);
+            view.journal_mode = Some(*journal_mode);
+            view.previous_journal_mode = *previous_journal_mode;
+        }
+    }
+    view
+}
+
+pub fn databases_view(capture: &Capture) -> DatabasesView {
+    let databases = capture
+        .state_object_databases
+        .iter()
+        .map(|(id, database)| DatabaseView {
+            id: id.raw(),
+            path: database.path.clone(),
+            flags: database.desc.flags,
+            journal_mode: database.desc.journal_mode,
+            busy_timeout_ms: database.desc.busy_timeout_ms,
+            operations: database
+                .operations
+                .iter()
+                .enumerate()
+                .map(|(index, operation)| operation_view(index, operation))
+                .collect(),
+        })
+        .collect();
+    DatabasesView {
+        databases,
+        capture: capture
+            .state_object_database_capture
+            .as_ref()
+            .map(|config| DatabaseCaptureView {
+                enabled: config.enabled,
+                path: config.path.clone(),
+            }),
+    }
 }
 
 pub fn databases_text(capture: &Capture) -> String {

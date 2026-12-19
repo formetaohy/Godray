@@ -38,13 +38,7 @@ pub(crate) fn module_reflection(capture: &Capture, module: ObjectId) -> Option<R
 }
 
 pub fn reflection_text(capture: &Capture, filter: Option<&str>) -> String {
-    let shaders: Vec<_> = reflection(capture)
-        .into_iter()
-        .filter(|shader| match filter {
-            Some(filter) => crate::reflection::matches_filter(&shader.label, filter),
-            None => true,
-        })
-        .collect();
+    let shaders = crate::reflection::filtered(reflection(capture), filter);
     crate::reflection::reflection_text(&shaders)
 }
 

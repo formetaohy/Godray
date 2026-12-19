@@ -97,39 +97,79 @@ impl SymbolIndex {
     }
 }
 
-pub fn text(
+pub fn view(
     kind: &str,
     id: u32,
     stack: Option<&CallStack>,
     symbols: &[PathBuf],
-) -> Result<String, Error> {
+) -> Result<lampas_query::view::StackView, Error> {
     let Some(stack) = stack.filter(|stack| !stack.is_empty()) else {
         return Err(Error::MissingStack {
             target: format!("{kind} {id}"),
         });
     };
     let resolved = resolve_stack(stack, symbols)?;
-    let mut output = format!("{kind} {id} stack {}\n", stack.frames.len());
+    let mut view = lampas_query::view::StackView::new(kind, id);
     for frame in &stack.frames {
-        let _ = write!(output, "  {}+0x{:x}", frame.module, frame.offset);
-        if let Some(info) = resolved
+        let info = resolved
             .get(&frame.module)
-            .and_then(|frames| frames.get(&frame.offset))
-        {
-            if let Some(function) = &info.function {
-                let _ = write!(output, " symbol={}", crate::format::quote(function));
-            }
-            if let Some((file, line)) = &info.source {
-                let _ = write!(
-                    output,
-                    " source={}",
-                    crate::format::quote(&format!("{file}:{line}"))
-                );
-            }
+            .and_then(|frames| frames.get(&frame.offset));
+        view.push(
+            &frame.module,
+            frame.offset,
+            info.and_then(|info| info.function.clone()),
+            info.and_then(|info| info.source.clone()),
+        );
+    }
+    Ok(view)
+}
+
+pub fn text(
+    kind: &str,
+    id: u32,
+    stack: Option<&CallStack>,
+    symbols: &[PathBuf],
+) -> Result<String, Error> {
+    let view = view(kind, id, stack, symbols)?;
+    let mut output = format!("{} {} stack {}\n", view.kind, view.id, view.frames.len());
+    for frame in &view.frames {
+        let _ = write!(output, "  {}+0x{:x}", frame.module, frame.offset);
+        if let Some(function) = &frame.function {
+            let _ = write!(output, " symbol={}", crate::format::quote(function));
+        }
+        if let (Some(file), Some(line)) = (&frame.file, frame.line) {
+            let _ = write!(
+                output,
+                " source={}",
+                crate::format::quote(&format!("{file}:{line}"))
+            );
         }
         output.push('\n');
     }
     Ok(output)
+}
+
+pub fn json(
+    kind: &str,
+    id: u32,
+    stack: Option<&CallStack>,
+    symbols: &[PathBuf],
+) -> Result<String, Error> {
+    crate::views::json(&view(kind, id, stack, symbols)?)
+}
+
+pub fn output(
+    kind: &str,
+    id: u32,
+    stack: Option<&CallStack>,
+    symbols: &[PathBuf],
+    json_output: bool,
+) -> Result<String, Error> {
+    if json_output {
+        json(kind, id, stack, symbols)
+    } else {
+        text(kind, id, stack, symbols)
+    }
 }
 
 fn resolve_stack(
@@ -195,7 +235,7 @@ mod tests {
                 },
             ],
         };
-        let output = text("event", 1, Some(&stack), &[symbols]).unwrap();
+        let output = text("event", 1, Some(&stack), std::slice::from_ref(&symbols)).unwrap();
         assert!(output.starts_with("event 1 stack 2\n"), "{output}");
         assert!(
             output.contains("  dxbc_debug.exe+0xa8 symbol=main source="),
@@ -203,6 +243,19 @@ mod tests {
         );
         assert!(output.contains("dxbc_debug_probe.hlsl:24"), "{output}");
         assert!(output.contains("  missing.exe+0x1200\n"), "{output}");
+        let json = json("event", 1, Some(&stack), &[symbols]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["kind"], "event");
+        assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["frames"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["frames"][0]["module"], "dxbc_debug.exe");
+        assert_eq!(parsed["frames"][0]["offset"], 0xa8);
+        assert_eq!(parsed["frames"][0]["function"], "main");
+        assert!(parsed["frames"][0]["file"].is_string());
+        assert!(parsed["frames"][0]["line"].as_u64().is_some());
+        assert_eq!(parsed["frames"][1]["module"], "missing.exe");
+        assert!(parsed["frames"][1]["function"].is_null());
+        assert!(parsed["frames"][1]["file"].is_null());
     }
 
     fn fixture_dir() -> PathBuf {

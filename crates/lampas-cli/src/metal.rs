@@ -122,6 +122,7 @@ pub(crate) fn dispatch(
             event,
             resource,
             symbols,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -145,8 +146,8 @@ pub(crate) fn dispatch(
                     .event_stacks
                     .get(event_id)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text(
-                    "event", *event_id, stack, symbols,
+                Ok(Some(crate::stack::output(
+                    "event", *event_id, stack, symbols, *json,
                 )?))
             } else {
                 let resource =
@@ -156,11 +157,12 @@ pub(crate) fn dispatch(
                     .resource_stacks
                     .get(&resource)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text(
+                Ok(Some(crate::stack::output(
                     "resource",
                     resource.raw(),
                     stack,
                     symbols,
+                    *json,
                 )?))
             }
         }
@@ -537,6 +539,7 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
+            json,
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
@@ -545,32 +548,57 @@ pub(crate) fn dispatch(
             if let Some(directory) = disassemble {
                 let written = disassemble_libraries(&data, directory, *force)?;
                 crate::note(format!("ll {} files={written}", directory.display()));
-                return Ok(Some(shaders_text(&data, dump.as_deref(), *force)?));
+                let text = shaders_text(&data, dump.as_deref(), *force)?;
+                return Ok(Some(if *json {
+                    crate::views::json(&lampas_query::adapter::metal::shaders_view(&data))?
+                } else {
+                    text
+                }));
             }
             if let Some(pattern) = find {
                 let shaders = shader_disassembly(&data)?;
-                return Ok(Some(crate::search::text(
-                    pattern,
-                    *limit,
-                    stage.map(crate::search::trace_stage),
-                    &shaders,
-                )));
+                return Ok(Some(if *json {
+                    crate::search::json(
+                        pattern,
+                        *limit,
+                        stage.map(crate::search::trace_stage),
+                        &shaders,
+                    )?
+                } else {
+                    crate::search::text(
+                        pattern,
+                        *limit,
+                        stage.map(crate::search::trace_stage),
+                        &shaders,
+                    )
+                }));
             }
-            Ok(Some(shaders_text(&data, dump.as_deref(), *force)?))
+            let text = shaders_text(&data, dump.as_deref(), *force)?;
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::adapter::metal::shaders_view(&data))?
+            } else {
+                text
+            }))
         }
         Command::Reflection {
             capture,
             shader,
+            json,
             debug: _,
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
             }
             let data = session.metal(capture)?;
-            Ok(Some(lampas_query::adapter::metal::reflection_text(
-                &data,
-                shader.as_deref(),
-            )))
+            Ok(Some(if *json {
+                let shaders = lampas_query::reflection::filtered(
+                    lampas_query::adapter::metal::reflection::reflection(&data),
+                    shader.as_deref(),
+                );
+                crate::views::json(&lampas_query::view::ReflectionView::new(&shaders))?
+            } else {
+                lampas_query::adapter::metal::reflection_text(&data, shader.as_deref())
+            }))
         }
         Command::Constants {
             capture,
@@ -631,6 +659,7 @@ pub(crate) fn dispatch(
             cage,
             force,
             validate,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -638,19 +667,35 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::metal::geometry_text(
-                &data,
-                index,
-                *event,
-                *instance,
-                *sub,
-                *first,
-                *count,
-                out.as_deref(),
-                *cage,
-                *force,
-                *validate,
-            )?))
+            Ok(Some(if *json {
+                lampas_query::adapter::metal::geometry_json(
+                    &data,
+                    index,
+                    *event,
+                    *instance,
+                    *sub,
+                    *first,
+                    *count,
+                    out.as_deref(),
+                    *cage,
+                    *force,
+                    *validate,
+                )?
+            } else {
+                lampas_query::adapter::metal::geometry_text(
+                    &data,
+                    index,
+                    *event,
+                    *instance,
+                    *sub,
+                    *first,
+                    *count,
+                    out.as_deref(),
+                    *cage,
+                    *force,
+                    *validate,
+                )?
+            }))
         }
         Command::History {
             capture,
@@ -769,11 +814,6 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
-                    if *json && values_requested {
-                        return Err(Error::JsonUnsupported {
-                            command: "instrumentation value trace",
-                        });
-                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -822,6 +862,14 @@ pub(crate) fn dispatch(
                         let mut view = lampas_query::adapter::metal::shader_instrumentation_view(
                             index, *event, &report,
                         );
+                        if let Some(selection) = selection {
+                            let trace = lampas_metal::trace::trace(
+                                &data, index, *event, selection, *validate, *records,
+                            )?;
+                            view = view.with_trace(Some(
+                                lampas_query::view::ShaderTraceView::from_trace(&trace),
+                            ));
+                        }
                         if let Some(validation) = validation {
                             view = view.with_validation(Some(lampas_query::view::ValidationView {
                                 errors: validation.errors,
@@ -886,7 +934,10 @@ pub(crate) fn dispatch(
             )))
         }
         Command::Profile {
-            capture, validate, ..
+            capture,
+            validate,
+            json,
+            ..
         } => {
             if !is_metal(capture)? {
                 return Ok(None);
@@ -894,7 +945,13 @@ pub(crate) fn dispatch(
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
             let profile = lampas_metal::profile(&data, index, *validate)?;
-            let text = lampas_query::adapter::metal::profile_text(&data, index, &profile);
+            let text = if *json {
+                crate::views::json(&lampas_query::adapter::metal::profile_view(
+                    &data, index, &profile,
+                ))?
+            } else {
+                lampas_query::adapter::metal::profile_text(&data, index, &profile)
+            };
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
             {
@@ -921,6 +978,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -972,6 +1030,17 @@ pub(crate) fn dispatch(
             };
             let trace =
                 lampas_metal::trace::trace(&data, index, *event, invocation, *validate, *records)?;
+            if *json {
+                let view = lampas_query::view::ShaderTraceView::from_trace(&trace).with_validation(
+                    validation
+                        .as_ref()
+                        .map(|validation| lampas_query::view::ValidationView {
+                            errors: validation.errors,
+                            messages: validation.messages.clone(),
+                        }),
+                );
+                return Ok(Some(crate::views::json(&view)?));
+            }
             let mut text = crate::report::shader_trace(&trace);
             if let Some(validation) = validation {
                 text.push_str(&lampas_metal::validation::validation_text(&validation));
@@ -984,6 +1053,7 @@ pub(crate) fn dispatch(
             resource,
             out,
             force,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -991,14 +1061,25 @@ pub(crate) fn dispatch(
             }
             let data = session.metal(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::metal::acceleration_text(
-                &data,
-                index,
-                *event,
-                *resource,
-                out.as_deref(),
-                *force,
-            )?))
+            Ok(Some(if *json {
+                lampas_query::adapter::metal::acceleration_json(
+                    &data,
+                    index,
+                    *event,
+                    *resource,
+                    out.as_deref(),
+                    *force,
+                )?
+            } else {
+                lampas_query::adapter::metal::acceleration_text(
+                    &data,
+                    index,
+                    *event,
+                    *resource,
+                    out.as_deref(),
+                    *force,
+                )?
+            }))
         }
         Command::Messages {
             capture,
@@ -1008,6 +1089,7 @@ pub(crate) fn dispatch(
             export,
             limit,
             validate,
+            json,
             ..
         } => {
             if !is_metal(capture)? {
@@ -1040,6 +1122,26 @@ pub(crate) fn dispatch(
             };
             let messages =
                 lampas_metal::message::collect(&data, index, *event, stage, *validate, *limit)?;
+            if *json {
+                let view = lampas_query::view::MessagesView::new(
+                    messages.event,
+                    messages.pipeline.raw(),
+                    false,
+                    None,
+                    &messages.sites,
+                    &messages.records,
+                    messages.capacity,
+                    messages.truncated,
+                    None,
+                )
+                .with_validation(validation.as_ref().map(|validation| {
+                    lampas_query::view::ValidationView {
+                        errors: validation.errors,
+                        messages: validation.messages.clone(),
+                    }
+                }));
+                return Ok(Some(crate::views::json(&view)?));
+            }
             let mut text = crate::report::messages_text(
                 messages.event,
                 messages.pipeline,
@@ -1847,13 +1949,26 @@ fn events_text(capture: &Capture, frame: u32, draws: bool, limit: Option<usize>)
     out
 }
 
-fn calls_text(capture: &Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("seq queue depth call\n");
+pub(crate) fn calls_view(capture: &Capture, frame: u32) -> lampas_query::view::CallsView {
+    let mut view = lampas_query::view::CallsView::new(frame);
     if let Some(entry) = capture.frames.get(&frame) {
         for (index, command) in entry.commands.iter().enumerate() {
-            let _ = writeln!(out, "{} q0 0 {}", index + 1, command_description(command));
+            view.push((index + 1) as u64, "q0", 0, command_description(command));
         }
+    }
+    view
+}
+
+fn calls_text(capture: &Capture, frame: u32) -> String {
+    use std::fmt::Write as _;
+    let view = calls_view(capture, frame);
+    let mut out = String::from("seq queue depth call\n");
+    for call in &view.calls {
+        let _ = writeln!(
+            out,
+            "{} {} {} {}",
+            call.sequence, call.queue, call.depth, call.call
+        );
     }
     out
 }

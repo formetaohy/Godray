@@ -475,6 +475,28 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             && geometry_text.contains("validate active messages=0"),
         "shader object geometry decode failed:\n{geometry_text}"
     );
+    let geometry_json = run_ok(
+        &registry,
+        &[
+            "geometry",
+            &capture_arg,
+            &main_arg,
+            "--frame",
+            &frame_arg,
+            "--validate",
+            "--json",
+        ],
+        "shader object geometry json",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&geometry_json).unwrap();
+    assert_eq!(parsed["event"], main);
+    assert_eq!(
+        parsed["draw"]["columns"][0]["format"],
+        "VK_FORMAT_R32G32B32A32_SFLOAT"
+    );
+    assert_eq!(parsed["draw"]["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(parsed["draw"]["rows"][0]["values"][0][0], -1.0);
+    assert_eq!(parsed["validation"]["errors"], 0);
     let main_obj = directory.path().join("main.obj");
     let main_export = run_ok(
         &registry,
@@ -499,6 +521,28 @@ fn shader_object_graphics_geometry_and_linked_debug_hardware() {
             && main_obj_text.contains("f 1 2 3"),
         "linked shader object vertex export failed:\n{main_export}\n{main_obj_text}"
     );
+    let main_export_json = run_ok(
+        &registry,
+        &[
+            "geometry",
+            &capture_arg,
+            &main_arg,
+            "--frame",
+            &frame_arg,
+            "--out",
+            &main_obj.to_string_lossy(),
+            "--force",
+            "--validate",
+            "--json",
+        ],
+        "shader object vertex export json",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&main_export_json).unwrap();
+    assert_eq!(parsed["export"]["vertices"], 3);
+    assert_eq!(parsed["export"]["primitives"], 1);
+    assert_eq!(parsed["export"]["stage"], "vertex");
+    assert_eq!(parsed["export"]["instance"], 0);
+    assert_eq!(parsed["validation"]["errors"], 0);
 
     let tess_arg = tess.to_string();
     let tess_obj = directory.path().join("tess.obj");

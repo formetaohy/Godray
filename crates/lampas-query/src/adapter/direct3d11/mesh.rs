@@ -30,7 +30,7 @@ pub fn export_obj_text(
     _out: &Path,
     _cage: bool,
     _force: bool,
-) -> Result<String, Error> {
+) -> Result<(String, crate::view::GeometryExportView), Error> {
     Err(Error::UnsupportedQuery(
         "Direct3D 11 post-transform mesh export requires a Windows device".to_owned(),
     ))
@@ -47,7 +47,7 @@ pub fn export_obj_text(
     out: &Path,
     cage: bool,
     force: bool,
-) -> Result<String, Error> {
+) -> Result<(String, crate::view::GeometryExportView), Error> {
     let extractions =
         lampas_direct3d::windows::capture_meshes_d3d11(capture, frame, event, validate, cage)
             .map_err(|error| Error::UnsupportedQuery(format!("post-transform capture: {error}")))?;
@@ -113,6 +113,7 @@ pub fn export_obj_text(
     let export = merged.expect("mesh captures are not empty");
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let bytes = text_obj.len() as u64;
     let mut text = String::new();
     let kind = if mixed {
         "mixed"
@@ -133,11 +134,25 @@ pub fn export_obj_text(
         text,
         "wrote {} {} obj vertices={} primitives={} stream={} instances={} instance={instance} {mode}{draws}",
         out.display(),
-        crate::adapter::format::bytes(text_obj.len() as u64),
+        crate::adapter::format::bytes(bytes),
         export.position.len(),
         export.primitive.len(),
         kind,
         instances
     );
-    Ok(text)
+    Ok((
+        text,
+        crate::view::GeometryExportView {
+            path: out.display().to_string(),
+            bytes,
+            vertices: export.position.len(),
+            primitives: export.primitive.len(),
+            mode: Some(mode.to_owned()),
+            instance: Some(instance),
+            instances: Some(instances),
+            draws: (draw_count > 1).then_some(draw_count),
+            stream: Some(kind.to_owned()),
+            ..Default::default()
+        },
+    ))
 }

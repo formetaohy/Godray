@@ -285,11 +285,12 @@ impl Plan {
                     builder.arg(format!("{event}:{}={remote}", id.raw()));
                 }
             }
-            crate::Command::Profile { validate, .. } => {
+            crate::Command::Profile { validate, json, .. } => {
                 builder.arg("profile");
                 builder.arg(capture_remote);
                 builder.frame(frame);
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
             }
             crate::Command::Geometry {
                 event,
@@ -301,6 +302,7 @@ impl Plan {
                 out,
                 cage,
                 force,
+                json,
                 ..
             } => {
                 builder.arg("geometry");
@@ -323,12 +325,14 @@ impl Plan {
                 } else {
                     builder.flag(*force, "--force");
                 }
+                builder.flag(*json, "--json");
             }
             crate::Command::Acceleration {
                 event,
                 resource,
                 out,
                 force,
+                json,
                 ..
             } => {
                 builder.arg("acceleration");
@@ -344,6 +348,7 @@ impl Plan {
                 } else {
                     builder.flag(*force, "--force");
                 }
+                builder.flag(*json, "--json");
             }
             crate::Command::History {
                 x,
@@ -388,6 +393,7 @@ impl Plan {
                 export,
                 records,
                 validate,
+                json,
                 ..
             } => {
                 builder.arg("trace");
@@ -421,6 +427,7 @@ impl Plan {
                 builder.arg("--records");
                 builder.arg(records.to_string());
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
             }
             crate::Command::Messages {
                 event,
@@ -429,6 +436,7 @@ impl Plan {
                 export,
                 limit,
                 validate,
+                json,
                 ..
             } => {
                 builder.arg("messages");
@@ -450,6 +458,7 @@ impl Plan {
                 builder.arg("--limit");
                 builder.arg(limit.to_string());
                 builder.flag(*validate, "--validate");
+                builder.flag(*json, "--json");
             }
             crate::Command::Constants {
                 event, stage, json, ..

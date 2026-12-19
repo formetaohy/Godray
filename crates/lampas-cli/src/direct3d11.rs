@@ -87,6 +87,7 @@ pub(crate) fn dispatch(
             event,
             resource,
             symbols,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -110,8 +111,8 @@ pub(crate) fn dispatch(
                     .event_stacks
                     .get(event_id)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text(
-                    "event", *event_id, stack, symbols,
+                Ok(Some(crate::stack::output(
+                    "event", *event_id, stack, symbols, *json,
                 )?))
             } else {
                 let resource =
@@ -121,11 +122,12 @@ pub(crate) fn dispatch(
                     .resource_stacks
                     .get(&resource)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text(
+                Ok(Some(crate::stack::output(
                     "resource",
                     resource.raw(),
                     stack,
                     symbols,
+                    *json,
                 )?))
             }
         }
@@ -584,7 +586,10 @@ pub(crate) fn dispatch(
             Ok(Some(d3d11::validate_text(&data)))
         }
         Command::Profile {
-            capture, validate, ..
+            capture,
+            validate,
+            json,
+            ..
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
@@ -592,7 +597,13 @@ pub(crate) fn dispatch(
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
             let profile = lampas_direct3d::windows::profile_d3d11(&data, index, *validate)?;
-            let text = lampas_query::adapter::direct3d11::profile_text(&data, index, &profile);
+            let text = if *json {
+                crate::views::json(&lampas_query::adapter::direct3d11::profile_view(
+                    &data, index, &profile,
+                ))?
+            } else {
+                lampas_query::adapter::direct3d11::profile_text(&data, index, &profile)
+            };
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
             {
@@ -612,6 +623,7 @@ pub(crate) fn dispatch(
             export,
             limit,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -640,14 +652,28 @@ pub(crate) fn dispatch(
             let messages = lampas_direct3d::windows::messages_d3d11(
                 &data, index, *event, stage, *validate, *limit,
             )?;
-            Ok(Some(crate::report::messages_text(
-                messages.event,
-                messages.pipeline,
-                &messages.sites,
-                &messages.records,
-                messages.capacity,
-                messages.truncated,
-            )))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::view::MessagesView::new(
+                    messages.event,
+                    messages.pipeline.raw(),
+                    false,
+                    None,
+                    &messages.sites,
+                    &messages.records,
+                    messages.capacity,
+                    messages.truncated,
+                    None,
+                ))?
+            } else {
+                crate::report::messages_text(
+                    messages.event,
+                    messages.pipeline,
+                    &messages.sites,
+                    &messages.records,
+                    messages.capacity,
+                    messages.truncated,
+                )
+            }))
         }
         Command::Shaders {
             capture,
@@ -657,6 +683,7 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
+            json,
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
@@ -664,34 +691,55 @@ pub(crate) fn dispatch(
             let data = session.direct3d11(capture)?;
             if let Some(pattern) = find {
                 let shaders = shader_disassembly(&data)?;
-                return Ok(Some(crate::search::text(
-                    pattern,
-                    *limit,
-                    stage.map(crate::search::trace_stage),
-                    &shaders,
-                )));
+                return Ok(Some(if *json {
+                    crate::search::json(
+                        pattern,
+                        *limit,
+                        stage.map(crate::search::trace_stage),
+                        &shaders,
+                    )?
+                } else {
+                    crate::search::text(
+                        pattern,
+                        *limit,
+                        stage.map(crate::search::trace_stage),
+                        &shaders,
+                    )
+                }));
             }
-            Ok(Some(shaders_text(
-                &data,
-                dump.as_deref(),
-                disassemble.as_deref(),
-                *force,
-            )?))
+            let text = shaders_text(&data, dump.as_deref(), disassemble.as_deref(), *force)?;
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::adapter::direct3d11::shaders_view(&data))?
+            } else {
+                text
+            }))
         }
         Command::Reflection {
             capture,
             shader,
             debug,
+            json,
         } => {
             if !is_direct3d11(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d11(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d11::reflection_text(
-                &data,
-                shader.as_deref(),
-                &debug.pdb_dir,
-            )))
+            Ok(Some(if *json {
+                let shaders = lampas_query::reflection::filtered(
+                    lampas_query::adapter::direct3d11::reflection::reflection(
+                        &data,
+                        &debug.pdb_dir,
+                    ),
+                    shader.as_deref(),
+                );
+                crate::views::json(&lampas_query::view::ReflectionView::new(&shaders))?
+            } else {
+                lampas_query::adapter::direct3d11::reflection_text(
+                    &data,
+                    shader.as_deref(),
+                    &debug.pdb_dir,
+                )
+            }))
         }
         Command::Constants {
             capture,
@@ -801,6 +849,7 @@ pub(crate) fn dispatch(
             out,
             cage,
             force,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -808,19 +857,35 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d11(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d11::geometry_text(
-                &data,
-                index,
-                *event,
-                *validate,
-                *instance,
-                *sub,
-                *first,
-                *count,
-                out.as_deref(),
-                *cage,
-                *force,
-            )?))
+            Ok(Some(if *json {
+                lampas_query::adapter::direct3d11::geometry_json(
+                    &data,
+                    index,
+                    *event,
+                    *validate,
+                    *instance,
+                    *sub,
+                    *first,
+                    *count,
+                    out.as_deref(),
+                    *cage,
+                    *force,
+                )?
+            } else {
+                lampas_query::adapter::direct3d11::geometry_text(
+                    &data,
+                    index,
+                    *event,
+                    *validate,
+                    *instance,
+                    *sub,
+                    *first,
+                    *count,
+                    out.as_deref(),
+                    *cage,
+                    *force,
+                )?
+            }))
         }
         Command::Pipelines { capture, json } => {
             if !is_direct3d11(capture)? {
@@ -909,11 +974,6 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
-                    if *json && values_requested {
-                        return Err(Error::JsonUnsupported {
-                            command: "instrumentation value trace",
-                        });
-                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -943,9 +1003,24 @@ pub(crate) fn dispatch(
                         *validate,
                     )?;
                     if *json {
-                        let view = lampas_query::adapter::direct3d11::shader_instrumentation_view(
-                            index, *event, &report,
-                        );
+                        let mut view =
+                            lampas_query::adapter::direct3d11::shader_instrumentation_view(
+                                index, *event, &report,
+                            );
+                        if let Some(selection) = selection {
+                            let trace = lampas_direct3d::windows::shader_trace_d3d11(
+                                &data,
+                                index,
+                                *event,
+                                shader_stage,
+                                selection,
+                                *validate,
+                                *records,
+                            )?;
+                            view = view.with_trace(Some(
+                                lampas_query::view::ShaderTraceView::from_trace(&trace),
+                            ));
+                        }
                         return Ok(Some(crate::views::json(&view)?));
                     }
                     let mut text = lampas_query::adapter::direct3d11::shader_instrumentation_text(
@@ -1030,6 +1105,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d11(capture)? {
@@ -1072,7 +1148,11 @@ pub(crate) fn dispatch(
                 *validate,
                 *records,
             )?;
-            Ok(Some(crate::report::shader_trace(&trace)))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::view::ShaderTraceView::from_trace(&trace))?
+            } else {
+                crate::report::shader_trace(&trace)
+            }))
         }
         Command::Diff { .. } => Ok(None),
         Command::Launch { .. }
@@ -1215,27 +1295,38 @@ fn events_text(capture: &d3d11::Capture, frame: u32, draws: bool, limit: Option<
     out
 }
 
+pub(crate) fn calls_view(capture: &d3d11::Capture, frame: u32) -> lampas_query::view::CallsView {
+    calls_view_inner(capture, frame)
+}
+
 fn calls_text(capture: &d3d11::Capture, frame: u32) -> String {
     use std::fmt::Write as _;
+    let view = calls_view_inner(capture, frame);
     let mut out = String::from("seq queue depth call\n");
-    let mut count = 0usize;
-    if let Some(entry) = capture.frames.get(&frame) {
-        for (index, command) in entry.commands.iter().enumerate() {
-            let sequence = index + 1;
-            visit_expanded(capture, command, 0, &mut |depth, current| {
-                let _ = writeln!(
-                    out,
-                    "{sequence} q0 {depth} {}",
-                    command_description(current)
-                );
-                count += 1;
-            });
-        }
+    for call in &view.calls {
+        let _ = writeln!(
+            out,
+            "{} {} {} {}",
+            call.sequence, call.queue, call.depth, call.call
+        );
     }
-    if count == 0 {
+    if view.calls.is_empty() {
         out.push_str("calls 0\n");
     }
     out
+}
+
+fn calls_view_inner(capture: &d3d11::Capture, frame: u32) -> lampas_query::view::CallsView {
+    let mut view = lampas_query::view::CallsView::new(frame);
+    if let Some(entry) = capture.frames.get(&frame) {
+        for (index, command) in entry.commands.iter().enumerate() {
+            let sequence = (index + 1) as u64;
+            visit_expanded(capture, command, 0, &mut |depth, current| {
+                view.push(sequence, "q0", depth, command_description(current));
+            });
+        }
+    }
+    view
 }
 
 fn kind_matches(kind: Option<&str>, resource: &md::ResourceDesc) -> bool {

@@ -297,3 +297,15 @@ pub fn acceleration_text(
     let scene = scene(capture, frame)?;
     crate::adapter::acceleration::finish(&scene, Selection { event, id }, out, force)
 }
+
+pub fn acceleration_json(
+    capture: &Capture,
+    frame: u32,
+    event: Option<u32>,
+    id: Option<u32>,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    let scene = scene(capture, frame)?;
+    crate::adapter::acceleration::finish_json(&scene, Selection { event, id }, out, force)
+}

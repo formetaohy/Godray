@@ -1284,7 +1284,7 @@ fn export_mesh_pipeline_obj(
     event: u32,
     out: &Path,
     force: bool,
-) -> Result<String, Error> {
+) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
     let extraction = lampas_direct3d::windows::mesh_shader_capture(capture, frame, event, false)
         .map_err(|error| d3d12_error(format!("mesh shader capture: {error}")))?;
@@ -1298,17 +1298,28 @@ fn export_mesh_pipeline_obj(
     .ok_or_else(|| d3d12_error("mesh shader export found no position output to build a mesh"))?;
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let bytes = text_obj.len() as u64;
     let mut text = String::new();
     let _ = writeln!(
         text,
         "wrote {} {} obj vertices={} primitives={} meshlets={}",
         out.display(),
-        crate::adapter::format::bytes(text_obj.len() as u64),
+        crate::adapter::format::bytes(bytes),
         export.position.len(),
         export.primitive.len(),
         extraction.meshlets
     );
-    Ok(text)
+    Ok((
+        text,
+        crate::view::GeometryExportView {
+            path: out.display().to_string(),
+            bytes,
+            vertices: export.position.len(),
+            primitives: export.primitive.len(),
+            meshlets: Some(extraction.meshlets as usize),
+            ..Default::default()
+        },
+    ))
 }
 
 #[cfg(not(windows))]
@@ -1321,7 +1332,7 @@ fn export_obj_text(
     _out: &Path,
     _cage: bool,
     _force: bool,
-) -> Result<String, Error> {
+) -> Result<(String, crate::view::GeometryExportView), Error> {
     Err(d3d12_error(
         "Direct3D 12 post-transform mesh export requires a Windows device",
     ))
@@ -1395,7 +1406,7 @@ fn export_obj_text(
     out: &Path,
     cage: bool,
     force: bool,
-) -> Result<String, Error> {
+) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
     let command = capture.frames.get(&frame).and_then(|entry| {
         entry
@@ -1552,17 +1563,133 @@ fn export_obj_text(
     };
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let bytes = text_obj.len() as u64;
     let mut text = String::new();
     let _ = writeln!(
         text,
         "wrote {} {} obj vertices={} primitives={} instances={} instance={instance} {stage}",
         out.display(),
-        crate::adapter::format::bytes(text_obj.len() as u64),
+        crate::adapter::format::bytes(bytes),
         export.position.len(),
         export.primitive.len(),
         plan.instance_count,
     );
-    Ok(text)
+    Ok((
+        text,
+        crate::view::GeometryExportView {
+            path: out.display().to_string(),
+            bytes,
+            vertices: export.position.len(),
+            primitives: export.primitive.len(),
+            stage: Some(stage.to_owned()),
+            instance: Some(instance),
+            instances: Some(plan.instance_count),
+            ..Default::default()
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn geometry_output(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+    out: Option<&Path>,
+    cage: bool,
+    force: bool,
+    json: bool,
+) -> Result<String, Error> {
+    if cage && out.is_none() {
+        return Err(Error::UnsupportedQuery(
+            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
+        ));
+    }
+    if let Some(out) = out {
+        let (text, export) =
+            export_obj_text(capture, frame, event, validate, instance, out, cage, force)?;
+        if json {
+            let view = crate::view::GeometryView::export(event, export);
+            return Ok(crate::serde_support::pretty_json(&view)?);
+        }
+        return Ok(text);
+    }
+    let mut buffers = EventBuffers::new(capture, frame, event);
+    let input = geometry_input(capture, frame, event, &mut buffers)?;
+    let contents = geometry_contents(&mut buffers, &input)?;
+    let selection = crate::geometry::Selection {
+        instance,
+        sub: sub.unwrap_or(0),
+        first,
+        count,
+    };
+    let (text, view) = match sub {
+        Some(_) => {
+            let geometry = input.decode(&contents, selection)?;
+            (
+                crate::adapter::query_report::geometry_text(&geometry),
+                crate::view::GeometryView::draw(&geometry),
+            )
+        }
+        None if input.draws.len() == 1 => {
+            let geometry = input.decode(&contents, selection)?;
+            (
+                crate::adapter::query_report::geometry_text(&geometry),
+                crate::view::GeometryView::draw(&geometry),
+            )
+        }
+        None => {
+            let list = input.draw_list();
+            let mut text = crate::adapter::query_report::geometry_draws_text(&list);
+            let mut geometries = Vec::new();
+            if let Some(count) = count {
+                for sub in 0..input.draws.len() as u32 {
+                    let geometry = input.decode(
+                        &contents,
+                        crate::geometry::Selection {
+                            instance,
+                            sub,
+                            first,
+                            count: Some(count),
+                        },
+                    )?;
+                    text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
+                    geometries.push((&geometry).into());
+                }
+            }
+            (
+                text,
+                crate::view::GeometryView::draw_list(&list, geometries),
+            )
+        }
+    };
+    if json {
+        Ok(crate::serde_support::pretty_json(&view)?)
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn geometry_json(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    validate: bool,
+    instance: u32,
+    sub: Option<u32>,
+    first: u32,
+    count: Option<u32>,
+    out: Option<&Path>,
+    cage: bool,
+    force: bool,
+) -> Result<String, Error> {
+    geometry_output(
+        capture, frame, event, validate, instance, sub, first, count, out, cage, force, true,
+    )
 }
 
 pub fn geometry_text(
@@ -1578,50 +1705,9 @@ pub fn geometry_text(
     cage: bool,
     force: bool,
 ) -> Result<String, Error> {
-    if cage && out.is_none() {
-        return Err(Error::UnsupportedQuery(
-            "control cage inspection requires --out; pass an OBJ export destination".to_owned(),
-        ));
-    }
-    if let Some(out) = out {
-        return export_obj_text(capture, frame, event, validate, instance, out, cage, force);
-    }
-    let mut buffers = EventBuffers::new(capture, frame, event);
-    let input = geometry_input(capture, frame, event, &mut buffers)?;
-    let contents = geometry_contents(&mut buffers, &input)?;
-    let selection = crate::geometry::Selection {
-        instance,
-        sub: sub.unwrap_or(0),
-        first,
-        count,
-    };
-    let text = match sub {
-        Some(_) => {
-            crate::adapter::query_report::geometry_text(&input.decode(&contents, selection)?)
-        }
-        None if input.draws.len() == 1 => {
-            crate::adapter::query_report::geometry_text(&input.decode(&contents, selection)?)
-        }
-        None => {
-            let mut text = crate::adapter::query_report::geometry_draws_text(&input.draw_list());
-            if let Some(count) = count {
-                for sub in 0..input.draws.len() as u32 {
-                    let geometry = input.decode(
-                        &contents,
-                        crate::geometry::Selection {
-                            instance,
-                            sub,
-                            first,
-                            count: Some(count),
-                        },
-                    )?;
-                    text.push_str(&crate::adapter::query_report::geometry_text(&geometry));
-                }
-            }
-            text
-        }
-    };
-    Ok(text)
+    geometry_output(
+        capture, frame, event, validate, instance, sub, first, count, out, cage, force, false,
+    )
 }
 
 struct EventBuffers<'a> {
@@ -3655,6 +3741,36 @@ pub fn shader_disassembly(capture: &Capture) -> Result<Vec<crate::adapter::Shade
     Ok(shaders)
 }
 
+pub fn shaders_view(capture: &Capture) -> crate::view::ShadersView {
+    let shaders = shader_entries(capture)
+        .into_iter()
+        .map(|entry| crate::view::ShaderView {
+            id: None,
+            owner: entry.owner.clone(),
+            stage: Some(entry.stage.to_owned()),
+            bytes: entry.bytes.len() as u64,
+            detail: Some(entry.detail.clone()),
+            words: None,
+            label: None,
+            entries: Vec::new(),
+            bindings: Vec::new(),
+            heap_bindings: Vec::new(),
+            push_constant_bytes: None,
+            used_by: Vec::new(),
+            functions: Vec::new(),
+            exports: if entry.stage == "library" && entry.detail != "-" {
+                entry.detail.split(',').map(str::to_owned).collect()
+            } else {
+                Vec::new()
+            },
+            stream_output: None,
+            class_linkage: None,
+            issue: None,
+        })
+        .collect();
+    crate::view::ShadersView { shaders }
+}
+
 pub fn shaders_text(
     capture: &Capture,
     dump: Option<&Path>,
@@ -4407,6 +4523,29 @@ pub fn shader_instrumentation_view(
         None,
         &report.layout,
         &report.counters,
+    )
+}
+
+pub fn profile_view(capture: &Capture, frame: u32, profile: &Profile) -> crate::view::ProfileView {
+    let gpu = profile
+        .samples
+        .as_ref()
+        .map(|samples| crate::view::GpuProfileView::new(&profile_gpu(capture, frame, samples)));
+    crate::view::ProfileView::new(
+        profile.frame,
+        profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
+        profile.total_nanos,
+        profile.commands,
+        profile.resources,
+        profile.submissions,
+        profile
+            .validation
+            .as_ref()
+            .map(|validation| crate::view::ValidationView {
+                errors: validation.errors,
+                messages: validation.messages.clone(),
+            }),
+        gpu,
     )
 }
 

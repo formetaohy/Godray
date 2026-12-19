@@ -1645,6 +1645,19 @@ fn direct3d_reports_neutral_geometry_and_indirect_draws() {
             geometry.text
         );
     }
+    let json = run_command(format!("geometry {quoted_capture} 5 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["event"], 5);
+    assert_eq!(parsed["draw"]["indexed"], true);
+    assert_eq!(parsed["draw"]["elements"], 3);
+    assert_eq!(
+        parsed["draw"]["columns"][0]["format"],
+        "VK_FORMAT_R32G32_SFLOAT"
+    );
+    assert_eq!(parsed["draw"]["rows"][2]["index"], 0);
+    assert_eq!(parsed["draw"]["rows"][2]["values"][0][0], 1.0);
+    assert_eq!(parsed["draw"]["rows"][2]["values"][0][1], 2.0);
     let indirect = run_command(format!("geometry {quoted_capture} 6"));
     assert_eq!(indirect.code, 0, "{}", indirect.text);
     assert!(
@@ -4164,6 +4177,38 @@ fn direct3d_databases_reports_stored_operations_and_rejects_other_apis() {
             reply.text
         );
     }
+    let json = run_command(format!("databases {quoted_capture} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["capture"]["enabled"], true);
+    assert_eq!(parsed["capture"]["path"], "capture.sodb");
+    assert_eq!(parsed["databases"][0]["id"], 60);
+    assert_eq!(parsed["databases"][0]["path"], "game.sodb");
+    assert_eq!(parsed["databases"][0]["flags"], 1);
+    assert_eq!(parsed["databases"][0]["journal_mode"], 2);
+    assert_eq!(parsed["databases"][0]["busy_timeout_ms"], 5000);
+    let operations = parsed["databases"][0]["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 10);
+    assert_eq!(operations[0]["kind"], "set-application");
+    assert_eq!(operations[0]["application"]["name"], "Game");
+    assert_eq!(
+        operations[0]["application"]["app_id"],
+        "0x05050505050505050505050505050505"
+    );
+    assert_eq!(operations[1]["kind"], "store-pipeline");
+    assert_eq!(operations[1]["key"], "pso.key");
+    assert_eq!(operations[1]["pipeline"]["kind"], "stream");
+    assert_eq!(operations[2]["groups"][0]["key"], "group.key");
+    assert_eq!(operations[2]["groups"][0]["version"], 4);
+    assert_eq!(operations[3]["parent"], "parent.key");
+    assert_eq!(operations[3]["state_object"]["object_type"], 2);
+    assert_eq!(operations[4]["parent_group"], "parent.group");
+    assert_eq!(operations[4]["created"], 50);
+    assert!(operations[4]["grow_from"].is_null());
+    assert_eq!(operations[5]["transaction_type"], 1);
+    assert_eq!(operations[8]["kind"], "rollback-transaction");
+    assert_eq!(operations[9]["mode"], 1);
+    assert_eq!(operations[9]["previous_journal_mode"], 0);
     let vulkan = dir.path().join("vulkan.lcap");
     write_vulkan_capture(&vulkan);
     let reply = run_command(format!("databases {}", quoted(&vulkan)));

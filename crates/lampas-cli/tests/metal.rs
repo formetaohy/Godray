@@ -1753,6 +1753,20 @@ fn metal_reports_neutral_draw_usage_history_geometry_pipelines_and_submissions()
             geometry.text
         );
     }
+    let json = run_command(format!("geometry {quoted_capture} 4 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["event"], 4);
+    assert_eq!(parsed["draw"]["indexed"], false);
+    assert_eq!(parsed["draw"]["elements"], 3);
+    assert_eq!(
+        parsed["draw"]["columns"][0]["format"],
+        "VK_FORMAT_R32G32_SFLOAT"
+    );
+    assert!(parsed["draw"]["rows"][0]["index"].is_null());
+    assert_eq!(parsed["draw"]["rows"][1]["vertex"], 1);
+    assert_eq!(parsed["draw"]["rows"][1]["values"][0][0], 0.5);
+    assert_eq!(parsed["draw"]["rows"][1]["values"][0][1], 1.0);
     let indexed = run_command(format!("geometry {quoted_capture} 5"));
     assert_eq!(indexed.code, 0, "{}", indexed.text);
     for expected in ["indexed", "0 0 0,0", "1 1 0.5,1", "2 2 1,0"] {

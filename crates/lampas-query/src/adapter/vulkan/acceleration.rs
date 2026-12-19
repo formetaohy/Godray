@@ -483,6 +483,20 @@ pub fn acceleration_text(
     crate::adapter::acceleration::finish(&scene, Selection { event, id }, out, force)
 }
 
+pub fn acceleration_json(
+    capture: &mut Capture,
+    path: &Path,
+    frame: &Frame,
+    event: Option<u32>,
+    id: Option<u32>,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    capture.attach_content(path, |candidate, _, _| candidate == frame.frame)?;
+    let scene = scene(capture, frame)?;
+    crate::adapter::acceleration::finish_json(&scene, Selection { event, id }, out, force)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,373 @@
+use serde::Serialize;
+
+use crate::DrawParameters;
+use crate::geometry::{Column, DrawList, Geometry};
+use crate::view::ValidationView;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GeometryColumnView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    pub components: u8,
+}
+
+impl GeometryColumnView {
+    pub fn from_column(column: &Column) -> Self {
+        Self {
+            name: None,
+            location: Some(column.location),
+            binding: Some(column.binding),
+            format: Some(column.format_name.to_owned()),
+            builtin: None,
+            components: column.components,
+        }
+    }
+
+    pub fn from_mesh(column: &lampas_frame::meshgeom::MeshColumn) -> Self {
+        Self {
+            name: Some(column.name.clone()),
+            location: column.location,
+            binding: None,
+            format: None,
+            builtin: column.built_in.clone(),
+            components: column.components,
+        }
+    }
+
+    pub fn from_vertex(column: &lampas_frame::vsgeom::VertexColumn) -> Self {
+        Self {
+            name: Some(column.name.clone()),
+            location: column.location,
+            binding: None,
+            format: None,
+            builtin: column.built_in.clone(),
+            components: column.components,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GeometryRowView {
+    pub index: Option<u32>,
+    pub vertex: Option<u32>,
+    pub restart: bool,
+    pub values: Vec<[f64; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GeometryDrawParametersView {
+    pub sub: u32,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_vertex: u32,
+    pub first_index: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+}
+
+impl From<&DrawParameters> for GeometryDrawParametersView {
+    fn from(draw: &DrawParameters) -> Self {
+        Self {
+            sub: draw.sub,
+            vertex_count: draw.vertex_count,
+            index_count: draw.index_count,
+            instance_count: draw.instance_count,
+            first_vertex: draw.first_vertex,
+            first_index: draw.first_index,
+            vertex_offset: draw.vertex_offset,
+            first_instance: draw.first_instance,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GeometryDrawView {
+    pub event: u32,
+    pub label: String,
+    pub indexed: bool,
+    pub indirect: bool,
+    pub sub: u32,
+    pub subdraws: u32,
+    pub elements: u32,
+    pub instances: u32,
+    pub instance: u32,
+    pub first_instance: u32,
+    pub first_element: u32,
+    pub vertex_offset: i32,
+    pub columns: Vec<GeometryColumnView>,
+    pub rows: Vec<GeometryRowView>,
+    pub shown: usize,
+    pub skipped: u32,
+}
+
+impl From<&Geometry> for GeometryDrawView {
+    fn from(geometry: &Geometry) -> Self {
+        let draw = geometry.draw;
+        Self {
+            event: geometry.event,
+            label: geometry.label.clone(),
+            indexed: geometry.indexed,
+            indirect: geometry.indirect,
+            sub: draw.sub,
+            subdraws: geometry.draws,
+            elements: draw.elements(),
+            instances: draw.instance_count,
+            instance: geometry.instance,
+            first_instance: draw.first_instance,
+            first_element: if geometry.indexed {
+                draw.first_index
+            } else {
+                draw.first_vertex
+            },
+            vertex_offset: draw.vertex_offset,
+            columns: geometry
+                .columns
+                .iter()
+                .map(GeometryColumnView::from_column)
+                .collect(),
+            rows: geometry
+                .rows
+                .iter()
+                .map(|row| GeometryRowView {
+                    index: row.index,
+                    vertex: row.vertex,
+                    restart: row.restart,
+                    values: row.values.clone(),
+                })
+                .collect(),
+            shown: geometry.rows.len(),
+            skipped: geometry.skipped,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GeometryDrawListView {
+    pub event: u32,
+    pub label: String,
+    pub indexed: bool,
+    pub indirect: bool,
+    pub draws: Vec<GeometryDrawParametersView>,
+}
+
+impl From<&DrawList> for GeometryDrawListView {
+    fn from(list: &DrawList) -> Self {
+        Self {
+            event: list.event,
+            label: list.label.clone(),
+            indexed: list.indexed,
+            indirect: list.indirect,
+            draws: list.draws.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MeshVertexView {
+    pub vertex: u32,
+    pub values: Vec<[f64; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MeshPrimitiveView {
+    pub primitive: u32,
+    pub indices: Vec<u32>,
+    pub values: Vec<[f64; 4]>,
+    pub culled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MeshletView {
+    pub meshlet: u64,
+    pub vertex_count: u32,
+    pub primitive_count: u32,
+    pub vertices: Vec<MeshVertexView>,
+    pub primitives: Vec<MeshPrimitiveView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MeshGeometryView {
+    pub event: u32,
+    pub meshlets: Vec<MeshletView>,
+    pub vertex_columns: Vec<GeometryColumnView>,
+    pub primitive_columns: Vec<GeometryColumnView>,
+}
+
+impl From<&lampas_frame::meshgeom::MeshGeometry> for MeshGeometryView {
+    fn from(geometry: &lampas_frame::meshgeom::MeshGeometry) -> Self {
+        Self {
+            event: geometry.event,
+            meshlets: geometry
+                .meshlets
+                .iter()
+                .map(|meshlet| MeshletView {
+                    meshlet: meshlet.meshlet,
+                    vertex_count: meshlet.vertex_count,
+                    primitive_count: meshlet.primitive_count,
+                    vertices: meshlet
+                        .vertices
+                        .iter()
+                        .map(|vertex| MeshVertexView {
+                            vertex: vertex.vertex,
+                            values: vertex.values.clone(),
+                        })
+                        .collect(),
+                    primitives: meshlet
+                        .primitives
+                        .iter()
+                        .map(|primitive| MeshPrimitiveView {
+                            primitive: primitive.primitive,
+                            indices: primitive.indices.clone(),
+                            values: primitive.values.clone(),
+                            culled: primitive.culled,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            vertex_columns: geometry
+                .vertex_columns
+                .iter()
+                .map(GeometryColumnView::from_mesh)
+                .collect(),
+            primitive_columns: geometry
+                .primitive_columns
+                .iter()
+                .map(GeometryColumnView::from_mesh)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TessellationGeometryView {
+    pub event: u32,
+    pub patches: usize,
+    pub records: usize,
+    pub columns: Vec<GeometryColumnView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GeometryExportView {
+    pub path: String,
+    pub bytes: u64,
+    pub vertices: usize,
+    pub primitives: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meshlets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_points: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmatched_lattice: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocations: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draws: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct GeometryView {
+    pub event: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draw: Option<GeometryDrawView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draw_list: Option<GeometryDrawListView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub geometries: Vec<GeometryDrawView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshGeometryView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tessellation: Option<TessellationGeometryView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export: Option<GeometryExportView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ValidationView>,
+}
+
+impl GeometryView {
+    pub fn draw(geometry: &Geometry) -> Self {
+        Self {
+            event: geometry.event,
+            draw: Some(geometry.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn draw_list(list: &DrawList, geometries: Vec<GeometryDrawView>) -> Self {
+        Self {
+            event: list.event,
+            draw_list: Some(list.into()),
+            geometries,
+            ..Self::default()
+        }
+    }
+
+    pub fn mesh(event: u32, geometry: &lampas_frame::meshgeom::MeshGeometry) -> Self {
+        let mut mesh = MeshGeometryView::from(geometry);
+        mesh.event = event;
+        Self {
+            event,
+            mesh: Some(mesh),
+            ..Self::default()
+        }
+    }
+
+    pub fn tessellation(
+        event: u32,
+        patches: usize,
+        records: usize,
+        columns: Vec<GeometryColumnView>,
+    ) -> Self {
+        Self {
+            event,
+            tessellation: Some(TessellationGeometryView {
+                event,
+                patches,
+                records,
+                columns,
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn export(event: u32, export: GeometryExportView) -> Self {
+        Self {
+            event,
+            export: Some(export),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_validation(mut self, validation: Option<ValidationView>) -> Self {
+        self.validation = validation;
+        self
+    }
+}

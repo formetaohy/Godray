@@ -12,7 +12,7 @@ pub struct Selection {
 }
 
 impl Selection {
-    fn matches(self, structure: &Structure) -> bool {
+    pub(crate) fn matches(self, structure: &Structure) -> bool {
         self.event.is_none_or(|event| structure.event == event)
             && self.id.is_none_or(|id| structure.key.id.raw() == id)
     }
@@ -456,4 +456,18 @@ pub fn finish(
         );
     }
     Ok(text)
+}
+
+pub fn finish_json(
+    scene: &Scene,
+    selection: Selection,
+    out: Option<&Path>,
+    force: bool,
+) -> Result<String, Error> {
+    let mut view = crate::view::AccelerationView::new(scene, selection);
+    if let Some(path) = out {
+        let bytes = write_obj(scene, selection, path, force)?;
+        view = view.with_export(path, bytes);
+    }
+    Ok(crate::serde_support::pretty_json(&view)?)
 }

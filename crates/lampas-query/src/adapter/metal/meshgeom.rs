@@ -9,8 +9,11 @@ fn metal_error(message: impl Into<String>) -> Error {
     Error::Metal(lampas_metal::file::Error::Metal(message.into()))
 }
 
-pub fn meshstage_meshlets_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
-    use std::fmt::Write as _;
+pub fn meshstage_meshlets_report(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+) -> Result<(String, crate::view::GeometryView), Error> {
     let extraction = lampas_metal::meshstage_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("mesh shader capture: {error}")))?;
     let geometry = lampas_frame::meshgeom::decode_mesh(
@@ -19,6 +22,20 @@ pub fn meshstage_meshlets_text(capture: &Capture, frame: u32, event: u32) -> Res
         extraction.meshlets,
     )
     .map_err(|error| metal_error(format!("mesh shader capture decode: {error}")))?;
+    let out = meshlets_text(event, &geometry);
+    let mut view = crate::view::GeometryView::mesh(event, &geometry);
+    if let Some(mesh) = view.mesh.as_mut() {
+        mesh.event = event;
+    }
+    Ok((out, view))
+}
+
+pub fn meshstage_meshlets_text(capture: &Capture, frame: u32, event: u32) -> Result<String, Error> {
+    Ok(meshstage_meshlets_report(capture, frame, event)?.0)
+}
+
+fn meshlets_text(event: u32, geometry: &lampas_frame::meshgeom::MeshGeometry) -> String {
+    use std::fmt::Write as _;
     let mut out = format!("event {} meshlets={}\n", event, geometry.meshlets.len());
     for column in &geometry.vertex_columns {
         let _ = writeln!(
@@ -97,7 +114,7 @@ pub fn meshstage_meshlets_text(capture: &Capture, frame: u32, event: u32) -> Res
             out.push('\n');
         }
     }
-    Ok(out)
+    out
 }
 
 pub fn meshstage_export_text(
@@ -106,7 +123,7 @@ pub fn meshstage_export_text(
     event: u32,
     out: &Path,
     force: bool,
-) -> Result<String, Error> {
+) -> Result<(String, crate::view::GeometryExportView), Error> {
     use std::fmt::Write as _;
     let extraction = lampas_metal::meshstage_capture(capture, frame, event)
         .map_err(|error| metal_error(format!("mesh shader capture: {error}")))?;
@@ -121,17 +138,28 @@ pub fn meshstage_export_text(
         .ok_or_else(|| metal_error("the mesh shader exposes no position output to export"))?;
     let text_obj = export.write_obj();
     crate::adapter::io::write_file(out, text_obj.as_bytes(), force)?;
+    let bytes = text_obj.len() as u64;
     let mut text = String::new();
     let _ = writeln!(
         text,
         "wrote {} {} obj vertices={} primitives={} meshlets={}",
         out.display(),
-        crate::adapter::format::bytes(text_obj.len() as u64),
+        crate::adapter::format::bytes(bytes),
         export.position.len(),
         export.primitive.len(),
         extraction.meshlets
     );
-    Ok(text)
+    Ok((
+        text,
+        crate::view::GeometryExportView {
+            path: out.display().to_string(),
+            bytes,
+            vertices: export.position.len(),
+            primitives: export.primitive.len(),
+            meshlets: Some(extraction.meshlets as usize),
+            ..Default::default()
+        },
+    ))
 }
 
 pub fn meshstage_payload_text(

@@ -80,6 +80,16 @@ pub fn matches_filter(label: &str, filter: &str) -> bool {
     label == filter || label.split(':').any(|part| part == filter)
 }
 
+pub fn filtered(shaders: Vec<ShaderReflection>, filter: Option<&str>) -> Vec<ShaderReflection> {
+    shaders
+        .into_iter()
+        .filter(|shader| match filter {
+            Some(filter) => matches_filter(&shader.label, filter),
+            None => true,
+        })
+        .collect()
+}
+
 pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
     let mut out = format!("shaders {}\n", shaders.len());
     for shader in shaders {

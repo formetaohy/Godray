@@ -612,6 +612,7 @@ pub(crate) fn dispatch(
             event,
             resource,
             symbols,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -635,8 +636,8 @@ pub(crate) fn dispatch(
                     .event_stacks
                     .get(event_id)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text(
-                    "event", *event_id, stack, symbols,
+                Ok(Some(crate::stack::output(
+                    "event", *event_id, stack, symbols, *json,
                 )?))
             } else {
                 let resource =
@@ -646,11 +647,12 @@ pub(crate) fn dispatch(
                     .resource_stacks
                     .get(&resource)
                     .and_then(|stack| data.stacks.get(stack));
-                Ok(Some(crate::stack::text(
+                Ok(Some(crate::stack::output(
                     "resource",
                     resource.raw(),
                     stack,
                     symbols,
+                    *json,
                 )?))
             }
         }
@@ -737,11 +739,6 @@ pub(crate) fn dispatch(
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
-                    if *json && values_requested {
-                        return Err(Error::JsonUnsupported {
-                            command: "instrumentation value trace",
-                        });
-                    }
                     if values_requested
                         && (*records == 0 || *records > lampas_shader::trace::MAX_CAPACITY)
                     {
@@ -772,9 +769,24 @@ pub(crate) fn dispatch(
                         *validate,
                     )?;
                     if *json {
-                        let view = lampas_query::adapter::direct3d::shader_instrumentation_view(
+                        let mut view = lampas_query::adapter::direct3d::shader_instrumentation_view(
                             index, *event, &report,
                         );
+                        if let Some(selection) = selection {
+                            let trace = lampas_direct3d::windows::shader_trace(
+                                &data,
+                                index,
+                                *event,
+                                trace_stage,
+                                selection,
+                                export.as_deref(),
+                                *validate,
+                                *records,
+                            )?;
+                            view = view.with_trace(Some(
+                                lampas_query::view::ShaderTraceView::from_trace(&trace),
+                            ));
+                        }
                         return Ok(Some(crate::views::json(&view)?));
                     }
                     let mut text = lampas_query::adapter::direct3d::shader_instrumentation_text(
@@ -832,12 +844,16 @@ pub(crate) fn dispatch(
                 lampas_query::adapter::direct3d::pipelines_text(&data)
             }))
         }
-        Command::Databases { capture } => {
+        Command::Databases { capture, json } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d::databases_text(&data)))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::adapter::direct3d::databases_view(&data))?
+            } else {
+                lampas_query::adapter::direct3d::databases_text(&data)
+            }))
         }
         Command::Draw { capture, event, .. } => {
             if !is_direct3d(capture)? {
@@ -864,7 +880,10 @@ pub(crate) fn dispatch(
             )?))
         }
         Command::Profile {
-            capture, validate, ..
+            capture,
+            validate,
+            json,
+            ..
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
@@ -872,7 +891,13 @@ pub(crate) fn dispatch(
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
             let profile = lampas_direct3d::windows::profile(&data, index, *validate)?;
-            let text = lampas_query::adapter::direct3d::profile_text(&data, index, &profile);
+            let text = if *json {
+                crate::views::json(&lampas_query::adapter::direct3d::profile_view(
+                    &data, index, &profile,
+                ))?
+            } else {
+                lampas_query::adapter::direct3d::profile_text(&data, index, &profile)
+            };
             if let Some(validation) = &profile.validation
                 && validation.errors > 0
             {
@@ -895,6 +920,7 @@ pub(crate) fn dispatch(
             out,
             cage,
             force,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -902,19 +928,35 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d::geometry_text(
-                &data,
-                index,
-                *event,
-                *validate,
-                *instance,
-                *sub,
-                *first,
-                *count,
-                out.as_deref(),
-                *cage,
-                *force,
-            )?))
+            Ok(Some(if *json {
+                lampas_query::adapter::direct3d::geometry_json(
+                    &data,
+                    index,
+                    *event,
+                    *validate,
+                    *instance,
+                    *sub,
+                    *first,
+                    *count,
+                    out.as_deref(),
+                    *cage,
+                    *force,
+                )?
+            } else {
+                lampas_query::adapter::direct3d::geometry_text(
+                    &data,
+                    index,
+                    *event,
+                    *validate,
+                    *instance,
+                    *sub,
+                    *first,
+                    *count,
+                    out.as_deref(),
+                    *cage,
+                    *force,
+                )?
+            }))
         }
         Command::Trace {
             capture,
@@ -931,6 +973,7 @@ pub(crate) fn dispatch(
             export,
             records,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -997,7 +1040,11 @@ pub(crate) fn dispatch(
                 *validate,
                 *records,
             )?;
-            Ok(Some(crate::report::shader_trace(&trace)))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::view::ShaderTraceView::from_trace(&trace))?
+            } else {
+                crate::report::shader_trace(&trace)
+            }))
         }
         Command::Acceleration {
             capture,
@@ -1005,6 +1052,7 @@ pub(crate) fn dispatch(
             resource,
             out,
             force,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -1012,14 +1060,25 @@ pub(crate) fn dispatch(
             }
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            Ok(Some(lampas_query::adapter::direct3d::acceleration_text(
-                &data,
-                index,
-                *event,
-                *resource,
-                out.as_deref(),
-                *force,
-            )?))
+            Ok(Some(if *json {
+                lampas_query::adapter::direct3d::acceleration_json(
+                    &data,
+                    index,
+                    *event,
+                    *resource,
+                    out.as_deref(),
+                    *force,
+                )?
+            } else {
+                lampas_query::adapter::direct3d::acceleration_text(
+                    &data,
+                    index,
+                    *event,
+                    *resource,
+                    out.as_deref(),
+                    *force,
+                )?
+            }))
         }
         Command::History {
             capture,
@@ -1076,6 +1135,7 @@ pub(crate) fn dispatch(
             export,
             limit,
             validate,
+            json,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -1111,14 +1171,28 @@ pub(crate) fn dispatch(
                 *validate,
                 *limit,
             )?;
-            Ok(Some(crate::report::messages_text(
-                messages.event,
-                messages.pipeline,
-                &messages.sites,
-                &messages.records,
-                messages.capacity,
-                messages.truncated,
-            )))
+            Ok(Some(if *json {
+                crate::views::json(&lampas_query::view::MessagesView::new(
+                    messages.event,
+                    messages.pipeline.raw(),
+                    false,
+                    None,
+                    &messages.sites,
+                    &messages.records,
+                    messages.capacity,
+                    messages.truncated,
+                    None,
+                ))?
+            } else {
+                crate::report::messages_text(
+                    messages.event,
+                    messages.pipeline,
+                    &messages.sites,
+                    &messages.records,
+                    messages.capacity,
+                    messages.truncated,
+                )
+            }))
         }
         Command::Shaders {
             capture,
@@ -1128,6 +1202,7 @@ pub(crate) fn dispatch(
             find,
             stage,
             limit,
+            json,
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
@@ -1135,34 +1210,62 @@ pub(crate) fn dispatch(
             let data = session.direct3d(capture)?;
             if let Some(pattern) = find {
                 let shaders = lampas_query::adapter::direct3d::shader_disassembly(&data)?;
-                return Ok(Some(crate::search::text(
-                    pattern,
-                    *limit,
-                    stage.map(crate::search::trace_stage),
-                    &shaders,
-                )));
+                return Ok(Some(if *json {
+                    crate::search::json(
+                        pattern,
+                        *limit,
+                        stage.map(crate::search::trace_stage),
+                        &shaders,
+                    )?
+                } else {
+                    crate::search::text(
+                        pattern,
+                        *limit,
+                        stage.map(crate::search::trace_stage),
+                        &shaders,
+                    )
+                }));
             }
-            Ok(Some(lampas_query::adapter::direct3d::shaders_text(
-                &data,
-                dump.as_deref(),
-                disassemble.as_deref(),
-                *force,
-            )?))
+            Ok(Some(if *json {
+                let _ = lampas_query::adapter::direct3d::shaders_text(
+                    &data,
+                    dump.as_deref(),
+                    disassemble.as_deref(),
+                    *force,
+                )?;
+                crate::views::json(&lampas_query::adapter::direct3d::shaders_view(&data))?
+            } else {
+                lampas_query::adapter::direct3d::shaders_text(
+                    &data,
+                    dump.as_deref(),
+                    disassemble.as_deref(),
+                    *force,
+                )?
+            }))
         }
         Command::Reflection {
             capture,
             shader,
             debug,
+            json,
         } => {
             if !is_direct3d(capture)? {
                 return Ok(None);
             }
             let data = session.direct3d(capture)?;
-            Ok(Some(lampas_query::adapter::direct3d::reflection_text(
-                &data,
-                shader.as_deref(),
-                &debug.pdb_dir,
-            )))
+            Ok(Some(if *json {
+                let shaders = lampas_query::reflection::filtered(
+                    lampas_query::adapter::direct3d::reflection::reflection(&data, &debug.pdb_dir),
+                    shader.as_deref(),
+                );
+                crate::views::json(&lampas_query::view::ReflectionView::new(&shaders))?
+            } else {
+                lampas_query::adapter::direct3d::reflection_text(
+                    &data,
+                    shader.as_deref(),
+                    &debug.pdb_dir,
+                )
+            }))
         }
         Command::Constants {
             capture,
@@ -1246,52 +1349,43 @@ fn events_text(capture: &Capture, frame: u32, draws: bool, limit: Option<usize>)
     out
 }
 
-fn calls_text(capture: &Capture, frame: u32) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("seq queue depth call\n");
-    let mut count = 0usize;
-    let mut sequence = 0u32;
+pub(crate) fn calls_view(capture: &Capture, frame: u32) -> lampas_query::view::CallsView {
+    let mut view = lampas_query::view::CallsView::new(frame);
+    let mut sequence = 0u64;
     if let Some(entry) = capture.frames.get(&frame) {
         for submission in &entry.submissions {
             sequence += 1;
             match submission {
                 md::Submission::Execute { queue, commands } => {
                     for command in commands {
-                        let _ = writeln!(
-                            out,
-                            "{sequence} q{} 0 {}",
-                            queue.raw(),
-                            command_description(command)
+                        view.push(
+                            sequence,
+                            format!("q{}", queue.raw()),
+                            0,
+                            command_description(command),
                         );
-                        count += 1;
                     }
                 }
                 md::Submission::Signal {
                     queue,
                     fence,
                     value,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} q{} 0 signal fence {} value {value}",
-                        queue.raw(),
-                        fence.raw()
-                    );
-                    count += 1;
-                }
+                } => view.push(
+                    sequence,
+                    format!("q{}", queue.raw()),
+                    0,
+                    format!("signal fence {} value {value}", fence.raw()),
+                ),
                 md::Submission::Wait {
                     queue,
                     fence,
                     value,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} q{} 0 wait fence {} value {value}",
-                        queue.raw(),
-                        fence.raw()
-                    );
-                    count += 1;
-                }
+                } => view.push(
+                    sequence,
+                    format!("q{}", queue.raw()),
+                    0,
+                    format!("wait fence {} value {value}", fence.raw()),
+                ),
                 md::Submission::Marker { queue, marker } => {
                     let kind = match marker.kind {
                         md::MarkerKind::Set => "marker",
@@ -1299,70 +1393,74 @@ fn calls_text(capture: &Capture, frame: u32) -> String {
                         md::MarkerKind::End => "marker-end",
                     };
                     let detail = marker_detail(marker);
-                    if detail.is_empty() {
-                        let _ = writeln!(out, "{sequence} q{} 0 {kind}", queue.raw());
+                    let call = if detail.is_empty() {
+                        kind.to_owned()
                     } else {
-                        let _ = writeln!(out, "{sequence} q{} 0 {kind} {detail}", queue.raw());
-                    }
-                    count += 1;
+                        format!("{kind} {detail}")
+                    };
+                    view.push(sequence, format!("q{}", queue.raw()), 0, call);
                 }
-                md::Submission::UpdateTileMappings { queue, update } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} q{} 0 update-tile-mappings resource {} regions {} ranges {}",
-                        queue.raw(),
+                md::Submission::UpdateTileMappings { queue, update } => view.push(
+                    sequence,
+                    format!("q{}", queue.raw()),
+                    0,
+                    format!(
+                        "update-tile-mappings resource {} regions {} ranges {}",
                         update.resource.raw(),
                         update.regions.len(),
                         update.ranges.len()
-                    );
-                    count += 1;
-                }
-                md::Submission::CopyTileMappings { queue, copy } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} q{} 0 copy-tile-mappings {} -> {} tiles {}",
-                        queue.raw(),
+                    ),
+                ),
+                md::Submission::CopyTileMappings { queue, copy } => view.push(
+                    sequence,
+                    format!("q{}", queue.raw()),
+                    0,
+                    format!(
+                        "copy-tile-mappings {} -> {} tiles {}",
                         copy.source.raw(),
                         copy.destination.raw(),
                         copy.region_size.num_tiles
-                    );
-                    count += 1;
-                }
+                    ),
+                ),
                 md::Submission::HostWrite {
                     resource,
                     offset,
                     data,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} host 0 host-write {}@{offset} bytes {}",
+                } => view.push(
+                    sequence,
+                    "host",
+                    0,
+                    format!(
+                        "host-write {}@{offset} bytes {}",
                         resource.raw(),
                         data.len()
-                    );
-                    count += 1;
-                }
+                    ),
+                ),
                 md::Submission::HostTextureWrite {
                     resource,
                     subresource,
                     data,
                     ..
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} host 0 host-texture-write {} subresource {subresource} bytes {}",
+                } => view.push(
+                    sequence,
+                    "host",
+                    0,
+                    format!(
+                        "host-texture-write {} subresource {subresource} bytes {}",
                         resource.raw(),
                         data.len()
-                    );
-                    count += 1;
-                }
+                    ),
+                ),
                 md::Submission::VideoEncoderCpuResolve {
                     encoder,
                     input,
                     output,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} host 0 video-encoder-cpu-resolve encoder {} {}x{} metadata {}@{} layout {} qp {} satd {} allocation {} frame-psnr {} subregion-psnr {}",
+                } => view.push(
+                    sequence,
+                    "host",
+                    0,
+                    format!(
+                        "video-encoder-cpu-resolve encoder {} {}x{} metadata {}@{} layout {} qp {} satd {} allocation {} frame-psnr {} subregion-psnr {}",
                         encoder.raw(),
                         input.resolution.width,
                         input.resolution.height,
@@ -1377,29 +1475,43 @@ fn calls_text(capture: &Capture, frame: u32) -> String {
                         output.output_bit_allocation_map.data.len(),
                         output.resolved_frame_psnr_data.data.len(),
                         output.resolved_subregions_psnr_data.data.len()
-                    );
-                    count += 1;
-                }
+                    ),
+                ),
                 md::Submission::VideoDeviceExecuteExtensionCommand {
                     extension_command,
                     parameters,
                     output,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "{sequence} host 0 video-device-extension command {} parameters {} bytes refs {} output {} bytes refs {}",
+                } => view.push(
+                    sequence,
+                    "host",
+                    0,
+                    format!(
+                        "video-device-extension command {} parameters {} bytes refs {} output {} bytes refs {}",
                         extension_command.raw(),
                         parameters.data.len(),
                         parameters.references.len(),
                         output.data.len(),
                         output.references.len()
-                    );
-                    count += 1;
-                }
+                    ),
+                ),
             }
         }
     }
-    if count == 0 {
+    view
+}
+
+fn calls_text(capture: &Capture, frame: u32) -> String {
+    use std::fmt::Write as _;
+    let view = calls_view(capture, frame);
+    let mut out = String::from("seq queue depth call\n");
+    for call in &view.calls {
+        let _ = writeln!(
+            out,
+            "{} {} {} {}",
+            call.sequence, call.queue, call.depth, call.call
+        );
+    }
+    if view.calls.is_empty() {
         out.push_str("calls 0\n");
     }
     out

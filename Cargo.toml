@@ -90,6 +90,7 @@ lampas-provision = { workspace = true }
 lampas-query = { workspace = true }
 lampas-replay = { workspace = true }
 lampas-shader = { workspace = true }
+serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 ash = { workspace = true }
 windows-sys = { version = "0.61", features = [
