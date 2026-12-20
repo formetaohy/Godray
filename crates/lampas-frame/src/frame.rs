@@ -851,29 +851,37 @@ pub struct OwnershipTransfer {
 pub struct SyncMasks {
     pub source_stage: u64,
     pub source_access: u64,
+    pub source_access_3: u64,
     pub destination_stage: u64,
     pub destination_access: u64,
+    pub destination_access_3: u64,
 }
 
 impl SyncMasks {
     pub const UNKNOWABLE: Self = Self {
         source_stage: crate::access::stage::NONE,
         source_access: crate::access::bits::NONE,
+        source_access_3: 0,
         destination_stage: crate::access::stage::NONE,
         destination_access: crate::access::bits::NONE,
+        destination_access_3: 0,
     };
 
     pub const fn of(
         source_stage: u64,
         source_access: u64,
+        source_access_3: u64,
         destination_stage: u64,
         destination_access: u64,
+        destination_access_3: u64,
     ) -> Self {
         Self {
             source_stage,
             source_access,
+            source_access_3,
             destination_stage,
             destination_access,
+            destination_access_3,
         }
     }
 
@@ -911,6 +919,7 @@ pub struct SyncPoint {
     pub transition: Option<LayoutTransition>,
     pub ownership: Option<OwnershipTransfer>,
     pub masks: SyncMasks,
+    pub dependency_flags: u32,
 }
 
 impl SyncPoint {
@@ -921,7 +930,13 @@ impl SyncPoint {
             transition: None,
             ownership: None,
             masks: SyncMasks::UNKNOWABLE,
+            dependency_flags: 0,
         }
+    }
+
+    pub const fn with_flags(mut self, dependency_flags: u32) -> Self {
+        self.dependency_flags = dependency_flags;
+        self
     }
 
     pub const fn masked(resource: ObjectId, span: ResourceSpan, masks: SyncMasks) -> Self {
@@ -931,6 +946,7 @@ impl SyncPoint {
             transition: None,
             ownership: None,
             masks,
+            dependency_flags: 0,
         }
     }
 
@@ -946,6 +962,7 @@ impl SyncPoint {
             transition: Some(LayoutTransition { previous, next }),
             ownership: None,
             masks: SyncMasks::UNKNOWABLE,
+            dependency_flags: 0,
         }
     }
 
@@ -962,6 +979,7 @@ impl SyncPoint {
             transition: Some(LayoutTransition { previous, next }),
             ownership: None,
             masks,
+            dependency_flags: 0,
         }
     }
 
@@ -980,6 +998,7 @@ impl SyncPoint {
                 destination_family,
             }),
             masks: SyncMasks::UNKNOWABLE,
+            dependency_flags: 0,
         }
     }
 
@@ -999,6 +1018,7 @@ impl SyncPoint {
                 destination_family,
             }),
             masks,
+            dependency_flags: 0,
         }
     }
 }
@@ -1010,24 +1030,30 @@ const DEPENDENCY_OWNERSHIP_TRANSFER_USE_ALL_STAGES: u32 = 0x20;
 fn ownership_masks(
     source_stage: u64,
     source_access: u64,
+    source_access_3: u64,
     destination_stage: u64,
     destination_access: u64,
+    destination_access_3: u64,
     transfer: bool,
     dependency_flags: u32,
 ) -> SyncMasks {
-    if transfer && dependency_flags & DEPENDENCY_OWNERSHIP_TRANSFER_USE_ALL_STAGES != 0 {
+    if transfer && dependency_flags & DEPENDENCY_OWNERSHIP_TRANSFER_USE_ALL_STAGES == 0 {
         SyncMasks::of(
             crate::access::stage::ALL_COMMANDS,
             source_access,
+            source_access_3,
             crate::access::stage::ALL_COMMANDS,
             destination_access,
+            destination_access_3,
         )
     } else {
         SyncMasks::of(
             source_stage,
             source_access,
+            source_access_3,
             destination_stage,
             destination_access,
+            destination_access_3,
         )
     }
 }
@@ -3070,8 +3096,10 @@ impl<'a> Walker<'a> {
         let masks = SyncMasks::of(
             crate::access::stage::ALL_COMMANDS,
             crate::access::bits::MEMORY_WRITE,
+            0,
             crate::access::stage::TRANSFER,
             crate::access::bits::TRANSFER_READ,
+            0,
         );
         for (resource, route) in resources {
             match route {
@@ -5241,16 +5269,21 @@ impl<'a> Walker<'a> {
                 );
                 let mut syncs = Vec::new();
                 for barrier in memory_barriers {
-                    syncs.push(SyncPoint::masked(
-                        ObjectId::NONE,
-                        ResourceSpan::Whole,
-                        SyncMasks::of(
-                            barrier.source_stage,
-                            barrier.source_access,
-                            barrier.destination_stage,
-                            barrier.destination_access,
-                        ),
-                    ));
+                    syncs.push(
+                        SyncPoint::masked(
+                            ObjectId::NONE,
+                            ResourceSpan::Whole,
+                            SyncMasks::of(
+                                barrier.source_stage,
+                                barrier.source_access,
+                                barrier.source_access_3,
+                                barrier.destination_stage,
+                                barrier.destination_access,
+                                barrier.destination_access_3,
+                            ),
+                        )
+                        .with_flags(*dependency_flags),
+                    );
                 }
                 for barrier in buffer_barriers {
                     if let Some(buffer) = barrier.buffer
@@ -5265,12 +5298,14 @@ impl<'a> Walker<'a> {
                         let masks = ownership_masks(
                             barrier.source_stage,
                             barrier.source_access,
+                            barrier.source_access_3,
                             barrier.destination_stage,
                             barrier.destination_access,
+                            barrier.destination_access_3,
                             transfer.is_some(),
                             *dependency_flags,
                         );
-                        syncs.push(match transfer {
+                        let point = match transfer {
                             Some(transfer) => SyncPoint::transferring_masked(
                                 buffer,
                                 span,
@@ -5279,7 +5314,8 @@ impl<'a> Walker<'a> {
                                 masks,
                             ),
                             None => SyncPoint::masked(buffer, span, masks),
-                        });
+                        };
+                        syncs.push(point.with_flags(*dependency_flags));
                     }
                 }
                 for barrier in image_barriers {
@@ -5294,12 +5330,14 @@ impl<'a> Walker<'a> {
                         let masks = ownership_masks(
                             barrier.source_stage,
                             barrier.source_access,
+                            barrier.source_access_3,
                             barrier.destination_stage,
                             barrier.destination_access,
+                            barrier.destination_access_3,
                             transfer.is_some(),
                             *dependency_flags,
                         );
-                        syncs.push(match (transfer, barrier.old_layout != barrier.new_layout) {
+                        let point = match (transfer, barrier.old_layout != barrier.new_layout) {
                             (Some(transfer), _) => SyncPoint::transferring_masked(
                                 image,
                                 span,
@@ -5315,7 +5353,8 @@ impl<'a> Walker<'a> {
                                 masks,
                             ),
                             (None, false) => SyncPoint::masked(image, span, masks),
-                        });
+                        };
+                        syncs.push(point.with_flags(*dependency_flags));
                     }
                 }
                 for barrier in tensor_barriers {
@@ -5325,10 +5364,15 @@ impl<'a> Walker<'a> {
                         let masks = SyncMasks::of(
                             barrier.source_stage,
                             barrier.source_access,
+                            0,
                             barrier.destination_stage,
                             barrier.destination_access,
+                            0,
                         );
-                        syncs.push(SyncPoint::masked(tensor, ResourceSpan::Whole, masks));
+                        syncs.push(
+                            SyncPoint::masked(tensor, ResourceSpan::Whole, masks)
+                                .with_flags(*dependency_flags),
+                        );
                     }
                 }
                 self.push_leaf_syncs(EventKind::Barrier, label, Vec::new(), merge_syncs(syncs));
@@ -5470,16 +5514,21 @@ impl<'a> Walker<'a> {
                     images += dependency.image_barriers.len();
                     tensors += dependency.tensor_barriers.len();
                     for barrier in &dependency.memory_barriers {
-                        syncs.push(SyncPoint::masked(
-                            ObjectId::NONE,
-                            ResourceSpan::Whole,
-                            SyncMasks::of(
-                                barrier.source_stage,
-                                barrier.source_access,
-                                barrier.destination_stage,
-                                barrier.destination_access,
-                            ),
-                        ));
+                        syncs.push(
+                            SyncPoint::masked(
+                                ObjectId::NONE,
+                                ResourceSpan::Whole,
+                                SyncMasks::of(
+                                    barrier.source_stage,
+                                    barrier.source_access,
+                                    barrier.source_access_3,
+                                    barrier.destination_stage,
+                                    barrier.destination_access,
+                                    barrier.destination_access_3,
+                                ),
+                            )
+                            .with_flags(dependency.dependency_flags),
+                        );
                     }
                     for barrier in &dependency.buffer_barriers {
                         if let Some(buffer) = barrier.buffer
@@ -5498,12 +5547,14 @@ impl<'a> Walker<'a> {
                             let masks = ownership_masks(
                                 barrier.source_stage,
                                 barrier.source_access,
+                                barrier.source_access_3,
                                 barrier.destination_stage,
                                 barrier.destination_access,
+                                barrier.destination_access_3,
                                 transfer.is_some(),
                                 dependency.dependency_flags,
                             );
-                            syncs.push(match transfer {
+                            let point = match transfer {
                                 Some(transfer) => SyncPoint::transferring_masked(
                                     buffer,
                                     span,
@@ -5512,7 +5563,8 @@ impl<'a> Walker<'a> {
                                     masks,
                                 ),
                                 None => SyncPoint::masked(buffer, span, masks),
-                            });
+                            };
+                            syncs.push(point.with_flags(dependency.dependency_flags));
                         }
                     }
                     for barrier in &dependency.image_barriers {
@@ -5527,30 +5579,31 @@ impl<'a> Walker<'a> {
                             let masks = ownership_masks(
                                 barrier.source_stage,
                                 barrier.source_access,
+                                barrier.source_access_3,
                                 barrier.destination_stage,
                                 barrier.destination_access,
+                                barrier.destination_access_3,
                                 transfer.is_some(),
                                 dependency.dependency_flags,
                             );
-                            syncs.push(
-                                match (transfer, barrier.old_layout != barrier.new_layout) {
-                                    (Some(transfer), _) => SyncPoint::transferring_masked(
-                                        image,
-                                        span,
-                                        transfer.source_family,
-                                        transfer.destination_family,
-                                        masks,
-                                    ),
-                                    (None, true) => SyncPoint::transition_masked(
-                                        image,
-                                        span,
-                                        barrier.old_layout,
-                                        barrier.new_layout,
-                                        masks,
-                                    ),
-                                    (None, false) => SyncPoint::masked(image, span, masks),
-                                },
-                            );
+                            let point = match (transfer, barrier.old_layout != barrier.new_layout) {
+                                (Some(transfer), _) => SyncPoint::transferring_masked(
+                                    image,
+                                    span,
+                                    transfer.source_family,
+                                    transfer.destination_family,
+                                    masks,
+                                ),
+                                (None, true) => SyncPoint::transition_masked(
+                                    image,
+                                    span,
+                                    barrier.old_layout,
+                                    barrier.new_layout,
+                                    masks,
+                                ),
+                                (None, false) => SyncPoint::masked(image, span, masks),
+                            };
+                            syncs.push(point.with_flags(dependency.dependency_flags));
                         }
                     }
                     for barrier in &dependency.tensor_barriers {
@@ -5560,10 +5613,15 @@ impl<'a> Walker<'a> {
                             let masks = SyncMasks::of(
                                 barrier.source_stage,
                                 barrier.source_access,
+                                0,
                                 barrier.destination_stage,
                                 barrier.destination_access,
+                                0,
                             );
-                            syncs.push(SyncPoint::masked(tensor, ResourceSpan::Whole, masks));
+                            syncs.push(
+                                SyncPoint::masked(tensor, ResourceSpan::Whole, masks)
+                                    .with_flags(dependency.dependency_flags),
+                            );
                         }
                     }
                 }

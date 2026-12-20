@@ -250,7 +250,7 @@ pub fn resolve_reflection_layout(
         )));
     };
     let stride = layout.size();
-    if stride == 0 {
+    if stride == 0 && !layout.has_runtime_array() {
         return Err(Error::Layout(format!(
             "{} has an empty reflection layout",
             binding_label(shader, binding)
@@ -516,18 +516,8 @@ pub struct BufferView {
 
 impl BufferView {
     pub fn build(request: Request) -> Result<Self, Error> {
-        let stride = request.stride.unwrap_or_else(|| request.layout.size());
-        if stride == 0 {
-            return Err(Error::Selection(
-                "row stride must be greater than zero".to_owned(),
-            ));
-        }
         let layout_size = request.layout.size();
-        if layout_size > stride {
-            return Err(Error::Selection(format!(
-                "row layout size {layout_size} exceeds stride {stride}"
-            )));
-        }
+        let runtime_tail = request.layout.has_runtime_array();
         let data_len = request.bytes.len() as u64;
         if request.offset > data_len {
             return Err(Error::Selection(format!(
@@ -536,6 +526,28 @@ impl BufferView {
             )));
         }
         let available = data_len - request.offset;
+        let stride = match (request.stride, runtime_tail) {
+            (Some(stride), _) => stride,
+            (None, true) => {
+                if available == 0 {
+                    1
+                } else {
+                    u32::try_from(available)
+                        .map_err(|_| Error::Selection("row size exceeds 32-bit range".to_owned()))?
+                }
+            }
+            (None, false) => layout_size,
+        };
+        if stride == 0 {
+            return Err(Error::Selection(
+                "row stride must be greater than zero".to_owned(),
+            ));
+        }
+        if layout_size > stride {
+            return Err(Error::Selection(format!(
+                "row layout size {layout_size} exceeds stride {stride}"
+            )));
+        }
         let selected = match request.count {
             Some(count) => {
                 let needed = u64::from(stride)
@@ -599,8 +611,13 @@ impl BufferView {
         } else {
             limit.min(selected - first)
         };
-        let mut columns = Vec::new();
-        collect_columns(&request.layout, "", &mut columns);
+        let columns = if runtime_tail {
+            vec!["value".to_owned()]
+        } else {
+            let mut columns = Vec::new();
+            collect_columns(&request.layout, "", &mut columns);
+            columns
+        };
         let mut rows = Vec::with_capacity(shown as usize);
         for offset_row in 0..shown {
             let index = first + offset_row;
@@ -623,7 +640,11 @@ impl BufferView {
                 .ok_or_else(|| Error::Selection("selected row extends past content".to_owned()))?;
             let value = request.layout.decode(row_bytes);
             let mut cells = Vec::with_capacity(columns.len());
-            flatten(&request.layout, &value, "", &mut cells);
+            if runtime_tail {
+                cells.push(value.render());
+            } else {
+                flatten(&request.layout, &value, "", &mut cells);
+            }
             if cells.len() != columns.len() {
                 return Err(Error::Selection(format!(
                     "decoded row carries {} value(s) for {} column(s)",
@@ -999,6 +1020,42 @@ mod tests {
             view.rows[0].values["matrix"],
             serde_json::json!([[10.0, 30.0], [20.0, 40.0]])
         );
+    }
+
+    #[test]
+    fn decodes_runtime_array_tail_from_binding_bytes() {
+        let layout = LayoutType::Struct {
+            name: "Block".to_owned(),
+            members: vec![
+                LayoutMember {
+                    name: "count".to_owned(),
+                    offset: 0,
+                    ty: LayoutType::Scalar(scalar(ScalarKind::UnsignedInt, 32)),
+                    origin: lampas_shader::LayoutOrigin::Declared,
+                },
+                LayoutMember {
+                    name: "data".to_owned(),
+                    offset: 4,
+                    ty: LayoutType::Array {
+                        element: Box::new(LayoutType::Scalar(scalar(ScalarKind::UnsignedInt, 32))),
+                        length: None,
+                        stride: 4,
+                    },
+                    origin: lampas_shader::LayoutOrigin::Declared,
+                },
+            ],
+            size: 4,
+        };
+        let mut bytes = Vec::new();
+        for value in [7u32, 10, 20, 30] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let view = BufferView::build(request(layout, bytes)).unwrap();
+        assert_eq!(view.columns, vec!["value"]);
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.shown, 1);
+        assert_eq!(view.rows[0].values["data"], serde_json::json!([10, 20, 30]));
+        assert_eq!(view.rows[0].cells, vec!["{count=7,data=[10,20,30]}"]);
     }
 
     #[test]

@@ -5,7 +5,9 @@ use lampas_shader::dxbc::reflect::Reflection;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::debug::DebugSearch;
-use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection, TypeReflection};
+use crate::reflection::{
+    BindingReflection, EntryReflection, HeapBindingReflection, ShaderReflection, TypeReflection,
+};
 
 fn reflect_bytecode(
     bytecode: &[u8],
@@ -167,6 +169,20 @@ fn convert(
     }
 }
 
+fn heap_bindings(bytecode: &[u8]) -> Vec<HeapBindingReflection> {
+    lampas_direct3d::windows::dxil_heap_bindings(bytecode)
+        .into_iter()
+        .map(|binding| HeapBindingReflection {
+            heap: binding.heap.name().to_owned(),
+            kind: binding.kind.name().to_owned(),
+            name: binding.name,
+            size: binding.size,
+            index: binding.index,
+            dynamic: binding.index.is_none(),
+        })
+        .collect()
+}
+
 fn push_shader(
     shaders: &mut Vec<ShaderReflection>,
     owner: &str,
@@ -179,11 +195,9 @@ fn push_shader(
         return;
     }
     let label = format!("{owner}:{stage_name}");
-    shaders.push(convert(
-        label,
-        stage,
-        reflect_bytecode(bytecode, stage, search),
-    ));
+    let mut shader = convert(label, stage, reflect_bytecode(bytecode, stage, search));
+    shader.heap_bindings = heap_bindings(bytecode);
+    shaders.push(shader);
 }
 
 pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<ShaderReflection> {
@@ -338,7 +352,9 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
         for subobject in &state_object.desc.subobjects {
             if let md::StateSubobject::DxilLibrary { library, .. } = subobject {
                 let label = format!("state:{}:library:{index}", id.raw());
-                shaders.push(library_shader_reflection(label, library, &search));
+                let mut shader = library_shader_reflection(label, library, &search);
+                shader.heap_bindings = heap_bindings(library);
+                shaders.push(shader);
                 index += 1;
             }
         }

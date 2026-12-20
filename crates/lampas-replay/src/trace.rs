@@ -1,7 +1,7 @@
 use lampas_core::ObjectId;
 use lampas_frame::Capture;
 pub use lampas_shader::trace::Trace;
-use lampas_shader::trace::{self, Invocation, TraceConfig};
+use lampas_shader::trace::{self, TraceConfig, TraceScope};
 
 use crate::error::Error;
 use crate::instrument::{InstrumentedModule, ShaderObjectBinding, ShaderProbe, ShaderProbeBinding};
@@ -12,17 +12,17 @@ pub fn trace(
     capture: &Capture,
     frame: u32,
     event_id: u32,
-    invocation: Invocation,
+    scope: TraceScope,
     group: Option<u32>,
     validate: bool,
     capacity: u32,
 ) -> Result<ProbeResult<Trace>, Error> {
-    let stage = invocation.stage();
+    let stage = scope.stage();
     let target = crate::shader_probe::resolve(capture, frame, event_id, stage, group)?;
     let instrumented = trace::instrument(
         &target.code,
         &TraceConfig {
-            invocation,
+            scope,
             capacity,
             spec_id: None,
         },
@@ -70,7 +70,13 @@ pub fn trace(
             slots: 0,
             prefixes: Vec::new(),
             fill: Some(0xFF),
-            prefill: Vec::new(),
+            prefill: match scope {
+                TraceScope::Workgroup { .. } => vec![(
+                    u64::from(capacity) * u64::from(trace::RECORD_BYTES) + 4,
+                    vec![0u8; 4],
+                )],
+                TraceScope::Invocation(_) => Vec::new(),
+            },
         },
     };
     let options = Options {
@@ -101,7 +107,7 @@ pub fn trace(
             shader_object,
             stage,
             group: target.group,
-            invocation,
+            scope,
             points,
             records,
             capacity,

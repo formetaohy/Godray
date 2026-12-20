@@ -65,6 +65,7 @@ pub use replay::{
     Comparison, ComparisonDifference, Profile, ProfilePhase, ShaderInstrumentationReport,
     ValidationReport, dynamic_access, dynamic_access_frame, instrumentation, mesh_capture,
     mesh_shader_capture, messages, profile, replay, shader_instrumentation, shader_trace,
+    shader_trace_scope,
 };
 #[cfg(windows)]
 pub use shader::disassemble_dxil;
@@ -418,6 +419,22 @@ pub fn shader_trace(
 }
 
 #[cfg(not(windows))]
+pub fn shader_trace_scope(
+    _capture: &crate::file::Capture,
+    _frame: u32,
+    _event: u32,
+    _stage: lampas_shader::trace::TraceStage,
+    _scope: lampas_shader::trace::TraceScope,
+    _export: Option<&str>,
+    _validate: bool,
+    _capacity: u32,
+) -> Result<lampas_shader::trace::Trace, crate::file::Error> {
+    Err(crate::file::Error::Windows(
+        "Direct3D 12 shader trace is only available on Windows".to_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
 pub fn dynamic_access(
     _capture: &crate::file::Capture,
     _frame: u32,
@@ -470,6 +487,21 @@ pub fn shader_access(bytecode: &[u8]) -> Option<lampas_shader::access::AccessSet
     } else {
         None
     }
+}
+
+#[cfg(windows)]
+pub fn dxil_heap_bindings(bytecode: &[u8]) -> Vec<lampas_shader::dxil::heap::HeapBindingInfo> {
+    if !lampas_shader::dxil::is_dxil_container(bytecode) {
+        return Vec::new();
+    }
+    dxc::disassemble_ir(bytecode)
+        .map(|ir| lampas_shader::dxil::heap::bindings(&ir))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+pub fn dxil_heap_bindings(_bytecode: &[u8]) -> Vec<lampas_shader::dxil::heap::HeapBindingInfo> {
+    Vec::new()
 }
 
 #[cfg(not(windows))]

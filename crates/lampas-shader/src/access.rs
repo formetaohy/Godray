@@ -4,6 +4,7 @@ use rspirv::dr::Instruction;
 use rspirv::spirv::{Decoration, Op, StorageClass};
 
 use crate::cooperative;
+use crate::heap::HeapKind;
 use crate::rewrite::{
     DecorationIndex, PreservedEdits, TypeIndex, TypeNode, id_ref, load_analysis_module,
 };
@@ -64,12 +65,30 @@ impl BindingSpan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeapIndex {
+    pub heap: HeapKind,
+    pub index: Option<u32>,
+}
+
+impl HeapIndex {
+    pub const fn new(heap: HeapKind, index: Option<u32>) -> Self {
+        Self { heap, index }
+    }
+
+    pub fn matches(self, heap: HeapKind, index: u32) -> bool {
+        self.heap == heap && (self.index.is_none() || self.index == Some(index))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccessSet {
     pub reads: BTreeSet<Binding>,
     pub writes: BTreeSet<Binding>,
     pub read_ranges: BTreeSet<BindingSpan>,
     pub write_ranges: BTreeSet<BindingSpan>,
+    pub heap_reads: BTreeSet<HeapIndex>,
+    pub heap_writes: BTreeSet<HeapIndex>,
     pub complete: bool,
 }
 
@@ -96,6 +115,8 @@ impl AccessSet {
             writes,
             read_ranges: BTreeSet::new(),
             write_ranges: BTreeSet::new(),
+            heap_reads: BTreeSet::new(),
+            heap_writes: BTreeSet::new(),
             complete: true,
         }
     }
@@ -157,6 +178,23 @@ impl AccessSet {
 
     pub fn push_write_range(&mut self, range: BindingSpan) {
         self.write_ranges.insert(range);
+    }
+
+    pub fn heap_access(&self, heap: HeapKind, index: Option<u32>) -> Option<BindingAccess> {
+        if !self.complete {
+            return None;
+        }
+        let matches = |entry: &HeapIndex| {
+            entry.heap == heap
+                && match (entry.index, index) {
+                    (None, _) | (_, None) => true,
+                    (Some(left), Some(right)) => left == right,
+                }
+        };
+        Some(BindingAccess::from_bools(
+            self.heap_reads.iter().any(matches),
+            self.heap_writes.iter().any(matches),
+        ))
     }
 }
 
@@ -491,6 +529,8 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
         writes,
         read_ranges: BTreeSet::new(),
         write_ranges: BTreeSet::new(),
+        heap_reads: BTreeSet::new(),
+        heap_writes: BTreeSet::new(),
         complete: !incomplete,
     })
 }

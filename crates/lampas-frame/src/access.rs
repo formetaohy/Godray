@@ -135,7 +135,7 @@ pub mod bits {
     pub const OPTICAL_FLOW_WRITE: u64 = 1 << 43;
     pub const SAMPLER_HEAP_READ: u64 = 1 << 57;
     pub const RESOURCE_HEAP_READ: u64 = 1 << 58;
-    pub const INVOCATION_MASK_READ: u64 = 1 << 59;
+    pub const INVOCATION_MASK_READ: u64 = 1 << 39;
     pub const SHADER_ATOMIC_WRITE: u64 = 1 << 60;
     pub const VIDEO_DECODE_READ: u64 = 1 << 35;
     pub const VIDEO_DECODE_WRITE: u64 = 1 << 36;

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lampas_core::ObjectId;
 use lampas_model::ResourceAccess;
 use lampas_model::direct3d as md;
+use lampas_shader::HeapKind;
 use lampas_shader::access::{AccessSet, BindingClass};
 
 use crate::windows::root_signature::{RootParameterBody, RootSignatureDesc, parse_root_signature};
@@ -118,6 +119,8 @@ pub(super) fn pipeline_access(pipeline: &md::PipelineDesc) -> Option<AccessSet> 
     let mut writes = BTreeSet::new();
     let mut read_ranges = BTreeSet::new();
     let mut write_ranges = BTreeSet::new();
+    let mut heap_reads = BTreeSet::new();
+    let mut heap_writes = BTreeSet::new();
     let mut any = false;
     for code in pipeline_shader_codes(pipeline) {
         any = true;
@@ -129,12 +132,16 @@ pub(super) fn pipeline_access(pipeline: &md::PipelineDesc) -> Option<AccessSet> 
         writes.extend(access.writes);
         read_ranges.extend(access.read_ranges);
         write_ranges.extend(access.write_ranges);
+        heap_reads.extend(access.heap_reads);
+        heap_writes.extend(access.heap_writes);
     }
     any.then_some(AccessSet {
         reads,
         writes,
         read_ranges,
         write_ranges,
+        heap_reads,
+        heap_writes,
         complete: true,
     })
 }
@@ -342,6 +349,119 @@ struct RootSlot {
     views: BTreeMap<u32, (ObjectId, ResourceAccess)>,
 }
 
+fn heap_kind(
+    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    heap: ObjectId,
+) -> Option<HeapKind> {
+    let raw = heap.raw();
+    descriptors
+        .iter()
+        .find(|((candidate, _), _)| *candidate == raw)
+        .map(|(_, descriptor)| match descriptor {
+            md::Descriptor::Sampler(_) => HeapKind::Sampler,
+            _ => HeapKind::Resource,
+        })
+}
+
+fn heap_descriptor_access(
+    descriptor: &md::Descriptor,
+    read: bool,
+    write: bool,
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
+) {
+    if !read && !write {
+        return;
+    }
+    let access = match (read, write) {
+        (true, true) => ResourceAccess::ReadWrite,
+        (true, false) => ResourceAccess::Read,
+        (false, true) => ResourceAccess::Write,
+        (false, false) => return,
+    };
+    match descriptor {
+        md::Descriptor::UnorderedAccessView {
+            resource,
+            counter_resource,
+            ..
+        } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, access);
+            }
+            if let Some(counter) = counter_resource {
+                insert_access(
+                    out,
+                    *counter,
+                    if write {
+                        ResourceAccess::Write
+                    } else {
+                        ResourceAccess::Read
+                    },
+                );
+            }
+        }
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, feedback } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, access);
+            }
+            if let Some(feedback) = feedback {
+                insert_access(out, *feedback, access);
+            }
+        }
+        md::Descriptor::ConstantBufferView { buffer, .. } => {
+            if let Some(buffer) = buffer {
+                insert_access(out, *buffer, ResourceAccess::Read);
+            }
+        }
+        md::Descriptor::ShaderResourceView { resource, .. } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, ResourceAccess::Read);
+            }
+        }
+        md::Descriptor::RenderTargetView { resource, .. }
+        | md::Descriptor::DepthStencilView { resource, .. } => {
+            if let Some(resource) = resource {
+                insert_access(out, *resource, ResourceAccess::Write);
+            }
+        }
+        md::Descriptor::Sampler(_) => {}
+    }
+}
+
+fn resolve_heap_binding(
+    descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+    heaps: &[ObjectId],
+    heap: HeapKind,
+    index: Option<u32>,
+    read: bool,
+    write: bool,
+    out: &mut BTreeMap<ObjectId, ResourceAccess>,
+) {
+    if heap == HeapKind::Sampler {
+        return;
+    }
+    let Some(bound) = heaps
+        .iter()
+        .copied()
+        .find(|heap_id| heap_kind(descriptors, *heap_id) == Some(HeapKind::Resource))
+    else {
+        return;
+    };
+    match index {
+        Some(index) => {
+            if let Some(descriptor) = descriptors.get(&(bound.raw(), index)) {
+                heap_descriptor_access(descriptor, read, write, out);
+            }
+        }
+        None => {
+            for (&(candidate, _), descriptor) in descriptors {
+                if candidate == bound.raw() {
+                    heap_descriptor_access(descriptor, read, write, out);
+                }
+            }
+        }
+    }
+}
+
 impl RootSlot {
     fn reset(&mut self) {
         self.root = None;
@@ -352,6 +472,57 @@ impl RootSlot {
     fn reset_all(&mut self) {
         self.reset();
         self.pipeline = None;
+    }
+
+    fn resolve_heaps(
+        &self,
+        descriptors: &BTreeMap<(u32, u32), md::Descriptor>,
+        heaps: &[ObjectId],
+        pipeline_access: &BTreeMap<u32, Option<AccessSet>>,
+        out: &mut BTreeMap<ObjectId, ResourceAccess>,
+    ) {
+        let Some(pipeline) = self.pipeline else {
+            return;
+        };
+        let Some(Some(access)) = pipeline_access.get(&pipeline.raw()) else {
+            return;
+        };
+        if !access.complete {
+            return;
+        }
+        for entry in &access.heap_reads {
+            let write = access
+                .heap_writes
+                .iter()
+                .any(|candidate| candidate.heap == entry.heap && candidate.index == entry.index);
+            resolve_heap_binding(
+                descriptors,
+                heaps,
+                entry.heap,
+                entry.index,
+                true,
+                write,
+                out,
+            );
+        }
+        for entry in &access.heap_writes {
+            if access
+                .heap_reads
+                .iter()
+                .any(|candidate| candidate.heap == entry.heap && candidate.index == entry.index)
+            {
+                continue;
+            }
+            resolve_heap_binding(
+                descriptors,
+                heaps,
+                entry.heap,
+                entry.index,
+                false,
+                true,
+                out,
+            );
+        }
     }
 
     fn resolve(
@@ -480,6 +651,7 @@ pub(super) fn collect_submission_accesses(
     let mut graphics = RootSlot::default();
     let mut compute = RootSlot::default();
     let mut targets = BoundTargets::default();
+    let mut heaps: Vec<ObjectId> = Vec::new();
     for command in commands {
         if !skip_direct_references(command) {
             let mut references = md::CommandReferences::default();
@@ -494,6 +666,9 @@ pub(super) fn collect_submission_accesses(
             md::Command::SetPipelineState { pipeline } => {
                 graphics.pipeline = *pipeline;
                 compute.pipeline = *pipeline;
+            }
+            md::Command::SetDescriptorHeaps { heaps: bound } => {
+                heaps = bound.clone();
             }
             md::Command::SetGraphicsRootSignature { root_signature } => {
                 graphics.reset();
@@ -610,9 +785,11 @@ pub(super) fn collect_submission_accesses(
         {
             if use_graphics {
                 graphics.resolve(descriptors, &mut roots, pipeline_access, &mut out);
+                graphics.resolve_heaps(descriptors, &heaps, pipeline_access, &mut out);
             }
             if use_compute {
                 compute.resolve(descriptors, &mut roots, pipeline_access, &mut out);
+                compute.resolve_heaps(descriptors, &heaps, pipeline_access, &mut out);
             }
             if write_targets {
                 targets.write(descriptors, &mut out);
@@ -1267,6 +1444,60 @@ mod tests {
                 (buffer(1), ResourceAccess::Read),
                 (buffer(2), ResourceAccess::Write),
             ])
+        );
+    }
+
+    #[test]
+    fn heap_dynamic_and_static_indices_resolve_bound_resource_heap_descriptors() {
+        use lampas_shader::HeapKind;
+        use lampas_shader::access::HeapIndex;
+
+        let descriptors = uav_descriptors();
+        let mut access = AccessSet::complete(BTreeSet::new(), BTreeSet::new());
+        access
+            .heap_writes
+            .insert(HeapIndex::new(HeapKind::Resource, None));
+        let pipeline_access = BTreeMap::from([(50, Some(access))]);
+        let commands = vec![
+            md::Command::SetPipelineState {
+                pipeline: Some(buffer(50)),
+            },
+            md::Command::SetDescriptorHeaps {
+                heaps: vec![buffer(10)],
+            },
+            md::Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &pipeline_access,
+            &commands,
+        );
+        assert_eq!(
+            accesses,
+            BTreeMap::from([
+                (buffer(200), ResourceAccess::Write),
+                (buffer(201), ResourceAccess::Write),
+                (buffer(202), ResourceAccess::Write),
+            ])
+        );
+
+        let mut access = AccessSet::complete(BTreeSet::new(), BTreeSet::new());
+        access
+            .heap_writes
+            .insert(HeapIndex::new(HeapKind::Resource, Some(1)));
+        let pipeline_access = BTreeMap::from([(50, Some(access))]);
+        let accesses = collect_submission_accesses(
+            &descriptors,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &pipeline_access,
+            &commands,
+        );
+        assert_eq!(
+            accesses,
+            BTreeMap::from([(buffer(201), ResourceAccess::Write)])
         );
     }
 }

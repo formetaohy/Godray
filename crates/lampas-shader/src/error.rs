@@ -84,6 +84,8 @@ pub enum Error {
         "trace record slot {slot} carries point {tag}, but only {points} points were instrumented"
     )]
     TraceRecord { slot: u32, tag: u32, points: u32 },
+    #[error("trace record slot {slot} carries unknown marker {kind}")]
+    TraceMarker { slot: u32, kind: u32 },
     #[error("shader entry point function %{function} has no entry block label")]
     TraceEntry { function: u32 },
     #[error("shader message capacity {capacity} is outside 1..={max}")]

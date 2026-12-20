@@ -304,9 +304,14 @@ fn natural_layout(module: &Module, ty: u32, depth: u32) -> Option<LayoutType> {
             let element = natural_layout(module, element, depth + 1)?;
             let alignment = natural_align(&element);
             let stride = align_up(element.size(), alignment);
+            let length = match u32::try_from(count) {
+                Ok(0) => None,
+                Ok(length) => Some(length),
+                Err(_) => return None,
+            };
             Some(LayoutType::Array {
                 element: Box::new(element),
-                length: u32::try_from(count).ok(),
+                length,
                 stride,
             })
         }
@@ -334,10 +339,15 @@ fn natural_layout(module: &Module, ty: u32, depth: u32) -> Option<LayoutType> {
                 .or_else(|| name.strip_prefix("class."))
                 .unwrap_or(&name)
                 .to_owned();
+            let has_runtime = members.iter().any(|member| member.ty.has_runtime_array());
             Some(LayoutType::Struct {
                 name,
                 members,
-                size: align_up(cursor, alignment),
+                size: if has_runtime {
+                    cursor
+                } else {
+                    align_up(cursor, alignment)
+                },
             })
         }
         _ => None,

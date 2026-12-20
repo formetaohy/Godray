@@ -151,18 +151,47 @@ struct BoundBuffer {
     effective: u64,
 }
 
+struct ConstantWindow {
+    requested: u64,
+    effective: u64,
+    short: bool,
+}
+
+fn constant_window(layout: &LayoutType, offset: u64, limit: u64) -> ConstantWindow {
+    let required = u64::from(layout.size());
+    let available = limit.saturating_sub(offset);
+    if layout.has_runtime_array() {
+        ConstantWindow {
+            requested: available,
+            effective: available,
+            short: available < required,
+        }
+    } else {
+        let effective = required.min(available);
+        ConstantWindow {
+            requested: required,
+            effective,
+            short: effective < required,
+        }
+    }
+}
+
 fn lookup_descriptor(
     descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     base: md::DescriptorRef,
     offset: u32,
-) -> Option<(ObjectId, u64)> {
+) -> Option<(ObjectId, u64, u32)> {
     let index = base.index.checked_add(offset)?;
     let reference = md::DescriptorRef {
         heap: base.heap,
         index,
     };
     match descriptors.get(&reference)? {
-        md::Descriptor::ConstantBufferView { buffer, offset, .. } => Some(((*buffer)?, *offset)),
+        md::Descriptor::ConstantBufferView {
+            buffer,
+            offset,
+            size,
+        } => Some(((*buffer)?, *offset, *size)),
         _ => None,
     }
 }
@@ -253,13 +282,11 @@ fn emit_descriptor_table_cbuffer(
             break;
         };
         match lookup_descriptor(descriptors, base, table_offset) {
-            Some((resource, descriptor_offset)) => {
-                let limit = buffer_size(capture, resource).unwrap_or(0);
-                let effective = if descriptor_offset >= limit {
-                    0
-                } else {
-                    descriptor_offset.saturating_add(requested).min(limit) - descriptor_offset
-                };
+            Some((resource, descriptor_offset, descriptor_size)) => {
+                let limit = buffer_size(capture, resource)
+                    .unwrap_or(0)
+                    .min(descriptor_offset.saturating_add(u64::from(descriptor_size)));
+                let window = constant_window(layout, descriptor_offset, limit);
                 needed.insert(resource);
                 let binding_index = bindings.len();
                 bindings.push(ConstantBinding {
@@ -272,10 +299,10 @@ fn emit_descriptor_table_cbuffer(
                     name,
                     resource: Some(resource),
                     offset: descriptor_offset,
-                    size: requested,
+                    size: window.requested,
                     layout: Some(layout.clone()),
                     bytes: None,
-                    issue: (effective < requested).then(|| {
+                    issue: window.short.then(|| {
                         format!(
                             "buffer {} holds {limit} bytes, shorter than the constant buffer",
                             resource.raw()
@@ -287,7 +314,7 @@ fn emit_descriptor_table_cbuffer(
                     binding_index,
                     resource,
                     offset: descriptor_offset,
-                    effective,
+                    effective: window.effective,
                 });
             }
             None => {
@@ -321,6 +348,130 @@ fn emit_descriptor_table_cbuffer(
         }
     }
     true
+}
+
+fn emit_heap_cbuffer_bindings(
+    capture: &Capture,
+    state: &D3d12State,
+    stage: ShaderStage,
+    bytecode: &[u8],
+    access: Option<&lampas_shader::access::AccessSet>,
+    bindings: &mut Vec<ConstantBinding>,
+    needed: &mut BTreeSet<ObjectId>,
+    resolved: &mut Vec<BoundBuffer>,
+) {
+    let heap_bindings = lampas_direct3d::windows::dxil_heap_bindings(bytecode);
+    if heap_bindings.is_empty() {
+        return;
+    }
+    let bound = state.heaps.iter().copied().find(|heap| {
+        capture
+            .descriptor_heaps
+            .get(heap)
+            .is_some_and(|desc| desc.heap_type == 0)
+    });
+    for heap_binding in heap_bindings {
+        if heap_binding.heap != lampas_shader::HeapKind::Resource
+            || heap_binding.kind != lampas_shader::BindingKind::UniformBuffer
+        {
+            continue;
+        }
+        let targets: Vec<(u32, md::Descriptor)> = match (bound, heap_binding.index) {
+            (Some(heap), Some(index)) => state
+                .descriptor(md::DescriptorRef { heap, index })
+                .cloned()
+                .map(|descriptor| (index, descriptor))
+                .into_iter()
+                .collect(),
+            (Some(heap), None) => {
+                let raw = heap.raw();
+                let mut entries: Vec<(u32, md::Descriptor)> = state
+                    .descriptors
+                    .iter()
+                    .filter(|(reference, _)| reference.heap.raw() == raw)
+                    .map(|(reference, descriptor)| (reference.index, descriptor.clone()))
+                    .collect();
+                entries.sort_by_key(|(index, _)| *index);
+                entries
+            }
+            (None, _) => Vec::new(),
+        };
+        if targets.is_empty() {
+            bindings.push(ConstantBinding {
+                stage: stage.name().to_owned(),
+                kind: ConstantKind::ConstantBuffer,
+                set: Some(0),
+                binding: Some(heap_binding.index.unwrap_or(0)),
+                bank: None,
+                node: None,
+                name: heap_binding.index.map_or_else(
+                    || "ResourceDescriptorHeap[]".to_owned(),
+                    |index| format!("ResourceDescriptorHeap[{index}]"),
+                ),
+                resource: None,
+                offset: 0,
+                size: heap_binding.size.map(u64::from).unwrap_or(0),
+                layout: None,
+                bytes: None,
+                issue: Some(
+                    "resource descriptor heap is not bound or holds no constant buffer view"
+                        .to_owned(),
+                ),
+                access: None,
+            });
+            continue;
+        }
+        for (index, descriptor) in targets {
+            let md::Descriptor::ConstantBufferView {
+                buffer: Some(resource),
+                offset,
+                size,
+            } = descriptor
+            else {
+                continue;
+            };
+            let requested = u64::from(size);
+            let limit = buffer_size(capture, resource).unwrap_or(0);
+            let effective = if offset >= limit {
+                0
+            } else {
+                offset.saturating_add(requested).min(limit) - offset
+            };
+            needed.insert(resource);
+            let access_role = access
+                .and_then(|access| {
+                    access.heap_access(lampas_shader::HeapKind::Resource, Some(index))
+                })
+                .map(crate::BindingAccess::from_shader);
+            resolved.push(BoundBuffer {
+                binding_index: bindings.len(),
+                resource,
+                offset,
+                effective,
+            });
+            bindings.push(ConstantBinding {
+                stage: stage.name().to_owned(),
+                kind: ConstantKind::ConstantBuffer,
+                set: Some(0),
+                binding: Some(index),
+                bank: None,
+                node: None,
+                name: format!("ResourceDescriptorHeap[{index}]"),
+                resource: Some(resource),
+                offset,
+                size: requested,
+                layout: None,
+                bytes: None,
+                issue: (effective < requested).then(|| {
+                    format!(
+                        "buffer {} holds {limit} bytes, shorter than the constant buffer view",
+                        resource.raw()
+                    )
+                }),
+                access: access_role,
+            });
+        }
+    }
 }
 
 pub fn constants_text(
@@ -619,19 +770,14 @@ pub fn constants_report_with_dynamic(
                             });
                             break;
                         };
-                        let requested = u64::from(layout.size());
                         let limit = buffer_size(capture, resource).unwrap_or(0);
-                        let effective = if offset >= limit {
-                            0
-                        } else {
-                            offset.saturating_add(requested).min(limit) - offset
-                        };
+                        let window = constant_window(&layout, offset, limit);
                         needed.insert(resource);
                         resolved.push(BoundBuffer {
                             binding_index: bindings.len(),
                             resource,
                             offset,
-                            effective,
+                            effective: window.effective,
                         });
                         bindings.push(ConstantBinding {
                             stage: stage.name().to_owned(),
@@ -643,10 +789,10 @@ pub fn constants_report_with_dynamic(
                             name: cbuffer.name.clone(),
                             resource: Some(resource),
                             offset,
-                            size: requested,
+                            size: window.requested,
                             layout: Some(layout.clone()),
                             bytes: None,
-                            issue: (effective < requested).then(|| {
+                            issue: window.short.then(|| {
                                 format!(
                                     "buffer {} holds {limit} bytes, shorter than the constant buffer",
                                     resource.raw()
@@ -681,6 +827,16 @@ pub fn constants_report_with_dynamic(
                 });
             }
         }
+        emit_heap_cbuffer_bindings(
+            capture,
+            &state,
+            stage,
+            bytecode,
+            stage_access.get(stage.name()).and_then(Option::as_ref),
+            &mut bindings,
+            &mut needed,
+            &mut resolved,
+        );
     }
     crate::adapter::shader_access::annotate_constants(
         &mut bindings,
@@ -996,19 +1152,14 @@ fn emit_state_bindings(
                             });
                             break;
                         };
-                        let requested = u64::from(layout.size());
                         let limit = buffer_size(capture, resource).unwrap_or(0);
-                        let effective = if offset >= limit {
-                            0
-                        } else {
-                            offset.saturating_add(requested).min(limit) - offset
-                        };
+                        let window = constant_window(&layout, offset, limit);
                         needed.insert(resource);
                         resolved.push(BoundBuffer {
                             binding_index: bindings.len(),
                             resource,
                             offset,
-                            effective,
+                            effective: window.effective,
                         });
                         bindings.push(ConstantBinding {
                             stage: stage.name().to_owned(),
@@ -1020,10 +1171,10 @@ fn emit_state_bindings(
                             name: cbuffer.name.clone(),
                             resource: Some(resource),
                             offset,
-                            size: requested,
+                            size: window.requested,
                             layout: Some(layout.clone()),
                             bytes: None,
-                            issue: (effective < requested).then(|| {
+                            issue: window.short.then(|| {
                                 format!(
                                     "buffer {} holds {limit} bytes, shorter than the constant buffer",
                                     resource.raw()

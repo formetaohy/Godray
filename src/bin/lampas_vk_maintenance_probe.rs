@@ -117,6 +117,7 @@ fn pump_messages() {
 struct Found {
     physical: vk::PhysicalDevice,
     queue_family: u32,
+    maintenance12: bool,
 }
 
 fn supports_extension(
@@ -171,6 +172,7 @@ fn find_physical(
                 return Ok(Found {
                     physical,
                     queue_family: index as u32,
+                    maintenance12: supports_extension(instance, physical, c"VK_KHR_maintenance12"),
                 });
             }
         }
@@ -209,9 +211,15 @@ fn run() -> Result<(), String> {
         enabled: u32,
     }
     let priorities = [1.0f32];
-    let queue_create = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(found.queue_family)
-        .queue_priorities(&priorities)];
+    let mut queue_info =
+        vk::DeviceQueueCreateInfo::default().queue_family_index(found.queue_family);
+    if found.maintenance12 {
+        queue_info.queue_count = 1;
+        queue_info.p_queue_priorities = std::ptr::null();
+    } else {
+        queue_info = queue_info.queue_priorities(&priorities);
+    }
+    let queue_create = [queue_info];
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
     let mut feature7 = Feature {
         s_type: 1_000_562_000,
@@ -233,16 +241,24 @@ fn run() -> Result<(), String> {
         p_next: std::ptr::null(),
         enabled: 1,
     };
-    let feature11 = Feature {
+    let mut feature11 = Feature {
         s_type: 1_000_657_000,
         p_next: std::ptr::null(),
         enabled: 1,
     };
+    let feature12 = Feature {
+        s_type: 1_000_680_000,
+        p_next: std::ptr::null(),
+        enabled: 1,
+    };
+    if found.maintenance12 {
+        feature11.p_next = (&feature12 as *const Feature).cast();
+    }
     feature10.p_next = (&feature11 as *const Feature).cast();
     feature9.p_next = (&feature10 as *const Feature).cast();
     feature8.p_next = (&feature9 as *const Feature).cast();
     feature7.p_next = (&feature8 as *const Feature).cast();
-    let device_extensions = [
+    let mut device_extensions = vec![
         ash::khr::swapchain::NAME.as_ptr(),
         c"VK_KHR_maintenance7".as_ptr(),
         c"VK_KHR_maintenance8".as_ptr(),
@@ -250,6 +266,9 @@ fn run() -> Result<(), String> {
         c"VK_KHR_maintenance10".as_ptr(),
         c"VK_KHR_maintenance11".as_ptr(),
     ];
+    if found.maintenance12 {
+        device_extensions.push(c"VK_KHR_maintenance12".as_ptr());
+    }
     let mut device_create = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_create)
         .enabled_extension_names(&device_extensions);

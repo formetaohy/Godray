@@ -569,13 +569,16 @@ fn shader_trace_reports_typed_invocation_records() {
         shader_object: false,
         stage: lampas_shader::trace::TraceStage::Fragment,
         group: None,
-        invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        scope: lampas_shader::trace::TraceScope::Invocation(
+            lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        ),
         points: vec![
             lampas_shader::trace::TracePoint {
                 result_id: 7,
                 instruction: "%7 = OpFAdd %float %5 %5".to_owned(),
                 kind: lampas_shader::trace::ScalarKind::Float32,
                 components: 1,
+                memory: lampas_shader::trace::TraceMemory::Register,
                 source: None,
             },
             lampas_shader::trace::TracePoint {
@@ -583,21 +586,24 @@ fn shader_trace_reports_typed_invocation_records() {
                 instruction: "%8 = OpCompositeConstruct %uint".to_owned(),
                 kind: lampas_shader::trace::ScalarKind::Uint32,
                 components: 2,
+                memory: lampas_shader::trace::TraceMemory::Register,
                 source: None,
             },
         ],
         records: vec![
-            lampas_shader::trace::TraceRecord {
-                point: 0,
-                values: vec![lampas_shader::trace::ScalarValue::Float32(1.5)],
-            },
-            lampas_shader::trace::TraceRecord {
-                point: 1,
-                values: vec![
+            lampas_shader::trace::TraceRecord::point(
+                None,
+                0,
+                vec![lampas_shader::trace::ScalarValue::Float32(1.5)],
+            ),
+            lampas_shader::trace::TraceRecord::point(
+                None,
+                1,
+                vec![
                     lampas_shader::trace::ScalarValue::Uint32(7),
                     lampas_shader::trace::ScalarValue::Int32(-2),
                 ],
-            },
+            ),
         ],
         capacity: 4096,
         truncated: true,
@@ -631,10 +637,12 @@ trace pipeline 16 shader 15 stage fragment invocation pixel 3,4 records 2 capaci
         shader_object: false,
         stage: lampas_shader::trace::TraceStage::Geometry,
         group: None,
-        invocation: lampas_shader::trace::Invocation::Geometry {
-            primitive: 2,
-            invocation: 1,
-        },
+        scope: lampas_shader::trace::TraceScope::Invocation(
+            lampas_shader::trace::Invocation::Geometry {
+                primitive: 2,
+                invocation: 1,
+            },
+        ),
         points: Vec::new(),
         records: Vec::new(),
         capacity: 8,
@@ -713,6 +721,7 @@ fn shader_trace_source_filter_keeps_matching_records() {
         instruction: instruction.to_owned(),
         kind: lampas_shader::trace::ScalarKind::Float32,
         components: 1,
+        memory: lampas_shader::trace::TraceMemory::Register,
         source: Some(lampas_shader::debug::SourceLocation::new(
             Some(file.to_owned()),
             line,
@@ -725,25 +734,30 @@ fn shader_trace_source_filter_keeps_matching_records() {
         shader_object: false,
         stage: lampas_shader::trace::TraceStage::Fragment,
         group: None,
-        invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        scope: lampas_shader::trace::TraceScope::Invocation(
+            lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        ),
         points: vec![
             point("a", "shaders/probe.hlsl", 10),
             point("b", "shaders/probe.hlsl", 12),
             point("c", "shaders/other.hlsl", 12),
         ],
         records: vec![
-            lampas_shader::trace::TraceRecord {
-                point: 0,
-                values: vec![lampas_shader::trace::ScalarValue::Float32(1.0)],
-            },
-            lampas_shader::trace::TraceRecord {
-                point: 1,
-                values: vec![lampas_shader::trace::ScalarValue::Float32(2.0)],
-            },
-            lampas_shader::trace::TraceRecord {
-                point: 2,
-                values: vec![lampas_shader::trace::ScalarValue::Float32(3.0)],
-            },
+            lampas_shader::trace::TraceRecord::point(
+                None,
+                0,
+                vec![lampas_shader::trace::ScalarValue::Float32(1.0)],
+            ),
+            lampas_shader::trace::TraceRecord::point(
+                None,
+                1,
+                vec![lampas_shader::trace::ScalarValue::Float32(2.0)],
+            ),
+            lampas_shader::trace::TraceRecord::point(
+                None,
+                2,
+                vec![lampas_shader::trace::ScalarValue::Float32(3.0)],
+            ),
         ],
         capacity: 64,
         truncated: false,
@@ -757,8 +771,8 @@ fn shader_trace_source_filter_keeps_matching_records() {
     let view = lampas_query::view::ShaderTraceView::from_trace(&trace).with_source_filter(&filters);
     assert_eq!(view.records.len(), 1);
     assert_eq!(view.records[0].index, 1);
-    assert_eq!(view.records[0].instruction, "b");
-    assert_eq!(view.records[0].description, "2");
+    assert_eq!(view.records[0].instruction.as_deref(), Some("b"));
+    assert_eq!(view.records[0].description.as_deref(), Some("2"));
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["records"][0]["index"], 1);
     assert_eq!(json["records"][0]["source"]["line"], 12);
@@ -778,18 +792,22 @@ fn shader_trace_and_messages_report_source_locations() {
         shader_object: false,
         stage: lampas_shader::trace::TraceStage::Fragment,
         group: None,
-        invocation: lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        scope: lampas_shader::trace::TraceScope::Invocation(
+            lampas_shader::trace::Invocation::Fragment { x: 3, y: 4 },
+        ),
         points: vec![lampas_shader::trace::TracePoint {
             result_id: 7,
             instruction: "%7 = OpFAdd %float %5 %5".to_owned(),
             kind: lampas_shader::trace::ScalarKind::Float32,
             components: 1,
+            memory: lampas_shader::trace::TraceMemory::Register,
             source: Some(source.clone()),
         }],
-        records: vec![lampas_shader::trace::TraceRecord {
-            point: 0,
-            values: vec![lampas_shader::trace::ScalarValue::Float32(1.5)],
-        }],
+        records: vec![lampas_shader::trace::TraceRecord::point(
+            None,
+            0,
+            vec![lampas_shader::trace::ScalarValue::Float32(1.5)],
+        )],
         capacity: 64,
         truncated: false,
     };
@@ -872,4 +890,121 @@ fn validation_report_section_prints_messages_and_counts_errors() {
         text,
         "probe\nvalidate active messages=2\nv \"warning[validation] unused\"\nv \"error[validation] invalid\"\n"
     );
+}
+
+#[test]
+fn shader_trace_reports_workgroup_simulation_barriers_and_shared_memory() {
+    let point = |result_id: u32,
+                 instruction: &str,
+                 kind: lampas_shader::trace::ScalarKind,
+                 memory: lampas_shader::trace::TraceMemory| {
+        lampas_shader::trace::TracePoint {
+            result_id,
+            instruction: instruction.to_owned(),
+            kind,
+            components: 1,
+            memory,
+            source: None,
+        }
+    };
+    let trace = lampas_replay::trace::Trace {
+        pipeline: ObjectId::from_raw(16),
+        shader: ObjectId::from_raw(15),
+        shader_object: false,
+        stage: lampas_shader::trace::TraceStage::Compute,
+        group: None,
+        scope: lampas_shader::trace::TraceScope::Workgroup {
+            workgroup: [1, 0, 0],
+        },
+        points: vec![
+            point(
+                1,
+                "OpStore %shared %1",
+                lampas_shader::trace::ScalarKind::Uint32,
+                lampas_shader::trace::TraceMemory::Workgroup,
+            ),
+            point(
+                2,
+                "%2 = OpGroupNonUniformIAdd %uint",
+                lampas_shader::trace::ScalarKind::Uint32,
+                lampas_shader::trace::TraceMemory::Register,
+            ),
+        ],
+        records: vec![
+            lampas_shader::trace::TraceRecord::point(
+                Some(0),
+                0,
+                vec![lampas_shader::trace::ScalarValue::Uint32(1)],
+            ),
+            lampas_shader::trace::TraceRecord::point(
+                Some(1),
+                0,
+                vec![lampas_shader::trace::ScalarValue::Uint32(2)],
+            ),
+            lampas_shader::trace::TraceRecord::barrier(
+                Some(0),
+                lampas_shader::trace::BarrierKind::Control,
+            ),
+            lampas_shader::trace::TraceRecord::barrier(
+                Some(1),
+                lampas_shader::trace::BarrierKind::Control,
+            ),
+            lampas_shader::trace::TraceRecord::point(
+                Some(0),
+                1,
+                vec![lampas_shader::trace::ScalarValue::Uint32(3)],
+            ),
+            lampas_shader::trace::TraceRecord::point(
+                Some(1),
+                1,
+                vec![lampas_shader::trace::ScalarValue::Uint32(4)],
+            ),
+        ],
+        capacity: 64,
+        truncated: false,
+    };
+    let text = lampas_cli::report::shader_trace(&trace);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        "trace pipeline 16 shader 15 stage compute scope workgroup=1,0,0 invocations 2 phases 2 consistent 1 records 6 capacity 64 truncated 0"
+    );
+    assert_eq!(lines[1], "1 inv0 OpStore %shared %1 => 1");
+    assert_eq!(lines[2], "2 inv1 OpStore %shared %1 => 2");
+    assert_eq!(lines[3], "3 inv0 barrier control");
+    assert_eq!(lines[4], "4 inv1 barrier control");
+    assert_eq!(lines[5], "5 inv0 %2 = OpGroupNonUniformIAdd %uint => 3");
+    assert_eq!(lines[6], "6 inv1 %2 = OpGroupNonUniformIAdd %uint => 4");
+
+    let view = lampas_query::view::ShaderTraceView::from_trace(&trace);
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["workgroup"], serde_json::json!([1, 0, 0]));
+    assert!(json.get("invocation").is_none());
+    assert_eq!(json["simulation"]["invocations"], serde_json::json!([0, 1]));
+    assert_eq!(json["simulation"]["consistent"], true);
+    assert_eq!(
+        json["simulation"]["phases"][0]["records"],
+        serde_json::json!([0, 1])
+    );
+    assert_eq!(
+        json["simulation"]["phases"][0]["barriers"],
+        serde_json::json!([0, 1])
+    );
+    assert_eq!(
+        json["simulation"]["phases"][1]["records"],
+        serde_json::json!([4, 5])
+    );
+    assert_eq!(json["records"][0]["invocation"], 0);
+    assert_eq!(json["records"][0]["memory"], "workgroup");
+    assert_eq!(json["records"][2]["barrier"], "control");
+    assert!(json["records"][2].get("point").is_none());
+
+    let filtered = lampas_cli::report::shader_trace_filtered(
+        &trace,
+        &[lampas_shader::debug::SourceFilter::parse("none.hlsl:1").unwrap()],
+    );
+    assert!(filtered.contains("records 0 capacity 64"), "{filtered}");
+    let view = view
+        .with_source_filter(&[lampas_shader::debug::SourceFilter::parse("none.hlsl:1").unwrap()]);
+    assert!(view.simulation.is_none());
 }

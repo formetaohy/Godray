@@ -105,6 +105,42 @@ fn bda_classify_accepts_new_spirv_metadata_and_fails_safe_on_unknown_code() {
 }
 
 #[test]
+fn bda_classify_recognizes_raw_cooperative_vector_matrix_accumulate_writes() {
+    fn raw_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut words = vec![((operands.len() as u32 + 1) << 16) | opcode];
+        words.extend_from_slice(operands);
+        words
+    }
+    fn accumulate_module(storage: StorageClass) -> Vec<u32> {
+        let mut words = module(&[
+            Capability::Shader,
+            Capability::PhysicalStorageBufferAddresses,
+            Capability::CooperativeVectorNV,
+        ]);
+        words.extend(inst(Op::TypeVoid, &[2]));
+        words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+        words.extend(inst(Op::TypeFunction, &[4, 2]));
+        words.extend(inst(Op::Constant, &[3, 6, 7]));
+        words.extend(inst(Op::TypePointer, &[5, storage as u32, 3]));
+        words.extend(inst(Op::Variable, &[5, 7, storage as u32]));
+        words.extend(inst(Op::Function, &[2, 1, 0, 4]));
+        words.extend(inst(Op::Label, &[8]));
+        words.extend(raw_inst(5454, &[7, 6, 6, 6]));
+        words.extend(inst(Op::Return, &[]));
+        words.extend(inst(Op::FunctionEnd, &[]));
+        words
+    }
+    assert_eq!(
+        classify(&accumulate_module(StorageClass::PhysicalStorageBuffer)),
+        BdaUse::Writes
+    );
+    assert_eq!(
+        classify(&accumulate_module(StorageClass::Uniform)),
+        BdaUse::Never
+    );
+}
+
+#[test]
 fn bda_classify_tracks_physical_pointer_writes_and_fails_safe_on_invalid_modules() {
     assert_eq!(classify(&[]), BdaUse::Writes);
     assert_eq!(classify(&[0xDEAD_BEEF]), BdaUse::Writes);

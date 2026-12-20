@@ -12,6 +12,98 @@ const OP_COOPERATIVE_VECTOR_MATRIX_MUL_ADD_EXT: u16 = 5452;
 const OP_COOPERATIVE_VECTOR_OUTER_PRODUCT_EXT: u16 = 5453;
 const OP_COOPERATIVE_VECTOR_MATRIX_ACCUMULATE_EXT: u16 = 5454;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawShape {
+    Managed,
+    Terminator,
+    Result,
+    Unit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RawOpcode {
+    pub opcode: u16,
+    pub name: Option<&'static str>,
+    pub shape: RawShape,
+    pub write_pointer_word: Option<usize>,
+}
+
+const RAW_OPCODES: &[RawOpcode] = &[
+    RawOpcode {
+        opcode: OP_TYPE_COOPERATIVE_VECTOR_MATRIX_EXT,
+        name: Some("OpTypeCooperativeVectorMatrixEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_VECTOR_MATRIX_LOAD_EXT,
+        name: Some("OpCooperativeVectorMatrixLoadEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_VECTOR_MATRIX_MUL_EXT,
+        name: Some("OpCooperativeVectorMatrixMulEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_VECTOR_MATRIX_MUL_ADD_EXT,
+        name: Some("OpCooperativeVectorMatrixMulAddEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_VECTOR_OUTER_PRODUCT_EXT,
+        name: Some("OpCooperativeVectorOuterProductEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: None,
+    },
+    RawOpcode {
+        opcode: OP_COOPERATIVE_VECTOR_MATRIX_ACCUMULATE_EXT,
+        name: Some("OpCooperativeVectorMatrixAccumulateEXT"),
+        shape: RawShape::Managed,
+        write_pointer_word: Some(1),
+    },
+    RawOpcode {
+        opcode: 5121,
+        name: None,
+        shape: RawShape::Terminator,
+        write_pointer_word: None,
+    },
+];
+
+const RAW_OPCODE_LIST: &[u16] = &[
+    4195, 4505, 4537, 4538, 4545, 5147, 5148, 5158, 5159, 5193, 5194, 5195, 5196, 5197, 5198, 5199,
+    5200, 5201, 5363, 6208, 6217, 6219, 6258, 6259, 6267, 6424, 6916, 6917, 6918,
+];
+
+pub(crate) fn spec(opcode: u16) -> Option<RawOpcode> {
+    if let Some(entry) = RAW_OPCODES.iter().find(|entry| entry.opcode == opcode) {
+        return Some(*entry);
+    }
+    RAW_OPCODE_LIST.contains(&opcode).then_some(RawOpcode {
+        opcode,
+        name: None,
+        shape: match opcode {
+            4538 | 6259 | 6267 => RawShape::Unit,
+            _ => RawShape::Result,
+        },
+        write_pointer_word: None,
+    })
+}
+
+pub(crate) fn shape(opcode: u16) -> Option<RawShape> {
+    spec(opcode).map(|entry| entry.shape)
+}
+
+pub(crate) fn write_pointer_word(opcode: u16) -> Option<usize> {
+    RAW_OPCODES
+        .iter()
+        .find(|entry| entry.opcode == opcode)
+        .and_then(|entry| entry.write_pointer_word)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RawType {
     CooperativeVectorMatrix {
@@ -55,19 +147,11 @@ impl RawIndex {
 }
 
 pub(crate) fn opcode_name(opcode: u16) -> Option<&'static str> {
-    Some(match opcode {
-        OP_TYPE_COOPERATIVE_VECTOR_MATRIX_EXT => "OpTypeCooperativeVectorMatrixEXT",
-        OP_COOPERATIVE_VECTOR_MATRIX_LOAD_EXT => "OpCooperativeVectorMatrixLoadEXT",
-        OP_COOPERATIVE_VECTOR_MATRIX_MUL_EXT => "OpCooperativeVectorMatrixMulEXT",
-        OP_COOPERATIVE_VECTOR_MATRIX_MUL_ADD_EXT => "OpCooperativeVectorMatrixMulAddEXT",
-        OP_COOPERATIVE_VECTOR_OUTER_PRODUCT_EXT => "OpCooperativeVectorOuterProductEXT",
-        OP_COOPERATIVE_VECTOR_MATRIX_ACCUMULATE_EXT => "OpCooperativeVectorMatrixAccumulateEXT",
-        _ => return None,
-    })
+    spec(opcode).and_then(|entry| entry.name)
 }
 
 pub(crate) fn is_managed(opcode: u16) -> bool {
-    opcode_name(opcode).is_some()
+    shape(opcode) == Some(RawShape::Managed)
 }
 
 fn code_in(total: usize, opcode: u32) -> u32 {

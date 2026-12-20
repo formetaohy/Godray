@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::trace::{
-    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TracePoint, TraceStage,
+    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TraceMemory, TracePoint,
+    TraceStage,
 };
 
 const MAX_BUFFER_INDEX: u32 = 30;
@@ -1237,6 +1238,7 @@ impl<'a> Instrumenter<'a> {
             instruction,
             kind: variable_type.kind(),
             components: variable_type.components,
+            memory: TraceMemory::Register,
             source: Some(self.line_index.locate(location)),
         });
         self.pending.push(PendingPoint {

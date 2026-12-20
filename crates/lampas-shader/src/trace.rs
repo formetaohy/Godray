@@ -4,7 +4,8 @@ use lampas_core::ObjectId;
 use rspirv::binary::Disassemble;
 use rspirv::dr::{Block, Instruction, Operand};
 use rspirv::spirv::{
-    BuiltIn, Decoration, ExecutionModel, MemoryAccess, Op, SelectionControl, StorageClass, Word,
+    BuiltIn, Decoration, ExecutionModel, MemoryAccess, MemorySemantics, Op, Scope,
+    SelectionControl, StorageClass, Word,
 };
 
 use crate::error::{Error, Result};
@@ -17,8 +18,18 @@ pub const RECORD_BYTES: u32 = 64;
 pub const RECORD_WORDS: u32 = RECORD_BYTES / 4;
 pub const PAYLOAD_WORD: u32 = 2;
 pub const MAX_PAYLOAD_WORDS: u32 = RECORD_WORDS - PAYLOAD_WORD;
+pub const INVOCATION_WORD: u32 = 1;
+pub const BARRIER_TAG: u32 = u32::MAX - 1;
 pub const MAX_CAPACITY: u32 = 1 << 20;
 const SENTINEL: u32 = u32::MAX;
+
+pub const fn invocation_wire(index: u32) -> u32 {
+    index.wrapping_add(1)
+}
+
+pub fn decode_invocation(word: u32) -> Option<u32> {
+    (word != 0 && word != SENTINEL).then(|| word - 1)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceStage {
@@ -263,12 +274,66 @@ impl ScalarKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TraceMemory {
+    #[default]
+    Register,
+    Output,
+    Workgroup,
+}
+
+impl TraceMemory {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Output => "output",
+            Self::Workgroup => "workgroup",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TraceScope {
+    Invocation(Invocation),
+    Workgroup { workgroup: [u32; 3] },
+}
+
+impl TraceScope {
+    pub const fn stage(self) -> TraceStage {
+        match self {
+            Self::Invocation(invocation) => invocation.stage(),
+            Self::Workgroup { .. } => TraceStage::Compute,
+        }
+    }
+
+    pub const fn invocation(self) -> Option<Invocation> {
+        match self {
+            Self::Invocation(invocation) => Some(invocation),
+            Self::Workgroup { .. } => None,
+        }
+    }
+
+    pub const fn workgroup(self) -> Option<[u32; 3]> {
+        match self {
+            Self::Invocation(_) => None,
+            Self::Workgroup { workgroup } => Some(workgroup),
+        }
+    }
+}
+
+impl From<Invocation> for TraceScope {
+    fn from(invocation: Invocation) -> Self {
+        Self::Invocation(invocation)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TracePoint {
     pub result_id: u32,
     pub instruction: String,
     pub kind: ScalarKind,
     pub components: u32,
+    pub memory: TraceMemory,
     pub source: Option<crate::debug::SourceLocation>,
 }
 
@@ -280,7 +345,7 @@ impl TracePoint {
 
 #[derive(Clone, Debug)]
 pub struct TraceConfig {
-    pub invocation: Invocation,
+    pub scope: TraceScope,
     pub capacity: u32,
     pub spec_id: Option<u32>,
 }
@@ -299,7 +364,7 @@ pub struct Trace {
     pub shader_object: bool,
     pub stage: TraceStage,
     pub group: Option<u32>,
-    pub invocation: Invocation,
+    pub scope: TraceScope,
     pub points: Vec<TracePoint>,
     pub records: Vec<TraceRecord>,
     pub capacity: u32,
@@ -320,10 +385,180 @@ pub enum ScalarValue {
     Float64(f64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierKind {
+    Control,
+    Memory,
+}
+
+impl BarrierKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Memory => "memory",
+        }
+    }
+
+    pub const fn wire(self) -> u32 {
+        match self {
+            Self::Control => 0,
+            Self::Memory => 1,
+        }
+    }
+
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Control),
+            1 => Some(Self::Memory),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TraceEvent {
+    Point {
+        point: u32,
+        values: Vec<ScalarValue>,
+    },
+    Barrier {
+        kind: BarrierKind,
+    },
+}
+
+impl TraceEvent {
+    pub const fn point(&self) -> Option<u32> {
+        match self {
+            Self::Point { point, .. } => Some(*point),
+            Self::Barrier { .. } => None,
+        }
+    }
+
+    pub fn values(&self) -> &[ScalarValue] {
+        match self {
+            Self::Point { values, .. } => values,
+            Self::Barrier { .. } => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceRecord {
-    pub point: u32,
-    pub values: Vec<ScalarValue>,
+    pub invocation: Option<u32>,
+    pub event: TraceEvent,
+}
+
+impl TraceRecord {
+    pub const fn point(invocation: Option<u32>, point: u32, values: Vec<ScalarValue>) -> Self {
+        Self {
+            invocation,
+            event: TraceEvent::Point { point, values },
+        }
+    }
+
+    pub const fn barrier(invocation: Option<u32>, kind: BarrierKind) -> Self {
+        Self {
+            invocation,
+            event: TraceEvent::Barrier { kind },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulationPhase {
+    pub index: u32,
+    pub invocations: Vec<u32>,
+    pub records: Vec<usize>,
+    pub barriers: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Simulation {
+    pub invocations: Vec<u32>,
+    pub phases: Vec<SimulationPhase>,
+    pub consistent: bool,
+}
+
+impl Trace {
+    pub fn simulate(&self) -> Option<Simulation> {
+        self.scope.workgroup()?;
+        let mut invocations: Vec<u32> = self
+            .records
+            .iter()
+            .filter_map(|record| record.invocation)
+            .collect();
+        invocations.sort_unstable();
+        invocations.dedup();
+        let mut segments: BTreeMap<u32, Vec<Vec<usize>>> = BTreeMap::new();
+        let mut barriers: BTreeMap<u32, Vec<Option<usize>>> = BTreeMap::new();
+        for &invocation in &invocations {
+            segments.insert(invocation, vec![Vec::new()]);
+            barriers.insert(invocation, vec![None]);
+        }
+        for (index, record) in self.records.iter().enumerate() {
+            let Some(invocation) = record.invocation else {
+                continue;
+            };
+            let Some(invocation_segments) = segments.get_mut(&invocation) else {
+                continue;
+            };
+            let Some(invocation_barriers) = barriers.get_mut(&invocation) else {
+                continue;
+            };
+            if let TraceEvent::Barrier { .. } = record.event {
+                let phase = invocation_segments.len() - 1;
+                invocation_barriers[phase] = Some(index);
+                invocation_segments.push(Vec::new());
+                invocation_barriers.push(None);
+            } else {
+                invocation_segments
+                    .last_mut()
+                    .expect("simulation always holds a phase")
+                    .push(index);
+            }
+        }
+        let barrier_counts: Vec<usize> = barriers
+            .values()
+            .map(|list| list.iter().filter(|entry| entry.is_some()).count())
+            .collect();
+        let consistent = barrier_counts.windows(2).all(|pair| pair[0] == pair[1]);
+        let max_barriers = barrier_counts.into_iter().max().unwrap_or(0);
+        let trailing = segments.values().any(|list| {
+            list.last().is_some_and(|last| !last.is_empty()) && list.len() > max_barriers
+        });
+        let phase_count = max_barriers + usize::from(trailing);
+        let mut phases = Vec::with_capacity(phase_count);
+        for phase in 0..phase_count {
+            let mut records = Vec::new();
+            let mut active = Vec::new();
+            for (&invocation, list) in &segments {
+                if let Some(entries) = list.get(phase)
+                    && !entries.is_empty()
+                {
+                    active.push(invocation);
+                    records.extend(entries.iter().copied());
+                }
+            }
+            let barriers = barriers
+                .iter()
+                .filter_map(|(&invocation, list)| {
+                    list.get(phase)
+                        .and_then(|entry| entry.is_some().then_some(invocation))
+                })
+                .collect();
+            phases.push(SimulationPhase {
+                index: phase as u32,
+                invocations: active,
+                records,
+                barriers,
+            });
+        }
+        Some(Simulation {
+            invocations,
+            phases,
+            consistent,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -400,7 +635,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     let mut edit = EditModule::parse(words)?;
     let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
-    let entry = find_entry(&edit, config.invocation.stage())?;
+    let entry = find_entry(&edit, config.scope.stage())?;
     let spec_id = resolve_instrument_spec_id(&edit, config.spec_id)?;
     prepare_physical_module(&mut edit);
     let base = emit_address_spec_constant(&mut edit, spec_id);
@@ -408,8 +643,10 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     let pointer_bases = collect_pointer_bases(&edit.module);
     let files = crate::debug::spirv_files(&edit.module);
 
+    let workgroup = matches!(config.scope, TraceScope::Workgroup { .. });
     let mut points = Vec::new();
     let mut pending = Vec::new();
+    let mut barriers = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
         let mut current = None;
         for (block_index, block) in function.blocks.iter().enumerate() {
@@ -421,7 +658,8 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 crate::debug::update_spirv_location(instruction, &files, &mut current);
                 if instruction.class.opcode == Op::Store {
                     if let Some((pointer, value)) = store_operands(instruction)
-                        && is_output_pointer(&types, &pointer_bases, pointer)
+                        && let Some(memory) = pointer_memory(&types, &pointer_bases, pointer)
+                            .filter(|memory| workgroup || *memory != TraceMemory::Workgroup)
                         && let Some(value_type) = value_types.get(&value)
                         && let Some(info) = scalar_info(&types, *value_type)
                         && info.words() <= MAX_PAYLOAD_WORDS
@@ -434,6 +672,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                                 .unwrap_or_else(|| instruction.disassemble()),
                             kind: info.kind,
                             components: info.components,
+                            memory,
                             source: current.clone(),
                         });
                         pending.push((
@@ -442,6 +681,17 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                             value,
                             point,
                         ));
+                    }
+                    continue;
+                }
+                let marker = match instruction.class.opcode {
+                    Op::ControlBarrier => Some(BarrierKind::Control),
+                    Op::MemoryBarrier => Some(BarrierKind::Memory),
+                    _ => None,
+                };
+                if let Some(kind) = marker {
+                    if workgroup {
+                        barriers.push(((function_index, block_index, instruction_index), kind));
                     }
                     continue;
                 }
@@ -464,6 +714,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                         .unwrap_or_else(|| instruction.disassemble()),
                     kind: info.kind,
                     components: info.components,
+                    memory: TraceMemory::Register,
                     source: current.clone(),
                 });
                 let target = if instruction.class.opcode == Op::Phi {
@@ -481,19 +732,34 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     }
 
     let active = create_active_variable(&mut edit, entry);
+    let invocation = matches!(config.scope, TraceScope::Workgroup { .. })
+        .then(|| create_invocation_variable(&mut edit, entry));
     let guard = build_guard(
         &mut edit,
         &types,
         &decorations,
         entry,
         active,
-        config.invocation,
+        invocation,
+        config.scope,
     )?;
-    let mut emitter = TraceEmitter::new(&mut edit, base, config.capacity, entry);
+    let mut emitter = TraceEmitter::new(
+        &mut edit,
+        base,
+        config.capacity,
+        entry,
+        invocation,
+        workgroup,
+    );
     let mut emissions: HashMap<(usize, usize, usize), Vec<Instruction>> = HashMap::new();
     for (target, info, result_id, point) in pending {
         let mut instructions = Vec::new();
         emitter.emit(&mut instructions, info, result_id, point)?;
+        emissions.entry(target).or_default().extend(instructions);
+    }
+    for (target, kind) in barriers {
+        let mut instructions = Vec::new();
+        emitter.emit_marker(&mut instructions, kind);
         emissions.entry(target).or_default().extend(instructions);
     }
     gate_recordings(&mut edit, active, emissions);
@@ -561,18 +827,22 @@ fn collect_pointer_bases(module: &rspirv::dr::Module) -> HashMap<Word, Word> {
     bases
 }
 
-fn is_output_pointer(types: &TypeIndex, bases: &HashMap<Word, Word>, pointer: Word) -> bool {
+fn pointer_memory(
+    types: &TypeIndex,
+    bases: &HashMap<Word, Word>,
+    pointer: Word,
+) -> Option<TraceMemory> {
     let mut current = pointer;
     for _ in 0..32 {
-        if types.variable_storage(current) == Some(StorageClass::Output) {
-            return true;
+        match types.variable_storage(current) {
+            Some(StorageClass::Output) => return Some(TraceMemory::Output),
+            Some(StorageClass::Workgroup) => return Some(TraceMemory::Workgroup),
+            _ => {}
         }
-        let Some(base) = bases.get(&current) else {
-            return false;
-        };
+        let base = bases.get(&current)?;
         current = *base;
     }
-    false
+    None
 }
 
 fn store_operands(instruction: &Instruction) -> Option<(Word, Word)> {
@@ -613,37 +883,57 @@ struct TraceEmitter<'a> {
     zero: Word,
     record_bytes: Word,
     pointer: Word,
+    invocation: Option<Word>,
+    atomic: Option<(Word, Word, Word)>,
 }
 
 impl<'a> TraceEmitter<'a> {
-    fn new(edit: &'a mut EditModule, base: Word, capacity: u32, entry: Word) -> Self {
+    fn new(
+        edit: &'a mut EditModule,
+        base: Word,
+        capacity: u32,
+        entry: Word,
+        invocation: Option<Word>,
+        workgroup: bool,
+    ) -> Self {
         let uint = edit.type_int(32, false);
         let ulong = edit.type_int(64, false);
         let boolean = edit.type_bool();
         let zero = edit.constant_u32(0);
         let one = edit.constant_u32(1);
-        let capacity = edit.constant_u32(capacity);
+        let counter_capacity = edit.constant_u32(capacity);
         let record_bytes = edit.constant_u32(RECORD_BYTES);
-        let private_pointer = edit.type_pointer(StorageClass::Private, uint);
-        let counter = edit.fresh_id();
-        edit.module.types_global_values.push(inst(
-            Op::Variable,
-            Some(private_pointer),
-            Some(counter),
-            vec![
-                Operand::StorageClass(StorageClass::Private),
-                Operand::IdRef(zero),
-            ],
-        ));
-        if edit.version_at_least(1, 4) {
-            edit.append_entry_point_interface(entry, counter);
-        }
+        let counter = if workgroup {
+            0
+        } else {
+            let private_pointer = edit.type_pointer(StorageClass::Private, uint);
+            let counter = edit.fresh_id();
+            edit.module.types_global_values.push(inst(
+                Op::Variable,
+                Some(private_pointer),
+                Some(counter),
+                vec![
+                    Operand::StorageClass(StorageClass::Private),
+                    Operand::IdRef(zero),
+                ],
+            ));
+            if edit.version_at_least(1, 4) {
+                edit.append_entry_point_interface(entry, counter);
+            }
+            counter
+        };
+        let atomic = workgroup.then(|| {
+            let scope = edit.constant_u32(Scope::Device as u32);
+            let semantics = edit.constant_u32(MemorySemantics::ACQUIRE_RELEASE.bits());
+            let offset = edit.constant_u64(u64::from(capacity) * u64::from(RECORD_BYTES) + 4);
+            (scope, semantics, offset)
+        });
         let pointer = edit.type_pointer(StorageClass::PhysicalStorageBuffer, uint);
         Self {
             edit,
             base,
             counter,
-            capacity,
+            capacity: counter_capacity,
             uint,
             ulong,
             boolean,
@@ -651,6 +941,8 @@ impl<'a> TraceEmitter<'a> {
             zero,
             record_bytes,
             pointer,
+            invocation,
+            atomic,
         }
     }
 
@@ -666,14 +958,34 @@ impl<'a> TraceEmitter<'a> {
         id
     }
 
-    fn emit(
-        &mut self,
-        out: &mut Vec<Instruction>,
-        info: ScalarInfo,
-        result_id: Word,
-        tag: u32,
-    ) -> Result<()> {
-        let count = self.append(out, Op::Load, self.uint, vec![Operand::IdRef(self.counter)]);
+    fn begin_record(&mut self, out: &mut Vec<Instruction>) -> (Word, Word) {
+        let count = if let Some((scope, semantics, offset)) = self.atomic {
+            let address = self.append(
+                out,
+                Op::IAdd,
+                self.ulong,
+                vec![Operand::IdRef(self.base), Operand::IdRef(offset)],
+            );
+            let pointer = self.append(
+                out,
+                Op::ConvertUToPtr,
+                self.pointer,
+                vec![Operand::IdRef(address)],
+            );
+            self.append(
+                out,
+                Op::AtomicIAdd,
+                self.uint,
+                vec![
+                    Operand::IdRef(pointer),
+                    Operand::IdScope(scope),
+                    Operand::IdMemorySemantics(semantics),
+                    Operand::IdRef(self.one),
+                ],
+            )
+        } else {
+            self.append(out, Op::Load, self.uint, vec![Operand::IdRef(self.counter)])
+        };
         let valid = self.append(
             out,
             Op::ULessThan,
@@ -703,14 +1015,12 @@ impl<'a> TraceEmitter<'a> {
             self.ulong,
             vec![Operand::IdRef(self.base), Operand::IdRef(offset)],
         );
-        let tag_id = self.edit.constant_u32(tag);
-        self.store_word(out, address, 0, tag_id);
-        let words = self.payload_words(out, info, result_id);
-        if words.len() as u32 > MAX_PAYLOAD_WORDS {
-            return Err(Error::LayoutOverflow);
-        }
-        for (index, word) in words.into_iter().enumerate() {
-            self.store_word(out, address, PAYLOAD_WORD + index as u32, word);
+        (count, address)
+    }
+
+    fn finish_record(&mut self, out: &mut Vec<Instruction>, count: Word) {
+        if self.atomic.is_some() {
+            return;
         }
         let next = self.append(
             out,
@@ -724,7 +1034,52 @@ impl<'a> TraceEmitter<'a> {
             None,
             vec![Operand::IdRef(self.counter), Operand::IdRef(next)],
         ));
+    }
+
+    fn write_invocation(&mut self, out: &mut Vec<Instruction>, address: Word) {
+        let Some(variable) = self.invocation else {
+            return;
+        };
+        let value = self.append(out, Op::Load, self.uint, vec![Operand::IdRef(variable)]);
+        let wire = self.append(
+            out,
+            Op::IAdd,
+            self.uint,
+            vec![Operand::IdRef(value), Operand::IdRef(self.one)],
+        );
+        self.store_word(out, address, INVOCATION_WORD, wire);
+    }
+
+    fn emit(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        info: ScalarInfo,
+        result_id: Word,
+        tag: u32,
+    ) -> Result<()> {
+        let (count, address) = self.begin_record(out);
+        let tag_id = self.edit.constant_u32(tag);
+        self.store_word(out, address, 0, tag_id);
+        self.write_invocation(out, address);
+        let words = self.payload_words(out, info, result_id);
+        if words.len() as u32 > MAX_PAYLOAD_WORDS {
+            return Err(Error::LayoutOverflow);
+        }
+        for (index, word) in words.into_iter().enumerate() {
+            self.store_word(out, address, PAYLOAD_WORD + index as u32, word);
+        }
+        self.finish_record(out, count);
         Ok(())
+    }
+
+    fn emit_marker(&mut self, out: &mut Vec<Instruction>, kind: BarrierKind) {
+        let (count, address) = self.begin_record(out);
+        let tag_id = self.edit.constant_u32(BARRIER_TAG);
+        self.store_word(out, address, 0, tag_id);
+        self.write_invocation(out, address);
+        let kind_id = self.edit.constant_u32(kind.wire());
+        self.store_word(out, address, PAYLOAD_WORD, kind_id);
+        self.finish_record(out, count);
     }
 
     fn payload_words(
@@ -858,6 +1213,26 @@ fn create_active_variable(edit: &mut EditModule, entry: Word) -> Word {
         edit.append_entry_point_interface(entry, active);
     }
     active
+}
+
+fn create_invocation_variable(edit: &mut EditModule, entry: Word) -> Word {
+    let uint = edit.type_int(32, false);
+    let zero = edit.constant_u32(0);
+    let pointer = edit.type_pointer(StorageClass::Private, uint);
+    let variable = edit.fresh_id();
+    edit.module.types_global_values.push(inst(
+        Op::Variable,
+        Some(pointer),
+        Some(variable),
+        vec![
+            Operand::StorageClass(StorageClass::Private),
+            Operand::IdRef(zero),
+        ],
+    ));
+    if edit.version_at_least(1, 4) {
+        edit.append_entry_point_interface(entry, variable);
+    }
+    variable
 }
 
 fn gate_recordings(
@@ -1070,7 +1445,7 @@ fn compare_input_u32(
     ))
 }
 
-fn compare_point(
+fn compare_builtin_point(
     edit: &mut EditModule,
     out: &mut Vec<Instruction>,
     types: &TypeIndex,
@@ -1126,279 +1501,292 @@ fn build_guard(
     decorations: &DecorationIndex,
     entry: Word,
     active: Word,
-    invocation: Invocation,
+    invocation_variable: Option<Word>,
+    scope: TraceScope,
 ) -> Result<Vec<Instruction>> {
     let mut out = Vec::new();
     let boolean = edit.type_bool();
-    let condition = match invocation {
-        Invocation::Vertex { vertex, instance } => {
-            let vertex_match = compare_input_u32(
-                edit,
-                &mut out,
-                types,
-                decorations,
-                entry,
-                boolean,
-                BuiltIn::VertexIndex,
-                vertex,
-            )?;
-            let instance_match = compare_input_u32(
-                edit,
-                &mut out,
-                types,
-                decorations,
-                entry,
-                boolean,
-                BuiltIn::InstanceIndex,
-                instance,
-            )?;
-            emit(
-                edit,
-                &mut out,
-                Op::LogicalAnd,
-                Some(boolean),
-                vec![Operand::IdRef(vertex_match), Operand::IdRef(instance_match)],
-            )
-        }
-        Invocation::TessellationControl { patch, vertex } => {
-            let patch_match = compare_input_u32(
-                edit,
-                &mut out,
-                types,
-                decorations,
-                entry,
-                boolean,
-                BuiltIn::PrimitiveId,
-                patch,
-            )?;
-            let vertex_match = compare_input_u32(
-                edit,
-                &mut out,
-                types,
-                decorations,
-                entry,
-                boolean,
-                BuiltIn::InvocationId,
-                vertex,
-            )?;
-            emit(
-                edit,
-                &mut out,
-                Op::LogicalAnd,
-                Some(boolean),
-                vec![Operand::IdRef(patch_match), Operand::IdRef(vertex_match)],
-            )
-        }
-        Invocation::TessellationEvaluation { patch, coord } => {
-            let patch_match = compare_input_u32(
-                edit,
-                &mut out,
-                types,
-                decorations,
-                entry,
-                boolean,
-                BuiltIn::PrimitiveId,
-                patch,
-            )?;
-            let (coord_value, _) = load_input(
-                edit,
-                &mut out,
-                types,
-                decorations,
-                entry,
-                BuiltIn::TessCoord,
-            )?;
-            let component_type = edit.type_float(32);
-            let epsilon = edit.constant_f32(1e-6);
-            let negative_epsilon = edit.constant_f32(-1e-6);
-            let mut combined = patch_match;
-            for (component, target) in coord.into_iter().enumerate() {
-                let value = emit(
+    let condition = match scope {
+        TraceScope::Invocation(invocation) => match invocation {
+            Invocation::Vertex { vertex, instance } => {
+                let vertex_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::VertexIndex,
+                    vertex,
+                )?;
+                let instance_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::InstanceIndex,
+                    instance,
+                )?;
+                emit(
+                    edit,
+                    &mut out,
+                    Op::LogicalAnd,
+                    Some(boolean),
+                    vec![Operand::IdRef(vertex_match), Operand::IdRef(instance_match)],
+                )
+            }
+            Invocation::TessellationControl { patch, vertex } => {
+                let patch_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::PrimitiveId,
+                    patch,
+                )?;
+                let vertex_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::InvocationId,
+                    vertex,
+                )?;
+                emit(
+                    edit,
+                    &mut out,
+                    Op::LogicalAnd,
+                    Some(boolean),
+                    vec![Operand::IdRef(patch_match), Operand::IdRef(vertex_match)],
+                )
+            }
+            Invocation::TessellationEvaluation { patch, coord } => {
+                let patch_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::PrimitiveId,
+                    patch,
+                )?;
+                let (coord_value, _) = load_input(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    BuiltIn::TessCoord,
+                )?;
+                let component_type = edit.type_float(32);
+                let epsilon = edit.constant_f32(1e-6);
+                let negative_epsilon = edit.constant_f32(-1e-6);
+                let mut combined = patch_match;
+                for (component, target) in coord.into_iter().enumerate() {
+                    let value = emit(
+                        edit,
+                        &mut out,
+                        Op::CompositeExtract,
+                        Some(component_type),
+                        vec![
+                            Operand::IdRef(coord_value),
+                            Operand::LiteralBit32(component as u32),
+                        ],
+                    );
+                    let expected = edit.constant_f32(target);
+                    let difference = emit(
+                        edit,
+                        &mut out,
+                        Op::FSub,
+                        Some(component_type),
+                        vec![Operand::IdRef(value), Operand::IdRef(expected)],
+                    );
+                    let upper = emit(
+                        edit,
+                        &mut out,
+                        Op::FOrdLessThanEqual,
+                        Some(boolean),
+                        vec![Operand::IdRef(difference), Operand::IdRef(epsilon)],
+                    );
+                    let lower = emit(
+                        edit,
+                        &mut out,
+                        Op::FOrdGreaterThanEqual,
+                        Some(boolean),
+                        vec![Operand::IdRef(difference), Operand::IdRef(negative_epsilon)],
+                    );
+                    let matches = emit(
+                        edit,
+                        &mut out,
+                        Op::LogicalAnd,
+                        Some(boolean),
+                        vec![Operand::IdRef(upper), Operand::IdRef(lower)],
+                    );
+                    combined = emit(
+                        edit,
+                        &mut out,
+                        Op::LogicalAnd,
+                        Some(boolean),
+                        vec![Operand::IdRef(combined), Operand::IdRef(matches)],
+                    );
+                }
+                combined
+            }
+            Invocation::Geometry {
+                primitive,
+                invocation,
+            } => {
+                let primitive_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::PrimitiveId,
+                    primitive,
+                )?;
+                let invocation_match = compare_input_u32(
+                    edit,
+                    &mut out,
+                    types,
+                    decorations,
+                    entry,
+                    boolean,
+                    BuiltIn::InvocationId,
+                    invocation,
+                )?;
+                emit(
+                    edit,
+                    &mut out,
+                    Op::LogicalAnd,
+                    Some(boolean),
+                    vec![
+                        Operand::IdRef(primitive_match),
+                        Operand::IdRef(invocation_match),
+                    ],
+                )
+            }
+            Invocation::Fragment { x, y } => {
+                let (coord_var, coord_type) =
+                    acquire_input(edit, types, decorations, entry, BuiltIn::FragCoord)?;
+                let coord = emit(
+                    edit,
+                    &mut out,
+                    Op::Load,
+                    Some(coord_type),
+                    vec![Operand::IdRef(coord_var)],
+                );
+                let component_type = edit.type_float(32);
+                let coord_x = emit(
                     edit,
                     &mut out,
                     Op::CompositeExtract,
                     Some(component_type),
-                    vec![
-                        Operand::IdRef(coord_value),
-                        Operand::LiteralBit32(component as u32),
-                    ],
+                    vec![Operand::IdRef(coord), Operand::LiteralBit32(0)],
                 );
-                let expected = edit.constant_f32(target);
-                let difference = emit(
+                let coord_y = emit(
                     edit,
                     &mut out,
-                    Op::FSub,
+                    Op::CompositeExtract,
                     Some(component_type),
-                    vec![Operand::IdRef(value), Operand::IdRef(expected)],
+                    vec![Operand::IdRef(coord), Operand::LiteralBit32(1)],
                 );
-                let upper = emit(
-                    edit,
-                    &mut out,
-                    Op::FOrdLessThanEqual,
-                    Some(boolean),
-                    vec![Operand::IdRef(difference), Operand::IdRef(epsilon)],
-                );
-                let lower = emit(
+                let x0 = edit.constant_f32(x as f32);
+                let x1 = edit.constant_f32(x as f32 + 1.0);
+                let y0 = edit.constant_f32(y as f32);
+                let y1 = edit.constant_f32(y as f32 + 1.0);
+                let x_ge = emit(
                     edit,
                     &mut out,
                     Op::FOrdGreaterThanEqual,
                     Some(boolean),
-                    vec![Operand::IdRef(difference), Operand::IdRef(negative_epsilon)],
+                    vec![Operand::IdRef(coord_x), Operand::IdRef(x0)],
                 );
-                let matches = emit(
+                let x_lt = emit(
+                    edit,
+                    &mut out,
+                    Op::FOrdLessThan,
+                    Some(boolean),
+                    vec![Operand::IdRef(coord_x), Operand::IdRef(x1)],
+                );
+                let y_ge = emit(
+                    edit,
+                    &mut out,
+                    Op::FOrdGreaterThanEqual,
+                    Some(boolean),
+                    vec![Operand::IdRef(coord_y), Operand::IdRef(y0)],
+                );
+                let y_lt = emit(
+                    edit,
+                    &mut out,
+                    Op::FOrdLessThan,
+                    Some(boolean),
+                    vec![Operand::IdRef(coord_y), Operand::IdRef(y1)],
+                );
+                let x_match = emit(
                     edit,
                     &mut out,
                     Op::LogicalAnd,
                     Some(boolean),
-                    vec![Operand::IdRef(upper), Operand::IdRef(lower)],
+                    vec![Operand::IdRef(x_ge), Operand::IdRef(x_lt)],
                 );
-                combined = emit(
+                let y_match = emit(
                     edit,
                     &mut out,
                     Op::LogicalAnd,
                     Some(boolean),
-                    vec![Operand::IdRef(combined), Operand::IdRef(matches)],
+                    vec![Operand::IdRef(y_ge), Operand::IdRef(y_lt)],
                 );
+                emit(
+                    edit,
+                    &mut out,
+                    Op::LogicalAnd,
+                    Some(boolean),
+                    vec![Operand::IdRef(x_match), Operand::IdRef(y_match)],
+                )
             }
-            combined
-        }
-        Invocation::Geometry {
-            primitive,
-            invocation,
-        } => {
-            let primitive_match = compare_input_u32(
+            Invocation::Compute { x, y, z }
+            | Invocation::Task { x, y, z }
+            | Invocation::Mesh { x, y, z }
+            | Invocation::Object { x, y, z }
+            | Invocation::Tile { x, y, z } => compare_builtin_point(
                 edit,
                 &mut out,
                 types,
                 decorations,
                 entry,
                 boolean,
-                BuiltIn::PrimitiveId,
-                primitive,
-            )?;
-            let invocation_match = compare_input_u32(
+                BuiltIn::GlobalInvocationId,
+                [x, y, z],
+            )?,
+            Invocation::Ray { x, y, z, .. } => compare_builtin_point(
                 edit,
                 &mut out,
                 types,
                 decorations,
                 entry,
                 boolean,
-                BuiltIn::InvocationId,
-                invocation,
-            )?;
-            emit(
-                edit,
-                &mut out,
-                Op::LogicalAnd,
-                Some(boolean),
-                vec![
-                    Operand::IdRef(primitive_match),
-                    Operand::IdRef(invocation_match),
-                ],
-            )
-        }
-        Invocation::Fragment { x, y } => {
-            let (coord_var, coord_type) =
-                acquire_input(edit, types, decorations, entry, BuiltIn::FragCoord)?;
-            let coord = emit(
-                edit,
-                &mut out,
-                Op::Load,
-                Some(coord_type),
-                vec![Operand::IdRef(coord_var)],
-            );
-            let component_type = edit.type_float(32);
-            let coord_x = emit(
-                edit,
-                &mut out,
-                Op::CompositeExtract,
-                Some(component_type),
-                vec![Operand::IdRef(coord), Operand::LiteralBit32(0)],
-            );
-            let coord_y = emit(
-                edit,
-                &mut out,
-                Op::CompositeExtract,
-                Some(component_type),
-                vec![Operand::IdRef(coord), Operand::LiteralBit32(1)],
-            );
-            let x0 = edit.constant_f32(x as f32);
-            let x1 = edit.constant_f32(x as f32 + 1.0);
-            let y0 = edit.constant_f32(y as f32);
-            let y1 = edit.constant_f32(y as f32 + 1.0);
-            let x_ge = emit(
-                edit,
-                &mut out,
-                Op::FOrdGreaterThanEqual,
-                Some(boolean),
-                vec![Operand::IdRef(coord_x), Operand::IdRef(x0)],
-            );
-            let x_lt = emit(
-                edit,
-                &mut out,
-                Op::FOrdLessThan,
-                Some(boolean),
-                vec![Operand::IdRef(coord_x), Operand::IdRef(x1)],
-            );
-            let y_ge = emit(
-                edit,
-                &mut out,
-                Op::FOrdGreaterThanEqual,
-                Some(boolean),
-                vec![Operand::IdRef(coord_y), Operand::IdRef(y0)],
-            );
-            let y_lt = emit(
-                edit,
-                &mut out,
-                Op::FOrdLessThan,
-                Some(boolean),
-                vec![Operand::IdRef(coord_y), Operand::IdRef(y1)],
-            );
-            let x_match = emit(
-                edit,
-                &mut out,
-                Op::LogicalAnd,
-                Some(boolean),
-                vec![Operand::IdRef(x_ge), Operand::IdRef(x_lt)],
-            );
-            let y_match = emit(
-                edit,
-                &mut out,
-                Op::LogicalAnd,
-                Some(boolean),
-                vec![Operand::IdRef(y_ge), Operand::IdRef(y_lt)],
-            );
-            emit(
-                edit,
-                &mut out,
-                Op::LogicalAnd,
-                Some(boolean),
-                vec![Operand::IdRef(x_match), Operand::IdRef(y_match)],
-            )
-        }
-        Invocation::Compute { x, y, z }
-        | Invocation::Task { x, y, z }
-        | Invocation::Mesh { x, y, z }
-        | Invocation::Object { x, y, z }
-        | Invocation::Tile { x, y, z } => compare_point(
+                BuiltIn::LaunchIdKHR,
+                [x, y, z],
+            )?,
+        },
+        TraceScope::Workgroup { workgroup } => compare_builtin_point(
             edit,
             &mut out,
             types,
             decorations,
             entry,
             boolean,
-            BuiltIn::GlobalInvocationId,
-            [x, y, z],
-        )?,
-        Invocation::Ray { x, y, z, .. } => compare_point(
-            edit,
-            &mut out,
-            types,
-            decorations,
-            entry,
-            boolean,
-            BuiltIn::LaunchIdKHR,
-            [x, y, z],
+            BuiltIn::WorkgroupId,
+            workgroup,
         )?,
     };
     out.push(inst(
@@ -1407,6 +1795,23 @@ fn build_guard(
         None,
         vec![Operand::IdRef(active), Operand::IdRef(condition)],
     ));
+    if let Some(variable) = invocation_variable {
+        let (value, type_id) = load_input(
+            edit,
+            &mut out,
+            types,
+            decorations,
+            entry,
+            BuiltIn::LocalInvocationIndex,
+        )?;
+        let value = as_u32(edit, &mut out, types, value, type_id);
+        out.push(inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(variable), Operand::IdRef(value)],
+        ));
+    }
     Ok(out)
 }
 
@@ -1455,14 +1860,15 @@ fn acquire_input(
             let float = edit.type_float(32);
             edit.type_vector(float, 3)
         }
-        BuiltIn::GlobalInvocationId | BuiltIn::LaunchIdKHR => {
+        BuiltIn::GlobalInvocationId | BuiltIn::LaunchIdKHR | BuiltIn::WorkgroupId => {
             let uint = edit.type_int(32, false);
             edit.type_vector(uint, 3)
         }
         BuiltIn::VertexIndex
         | BuiltIn::InstanceIndex
         | BuiltIn::PrimitiveId
-        | BuiltIn::InvocationId => edit.type_int(32, false),
+        | BuiltIn::InvocationId
+        | BuiltIn::LocalInvocationIndex => edit.type_int(32, false),
         _ => unreachable!("trace guard only requests fixed builtins"),
     };
     let pointer = edit.type_pointer(StorageClass::Input, pointee);
@@ -1496,6 +1902,14 @@ pub fn decode_records(
         if tag == SENTINEL {
             break;
         }
+        let invocation = decode_invocation(read_u32(bytes, base + INVOCATION_WORD as usize * 4));
+        if tag == BARRIER_TAG {
+            let wire = read_u32(bytes, base + PAYLOAD_WORD as usize * 4);
+            let kind =
+                BarrierKind::from_wire(wire).ok_or(Error::TraceMarker { slot, kind: wire })?;
+            records.push(TraceRecord::barrier(invocation, kind));
+            continue;
+        }
         let point = points.get(tag as usize).ok_or(Error::TraceRecord {
             slot,
             tag,
@@ -1506,10 +1920,11 @@ pub fn decode_records(
             let offset = base + (PAYLOAD_WORD + index) as usize * 4;
             words.push(read_u32(bytes, offset));
         }
-        records.push(TraceRecord {
-            point: tag,
-            values: decode_values(point, &words),
-        });
+        records.push(TraceRecord::point(
+            invocation,
+            tag,
+            decode_values(point, &words),
+        ));
     }
     let scratch = capacity as usize * RECORD_BYTES as usize;
     let truncated = read_u32(bytes, scratch) != SENTINEL;

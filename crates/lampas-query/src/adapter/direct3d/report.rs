@@ -547,6 +547,14 @@ fn push_program_accesses(
                 access.as_ref(),
                 &mut report,
             );
+            d3d12_add_heap_bindings(
+                capture,
+                state,
+                stage,
+                bytecode,
+                access.as_ref(),
+                &mut report,
+            );
         }
         if let Some(dynamic) = dynamic {
             let mapped = super::access::map_event_access(capture, command, state, dynamic);
@@ -2886,6 +2894,164 @@ fn d3d12_add_reflection_bindings_scoped(
     }
 }
 
+fn bound_heap(
+    capture: &Capture,
+    state: &D3d12State,
+    heap: lampas_shader::HeapKind,
+) -> Option<ObjectId> {
+    let heap_type = match heap {
+        lampas_shader::HeapKind::Resource => 0,
+        lampas_shader::HeapKind::Sampler => 1,
+    };
+    state.heaps.iter().copied().find(|heap| {
+        capture
+            .descriptor_heaps
+            .get(heap)
+            .is_some_and(|desc| desc.heap_type == heap_type)
+    })
+}
+
+fn heap_descriptor_fields(descriptor: &md::Descriptor) -> (Option<ObjectId>, u64, Option<u64>) {
+    match descriptor {
+        md::Descriptor::ConstantBufferView {
+            buffer,
+            offset,
+            size,
+        } => (*buffer, *offset, Some(u64::from(*size))),
+        md::Descriptor::ShaderResourceView { resource, desc } => {
+            let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
+                md::SrvDimension::BufferByteOffset { offset, size, .. } => Some((offset, size)),
+                _ => None,
+            });
+            (
+                *resource,
+                byte_offset.map_or(0, |(offset, _)| offset),
+                byte_offset.and_then(|(_, size)| (size != 0).then_some(size)),
+            )
+        }
+        md::Descriptor::UnorderedAccessView { resource, desc, .. } => {
+            let byte_offset = desc.as_ref().and_then(|desc| match desc.dimension {
+                md::UavDimension::BufferByteOffset { offset, size, .. } => Some((offset, size)),
+                _ => None,
+            });
+            (
+                *resource,
+                byte_offset.map_or(0, |(offset, _)| offset),
+                byte_offset.and_then(|(_, size)| (size != 0).then_some(size)),
+            )
+        }
+        md::Descriptor::SamplerFeedbackUnorderedAccessView { resource, .. } => (*resource, 0, None),
+        md::Descriptor::RenderTargetView { resource, .. }
+        | md::Descriptor::DepthStencilView { resource, .. } => (*resource, 0, None),
+        md::Descriptor::Sampler(_) => (None, 0, None),
+    }
+}
+
+fn d3d12_add_heap_bindings(
+    capture: &Capture,
+    state: &D3d12State,
+    stage: &'static str,
+    bytecode: &[u8],
+    access: Option<&lampas_shader::access::AccessSet>,
+    report: &mut crate::DrawReport,
+) {
+    let bindings = lampas_direct3d::windows::dxil_heap_bindings(bytecode);
+    for binding in bindings {
+        let (kind, _) = names::binding_kind(binding.kind);
+        let role = access
+            .and_then(|access| access.heap_access(binding.heap, binding.index))
+            .map(crate::BindingAccess::from_shader);
+        let (heap_name, bound) = match binding.heap {
+            lampas_shader::HeapKind::Resource => (
+                "ResourceDescriptorHeap",
+                bound_heap(capture, state, lampas_shader::HeapKind::Resource),
+            ),
+            lampas_shader::HeapKind::Sampler => (
+                "SamplerDescriptorHeap",
+                bound_heap(capture, state, lampas_shader::HeapKind::Sampler),
+            ),
+        };
+        let index_text = binding
+            .index
+            .map_or_else(|| "dynamic".to_owned(), |index| index.to_string());
+        let mut targets: Vec<(Option<u32>, md::DescriptorRef, Option<&md::Descriptor>)> =
+            Vec::new();
+        let descriptor = if binding.heap == lampas_shader::HeapKind::Resource
+            && let Some((heap, index)) = bound.zip(binding.index)
+        {
+            let reference = md::DescriptorRef { heap, index };
+            Some((reference, state.descriptor(reference)))
+        } else {
+            None
+        };
+        if let Some((reference, descriptor)) = descriptor {
+            targets.push((binding.index, reference, descriptor));
+        } else if binding.heap == lampas_shader::HeapKind::Resource
+            && binding.index.is_none()
+            && let Some(heap) = bound
+        {
+            let heap_raw = heap.raw();
+            let mut entries: Vec<(u32, md::DescriptorRef, Option<&md::Descriptor>)> = state
+                .descriptors
+                .iter()
+                .filter(|(reference, _)| reference.heap.raw() == heap_raw)
+                .map(|(reference, descriptor)| (reference.index, *reference, Some(descriptor)))
+                .collect();
+            entries.sort_by_key(|(index, _, _)| *index);
+            targets.extend(
+                entries
+                    .into_iter()
+                    .map(|(index, reference, descriptor)| (Some(index), reference, descriptor)),
+            );
+        }
+        let use_targets = binding.heap == lampas_shader::HeapKind::Resource && !targets.is_empty();
+        if !use_targets {
+            report.bindings.push(BindingReport {
+                stage,
+                kind,
+                set: 0,
+                binding: binding.index.unwrap_or(0),
+                name: format!("{heap_name}[{index_text}]"),
+                resource: None,
+                offset: 0,
+                size: binding.size.map(u64::from),
+                detail: Some(format!("heap={} index={index_text}", binding.heap.name())),
+                access: role,
+            });
+            continue;
+        }
+        for (index, reference, descriptor) in targets {
+            let index_text = index.map_or_else(|| "dynamic".to_owned(), |value| value.to_string());
+            let mut entry = BindingReport {
+                stage,
+                kind,
+                set: 0,
+                binding: index.unwrap_or(0),
+                name: format!("{heap_name}[{index_text}]"),
+                resource: None,
+                offset: 0,
+                size: binding.size.map(u64::from),
+                detail: Some(format!(
+                    "heap={} index={index_text} descriptor={}:{}",
+                    binding.heap.name(),
+                    crate::adapter::format::reference(reference.heap),
+                    reference.index
+                )),
+                access: role,
+            };
+            if let Some(descriptor) = descriptor {
+                let (resource, offset, size) = heap_descriptor_fields(descriptor);
+                entry.resource = resource;
+                entry.offset = offset;
+                if size.is_some() {
+                    entry.size = size;
+                }
+            }
+            report.bindings.push(entry);
+        }
+    }
+}
+
 fn d3d12_add_reflection_bindings(
     state: &D3d12State,
     signature: Option<&RootSignatureDesc>,
@@ -4008,6 +4174,14 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
                 access.as_ref(),
                 &mut report,
             );
+            d3d12_add_heap_bindings(
+                capture,
+                &state,
+                stage,
+                bytecode,
+                access.as_ref(),
+                &mut report,
+            );
         }
     }
     for (shader_stage, stage, bytecode) in &program_stages {
@@ -4022,6 +4196,14 @@ pub fn draw_report(capture: &Capture, frame: u32, event: u32) -> Result<crate::D
             stage,
             *shader_stage,
             &reflection,
+            access.as_ref(),
+            &mut report,
+        );
+        d3d12_add_heap_bindings(
+            capture,
+            &state,
+            stage,
+            bytecode,
             access.as_ref(),
             &mut report,
         );

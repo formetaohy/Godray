@@ -1,7 +1,8 @@
 use crate::counts::Plan;
 use crate::error::{Error, Result};
 use crate::trace::{
-    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TracePoint, TraceStage,
+    Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_WORDS, ScalarKind, TraceMemory, TracePoint,
+    TraceStage,
 };
 
 use super::build::{BodyEditor, Code};
@@ -511,6 +512,7 @@ pub fn instrument_trace(
                 instruction: lines.get(index).cloned().unwrap_or_default(),
                 kind,
                 components,
+                memory: TraceMemory::Register,
                 source: snapshot.instruction_sources.get(index).cloned().flatten(),
             },
         ));

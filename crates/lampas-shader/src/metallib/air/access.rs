@@ -185,6 +185,8 @@ pub(crate) fn access(module: &Module, function: &str) -> Option<AccessSet> {
         writes,
         read_ranges: BTreeSet::new(),
         write_ranges: BTreeSet::new(),
+        heap_reads: BTreeSet::new(),
+        heap_writes: BTreeSet::new(),
         complete: !incomplete,
     })
 }

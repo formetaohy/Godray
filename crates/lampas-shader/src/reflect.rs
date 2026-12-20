@@ -1524,6 +1524,11 @@ impl<'a> LayoutBuilder<'a> {
                 }
                 let size = if layout_members.is_empty() {
                     0
+                } else if layout_members
+                    .iter()
+                    .any(|member| member.ty.has_runtime_array())
+                {
+                    cursor
                 } else {
                     round_up(cursor, alignment)?
                 };

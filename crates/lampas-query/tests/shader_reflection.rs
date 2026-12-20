@@ -98,6 +98,8 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
             kind: "storage buffer".to_owned(),
             name: "heap".to_owned(),
             size: Some(16),
+            index: Some(2),
+            dynamic: false,
         }],
         push_constants: vec![PushConstantReflection {
             variable: 9,
@@ -167,7 +169,9 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
         "{text}"
     );
     assert!(
-        text.contains("heap shader:7 heap=resource kind=\"storage buffer\" name=heap size=16\n"),
+        text.contains(
+            "heap shader:7 heap=resource kind=\"storage buffer\" name=heap index=2 size=16\n"
+        ),
         "{text}"
     );
     assert!(

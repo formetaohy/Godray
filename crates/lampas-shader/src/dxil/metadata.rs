@@ -971,7 +971,11 @@ impl LayoutCtx<'_> {
                     LayoutType::Struct { size, .. } => align16(*size),
                     _ => align16(footprint(&inner).max(1)),
                 };
-                let length = u32::try_from(count).ok();
+                let length = match u32::try_from(count) {
+                    Ok(0) => None,
+                    Ok(length) => Some(length),
+                    Err(_) => return None,
+                };
                 if annotation.is_none()
                     && stride == 16
                     && let LayoutType::Vector {
@@ -1028,9 +1032,10 @@ impl LayoutCtx<'_> {
                         origin,
                     });
                 }
+                let has_runtime = members.iter().any(|member| member.ty.has_runtime_array());
                 Some(LayoutType::Struct {
                     name: Self::clean_name(&name),
-                    size: align16(cursor),
+                    size: if has_runtime { cursor } else { align16(cursor) },
                     members,
                 })
             }

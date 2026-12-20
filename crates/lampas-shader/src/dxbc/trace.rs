@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
-use crate::trace::{Invocation, MAX_CAPACITY, ScalarKind, TracePoint};
+use crate::trace::{Invocation, MAX_CAPACITY, PAYLOAD_WORD, ScalarKind, TraceMemory, TracePoint};
 
 use super::checksum::dxbc_checksum;
 use super::mnemonics::mnemonic;
@@ -49,8 +49,7 @@ const NAME_VERTEX_ID: u32 = 6;
 const NAME_INSTANCE_ID: u32 = 8;
 
 const EXTRA_TEMPS: u32 = 6;
-pub const RECORD_BYTES: u32 = 64;
-const PAYLOAD_WORD: u32 = 2;
+pub const RECORD_BYTES: u32 = crate::trace::RECORD_BYTES;
 const MAX_UAV_SLOTS: u32 = 8;
 
 pub struct Instrumented {
@@ -1286,6 +1285,11 @@ pub fn instrument_reserved_with_lines(
             instruction: point_text(instruction.opcode, dest),
             kind,
             components,
+            memory: if dest.register_type == OPERAND_TYPE_OUTPUT {
+                TraceMemory::Output
+            } else {
+                TraceMemory::Register
+            },
             source: lines.and_then(|table| {
                 u32::try_from(instruction.start)
                     .ok()

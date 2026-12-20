@@ -1,7 +1,7 @@
 use lampas_core::ObjectId;
 use lampas_model::direct3d11 as md;
 use lampas_shader::dxbc::trace as dxbc_trace;
-use lampas_shader::trace::{Invocation, Trace, decode_records};
+use lampas_shader::trace::{Invocation, Trace, TraceScope, decode_records};
 
 use crate::file::Error;
 
@@ -91,7 +91,7 @@ pub fn shader_trace(
         shader_object: false,
         stage: expected,
         group: None,
-        invocation,
+        scope: TraceScope::Invocation(invocation),
         points: instrumented.points,
         records,
         capacity,

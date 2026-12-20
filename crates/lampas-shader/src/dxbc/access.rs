@@ -333,6 +333,8 @@ pub(crate) fn analyze(code: &[u8]) -> Option<Analysis> {
             writes,
             read_ranges: std::collections::BTreeSet::new(),
             write_ranges: std::collections::BTreeSet::new(),
+            heap_reads: std::collections::BTreeSet::new(),
+            heap_writes: std::collections::BTreeSet::new(),
             complete,
         },
         sites,

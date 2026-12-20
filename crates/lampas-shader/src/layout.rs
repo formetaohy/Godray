@@ -116,12 +116,12 @@ impl LayoutType {
                 stride.saturating_mul(count)
             }
             Self::Array {
-                element,
+                element: _,
                 length,
                 stride,
             } => match length {
                 Some(length) => stride.saturating_mul(*length),
-                None => element.size(),
+                None => 0,
             },
             Self::Struct { size, .. } => *size,
             Self::Opaque { size, .. } => *size,
@@ -228,12 +228,32 @@ impl LayoutType {
         }
     }
 
+    pub fn has_runtime_array(&self) -> bool {
+        match self {
+            Self::Array {
+                element: _,
+                length: None,
+                ..
+            } => true,
+            Self::Array { element, .. } => element.has_runtime_array(),
+            Self::Struct { members, .. } => {
+                members.iter().any(|member| member.ty.has_runtime_array())
+            }
+            Self::Padded { inner, .. } => inner.has_runtime_array(),
+            Self::Scalar(_) | Self::Vector { .. } | Self::Matrix { .. } | Self::Opaque { .. } => {
+                false
+            }
+        }
+    }
+
     pub fn decode(&self, bytes: &[u8]) -> LayoutValue {
-        self.decode_rec(bytes, 0, 0)
+        let end = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        self.decode_rec(bytes, 0, 0, end)
     }
 
     pub fn decode_at(&self, bytes: &[u8], offset: u32) -> LayoutValue {
-        self.decode_rec(bytes, offset, 0)
+        let end = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        self.decode_rec(bytes, offset, 0, end)
     }
 
     pub fn members(&self) -> &[LayoutMember] {
@@ -243,7 +263,7 @@ impl LayoutType {
         }
     }
 
-    fn decode_rec(&self, bytes: &[u8], offset: u32, depth: u32) -> LayoutValue {
+    fn decode_rec(&self, bytes: &[u8], offset: u32, depth: u32, end: u32) -> LayoutValue {
         if depth > MAX_LAYOUT_DEPTH {
             return LayoutValue::Unavailable;
         }
@@ -291,26 +311,25 @@ impl LayoutType {
                 length,
                 stride,
             } => {
-                let Some(length) = length else {
-                    return LayoutValue::Unavailable;
+                let total = match length {
+                    Some(length) => *length,
+                    None => runtime_array_count(element, *stride, offset, end),
                 };
-                let shown = (*length).min(MAX_DECODE_ARRAY);
+                let shown = total.min(MAX_DECODE_ARRAY);
                 let values = (0..shown)
                     .map(|index| {
                         element.decode_rec(
                             bytes,
                             offset.saturating_add(index.saturating_mul(*stride)),
                             depth + 1,
+                            end,
                         )
                     })
                     .collect();
-                LayoutValue::Array {
-                    values,
-                    total: *length,
-                }
+                LayoutValue::Array { values, total }
             }
             Self::Opaque { .. } => LayoutValue::Unavailable,
-            Self::Padded { inner, .. } => inner.decode_rec(bytes, offset, depth + 1),
+            Self::Padded { inner, .. } => inner.decode_rec(bytes, offset, depth + 1, end),
             Self::Struct {
                 name: _,
                 members,
@@ -325,6 +344,7 @@ impl LayoutType {
                                 bytes,
                                 offset.saturating_add(member.offset),
                                 depth + 1,
+                                end,
                             ),
                         )
                     })
@@ -332,6 +352,18 @@ impl LayoutType {
             ),
         }
     }
+}
+
+fn runtime_array_count(element: &LayoutType, stride: u32, offset: u32, end: u32) -> u32 {
+    if stride == 0 || offset >= end {
+        return 0;
+    }
+    let available = end - offset;
+    let element_size = element.size().max(1);
+    if available < element_size {
+        return 0;
+    }
+    1 + (available - element_size) / stride
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -492,5 +524,77 @@ impl LayoutValue {
             }
             Self::Unavailable => "?".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interface::{ScalarKind, ScalarType};
+
+    fn u32_scalar() -> ScalarType {
+        ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32,
+        }
+    }
+
+    #[test]
+    fn decodes_runtime_array_tail_from_available_bytes() {
+        let layout = LayoutType::Struct {
+            name: "Block".to_owned(),
+            members: vec![
+                LayoutMember {
+                    name: "count".to_owned(),
+                    offset: 0,
+                    ty: LayoutType::Scalar(u32_scalar()),
+                    origin: LayoutOrigin::Declared,
+                },
+                LayoutMember {
+                    name: "data".to_owned(),
+                    offset: 4,
+                    ty: LayoutType::Array {
+                        element: Box::new(LayoutType::Scalar(u32_scalar())),
+                        length: None,
+                        stride: 4,
+                    },
+                    origin: LayoutOrigin::Declared,
+                },
+            ],
+            size: 4,
+        };
+        assert_eq!(layout.size(), 4);
+        assert!(layout.has_runtime_array());
+        let mut bytes = Vec::new();
+        for value in [7u32, 10, 20, 30, 40] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let decoded = layout.decode(&bytes);
+        let LayoutValue::Struct(members) = decoded else {
+            panic!("expected struct");
+        };
+        assert_eq!(members[0].1, LayoutValue::Unsigned(7));
+        let LayoutValue::Array { values, total } = &members[1].1 else {
+            panic!("expected runtime array");
+        };
+        assert_eq!(*total, 4);
+        assert_eq!(
+            values,
+            &vec![
+                LayoutValue::Unsigned(10),
+                LayoutValue::Unsigned(20),
+                LayoutValue::Unsigned(30),
+                LayoutValue::Unsigned(40)
+            ]
+        );
+        let shorter = layout.decode(&bytes[..8]);
+        let LayoutValue::Struct(members) = shorter else {
+            panic!("expected struct");
+        };
+        let LayoutValue::Array { values, total } = &members[1].1 else {
+            panic!("expected runtime array");
+        };
+        assert_eq!(*total, 1);
+        assert_eq!(values, &vec![LayoutValue::Unsigned(10)]);
     }
 }

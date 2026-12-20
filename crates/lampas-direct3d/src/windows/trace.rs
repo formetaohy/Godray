@@ -8,7 +8,9 @@ use lampas_shader::message::{
     HEADER_BYTES as MESSAGE_HEADER_BYTES, Message, MessageSite,
     RECORD_BYTES as MESSAGE_RECORD_BYTES, decode_records as decode_message_records,
 };
-use lampas_shader::trace::{Invocation, Trace, TracePoint, TraceStage, decode_records};
+#[cfg(test)]
+use lampas_shader::trace::Invocation;
+use lampas_shader::trace::{Trace, TracePoint, TraceScope, TraceStage, decode_records};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -37,7 +39,7 @@ pub(super) struct TracePlan {
     pub event: u32,
     pub stage: TraceStage,
     pub pipeline: ObjectId,
-    pub invocation: Option<Invocation>,
+    pub scope: Option<TraceScope>,
     pub capacity: u32,
     pub instrumented: TracedShader,
     pub static_access: Option<lampas_shader::access::AccessSet>,
@@ -721,7 +723,7 @@ fn find_global_root_signature(
 #[derive(Clone, Copy)]
 enum PlanMode {
     Trace {
-        invocation: Invocation,
+        scope: TraceScope,
         capacity: u32,
     },
     Counts,
@@ -745,12 +747,9 @@ impl PlanMode {
         }
     }
 
-    fn parameters(self) -> (Option<Invocation>, u32) {
+    fn parameters(self) -> (Option<TraceScope>, u32) {
         match self {
-            Self::Trace {
-                invocation,
-                capacity,
-            } => (Some(invocation), capacity),
+            Self::Trace { scope, capacity } => (Some(scope), capacity),
             Self::Counts => (None, 0),
             Self::Messages { capacity, .. } | Self::Access { capacity } => (None, capacity),
         }
@@ -1320,12 +1319,12 @@ fn plan_work_graph_trace(
             captured_program_identifier.len()
         )));
     }
-    let (invocation, capacity) = mode.parameters();
+    let (scope, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline: state_object,
-        invocation,
+        scope,
         capacity,
         instrumented: data.instrumented,
         static_access: data.static_access,
@@ -1355,14 +1354,11 @@ fn prepare_state_object_data(
         .then(|| lampas_shader::access::dxil_ir(&ir))
         .flatten();
     let (instrumented_ir, uav_slot, traced) = match mode {
-        PlanMode::Trace {
-            invocation,
-            capacity,
-        } => {
-            let instrumented = lampas_shader::dxil::trace::instrument_library(
+        PlanMode::Trace { scope, capacity } => {
+            let instrumented = lampas_shader::dxil::trace::instrument_library_scope(
                 &ir,
                 &context.candidate.original_name,
-                invocation,
+                scope,
                 capacity,
                 context.occupied_uav_slots,
             )
@@ -1560,12 +1556,12 @@ fn plan_generic_program_trace(
             captured_program_identifier.len()
         )));
     }
-    let (invocation, capacity) = mode.parameters();
+    let (scope, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline: state_object,
-        invocation,
+        scope,
         capacity,
         instrumented: data.instrumented,
         static_access: data.static_access,
@@ -1595,8 +1591,8 @@ fn plan_instrumented(
             stage.name()
         )));
     }
-    if let PlanMode::Trace { invocation, .. } = mode
-        && invocation.stage() != stage
+    if let PlanMode::Trace { scope, .. } = mode
+        && scope.stage() != stage
     {
         return Err(windows_error(
             "Direct3D 12 shader trace stage does not match its invocation",
@@ -1725,12 +1721,12 @@ fn plan_instrumented(
     let static_access = matches!(mode, PlanMode::Access { .. })
         .then(|| super::shader_access(&bytecode))
         .flatten();
-    let (invocation, capacity) = mode.parameters();
+    let (scope, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline,
-        invocation,
+        scope,
         capacity,
         instrumented,
         static_access,
@@ -1752,12 +1748,9 @@ fn instrument_pipeline_shader(
     if lampas_shader::dxil::is_dxil_container(bytecode) {
         let ir = super::dxc::disassemble_ir(bytecode).map_err(windows_error)?;
         match mode {
-            PlanMode::Trace {
-                invocation,
-                capacity,
-            } => {
+            PlanMode::Trace { scope, capacity } => {
                 let instrumented =
-                    lampas_shader::dxil::trace::instrument(&ir, invocation, capacity, occupied)
+                    lampas_shader::dxil::trace::instrument_scope(&ir, scope, capacity, occupied)
                         .map_err(|error| {
                             windows_error(format!("{}: {error}", mode.error_prefix()))
                         })?;
@@ -1869,10 +1862,12 @@ fn instrument_pipeline_shader(
         }
     } else {
         match mode {
-            PlanMode::Trace {
-                invocation,
-                capacity,
-            } => {
+            PlanMode::Trace { scope, capacity } => {
+                let TraceScope::Invocation(invocation) = scope else {
+                    return Err(windows_error(
+                        "Direct3D 12 DXBC compute workgroup trace is not supported",
+                    ));
+                };
                 let instrumented = dxbc_trace::instrument_reserved_with_lines(
                     bytecode, invocation, capacity, occupied, lines,
                 )
@@ -1959,6 +1954,7 @@ fn instrument_pipeline_shader(
     }
 }
 
+#[cfg(test)]
 pub(super) fn plan_trace(
     capture: &crate::file::Capture,
     frame: u32,
@@ -1968,16 +1964,33 @@ pub(super) fn plan_trace(
     export: Option<&str>,
     capacity: u32,
 ) -> Result<TracePlan, Error> {
+    plan_trace_scope(
+        capture,
+        frame,
+        event,
+        stage,
+        TraceScope::Invocation(invocation),
+        export,
+        capacity,
+    )
+}
+
+pub(super) fn plan_trace_scope(
+    capture: &crate::file::Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    scope: TraceScope,
+    export: Option<&str>,
+    capacity: u32,
+) -> Result<TracePlan, Error> {
     plan_instrumented(
         capture,
         frame,
         event,
         stage,
         export,
-        PlanMode::Trace {
-            invocation,
-            capacity,
-        },
+        PlanMode::Trace { scope, capacity },
     )
 }
 
@@ -2844,7 +2857,7 @@ pub(super) fn plan_messages(
             event,
             stage,
             pipeline,
-            invocation: None,
+            scope: None,
             capacity,
             instrumented,
             static_access: None,
@@ -2955,12 +2968,12 @@ fn plan_raytracing_trace(
         instrumented: shader,
         static_access,
     } = data;
-    let (invocation, capacity) = mode.parameters();
+    let (scope, capacity) = mode.parameters();
     Ok(TracePlan {
         event,
         stage,
         pipeline: state_object,
-        invocation,
+        scope,
         capacity,
         instrumented: shader,
         static_access,
@@ -2978,8 +2991,8 @@ fn plan_raytracing_trace(
 pub(super) fn conclude_trace(plan: &TracePlan, bytes: &[u8]) -> Result<Trace, Error> {
     let (records, truncated) = decode_records(&plan.instrumented.points, bytes, plan.capacity)
         .map_err(|error| windows_error(format!("Direct3D 12 shader trace decoding: {error}")))?;
-    let invocation = plan
-        .invocation
+    let scope = plan
+        .scope
         .ok_or_else(|| windows_error("Direct3D 12 trace plan has no invocation"))?;
     Ok(Trace {
         pipeline: plan.pipeline,
@@ -2987,7 +3000,7 @@ pub(super) fn conclude_trace(plan: &TracePlan, bytes: &[u8]) -> Result<Trace, Er
         shader_object: false,
         stage: plan.stage,
         group: None,
-        invocation,
+        scope,
         points: plan.instrumented.points.clone(),
         records,
         capacity: plan.capacity,

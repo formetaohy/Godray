@@ -437,6 +437,7 @@ impl Plan {
                 vertex,
                 instance,
                 invocation,
+                workgroup,
                 primitive,
                 invocation_index,
                 tess_coord,
@@ -445,6 +446,8 @@ impl Plan {
                 source,
                 validate,
                 json,
+                out,
+                force,
                 ..
             } => {
                 builder.arg("trace");
@@ -466,6 +469,9 @@ impl Plan {
                 if let Some(invocation) = invocation {
                     push_numbers(&mut builder, "--invocation", invocation);
                 }
+                if let Some(workgroup) = workgroup {
+                    push_numbers(&mut builder, "--workgroup", workgroup);
+                }
                 builder.value("--primitive", *primitive);
                 builder.value("--invocation-index", *invocation_index);
                 if let Some(tess_coord) = tess_coord {
@@ -483,6 +489,12 @@ impl Plan {
                 }
                 builder.flag(*validate, "--validate");
                 builder.flag(*json, "--json");
+                if let Some(out) = out {
+                    let remote = builder.output(out, *force);
+                    builder.arg("--out");
+                    builder.arg(remote);
+                    builder.flag(*force, "--force");
+                }
             }
             crate::Command::Messages {
                 event,
@@ -729,6 +741,7 @@ impl Plan {
                 vertex,
                 instance,
                 invocation,
+                workgroup,
                 primitive,
                 invocation_index,
                 tess_coord,
@@ -756,6 +769,9 @@ impl Plan {
                 builder.arg(instance.to_string());
                 if let Some(invocation) = invocation {
                     push_numbers(&mut builder, "--invocation", invocation);
+                }
+                if let Some(workgroup) = workgroup {
+                    push_numbers(&mut builder, "--workgroup", workgroup);
                 }
                 builder.value("--primitive", *primitive);
                 builder.value("--invocation-index", *invocation_index);

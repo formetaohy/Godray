@@ -72,6 +72,15 @@ fn operation_kind(event_kind: EventKind, point: &SyncPoint) -> &'static str {
     }
 }
 
+const DEPENDENCY_FLAGS: &[(u64, &str)] = &[
+    (0x1, "BY_REGION"),
+    (0x2, "VIEW_LOCAL"),
+    (0x4, "DEVICE_GROUP"),
+    (0x8, "FEEDBACK_LOOP"),
+    (0x20, "QUEUE_FAMILY_OWNERSHIP_TRANSFER_USE_ALL_STAGES"),
+    (0x40, "ASYMMETRIC_EVENT"),
+];
+
 const STAGES: &[(u64, &str)] = &[
     (stage::TOP_OF_PIPE, "TOP_OF_PIPE"),
     (stage::DRAW_INDIRECT, "DRAW_INDIRECT"),
@@ -483,8 +492,11 @@ pub fn sync_report(capture: &Capture, frame: &Frame) -> SyncReport {
             let masks = point.masks;
             row.source_stage = flags_name(masks.source_stage, STAGES);
             row.source_access = flags_name(masks.source_access, ACCESSES);
+            row.source_access_3 = flags_name(masks.source_access_3, &[]);
             row.destination_stage = flags_name(masks.destination_stage, STAGES);
             row.destination_access = flags_name(masks.destination_access, ACCESSES);
+            row.destination_access_3 = flags_name(masks.destination_access_3, &[]);
+            row.flags = flags_name(u64::from(point.dependency_flags), DEPENDENCY_FLAGS);
             report.operations.push(row);
         }
     }

@@ -743,6 +743,24 @@ attributes #2 = { nounwind }
                 .access(lampas_shader::access::BindingClass::UnorderedAccess, 0, 0)
                 .is_some_and(|role| role.read)
         );
+        assert!(
+            access
+                .heap_writes
+                .contains(&lampas_shader::access::HeapIndex::new(
+                    lampas_shader::HeapKind::Resource,
+                    None
+                ))
+        );
+        let heap_bindings = lampas_shader::dxil::heap::bindings(&ir);
+        assert!(
+            heap_bindings.iter().any(|binding| {
+                binding.heap == lampas_shader::HeapKind::Resource
+                    && binding.index.is_none()
+                    && binding.kind
+                        == lampas_shader::BindingKind::StorageBuffer { read_only: false }
+            }),
+            "{heap_bindings:?}"
+        );
         let instrumented = lampas_shader::dxil::access_trace::instrument(
             &ir,
             lampas_shader::trace::TraceStage::Compute,

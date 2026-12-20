@@ -799,6 +799,7 @@ pub(crate) fn dispatch(
             vertex,
             instance,
             invocation,
+            workgroup,
             primitive,
             invocation_index,
             tess_coord,
@@ -823,6 +824,7 @@ pub(crate) fn dispatch(
                     if pixel.is_some()
                         || vertex.is_some()
                         || invocation.is_some()
+                        || workgroup.is_some()
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some()
@@ -855,6 +857,7 @@ pub(crate) fn dispatch(
                     let values_requested = pixel.is_some()
                         || vertex.is_some()
                         || invocation.is_some()
+                        || workgroup.is_some()
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
@@ -866,8 +869,9 @@ pub(crate) fn dispatch(
                         });
                     }
                     let selection = if values_requested {
-                        Some(crate::trace_invocation(
+                        Some(crate::trace_scope(
                             *stage,
+                            workgroup.as_deref(),
                             pixel.as_deref(),
                             *vertex,
                             *instance,
@@ -891,13 +895,13 @@ pub(crate) fn dispatch(
                         let mut view = lampas_query::adapter::direct3d::shader_instrumentation_view(
                             index, *event, &report,
                         );
-                        if let Some(selection) = selection {
-                            let trace = lampas_direct3d::windows::shader_trace(
+                        if let Some(scope) = selection {
+                            let trace = lampas_direct3d::windows::shader_trace_scope(
                                 &data,
                                 index,
                                 *event,
                                 trace_stage,
-                                selection,
+                                scope,
                                 export.as_deref(),
                                 *validate,
                                 *records,
@@ -911,13 +915,13 @@ pub(crate) fn dispatch(
                     let mut text = lampas_query::adapter::direct3d::shader_instrumentation_text(
                         index, *event, &report,
                     );
-                    if let Some(selection) = selection {
-                        let trace = lampas_direct3d::windows::shader_trace(
+                    if let Some(scope) = selection {
+                        let trace = lampas_direct3d::windows::shader_trace_scope(
                             &data,
                             index,
                             *event,
                             trace_stage,
-                            selection,
+                            scope,
                             export.as_deref(),
                             *validate,
                             *records,
@@ -1094,6 +1098,7 @@ pub(crate) fn dispatch(
             vertex,
             instance,
             invocation,
+            workgroup,
             primitive,
             invocation_index,
             tess_coord,
@@ -1102,6 +1107,8 @@ pub(crate) fn dispatch(
             source,
             validate,
             json,
+            out,
+            force,
             ..
         } => {
             if !is_direct3d(capture)? {
@@ -1147,8 +1154,9 @@ pub(crate) fn dispatch(
                     max: lampas_shader::trace::MAX_CAPACITY,
                 });
             }
-            let invocation = crate::trace_invocation(
+            let scope = crate::trace_scope(
                 *stage,
+                workgroup.as_deref(),
                 pixel.as_deref(),
                 *vertex,
                 *instance,
@@ -1159,21 +1167,28 @@ pub(crate) fn dispatch(
             )?;
             let data = session.direct3d(capture)?;
             let index = data.select_frame(frame)?;
-            let trace = lampas_direct3d::windows::shader_trace(
+            let trace = lampas_direct3d::windows::shader_trace_scope(
                 &data,
                 index,
                 *event,
                 trace_stage,
-                invocation,
+                scope,
                 export.as_deref(),
                 *validate,
                 *records,
             )?;
+            let view = lampas_query::view::ShaderTraceView::from_trace(&trace)
+                .with_source_filter(&filters);
+            if let Some(out) = out {
+                let note = crate::trace_export(out, &view, *force)?;
+                return Ok(Some(if *json {
+                    crate::views::json(&view)?
+                } else {
+                    note
+                }));
+            }
             Ok(Some(if *json {
-                crate::views::json(
-                    &lampas_query::view::ShaderTraceView::from_trace(&trace)
-                        .with_source_filter(&filters),
-                )?
+                crate::views::json(&view)?
             } else {
                 crate::report::shader_trace_filtered(&trace, &filters)
             }))

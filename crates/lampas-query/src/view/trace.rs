@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use lampas_shader::debug::SourceLocation;
 use lampas_shader::message::{Message, MessageInvocation, MessageSite};
-use lampas_shader::trace::{Invocation, ScalarValue, Trace};
+use lampas_shader::trace::{Invocation, ScalarValue, Trace, TraceEvent, TraceMemory, TraceRecord};
 
 use crate::view::ValidationView;
 
@@ -152,12 +152,36 @@ pub struct TracePointView {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ShaderTraceRecordView {
     pub index: usize,
-    pub point: u32,
-    pub instruction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
     pub values: Vec<ScalarValueView>,
-    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub barrier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceLocationView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TraceSimulationPhaseView {
+    pub index: u32,
+    pub invocations: Vec<u32>,
+    pub records: Vec<usize>,
+    pub barriers: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TraceSimulationView {
+    pub invocations: Vec<u32>,
+    pub consistent: bool,
+    pub phases: Vec<TraceSimulationPhaseView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -169,13 +193,68 @@ pub struct ShaderTraceView {
     pub stage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<u32>,
-    pub invocation: InvocationView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<InvocationView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workgroup: Option<[u32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<TraceSimulationView>,
     pub points: Vec<TracePointView>,
     pub records: Vec<ShaderTraceRecordView>,
     pub capacity: u32,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationView>,
+}
+
+fn trace_record_view(
+    index: usize,
+    record: &TraceRecord,
+    points: &[lampas_shader::trace::TracePoint],
+) -> ShaderTraceRecordView {
+    match &record.event {
+        TraceEvent::Point { point, values } => {
+            let descriptor = &points[*point as usize];
+            let values: Vec<ScalarValueView> = values.iter().map(Into::into).collect();
+            let description = values_text(values.as_slice());
+            ShaderTraceRecordView {
+                index: index + 1,
+                invocation: record.invocation,
+                point: Some(*point),
+                instruction: Some(descriptor.instruction.clone()),
+                values,
+                description: Some(description),
+                barrier: None,
+                memory: (descriptor.memory != TraceMemory::Register)
+                    .then(|| descriptor.memory.name().to_owned()),
+                source: descriptor.source.as_ref().map(Into::into),
+            }
+        }
+        TraceEvent::Barrier { kind } => ShaderTraceRecordView {
+            index: index + 1,
+            invocation: record.invocation,
+            point: None,
+            instruction: None,
+            values: Vec::new(),
+            description: None,
+            barrier: Some(kind.name().to_owned()),
+            memory: None,
+            source: None,
+        },
+    }
+}
+
+fn values_text(values: &[ScalarValueView]) -> String {
+    values
+        .iter()
+        .map(|value| match value {
+            ScalarValueView::Bool(value) => value.to_string(),
+            ScalarValueView::Int(value) => value.to_string(),
+            ScalarValueView::Uint(value) => value.to_string(),
+            ScalarValueView::Float(value) => value.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl ShaderTraceView {
@@ -195,32 +274,31 @@ impl ShaderTraceView {
             .records
             .iter()
             .enumerate()
-            .map(|(index, record)| {
-                let point = &trace.points[record.point as usize];
-                let values: Vec<ScalarValueView> = record.values.iter().map(Into::into).collect();
-                let description = record
-                    .values
-                    .iter()
-                    .map(scalar_text)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                ShaderTraceRecordView {
-                    index: index + 1,
-                    point: record.point,
-                    instruction: point.instruction.clone(),
-                    values,
-                    description,
-                    source: point.source.as_ref().map(Into::into),
-                }
-            })
+            .map(|(index, record)| trace_record_view(index, record, &trace.points))
             .collect();
+        let simulation = trace.simulate().map(|simulation| TraceSimulationView {
+            invocations: simulation.invocations,
+            consistent: simulation.consistent,
+            phases: simulation
+                .phases
+                .into_iter()
+                .map(|phase| TraceSimulationPhaseView {
+                    index: phase.index,
+                    invocations: phase.invocations,
+                    records: phase.records,
+                    barriers: phase.barriers,
+                })
+                .collect(),
+        });
         Self {
             pipeline: trace.pipeline.raw(),
             shader: (!trace.shader_object).then_some(trace.shader.raw()),
             shader_object: trace.shader_object,
             stage: trace.stage.name().to_owned(),
             group: trace.group,
-            invocation: trace.invocation.into(),
+            invocation: trace.scope.invocation().map(Into::into),
+            workgroup: trace.scope.workgroup(),
+            simulation,
             points,
             records,
             capacity: trace.capacity,
@@ -252,6 +330,7 @@ impl ShaderTraceView {
         for (index, record) in self.records.iter_mut().enumerate() {
             record.index = index + 1;
         }
+        self.simulation = None;
         self
     }
 }
@@ -260,21 +339,6 @@ pub fn validation_view(report: &lampas_replay::ValidationReport) -> ValidationVi
     ValidationView {
         errors: report.errors(),
         messages: report.messages.clone(),
-    }
-}
-
-fn scalar_text(value: &ScalarValue) -> String {
-    match value {
-        ScalarValue::Bool(value) => value.to_string(),
-        ScalarValue::Int16(value) => value.to_string(),
-        ScalarValue::Uint16(value) => value.to_string(),
-        ScalarValue::Int32(value) => value.to_string(),
-        ScalarValue::Uint32(value) => value.to_string(),
-        ScalarValue::Float16(value) => value.to_string(),
-        ScalarValue::Float32(value) => value.to_string(),
-        ScalarValue::Int64(value) => value.to_string(),
-        ScalarValue::Uint64(value) => value.to_string(),
-        ScalarValue::Float64(value) => value.to_string(),
     }
 }
 

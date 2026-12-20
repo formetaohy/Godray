@@ -30,9 +30,13 @@ pub struct SyncOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_access: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_access_3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub destination_stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination_access: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_access_3: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_family: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,8 +61,10 @@ impl SyncOperation {
             after: None,
             source_stage: None,
             source_access: None,
+            source_access_3: None,
             destination_stage: None,
             destination_access: None,
+            destination_access_3: None,
             source_family: None,
             destination_family: None,
             flags: None,
@@ -222,8 +228,10 @@ impl SyncReport {
                 ("after", &row.after),
                 ("source_stage", &row.source_stage),
                 ("source_access", &row.source_access),
+                ("source_access_3", &row.source_access_3),
                 ("destination_stage", &row.destination_stage),
                 ("destination_access", &row.destination_access),
+                ("destination_access_3", &row.destination_access_3),
             ] {
                 if let Some(value) = value {
                     let _ = write!(out, " {key}={}", quote(value));

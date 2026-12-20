@@ -121,8 +121,8 @@ fn vulkan_capture() -> VkCapture {
 }
 
 #[test]
-fn vulkan_ownership_transfer_flag_expands_stages_to_all_commands() {
-    for (flag, expected) in [(0, "TRANSFER"), (0x20, "ALL_COMMANDS")] {
+fn vulkan_ownership_transfer_stage_mask_requires_use_all_stages_flag() {
+    for (flag, expected) in [(0, "ALL_COMMANDS"), (0x20, "TRANSFER")] {
         let mut capture = VkCapture::blank(GraphicsApi::Vulkan);
         capture.queues.insert(
             0,
@@ -157,10 +157,10 @@ fn vulkan_ownership_transfer_flag_expands_stages_to_all_commands() {
                     size: 128,
                     source_stage: stage::TRANSFER,
                     source_access: bits::TRANSFER_WRITE,
-                    source_access_3: 0,
+                    source_access_3: 0x11,
                     destination_stage: stage::TRANSFER,
                     destination_access: bits::TRANSFER_WRITE,
-                    destination_access_3: 0,
+                    destination_access_3: 0x22,
                     source_queue_family: 0,
                     destination_queue_family: 1,
                 }],
@@ -191,6 +191,16 @@ fn vulkan_ownership_transfer_flag_expands_stages_to_all_commands() {
         assert_eq!(operation.kind, "ownership");
         assert_eq!(operation.source_stage.as_deref(), Some(expected));
         assert_eq!(operation.destination_stage.as_deref(), Some(expected));
+        assert_eq!(operation.source_access_3.as_deref(), Some("0x11"));
+        assert_eq!(operation.destination_access_3.as_deref(), Some("0x22"));
+        if flag == 0x20 {
+            assert!(
+                operation.flags.as_deref().is_some_and(
+                    |flags| flags.contains("QUEUE_FAMILY_OWNERSHIP_TRANSFER_USE_ALL_STAGES")
+                ),
+                "{operation:?}"
+            );
+        }
     }
 }
 

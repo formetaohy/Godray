@@ -107,6 +107,19 @@ pub fn classify(words: &[u32]) -> BdaUse {
         }
     }
     let physical_bits = StorageClass::PhysicalStorageBuffer as u32;
+    for instruction in analysis.edits.raw().instructions.values() {
+        let Some(word_index) = crate::raw::write_pointer_word(instruction.opcode) else {
+            continue;
+        };
+        let Some(pointer) = instruction.words.get(word_index).copied() else {
+            return BdaUse::Writes;
+        };
+        match storage_of(&types, &values, pointer) {
+            Some(bits) if bits == physical_bits => return BdaUse::Writes,
+            Some(bits) if bits != u32::MAX => {}
+            _ => return BdaUse::Writes,
+        }
+    }
     for instruction in all_instructions(&module) {
         if !writes_to_pointer(instruction.class.opcode) {
             continue;

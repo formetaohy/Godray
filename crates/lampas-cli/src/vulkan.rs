@@ -658,6 +658,7 @@ pub(crate) fn dispatch(
             vertex,
             instance,
             invocation,
+            workgroup,
             primitive,
             invocation_index,
             tess_coord,
@@ -675,6 +676,7 @@ pub(crate) fn dispatch(
                     if pixel.is_some()
                         || vertex.is_some()
                         || invocation.is_some()
+                        || workgroup.is_some()
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some()
@@ -707,6 +709,7 @@ pub(crate) fn dispatch(
                     let values_requested = pixel.is_some()
                         || vertex.is_some()
                         || invocation.is_some()
+                        || workgroup.is_some()
                         || primitive.is_some()
                         || invocation_index.is_some()
                         || tess_coord.is_some();
@@ -718,8 +721,9 @@ pub(crate) fn dispatch(
                         });
                     }
                     let selection = if values_requested {
-                        Some(crate::trace_invocation(
+                        Some(crate::trace_scope(
                             *stage,
+                            workgroup.as_deref(),
                             pixel.as_deref(),
                             *vertex,
                             *instance,

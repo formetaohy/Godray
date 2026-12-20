@@ -363,6 +363,38 @@ fn dynamic_shader_access_traces_descriptor_arrays_hardware() {
             .any(|row| row["event"].as_u64() == Some(u64::from(heap_event))),
         "unexecuted ResourceDescriptorHeap index 3 must stay unused:\n{unused_usage}"
     );
+    let static_heap_usage = run_ok(
+        &registry,
+        &[
+            "usage",
+            &capture_arg,
+            &heap_targets[0].raw().to_string(),
+            "--frame",
+            &frame.to_string(),
+            "--json",
+        ],
+        "static heap usage",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&static_heap_usage).unwrap();
+    assert!(
+        parsed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["event"].as_u64() == Some(u64::from(heap_event))
+                && row["access"] == "write"),
+        "static usage misses the ResourceDescriptorHeap write to heap-target-0:\n{static_heap_usage}"
+    );
+    let heap_reflection = run_ok(&registry, &["reflection", &capture_arg], "heap reflection");
+    assert!(
+        heap_reflection.lines().any(|line| {
+            line.starts_with("heap ")
+                && line.contains("heap=resource")
+                && line.contains("kind=\"storage buffer\"")
+                && line.contains("dynamic=1")
+        }),
+        "reflection misses the dynamic ResourceDescriptorHeap binding:\n{heap_reflection}"
+    );
     let input1 = resource_named(&capture, "access-input-1");
     let params0 = resource_named(&capture, "params-0");
     let params1 = resource_named(&capture, "params-1");

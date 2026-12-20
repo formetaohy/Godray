@@ -1634,6 +1634,22 @@ enum Command {
             help = "Compute, mesh, task, object, tile or ray tracing invocation global id or launch id"
         )]
         invocation: Option<Vec<u32>>,
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["X", "Y", "Z"],
+            conflicts_with_all = ["pixel", "vertex", "invocation", "primitive", "invocation_index", "tess_coord"],
+            help = "Trace every invocation of this compute workgroup"
+        )]
+        workgroup: Option<Vec<u32>>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Write the trace as JSON into this file"
+        )]
+        out: Option<PathBuf>,
+        #[arg(long, help = "Overwrite an existing export file instead of failing")]
+        force: bool,
         #[arg(long, help = "Geometry primitive or tessellation patch index to trace")]
         primitive: Option<u32>,
         #[arg(
@@ -1840,6 +1856,14 @@ enum Command {
             help = "Tessellation evaluation vertex coordinates to capture values for"
         )]
         tess_coord: Option<Vec<f32>>,
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["X", "Y", "Z"],
+            conflicts_with_all = ["pixel", "vertex", "invocation"],
+            help = "Trace every invocation of this compute workgroup"
+        )]
+        workgroup: Option<Vec<u32>>,
         #[arg(long, help = "Shader export name to instrument within a state object")]
         export: Option<String>,
         #[arg(
@@ -2964,6 +2988,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             vertex,
             instance,
             invocation,
+            workgroup,
             primitive,
             invocation_index,
             tess_coord,
@@ -2972,6 +2997,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             source,
             validate,
             json,
+            out,
+            force,
             ..
         } => {
             if export.is_some() {
@@ -2980,8 +3007,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
                 ));
             }
             let filters = parse_source_filters(&source)?;
-            let invocation = trace_invocation(
+            let scope = trace_scope(
                 stage,
+                workgroup.as_deref(),
                 pixel.as_deref(),
                 vertex,
                 instance,
@@ -2999,15 +3027,28 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             let index = select_frame(&entry.borrow(), &capture, frame)?;
             let mut data = entry.borrow_mut();
             data.attach_content(&capture, |frame_id, _, _| frame_id == index)?;
-            let trace = lampas_replay::trace::trace(
-                &data, index, event, invocation, group, validate, records,
-            )?;
-            if json {
-                let view = lampas_query::view::ShaderTraceView::new(
-                    &trace.value,
+            let trace =
+                lampas_replay::trace::trace(&data, index, event, scope, group, validate, records)?;
+            let view =
+                lampas_query::view::ShaderTraceView::new(&trace.value, trace.validation.as_ref())
+                    .with_source_filter(&filters);
+            if let Some(out) = out {
+                let text = crate::views::json(&view)?;
+                crate::content::write_file(&out, text.as_bytes(), force)?;
+                if json {
+                    return crate::finish_probe_json(text, trace.validation.as_ref());
+                }
+                return crate::finish_probe(
+                    format!(
+                        "wrote {} records={} bytes={}\n",
+                        out.display(),
+                        trace.value.records.len(),
+                        text.len()
+                    ),
                     trace.validation.as_ref(),
-                )
-                .with_source_filter(&filters);
+                );
+            }
+            if json {
                 let text = crate::views::json(&view)?;
                 return crate::finish_probe_json(text, trace.validation.as_ref());
             }
@@ -3338,6 +3379,66 @@ pub(crate) fn parse_source_filters(
                 .map_err(|message| Error::SourceFilter(format!("{spec}: {message}")))
         })
         .collect()
+}
+
+fn trace_scope(
+    stage: ShaderTraceArg,
+    workgroup: Option<&[u32]>,
+    pixel: Option<&[u32]>,
+    vertex: Option<u32>,
+    instance: u32,
+    invocation: Option<&[u32]>,
+    primitive: Option<u32>,
+    invocation_index: Option<u32>,
+    tess_coord: Option<&[f32]>,
+) -> Result<lampas_shader::trace::TraceScope, Error> {
+    use lampas_shader::trace::TraceScope;
+    if let Some(workgroup) = workgroup {
+        if !matches!(stage, ShaderTraceArg::Compute) {
+            return Err(Error::ShaderTraceSelection(
+                "workgroup tracing requires --stage compute",
+            ));
+        }
+        if pixel.is_some()
+            || vertex.is_some()
+            || invocation.is_some()
+            || primitive.is_some()
+            || invocation_index.is_some()
+            || tess_coord.is_some()
+        {
+            return Err(Error::ShaderTraceSelection(
+                "workgroup tracing cannot be combined with an invocation selection",
+            ));
+        }
+        let [x, y, z] = workgroup else {
+            return Err(Error::ShaderTraceSelection(
+                "workgroup tracing requires three workgroup coordinates",
+            ));
+        };
+        return Ok(TraceScope::Workgroup {
+            workgroup: [*x, *y, *z],
+        });
+    }
+    Ok(TraceScope::Invocation(trace_invocation(
+        stage,
+        pixel,
+        vertex,
+        instance,
+        invocation,
+        primitive,
+        invocation_index,
+        tess_coord,
+    )?))
+}
+
+pub(crate) fn trace_export(
+    out: &std::path::Path,
+    view: &lampas_query::view::ShaderTraceView,
+    force: bool,
+) -> Result<String, Error> {
+    let text = crate::views::json(view)?;
+    crate::content::write_file(out, text.as_bytes(), force)?;
+    Ok(format!("wrote {} bytes={}\n", out.display(), text.len()))
 }
 
 fn trace_invocation(

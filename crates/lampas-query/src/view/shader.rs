@@ -102,6 +102,10 @@ pub struct HeapBindingReflectionView {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
 }
 
 impl From<&HeapBindingReflection> for HeapBindingReflectionView {
@@ -111,6 +115,8 @@ impl From<&HeapBindingReflection> for HeapBindingReflectionView {
             kind: binding.kind.clone(),
             name: binding.name.clone(),
             size: binding.size,
+            index: binding.index,
+            dynamic: binding.dynamic,
         }
     }
 }

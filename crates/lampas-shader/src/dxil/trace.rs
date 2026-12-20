@@ -6,7 +6,10 @@ use crate::dxil::text::{
     EntryPoint, IrType, ModuleText, function_definition_symbol, parse_type, split_top_level,
 };
 use crate::error::{Error, Result};
-use crate::trace::{Invocation, MAX_CAPACITY, ScalarKind, TracePoint, TraceStage};
+use crate::trace::{
+    BARRIER_TAG, BarrierKind, Invocation, MAX_CAPACITY, ScalarKind, TraceMemory, TracePoint,
+    TraceScope, TraceStage,
+};
 
 pub const RECORD_BYTES: u32 = 64;
 const PAYLOAD_WORD: u32 = 2;
@@ -66,6 +69,20 @@ pub fn instrument(
     capacity: u32,
     reserved_uav_slots: u32,
 ) -> Result<Instrumented> {
+    instrument_scope(
+        ir,
+        TraceScope::Invocation(invocation),
+        capacity,
+        reserved_uav_slots,
+    )
+}
+
+pub fn instrument_scope(
+    ir: &str,
+    scope: TraceScope,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<Instrumented> {
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
@@ -77,7 +94,7 @@ pub fn instrument(
     let entry = module
         .entry_point_from_node(entry)?
         .ok_or(Error::DxilMalformed("missing entry point function"))?;
-    instrument_module(module, entry, invocation, capacity, reserved_uav_slots)
+    instrument_module(module, entry, scope, capacity, reserved_uav_slots)
 }
 
 pub fn instrument_library(
@@ -87,17 +104,38 @@ pub fn instrument_library(
     capacity: u32,
     reserved_uav_slots: u32,
 ) -> Result<Instrumented> {
+    instrument_library_scope(
+        ir,
+        export,
+        TraceScope::Invocation(invocation),
+        capacity,
+        reserved_uav_slots,
+    )
+}
+
+pub fn instrument_library_scope(
+    ir: &str,
+    export: &str,
+    scope: TraceScope,
+    capacity: u32,
+    reserved_uav_slots: u32,
+) -> Result<Instrumented> {
+    if matches!(scope, TraceScope::Workgroup { .. }) {
+        return Err(Error::DxilUnsupported(
+            "workgroup shader trace is not supported for DXIL libraries".to_owned(),
+        ));
+    }
     let lines: Vec<&str> = ir.lines().collect();
     let start = module_start(&lines)?;
     let module = ModuleText::parse(&lines[start..])?;
-    let entry = module.library_entry(export, invocation.stage())?;
-    instrument_module(module, entry, invocation, capacity, reserved_uav_slots)
+    let entry = module.library_entry(export, scope.stage())?;
+    instrument_module(module, entry, scope, capacity, reserved_uav_slots)
 }
 
 fn instrument_module(
     mut module: ModuleText,
     entry: EntryPoint,
-    invocation: Invocation,
+    scope: TraceScope,
     capacity: u32,
     reserved_uav_slots: u32,
 ) -> Result<Instrumented> {
@@ -109,6 +147,15 @@ fn instrument_module(
     }
     let (major, minor) = module.shader_model();
     let library = module.is_library();
+    if let Some(actual) = module.entry_stage(&entry)?
+        && actual != scope.stage()
+    {
+        return Err(Error::DxilUnsupported(format!(
+            "shader is a {} shader, not {}",
+            actual.name(),
+            scope.stage().name()
+        )));
+    }
     let entry_node = entry.node;
     let entry_symbol = entry.symbol;
     let resource_node = module
@@ -117,12 +164,12 @@ fn instrument_module(
         .next()
         .ok_or(Error::DxilMalformed("missing entry point metadata"))?;
     let trace_resource = module.add_trace_uav(resource_node, reserved_uav_slots, library)?;
-    module.ensure_shader_flags(entry_node, invocation)?;
+    module.ensure_shader_flags(entry_node, scope)?;
     module.ensure_type("%dx.types.Handle = type { i8* }");
     module.ensure_type("%struct.RWByteAddressBuffer = type { i32 }");
     let binding = major > 6 || (major == 6 && minor >= 6);
     let handle_lines = module.handle_access(&trace_resource, binding, library)?;
-    let guard = module.build_guard(entry_node, invocation)?;
+    let guard = module.build_guard(entry_node, scope)?;
     let debug = module.debug_resolver();
     let type_defs = parse_type_defs(&module.body);
     let mut emitter = Emitter {
@@ -131,10 +178,12 @@ fn instrument_module(
         counter_address: (capacity + 1) * RECORD_BYTES,
         type_defs: &type_defs,
         debug,
+        workgroup: scope.workgroup().is_some(),
+        barrier_sites: 0,
     };
     module.transform_function(&entry_symbol, &handle_lines, &guard, &mut emitter)?;
     let points = emitter.points;
-    if !points.is_empty() {
+    if !points.is_empty() || emitter.barrier_sites > 0 {
         module.ensure_declaration(
             "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)",
             "nounwind",
@@ -167,6 +216,27 @@ enum TypeDef {
     Struct(Vec<IrType>),
     Array(IrType, u64),
     Unknown,
+}
+
+fn barrier_kind(code: &str) -> BarrierKind {
+    let Some(open) = code.find("@dx.op.barrier(") else {
+        return BarrierKind::Control;
+    };
+    let rest = &code[open + "@dx.op.barrier(".len()..];
+    let Some(close) = rest.find(')') else {
+        return BarrierKind::Control;
+    };
+    let mode = rest[..close]
+        .split(',')
+        .nth(1)
+        .and_then(|argument| argument.split_whitespace().last())
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1);
+    if mode & 1 != 0 {
+        BarrierKind::Control
+    } else {
+        BarrierKind::Memory
+    }
 }
 
 fn append_trace_block(body: &mut Vec<String>, code: Vec<String>, index: &mut u32) -> String {
@@ -432,12 +502,16 @@ pub(crate) struct Emitter<'a> {
     counter_address: u32,
     type_defs: &'a BTreeMap<String, TypeDef>,
     debug: super::text::DxilDebug,
+    workgroup: bool,
+    barrier_sites: u32,
 }
 
 impl Emitter<'_> {
     fn instruction(&mut self, line: &str) -> Option<Vec<String>> {
         self.result_instruction(line)
             .or_else(|| self.store_output(line))
+            .or_else(|| self.store_shared(line))
+            .or_else(|| self.barrier(line))
     }
 
     fn result_instruction(&mut self, line: &str) -> Option<Vec<String>> {
@@ -468,6 +542,7 @@ impl Emitter<'_> {
             instruction: code.to_owned(),
             kind,
             components,
+            memory: TraceMemory::Register,
             source: self.debug.location(line),
         });
         Some(lines)
@@ -499,8 +574,98 @@ impl Emitter<'_> {
             instruction: code.to_owned(),
             kind,
             components,
+            memory: TraceMemory::Output,
             source: self.debug.location(line),
         });
+        Some(lines)
+    }
+
+    fn store_shared(&mut self, line: &str) -> Option<Vec<String>> {
+        if !self.workgroup {
+            return None;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(';') {
+            return None;
+        }
+        let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+        let code = crate::debug::strip_debug_attachment(code);
+        let code = code.trim_end();
+        let rest = code.strip_prefix("store ")?;
+        let fields = split_top_level(rest);
+        let pointer = fields.get(1)?;
+        if !pointer.contains("addrspace(3)") {
+            return None;
+        }
+        let (ty, remainder) = parse_type(fields.first()?.trim())?;
+        let value = remainder.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let (kind, components) = value_shape(&ty, Signedness::Default)?;
+        let point = u32::try_from(self.points.len()).ok()?;
+        let mut lines = Vec::new();
+        let mut words = Vec::new();
+        self.convert_value(&mut lines, &mut words, point, value, &ty, kind, components)?;
+        self.emit_record(&mut lines, &words, point)?;
+        self.points.push(TracePoint {
+            result_id: point,
+            instruction: code.to_owned(),
+            kind,
+            components,
+            memory: TraceMemory::Workgroup,
+            source: self.debug.location(line),
+        });
+        Some(lines)
+    }
+
+    fn barrier(&mut self, line: &str) -> Option<Vec<String>> {
+        if !self.workgroup {
+            return None;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(';') {
+            return None;
+        }
+        let code = trimmed.split(';').next().unwrap_or(trimmed).trim_end();
+        let code = crate::debug::strip_debug_attachment(code);
+        if !code.contains("@dx.op.barrier(") {
+            return None;
+        }
+        let kind = barrier_kind(&code);
+        let site = self.barrier_sites;
+        self.barrier_sites += 1;
+        let mut lines = vec![
+            format!(
+                "  %tr.bslot{site} = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %tr.h, i32 0, i32 {}, i32 undef, i32 undef, i32 1)",
+                self.counter_address
+            ),
+            format!(
+                "  %tr.bcmp{site} = icmp ult i32 %tr.bslot{site}, {}",
+                self.capacity
+            ),
+            format!(
+                "  %tr.bcl{site} = select i1 %tr.bcmp{site}, i32 %tr.bslot{site}, i32 {}",
+                self.capacity
+            ),
+            format!("  %tr.bbase{site} = shl i32 %tr.bcl{site}, 6"),
+            format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.bbase{site}, i32 undef, i32 {}, i32 undef, i32 undef, i32 undef, i8 1)",
+                BARRIER_TAG as i32
+            ),
+        ];
+        if self.workgroup {
+            lines.push(format!("  %tr.bw{site} = add i32 %tr.bbase{site}, 4"));
+            lines.push(format!("  %tr.biv{site} = add i32 %tr.ginv, 1"));
+            lines.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.bw{site}, i32 undef, i32 %tr.biv{site}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+            lines.push(format!("  %tr.bkw{site} = add i32 %tr.bbase{site}, 8"));
+            lines.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.bkw{site}, i32 undef, i32 {}, i32 undef, i32 undef, i32 undef, i8 1)",
+                kind.wire() as i32
+            ));
+        }
         Some(lines)
     }
 
@@ -524,6 +689,13 @@ impl Emitter<'_> {
         lines.push(format!(
             "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.base{point}, i32 undef, i32 {point}, i32 undef, i32 undef, i32 undef, i8 1)"
         ));
+        if self.workgroup {
+            lines.push(format!("  %tr.iw{point} = add i32 %tr.base{point}, 4"));
+            lines.push(format!("  %tr.iv{point} = add i32 %tr.ginv, 1"));
+            lines.push(format!(
+                "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.iw{point}, i32 undef, i32 %tr.iv{point}, i32 undef, i32 undef, i32 undef, i8 1)"
+            ));
+        }
         for (index, word) in words.iter().enumerate() {
             let offset = PAYLOAD_WORD * 4 + 4 * index as u32;
             lines.push(format!(
@@ -690,19 +862,17 @@ fn half_literal(value: &str) -> Option<f32> {
 }
 
 impl ModuleText {
-    pub(crate) fn ensure_shader_flags(
-        &mut self,
-        entry_node: u32,
-        invocation: Invocation,
-    ) -> Result<()> {
+    pub(crate) fn ensure_shader_flags(&mut self, entry_node: u32, scope: TraceScope) -> Result<()> {
         let mut required = 1u64 << 4;
         if !self.is_library()
             && matches!(
-                invocation,
-                Invocation::Vertex { .. }
-                    | Invocation::Geometry { .. }
-                    | Invocation::TessellationControl { .. }
-                    | Invocation::TessellationEvaluation { .. }
+                scope,
+                TraceScope::Invocation(
+                    Invocation::Vertex { .. }
+                        | Invocation::Geometry { .. }
+                        | Invocation::TessellationControl { .. }
+                        | Invocation::TessellationEvaluation { .. }
+                )
             )
         {
             required |= 1u64 << 16;
@@ -727,208 +897,231 @@ impl ModuleText {
     pub(crate) fn build_guard(
         &mut self,
         entry_node: u32,
-        invocation: Invocation,
+        scope: TraceScope,
     ) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         let mut conditions = Vec::new();
-        match invocation {
-            Invocation::Object { .. } | Invocation::Tile { .. } => {
-                return Err(Error::DxilUnsupported(format!(
-                    "stage {} cannot be traced through DXIL",
-                    invocation.stage().name()
-                )));
-            }
-            Invocation::Compute { x, y, z }
-            | Invocation::Task { x, y, z }
-            | Invocation::Mesh { x, y, z } => {
+        match scope {
+            TraceScope::Workgroup { workgroup } => {
                 self.ensure_declaration(
-                    "declare i32 @dx.op.threadId.i32(i32, i32)",
-                    "nounwind readnone",
-                );
-                lines.push("  %tr.tx = call i32 @dx.op.threadId.i32(i32 93, i32 0)".to_owned());
-                lines.push("  %tr.ty = call i32 @dx.op.threadId.i32(i32 93, i32 1)".to_owned());
-                lines.push("  %tr.tz = call i32 @dx.op.threadId.i32(i32 93, i32 2)".to_owned());
-                for (index, (register, target)) in [("%tr.tx", x), ("%tr.ty", y), ("%tr.tz", z)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let name = format!("%tr.c{index}");
-                    lines.push(format!("  {name} = icmp eq i32 {register}, {target}"));
-                    conditions.push(name);
-                }
-            }
-            Invocation::Fragment { x, y } => {
-                self.ensure_declaration(
-                    "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32)",
-                    "nounwind readnone",
-                );
-                let sig = self.ensure_signature_element(
-                    entry_node,
-                    "SV_Position",
-                    &[
-                        "i32 {id}",
-                        "!\"SV_Position\"",
-                        "i8 9",
-                        "i8 3",
-                        "!{shared}",
-                        "i8 4",
-                        "i32 1",
-                        "i8 4",
-                        "i8 {row}",
-                        "i8 0",
-                        "!{usage}",
-                    ],
-                    3,
-                )?;
-                lines.push(format!(
-                    "  %tr.px = call float @dx.op.loadInput.f32(i32 4, i32 {sig}, i32 0, i8 0, i32 undef)"
-                ));
-                lines.push(format!(
-                    "  %tr.py = call float @dx.op.loadInput.f32(i32 4, i32 {sig}, i32 0, i8 1, i32 undef)"
-                ));
-                let x0 = float_literal(x as f32);
-                let x1 = float_literal(x as f32 + 1.0);
-                let y0 = float_literal(y as f32);
-                let y1 = float_literal(y as f32 + 1.0);
-                lines.push(format!("  %tr.c0 = fcmp oge float %tr.px, {x0}"));
-                lines.push(format!("  %tr.c1 = fcmp olt float %tr.px, {x1}"));
-                lines.push(format!("  %tr.c2 = fcmp oge float %tr.py, {y0}"));
-                lines.push(format!("  %tr.c3 = fcmp olt float %tr.py, {y1}"));
-                conditions.extend(["%tr.c0", "%tr.c1", "%tr.c2", "%tr.c3"].map(str::to_owned));
-            }
-            Invocation::Vertex { vertex, instance } => {
-                self.ensure_declaration(
-                    "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)",
-                    "nounwind readnone",
-                );
-                let vertex_sig = self.ensure_signature_element(
-                    entry_node,
-                    "SV_VertexID",
-                    &[
-                        "i32 {id}",
-                        "!\"SV_VertexID\"",
-                        "i8 5",
-                        "i8 1",
-                        "!{shared}",
-                        "i8 0",
-                        "i32 1",
-                        "i8 1",
-                        "i8 {row}",
-                        "i8 0",
-                        "!{usage}",
-                    ],
-                    1,
-                )?;
-                let instance_sig = self.ensure_signature_element(
-                    entry_node,
-                    "SV_InstanceID",
-                    &[
-                        "i32 {id}",
-                        "!\"SV_InstanceID\"",
-                        "i8 5",
-                        "i8 2",
-                        "!{shared}",
-                        "i8 0",
-                        "i32 1",
-                        "i8 1",
-                        "i8 {row}",
-                        "i8 0",
-                        "!{usage}",
-                    ],
-                    1,
-                )?;
-                lines.push(format!(
-                    "  %tr.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 {vertex_sig}, i32 0, i8 0, i32 undef)"
-                ));
-                lines.push(format!(
-                    "  %tr.iid = call i32 @dx.op.loadInput.i32(i32 4, i32 {instance_sig}, i32 0, i8 0, i32 undef)"
-                ));
-                lines.push(format!("  %tr.c0 = icmp eq i32 %tr.vid, {vertex}"));
-                lines.push(format!("  %tr.c1 = icmp eq i32 %tr.iid, {instance}"));
-                conditions.extend(["%tr.c0", "%tr.c1"].map(str::to_owned));
-            }
-            Invocation::Geometry {
-                primitive,
-                invocation,
-            } => {
-                self.ensure_declaration(
-                    "declare i32 @dx.op.primitiveID.i32(i32)",
+                    "declare i32 @dx.op.groupId.i32(i32, i32)",
                     "nounwind readnone",
                 );
                 self.ensure_declaration(
-                    "declare i32 @dx.op.gsInstanceID.i32(i32)",
+                    "declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32)",
                     "nounwind readnone",
                 );
-                lines.push("  %tr.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
-                lines.push("  %tr.gid = call i32 @dx.op.gsInstanceID.i32(i32 100)".to_owned());
-                lines.push(format!("  %tr.c0 = icmp eq i32 %tr.pid, {primitive}"));
-                lines.push(format!("  %tr.c1 = icmp eq i32 %tr.gid, {invocation}"));
-                conditions.extend(["%tr.c0", "%tr.c1"].map(str::to_owned));
-            }
-            Invocation::TessellationControl { patch, vertex } => {
-                self.ensure_declaration(
-                    "declare i32 @dx.op.primitiveID.i32(i32)",
-                    "nounwind readnone",
-                );
-                self.ensure_declaration(
-                    "declare i32 @dx.op.outputControlPointID.i32(i32)",
-                    "nounwind readnone",
-                );
-                lines.push("  %tr.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
-                lines.push(
-                    "  %tr.cid = call i32 @dx.op.outputControlPointID.i32(i32 107)".to_owned(),
-                );
-                lines.push(format!("  %tr.c0 = icmp eq i32 %tr.pid, {patch}"));
-                lines.push(format!("  %tr.c1 = icmp eq i32 %tr.cid, {vertex}"));
-                conditions.extend(["%tr.c0", "%tr.c1"].map(str::to_owned));
-            }
-            Invocation::TessellationEvaluation { patch, coord } => {
-                self.ensure_declaration(
-                    "declare i32 @dx.op.primitiveID.i32(i32)",
-                    "nounwind readnone",
-                );
-                self.ensure_declaration(
-                    "declare float @dx.op.domainLocation.f32(i32, i8)",
-                    "nounwind readnone",
-                );
-                lines.push("  %tr.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
-                lines.push(format!("  %tr.c0 = icmp eq i32 %tr.pid, {patch}"));
-                conditions.push("%tr.c0".to_owned());
-                for (component, target) in coord.into_iter().enumerate() {
+                for (component, target) in workgroup.into_iter().enumerate() {
                     lines.push(format!(
-                        "  %tr.d{component} = call float @dx.op.domainLocation.f32(i32 105, i8 {component})"
-                    ));
-                    let lower = float_literal(target - 1.0e-6f32);
-                    let upper = float_literal(target + 1.0e-6f32);
-                    let low_compare = format!("%tr.cl{component}");
-                    let high_compare = format!("%tr.ch{component}");
-                    let match_name = format!("%tr.cm{component}");
-                    lines.push(format!(
-                        "  {low_compare} = fcmp oge float %tr.d{component}, {lower}"
-                    ));
-                    lines.push(format!(
-                        "  {high_compare} = fcmp ole float %tr.d{component}, {upper}"
-                    ));
-                    lines.push(format!(
-                        "  {match_name} = and i1 {low_compare}, {high_compare}"
-                    ));
-                    conditions.push(match_name);
-                }
-            }
-            Invocation::Ray { x, y, z, .. } => {
-                self.ensure_declaration(
-                    "declare i32 @dx.op.dispatchRaysIndex.i32(i32, i8)",
-                    "nounwind readnone",
-                );
-                for (component, target) in [x, y, z].into_iter().enumerate() {
-                    lines.push(format!(
-                        "  %tr.r{component} = call i32 @dx.op.dispatchRaysIndex.i32(i32 145, i8 {component})"
+                        "  %tr.g{component} = call i32 @dx.op.groupId.i32(i32 94, i32 {component})"
                     ));
                     let name = format!("%tr.c{component}");
-                    lines.push(format!("  {name} = icmp eq i32 %tr.r{component}, {target}"));
+                    lines.push(format!("  {name} = icmp eq i32 %tr.g{component}, {target}"));
                     conditions.push(name);
                 }
+                lines.push(
+                    "  %tr.inv = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)".to_owned(),
+                );
             }
+            TraceScope::Invocation(invocation) => match invocation {
+                Invocation::Object { .. } | Invocation::Tile { .. } => {
+                    return Err(Error::DxilUnsupported(format!(
+                        "stage {} cannot be traced through DXIL",
+                        invocation.stage().name()
+                    )));
+                }
+                Invocation::Compute { x, y, z }
+                | Invocation::Task { x, y, z }
+                | Invocation::Mesh { x, y, z } => {
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.threadId.i32(i32, i32)",
+                        "nounwind readnone",
+                    );
+                    lines.push("  %tr.tx = call i32 @dx.op.threadId.i32(i32 93, i32 0)".to_owned());
+                    lines.push("  %tr.ty = call i32 @dx.op.threadId.i32(i32 93, i32 1)".to_owned());
+                    lines.push("  %tr.tz = call i32 @dx.op.threadId.i32(i32 93, i32 2)".to_owned());
+                    for (index, (register, target)) in [("%tr.tx", x), ("%tr.ty", y), ("%tr.tz", z)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let name = format!("%tr.c{index}");
+                        lines.push(format!("  {name} = icmp eq i32 {register}, {target}"));
+                        conditions.push(name);
+                    }
+                }
+                Invocation::Fragment { x, y } => {
+                    self.ensure_declaration(
+                        "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32)",
+                        "nounwind readnone",
+                    );
+                    let sig = self.ensure_signature_element(
+                        entry_node,
+                        "SV_Position",
+                        &[
+                            "i32 {id}",
+                            "!\"SV_Position\"",
+                            "i8 9",
+                            "i8 3",
+                            "!{shared}",
+                            "i8 4",
+                            "i32 1",
+                            "i8 4",
+                            "i8 {row}",
+                            "i8 0",
+                            "!{usage}",
+                        ],
+                        3,
+                    )?;
+                    lines.push(format!(
+                    "  %tr.px = call float @dx.op.loadInput.f32(i32 4, i32 {sig}, i32 0, i8 0, i32 undef)"
+                ));
+                    lines.push(format!(
+                    "  %tr.py = call float @dx.op.loadInput.f32(i32 4, i32 {sig}, i32 0, i8 1, i32 undef)"
+                ));
+                    let x0 = float_literal(x as f32);
+                    let x1 = float_literal(x as f32 + 1.0);
+                    let y0 = float_literal(y as f32);
+                    let y1 = float_literal(y as f32 + 1.0);
+                    lines.push(format!("  %tr.c0 = fcmp oge float %tr.px, {x0}"));
+                    lines.push(format!("  %tr.c1 = fcmp olt float %tr.px, {x1}"));
+                    lines.push(format!("  %tr.c2 = fcmp oge float %tr.py, {y0}"));
+                    lines.push(format!("  %tr.c3 = fcmp olt float %tr.py, {y1}"));
+                    conditions.extend(["%tr.c0", "%tr.c1", "%tr.c2", "%tr.c3"].map(str::to_owned));
+                }
+                Invocation::Vertex { vertex, instance } => {
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)",
+                        "nounwind readnone",
+                    );
+                    let vertex_sig = self.ensure_signature_element(
+                        entry_node,
+                        "SV_VertexID",
+                        &[
+                            "i32 {id}",
+                            "!\"SV_VertexID\"",
+                            "i8 5",
+                            "i8 1",
+                            "!{shared}",
+                            "i8 0",
+                            "i32 1",
+                            "i8 1",
+                            "i8 {row}",
+                            "i8 0",
+                            "!{usage}",
+                        ],
+                        1,
+                    )?;
+                    let instance_sig = self.ensure_signature_element(
+                        entry_node,
+                        "SV_InstanceID",
+                        &[
+                            "i32 {id}",
+                            "!\"SV_InstanceID\"",
+                            "i8 5",
+                            "i8 2",
+                            "!{shared}",
+                            "i8 0",
+                            "i32 1",
+                            "i8 1",
+                            "i8 {row}",
+                            "i8 0",
+                            "!{usage}",
+                        ],
+                        1,
+                    )?;
+                    lines.push(format!(
+                    "  %tr.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 {vertex_sig}, i32 0, i8 0, i32 undef)"
+                ));
+                    lines.push(format!(
+                    "  %tr.iid = call i32 @dx.op.loadInput.i32(i32 4, i32 {instance_sig}, i32 0, i8 0, i32 undef)"
+                ));
+                    lines.push(format!("  %tr.c0 = icmp eq i32 %tr.vid, {vertex}"));
+                    lines.push(format!("  %tr.c1 = icmp eq i32 %tr.iid, {instance}"));
+                    conditions.extend(["%tr.c0", "%tr.c1"].map(str::to_owned));
+                }
+                Invocation::Geometry {
+                    primitive,
+                    invocation,
+                } => {
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.primitiveID.i32(i32)",
+                        "nounwind readnone",
+                    );
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.gsInstanceID.i32(i32)",
+                        "nounwind readnone",
+                    );
+                    lines.push("  %tr.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
+                    lines.push("  %tr.gid = call i32 @dx.op.gsInstanceID.i32(i32 100)".to_owned());
+                    lines.push(format!("  %tr.c0 = icmp eq i32 %tr.pid, {primitive}"));
+                    lines.push(format!("  %tr.c1 = icmp eq i32 %tr.gid, {invocation}"));
+                    conditions.extend(["%tr.c0", "%tr.c1"].map(str::to_owned));
+                }
+                Invocation::TessellationControl { patch, vertex } => {
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.primitiveID.i32(i32)",
+                        "nounwind readnone",
+                    );
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.outputControlPointID.i32(i32)",
+                        "nounwind readnone",
+                    );
+                    lines.push("  %tr.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
+                    lines.push(
+                        "  %tr.cid = call i32 @dx.op.outputControlPointID.i32(i32 107)".to_owned(),
+                    );
+                    lines.push(format!("  %tr.c0 = icmp eq i32 %tr.pid, {patch}"));
+                    lines.push(format!("  %tr.c1 = icmp eq i32 %tr.cid, {vertex}"));
+                    conditions.extend(["%tr.c0", "%tr.c1"].map(str::to_owned));
+                }
+                Invocation::TessellationEvaluation { patch, coord } => {
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.primitiveID.i32(i32)",
+                        "nounwind readnone",
+                    );
+                    self.ensure_declaration(
+                        "declare float @dx.op.domainLocation.f32(i32, i8)",
+                        "nounwind readnone",
+                    );
+                    lines.push("  %tr.pid = call i32 @dx.op.primitiveID.i32(i32 108)".to_owned());
+                    lines.push(format!("  %tr.c0 = icmp eq i32 %tr.pid, {patch}"));
+                    conditions.push("%tr.c0".to_owned());
+                    for (component, target) in coord.into_iter().enumerate() {
+                        lines.push(format!(
+                        "  %tr.d{component} = call float @dx.op.domainLocation.f32(i32 105, i8 {component})"
+                    ));
+                        let lower = float_literal(target - 1.0e-6f32);
+                        let upper = float_literal(target + 1.0e-6f32);
+                        let low_compare = format!("%tr.cl{component}");
+                        let high_compare = format!("%tr.ch{component}");
+                        let match_name = format!("%tr.cm{component}");
+                        lines.push(format!(
+                            "  {low_compare} = fcmp oge float %tr.d{component}, {lower}"
+                        ));
+                        lines.push(format!(
+                            "  {high_compare} = fcmp ole float %tr.d{component}, {upper}"
+                        ));
+                        lines.push(format!(
+                            "  {match_name} = and i1 {low_compare}, {high_compare}"
+                        ));
+                        conditions.push(match_name);
+                    }
+                }
+                Invocation::Ray { x, y, z, .. } => {
+                    self.ensure_declaration(
+                        "declare i32 @dx.op.dispatchRaysIndex.i32(i32, i8)",
+                        "nounwind readnone",
+                    );
+                    for (component, target) in [x, y, z].into_iter().enumerate() {
+                        lines.push(format!(
+                        "  %tr.r{component} = call i32 @dx.op.dispatchRaysIndex.i32(i32 145, i8 {component})"
+                    ));
+                        let name = format!("%tr.c{component}");
+                        lines.push(format!("  {name} = icmp eq i32 %tr.r{component}, {target}"));
+                        conditions.push(name);
+                    }
+                }
+            },
         }
         let mut current = conditions
             .first()
@@ -1628,5 +1821,120 @@ attributes #0 = { nounwind readnone }
         assert_eq!(entry_export_name("\\01?RayGen@@YAXXZ"), "RayGen");
         assert_eq!(entry_export_name("\u{1}?Miss@@YAXUPayload@@@Z"), "Miss");
         assert_eq!(entry_export_name("main"), "main");
+    }
+
+    const WORKGROUP_IR: &str = r#"target datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+target triple = "dxil-ms-dx"
+
+%dx.types.Handle = type { i8* }
+%struct.RWByteAddressBuffer = type { i32 }
+
+@"\01?shared_data@@3PAIA" = internal addrspace(3) global [64 x i32] undef, align 4
+
+define void @main() {
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %2 = call i32 @dx.op.threadId.i32(i32 93, i32 0)
+  %3 = add i32 %2, 1
+  %4 = getelementptr [64 x i32], [64 x i32] addrspace(3)* @"\01?shared_data@@3PAIA", i32 0, i32 %2
+  store i32 %3, i32 addrspace(3)* %4, align 4
+  call void @dx.op.barrier(i32 80, i32 9)
+  %5 = load i32, i32 addrspace(3)* %4, align 4
+  %6 = call i32 @dx.op.waveActiveOp.i32(i32 119, i32 %5, i8 0, i8 1)
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %1, i32 0, i32 undef, i32 %6, i32 undef, i32 undef, i32 undef, i8 1)
+  ret void
+}
+
+declare i32 @dx.op.threadId.i32(i32, i32) #0
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #1
+declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8) #2
+declare void @dx.op.barrier(i32, i32) #3
+declare i32 @dx.op.waveActiveOp.i32(i32, i32, i8, i8) #0
+
+attributes #0 = { nounwind readnone }
+attributes #1 = { nounwind readonly }
+attributes #2 = { nounwind }
+attributes #3 = { noduplicate nounwind }
+
+!llvm.ident = !{!0}
+!dx.version = !{!1}
+!dx.shaderModel = !{!2}
+!dx.resources = !{!3}
+!dx.entryPoints = !{!7}
+
+!0 = !{!"dxc(private) 1.8.0.5049 (d72f75ee3)"}
+!1 = !{i32 1, i32 0}
+!2 = !{!"cs", i32 6, i32 0}
+!3 = !{null, !4, null, null}
+!4 = !{!5}
+!5 = !{i32 0, %struct.RWByteAddressBuffer* undef, !"", i32 0, i32 0, i32 1, i32 11, i1 false, i1 false, i1 false, null}
+!6 = !{i32 0, i64 16, i32 4}
+!7 = !{void ()* @main, !"main", null, !3, !6}
+"#;
+
+    #[test]
+    fn workgroup_scope_instruments_group_guard_barriers_and_shared_stores() {
+        let result = instrument_scope(
+            WORKGROUP_IR,
+            TraceScope::Workgroup {
+                workgroup: [2, 0, 1],
+            },
+            8,
+            0,
+        )
+        .expect("instrumented workgroup shader");
+        let memories: Vec<TraceMemory> = result.points.iter().map(|point| point.memory).collect();
+        assert_eq!(
+            memories,
+            vec![
+                TraceMemory::Register,
+                TraceMemory::Register,
+                TraceMemory::Workgroup,
+                TraceMemory::Register,
+                TraceMemory::Register,
+            ]
+        );
+        assert!(result.points[2].instruction.starts_with("store i32"));
+        assert!(
+            result
+                .ir
+                .contains("%tr.gg0 = call i32 @dx.op.groupId.i32(i32 94, i32 0)")
+        );
+        assert!(result.ir.contains("icmp eq i32 %tr.gg0, 2"));
+        assert!(
+            result
+                .ir
+                .contains("%tr.gg2 = call i32 @dx.op.groupId.i32(i32 94, i32 2)")
+        );
+        assert!(result.ir.contains("icmp eq i32 %tr.gg2, 1"));
+        assert!(
+            result
+                .ir
+                .contains("%tr.ginv = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)")
+        );
+        assert!(result.ir.contains("add i32 %tr.ginv, 1"));
+        assert!(
+            result
+                .ir
+                .contains(&format!("i32 {}", (crate::trace::BARRIER_TAG as i32)))
+        );
+        assert!(
+            result
+                .ir
+                .contains("i32 78, %dx.types.Handle %tr.h, i32 0, i32 576")
+        );
+    }
+
+    #[test]
+    fn workgroup_scope_rejects_non_compute_shaders() {
+        let error = instrument_scope(
+            FRAGMENT_IR,
+            TraceScope::Workgroup {
+                workgroup: [0, 0, 0],
+            },
+            8,
+            0,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not compute"), "{error}");
     }
 }

@@ -4,7 +4,7 @@ use lampas_shader::Error;
 use lampas_shader::rewrite::load_module;
 use lampas_shader::trace::{
     Invocation, MAX_CAPACITY, PAYLOAD_WORD, RECORD_BYTES, ScalarKind, ScalarValue, TraceConfig,
-    TracePoint, TraceStage, decode_records, instrument,
+    TraceMemory, TracePoint, TraceScope, TraceStage, decode_records, instrument,
 };
 use rspirv::dr::Operand;
 use rspirv::spirv::{
@@ -100,7 +100,7 @@ fn instrument_guards_compute_entry_and_traces_scalar_results() {
     let instrumented = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 1, y: 2, z: 3 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 1, y: 2, z: 3 }),
             capacity: 8,
             spec_id: None,
         },
@@ -330,7 +330,7 @@ fn instrument_attaches_spirv_source_locations_and_extracts_sources() {
     let instrumented = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 8,
             spec_id: None,
         },
@@ -354,7 +354,7 @@ fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
     let instrumented = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Fragment { x: 3, y: 4 },
+            scope: TraceScope::Invocation(Invocation::Fragment { x: 3, y: 4 }),
             capacity: 16,
             spec_id: None,
         },
@@ -400,7 +400,7 @@ fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
     let error = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Fragment { x: 0, y: 0 },
+            scope: TraceScope::Invocation(Invocation::Fragment { x: 0, y: 0 }),
             capacity: 0,
             spec_id: None,
         },
@@ -413,10 +413,10 @@ fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
     let error = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Vertex {
+            scope: TraceScope::Invocation(Invocation::Vertex {
                 vertex: 0,
                 instance: 0,
-            },
+            }),
             capacity: 4,
             spec_id: None,
         },
@@ -426,7 +426,7 @@ fn instrument_fragment_reuses_frag_coord_and_rejects_bad_requests() {
     let error = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Fragment { x: 0, y: 0 },
+            scope: TraceScope::Invocation(Invocation::Fragment { x: 0, y: 0 }),
             capacity: 4,
             spec_id: None,
         },
@@ -440,7 +440,7 @@ fn instrument_traces_output_variable_stores() {
     let instrumented = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Fragment { x: 3, y: 4 },
+            scope: TraceScope::Invocation(Invocation::Fragment { x: 3, y: 4 }),
             capacity: 16,
             spec_id: None,
         },
@@ -484,6 +484,7 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%1 = OpConstant %uint 42".to_owned(),
             kind: ScalarKind::Uint32,
             components: 1,
+            memory: TraceMemory::Register,
             source: None,
         },
         TracePoint {
@@ -491,6 +492,7 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%2 = OpCompositeConstruct %v3float".to_owned(),
             kind: ScalarKind::Float32,
             components: 3,
+            memory: TraceMemory::Register,
             source: None,
         },
         TracePoint {
@@ -498,6 +500,7 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%3 = OpFOrdLessThan %bool".to_owned(),
             kind: ScalarKind::Bool,
             components: 1,
+            memory: TraceMemory::Register,
             source: None,
         },
         TracePoint {
@@ -505,6 +508,7 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%4 = OpISub %int".to_owned(),
             kind: ScalarKind::Int32,
             components: 1,
+            memory: TraceMemory::Register,
             source: None,
         },
         TracePoint {
@@ -512,6 +516,7 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%5 = OpConvertSToF %double".to_owned(),
             kind: ScalarKind::Float64,
             components: 1,
+            memory: TraceMemory::Register,
             source: None,
         },
         TracePoint {
@@ -519,6 +524,7 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             instruction: "%6 = OpSNegate %long".to_owned(),
             kind: ScalarKind::Int64,
             components: 1,
+            memory: TraceMemory::Register,
             source: None,
         },
     ];
@@ -548,23 +554,20 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
     assert_eq!(records.len(), 6);
     assert_eq!(
         records[0],
-        lampas_shader::trace::TraceRecord {
-            point: 0,
-            values: vec![ScalarValue::Uint32(42)],
-        }
+        lampas_shader::trace::TraceRecord::point(None, 0, vec![ScalarValue::Uint32(42)])
     );
     assert_eq!(
-        records[1].values,
+        records[1].event.values(),
         vec![
             ScalarValue::Float32(1.5),
             ScalarValue::Float32(-2.25),
             ScalarValue::Float32(0.0),
         ]
     );
-    assert_eq!(records[2].values, vec![ScalarValue::Bool(true)]);
-    assert_eq!(records[3].values, vec![ScalarValue::Int32(-7)]);
-    assert_eq!(records[4].values, vec![ScalarValue::Float64(-3.5)]);
-    assert_eq!(records[5].values, vec![ScalarValue::Int64(-9)]);
+    assert_eq!(records[2].event.values(), vec![ScalarValue::Bool(true)]);
+    assert_eq!(records[3].event.values(), vec![ScalarValue::Int32(-7)]);
+    assert_eq!(records[4].event.values(), vec![ScalarValue::Float64(-3.5)]);
+    assert_eq!(records[5].event.values(), vec![ScalarValue::Int64(-9)]);
 
     let scratch = capacity as usize * RECORD_BYTES as usize;
     bytes[scratch..scratch + 4].copy_from_slice(&7u32.to_le_bytes());
@@ -716,10 +719,10 @@ fn instrument_guards_geometry_and_tessellation_stages() {
     let instrumented = instrument(
         &geometry,
         &TraceConfig {
-            invocation: Invocation::Geometry {
+            scope: TraceScope::Invocation(Invocation::Geometry {
                 primitive: 2,
                 invocation: 1,
-            },
+            }),
             capacity: 4,
             spec_id: None,
         },
@@ -743,10 +746,10 @@ fn instrument_guards_geometry_and_tessellation_stages() {
     let instrumented = instrument(
         &control,
         &TraceConfig {
-            invocation: Invocation::TessellationControl {
+            scope: TraceScope::Invocation(Invocation::TessellationControl {
                 patch: 3,
                 vertex: 0,
-            },
+            }),
             capacity: 4,
             spec_id: None,
         },
@@ -771,10 +774,10 @@ fn instrument_guards_geometry_and_tessellation_stages() {
     let instrumented = instrument(
         &evaluation,
         &TraceConfig {
-            invocation: Invocation::TessellationEvaluation {
+            scope: TraceScope::Invocation(Invocation::TessellationEvaluation {
                 patch: 4,
                 coord: [0.25, 0.5, 0.25],
-            },
+            }),
             capacity: 4,
             spec_id: None,
         },
@@ -789,7 +792,7 @@ fn instrument_guards_geometry_and_tessellation_stages() {
     let error = instrument(
         &geometry,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 4,
             spec_id: None,
         },
@@ -818,7 +821,7 @@ fn instrument_guards_mesh_and_task_stages_and_describes_invocations() {
     let instrumented = instrument(
         &mesh,
         &TraceConfig {
-            invocation: Invocation::Mesh { x: 1, y: 2, z: 3 },
+            scope: TraceScope::Invocation(Invocation::Mesh { x: 1, y: 2, z: 3 }),
             capacity: 4,
             spec_id: None,
         },
@@ -839,7 +842,7 @@ fn instrument_guards_mesh_and_task_stages_and_describes_invocations() {
     let instrumented = instrument(
         &task,
         &TraceConfig {
-            invocation: Invocation::Task { x: 4, y: 5, z: 6 },
+            scope: TraceScope::Invocation(Invocation::Task { x: 4, y: 5, z: 6 }),
             capacity: 4,
             spec_id: None,
         },
@@ -933,7 +936,7 @@ fn instrument_guards_ray_tracing_stages_by_launch_id() {
         let instrumented = instrument(
             &source,
             &TraceConfig {
-                invocation,
+                scope: TraceScope::Invocation(invocation),
                 capacity: 4,
                 spec_id: None,
             },
@@ -988,12 +991,12 @@ fn instrument_guards_ray_tracing_stages_by_launch_id() {
     let error = instrument(
         &wrong,
         &TraceConfig {
-            invocation: Invocation::Ray {
+            scope: TraceScope::Invocation(Invocation::Ray {
                 stage: TraceStage::Miss,
                 x: 0,
                 y: 0,
                 z: 0,
-            },
+            }),
             capacity: 4,
             spec_id: None,
         },
@@ -1044,7 +1047,7 @@ fn instrument_preserves_branches_and_remaps_phi_predecessors() {
     let instrumented = instrument(
         &source,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 4,
             spec_id: None,
         },
@@ -1153,7 +1156,7 @@ fn trace_instruments_16_bit_scalar_values_and_decodes_them() {
     let traced = instrument(
         &words,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 8,
             spec_id: None,
         },
@@ -1182,7 +1185,234 @@ fn trace_instruments_16_bit_scalar_values_and_decodes_them() {
     write_record(&mut bytes, 2, 2, &[7]);
     let (records, truncated) = decode_records(&traced.points, &bytes, capacity).unwrap();
     assert!(!truncated);
-    assert_eq!(records[0].values, vec![ScalarValue::Float16(1.5)]);
-    assert_eq!(records[1].values, vec![ScalarValue::Int16(-3)]);
-    assert_eq!(records[2].values, vec![ScalarValue::Uint16(7)]);
+    assert_eq!(records[0].event.values(), vec![ScalarValue::Float16(1.5)]);
+    assert_eq!(records[1].event.values(), vec![ScalarValue::Int16(-3)]);
+    assert_eq!(records[2].event.values(), vec![ScalarValue::Uint16(7)]);
+}
+
+fn workgroup_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 4, 1, 1],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeInt, &[3, 32, 0]));
+    words.extend(inst(Op::TypeFunction, &[4, 2]));
+    words.extend(inst(
+        Op::TypePointer,
+        &[5, StorageClass::Workgroup as u32, 3],
+    ));
+    words.extend(inst(Op::Constant, &[3, 6, 0]));
+    words.extend(inst(Op::Constant, &[3, 7, 1]));
+    words.extend(inst(Op::Variable, &[5, 10, StorageClass::Workgroup as u32]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 4]));
+    words.extend(inst(Op::Label, &[20]));
+    words.extend(inst(Op::Load, &[3, 21, 10]));
+    words.extend(inst(Op::IAdd, &[3, 22, 21, 7]));
+    words.extend(inst(Op::Store, &[10, 22]));
+    words.extend(inst(
+        Op::ControlBarrier,
+        &[
+            rspirv::spirv::Scope::Workgroup as u32,
+            rspirv::spirv::Scope::Workgroup as u32,
+            rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE.bits()
+                | rspirv::spirv::MemorySemantics::WORKGROUP_MEMORY.bits(),
+        ],
+    ));
+    words.extend(inst(
+        Op::MemoryBarrier,
+        &[
+            rspirv::spirv::Scope::Workgroup as u32,
+            rspirv::spirv::MemorySemantics::WORKGROUP_MEMORY.bits(),
+        ],
+    ));
+    words.extend(inst(Op::Load, &[3, 23, 10]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+#[test]
+fn workgroup_scope_instruments_workgroup_guard_barrier_and_shared_stores() {
+    let source = workgroup_module();
+    let instrumented = instrument(
+        &source,
+        &TraceConfig {
+            scope: TraceScope::Workgroup {
+                workgroup: [2, 3, 4],
+            },
+            capacity: 8,
+            spec_id: None,
+        },
+    )
+    .unwrap();
+    let memories: Vec<TraceMemory> = instrumented
+        .points
+        .iter()
+        .map(|point| point.memory)
+        .collect();
+    assert_eq!(
+        memories,
+        vec![
+            TraceMemory::Register,
+            TraceMemory::Register,
+            TraceMemory::Workgroup,
+            TraceMemory::Register,
+        ]
+    );
+    assert_eq!(instrumented.points[2].kind, ScalarKind::Uint32);
+    assert_eq!(instrumented.points[2].result_id, 22);
+    assert!(instrumented.points[2].instruction.contains("OpStore"));
+
+    let module = load_module(&instrumented.spirv).unwrap();
+    let builtins = builtins_of(&module);
+    assert!(builtins.contains(&BuiltIn::WorkgroupId));
+    assert!(builtins.contains(&BuiltIn::LocalInvocationIndex));
+    assert!(!builtins.contains(&BuiltIn::GlobalInvocationId));
+    assert_eq!(
+        builtins
+            .iter()
+            .filter(|builtin| **builtin == BuiltIn::WorkgroupId)
+            .count(),
+        1
+    );
+    assert!(
+        module.types_global_values.iter().any(|instruction| {
+            instruction.class.opcode == Op::Constant
+                && matches!(
+                    instruction.operands.as_slice(),
+                    [Operand::LiteralBit32(value)] if *value == lampas_shader::trace::BARRIER_TAG
+                )
+        }),
+        "barrier marker constant is missing"
+    );
+}
+
+#[test]
+fn decode_records_reads_invocations_and_barrier_markers() {
+    let points = vec![TracePoint {
+        result_id: 1,
+        instruction: "%1 = OpLoad %uint".to_owned(),
+        kind: ScalarKind::Uint32,
+        components: 1,
+        memory: TraceMemory::Register,
+        source: None,
+    }];
+    let capacity = 4u32;
+    let mut bytes = vec![0xFFu8; (capacity as usize + 1) * RECORD_BYTES as usize];
+    let write = |bytes: &mut [u8], slot: u32, tag: u32, invocation: u32, payload: u32| {
+        let base = slot as usize * RECORD_BYTES as usize;
+        bytes[base..base + 4].copy_from_slice(&tag.to_le_bytes());
+        bytes[base + 4..base + 8]
+            .copy_from_slice(&lampas_shader::trace::invocation_wire(invocation).to_le_bytes());
+        bytes[base + 8..base + 12].copy_from_slice(&payload.to_le_bytes());
+    };
+    write(&mut bytes, 0, 0, 2, 42);
+    write(
+        &mut bytes,
+        1,
+        lampas_shader::trace::BARRIER_TAG,
+        2,
+        lampas_shader::trace::BarrierKind::Memory.wire(),
+    );
+    write(&mut bytes, 2, 0, 0, 7);
+    let (records, truncated) = decode_records(&points, &bytes, capacity).unwrap();
+    assert!(!truncated);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].event.point(), Some(0));
+    assert_eq!(records[0].invocation, Some(2));
+    assert_eq!(records[0].event.values(), vec![ScalarValue::Uint32(42)]);
+    assert_eq!(
+        records[1].event,
+        lampas_shader::trace::TraceEvent::Barrier {
+            kind: lampas_shader::trace::BarrierKind::Memory
+        }
+    );
+    assert_eq!(records[1].invocation, Some(2));
+    assert_eq!(records[2].invocation, Some(0));
+    assert_eq!(records[2].event.values(), vec![ScalarValue::Uint32(7)]);
+}
+
+#[test]
+fn workgroup_simulation_orders_phases_by_invocation_and_barriers() {
+    use lampas_core::ObjectId;
+    let trace = lampas_shader::trace::Trace {
+        pipeline: ObjectId::from_raw(1),
+        shader: ObjectId::from_raw(2),
+        shader_object: false,
+        stage: TraceStage::Compute,
+        group: None,
+        scope: TraceScope::Workgroup {
+            workgroup: [0, 0, 0],
+        },
+        points: vec![TracePoint {
+            result_id: 1,
+            instruction: "%1 = OpIAdd %uint".to_owned(),
+            kind: ScalarKind::Uint32,
+            components: 1,
+            memory: TraceMemory::Register,
+            source: None,
+        }],
+        records: vec![
+            lampas_shader::trace::TraceRecord::point(Some(0), 0, vec![ScalarValue::Uint32(1)]),
+            lampas_shader::trace::TraceRecord::point(Some(1), 0, vec![ScalarValue::Uint32(2)]),
+            lampas_shader::trace::TraceRecord::barrier(
+                Some(0),
+                lampas_shader::trace::BarrierKind::Control,
+            ),
+            lampas_shader::trace::TraceRecord::barrier(
+                Some(1),
+                lampas_shader::trace::BarrierKind::Control,
+            ),
+            lampas_shader::trace::TraceRecord::point(Some(0), 0, vec![ScalarValue::Uint32(3)]),
+            lampas_shader::trace::TraceRecord::point(Some(1), 0, vec![ScalarValue::Uint32(4)]),
+        ],
+        capacity: 16,
+        truncated: false,
+    };
+    let simulation = trace.simulate().expect("workgroup simulation");
+    assert_eq!(simulation.invocations, vec![0, 1]);
+    assert!(simulation.consistent);
+    assert_eq!(simulation.phases.len(), 2);
+    assert_eq!(simulation.phases[0].records, vec![0, 1]);
+    assert_eq!(simulation.phases[0].barriers, vec![0, 1]);
+    assert_eq!(simulation.phases[1].records, vec![4, 5]);
+    assert!(simulation.phases[1].barriers.is_empty());
+
+    let mut inconsistent = lampas_shader::trace::Trace {
+        pipeline: ObjectId::from_raw(1),
+        shader: ObjectId::from_raw(2),
+        shader_object: false,
+        stage: TraceStage::Compute,
+        group: None,
+        scope: TraceScope::Workgroup {
+            workgroup: [0, 0, 0],
+        },
+        points: trace.points.clone(),
+        records: trace.records.clone(),
+        capacity: 16,
+        truncated: false,
+    };
+    inconsistent.records.remove(3);
+    let simulation = inconsistent.simulate().expect("workgroup simulation");
+    assert!(!simulation.consistent);
+    let single = lampas_shader::trace::Trace {
+        pipeline: ObjectId::from_raw(1),
+        shader: ObjectId::from_raw(2),
+        shader_object: false,
+        stage: TraceStage::Compute,
+        group: None,
+        scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
+        points: trace.points.clone(),
+        records: trace.records.clone(),
+        capacity: 16,
+        truncated: false,
+    };
+    assert!(single.simulate().is_none());
 }

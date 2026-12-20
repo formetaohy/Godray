@@ -32,6 +32,8 @@ pub struct HeapBindingReflection {
     pub kind: String,
     pub name: String,
     pub size: Option<u32>,
+    pub index: Option<u32>,
+    pub dynamic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +185,12 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                 quote(&binding.kind),
                 quote(&binding.name)
             );
+            if let Some(index) = binding.index {
+                let _ = write!(out, " index={index}");
+            }
+            if binding.dynamic {
+                out.push_str(" dynamic=1");
+            }
             if let Some(size) = binding.size {
                 let _ = write!(out, " size={size}");
             }

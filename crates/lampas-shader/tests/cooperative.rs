@@ -2,7 +2,7 @@ use lampas_shader::access::{self, Binding, BindingClass};
 use lampas_shader::access_trace;
 use lampas_shader::reflect::ShaderStage;
 use lampas_shader::rewrite::{TypeIndex, TypeNode, load_module};
-use lampas_shader::trace::{self, Invocation, TraceConfig};
+use lampas_shader::trace::{self, Invocation, TraceConfig, TraceScope};
 use lampas_shader::{Disassembly, Reflection};
 use rspirv::spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
@@ -186,7 +186,7 @@ fn check(words: &[u32]) {
     let traced = trace::instrument(
         words,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 8,
             spec_id: None,
         },
@@ -324,7 +324,7 @@ fn cooperative_vector_nv_reflects_accesses_instruments_and_traces() {
     let traced = trace::instrument(
         &words,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 8,
             spec_id: None,
         },
@@ -537,7 +537,7 @@ fn ext_cooperative_vector_reflects_disassembles_accesses_instruments_and_traces(
     let traced = trace::instrument(
         &words,
         &TraceConfig {
-            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            scope: TraceScope::Invocation(Invocation::Compute { x: 0, y: 0, z: 0 }),
             capacity: 16,
             spec_id: None,
         },

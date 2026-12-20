@@ -2469,6 +2469,7 @@ pub fn shader_trace_filtered(
     trace: &lampas_replay::trace::Trace,
     filters: &[lampas_shader::debug::SourceFilter],
 ) -> String {
+    use lampas_shader::trace::TraceEvent;
     let group = trace
         .group
         .map(|index| format!(" group {index}"))
@@ -2480,19 +2481,57 @@ pub fn shader_trace_filtered(
             if filters.is_empty() {
                 return true;
             }
-            trace
-                .points
-                .get(record.point as usize)
-                .and_then(|point| point.source.as_ref())
-                .is_some_and(|source| filters.iter().any(|filter| filter.matches(source)))
+            match &record.event {
+                TraceEvent::Point { point, .. } => trace
+                    .points
+                    .get(*point as usize)
+                    .and_then(|point| point.source.as_ref())
+                    .is_some_and(|source| filters.iter().any(|filter| filter.matches(source))),
+                TraceEvent::Barrier { .. } => false,
+            }
         })
         .collect();
-    let mut out = if trace.shader_object {
+    let workgroup = trace.scope.workgroup();
+    let simulation = trace.simulate();
+    let mut out = if let Some(workgroup) = workgroup {
+        let phases = simulation
+            .as_ref()
+            .map_or(0, |simulation| simulation.phases.len());
+        let consistent = simulation
+            .as_ref()
+            .is_some_and(|simulation| simulation.consistent);
+        let invocations = simulation
+            .as_ref()
+            .map_or(0, |simulation| simulation.invocations.len());
+        let header = format!(
+            "stage {}{group} scope workgroup={},{},{} invocations {invocations} phases {phases} consistent {} records {} capacity {} truncated {}",
+            trace.stage.name(),
+            workgroup[0],
+            workgroup[1],
+            workgroup[2],
+            flag(consistent),
+            records.len(),
+            trace.capacity,
+            flag(trace.truncated),
+        );
+        if trace.shader_object {
+            format!("trace shaderObject {} {header}\n", trace.pipeline)
+        } else {
+            format!(
+                "trace pipeline {} shader {} {header}\n",
+                trace.pipeline, trace.shader
+            )
+        }
+    } else if trace.shader_object {
         format!(
             "trace shaderObject {} stage {}{group} invocation {} records {} capacity {} truncated {}\n",
             trace.pipeline,
             trace.stage.name(),
-            trace.invocation.describe(),
+            trace
+                .scope
+                .invocation()
+                .map(|invocation| invocation.describe())
+                .unwrap_or_default(),
             records.len(),
             trace.capacity,
             flag(trace.truncated),
@@ -2503,32 +2542,41 @@ pub fn shader_trace_filtered(
             trace.pipeline,
             trace.shader,
             trace.stage.name(),
-            trace.invocation.describe(),
+            trace
+                .scope
+                .invocation()
+                .map(|invocation| invocation.describe())
+                .unwrap_or_default(),
             records.len(),
             trace.capacity,
             flag(trace.truncated),
         )
     };
+    let multi = workgroup.is_some();
     for (ordinal, record) in records.iter().enumerate() {
-        let point = &trace.points[record.point as usize];
-        let values = record
-            .values
-            .iter()
-            .map(trace_value)
-            .collect::<Vec<_>>()
-            .join(",");
-        let location = point
-            .source
-            .as_ref()
-            .map(|location| format!("{} ", location.text()))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "{} {}{} => {}\n",
-            ordinal + 1,
-            location,
-            point.instruction,
-            values
-        ));
+        let prefix = if multi {
+            format!("{} inv{}", ordinal + 1, record.invocation.unwrap_or(0))
+        } else {
+            (ordinal + 1).to_string()
+        };
+        match &record.event {
+            TraceEvent::Point { point, values } => {
+                let point = &trace.points[*point as usize];
+                let values = values.iter().map(trace_value).collect::<Vec<_>>().join(",");
+                let location = point
+                    .source
+                    .as_ref()
+                    .map(|location| format!("{} ", location.text()))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{prefix} {location}{} => {values}\n",
+                    point.instruction
+                ));
+            }
+            TraceEvent::Barrier { kind } => {
+                out.push_str(&format!("{prefix} barrier {}\n", kind.name()));
+            }
+        }
     }
     out
 }

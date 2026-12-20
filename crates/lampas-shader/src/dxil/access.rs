@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
-use crate::access::{AccessSet, Binding, BindingClass, BindingSpan};
+use crate::access::{AccessSet, Binding, BindingClass, BindingSpan, HeapIndex};
+use crate::heap::HeapKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
@@ -94,12 +95,12 @@ fn split_top_level(text: &str) -> Vec<String> {
     fields
 }
 
-fn trailing_int(text: &str) -> Option<i64> {
+pub(crate) fn trailing_int(text: &str) -> Option<i64> {
     let token = text.split_whitespace().last()?;
     token.parse::<i64>().ok()
 }
 
-fn constant_arg(text: &str) -> Option<u32> {
+pub(crate) fn constant_arg(text: &str) -> Option<u32> {
     let rest = text.trim();
     if rest.contains('%') {
         return None;
@@ -261,7 +262,7 @@ pub(crate) fn operand_value(arg: &str) -> Option<String> {
         .then(|| token.trim_end_matches([')', ',']).to_owned())
 }
 
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let mut quoted = false;
     let mut escaped = false;
     for (index, ch) in line.char_indices() {
@@ -284,7 +285,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn handle_variables(text: &str) -> Vec<String> {
+pub(crate) fn handle_variables(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let needle = "%dx.types.Handle %";
     let mut offset = 0usize;
@@ -386,14 +387,37 @@ fn parse_res_bind(text: &str) -> Option<Range> {
     })
 }
 
-fn definition(line: &str) -> Option<String> {
+pub(crate) fn definition(line: &str) -> Option<String> {
     let line = line.trim_start();
     let rest = line.strip_prefix('%')?;
     let end = rest.find(char::is_whitespace)?;
     Some(format!("%{}", &rest[..end]))
 }
 
-fn parse_origin(line: &str) -> Option<Range> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Binding(Range),
+    Heap { heap: HeapKind, index: Option<u32> },
+}
+
+fn parse_heap_origin(line: &str) -> Option<Origin> {
+    let (_, args) = call_parts(line)?;
+    let index = args.get(1).and_then(|arg| constant_arg(arg));
+    let sampler = args
+        .get(2)
+        .and_then(|arg| arg.split_whitespace().last())
+        .is_some_and(|value| value == "true");
+    Some(Origin::Heap {
+        heap: if sampler {
+            HeapKind::Sampler
+        } else {
+            HeapKind::Resource
+        },
+        index,
+    })
+}
+
+fn parse_origin(line: &str) -> Option<Origin> {
     if !mentions_op(line, "createHandleFromBinding") {
         return None;
     }
@@ -403,10 +427,10 @@ fn parse_origin(line: &str) -> Option<Range> {
         range.lower = index;
         range.upper = index;
     }
-    Some(range)
+    Some(Origin::Binding(range))
 }
 
-fn parse_create_handle(line: &str, resources: &HashMap<(u8, u32), Range>) -> Option<Range> {
+fn parse_create_handle(line: &str, resources: &HashMap<(u8, u32), Range>) -> Option<Origin> {
     if !mentions_op(line, "createHandle") {
         return None;
     }
@@ -422,7 +446,7 @@ fn parse_create_handle(line: &str, resources: &HashMap<(u8, u32), Range>) -> Opt
         range.lower = index;
         range.upper = index;
     }
-    Some(range)
+    Some(Origin::Binding(range))
 }
 
 pub(crate) fn access(ir: &str) -> Option<AccessSet> {
@@ -437,22 +461,17 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let mut origins: HashMap<String, Range> = HashMap::new();
-    let mut pointer_origins: HashMap<String, Range> = HashMap::new();
-    let mut opaque: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut origins: HashMap<String, Origin> = HashMap::new();
+    let mut pointer_origins: HashMap<String, Origin> = HashMap::new();
     for _ in 0..8 {
         let mut changed = false;
         for line in &lines {
             let Some(result) = definition(line) else {
                 continue;
             };
-            if mentions_op(line, "createHandleFromHeap") {
-                if opaque.insert(result) {
-                    changed = true;
-                }
-                continue;
-            }
-            let range = if mentions_op(line, "createHandleFromBinding") {
+            let origin = if mentions_op(line, "createHandleFromHeap") {
+                parse_heap_origin(line)
+            } else if mentions_op(line, "createHandleFromBinding") {
                 parse_origin(line)
             } else if mentions_op(line, "createHandle") {
                 parse_create_handle(line, &resources)
@@ -464,10 +483,6 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
             } else if mentions_op(line, "annotateHandle") {
                 call_parts(line).and_then(|(_, args)| {
                     let handle = handle_variables(args.get(1)?).first()?.clone();
-                    if opaque.contains(&handle) {
-                        opaque.insert(result.clone());
-                        return None;
-                    }
                     origins.get(&handle).copied()
                 })
             } else if line.contains(" = load ") && line.contains("%dx.types.Handle") {
@@ -475,14 +490,14 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
                     .first()
                     .and_then(|pointer| pointer_origins.get(pointer).copied())
             } else if line.contains(" = load ") {
-                global_range(line, &globals)
+                global_range(line, &globals).map(Origin::Binding)
             } else {
                 None
             };
-            if let Some(range) = range
-                && origins.get(&result) != Some(&range)
+            if let Some(origin) = origin
+                && origins.get(&result) != Some(&origin)
             {
-                origins.insert(result, range);
+                origins.insert(result, origin);
                 changed = true;
             }
         }
@@ -497,11 +512,11 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
             let Some(source) = handles.first() else {
                 continue;
             };
-            let Some(range) = origins.get(source).copied() else {
+            let Some(origin) = origins.get(source).copied() else {
                 continue;
             };
-            if pointer_origins.get(&pointer) != Some(&range) {
-                pointer_origins.insert(pointer, range);
+            if pointer_origins.get(&pointer) != Some(&origin) {
+                pointer_origins.insert(pointer, origin);
                 changed = true;
             }
         }
@@ -513,6 +528,8 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
     let mut writes = BTreeSet::new();
     let mut read_ranges = BTreeSet::new();
     let mut write_ranges = BTreeSet::new();
+    let mut heap_reads = BTreeSet::new();
+    let mut heap_writes = BTreeSet::new();
     let mut complete = true;
     for line in &lines {
         if !line.contains("call ") || !line.contains("dx.op.") {
@@ -533,11 +550,20 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         }
         let (read, write) = intrinsic_access(name);
         for handle in handles {
-            if opaque.contains(&handle) {
-                continue;
-            }
-            let Some(range) = origins.get(&handle).copied() else {
+            let Some(origin) = origins.get(&handle).copied() else {
                 complete = false;
+                continue;
+            };
+            let Origin::Binding(range) = origin else {
+                if let Origin::Heap { heap, index } = origin {
+                    let entry = HeapIndex::new(heap, index);
+                    if read {
+                        heap_reads.insert(entry);
+                    }
+                    if write {
+                        heap_writes.insert(entry);
+                    }
+                }
                 continue;
             };
             let span = BindingSpan::new(range.class, range.space, range.lower, range.upper);
@@ -566,6 +592,8 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
         writes,
         read_ranges,
         write_ranges,
+        heap_reads,
+        heap_writes,
         complete,
     })
 }
@@ -574,6 +602,36 @@ pub(crate) fn access(ir: &str) -> Option<AccessSet> {
 mod tests {
     use super::*;
     use crate::access::BindingClass;
+
+    #[test]
+    fn access_tracks_static_and_dynamic_heap_descriptor_roles() {
+        use crate::heap::HeapKind;
+
+        let ir = r#"
+define void @main() {
+  %1 = call %dx.types.Handle @dx.op.createHandleFromHeap(i32 218, i32 %idx, i1 false, i1 false)
+  %2 = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %1, %dx.types.ResourceProperties { i32 4108, i32 4 })
+  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %2, i32 %i, i32 0, i32 %v, i32 undef, i32 undef, i32 undef, i8 1, i32 4)
+  %3 = call %dx.types.Handle @dx.op.createHandleFromHeap(i32 218, i32 2, i1 false, i1 false)
+  %4 = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %3, %dx.types.ResourceProperties { i32 2, i32 1033 })
+  %5 = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %4, i32 0, i32 0, i32 0, i32 0, i32 undef, i32 undef)
+  ret void
+}
+"#;
+        let access = access(ir).expect("access set");
+        assert!(access.complete);
+        assert!(
+            access
+                .heap_writes
+                .contains(&HeapIndex::new(HeapKind::Resource, None))
+        );
+        assert!(
+            access
+                .heap_reads
+                .contains(&HeapIndex::new(HeapKind::Resource, Some(2)))
+        );
+        assert!(access.reads.is_empty() && access.writes.is_empty());
+    }
 
     #[test]
     fn access_accepts_zero_initialized_resource_binding() {

@@ -3,7 +3,7 @@ use lampas_shader::metallib::air;
 use lampas_shader::metallib::container::{Library, replace_bitcode};
 use lampas_shader::msl;
 use lampas_shader::trace as shader_trace;
-use lampas_shader::trace::{Invocation, MAX_CAPACITY, Trace, TracePoint, TraceStage};
+use lampas_shader::trace::{Invocation, MAX_CAPACITY, Trace, TracePoint, TraceScope, TraceStage};
 
 use crate::InstrumentedShader;
 use crate::file::{Capture, Error};
@@ -191,7 +191,7 @@ pub fn trace(
         shader_object: false,
         stage: plan.stage,
         group: None,
-        invocation: plan.invocation,
+        scope: TraceScope::Invocation(plan.invocation),
         points: plan.points,
         records,
         capacity: plan.capacity,

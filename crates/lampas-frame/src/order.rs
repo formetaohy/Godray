@@ -1069,8 +1069,10 @@ fn pass_dependency_masks(masks: SyncMasks) -> SyncMasks {
     SyncMasks::of(
         normalize(masks.source_stage),
         masks.source_access,
+        masks.source_access_3,
         normalize(masks.destination_stage),
         masks.destination_access,
+        masks.destination_access_3,
     )
 }
 
@@ -1124,8 +1126,10 @@ fn pass_instances(capture: &Capture, events: &[Event]) -> BTreeMap<usize, PassIn
                     masks: pass_dependency_masks(SyncMasks::of(
                         dependency.source_stage,
                         dependency.source_access,
+                        dependency.source_access_3,
                         dependency.destination_stage,
                         dependency.destination_access,
+                        dependency.destination_access_3,
                     )),
                 });
             }
@@ -1148,8 +1152,10 @@ fn pass_instances(capture: &Capture, events: &[Event]) -> BTreeMap<usize, PassIn
                         masks: pass_dependency_masks(SyncMasks::of(
                             access::stage::DEVICE,
                             access::bits::NONE,
+                            0,
                             access::stage::DEVICE,
                             access::bits::ATTACHMENT_ACCESSES,
+                            0,
                         )),
                     });
                 }
@@ -1165,8 +1171,10 @@ fn pass_instances(capture: &Capture, events: &[Event]) -> BTreeMap<usize, PassIn
                         masks: pass_dependency_masks(SyncMasks::of(
                             access::stage::DEVICE,
                             access::bits::ATTACHMENT_ACCESSES,
+                            0,
                             access::stage::DEVICE,
                             access::bits::NONE,
+                            0,
                         )),
                     });
                 }

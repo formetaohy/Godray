@@ -689,39 +689,18 @@ impl Consumer for ModuleLoader {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UnsupportedKind {
+pub(crate) enum UnsupportedKind {
     Result,
-    Type,
     None,
     Terminator,
 }
 
 fn unsupported_kind(opcode: u16) -> Option<UnsupportedKind> {
-    match opcode {
-        5121 => Some(UnsupportedKind::Terminator),
-        5387 => Some(UnsupportedKind::Type),
-        4195
-        | 4505
-        | 4537
-        | 4545
-        | 5147
-        | 5148
-        | 5158
-        | 5159
-        | 5193..=5201
-        | 5363
-        | 5450
-        | 5451
-        | 5452
-        | 5453
-        | 6208
-        | 6217
-        | 6219
-        | 6258
-        | 6424
-        | 6916..=6918 => Some(UnsupportedKind::Result),
-        4538 | 5454 | 6259 | 6267 => Some(UnsupportedKind::None),
-        _ => None,
+    match raw::shape(opcode)? {
+        raw::RawShape::Terminator => Some(UnsupportedKind::Terminator),
+        raw::RawShape::Result => Some(UnsupportedKind::Result),
+        raw::RawShape::Unit => Some(UnsupportedKind::None),
+        raw::RawShape::Managed => None,
     }
 }
 
@@ -733,20 +712,6 @@ enum KnownRewrite {
 
 fn code_in(total: usize, opcode: u32) -> u32 {
     ((total as u32) << 16) | opcode
-}
-
-fn literal_string_words(text: &str) -> Vec<u32> {
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.push(0);
-    while !bytes.len().is_multiple_of(4) {
-        bytes.push(0);
-    }
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes(*chunk))
-        .collect()
 }
 
 fn rewrite_known(opcode: u16, instruction: &[u32]) -> KnownRewrite {
@@ -1068,18 +1033,6 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
             }
             edits.record(opcode);
             match unsupported_kind(opcode) {
-                Some(UnsupportedKind::Type) => {
-                    if let Some(result) = instruction.get(1).copied() {
-                        let string = literal_string_words("LampasUnknownType");
-                        let total = 2 + string.len();
-                        output.push(code_in(total, rspirv::spirv::Op::TypeOpaque as u32));
-                        output.push(result);
-                        output.extend_from_slice(&string);
-                        edits.opaque_types.insert(result, instruction.to_vec());
-                    } else {
-                        edits.fail(opcode);
-                    }
-                }
                 Some(UnsupportedKind::Result) => {
                     if let (Some(result_type), Some(result_id)) =
                         (instruction.get(1), instruction.get(2))

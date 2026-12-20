@@ -340,6 +340,9 @@ pub fn constants_report_with_dynamic(
                 continue;
             }
             let layout = binding.layout.clone();
+            let runtime_tail = layout
+                .as_ref()
+                .is_some_and(lampas_shader::LayoutType::has_runtime_array);
             let layout_size = layout.as_ref().map(|layout| u64::from(layout.size()));
             let matched: Vec<&ResolvedBinding> = descriptors
                 .iter()
@@ -392,11 +395,24 @@ pub fn constants_report_with_dynamic(
                     });
                     continue;
                 };
-                let requested = layout_size
-                    .or(descriptor.size)
-                    .or_else(|| binding.buffer_size.map(u64::from))
-                    .unwrap_or(0);
                 let limit = buffer_size(capture, resource).unwrap_or(0);
+                let requested = if runtime_tail {
+                    let bound_limit = buffer_size(capture, resource)
+                        .unwrap_or(0)
+                        .saturating_sub(descriptor.offset);
+                    descriptor
+                        .size
+                        .filter(|size| *size > 0)
+                        .or_else(|| (bound_limit > 0).then_some(bound_limit))
+                        .or_else(|| binding.buffer_size.map(u64::from))
+                        .unwrap_or(0)
+                        .max(layout_size.unwrap_or(0))
+                } else {
+                    layout_size
+                        .or(descriptor.size)
+                        .or_else(|| binding.buffer_size.map(u64::from))
+                        .unwrap_or(0)
+                };
                 let effective_size = effective_size(descriptor.offset, requested, limit);
                 let key = (resource, descriptor.offset, effective_size);
                 if effective_size > 0 {
@@ -591,11 +607,19 @@ pub fn constants_report_with_dynamic(
             continue;
         };
         let offset = binding.offset;
-        let size = binding
+        let runtime_tail = binding
             .layout
             .as_ref()
-            .map(|layout| u64::from(layout.size()))
-            .unwrap_or(binding.size);
+            .is_some_and(lampas_shader::LayoutType::has_runtime_array);
+        let size = if runtime_tail {
+            binding.size
+        } else {
+            binding
+                .layout
+                .as_ref()
+                .map(|layout| u64::from(layout.size()))
+                .unwrap_or(binding.size)
+        };
         let limit = buffer_size(capture, resource).unwrap_or(0);
         let effective = effective_size(offset, size, limit);
         if let Some(bytes) = ranges

@@ -11115,7 +11115,29 @@ pub fn shader_trace(
     validate: bool,
     capacity: u32,
 ) -> Result<lampas_shader::trace::Trace, Error> {
-    let plan = d3d_trace::plan_trace(capture, frame, event, stage, invocation, export, capacity)?;
+    shader_trace_scope(
+        capture,
+        frame,
+        event,
+        stage,
+        lampas_shader::trace::TraceScope::Invocation(invocation),
+        export,
+        validate,
+        capacity,
+    )
+}
+
+pub fn shader_trace_scope(
+    capture: &Capture,
+    frame: u32,
+    event: u32,
+    stage: TraceStage,
+    scope: lampas_shader::trace::TraceScope,
+    export: Option<&str>,
+    validate: bool,
+    capacity: u32,
+) -> Result<lampas_shader::trace::Trace, Error> {
+    let plan = d3d_trace::plan_trace_scope(capture, frame, event, stage, scope, export, capacity)?;
     let frame_ref = capture.check_replayable(frame)?;
     let mut state = ReplayState::create(capture, frame, validate)?;
     initialize_frame_state(&mut state, capture, frame)?;
