@@ -277,6 +277,102 @@ fn memory(
     }
 }
 
+fn audit_report(
+    capture: &Path,
+    frame: Option<u32>,
+    session: &mut crate::session::Session,
+) -> Result<lampas_query::AuditReport, Error> {
+    let filter = lampas_query::DiagnosticFilter::default();
+    match capture_api(capture)? {
+        GraphicsApi::Vulkan => {
+            let entry = session.load(capture)?;
+            let index = select_frame(&entry.borrow(), capture, frame)?;
+            let model = session.frame(capture, index)?;
+            let data = entry.borrow();
+            let diagnostics =
+                lampas_query::adapter::vulkan::diagnostics_report(&data, &model, &filter);
+            let sync = lampas_query::adapter::vulkan::sync_report(&data, &model);
+            let passes = lampas_query::adapter::vulkan::passes_view(&data, &model);
+            let query = lampas_query::adapter::vulkan::query_frame(&data, &model);
+            let graph = lampas_query::pass_graph(&query, &passes);
+            Ok(lampas_query::audit_report(
+                index,
+                lampas_query::AuditInput {
+                    diagnostics: &diagnostics,
+                    sync: &sync,
+                    unused: &graph.unused,
+                    capture_warnings: &data.warnings,
+                    blockers: &data.blockers,
+                    frame_warnings: &model.warnings,
+                },
+            ))
+        }
+        GraphicsApi::Direct3D12 => {
+            let data = session.direct3d(capture)?;
+            let index = data.select_frame(frame)?;
+            let diagnostics =
+                lampas_query::adapter::direct3d::diagnostics_report(&data, index, &filter);
+            let sync = lampas_query::adapter::direct3d::sync_report(&data, index);
+            let passes = lampas_query::adapter::direct3d::view::passes_view(&data, index);
+            let query = lampas_query::adapter::direct3d::query_frame(&data, index);
+            let graph = lampas_query::pass_graph(&query, &passes);
+            Ok(lampas_query::audit_report(
+                index,
+                lampas_query::AuditInput {
+                    diagnostics: &diagnostics,
+                    sync: &sync,
+                    unused: &graph.unused,
+                    capture_warnings: &data.warnings,
+                    blockers: &data.blockers,
+                    frame_warnings: &[],
+                },
+            ))
+        }
+        GraphicsApi::Direct3D11 => {
+            let data = session.direct3d11(capture)?;
+            let index = data.select_frame(frame)?;
+            let diagnostics =
+                lampas_query::adapter::direct3d11::diagnostics_report(&data, index, &filter);
+            let sync = lampas_query::adapter::direct3d11::sync_report(&data, index);
+            let passes = lampas_query::adapter::direct3d11::passes_view(&data, index);
+            let query = lampas_query::adapter::direct3d11::query_frame(&data, index);
+            let graph = lampas_query::pass_graph(&query, &passes);
+            Ok(lampas_query::audit_report(
+                index,
+                lampas_query::AuditInput {
+                    diagnostics: &diagnostics,
+                    sync: &sync,
+                    unused: &graph.unused,
+                    capture_warnings: &data.warnings,
+                    blockers: &data.blockers,
+                    frame_warnings: &[],
+                },
+            ))
+        }
+        GraphicsApi::Metal => {
+            let data = session.metal(capture)?;
+            let index = data.select_frame(frame)?;
+            let diagnostics =
+                lampas_query::adapter::metal::diagnostics_report(&data, index, &filter);
+            let sync = lampas_query::adapter::metal::sync_report(&data, index);
+            let passes = lampas_query::adapter::metal::passes_view(&data, index);
+            let query = lampas_query::adapter::metal::query_frame(&data, index);
+            let graph = lampas_query::pass_graph(&query, &passes);
+            Ok(lampas_query::audit_report(
+                index,
+                lampas_query::AuditInput {
+                    diagnostics: &diagnostics,
+                    sync: &sync,
+                    unused: &graph.unused,
+                    capture_warnings: &data.warnings,
+                    blockers: &data.blockers,
+                    frame_warnings: &[],
+                },
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct ContentCaptureView {
     captured: u32,
@@ -1646,6 +1742,33 @@ pub(crate) fn dispatch(
             } else {
                 Ok(Some(report.text()))
             }
+        }
+        Command::Audit {
+            capture,
+            severity,
+            fail_on,
+            json: emit_json,
+            ..
+        } => {
+            let report = audit_report(capture, frame, session)?;
+            let filtered = report.filtered((*severity).into());
+            let text = if *emit_json {
+                json(&filtered)?
+            } else {
+                lampas_query::audit_text(&filtered)
+            };
+            if let Some(threshold) = fail_on {
+                let threshold: lampas_query::AuditSeverity = (*threshold).into();
+                let count = report.count_at_or_above(threshold);
+                if count > 0 {
+                    return Err(Error::AuditFailed {
+                        severity: threshold.name(),
+                        count,
+                    }
+                    .with_output(text));
+                }
+            }
+            Ok(Some(text))
         }
         _ => Ok(None),
     }

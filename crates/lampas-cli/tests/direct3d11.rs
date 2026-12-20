@@ -3034,3 +3034,50 @@ fn direct3d11_rejects_class_instances_with_missing_linkage() {
     let error = d3d11::Capture::load(&capture, Verification::Complete).unwrap_err();
     assert!(error.to_string().contains("class linkage 10"), "{error}");
 }
+
+#[test]
+fn direct3d11_texel_decodes_slices_arrays_and_multisample_points() {
+    let dir = TempDir::new("texel");
+    let capture = dir.path().join("capture.lcap");
+    write_capture(&capture);
+    let path = quoted(&capture);
+
+    let slice = run_command(format!(
+        "texel {path} --resource 1 --x 1 --y 0 --slice 1 --json"
+    ));
+    assert_eq!(slice.code, 0, "{}", slice.text);
+    let parsed: serde_json::Value = serde_json::from_str(&slice.text).unwrap();
+    assert_eq!(parsed["resource"], 1);
+    assert_eq!(parsed["kind"], "texture3d");
+    assert_eq!(parsed["name"], "volume");
+    assert_eq!(parsed["extent"], serde_json::json!([2, 2, 1]));
+    assert_eq!(parsed["selection"]["depth_slice"], 1);
+    assert_eq!(parsed["samples"][0]["bytes"], "14151617");
+
+    let line = run_command(format!("texel {path} --resource 3 --x 1 --y 0"));
+    assert_eq!(line.code, 0, "{}", line.text);
+    assert!(line.text.contains("texture1d"), "{}", line.text);
+    assert!(
+        line.text
+            .contains("sample x=1 y=0 channels=4 value=(0.02,0.02,0.03,0.03) bytes=05060708"),
+        "{}",
+        line.text
+    );
+
+    let sample = run_command(format!(
+        "texel {path} --resource 2 --sample 2 --x 0 --y 0 --json"
+    ));
+    assert_eq!(sample.code, 0, "{}", sample.text);
+    let parsed: serde_json::Value = serde_json::from_str(&sample.text).unwrap();
+    assert_eq!(parsed["kind"], "texture2d");
+    assert_eq!(parsed["selection"]["sample"], 2);
+    assert_eq!(parsed["samples"][0]["bytes"], "033020ff");
+
+    let missing_sample = run_command(format!("texel {path} --resource 3 --sample 1 --x 0 --y 0"));
+    assert_eq!(missing_sample.code, 1, "{}", missing_sample.text);
+    assert!(
+        missing_sample.text.contains("has no captured sample 1"),
+        "{}",
+        missing_sample.text
+    );
+}

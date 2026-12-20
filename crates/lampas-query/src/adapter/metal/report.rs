@@ -15,6 +15,7 @@ use lampas_model::profile::{GpuProfile, ProfileCommand, ProfileKind, ProfileSamp
 
 use crate::adapter::Error;
 use crate::adapter::selection::Selection;
+use crate::texel::{TexelData, TexelRegion, TexelSample};
 use crate::view::{AttachmentView, EventsView, FrameView, FramesView, PassView, PassesView};
 
 fn metal_error(message: impl Into<String>) -> Error {
@@ -2276,34 +2277,198 @@ pub fn pixel_readings(
         let bytes = data
             .get(start..start.saturating_add(len))
             .ok_or(Error::IncompleteContent(resource.raw()))?;
-        let window = aspect_layout
-            .texel_window(aspect, [slice.width, slice.height, slice.depth], x, y)
-            .ok_or_else(|| {
-                metal_error(format!(
-                    "Metal pixel {x},{y} lies outside {}x{}",
-                    slice.width, slice.height
-                ))
-            })?;
-        let offset = window
-            .layer_offset(slice.row_bytes)
-            .ok_or_else(|| metal_error("Metal pixel offset overflow"))?;
-        let offset = usize::try_from(offset)
-            .map_err(|_| metal_error("Metal pixel offset does not fit this host"))?;
-        let end = offset
-            .checked_add(window.element_bytes as usize)
-            .ok_or_else(|| metal_error("Metal pixel offset overflow"))?;
-        let element = bytes
-            .get(offset..end)
-            .ok_or_else(|| metal_error("Metal texture content is truncated for the pixel"))?;
-        let reading = lampas_frame::history::Reading::of(resource, element, format, aspect, window)
-            .map_err(|error| metal_error(format!("Metal pixel history read failed: {error}")))?;
-        readings.push(crate::HistoryReading::new(
-            reading.bytes(),
-            reading.value(),
-            reading.channels(),
-        ));
+        readings.push(slice_reading(
+            resource,
+            format,
+            aspect,
+            aspect_layout,
+            [slice.width, slice.height, slice.depth],
+            slice.row_bytes,
+            bytes,
+            x,
+            y,
+        )?);
     }
     Ok(readings)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slice_reading(
+    resource: ObjectId,
+    format: PixelFormat,
+    aspect: ImageAspect,
+    aspect_layout: lampas_image::AspectLayout,
+    extent: [u32; 3],
+    row_pitch: u32,
+    bytes: &[u8],
+    x: u32,
+    y: u32,
+) -> Result<crate::HistoryReading, Error> {
+    let window = aspect_layout
+        .texel_window(aspect, extent, x, y)
+        .ok_or_else(|| {
+            metal_error(format!(
+                "Metal pixel {x},{y} lies outside {}x{}",
+                extent[0], extent[1]
+            ))
+        })?;
+    let offset = window
+        .layer_offset(row_pitch)
+        .ok_or_else(|| metal_error("Metal pixel offset overflow"))?;
+    let offset = usize::try_from(offset)
+        .map_err(|_| metal_error("Metal pixel offset does not fit this host"))?;
+    let end = offset
+        .checked_add(window.element_bytes as usize)
+        .ok_or_else(|| metal_error("Metal pixel offset overflow"))?;
+    let element = bytes
+        .get(offset..end)
+        .ok_or_else(|| metal_error("Metal texture content is truncated for the pixel"))?;
+    let reading = lampas_frame::history::Reading::of(resource, element, format, aspect, window)
+        .map_err(|error| metal_error(format!("Metal pixel read failed: {error}")))?;
+    Ok(crate::HistoryReading::new(
+        reading.bytes(),
+        reading.value(),
+        reading.channels(),
+    ))
+}
+
+pub fn texel_data(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
+    selection: Selection,
+    region: TexelRegion,
+) -> Result<TexelData, Error> {
+    let entry = capture.resource(resource)?;
+    let md::ResourceKind::Texture(texture) = &entry.resource.kind else {
+        return Err(metal_error(format!(
+            "Metal resource {} is not a texture and has no texels",
+            resource.raw()
+        )));
+    };
+    let format = layout::pixel_format(texture.pixel_format).ok_or_else(|| {
+        metal_error(format!(
+            "Metal texture format {} has no pixel decoder",
+            texture.pixel_format
+        ))
+    })?;
+    let primary = layout::primary_aspect(format).ok_or_else(|| {
+        metal_error(format!(
+            "Metal texture format {format} has no readable aspect"
+        ))
+    })?;
+    let aspect = match selection.aspect {
+        Some(crate::adapter::selection::AspectChoice::Aspect(aspect)) => aspect,
+        Some(crate::adapter::selection::AspectChoice::Recombined) => {
+            return Err(metal_error(format!(
+                "Metal texture {resource} cannot recombine planes"
+            )));
+        }
+        None => primary,
+    };
+    let aspect_layout = format
+        .aspect_layout(aspect)
+        .ok_or(Error::MissingSubresourceAspect {
+            id: resource.raw(),
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+            aspect: aspect.name(),
+        })?;
+    let slices = layout::texture_layout(texture).map_err(metal_error)?;
+    let sample_count = texture.sample_count.max(1);
+    if selection.sample >= sample_count {
+        return Err(metal_error(format!(
+            "Metal texture {} has no sample {}",
+            resource.raw(),
+            selection.sample
+        )));
+    }
+    let slice = slices
+        .iter()
+        .find(|slice| {
+            slice.mip == selection.mip_level
+                && slice.layer == selection.array_layer
+                && slice.sample == selection.sample
+        })
+        .ok_or(Error::MissingSubresource {
+            id: resource.raw(),
+            mip: selection.mip_level,
+            layer: selection.array_layer,
+        })?;
+    let start = usize::try_from(slice.offset)
+        .map_err(|_| metal_error("Metal texture slice offset overflow"))?;
+    let len =
+        usize::try_from(slice.len).map_err(|_| metal_error("Metal texture slice size overflow"))?;
+    let slice_data = data
+        .get(start..start.saturating_add(len))
+        .ok_or(Error::IncompleteContent(resource.raw()))?;
+    let mut extent = [slice.width, slice.height, slice.depth];
+    let selected_data = match selection.depth_slice {
+        Some(index) => {
+            if aspect_layout.element_depth > 1 {
+                return Err(metal_error(format!(
+                    "Metal compressed 3D texture {} cannot be sliced by pixel depth",
+                    resource.raw()
+                )));
+            }
+            let depth = slice.depth;
+            if depth < 2 {
+                return Err(metal_error(format!(
+                    "Metal texture is not volumetric: depth {depth}"
+                )));
+            }
+            if index >= depth {
+                return Err(metal_error(format!(
+                    "Metal depth slice {index} is outside depth {depth}"
+                )));
+            }
+            let plane_bytes = u64::from(slice.row_bytes)
+                .checked_mul(u64::from(slice.rows))
+                .ok_or_else(|| metal_error("Metal depth slice offset overflow"))?;
+            let start = usize::try_from(
+                plane_bytes
+                    .checked_mul(u64::from(index))
+                    .ok_or_else(|| metal_error("Metal depth slice offset overflow"))?,
+            )
+            .map_err(|_| metal_error("Metal depth slice offset does not fit this host"))?;
+            let len = usize::try_from(plane_bytes)
+                .map_err(|_| metal_error("Metal depth slice size does not fit this host"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| metal_error("Metal depth slice offset overflow"))?;
+            let bytes = slice_data
+                .get(start..end)
+                .ok_or(Error::IncompleteContent(resource.raw()))?;
+            extent = [slice.width, slice.height, 1];
+            bytes
+        }
+        None => slice_data,
+    };
+    let coordinates = region
+        .coordinates(extent)
+        .map_err(|error| metal_error(error.to_string()))?;
+    let mut samples = Vec::with_capacity(coordinates.len());
+    for (x, y) in coordinates {
+        let reading = slice_reading(
+            resource,
+            format,
+            aspect,
+            aspect_layout,
+            extent,
+            slice.row_bytes,
+            selected_data,
+            x,
+            y,
+        )?;
+        samples.push(TexelSample::new(x, y, aspect, &reading));
+    }
+    Ok(TexelData {
+        format,
+        aspect,
+        extent,
+        region: region.view(),
+        samples,
+    })
 }
 
 fn export_topology(primitive_type: u32) -> Result<u32, Error> {

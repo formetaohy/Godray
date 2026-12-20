@@ -1133,6 +1133,9 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
         format!("stats {quoted} --resource 2"),
         format!("stats {quoted} --resource 1 --stage start --slice 0"),
         format!("content {quoted} --resource 2 --out {quoted_dds}"),
+        format!("texel {quoted} --resource 2 --x 1 --y 0 --json"),
+        format!("texel {quoted} --resource 2 --region 0 0 2 2"),
+        format!("texel {quoted} --resource 1 --stage start --x 0 --y 0"),
     ]);
     assert_eq!(replies[0].code, 0, "{}", replies[0].text);
     assert_eq!(
@@ -1171,5 +1174,31 @@ fn vulkan_stats_reports_buffer_and_image_channels() {
     assert_eq!(
         &bytes[148..],
         &[0_u8, 0, 0, 0, 255, 0, 0, 0, 0, 128, 0, 128, 0, 0, 255, 255]
+    );
+    assert_eq!(replies[4].code, 0, "{}", replies[4].text);
+    let parsed: serde_json::Value = serde_json::from_str(&replies[4].text).unwrap();
+    assert_eq!(parsed["resource"], 2);
+    assert_eq!(parsed["kind"], "image");
+    assert_eq!(parsed["samples"][0]["x"], 1);
+    assert_eq!(parsed["samples"][0]["y"], 0);
+    assert_eq!(parsed["samples"][0]["channels"], 4);
+    assert_eq!(parsed["samples"][0]["bytes"], "ff000000");
+    assert_eq!(parsed["samples"][0]["value"][0], 1.0);
+    assert_eq!(replies[5].code, 0, "{}", replies[5].text);
+    assert!(replies[5].text.contains("samples=4"), "{}", replies[5].text);
+    assert!(
+        replies[5]
+            .text
+            .contains("sample x=0 y=1 channels=4 value=(0,0.5,0,0.5) bytes=00800080"),
+        "{}",
+        replies[5].text
+    );
+    assert_eq!(replies[6].code, 1, "{}", replies[6].text);
+    assert!(
+        replies[6]
+            .text
+            .contains("Vulkan resource 1 is not an image and has no texels"),
+        "{}",
+        replies[6].text
     );
 }

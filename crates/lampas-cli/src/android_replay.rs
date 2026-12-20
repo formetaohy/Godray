@@ -651,6 +651,54 @@ impl Plan {
                 builder.value("--slice", *slice);
                 builder.flag(*json, "--json");
             }
+            crate::Command::Texel {
+                resource,
+                stage,
+                event,
+                mip,
+                layer,
+                sample,
+                aspect,
+                slice,
+                x,
+                y,
+                region,
+                validate,
+                json,
+                ..
+            } => {
+                builder.arg("texel");
+                builder.arg(capture_remote);
+                builder.frame(frame);
+                builder.value("--resource", *resource);
+                builder.value("--event", *event);
+                builder.arg("--stage");
+                builder.arg(content_stage_arg_name(*stage));
+                builder.flag(*validate, "--validate");
+                builder.arg("--mip");
+                builder.arg(mip.to_string());
+                builder.arg("--layer");
+                builder.arg(layer.to_string());
+                builder.arg("--sample");
+                builder.arg(sample.to_string());
+                builder.value("--aspect", aspect.map(image_aspect_arg_name));
+                builder.value("--slice", *slice);
+                if let Some(x) = x {
+                    builder.arg("--x");
+                    builder.arg(x.to_string());
+                }
+                if let Some(y) = y {
+                    builder.arg("--y");
+                    builder.arg(y.to_string());
+                }
+                if let Some(region) = region {
+                    builder.arg("--region");
+                    for value in region {
+                        builder.arg(value.to_string());
+                    }
+                }
+                builder.flag(*json, "--json");
+            }
             crate::Command::Instrumentation {
                 event: Some(event),
                 stage,
@@ -2443,6 +2491,7 @@ mod tests {
                 | crate::Command::Constants { frame, .. }
                 | crate::Command::Content { frame, .. }
                 | crate::Command::Stats { frame, .. }
+                | crate::Command::Texel { frame, .. }
                 | crate::Command::Instrumentation { frame, .. }
                 | crate::Command::Acceleration { frame, .. }
                 | crate::Command::Minimize { frame, .. }
@@ -2666,6 +2715,73 @@ mod tests {
             );
         }
         assert!(executed.iter().any(|argument| argument == "--validate"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn texel_event_forwards_region_selection_and_json_to_remote_helper() {
+        let directory = scratch("texel-event");
+        let capture = capture_fixture(&directory);
+        let apk = apk_fixture(&directory);
+        let mut fake = FakeAdb::new();
+        fake.run_stdout = "texel frame=1 resource=5 texture2d\n".to_owned();
+        let capture_text = capture.display().to_string();
+        let parsed = command(&[
+            "lampas",
+            "texel",
+            &capture_text,
+            "--event",
+            "9",
+            "--resource",
+            "5",
+            "--stage",
+            "start",
+            "--region",
+            "0",
+            "1",
+            "2",
+            "3",
+            "--mip",
+            "1",
+            "--layer",
+            "2",
+            "--sample",
+            "3",
+            "--aspect",
+            "plane1",
+            "--slice",
+            "4",
+            "--validate",
+            "--json",
+        ]);
+        let output = execute_with_apk(&mut fake, &environment(), &parsed, None, None, &apk)
+            .expect("remote texel succeeds");
+        assert_eq!(output, "texel frame=1 resource=5 texture2d\n");
+        let executed = fake.executed.borrow().clone().expect("helper executed");
+        assert_eq!(executed[0], "texel");
+        for pair in [
+            ["--event", "9"],
+            ["--resource", "5"],
+            ["--stage", "start"],
+            ["--mip", "1"],
+            ["--layer", "2"],
+            ["--sample", "3"],
+            ["--aspect", "plane1"],
+            ["--slice", "4"],
+        ] {
+            assert!(
+                executed.windows(2).any(|candidate| candidate == pair),
+                "{executed:?}"
+            );
+        }
+        assert!(
+            executed
+                .windows(5)
+                .any(|candidate| candidate == ["--region", "0", "1", "2", "3"]),
+            "{executed:?}"
+        );
+        assert!(executed.iter().any(|argument| argument == "--validate"));
+        assert!(executed.iter().any(|argument| argument == "--json"));
         let _ = std::fs::remove_dir_all(directory);
     }
 }

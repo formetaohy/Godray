@@ -4214,3 +4214,163 @@ fn direct3d_databases_reports_stored_operations_and_rejects_other_apis() {
     let reply = run_command(format!("databases {}", quoted(&vulkan)));
     assert_failure(&reply, "databases is not supported for Vulkan captures");
 }
+
+#[test]
+fn direct3d_texel_decodes_points_regions_and_depth_slices() {
+    let dir = TempDir::new("texel");
+    let capture = dir.path().join("texel.lcap");
+    let texture = ObjectId::from_raw(3);
+    let volume = ObjectId::from_raw(4);
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::CaptureInfo(md::CaptureInfo {
+            tool_version: "0.1.0".to_owned(),
+            feature_level: 0xc000,
+            executable: "probe.exe".to_owned(),
+            started_unix_seconds: 1,
+            process_id: 2,
+        }),
+        md::Record::Device(md::DeviceInfo {
+            name: "adapter".to_owned(),
+            adapter_luid: 3,
+        }),
+        md::Record::Resource {
+            id: texture,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "swatch".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture2D,
+                    width: 2,
+                    height: 2,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                    layout_guid: None,
+                    sampler_feedback_mip_region: [1, 1, 1],
+                }),
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::Resource {
+            id: volume,
+            created: 1,
+            resource: md::ResourceDesc {
+                name: "volume".to_owned(),
+                heap: md::HeapType::Default,
+                heap_flags: 0,
+                alignment: 0,
+                flags: 0,
+                initial_state: 0,
+                initial_layout: None,
+                castable_formats: Vec::new(),
+                clear: None,
+                kind: md::ResourceKind::Texture(md::TextureDesc {
+                    dimension: md::TextureDimension::Texture3D,
+                    width: 1,
+                    height: 1,
+                    depth_or_array_size: 2,
+                    mip_levels: 1,
+                    format: 28,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 0,
+                    layout_guid: None,
+                    sampler_feedback_mip_region: [1, 1, 1],
+                }),
+                placement: md::ResourcePlacement::Committed,
+            },
+        },
+        md::Record::FrameBegin(1),
+        md::Record::Queue {
+            id: ObjectId::from_raw(10),
+            queue: md::QueueDesc {
+                queue_type: 0,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            },
+            timestamp_frequency: 1,
+        },
+        md::Record::Submission {
+            frame: 1,
+            submission: md::Submission::Execute {
+                queue: ObjectId::from_raw(10),
+                commands: Vec::new(),
+            },
+        },
+        md::Record::FrameEnd(1),
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: texture,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        },
+        md::Record::Content {
+            frame: 1,
+            stage: ContentStage::End,
+            resource: volume,
+            data: vec![10, 20, 30, 40, 50, 60, 70, 80],
+        },
+    ];
+    direct3d_file::write(&capture, &records).unwrap();
+    let path = quoted(&capture);
+
+    let point = run_command(format!("texel {path} --resource 3 --x 1 --y 1 --json"));
+    assert_eq!(point.code, 0, "{}", point.text);
+    let parsed: serde_json::Value = serde_json::from_str(&point.text).unwrap();
+    assert_eq!(parsed["resource"], 3);
+    assert_eq!(parsed["kind"], "texture2d");
+    assert_eq!(parsed["name"], "swatch");
+    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
+    assert_eq!(parsed["samples"][0]["x"], 1);
+    assert_eq!(parsed["samples"][0]["y"], 1);
+    assert_eq!(parsed["samples"][0]["bytes"], "0d0e0f10");
+    assert!((parsed["samples"][0]["value"][0].as_f64().unwrap() - 13.0 / 255.0).abs() < 1e-5);
+
+    let region = run_command(format!("texel {path} --resource 3 --region 0 1 2 1"));
+    assert_eq!(region.code, 0, "{}", region.text);
+    assert!(
+        region
+            .text
+            .contains("sample x=0 y=1 channels=4 value=(0.04,0.04,0.04,0.05) bytes=090a0b0c"),
+        "{}",
+        region.text
+    );
+    assert!(
+        region
+            .text
+            .contains("sample x=1 y=1 channels=4 value=(0.05,0.05,0.06,0.06) bytes=0d0e0f10"),
+        "{}",
+        region.text
+    );
+
+    let slice = run_command(format!(
+        "texel {path} --resource 4 --x 0 --y 0 --slice 1 --json"
+    ));
+    assert_eq!(slice.code, 0, "{}", slice.text);
+    let parsed: serde_json::Value = serde_json::from_str(&slice.text).unwrap();
+    assert_eq!(parsed["kind"], "texture3d");
+    assert_eq!(parsed["extent"], serde_json::json!([1, 1, 1]));
+    assert_eq!(parsed["selection"]["depth_slice"], 1);
+    assert_eq!(parsed["samples"][0]["bytes"], "323c4650");
+
+    let bad_slice = run_command(format!("texel {path} --resource 4 --x 0 --y 0 --slice 2"));
+    assert_eq!(bad_slice.code, 1, "{}", bad_slice.text);
+    assert!(
+        bad_slice.text.contains("depth slice 2 is outside depth 2"),
+        "{}",
+        bad_slice.text
+    );
+}

@@ -32,6 +32,7 @@ pub mod shader;
 mod shader_source;
 pub mod stack;
 mod target;
+mod texel;
 mod views;
 mod vulkan;
 
@@ -165,6 +166,8 @@ pub enum Error {
     MissingResource { path: PathBuf, resource: u32 },
     #[error("replay raised {count} Vulkan validation error(s)")]
     ReplayValidation { count: usize },
+    #[error("texel query: {0}")]
+    TexelQuery(String),
     #[error("replay raised {count} Direct3D 12 validation error(s):\n{messages}")]
     Direct3DValidation { count: usize, messages: String },
     #[error("replay raised {count} Direct3D 11 validation error(s):\n{messages}")]
@@ -197,6 +200,11 @@ pub enum Error {
     DiffApi {
         left: &'static str,
         right: &'static str,
+    },
+    #[error("audit found {count} finding(s) at or above {severity}")]
+    AuditFailed {
+        severity: &'static str,
+        count: usize,
     },
     #[error("{0}")]
     Minimize(lampas_minimize::oracle::Error),
@@ -277,7 +285,8 @@ impl Error {
             | Self::ReplayNoBytes
             | Self::ReplayUnreadable { .. }
             | Self::QueryMismatch { .. }
-            | Self::CapturesDiffer => 3,
+            | Self::CapturesDiffer
+            | Self::AuditFailed { .. } => 3,
             Self::Remote { code, .. } => *code,
             _ => 1,
         }
@@ -571,6 +580,25 @@ impl From<ImageAspectArg> for lampas_image::ImageAspect {
             ImageAspectArg::Plane0 => Self::Plane0,
             ImageAspectArg::Plane1 => Self::Plane1,
             ImageAspectArg::Plane2 => Self::Plane2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+enum AuditSeverityArg {
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+impl From<AuditSeverityArg> for lampas_query::AuditSeverity {
+    fn from(value: AuditSeverityArg) -> Self {
+        match value {
+            AuditSeverityArg::Info => Self::Info,
+            AuditSeverityArg::Warning => Self::Warning,
+            AuditSeverityArg::Error => Self::Error,
+            AuditSeverityArg::Critical => Self::Critical,
         }
     }
 }
@@ -967,6 +995,29 @@ enum Command {
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
+    #[command(
+        about = "Report capture blockers, API diagnostics, faults, sync issues and unused targets"
+    )]
+    Audit {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "info",
+            help = "Minimum severity to report: info, warning, error or critical"
+        )]
+        severity: AuditSeverityArg,
+        #[arg(
+            long,
+            value_enum,
+            help = "Exit with code 3 when any finding reaches this severity"
+        )]
+        fail_on: Option<AuditSeverityArg>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
     #[command(about = "Show the call stack recorded for an event or resource")]
     Stack {
         #[command(flatten)]
@@ -1194,6 +1245,75 @@ enum Command {
             help = "Zero based depth slice of a 3D image to inspect instead of the whole volume"
         )]
         slice: Option<u32>,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+        #[command(flatten)]
+        target: ReplayTargetArgs,
+    },
+    #[command(about = "Decode image texel values at one coordinate or inside a pixel region")]
+    Texel {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(
+            long,
+            help = "Image resource id to read; defaults to the presented image"
+        )]
+        resource: Option<u32>,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "end",
+            help = "Capture stage to read; with --event, start reads before the event and end reads after it"
+        )]
+        stage: ContentStageArg,
+        #[arg(
+            long,
+            help = "Read resource content relative to this event by replaying the frame"
+        )]
+        event: Option<u32>,
+        #[arg(long, default_value_t = 0, help = "Mip level to read")]
+        mip: u32,
+        #[arg(long, default_value_t = 0, help = "Array layer to read")]
+        layer: u32,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Sample index of a multisampled image to read"
+        )]
+        sample: u32,
+        #[arg(
+            long,
+            value_enum,
+            help = "Image aspect to read; defaults to the first captured aspect"
+        )]
+        aspect: Option<ImageAspectArg>,
+        #[arg(long, help = "Zero based depth slice of a 3D image to read")]
+        slice: Option<u32>,
+        #[arg(
+            long,
+            value_name = "X",
+            requires = "y",
+            help = "Pixel x coordinate to read"
+        )]
+        x: Option<u32>,
+        #[arg(
+            long,
+            value_name = "Y",
+            requires = "x",
+            help = "Pixel y coordinate to read"
+        )]
+        y: Option<u32>,
+        #[arg(
+            long,
+            num_args = 4,
+            value_names = ["X", "Y", "W", "H"],
+            conflicts_with_all = ["x", "y"],
+            help = "Rectangular pixel region to read; at most 4096 texels"
+        )]
+        region: Option<Vec<u32>>,
+        #[arg(long, help = "Enable the validation layer during event replay")]
+        validate: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
         #[command(flatten)]
@@ -1811,6 +1931,7 @@ impl Command {
             | Self::Passes { frame, .. }
             | Self::Unused { frame, .. }
             | Self::Draw { frame, .. }
+            | Self::Audit { frame, .. }
             | Self::Stack { frame, .. }
             | Self::Resources { frame, .. }
             | Self::Memory { frame, .. }
@@ -1819,6 +1940,7 @@ impl Command {
             | Self::Sync { frame, .. }
             | Self::Content { frame, .. }
             | Self::Stats { frame, .. }
+            | Self::Texel { frame, .. }
             | Self::Replay { frame, .. }
             | Self::Profile { frame, .. }
             | Self::Geometry { frame, .. }
@@ -2093,6 +2215,9 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         return Ok(output);
     }
     if let Some(output) = views::dispatch(&command, frame, session)? {
+        return Ok(output);
+    }
+    if let Some(output) = texel::dispatch(&command, frame, session)? {
         return Ok(output);
     }
     if let Some(output) = buffer::dispatch(&command, frame, session)? {
@@ -2682,6 +2807,8 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
         | Command::Sync { .. }
         | Command::Fault { .. }
         | Command::Diagnostics { .. }
+        | Command::Audit { .. }
+        | Command::Texel { .. }
         | Command::Stack { .. }
         | Command::Messages { .. }
         | Command::Geometry { .. }

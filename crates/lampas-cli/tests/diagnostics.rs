@@ -272,3 +272,57 @@ fn diagnostics_rejects_empty_and_unknown_filters() {
         aliases.text
     );
 }
+
+#[test]
+fn audit_command_aggregates_each_api_and_filters_by_severity() {
+    let directory = TempDir::new("audit");
+    for (name, write, severity, expected_severity) in [
+        ("vulkan", write_vulkan as fn(&Path), "warning", "warning"),
+        ("direct3d", write_direct3d, "error", "error"),
+        ("metal", write_metal, "info", "info"),
+    ] {
+        let capture = directory.path().join(format!("{name}.lcap"));
+        write(&capture);
+        let path = quoted(&capture);
+        let text = run_command(format!("audit {path}"));
+        assert_eq!(text.code, 0, "{name}: {}", text.text);
+        assert!(
+            text.text.contains(&format!("severity={expected_severity}")),
+            "{name}: {}",
+            text.text
+        );
+        assert!(
+            text.text.contains("category=diagnostic"),
+            "{name}: {}",
+            text.text
+        );
+        let json = run_command(format!("audit {path} --json"));
+        assert_eq!(json.code, 0, "{name}: {}", json.text);
+        let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        assert_eq!(parsed["frame"], 1, "{name}");
+        assert_eq!(parsed["total"], 1, "{name}");
+        assert_eq!(parsed["findings"][0]["severity"], severity, "{name}");
+        assert_eq!(parsed["findings"][0]["event"], 2, "{name}");
+        let filtered = run_command(format!("audit {path} --severity error --json"));
+        assert_eq!(filtered.code, 0, "{name}: {}", filtered.text);
+        let parsed: serde_json::Value = serde_json::from_str(&filtered.text).unwrap();
+        let expected_total = usize::from(expected_severity == "error");
+        assert_eq!(parsed["total"], expected_total, "{name}");
+        let failed = run_command(format!("audit {path} --fail-on {expected_severity}"));
+        assert_eq!(failed.code, 3, "{name}: {}", failed.text);
+        assert!(
+            failed.text.contains("audit frame=1"),
+            "{name}: {}",
+            failed.text
+        );
+        assert!(
+            failed.text.contains(&format!(
+                "error: audit found 1 finding(s) at or above {expected_severity}"
+            )),
+            "{name}: {}",
+            failed.text
+        );
+        let passed = run_command(format!("audit {path} --fail-on critical"));
+        assert_eq!(passed.code, 0, "{name}: {}", passed.text);
+    }
+}

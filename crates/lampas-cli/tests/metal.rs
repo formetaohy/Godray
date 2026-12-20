@@ -3650,3 +3650,70 @@ fn metal_blit_texture_copy_and_mipmap_commands_report_and_validate() {
     let validate = run_command(format!("validate {quoted_capture}"));
     assert_eq!(validate.code, 0, "{}", validate.text);
 }
+
+#[test]
+fn metal_texel_decodes_points_and_regions_as_text_and_json() {
+    let dir = TempDir::new("texel");
+    let capture = dir.path().join("metal.lcap");
+    write_capture(&capture);
+    let path = quoted(&capture);
+
+    let point = run_command(format!("texel {path} --resource 2 --x 1 --y 0"));
+    assert_eq!(point.code, 0, "{}", point.text);
+    assert!(
+        point
+            .text
+            .contains("texel frame=1 resource=2 texture2d renamed stage=end"),
+        "{}",
+        point.text
+    );
+    assert!(point.text.contains("extent=2x2x1"), "{}", point.text);
+    assert!(
+        point
+            .text
+            .contains("sample x=1 y=0 channels=4 value=(0.13,0.16,0.19,0.22) bytes=20283038"),
+        "{}",
+        point.text
+    );
+
+    let region = run_command(format!("texel {path} --resource 2 --region 0 0 2 1 --json"));
+    assert_eq!(region.code, 0, "{}", region.text);
+    let parsed: serde_json::Value = serde_json::from_str(&region.text).unwrap();
+    assert_eq!(parsed["resource"], 2);
+    assert_eq!(parsed["kind"], "texture2d");
+    assert_eq!(parsed["name"], "renamed");
+    assert_eq!(parsed["stage"], "end");
+    assert_eq!(parsed["format"], "VK_FORMAT_R8G8B8A8_UNORM");
+    assert_eq!(parsed["aspect"], "color");
+    assert_eq!(parsed["extent"], serde_json::json!([2, 2, 1]));
+    assert_eq!(parsed["region"]["width"], 2);
+    assert_eq!(parsed["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["samples"][0]["bytes"], "00081018");
+    assert_eq!(parsed["samples"][1]["bytes"], "20283038");
+
+    let outside = run_command(format!("texel {path} --resource 2 --region 1 0 2 1"));
+    assert_eq!(outside.code, 1, "{}", outside.text);
+    assert!(
+        outside
+            .text
+            .contains("exceeds the selected subresource extent"),
+        "{}",
+        outside.text
+    );
+    let missing = run_command(format!("texel {path} --resource 2"));
+    assert_eq!(missing.code, 1, "{}", missing.text);
+    assert!(
+        missing
+            .text
+            .contains("specify --x X --y Y or --region X Y W H"),
+        "{}",
+        missing.text
+    );
+    let buffer = run_command(format!("texel {path} --resource 1 --x 0 --y 0"));
+    assert_eq!(buffer.code, 1, "{}", buffer.text);
+    assert!(
+        buffer.text.contains("not a texture and has no texels"),
+        "{}",
+        buffer.text
+    );
+}

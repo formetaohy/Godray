@@ -8,6 +8,7 @@ use lampas_model::direct3d11 as md;
 use crate::adapter::Error;
 use crate::adapter::io::d3d_error;
 use crate::adapter::selection::{AspectChoice, Selection};
+use crate::texel::{TexelData, TexelRegion, TexelSample};
 
 pub(crate) fn resource_format(kind: &md::ResourceKind) -> Option<PixelFormat> {
     kind.pixel_format()
@@ -77,7 +78,69 @@ pub fn pixel_readings(
             format,
             resource,
         )?;
-        let aspect = view.aspect;
+        let reading = view.reading(resource, format, x, y)?;
+        readings.push(reading);
+    }
+    Ok(readings)
+}
+
+pub fn texel_data(
+    capture: &Capture,
+    resource: ObjectId,
+    data: &[u8],
+    selection: Selection,
+    region: TexelRegion,
+) -> Result<TexelData, Error> {
+    let entry = capture.resource(resource)?;
+    if matches!(entry.resource.kind, md::ResourceKind::Buffer(_)) {
+        return Err(d3d_error(format!(
+            "Direct3D 11 resource {} is not a texture and has no texels",
+            resource.raw()
+        )));
+    }
+    let format = resource_format(&entry.resource.kind).ok_or_else(|| {
+        d3d_error(format!(
+            "Direct3D 11 texture format has no pixel decoder for resource {}",
+            resource.raw()
+        ))
+    })?;
+    let view = sampled_view(entry, data, selection, format, resource)?;
+    let coordinates = region
+        .coordinates(view.extent)
+        .map_err(|error| d3d_error(error.to_string()))?;
+    let mut samples = Vec::with_capacity(coordinates.len());
+    for (x, y) in coordinates {
+        let reading = view.reading(resource, format, x, y)?;
+        samples.push(TexelSample::new(x, y, view.aspect, &reading));
+    }
+    Ok(TexelData {
+        format,
+        aspect: view.aspect,
+        extent: view.extent,
+        region: region.view(),
+        samples,
+    })
+}
+
+struct SampledView<'a> {
+    bytes: &'a [u8],
+    aspect: ImageAspect,
+    extent: [u32; 3],
+    row_pitch: u32,
+    texel_stride: u32,
+    value_offset: u32,
+    value_bytes: u32,
+}
+
+impl SampledView<'_> {
+    fn reading(
+        &self,
+        resource: ObjectId,
+        format: PixelFormat,
+        x: u32,
+        y: u32,
+    ) -> Result<HistoryReading, Error> {
+        let aspect = self.aspect;
         let layout = format.aspect_layout(aspect).ok_or_else(|| {
             d3d_error(format!(
                 "Direct3D 11 format {format} has no {} aspect",
@@ -85,28 +148,28 @@ pub fn pixel_readings(
             ))
         })?;
         let window = layout
-            .texel_window(aspect, view.extent, x, y)
+            .texel_window(aspect, self.extent, x, y)
             .ok_or_else(|| {
                 d3d_error(format!(
                     "Direct3D 11 pixel {x},{y} lies outside {}x{}",
-                    view.extent[0], view.extent[1]
+                    self.extent[0], self.extent[1]
                 ))
             })?;
         let offset = u64::from(window.element[1])
-            .checked_mul(u64::from(view.row_pitch))
+            .checked_mul(u64::from(self.row_pitch))
             .and_then(|value| {
                 value.checked_add(
-                    u64::from(window.element[0]).checked_mul(u64::from(view.texel_stride))?,
+                    u64::from(window.element[0]).checked_mul(u64::from(self.texel_stride))?,
                 )
             })
-            .and_then(|value| value.checked_add(u64::from(view.value_offset)))
+            .and_then(|value| value.checked_add(u64::from(self.value_offset)))
             .ok_or_else(|| d3d_error("Direct3D 11 pixel offset overflow"))?;
         let start = usize::try_from(offset)
             .map_err(|_| d3d_error("Direct3D 11 pixel offset does not fit this host"))?;
         let end = start
-            .checked_add(view.value_bytes as usize)
+            .checked_add(self.value_bytes as usize)
             .ok_or_else(|| d3d_error("Direct3D 11 pixel offset overflow"))?;
-        let element = view
+        let element = self
             .bytes
             .get(start..end)
             .ok_or_else(|| d3d_error("Direct3D 11 texture content is truncated for the pixel"))?;
@@ -122,26 +185,13 @@ pub fn pixel_readings(
             element
         };
         let reading = lampas_frame::history::Reading::of(resource, element, format, aspect, window)
-            .map_err(|error| {
-                d3d_error(format!("Direct3D 11 pixel history read failed: {error}"))
-            })?;
-        readings.push(HistoryReading::new(
+            .map_err(|error| d3d_error(format!("Direct3D 11 pixel read failed: {error}")))?;
+        Ok(HistoryReading::new(
             reading.bytes(),
             reading.value(),
             reading.channels(),
-        ));
+        ))
     }
-    Ok(readings)
-}
-
-struct SampledView<'a> {
-    bytes: &'a [u8],
-    aspect: ImageAspect,
-    extent: [u32; 3],
-    row_pitch: u32,
-    texel_stride: u32,
-    value_offset: u32,
-    value_bytes: u32,
 }
 
 fn sampled_view<'a>(
@@ -155,6 +205,11 @@ fn sampled_view<'a>(
         && texture.sample_count > 1
     {
         let layout = lampas_direct3d::layout::msaa_layout11(texture).map_err(d3d_error)?;
+        if selection.depth_slice.is_some() {
+            return Err(d3d_error(
+                "Direct3D 11 multisampled texture is not volumetric: depth 1",
+            ));
+        }
         if selection.mip_level != 0
             || selection.array_layer >= layout.layers
             || selection.sample >= layout.sample_count
@@ -207,6 +262,11 @@ fn sampled_view<'a>(
         });
     }
     if let Some(layout) = d3d11::planar_layout(&entry.resource.kind).map_err(d3d_error)? {
+        if selection.depth_slice.is_some() {
+            return Err(d3d_error(
+                "Direct3D 11 planar texture is not volumetric: depth 1",
+            ));
+        }
         if selection.mip_level != 0
             || selection.array_layer >= layout.layers
             || selection.sample != 0
@@ -289,6 +349,46 @@ fn sampled_view<'a>(
             aspect.name()
         ))
     })?;
+    let mut extent = [slice.width, slice.height, slice.depth];
+    let mut bytes: &[u8] = bytes;
+    if let Some(index) = selection.depth_slice {
+        if layout.element_depth > 1 {
+            return Err(d3d_error(format!(
+                "Direct3D 11 compressed 3D texture {} cannot be sliced by pixel depth",
+                resource.raw()
+            )));
+        }
+        let depth = slice.depth;
+        if depth < 2 {
+            return Err(d3d_error(format!(
+                "Direct3D 11 texture is not volumetric: depth {depth}"
+            )));
+        }
+        if index >= depth {
+            return Err(d3d_error(format!(
+                "Direct3D 11 depth slice {index} is outside depth {depth}"
+            )));
+        }
+        let rows = layout.element_rows([slice.width, slice.height, 1]);
+        let plane_bytes = u64::from(slice.row_bytes)
+            .checked_mul(u64::from(rows))
+            .ok_or_else(|| d3d_error("Direct3D 11 depth slice offset overflow"))?;
+        let start = usize::try_from(
+            plane_bytes
+                .checked_mul(u64::from(index))
+                .ok_or_else(|| d3d_error("Direct3D 11 depth slice offset overflow"))?,
+        )
+        .map_err(|_| d3d_error("Direct3D 11 depth slice offset does not fit this host"))?;
+        let len = usize::try_from(plane_bytes)
+            .map_err(|_| d3d_error("Direct3D 11 depth slice size does not fit this host"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| d3d_error("Direct3D 11 depth slice offset overflow"))?;
+        bytes = bytes
+            .get(start..end)
+            .ok_or_else(|| d3d_error("Direct3D 11 depth slice content is truncated"))?;
+        extent = [slice.width, slice.height, 1];
+    }
     let block_bytes = format.block().bytes;
     let (texel_stride, value_offset, value_bytes) = if format.combines_depth_stencil() {
         let offset = match aspect {
@@ -322,7 +422,7 @@ fn sampled_view<'a>(
     Ok(SampledView {
         bytes,
         aspect,
-        extent: [slice.width, slice.height, slice.depth],
+        extent,
         row_pitch: slice.row_bytes,
         texel_stride,
         value_offset,

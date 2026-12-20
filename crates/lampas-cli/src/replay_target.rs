@@ -24,6 +24,11 @@ pub(crate) fn capture_path(command: &Command) -> Option<&Path> {
             capture,
             event: Some(_),
             ..
+        }
+        | Command::Texel {
+            capture,
+            event: Some(_),
+            ..
         } => Some(capture),
         Command::Buffer(arguments) if arguments.event.is_some() => Some(&arguments.capture),
         Command::Instrumentation {
@@ -58,6 +63,7 @@ fn target_args(command: &Command) -> Option<&ReplayTargetArgs> {
         | Command::Minimize { target, .. }
         | Command::Content { target, .. }
         | Command::Stats { target, .. }
+        | Command::Texel { target, .. }
         | Command::Instrumentation { target, .. }
         | Command::Usage { target, .. }
         | Command::Flow { target, .. } => Some(target),
@@ -306,6 +312,17 @@ mod tests {
         for arguments in [
             vec!["lampas", "content", &capture_text, "--out", "out.raw"],
             vec!["lampas", "stats", &capture_text],
+            vec![
+                "lampas",
+                "texel",
+                &capture_text,
+                "--resource",
+                "1",
+                "--x",
+                "0",
+                "--y",
+                "0",
+            ],
             vec!["lampas", "usage", &capture_text, "1"],
             vec!["lampas", "flow", &capture_text, "--resource", "1"],
             vec![
@@ -335,6 +352,21 @@ mod tests {
                 "lampas",
                 "stats",
                 &capture_text,
+                "--event",
+                "4",
+                "--device",
+                "serial",
+            ],
+            vec![
+                "lampas",
+                "texel",
+                &capture_text,
+                "--resource",
+                "1",
+                "--x",
+                "0",
+                "--y",
+                "0",
                 "--event",
                 "4",
                 "--device",

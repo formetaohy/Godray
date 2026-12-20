@@ -57,7 +57,7 @@ fn metal_trace_stage(
     })
 }
 
-fn texture_type_name(texture_type: u32) -> &'static str {
+pub(crate) fn texture_type_name(texture_type: u32) -> &'static str {
     match texture_type {
         layout::TEXTURE_TYPE_1D => "texture1d",
         layout::TEXTURE_TYPE_1D_ARRAY => "texture1d-array",
@@ -1287,7 +1287,9 @@ pub(crate) fn dispatch(
         | Command::Diagnostics { .. }
         | Command::Sync { .. }
         | Command::Memory { .. }
-        | Command::Unused { .. } => Ok(None),
+        | Command::Unused { .. }
+        | Command::Audit { .. }
+        | Command::Texel { .. } => Ok(None),
     }
 }
 

@@ -1082,3 +1082,82 @@ fn vulkan_memory_cli_reports_allocations_placements_and_json() {
     assert_eq!(parsed["resources"][0]["heap"], 10);
     assert_eq!(parsed["resources"][0]["offset"], 64);
 }
+
+#[test]
+fn audit_command_reports_faults_diagnostics_and_unused_targets() {
+    let directory = TempDir::new("audit");
+    let capture = directory.path().join("capture.lcap");
+    write_capture(&capture);
+    let path = quoted(&capture);
+
+    let json = run_command(format!("audit {path} --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["frame"], 1);
+    assert_eq!(parsed["total"], 3);
+    assert_eq!(parsed["counts"]["critical"], 1);
+    assert_eq!(parsed["counts"]["warning"], 2);
+    let findings = parsed["findings"].as_array().unwrap();
+    assert_eq!(findings[0]["severity"], "critical");
+    assert_eq!(findings[0]["category"], "fault");
+    assert_eq!(findings[0]["event"], 2);
+    assert!(findings.iter().any(|finding| {
+        finding["category"] == "diagnostic"
+            && finding["severity"] == "warning"
+            && finding["code"] == "42"
+            && finding["message"] == "debug probe warning"
+    }));
+    assert!(findings.iter().any(|finding| {
+        finding["category"] == "unused-target"
+            && finding["resource"] == 1
+            && finding["resource_kind"] == "buffer"
+    }));
+
+    let errors = run_command(format!("audit {path} --severity error"));
+    assert_eq!(errors.code, 0, "{}", errors.text);
+    assert!(
+        errors
+            .text
+            .starts_with("audit frame=1 findings=1 critical=1 error=0 warning=0 info=0\n"),
+        "{}",
+        errors.text
+    );
+    assert!(
+        !errors.text.contains("category=diagnostic"),
+        "{}",
+        errors.text
+    );
+
+    let failed = run_command(format!("audit {path} --fail-on warning"));
+    assert_eq!(failed.code, 3, "{}", failed.text);
+    assert!(
+        failed.text.contains("audit frame=1 findings=3"),
+        "{}",
+        failed.text
+    );
+    assert!(
+        failed
+            .text
+            .contains("error: audit found 3 finding(s) at or above warning"),
+        "{}",
+        failed.text
+    );
+    let narrowed = run_command(format!(
+        "audit {path} --severity critical --fail-on warning"
+    ));
+    assert_eq!(narrowed.code, 3, "{}", narrowed.text);
+    assert!(
+        narrowed
+            .text
+            .starts_with("audit frame=1 findings=1 critical=1"),
+        "{}",
+        narrowed.text
+    );
+    assert!(
+        narrowed
+            .text
+            .contains("error: audit found 3 finding(s) at or above warning"),
+        "{}",
+        narrowed.text
+    );
+}

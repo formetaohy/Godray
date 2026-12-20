@@ -1423,7 +1423,9 @@ pub(crate) fn dispatch(
         | Command::Diagnostics { .. }
         | Command::Sync { .. }
         | Command::Memory { .. }
-        | Command::Unused { .. } => Ok(None),
+        | Command::Unused { .. }
+        | Command::Audit { .. }
+        | Command::Texel { .. } => Ok(None),
     }
 }
 

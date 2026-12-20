@@ -11,6 +11,7 @@ pub mod reflection;
 pub mod report;
 pub(crate) mod stageio;
 pub mod sync;
+pub mod texel;
 pub mod timing;
 pub mod view;
 
@@ -32,6 +33,7 @@ pub use report::{
     submissions_text, usage_dynamic, usage_text, usage_text_dynamic,
 };
 pub use sync::sync_report;
+pub use texel::texel_data;
 pub use timing::timing_text;
 pub use view::{events_view, frame_view, frames_view, passes_view};
 

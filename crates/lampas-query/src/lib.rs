@@ -1,5 +1,6 @@
 pub mod acceleration;
 pub mod adapter;
+pub mod audit;
 pub mod buffer;
 pub mod constants;
 pub mod dense_geometry;
@@ -13,12 +14,17 @@ pub mod memory;
 pub mod pass_graph;
 pub mod reflection;
 mod serde_support;
+pub mod state_diff;
 pub mod statistics;
 pub mod sync;
+pub mod texel;
 pub mod timing;
 pub mod view;
 
 pub use adapter::{AspectChoice, Selection};
+pub use audit::{
+    AuditCounts, AuditFinding, AuditInput, AuditReport, AuditSeverity, audit_report, audit_text,
+};
 pub use diagnostics::{
     DiagnosticCounts, DiagnosticFaultView, DiagnosticFilter, DiagnosticView, DiagnosticsView,
     FaultSource, diagnostics_text, diagnostics_view,
@@ -42,8 +48,15 @@ pub use pass_graph::{
     PassGraph, PassGraphEdge, PassGraphNode, UnusedTarget, UnusedTargets, pass_graph,
     pass_graph_dot, pass_graph_text, unused_targets, unused_text,
 };
+pub use state_diff::{
+    StateDiffReport, StateDiffSide, StateDifference, state_diff, state_diff_text,
+};
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
 pub use sync::{SyncDiagnostic, SyncFilter, SyncOperation, SyncReport};
+pub use texel::{
+    MAX_REGION_TEXELS, RegionError, TexelData, TexelRegion, TexelRegionView, TexelSample,
+    TexelView, texel_text,
+};
 pub use timing::{
     QueryValues, TimestampSample, TimingCounter, TimingInfo, TimingMarker, TimingPoint, TimingSpan,
 };
