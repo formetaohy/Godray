@@ -47,6 +47,8 @@ fn sm610_library_reflects_raytracing_intrinsics_and_group_shared_bytes() {
     for feature in [
         "rayQueryCandidateTriangleObjectPositions",
         "rayQueryCommittedTriangleObjectPositions",
+        "rayQueryCandidateClusterID",
+        "rayQueryCommittedClusterID",
     ] {
         assert!(
             metadata.features.contains(&feature.to_owned()),

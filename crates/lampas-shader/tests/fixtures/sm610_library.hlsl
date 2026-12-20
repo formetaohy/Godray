@@ -22,9 +22,10 @@ void closest(inout Payload payload, in BuiltInTriangleIntersectionAttributes att
     query.TraceRayInline(scene, 0, 0xff, makeRay());
     query.Proceed();
     uint committed = query.CommittedClusterID();
+    uint candidateCluster = query.CandidateClusterID();
     BuiltInTrianglePositions candidate = query.CandidateTriangleObjectPositions();
     BuiltInTrianglePositions committedPositions = query.CommittedTriangleObjectPositions();
-    payload.color = float4(positions.p0 + positions.p1 + positions.p2, float(cluster + committed)) + candidate.p0.xyzz + committedPositions.p0.xyzz;
+    payload.color = float4(positions.p0 + positions.p1 + positions.p2, float(cluster + committed + candidateCluster)) + candidate.p0.xyzz + committedPositions.p0.xyzz;
 }
 
 [shader("raygeneration")]

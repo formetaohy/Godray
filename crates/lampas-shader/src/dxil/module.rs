@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dxil::bitcode::{
     self, Block, CST_AGGREGATE, CST_CE_CAST, CST_FLOAT, CST_INTEGER, CST_NULL, CST_UNDEF,
@@ -122,6 +122,7 @@ pub enum ValueSlot {
 #[derive(Clone, Debug, Default)]
 pub struct Module {
     pub value_names: BTreeMap<u32, String>,
+    pub integer_literals: BTreeSet<i64>,
     pub types: Vec<IrType>,
     pub constants: Vec<Constant>,
     pub values: Vec<ValueSlot>,
@@ -301,6 +302,25 @@ fn parse_constants(
     Ok(())
 }
 
+fn collect_function_literals(block: &Block, literals: &mut BTreeSet<i64>) {
+    for entry in &block.entries {
+        let Entry::Block(child) = entry else {
+            continue;
+        };
+        if child.id == bitcode::CONSTANTS_BLOCK {
+            for record in child.records() {
+                if record.code == bitcode::CST_INTEGER
+                    && let Some(value) = record.fields.first()
+                {
+                    literals.insert(bitcode::signed_decode(*value));
+                }
+            }
+        } else if child.id == bitcode::FUNCTION_BLOCK {
+            collect_function_literals(child, literals);
+        }
+    }
+}
+
 fn parse_value_symtab(block: &Block, module: &mut Module) {
     for record in block.records() {
         if record.code != 1 || record.fields.len() < 2 {
@@ -408,6 +428,9 @@ pub fn parse(data: &[u8]) -> Result<Module> {
                     bitcode::VALUE_SYMTAB_BLOCK => {
                         parse_value_symtab(block, &mut module);
                     }
+                    bitcode::FUNCTION_BLOCK => {
+                        collect_function_literals(block, &mut module.integer_literals);
+                    }
                     _ => {}
                 },
             }
@@ -415,6 +438,11 @@ pub fn parse(data: &[u8]) -> Result<Module> {
     }
     if tree.first_block(MODULE_BLOCK).is_none() {
         return Err(Error::BitcodeMalformed("missing module block"));
+    }
+    for constant in &module.constants {
+        if let Some(value) = constant.integer() {
+            module.integer_literals.insert(value);
+        }
     }
     Ok(module)
 }

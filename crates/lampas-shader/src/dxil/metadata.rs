@@ -455,14 +455,17 @@ fn entry_properties(module: &Module) -> Vec<EntryProperties> {
     out
 }
 
+const DX_OP_CANDIDATE_CLUSTER_ID: i64 = 315;
+const DX_OP_COMMITTED_CLUSTER_ID: i64 = 316;
+const DX_OP_HIT_OBJECT_CLUSTER_ID: i64 = 317;
+const DX_OP_HIT_OBJECT_TRIANGLE_OBJECT_POSITION: i64 = 321;
+
 fn feature_name(class: &str) -> Option<&'static str> {
     Some(match class {
         "triangleObjectPosition" => "triangleObjectPositions",
         "rayQuery_CandidateTriangleObjectPosition" => "rayQueryCandidateTriangleObjectPositions",
         "rayQuery_CommittedTriangleObjectPosition" => "rayQueryCommittedTriangleObjectPositions",
-        "hitObject_TriangleObjectPosition" => "hitObjectTriangleObjectPositions",
         "clusterID" => "clusterID",
-        "hitObject_ClusterID" => "hitObjectClusterID",
         "getGroupWaveIndex" => "groupWaveIndex",
         "getGroupWaveCount" => "groupWaveCount",
         _ => return None,
@@ -470,18 +473,37 @@ fn feature_name(class: &str) -> Option<&'static str> {
 }
 
 fn features(module: &Module) -> Vec<String> {
-    module
-        .value_names
-        .values()
-        .filter_map(|name| {
-            let rest = name.strip_prefix("dx.op.")?;
-            let class = rest.split('.').next()?;
-            feature_name(class)
-        })
-        .map(str::to_owned)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    let mut features = std::collections::BTreeSet::new();
+    let literals = &module.integer_literals;
+    for name in module.value_names.values() {
+        let Some(rest) = name.strip_prefix("dx.op.") else {
+            continue;
+        };
+        let class = rest.split('.').next().unwrap_or(rest);
+        if let Some(feature) = feature_name(class) {
+            features.insert(feature.to_owned());
+        }
+        match class {
+            "rayQuery_StateScalar" => {
+                if literals.contains(&DX_OP_CANDIDATE_CLUSTER_ID) {
+                    features.insert("rayQueryCandidateClusterID".to_owned());
+                }
+                if literals.contains(&DX_OP_COMMITTED_CLUSTER_ID) {
+                    features.insert("rayQueryCommittedClusterID".to_owned());
+                }
+            }
+            "hitObject_StateScalar" if literals.contains(&DX_OP_HIT_OBJECT_CLUSTER_ID) => {
+                features.insert("hitObjectClusterID".to_owned());
+            }
+            "hitObject_StateVector"
+                if literals.contains(&DX_OP_HIT_OBJECT_TRIANGLE_OBJECT_POSITION) =>
+            {
+                features.insert("hitObjectTriangleObjectPositions".to_owned());
+            }
+            _ => {}
+        }
+    }
+    features.into_iter().collect()
 }
 
 fn entry_points(module: &Module) -> Vec<String> {

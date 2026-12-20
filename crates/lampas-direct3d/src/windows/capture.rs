@@ -1728,22 +1728,39 @@ struct VariableGroupSharedFeatureData {
 
 pub(crate) fn variable_group_shared_limits(device: *mut c_void) -> md::VariableGroupSharedLimits {
     let mut data = VariableGroupSharedFeatureData::default();
+    let size = std::mem::size_of::<VariableGroupSharedFeatureData>() as u32;
     let result = unsafe {
         (device_vtable(device).CheckFeatureSupport)(
             device,
             D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS,
             (&mut data as *mut VariableGroupSharedFeatureData).cast(),
-            std::mem::size_of::<VariableGroupSharedFeatureData>() as u32,
+            size,
         )
     };
-    if result.0 < 0 {
-        return md::VariableGroupSharedLimits::default();
+    if result.0 >= 0 {
+        return md::VariableGroupSharedLimits {
+            compute: data.compute,
+            amplification: data.amplification,
+            mesh: data.mesh,
+        };
     }
-    md::VariableGroupSharedLimits {
-        compute: data.compute,
-        amplification: data.amplification,
-        mesh: data.mesh,
+    let mut preview = [0u32; 5];
+    let result = unsafe {
+        (device_vtable(device).CheckFeatureSupport)(
+            device,
+            D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS,
+            preview.as_mut_ptr().cast(),
+            std::mem::size_of_val(&preview) as u32,
+        )
+    };
+    if result.0 >= 0 {
+        return md::VariableGroupSharedLimits {
+            compute: preview[0],
+            amplification: preview[1],
+            mesh: preview[2],
+        };
     }
+    md::VariableGroupSharedLimits::legacy()
 }
 
 #[repr(C)]

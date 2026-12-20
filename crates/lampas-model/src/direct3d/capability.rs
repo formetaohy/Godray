@@ -70,6 +70,22 @@ pub struct VariableGroupSharedLimits {
 }
 
 impl VariableGroupSharedLimits {
+    pub const fn legacy() -> Self {
+        Self {
+            compute: 32_768,
+            amplification: 32_768,
+            mesh: 28_672,
+        }
+    }
+
+    pub const fn limit_for_shader_kind(self, shader_kind: u32) -> u32 {
+        match shader_kind {
+            13 => self.mesh,
+            14 => self.amplification,
+            _ => self.compute,
+        }
+    }
+
     pub fn encode(self, writer: &mut Writer) {
         writer.u32(self.compute);
         writer.u32(self.amplification);

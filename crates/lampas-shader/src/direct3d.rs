@@ -264,6 +264,37 @@ fn merge(base: Option<Reflection>, debug: Reflection, stage: ShaderStage) -> Ref
     if base.linalg_matrices.is_empty() {
         base.linalg_matrices = debug.linalg_matrices;
     }
+    if base.shader_model.is_none() {
+        base.shader_model = debug.shader_model;
+    }
+    if base.features.is_empty() {
+        base.features = debug.features;
+    }
+    if base.entries.is_empty() {
+        base.entries = debug.entries;
+    } else {
+        for entry in &mut base.entries {
+            let Some(debug_entry) = debug
+                .entries
+                .iter()
+                .find(|candidate| candidate.name == entry.name)
+            else {
+                continue;
+            };
+            if entry.shader_kind.is_none() {
+                entry.shader_kind = debug_entry.shader_kind;
+            }
+            if entry.num_threads.is_none() {
+                entry.num_threads = debug_entry.num_threads;
+            }
+            if entry.group_shared_limit.is_none() {
+                entry.group_shared_limit = debug_entry.group_shared_limit;
+            }
+            if entry.group_shared_bytes.is_none() {
+                entry.group_shared_bytes = debug_entry.group_shared_bytes;
+            }
+        }
+    }
     for binding in &mut base.bindings {
         if binding.kind == crate::BindingKind::UniformBuffer
             && let Some(buffer) = base

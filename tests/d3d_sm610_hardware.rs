@@ -1,3 +1,5 @@
+#![cfg(target_os = "windows")]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -132,7 +134,6 @@ fn skip(reason: &str) -> bool {
         || reason.contains("device:")
         || reason.contains("dxgi factory")
         || reason.contains("not running")
-        || reason.contains("probe error:")
 }
 
 fn run_ok(registry: &Path, runtime: &Path, arguments: &[&str], label: &str) -> String {
@@ -338,6 +339,8 @@ fn direct3d12_sm610_capture_reflection_and_query_hardware() {
             "clusterID",
             "rayQueryCandidateTriangleObjectPositions",
             "rayQueryCommittedTriangleObjectPositions",
+            "rayQueryCandidateClusterID",
+            "rayQueryCommittedClusterID",
         ] {
             assert!(
                 reflection.lines().any(|line| {

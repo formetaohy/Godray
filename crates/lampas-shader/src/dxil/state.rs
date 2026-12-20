@@ -171,6 +171,20 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
             &library.reflection.bindings,
             function,
         );
+        let mut entries: Vec<_> = library
+            .reflection
+            .entries
+            .iter()
+            .filter(|entry| entry.name == name || entry.name == function.name)
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            entries.push(crate::dxbc::reflect::ShaderEntry {
+                name: name.clone(),
+                shader_kind: Some(function.shader_kind),
+                ..crate::dxbc::reflect::ShaderEntry::default()
+            });
+        }
         runtime.exports.push(LibraryExport {
             name,
             stage,
@@ -180,7 +194,7 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
                 bindings,
                 linalg_matrices: library.reflection.linalg_matrices.clone(),
                 shader_model: library.reflection.shader_model,
-                entries: library.reflection.entries.clone(),
+                entries,
                 features: library.reflection.features.clone(),
             },
             local_root_arguments_table_index: local_root_arguments_table_index(function),

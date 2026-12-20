@@ -817,9 +817,6 @@ struct VariableGroupSharedFeatureData {
     mesh: u32,
 }
 
-const LEGACY_GROUP_SHARED_COMPUTE: u32 = 32_768;
-const LEGACY_GROUP_SHARED_MESH: u32 = 28_672;
-
 fn replay_variable_group_shared_limits(device: &ID3D12Device) -> md::VariableGroupSharedLimits {
     let mut data = VariableGroupSharedFeatureData::default();
     let result = unsafe {
@@ -829,21 +826,36 @@ fn replay_variable_group_shared_limits(device: &ID3D12Device) -> md::VariableGro
             std::mem::size_of::<VariableGroupSharedFeatureData>() as u32,
         )
     };
-    if result.is_err() {
+    if result.is_ok() {
         return md::VariableGroupSharedLimits {
-            compute: LEGACY_GROUP_SHARED_COMPUTE,
-            amplification: LEGACY_GROUP_SHARED_COMPUTE,
-            mesh: LEGACY_GROUP_SHARED_MESH,
+            compute: data.compute,
+            amplification: data.amplification,
+            mesh: data.mesh,
         };
     }
-    md::VariableGroupSharedLimits {
-        compute: data.compute,
-        amplification: data.amplification,
-        mesh: data.mesh,
+    let mut preview = [0u32; 5];
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(72),
+            preview.as_mut_ptr().cast(),
+            std::mem::size_of_val(&preview) as u32,
+        )
+    };
+    if result.is_ok() {
+        return md::VariableGroupSharedLimits {
+            compute: preview[0],
+            amplification: preview[1],
+            mesh: preview[2],
+        };
     }
+    md::VariableGroupSharedLimits::legacy()
 }
 
-fn shader_group_shared_usage(bytecode: &[u8], library: bool) -> Vec<(u32, u32)> {
+fn shader_group_shared_usage(
+    bytecode: &[u8],
+    library: bool,
+    stage_kind: Option<u32>,
+) -> Vec<(u32, u32)> {
     if library {
         let Ok(Some(library)) = lampas_shader::dxil::reflect::library_reflection(
             bytecode,
@@ -878,9 +890,12 @@ fn shader_group_shared_usage(bytecode: &[u8], library: bool) -> Vec<(u32, u32)> 
             .entries
             .iter()
             .filter_map(|entry| {
-                entry
+                let kind = stage_kind.or(entry.shader_kind).unwrap_or(5);
+                let bytes = entry
                     .group_shared_bytes
-                    .map(|bytes| (entry.shader_kind.unwrap_or(5), bytes))
+                    .unwrap_or(0)
+                    .max(entry.group_shared_limit.unwrap_or(0));
+                (bytes > 0).then_some((kind, bytes))
             })
             .collect()
     }
@@ -891,19 +906,19 @@ fn captured_group_shared_usage(capture: &Capture) -> Vec<(u32, u32)> {
     for pipeline in capture.pipelines.values() {
         match pipeline {
             md::PipelineDesc::Compute(compute) => {
-                usage.extend(shader_group_shared_usage(&compute.cs, false));
+                usage.extend(shader_group_shared_usage(&compute.cs, false, Some(5)));
             }
             md::PipelineDesc::Stream(stream) => {
                 for subobject in &stream.subobjects {
                     match subobject {
                         md::PipelineSubobject::ComputeShader(bytes) => {
-                            usage.extend(shader_group_shared_usage(bytes, false));
+                            usage.extend(shader_group_shared_usage(bytes, false, Some(5)));
                         }
                         md::PipelineSubobject::AmplificationShader(bytes) => {
-                            usage.extend(shader_group_shared_usage(bytes, false));
+                            usage.extend(shader_group_shared_usage(bytes, false, Some(14)));
                         }
                         md::PipelineSubobject::MeshShader(bytes) => {
-                            usage.extend(shader_group_shared_usage(bytes, false));
+                            usage.extend(shader_group_shared_usage(bytes, false, Some(13)));
                         }
                         _ => {}
                     }
@@ -915,7 +930,7 @@ fn captured_group_shared_usage(capture: &Capture) -> Vec<(u32, u32)> {
     for state_object in capture.state_objects.values() {
         for subobject in &state_object.desc.subobjects {
             if let md::StateSubobject::DxilLibrary { library, .. } = subobject {
-                usage.extend(shader_group_shared_usage(library, true));
+                usage.extend(shader_group_shared_usage(library, true, None));
             }
         }
     }
@@ -932,11 +947,7 @@ fn verify_variable_group_shared_limits(
     }
     let limits = replay_variable_group_shared_limits(device);
     for (kind, bytes) in usage {
-        let limit = match kind {
-            13 => limits.mesh,
-            14 => limits.amplification,
-            _ => limits.compute,
-        };
+        let limit = limits.limit_for_shader_kind(kind);
         if bytes > limit {
             return Err(Error::Windows(format!(
                 "replay device group shared memory limit {limit} is smaller than the {bytes} bytes required by a captured shader"
@@ -972,6 +983,27 @@ fn replay_raytracing2_support(device: &ID3D12Device) -> md::Raytracing2Support {
 }
 
 fn captured_allow_clusters(capture: &Capture) -> bool {
+    let pipeline_flag = |flags: u32| {
+        flags & md::names::PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+            != 0
+    };
+    let state_object_flag = |flags: u32| {
+        flags & md::names::STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+            != 0
+    };
+    let has_pipeline = capture.pipelines.values().any(|pipeline| match pipeline {
+        md::PipelineDesc::Graphics(graphics) => pipeline_flag(graphics.flags),
+        md::PipelineDesc::Compute(compute) => pipeline_flag(compute.flags),
+        md::PipelineDesc::Stream(stream) => stream.subobjects.iter().any(|subobject| {
+            matches!(
+                subobject,
+                md::PipelineSubobject::Flags(flags) if pipeline_flag(*flags)
+            )
+        }),
+    });
+    if has_pipeline {
+        return true;
+    }
     capture.state_objects.values().any(|state_object| {
         state_object
             .desc
@@ -981,6 +1013,12 @@ fn captured_allow_clusters(capture: &Capture) -> bool {
                 md::StateSubobject::RaytracingPipelineConfig1 { flags, .. } => {
                     flags & md::names::RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY != 0
                 }
+                md::StateSubobject::StateObjectConfig { flags }
+                | md::StateSubobject::Flags { flags } => state_object_flag(*flags),
+                md::StateSubobject::Graphics(subobject) => matches!(
+                    subobject.as_ref(),
+                    md::PipelineSubobject::Flags(flags) if pipeline_flag(*flags)
+                ),
                 _ => false,
             })
     })
