@@ -459,6 +459,9 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
             constant_buffers,
             bindings,
             linalg_matrices: Vec::new(),
+            shader_model: None,
+            entries: Vec::new(),
+            features: Vec::new(),
         }));
     };
     for value in arguments.iter() {
@@ -522,5 +525,8 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
         constant_buffers,
         bindings,
         linalg_matrices: Vec::new(),
+        shader_model: None,
+        entries: Vec::new(),
+        features: Vec::new(),
     }))
 }

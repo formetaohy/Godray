@@ -51,6 +51,10 @@ pub const NODE_IO_MAX_RECORDS_SHARED_WITH: i64 = 4;
 pub const NODE_IO_OUTPUT_ARRAY_SIZE: i64 = 5;
 pub const NODE_IO_ALLOW_SPARSE_NODES: i64 = 6;
 
+pub const ENTRY_NUM_THREADS: i64 = 4;
+pub const ENTRY_SHADER_KIND: i64 = 8;
+pub const ENTRY_GROUP_SHARED_LIMIT: i64 = 24;
+
 pub const NODE_RECORD_SIZE: i64 = 0;
 pub const NODE_RECORD_SV_DISPATCH_GRID: i64 = 1;
 pub const NODE_RECORD_ALIGNMENT: i64 = 2;
@@ -135,6 +139,14 @@ pub struct SamplerResource {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryProperties {
+    pub name: String,
+    pub shader_kind: Option<u32>,
+    pub num_threads: Option<[u32; 3]>,
+    pub group_shared_limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DxilMetadata {
     pub validator: (i64, i64),
     pub shader_model: String,
@@ -146,6 +158,8 @@ pub struct DxilMetadata {
     pub structs: Vec<StructAnnotation>,
     pub nodes: Vec<NodeReflection>,
     pub linalg_matrices: Vec<crate::dxil::linalg::MatrixType>,
+    pub entry_properties: Vec<EntryProperties>,
+    pub features: Vec<String>,
 }
 
 fn tags(module: &Module, index: u64) -> Vec<(i64, u64)> {
@@ -393,6 +407,83 @@ fn shader_model_version(module: &Module) -> (u32, u32) {
     (6, 0)
 }
 
+fn entry_properties(module: &Module) -> Vec<EntryProperties> {
+    let mut out = Vec::new();
+    for tuple in module.named("dx.entryPoints") {
+        let Some(entry) = module.md_node(u64::from(tuple)) else {
+            continue;
+        };
+        if entry.len() < 5 {
+            continue;
+        }
+        let Some(raw_name) = module.md_string(entry[1]) else {
+            continue;
+        };
+        if raw_name.is_empty() {
+            continue;
+        }
+        let name = crate::dxil::text::entry_export_name(&raw_name);
+        let mut properties = EntryProperties {
+            name,
+            ..EntryProperties::default()
+        };
+        for (tag, value) in tags(module, entry[4]) {
+            match tag {
+                ENTRY_SHADER_KIND => {
+                    properties.shader_kind = module.md_int(value).map(|kind| kind as u32);
+                }
+                ENTRY_NUM_THREADS => {
+                    if let Some(node) = module.md_node(value)
+                        && node.len() >= 3
+                        && let (Some(x), Some(y), Some(z)) = (
+                            module.md_int(node[0]),
+                            module.md_int(node[1]),
+                            module.md_int(node[2]),
+                        )
+                    {
+                        properties.num_threads = Some([x as u32, y as u32, z as u32]);
+                    }
+                }
+                ENTRY_GROUP_SHARED_LIMIT => {
+                    properties.group_shared_limit = module.md_int(value).map(|limit| limit as u32);
+                }
+                _ => {}
+            }
+        }
+        out.push(properties);
+    }
+    out
+}
+
+fn feature_name(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "triangleObjectPosition" => "triangleObjectPositions",
+        "rayQuery_CandidateTriangleObjectPosition" => "rayQueryCandidateTriangleObjectPositions",
+        "rayQuery_CommittedTriangleObjectPosition" => "rayQueryCommittedTriangleObjectPositions",
+        "hitObject_TriangleObjectPosition" => "hitObjectTriangleObjectPositions",
+        "clusterID" => "clusterID",
+        "hitObject_ClusterID" => "hitObjectClusterID",
+        "getGroupWaveIndex" => "groupWaveIndex",
+        "getGroupWaveCount" => "groupWaveCount",
+        _ => return None,
+    })
+}
+
+fn features(module: &Module) -> Vec<String> {
+    module
+        .value_names
+        .values()
+        .filter_map(|name| {
+            let rest = name.strip_prefix("dx.op.")?;
+            let class = rest.split('.').next()?;
+            feature_name(class)
+        })
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn entry_points(module: &Module) -> Vec<String> {
     let mut names = Vec::new();
     for tuple in module.named("dx.entryPoints") {
@@ -619,6 +710,8 @@ pub fn decode(module: &Module) -> Result<DxilMetadata> {
         structs: type_annotations(module),
         nodes: node_reflections(module),
         linalg_matrices: linalg_matrices(module),
+        entry_properties: entry_properties(module),
+        features: features(module),
     })
 }
 

@@ -1381,6 +1381,12 @@ unsafe fn wrap_device(inner: *mut c_void, level: D3D_FEATURE_LEVEL) -> Option<*m
         guard.records.push(md::Record::ByteOffsetViewsSupport(
             byte_offset_views_support(inner),
         ));
+        guard.records.push(md::Record::VariableGroupSharedLimits(
+            variable_group_shared_limits(inner),
+        ));
+        guard
+            .records
+            .push(md::Record::Raytracing2Support(raytracing2_support(inner)));
         if let Some(runtime) = crate::windows::runtime::current_runtime() {
             guard.records.push(md::Record::Runtime(runtime));
         }
@@ -1706,6 +1712,63 @@ pub(crate) fn byte_offset_views_support(device: *mut c_void) -> md::ByteOffsetVi
     }
     md::ByteOffsetViewsSupport {
         supported: data.create_byte_offset_views_supported != 0,
+    }
+}
+
+const D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS: D3D12_FEATURE = D3D12_FEATURE(72);
+const D3D12_FEATURE_D3D12_OPTIONS_RAYTRACING2: D3D12_FEATURE = D3D12_FEATURE(75);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VariableGroupSharedFeatureData {
+    compute: u32,
+    amplification: u32,
+    mesh: u32,
+}
+
+pub(crate) fn variable_group_shared_limits(device: *mut c_void) -> md::VariableGroupSharedLimits {
+    let mut data = VariableGroupSharedFeatureData::default();
+    let result = unsafe {
+        (device_vtable(device).CheckFeatureSupport)(
+            device,
+            D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS,
+            (&mut data as *mut VariableGroupSharedFeatureData).cast(),
+            std::mem::size_of::<VariableGroupSharedFeatureData>() as u32,
+        )
+    };
+    if result.0 < 0 {
+        return md::VariableGroupSharedLimits::default();
+    }
+    md::VariableGroupSharedLimits {
+        compute: data.compute,
+        amplification: data.amplification,
+        mesh: data.mesh,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Raytracing2FeatureData {
+    clusters_and_ptlas_supported: i32,
+    template_instance_prefers_compressed1: i32,
+}
+
+pub(crate) fn raytracing2_support(device: *mut c_void) -> md::Raytracing2Support {
+    let mut data = Raytracing2FeatureData::default();
+    let result = unsafe {
+        (device_vtable(device).CheckFeatureSupport)(
+            device,
+            D3D12_FEATURE_D3D12_OPTIONS_RAYTRACING2,
+            (&mut data as *mut Raytracing2FeatureData).cast(),
+            std::mem::size_of::<Raytracing2FeatureData>() as u32,
+        )
+    };
+    if result.0 < 0 {
+        return md::Raytracing2Support::default();
+    }
+    md::Raytracing2Support {
+        clusters_and_ptlas_supported: data.clusters_and_ptlas_supported != 0,
+        template_instance_prefers_compressed1: data.template_instance_prefers_compressed1 != 0,
     }
 }
 

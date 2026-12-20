@@ -402,6 +402,8 @@ pub struct Capture {
     pub depth_uav: Option<md::DepthUavSupport>,
     pub debug_break: Option<md::DebugBreakSupport>,
     pub byte_offset_views: Option<md::ByteOffsetViewsSupport>,
+    pub variable_group_shared: Option<md::VariableGroupSharedLimits>,
+    pub raytracing2: Option<md::Raytracing2Support>,
     pub application_identity: Option<md::ApplicationIdentity>,
     pub state_object_databases: BTreeMap<ObjectId, StateObjectDatabase>,
     pub state_object_database_capture: Option<md::StateObjectDatabaseCapture>,
@@ -468,6 +470,8 @@ impl Capture {
             depth_uav: None,
             debug_break: None,
             byte_offset_views: None,
+            variable_group_shared: None,
+            raytracing2: None,
             application_identity: None,
             state_object_databases: BTreeMap::new(),
             state_object_database_capture: None,
@@ -571,6 +575,12 @@ impl Capture {
                 md::Record::DebugBreakSupport(support) => capture.debug_break = Some(support),
                 md::Record::ByteOffsetViewsSupport(support) => {
                     capture.byte_offset_views = Some(support);
+                }
+                md::Record::VariableGroupSharedLimits(support) => {
+                    capture.variable_group_shared = Some(support);
+                }
+                md::Record::Raytracing2Support(support) => {
+                    capture.raytracing2 = Some(support);
                 }
                 md::Record::ApplicationIdentity(identity) => {
                     capture.application_identity = Some(identity);
@@ -3825,6 +3835,20 @@ pub fn summary(capture: &Capture) -> String {
             }
         );
     }
+    if let Some(limits) = capture.variable_group_shared {
+        let _ = writeln!(
+            out,
+            "variableGroupShared cs={} as={} ms={}\n",
+            limits.compute, limits.amplification, limits.mesh
+        );
+    }
+    if let Some(support) = capture.raytracing2 {
+        let _ = writeln!(
+            out,
+            "raytracing2 clusters={} compressedTemplate={}\n",
+            support.clusters_and_ptlas_supported, support.template_instance_prefers_compressed1
+        );
+    }
     let database_operations: usize = capture
         .state_object_databases
         .values()
@@ -3949,6 +3973,20 @@ pub fn validate_text(capture: &Capture) -> String {
             } else {
                 "unsupported"
             }
+        );
+    }
+    if let Some(limits) = capture.variable_group_shared {
+        let _ = writeln!(
+            out,
+            "variableGroupShared cs={} as={} ms={}\n",
+            limits.compute, limits.amplification, limits.mesh
+        );
+    }
+    if let Some(support) = capture.raytracing2 {
+        let _ = writeln!(
+            out,
+            "raytracing2 clusters={} compressedTemplate={}\n",
+            support.clusters_and_ptlas_supported, support.template_instance_prefers_compressed1
         );
     }
     let _ = writeln!(out, "resources {}\n", capture.resources.len());

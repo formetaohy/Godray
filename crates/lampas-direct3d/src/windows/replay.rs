@@ -809,6 +809,196 @@ fn verify_depth_uav_support(capture: &Capture, device: &ID3D12Device) -> Result<
     Ok(())
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VariableGroupSharedFeatureData {
+    compute: u32,
+    amplification: u32,
+    mesh: u32,
+}
+
+const LEGACY_GROUP_SHARED_COMPUTE: u32 = 32_768;
+const LEGACY_GROUP_SHARED_MESH: u32 = 28_672;
+
+fn replay_variable_group_shared_limits(device: &ID3D12Device) -> md::VariableGroupSharedLimits {
+    let mut data = VariableGroupSharedFeatureData::default();
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(72),
+            (&mut data as *mut VariableGroupSharedFeatureData).cast(),
+            std::mem::size_of::<VariableGroupSharedFeatureData>() as u32,
+        )
+    };
+    if result.is_err() {
+        return md::VariableGroupSharedLimits {
+            compute: LEGACY_GROUP_SHARED_COMPUTE,
+            amplification: LEGACY_GROUP_SHARED_COMPUTE,
+            mesh: LEGACY_GROUP_SHARED_MESH,
+        };
+    }
+    md::VariableGroupSharedLimits {
+        compute: data.compute,
+        amplification: data.amplification,
+        mesh: data.mesh,
+    }
+}
+
+fn shader_group_shared_usage(bytecode: &[u8], library: bool) -> Vec<(u32, u32)> {
+    if library {
+        let Ok(Some(library)) = lampas_shader::dxil::reflect::library_reflection(
+            bytecode,
+            lampas_shader::reflect::ShaderStage::Compute,
+        ) else {
+            return Vec::new();
+        };
+        library
+            .functions
+            .iter()
+            .filter_map(|function| match &function.extension {
+                Some(lampas_shader::dxil::rdat::StageExtension::Compute(info)) => {
+                    Some((5, info.group_shared_bytes))
+                }
+                Some(lampas_shader::dxil::rdat::StageExtension::Mesh(info)) => {
+                    Some((13, info.group_shared_bytes))
+                }
+                Some(lampas_shader::dxil::rdat::StageExtension::Amplification(info)) => {
+                    Some((14, info.group_shared_bytes))
+                }
+                Some(lampas_shader::dxil::rdat::StageExtension::Node(info)) => {
+                    Some((15, info.group_shared_bytes))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        let Ok(Some(reflection)) = lampas_shader::dxil::reflect::reflection(bytecode) else {
+            return Vec::new();
+        };
+        reflection
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .group_shared_bytes
+                    .map(|bytes| (entry.shader_kind.unwrap_or(5), bytes))
+            })
+            .collect()
+    }
+}
+
+fn captured_group_shared_usage(capture: &Capture) -> Vec<(u32, u32)> {
+    let mut usage = Vec::new();
+    for pipeline in capture.pipelines.values() {
+        match pipeline {
+            md::PipelineDesc::Compute(compute) => {
+                usage.extend(shader_group_shared_usage(&compute.cs, false));
+            }
+            md::PipelineDesc::Stream(stream) => {
+                for subobject in &stream.subobjects {
+                    match subobject {
+                        md::PipelineSubobject::ComputeShader(bytes) => {
+                            usage.extend(shader_group_shared_usage(bytes, false));
+                        }
+                        md::PipelineSubobject::AmplificationShader(bytes) => {
+                            usage.extend(shader_group_shared_usage(bytes, false));
+                        }
+                        md::PipelineSubobject::MeshShader(bytes) => {
+                            usage.extend(shader_group_shared_usage(bytes, false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            md::PipelineDesc::Graphics(_) => {}
+        }
+    }
+    for state_object in capture.state_objects.values() {
+        for subobject in &state_object.desc.subobjects {
+            if let md::StateSubobject::DxilLibrary { library, .. } = subobject {
+                usage.extend(shader_group_shared_usage(library, true));
+            }
+        }
+    }
+    usage
+}
+
+fn verify_variable_group_shared_limits(
+    capture: &Capture,
+    device: &ID3D12Device,
+) -> Result<(), Error> {
+    let usage = captured_group_shared_usage(capture);
+    if usage.is_empty() {
+        return Ok(());
+    }
+    let limits = replay_variable_group_shared_limits(device);
+    for (kind, bytes) in usage {
+        let limit = match kind {
+            13 => limits.mesh,
+            14 => limits.amplification,
+            _ => limits.compute,
+        };
+        if bytes > limit {
+            return Err(Error::Windows(format!(
+                "replay device group shared memory limit {limit} is smaller than the {bytes} bytes required by a captured shader"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Raytracing2FeatureData {
+    clusters_and_ptlas_supported: i32,
+    template_instance_prefers_compressed1: i32,
+}
+
+fn replay_raytracing2_support(device: &ID3D12Device) -> md::Raytracing2Support {
+    let mut data = Raytracing2FeatureData::default();
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE(75),
+            (&mut data as *mut Raytracing2FeatureData).cast(),
+            std::mem::size_of::<Raytracing2FeatureData>() as u32,
+        )
+    };
+    if result.is_err() {
+        return md::Raytracing2Support::default();
+    }
+    md::Raytracing2Support {
+        clusters_and_ptlas_supported: data.clusters_and_ptlas_supported != 0,
+        template_instance_prefers_compressed1: data.template_instance_prefers_compressed1 != 0,
+    }
+}
+
+fn captured_allow_clusters(capture: &Capture) -> bool {
+    capture.state_objects.values().any(|state_object| {
+        state_object
+            .desc
+            .subobjects
+            .iter()
+            .any(|subobject| match subobject {
+                md::StateSubobject::RaytracingPipelineConfig1 { flags, .. } => {
+                    flags & md::names::RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY != 0
+                }
+                _ => false,
+            })
+    })
+}
+
+fn verify_raytracing2_support(capture: &Capture, device: &ID3D12Device) -> Result<(), Error> {
+    if !captured_allow_clusters(capture) {
+        return Ok(());
+    }
+    if !replay_raytracing2_support(device).clusters_and_ptlas_supported {
+        return Err(Error::Windows(
+            "replay device does not support Direct3D 12 clustered geometry raytracing pipeline flags captured by this frame"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn replay_byte_offset_views_support(device: &ID3D12Device) -> md::ByteOffsetViewsSupport {
     let mut data = agility::Options22FeatureData::default();
     let result = unsafe {
@@ -1401,6 +1591,8 @@ impl ReplayState {
         verify_depth_uav_support(capture, &device)?;
         verify_debug_break_support(capture, &device)?;
         verify_byte_offset_views_support(capture, &device)?;
+        verify_raytracing2_support(capture, &device)?;
+        verify_variable_group_shared_limits(capture, &device)?;
         apply_annotation_mode(&device, capture.annotation_mode)?;
         apply_dump_file(&device, capture.dump_file.as_ref())?;
         let info_queue = if validate {

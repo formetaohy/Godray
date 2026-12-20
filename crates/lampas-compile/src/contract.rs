@@ -401,6 +401,9 @@ pub fn dxil_library_contract(bytecode: &[u8]) -> Result<LibraryContract, Error> 
             constant_buffers: library.reflection.constant_buffers.clone(),
             bindings,
             linalg_matrices: Vec::new(),
+            shader_model: None,
+            entries: Vec::new(),
+            features: Vec::new(),
         };
         let contract = from_dxbc_reflection(&selected, Some(name.clone()));
         if exports.insert(name.clone(), contract).is_some() {

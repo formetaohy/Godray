@@ -4523,6 +4523,7 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
         let mut generic_programs = 0usize;
         let mut object_flags = 0u32;
         let mut program_flags = 0u32;
+        let mut raytracing_flags = 0u32;
         for subobject in &state_object.desc.subobjects {
             match subobject {
                 md::StateSubobject::DxilLibrary { exports: names, .. } => {
@@ -4535,6 +4536,9 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
                 | md::StateSubobject::PartialGraphicsProgram { .. } => generic_programs += 1,
                 md::StateSubobject::StateObjectConfig { flags } => object_flags |= *flags,
                 md::StateSubobject::Flags { flags } => program_flags |= *flags,
+                md::StateSubobject::RaytracingPipelineConfig1 { flags, .. } => {
+                    raytracing_flags |= *flags;
+                }
                 md::StateSubobject::Graphics(subobject) => {
                     if let md::PipelineSubobject::Flags(flags) = subobject.as_ref() {
                         program_flags |= *flags;
@@ -4598,6 +4602,16 @@ pub fn pipelines(capture: &Capture) -> Vec<PipelineInfo> {
             flags.push((
                 "programFlagNames".to_owned(),
                 md::names::pipeline_state_flags(program_flags),
+            ));
+        }
+        if raytracing_flags != 0 {
+            flags.push((
+                "raytracingFlags".to_owned(),
+                format!("{raytracing_flags:#x}"),
+            ));
+            flags.push((
+                "raytracingFlagNames".to_owned(),
+                md::names::raytracing_pipeline_flags(raytracing_flags),
             ));
         }
         pipelines.push(PipelineInfo {

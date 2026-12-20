@@ -32,6 +32,14 @@ pub struct MeshRuntimeInfo {
     pub primitive_vectors: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RuntimeInfo {
+    pub stage: Option<u8>,
+    pub uses_view_id: bool,
+    pub num_threads: Option<[u32; 3]>,
+    pub group_shared_bytes: Option<u32>,
+}
+
 fn u32_at(data: &[u8], offset: usize) -> Result<u32> {
     let end = offset
         .checked_add(4)
@@ -42,19 +50,53 @@ fn u32_at(data: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
 }
 
-pub fn mesh_runtime_info(chunk: &[u8]) -> Result<Option<MeshRuntimeInfo>> {
-    if chunk.len() < 8 {
+fn runtime_base(chunk: &[u8]) -> Result<&[u8]> {
+    if chunk.len() < 4 {
         return Err(Error::DxilMalformed("PSV0 chunk is truncated"));
     }
     let runtime_size = u32_at(chunk, 0)? as usize;
-    if runtime_size < 32 || chunk.len() < 4 + runtime_size {
+    if runtime_size < 4 || chunk.len() < 4 + runtime_size {
         return Err(Error::DxilMalformed(
             "PSV0 runtime info size is inconsistent",
         ));
     }
-    let base = &chunk[4..4 + runtime_size];
-    let shader_stage = base[20];
-    if shader_stage != SHADER_KIND_MESH {
+    Ok(&chunk[4..4 + runtime_size])
+}
+
+pub fn runtime_info(chunk: &[u8]) -> Result<RuntimeInfo> {
+    let base = runtime_base(chunk)?;
+    let stage = (base.len() >= 25).then(|| base[24]);
+    let uses_view_id = base.len() >= 26 && base[25] != 0;
+    let num_threads =
+        (base.len() >= 48).then(|| (u32_at(base, 36), u32_at(base, 40), u32_at(base, 44)));
+    let num_threads = match num_threads {
+        Some((Ok(x), Ok(y), Ok(z))) => Some([x, y, z]),
+        Some((Err(error), _, _)) | Some((_, Err(error), _)) | Some((_, _, Err(error))) => {
+            return Err(error);
+        }
+        None => None,
+    };
+    let extended = if base.len() >= 56 {
+        Some(u32_at(base, 52)?)
+    } else {
+        None
+    };
+    let legacy_mesh = if stage == Some(SHADER_KIND_MESH) && base.len() >= 4 {
+        Some(u32_at(base, 0)?)
+    } else {
+        None
+    };
+    Ok(RuntimeInfo {
+        stage,
+        uses_view_id,
+        num_threads,
+        group_shared_bytes: extended.or(legacy_mesh),
+    })
+}
+
+pub fn mesh_runtime_info(chunk: &[u8]) -> Result<Option<MeshRuntimeInfo>> {
+    let base = runtime_base(chunk)?;
+    if base.len() < 36 || base[24] != SHADER_KIND_MESH {
         return Ok(None);
     }
     let payload_bytes = u32_at(base, 8)?;
@@ -65,19 +107,24 @@ pub fn mesh_runtime_info(chunk: &[u8]) -> Result<Option<MeshRuntimeInfo>> {
             "PSV0 mesh shader declares zero output capacity",
         ));
     }
-    let num_threads = if runtime_size >= 48 {
+    let num_threads = if base.len() >= 48 {
         [u32_at(base, 36)?, u32_at(base, 40)?, u32_at(base, 44)?]
     } else {
         [0, 0, 0]
+    };
+    let group_shared_bytes = if base.len() >= 56 {
+        u32_at(base, 52)?
+    } else {
+        u32_at(base, 0)?
     };
     Ok(Some(MeshRuntimeInfo {
         num_threads,
         max_vertices,
         max_primitives,
         payload_bytes,
-        group_shared_bytes: u32_at(base, 0)?,
-        topology: MeshPrimitiveTopology::decode(base[23]),
+        group_shared_bytes,
+        topology: MeshPrimitiveTopology::decode(base[27]),
         output_vectors: u32::from(base[32]),
-        primitive_vectors: u32::from(base[22]),
+        primitive_vectors: u32::from(base[26]),
     }))
 }

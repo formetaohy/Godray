@@ -104,39 +104,64 @@ fn convert(
                 .copied()
                 .map(linalg_type)
                 .collect();
-            ShaderReflection {
-                label,
-                stage: Some(stage_name.to_owned()),
-                entries: vec![EntryReflection {
+            let entries = if reflection.entries.is_empty() {
+                vec![EntryReflection {
                     stage: stage_name.to_owned(),
                     name: "-".to_owned(),
                     workgroup: None,
-                }],
+                    group_shared_limit: None,
+                    group_shared_bytes: None,
+                }]
+            } else {
+                reflection
+                    .entries
+                    .iter()
+                    .map(|entry| EntryReflection {
+                        stage: stage_name.to_owned(),
+                        name: entry.name.clone(),
+                        workgroup: entry.num_threads,
+                        group_shared_limit: entry.group_shared_limit,
+                        group_shared_bytes: entry.group_shared_bytes,
+                    })
+                    .collect()
+            };
+            ShaderReflection {
+                label,
+                stage: Some(stage_name.to_owned()),
+                shader_model: reflection
+                    .shader_model
+                    .map(|(major, minor)| format!("{major}.{minor}")),
+                entries,
                 bindings,
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 types,
+                features: reflection.features,
                 issue: None,
             }
         }
         Ok(None) => ShaderReflection {
             label,
             stage: Some(stage_name.to_owned()),
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some("shader carries no reflection chunk or metadata".to_owned()),
         },
         Err(error) => ShaderReflection {
             label,
             stage: Some(stage_name.to_owned()),
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some(error),
         },
     }
@@ -330,11 +355,13 @@ fn library_shader_reflection(
         return ShaderReflection {
             label,
             stage: Some("library".to_owned()),
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some("DXIL library is empty".to_owned()),
         };
     }
@@ -362,14 +389,38 @@ fn library_shader_reflection(
                         }
                         _ => None,
                     };
+                    let name = if function.unmangled_name.is_empty() {
+                        function.name.clone()
+                    } else {
+                        function.unmangled_name.clone()
+                    };
+                    let group_shared_bytes = match &function.extension {
+                        Some(lampas_shader::dxil::rdat::StageExtension::Node(info)) => {
+                            Some(info.group_shared_bytes)
+                        }
+                        Some(lampas_shader::dxil::rdat::StageExtension::Compute(info)) => {
+                            Some(info.group_shared_bytes)
+                        }
+                        Some(lampas_shader::dxil::rdat::StageExtension::Mesh(info)) => {
+                            Some(info.group_shared_bytes)
+                        }
+                        Some(lampas_shader::dxil::rdat::StageExtension::Amplification(info)) => {
+                            Some(info.group_shared_bytes)
+                        }
+                        _ => None,
+                    };
+                    let group_shared_limit = library
+                        .reflection
+                        .entries
+                        .iter()
+                        .find(|entry| entry.name == name || entry.name == function.name)
+                        .and_then(|entry| entry.group_shared_limit);
                     EntryReflection {
                         stage: stage.to_owned(),
-                        name: if function.unmangled_name.is_empty() {
-                            function.name.clone()
-                        } else {
-                            function.unmangled_name.clone()
-                        },
+                        name,
                         workgroup,
+                        group_shared_limit,
+                        group_shared_bytes,
                     }
                 })
                 .collect();
@@ -384,32 +435,41 @@ fn library_shader_reflection(
             ShaderReflection {
                 label,
                 stage: Some("library".to_owned()),
+                shader_model: library
+                    .reflection
+                    .shader_model
+                    .map(|(major, minor)| format!("{major}.{minor}")),
                 entries,
                 bindings,
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 types,
+                features: library.reflection.features.clone(),
                 issue: None,
             }
         }
         Ok(None) => ShaderReflection {
             label,
             stage: Some("library".to_owned()),
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some("DXIL library carries no runtime data chunk".to_owned()),
         },
         Err(error) => ShaderReflection {
             label,
             stage: Some("library".to_owned()),
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some(error),
         },
     }
@@ -450,6 +510,7 @@ pub fn reflection_text(
 mod tests {
     use super::{convert, reflect_bytecode};
     use crate::adapter::debug::DebugSearch;
+    use crate::reflection::reflection_text;
     use lampas_shader::dxil::linalg::MatrixType;
     use lampas_shader::reflect::ShaderStage;
     use std::collections::BTreeMap;
@@ -460,6 +521,9 @@ mod tests {
             stage: ShaderStage::Compute,
             constant_buffers: Vec::new(),
             bindings: Vec::new(),
+            shader_model: Some((6, 10)),
+            entries: Vec::new(),
+            features: Vec::new(),
             linalg_matrices: vec![
                 MatrixType {
                     component: 17,
@@ -493,6 +557,63 @@ mod tests {
         assert!(!shader.types[1].packed);
         assert_eq!(shader.types[1].usage.as_deref(), Some("accumulator"));
         assert_eq!(shader.types[1].bytes, Some(1024));
+    }
+
+    #[test]
+    fn dxil_sm610_reflection_exposes_entries_features_and_shader_model() {
+        let reflection = lampas_shader::dxbc::reflect::Reflection {
+            stage: ShaderStage::Compute,
+            constant_buffers: Vec::new(),
+            bindings: Vec::new(),
+            linalg_matrices: Vec::new(),
+            shader_model: Some((6, 10)),
+            entries: vec![lampas_shader::dxbc::reflect::ShaderEntry {
+                name: "main".to_owned(),
+                shader_kind: Some(5),
+                num_threads: Some([64, 1, 1]),
+                group_shared_limit: Some(65536),
+                group_shared_bytes: Some(65536),
+            }],
+            features: vec!["groupWaveIndex".to_owned(), "groupWaveCount".to_owned()],
+        };
+        let shader = convert(
+            "pipeline:1:cs".to_owned(),
+            ShaderStage::Compute,
+            Ok(Some(reflection)),
+        );
+        assert_eq!(shader.shader_model.as_deref(), Some("6.10"));
+        assert_eq!(shader.entries[0].name, "main");
+        assert_eq!(shader.entries[0].workgroup, Some([64, 1, 1]));
+        assert_eq!(shader.entries[0].group_shared_limit, Some(65536));
+        assert_eq!(shader.entries[0].group_shared_bytes, Some(65536));
+        assert_eq!(shader.features, vec!["groupWaveIndex", "groupWaveCount"]);
+        let text = reflection_text(std::slice::from_ref(&shader));
+        assert!(
+            text.contains("shaderModel pipeline:1:cs version=6.10"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "entry pipeline:1:cs stage=compute name=main workgroup=64x1x1 groupSharedLimit=65536 groupSharedBytes=65536"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("feature pipeline:1:cs name=groupWaveIndex"),
+            "{text}"
+        );
+        let view = crate::view::ReflectionView::new(std::slice::from_ref(&shader));
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["shaders"][0]["shader_model"], "6.10");
+        assert_eq!(
+            json["shaders"][0]["entries"][0]["group_shared_limit"],
+            65536
+        );
+        assert_eq!(
+            json["shaders"][0]["entries"][0]["group_shared_bytes"],
+            65536
+        );
+        assert_eq!(json["shaders"][0]["features"][0], "groupWaveIndex");
     }
 
     fn dxbc_without_rdef() -> Vec<u8> {

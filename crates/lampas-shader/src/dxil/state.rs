@@ -179,6 +179,9 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
                 constant_buffers,
                 bindings,
                 linalg_matrices: library.reflection.linalg_matrices.clone(),
+                shader_model: library.reflection.shader_model,
+                entries: library.reflection.entries.clone(),
+                features: library.reflection.features.clone(),
             },
             local_root_arguments_table_index: local_root_arguments_table_index(function),
         });

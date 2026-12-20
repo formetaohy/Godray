@@ -9,6 +9,8 @@ pub struct EntryReflection {
     pub stage: String,
     pub name: String,
     pub workgroup: Option<[u32; 3]>,
+    pub group_shared_limit: Option<u32>,
+    pub group_shared_bytes: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,11 +64,13 @@ pub struct TypeReflection {
 pub struct ShaderReflection {
     pub label: String,
     pub stage: Option<String>,
+    pub shader_model: Option<String>,
     pub entries: Vec<EntryReflection>,
     pub bindings: Vec<BindingReflection>,
     pub heap_bindings: Vec<HeapBindingReflection>,
     pub push_constants: Vec<PushConstantReflection>,
     pub types: Vec<TypeReflection>,
+    pub features: Vec<String>,
     pub issue: Option<String>,
 }
 
@@ -119,6 +123,14 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
             let _ = writeln!(out, "issue {} {}", shader.label, quote(issue));
             continue;
         }
+        if let Some(version) = &shader.shader_model {
+            let _ = writeln!(
+                out,
+                "shaderModel {} version={}",
+                shader.label,
+                quote(version)
+            );
+        }
         for entry in &shader.entries {
             let _ = write!(
                 out,
@@ -133,6 +145,12 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                     " workgroup={}x{}x{}",
                     workgroup[0], workgroup[1], workgroup[2]
                 );
+            }
+            if let Some(limit) = entry.group_shared_limit {
+                let _ = write!(out, " groupSharedLimit={limit}");
+            }
+            if let Some(bytes) = entry.group_shared_bytes {
+                let _ = write!(out, " groupSharedBytes={bytes}");
             }
             out.push('\n');
         }
@@ -221,6 +239,9 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                 let _ = write!(out, " bytes={bytes}");
             }
             out.push('\n');
+        }
+        for feature in &shader.features {
+            let _ = writeln!(out, "feature {} name={}", shader.label, quote(feature));
         }
     }
     out

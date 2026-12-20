@@ -61,3 +61,46 @@ impl ByteOffsetViewsSupport {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VariableGroupSharedLimits {
+    pub compute: u32,
+    pub amplification: u32,
+    pub mesh: u32,
+}
+
+impl VariableGroupSharedLimits {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.u32(self.compute);
+        writer.u32(self.amplification);
+        writer.u32(self.mesh);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            compute: reader.u32()?,
+            amplification: reader.u32()?,
+            mesh: reader.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Raytracing2Support {
+    pub clusters_and_ptlas_supported: bool,
+    pub template_instance_prefers_compressed1: bool,
+}
+
+impl Raytracing2Support {
+    pub fn encode(self, writer: &mut Writer) {
+        writer.bool(self.clusters_and_ptlas_supported);
+        writer.bool(self.template_instance_prefers_compressed1);
+    }
+
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            clusters_and_ptlas_supported: reader.bool()?,
+            template_instance_prefers_compressed1: reader.bool()?,
+        })
+    }
+}

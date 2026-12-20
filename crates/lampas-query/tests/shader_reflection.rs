@@ -65,10 +65,13 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
     let shader = ShaderReflection {
         label: "shader:7".to_owned(),
         stage: Some("vertex".to_owned()),
+        shader_model: None,
         entries: vec![EntryReflection {
             stage: "vertex".to_owned(),
             name: "main".to_owned(),
             workgroup: None,
+            group_shared_limit: None,
+            group_shared_bytes: None,
         }],
         bindings: vec![
             BindingReflection {
@@ -117,16 +120,19 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
             }),
         }],
         types: Vec::new(),
+        features: Vec::new(),
         issue: None,
     };
     let broken = ShaderReflection {
         label: "shader:8".to_owned(),
         stage: None,
+        shader_model: None,
         entries: Vec::new(),
         bindings: Vec::new(),
         heap_bindings: Vec::new(),
         push_constants: Vec::new(),
         types: Vec::new(),
+        features: Vec::new(),
         issue: Some("missing reflection chunk".to_owned()),
     };
     let text = reflection_text(&[shader, broken]);
@@ -289,10 +295,12 @@ fn reflection_types_render_cooperative_and_linalg_metadata() {
     let shader = ShaderReflection {
         label: "shader:9".to_owned(),
         stage: Some("compute".to_owned()),
+        shader_model: None,
         entries: Vec::new(),
         bindings: Vec::new(),
         heap_bindings: Vec::new(),
         push_constants: Vec::new(),
+        features: Vec::new(),
         types: vec![
             TypeReflection {
                 kind: "cooperativeMatrix".to_owned(),

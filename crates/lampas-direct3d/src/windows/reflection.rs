@@ -213,6 +213,9 @@ fn convert_shader(
         constant_buffers,
         bindings,
         linalg_matrices: Vec::new(),
+        shader_model: None,
+        entries: Vec::new(),
+        features: Vec::new(),
     })
 }
 

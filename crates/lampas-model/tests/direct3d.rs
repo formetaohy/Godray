@@ -4053,3 +4053,52 @@ fn direct3d_byte_offset_view_capability_and_descriptors_round_trip() {
     let bytes = uav.encode().unwrap();
     assert_eq!(md::Record::decode(uav.chunk_id(), &bytes).unwrap(), uav);
 }
+
+#[test]
+fn direct3d_variable_group_shared_and_raytracing2_capabilities_round_trip() {
+    let limits = md::VariableGroupSharedLimits {
+        compute: 65536,
+        amplification: 49152,
+        mesh: 40960,
+    };
+    let record = md::Record::VariableGroupSharedLimits(limits);
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D_GROUP_SHARED);
+    let bytes = record.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(lampas_format::ids::D3D_GROUP_SHARED, &bytes).unwrap(),
+        record
+    );
+    let support = md::Raytracing2Support {
+        clusters_and_ptlas_supported: true,
+        template_instance_prefers_compressed1: false,
+    };
+    let record = md::Record::Raytracing2Support(support);
+    assert_eq!(record.chunk_id(), lampas_format::ids::D3D_RAYTRACING2);
+    let bytes = record.encode().unwrap();
+    assert_eq!(
+        md::Record::decode(lampas_format::ids::D3D_RAYTRACING2, &bytes).unwrap(),
+        record
+    );
+}
+
+#[test]
+fn direct3d_clustered_geometry_flag_names_render() {
+    assert_eq!(
+        md::names::pipeline_state_flags(
+            md::names::PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+        ),
+        "RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS"
+    );
+    assert_eq!(
+        md::names::state_object_flags(
+            md::names::STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+        ),
+        "RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS"
+    );
+    assert_eq!(
+        md::names::raytracing_pipeline_flags(
+            md::names::RAYTRACING_PIPELINE_FLAG_ALLOW_CLUSTERED_GEOMETRY | 0x400
+        ),
+        "ALLOW_OPACITY_MICROMAPS|ALLOW_CLUSTERED_GEOMETRY"
+    );
+}

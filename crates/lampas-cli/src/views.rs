@@ -484,6 +484,10 @@ struct SummaryView {
     debug_break: Option<DebugBreakView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     byte_offset_views: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variable_group_shared: Option<VariableGroupSharedView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raytracing2: Option<Raytracing2View>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -491,6 +495,39 @@ struct DebugBreakView {
     halt: bool,
     live_debugging: bool,
     cpu: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct VariableGroupSharedView {
+    cs: u32,
+    #[serde(rename = "as")]
+    amplification: u32,
+    ms: u32,
+}
+
+impl From<lampas_model::direct3d::VariableGroupSharedLimits> for VariableGroupSharedView {
+    fn from(limits: lampas_model::direct3d::VariableGroupSharedLimits) -> Self {
+        Self {
+            cs: limits.compute,
+            amplification: limits.amplification,
+            ms: limits.mesh,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Raytracing2View {
+    clusters_and_ptlas: bool,
+    compressed_template: bool,
+}
+
+impl From<lampas_model::direct3d::Raytracing2Support> for Raytracing2View {
+    fn from(support: lampas_model::direct3d::Raytracing2Support) -> Self {
+        Self {
+            clusters_and_ptlas: support.clusters_and_ptlas_supported,
+            compressed_template: support.template_instance_prefers_compressed1,
+        }
+    }
 }
 
 impl From<lampas_model::direct3d::DebugBreakSupport> for DebugBreakView {
@@ -563,6 +600,8 @@ fn summary_view(
                 memory: lampas_query::adapter::vulkan::memory_report(&data, index).totals,
                 debug_break: None,
                 byte_offset_views: None,
+                variable_group_shared: None,
+                raytracing2: None,
             }
         }
         GraphicsApi::Direct3D12 => {
@@ -593,6 +632,8 @@ fn summary_view(
                 memory: lampas_query::adapter::direct3d::memory_report(&data, index).totals,
                 debug_break: data.debug_break.map(Into::into),
                 byte_offset_views: data.byte_offset_views.map(|support| support.supported),
+                variable_group_shared: data.variable_group_shared.map(Into::into),
+                raytracing2: data.raytracing2.map(Into::into),
             }
         }
         GraphicsApi::Direct3D11 => {
@@ -623,6 +664,8 @@ fn summary_view(
                 memory: lampas_query::adapter::direct3d11::memory_report(&data, index).totals,
                 debug_break: None,
                 byte_offset_views: None,
+                variable_group_shared: None,
+                raytracing2: None,
             }
         }
         GraphicsApi::Metal => {
@@ -653,6 +696,8 @@ fn summary_view(
                 memory: lampas_query::adapter::metal::memory_report(&data, index).totals,
                 debug_break: None,
                 byte_offset_views: None,
+                variable_group_shared: None,
+                raytracing2: None,
             }
         }
     })

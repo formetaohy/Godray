@@ -32,11 +32,13 @@ fn convert(
         return ShaderReflection {
             label,
             stage: None,
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some(format!(
                 "Metal library {} is missing",
                 function.library.raw()
@@ -98,26 +100,32 @@ fn convert(
             ShaderReflection {
                 label,
                 stage: Some(stage.clone()),
+                shader_model: None,
                 entries: vec![EntryReflection {
                     stage,
                     name: function.name.clone(),
                     workgroup: None,
+                    group_shared_limit: None,
+                    group_shared_bytes: None,
                 }],
                 bindings,
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 types: Vec::new(),
+                features: Vec::new(),
                 issue: None,
             }
         }
         Ok(None) => ShaderReflection {
             label,
             stage: None,
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some(format!(
                 "Metal shader source has no entry function {}",
                 function.name
@@ -126,11 +134,13 @@ fn convert(
         Err(error) => ShaderReflection {
             label,
             stage: None,
+            shader_model: None,
             entries: Vec::new(),
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: Some(error.to_string()),
         },
     }

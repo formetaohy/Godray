@@ -843,6 +843,9 @@ pub fn reflection_for_entry(_module: &Module, entry: &EntryPoint) -> Reflection 
         constant_buffers,
         bindings,
         linalg_matrices: Vec::new(),
+        shader_model: None,
+        entries: Vec::new(),
+        features: Vec::new(),
     }
 }
 

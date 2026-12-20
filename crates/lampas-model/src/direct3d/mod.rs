@@ -28,7 +28,10 @@ pub use address::{BufferAddress, BufferRange, BufferRangeStride, BufferStride};
 pub use agility::{
     ApplicationIdentity, PsdbBinding, RuntimeInfo, ShaderCacheFileDesc, ShaderCacheSessionDesc,
 };
-pub use capability::{ByteOffsetViewsSupport, DebugBreakSupport, DepthUavSupport};
+pub use capability::{
+    ByteOffsetViewsSupport, DebugBreakSupport, DepthUavSupport, Raytracing2Support,
+    VariableGroupSharedLimits,
+};
 pub use command::{
     AtomicCopyDependency, BarrierSubresourceRange, BoundRenderTargetClear, Box3D, BufferFillDesc,
     BufferImmediateWrite, BufferRegionCopy, ClearTextureDesc, Command, CopyDescriptorsRange,
@@ -374,6 +377,8 @@ pub enum Record {
     DepthUavSupport(DepthUavSupport),
     DebugBreakSupport(DebugBreakSupport),
     ByteOffsetViewsSupport(ByteOffsetViewsSupport),
+    VariableGroupSharedLimits(VariableGroupSharedLimits),
+    Raytracing2Support(Raytracing2Support),
     StateObjectDatabase {
         id: ObjectId,
         path: String,
@@ -458,6 +463,8 @@ impl Record {
             Self::DepthUavSupport(_) => ids::D3D_DEPTH_UAV,
             Self::DebugBreakSupport(_) => ids::D3D_DEBUG_BREAK,
             Self::ByteOffsetViewsSupport(_) => ids::D3D_BYTE_OFFSET_VIEW,
+            Self::VariableGroupSharedLimits(_) => ids::D3D_GROUP_SHARED,
+            Self::Raytracing2Support(_) => ids::D3D_RAYTRACING2,
             Self::StateObjectDatabase { .. } => ids::D3D_STATE_OBJECT_DATABASE,
             Self::StateObjectDatabaseOperation { .. } => ids::D3D_STATE_OBJECT_DATABASE_OPERATION,
             Self::StateObjectDatabaseCapture(_) => ids::D3D_STATE_OBJECT_DATABASE_CAPTURE,
@@ -726,6 +733,8 @@ impl Record {
             Self::DepthUavSupport(support) => support.encode(&mut writer),
             Self::DebugBreakSupport(support) => support.encode(&mut writer),
             Self::ByteOffsetViewsSupport(support) => support.encode(&mut writer),
+            Self::VariableGroupSharedLimits(support) => support.encode(&mut writer),
+            Self::Raytracing2Support(support) => support.encode(&mut writer),
             Self::StateObjectDatabase { id, path, desc } => {
                 writer.u32(id.raw());
                 writer.string(path)?;
@@ -1027,6 +1036,10 @@ impl Record {
             Self::DebugBreakSupport(DebugBreakSupport::decode(&mut reader)?)
         } else if id == ids::D3D_BYTE_OFFSET_VIEW {
             Self::ByteOffsetViewsSupport(ByteOffsetViewsSupport::decode(&mut reader)?)
+        } else if id == ids::D3D_GROUP_SHARED {
+            Self::VariableGroupSharedLimits(VariableGroupSharedLimits::decode(&mut reader)?)
+        } else if id == ids::D3D_RAYTRACING2 {
+            Self::Raytracing2Support(Raytracing2Support::decode(&mut reader)?)
         } else if id == ids::D3D_STATE_OBJECT_DATABASE {
             Self::StateObjectDatabase {
                 id: ObjectId::from_raw(reader.u32()?),

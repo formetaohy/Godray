@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::binding::BindingKind;
-use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding};
+use crate::dxbc::reflect::{ConstantBuffer, Reflection, ResourceBinding, ShaderEntry};
 use crate::dxil::metadata::{self, DxilMetadata};
 use crate::dxil::module::{self, IrType, Module};
 use crate::error::Result;
@@ -449,11 +449,62 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
             });
         }
     }
+    let entries = metadata
+        .entry_properties
+        .iter()
+        .map(|entry| ShaderEntry {
+            name: entry.name.clone(),
+            shader_kind: entry.shader_kind,
+            num_threads: entry.num_threads,
+            group_shared_limit: entry.group_shared_limit,
+            group_shared_bytes: None,
+        })
+        .collect();
     Reflection {
         stage: ShaderStage::Compute,
         constant_buffers,
         bindings,
         linalg_matrices: metadata.linalg_matrices.clone(),
+        shader_model: Some(metadata.shader_model_version),
+        entries,
+        features: metadata.features.clone(),
+    }
+}
+
+fn stage_group_shared_bytes(extension: &Option<rdat::StageExtension>) -> Option<u32> {
+    Some(match extension.as_ref()? {
+        rdat::StageExtension::Node(info) => info.group_shared_bytes,
+        rdat::StageExtension::Compute(info) => info.group_shared_bytes,
+        rdat::StageExtension::Mesh(info) => info.group_shared_bytes,
+        rdat::StageExtension::Amplification(info) => info.group_shared_bytes,
+        _ => return None,
+    })
+}
+
+fn merge_psv_group_shared(code: &[u8], reflection: &mut Reflection) -> Result<()> {
+    let Some(chunk) = container_chunk(code, b"PSV0") else {
+        return Ok(());
+    };
+    let info = super::psv::runtime_info(chunk)?;
+    let Some(bytes) = info.group_shared_bytes else {
+        return Ok(());
+    };
+    if reflection.entries.len() == 1 && reflection.entries[0].group_shared_bytes.is_none() {
+        reflection.entries[0].group_shared_bytes = Some(bytes);
+    }
+    Ok(())
+}
+
+fn merge_group_shared_bytes(reflection: &mut Reflection, functions: &[rdat::Function]) {
+    let single = reflection.entries.len() == 1 && functions.len() == 1;
+    for entry in &mut reflection.entries {
+        let function = functions
+            .iter()
+            .find(|function| function.unmangled_name == entry.name || function.name == entry.name)
+            .or_else(|| single.then(|| &functions[0]));
+        if let Some(function) = function {
+            entry.group_shared_bytes = stage_group_shared_bytes(&function.extension);
+        }
     }
 }
 
@@ -484,19 +535,28 @@ pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
             constant_buffers: Vec::new(),
             bindings: resource_bindings(&data),
             linalg_matrices: Vec::new(),
+            shader_model: None,
+            entries: Vec::new(),
+            features: Vec::new(),
         };
         if let Some((module, metadata)) = reflection_metadata(code)? {
             let metadata = metadata_reflection(&module, &metadata);
             reflection.constant_buffers = metadata.constant_buffers;
             reflection.linalg_matrices = metadata.linalg_matrices;
+            reflection.shader_model = metadata.shader_model;
+            reflection.entries = metadata.entries;
+            reflection.features = metadata.features;
             merge_metadata_layouts(&mut reflection.bindings, &metadata.bindings);
         }
+        merge_group_shared_bytes(&mut reflection, &data.functions);
+        merge_psv_group_shared(code, &mut reflection)?;
         return Ok(Some(reflection));
     }
     match reflection_metadata(code)? {
         Some((module, metadata)) => {
             let mut reflection = metadata_reflection(&module, &metadata);
             reflection.stage = stage;
+            merge_psv_group_shared(code, &mut reflection)?;
             Ok(Some(reflection))
         }
         None => Ok(None),
@@ -526,19 +586,30 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
     let mut constant_buffers = Vec::new();
     let mut bindings = resource_bindings(&data);
     let mut linalg_matrices = Vec::new();
+    let mut shader_model = None;
+    let mut entries = Vec::new();
+    let mut features = Vec::new();
     if let Some((module, metadata)) = reflection_metadata(code)? {
         let metadata = metadata_reflection(&module, &metadata);
         constant_buffers = metadata.constant_buffers;
         linalg_matrices = metadata.linalg_matrices;
+        shader_model = metadata.shader_model;
+        entries = metadata.entries;
+        features = metadata.features;
         merge_metadata_layouts(&mut bindings, &metadata.bindings);
     }
+    let mut reflection = Reflection {
+        stage,
+        constant_buffers,
+        bindings,
+        linalg_matrices,
+        shader_model,
+        entries,
+        features,
+    };
+    merge_group_shared_bytes(&mut reflection, &data.functions);
     Ok(Some(LibraryReflection {
-        reflection: Reflection {
-            stage,
-            constant_buffers,
-            bindings,
-            linalg_matrices,
-        },
+        reflection,
         resources: data.resources,
         functions: data.functions,
         subobjects: data.subobjects,

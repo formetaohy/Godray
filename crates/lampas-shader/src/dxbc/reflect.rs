@@ -29,12 +29,24 @@ pub struct ConstantBuffer {
     pub layout: LayoutType,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShaderEntry {
+    pub name: String,
+    pub shader_kind: Option<u32>,
+    pub num_threads: Option<[u32; 3]>,
+    pub group_shared_limit: Option<u32>,
+    pub group_shared_bytes: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reflection {
     pub stage: ShaderStage,
     pub constant_buffers: Vec<ConstantBuffer>,
     pub bindings: Vec<ResourceBinding>,
     pub linalg_matrices: Vec<MatrixType>,
+    pub shader_model: Option<(u32, u32)>,
+    pub entries: Vec<ShaderEntry>,
+    pub features: Vec<String>,
 }
 
 struct Reader<'a> {
@@ -486,5 +498,8 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
         constant_buffers,
         bindings,
         linalg_matrices: Vec::new(),
+        shader_model: None,
+        entries: Vec::new(),
+        features: Vec::new(),
     })
 }

@@ -756,6 +756,7 @@ mod tests {
         ShaderReflection {
             label: label.to_owned(),
             stage: Some("compute".to_owned()),
+            shader_model: None,
             entries: Vec::new(),
             bindings: vec![BindingReflection {
                 kind: kind.to_owned(),
@@ -769,6 +770,7 @@ mod tests {
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
             types: Vec::new(),
+            features: Vec::new(),
             issue: None,
         }
     }

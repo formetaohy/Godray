@@ -46,6 +46,10 @@ pub struct EntryReflectionView {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workgroup: Option<[u32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_shared_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_shared_bytes: Option<u32>,
 }
 
 impl From<&EntryReflection> for EntryReflectionView {
@@ -54,6 +58,8 @@ impl From<&EntryReflection> for EntryReflectionView {
             stage: entry.stage.clone(),
             name: entry.name.clone(),
             workgroup: entry.workgroup,
+            group_shared_limit: entry.group_shared_limit,
+            group_shared_bytes: entry.group_shared_bytes,
         }
     }
 }
@@ -185,12 +191,16 @@ pub struct ShaderReflectionView {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shader_model: Option<String>,
     pub entries: Vec<EntryReflectionView>,
     pub bindings: Vec<BindingReflectionView>,
     pub heap_bindings: Vec<HeapBindingReflectionView>,
     pub push_constants: Vec<PushConstantReflectionView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<TypeReflectionView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
 }
@@ -200,11 +210,13 @@ impl From<&ShaderReflection> for ShaderReflectionView {
         Self {
             label: shader.label.clone(),
             stage: shader.stage.clone(),
+            shader_model: shader.shader_model.clone(),
             entries: shader.entries.iter().map(Into::into).collect(),
             bindings: shader.bindings.iter().map(Into::into).collect(),
             heap_bindings: shader.heap_bindings.iter().map(Into::into).collect(),
             push_constants: shader.push_constants.iter().map(Into::into).collect(),
             types: shader.types.iter().map(Into::into).collect(),
+            features: shader.features.clone(),
             issue: shader.issue.clone(),
         }
     }
@@ -465,10 +477,13 @@ mod tests {
             ShaderReflection {
                 label: "shader:1".to_owned(),
                 stage: Some("vertex".to_owned()),
+                shader_model: None,
                 entries: vec![EntryReflection {
                     stage: "vertex".to_owned(),
                     name: "main".to_owned(),
                     workgroup: None,
+                    group_shared_limit: None,
+                    group_shared_bytes: None,
                 }],
                 bindings: vec![BindingReflection {
                     kind: "uniform buffer".to_owned(),
@@ -482,16 +497,19 @@ mod tests {
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 types: Vec::new(),
+                features: Vec::new(),
                 issue: None,
             },
             ShaderReflection {
                 label: "shader:2".to_owned(),
                 stage: None,
+                shader_model: None,
                 entries: Vec::new(),
                 bindings: Vec::new(),
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 types: Vec::new(),
+                features: Vec::new(),
                 issue: Some("broken".to_owned()),
             },
         ];

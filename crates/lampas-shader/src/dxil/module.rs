@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::dxil::bitcode::{
     self, Block, CST_AGGREGATE, CST_CE_CAST, CST_FLOAT, CST_INTEGER, CST_NULL, CST_UNDEF,
     CST_WIDE_INTEGER, Entry, METADATA_KIND, METADATA_NAME, METADATA_NAMED_NODE, METADATA_NODE,
@@ -119,6 +121,7 @@ pub enum ValueSlot {
 
 #[derive(Clone, Debug, Default)]
 pub struct Module {
+    pub value_names: BTreeMap<u32, String>,
     pub types: Vec<IrType>,
     pub constants: Vec<Constant>,
     pub values: Vec<ValueSlot>,
@@ -298,6 +301,21 @@ fn parse_constants(
     Ok(())
 }
 
+fn parse_value_symtab(block: &Block, module: &mut Module) {
+    for record in block.records() {
+        if record.code != 1 || record.fields.len() < 2 {
+            continue;
+        }
+        let id = record.fields[0] as u32;
+        let name = record.fields[1..]
+            .iter()
+            .filter_map(|value| u8::try_from(*value).ok())
+            .map(|byte| byte as char)
+            .collect();
+        module.value_names.insert(id, name);
+    }
+}
+
 fn parse_metadata(block: &Block, module: &mut Module) -> Result<()> {
     let mut names: Vec<String> = Vec::new();
     let mut named_refs: Vec<Vec<u64>> = Vec::new();
@@ -386,6 +404,9 @@ pub fn parse(data: &[u8]) -> Result<Module> {
                     }
                     bitcode::METADATA_BLOCK => {
                         parse_metadata(block, &mut module)?;
+                    }
+                    bitcode::VALUE_SYMTAB_BLOCK => {
+                        parse_value_symtab(block, &mut module);
                     }
                     _ => {}
                 },

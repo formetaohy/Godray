@@ -1128,6 +1128,9 @@ fn build_reflection(pdb_bytes: &[u8], stage: ShaderStage) -> Option<Reflection> 
         constant_buffers,
         bindings,
         linalg_matrices: Vec::new(),
+        shader_model: None,
+        entries: Vec::new(),
+        features: Vec::new(),
     })
 }
 

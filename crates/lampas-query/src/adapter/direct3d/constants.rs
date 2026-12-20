@@ -1262,6 +1262,9 @@ fn state_object_constants_report(
                     constant_buffers: export.constant_buffers().to_vec(),
                     bindings: Vec::new(),
                     linalg_matrices: Vec::new(),
+                    shader_model: None,
+                    entries: Vec::new(),
+                    features: Vec::new(),
                 };
                 emit_state_bindings(
                     capture,
@@ -1351,6 +1354,9 @@ fn state_object_constants_report(
                 constant_buffers: export.constant_buffers().to_vec(),
                 bindings: Vec::new(),
                 linalg_matrices: Vec::new(),
+                shader_model: None,
+                entries: Vec::new(),
+                features: Vec::new(),
             };
             emit_state_bindings(
                 capture,
@@ -1457,6 +1463,9 @@ fn state_object_constants_report(
                         .unwrap_or_default(),
                     bindings: Vec::new(),
                     linalg_matrices: Vec::new(),
+                    shader_model: None,
+                    entries: Vec::new(),
+                    features: Vec::new(),
                 };
                 let local_scope = [BindingScope {
                     signature: &desc,

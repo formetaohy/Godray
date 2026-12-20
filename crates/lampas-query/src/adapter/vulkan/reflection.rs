@@ -168,6 +168,8 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
             stage: entry.stage.name().to_owned(),
             name: entry.name.clone(),
             workgroup: (entry.workgroup_size != [0, 0, 0]).then_some(entry.workgroup_size),
+            group_shared_limit: None,
+            group_shared_bytes: None,
         })
         .collect();
     let stage = (entries.len() == 1).then(|| entries[0].stage.clone());
@@ -213,11 +215,13 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
     ShaderReflection {
         label,
         stage,
+        shader_model: None,
         entries,
         bindings,
         heap_bindings,
         push_constants,
         types: reflection.types.iter().map(convert_type).collect(),
+        features: Vec::new(),
         issue: None,
     }
 }
@@ -238,11 +242,13 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                         shaders.push(ShaderReflection {
                             label,
                             stage: None,
+                            shader_model: None,
                             entries: Vec::new(),
                             bindings: Vec::new(),
                             heap_bindings: Vec::new(),
                             push_constants: Vec::new(),
                             types: Vec::new(),
+                            features: Vec::new(),
                             issue: Some("shader object code is not SPIR-V".to_owned()),
                         });
                         continue;
@@ -256,11 +262,13 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
             Err(error) => shaders.push(ShaderReflection {
                 label,
                 stage: None,
+                shader_model: None,
                 entries: Vec::new(),
                 bindings: Vec::new(),
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
                 types: Vec::new(),
+                features: Vec::new(),
                 issue: Some(error.to_string()),
             }),
         }
