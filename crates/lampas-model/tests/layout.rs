@@ -256,3 +256,44 @@ fn depth_stencil_joint_transitions_merge_or_reject_single_aspect_layouts() {
     ]);
     assert_eq!(unmatched.len(), 3);
 }
+
+#[test]
+fn subresource_layouts_scope_3d_slices_to_layer_ranges() {
+    let mut layouts = SubresourceLayouts::new(1, 4, ASPECT_COLOR, 7, false).unwrap();
+    let slice = SubresourceRange {
+        aspect: ASPECT_COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 1,
+        layer_count: 2,
+    };
+    layouts.set(&slice, 9);
+    let transitions = layouts.transitions(&slice, 5).unwrap();
+    assert_eq!(transitions.len(), 1);
+    assert_eq!(transitions[0].from, 9);
+    assert_eq!(transitions[0].range.base_array_layer, 1);
+    assert_eq!(transitions[0].range.layer_count, 2);
+    let runs = layouts.runs(ASPECT_COLOR, 0, 1, 0, 4);
+    let covered: u32 = runs.iter().map(|run| run.range.layer_count).sum();
+    assert_eq!(covered, 4);
+    assert!(
+        runs.iter()
+            .any(|run| run.layout == 7 && run.range.layer_count == 1)
+    );
+    assert!(
+        runs.iter()
+            .any(|run| run.layout == 7 && run.range.base_array_layer == 3)
+    );
+    assert!(
+        runs.iter()
+            .any(|run| run.layout == 9 && run.range.base_array_layer == 1)
+    );
+    let mutated = layouts.transitions(&slice, 5).unwrap();
+    assert_eq!(mutated.len(), 1);
+    let outside = SubresourceRange {
+        base_array_layer: 0,
+        layer_count: 1,
+        ..slice
+    };
+    assert!(layouts.transitions(&outside, 7).unwrap().is_empty());
+}

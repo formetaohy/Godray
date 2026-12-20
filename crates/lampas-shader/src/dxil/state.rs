@@ -178,6 +178,7 @@ pub fn library_runtime(code: &[u8], library: LibraryReflection) -> Result<Option
                 stage,
                 constant_buffers,
                 bindings,
+                linalg_matrices: library.reflection.linalg_matrices.clone(),
             },
             local_root_arguments_table_index: local_root_arguments_table_index(function),
         });

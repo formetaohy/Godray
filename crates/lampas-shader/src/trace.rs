@@ -222,11 +222,14 @@ impl Invocation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarKind {
     Bool,
+    Int16,
+    Uint16,
     Int32,
     Uint32,
-    Float32,
     Int64,
     Uint64,
+    Float16,
+    Float32,
     Float64,
 }
 
@@ -234,18 +237,27 @@ impl ScalarKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Bool => "bool",
+            Self::Int16 => "int16",
+            Self::Uint16 => "uint16",
             Self::Int32 => "int32",
             Self::Uint32 => "uint32",
-            Self::Float32 => "float32",
             Self::Int64 => "int64",
             Self::Uint64 => "uint64",
+            Self::Float16 => "float16",
+            Self::Float32 => "float32",
             Self::Float64 => "float64",
         }
     }
 
     pub const fn words(self) -> u32 {
         match self {
-            Self::Bool | Self::Int32 | Self::Uint32 | Self::Float32 => 1,
+            Self::Bool
+            | Self::Int16
+            | Self::Uint16
+            | Self::Int32
+            | Self::Uint32
+            | Self::Float16
+            | Self::Float32 => 1,
             Self::Int64 | Self::Uint64 | Self::Float64 => 2,
         }
     }
@@ -297,11 +309,14 @@ pub struct Trace {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScalarValue {
     Bool(bool),
+    Int16(i16),
+    Uint16(u16),
     Int32(i32),
     Uint32(u32),
-    Float32(f32),
     Int64(i64),
     Uint64(u64),
+    Float16(f32),
+    Float32(f32),
     Float64(f64),
 }
 
@@ -328,6 +343,14 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
     let (kind, component_type) = match types.node(type_id)? {
         TypeNode::Bool => (ScalarKind::Bool, type_id),
         TypeNode::Int {
+            width: 16,
+            signed: true,
+        } => (ScalarKind::Int16, type_id),
+        TypeNode::Int {
+            width: 16,
+            signed: false,
+        } => (ScalarKind::Uint16, type_id),
+        TypeNode::Int {
             width: 32,
             signed: true,
         } => (ScalarKind::Int32, type_id),
@@ -335,6 +358,7 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             width: 32,
             signed: false,
         } => (ScalarKind::Uint32, type_id),
+        TypeNode::Float { width: 16 } => (ScalarKind::Float16, type_id),
         TypeNode::Float { width: 32 } => (ScalarKind::Float32, type_id),
         TypeNode::Int {
             width: 64,
@@ -374,7 +398,7 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
         });
     }
     let mut edit = EditModule::parse(words)?;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let entry = find_entry(&edit, config.invocation.stage())?;
     let spec_id = resolve_instrument_spec_id(&edit, config.spec_id)?;
@@ -405,7 +429,9 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                         let point = points.len() as u32;
                         points.push(TracePoint {
                             result_id: value,
-                            instruction: instruction.disassemble(),
+                            instruction: edit
+                                .raw_text(instruction)
+                                .unwrap_or_else(|| instruction.disassemble()),
                             kind: info.kind,
                             components: info.components,
                             source: current.clone(),
@@ -433,7 +459,9 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 let point = points.len() as u32;
                 points.push(TracePoint {
                     result_id,
-                    instruction: instruction.disassemble(),
+                    instruction: edit
+                        .raw_text(instruction)
+                        .unwrap_or_else(|| instruction.disassemble()),
                     kind: info.kind,
                     components: info.components,
                     source: current.clone(),
@@ -732,6 +760,26 @@ impl<'a> TraceEmitter<'a> {
                 ScalarKind::Int32 | ScalarKind::Float32 => {
                     let word =
                         self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(scalar)]);
+                    words.push(word);
+                }
+                ScalarKind::Int16 => {
+                    let wide_type = self.edit.type_int(32, true);
+                    let wide =
+                        self.append(out, Op::SConvert, wide_type, vec![Operand::IdRef(scalar)]);
+                    let word = self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(wide)]);
+                    words.push(word);
+                }
+                ScalarKind::Uint16 => {
+                    let word =
+                        self.append(out, Op::UConvert, self.uint, vec![Operand::IdRef(scalar)]);
+                    words.push(word);
+                }
+                ScalarKind::Float16 => {
+                    let float_type = self.edit.type_float(32);
+                    let float =
+                        self.append(out, Op::FConvert, float_type, vec![Operand::IdRef(scalar)]);
+                    let word =
+                        self.append(out, Op::Bitcast, self.uint, vec![Operand::IdRef(float)]);
                     words.push(word);
                 }
                 ScalarKind::Uint64 => {
@@ -1473,8 +1521,11 @@ fn decode_values(point: &TracePoint, words: &[u32]) -> Vec<ScalarValue> {
     for component in 0..point.components as usize {
         let value = match point.kind {
             ScalarKind::Bool => ScalarValue::Bool(words[component] != 0),
+            ScalarKind::Int16 => ScalarValue::Int16(words[component] as i32 as i16),
+            ScalarKind::Uint16 => ScalarValue::Uint16(words[component] as u16),
             ScalarKind::Int32 => ScalarValue::Int32(words[component] as i32),
             ScalarKind::Uint32 => ScalarValue::Uint32(words[component]),
+            ScalarKind::Float16 => ScalarValue::Float16(f32::from_bits(words[component])),
             ScalarKind::Float32 => ScalarValue::Float32(f32::from_bits(words[component])),
             ScalarKind::Int64 => {
                 let bits =

@@ -11,7 +11,7 @@ use crate::heap::{HeapBinding, collect_heap_bindings};
 use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutType};
 use crate::rewrite::{
-    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_compatible_module,
+    ConstantIndex, DecorationIndex, TypeIndex, TypeNode, id_ref, load_analysis_module,
 };
 
 const MAX_TYPE_DEPTH: u32 = 16;
@@ -140,6 +140,65 @@ pub struct PushConstantBlock {
     pub layout: Option<LayoutType>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReflectedType {
+    Vector {
+        component: ScalarType,
+        components: Option<u32>,
+        id_count: bool,
+    },
+    CooperativeMatrix {
+        component: Option<ScalarType>,
+        scope: u32,
+        rows: u32,
+        columns: u32,
+        usage: u32,
+    },
+    CooperativeVectorMatrix {
+        component: cooperative::ComponentFormat,
+        rows: u32,
+        columns: u32,
+        usage: u32,
+    },
+}
+
+impl ReflectedType {
+    pub fn byte_size(&self) -> Option<u64> {
+        match self {
+            Self::Vector {
+                component,
+                components,
+                ..
+            } => {
+                let components = (*components)?;
+                u64::from(component.size()).checked_mul(u64::from(components))
+            }
+            Self::CooperativeMatrix {
+                component,
+                rows,
+                columns,
+                ..
+            } => {
+                let component = (*component)?;
+                u64::from(component.size())
+                    .checked_mul(u64::from(*rows))?
+                    .checked_mul(u64::from(*columns))
+            }
+            Self::CooperativeVectorMatrix {
+                component,
+                rows,
+                columns,
+                ..
+            } => {
+                let bits = u64::from(component.bits)
+                    .checked_mul(u64::from(*rows))?
+                    .checked_mul(u64::from(*columns))?;
+                Some(bits.div_ceil(8))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Reflection {
     pub entry_points: Vec<EntryPoint>,
@@ -148,6 +207,7 @@ pub struct Reflection {
     pub heap_complete: bool,
     pub push_constant_bytes: u32,
     pub push_constant_blocks: Vec<PushConstantBlock>,
+    pub types: Vec<ReflectedType>,
 }
 
 impl Reflection {
@@ -155,14 +215,16 @@ impl Reflection {
         if words.is_empty() {
             return Err(Error::Empty);
         }
-        let module = load_compatible_module(words)?;
+        let analysis = load_analysis_module(words)?;
+        let module = analysis.module;
         if module.memory_model.is_none() {
             return Err(Error::NoMemoryModel);
         }
         if module.entry_points.is_empty() {
             return Err(Error::NoEntryPoint);
         }
-        let types = TypeIndex::collect(&module);
+        let types = TypeIndex::collect_preserved(&module, Some(&analysis.edits));
+        let reflected_types = collect_reflected_types(&types);
         let (names, member_names) = collect_names(&module);
         let constants = ConstantIndex::collect(&module, &DecorationIndex::collect(&module));
         let decorations = DecorationIndex::collect(&module);
@@ -195,6 +257,7 @@ impl Reflection {
             heap_complete,
             push_constant_bytes,
             push_constant_blocks,
+            types: reflected_types,
         })
     }
 
@@ -222,18 +285,158 @@ impl Reflection {
     }
 }
 
-pub struct Disassembly(Module);
+fn scalar_type_of(types: &TypeIndex, type_id: u32) -> Option<ScalarType> {
+    match types.node(type_id)? {
+        TypeNode::Bool => Some(ScalarType {
+            kind: ScalarKind::Bool,
+            width: 32,
+        }),
+        TypeNode::Int { width, signed } => Some(ScalarType {
+            kind: if *signed {
+                ScalarKind::SignedInt
+            } else {
+                ScalarKind::UnsignedInt
+            },
+            width: *width,
+        }),
+        TypeNode::Float { width } => Some(ScalarType {
+            kind: ScalarKind::Float,
+            width: *width,
+        }),
+        _ => None,
+    }
+}
+
+fn collect_reflected_types(types: &TypeIndex) -> Vec<ReflectedType> {
+    let mut entries: Vec<(u32, ReflectedType)> = Vec::new();
+    for (&type_id, node) in &types.nodes {
+        let reflected = match node {
+            TypeNode::Vector { component, count } if *count > 4 || *count == 1 => {
+                let Some(component) = scalar_type_of(types, *component) else {
+                    continue;
+                };
+                ReflectedType::Vector {
+                    component,
+                    components: Some(*count),
+                    id_count: false,
+                }
+            }
+            TypeNode::CooperativeVector { component, count } => {
+                let Some(component) = scalar_type_of(types, *component) else {
+                    continue;
+                };
+                ReflectedType::Vector {
+                    component,
+                    components: (*count > 0).then_some(*count),
+                    id_count: true,
+                }
+            }
+            TypeNode::CooperativeMatrix {
+                component,
+                scope,
+                rows,
+                columns,
+                usage,
+            } => ReflectedType::CooperativeMatrix {
+                component: scalar_type_of(types, *component),
+                scope: *scope,
+                rows: *rows,
+                columns: *columns,
+                usage: *usage,
+            },
+            TypeNode::CooperativeVectorMatrix {
+                component,
+                rows,
+                columns,
+                usage,
+            } => {
+                let Some(component) = cooperative::component_format(*component) else {
+                    continue;
+                };
+                ReflectedType::CooperativeVectorMatrix {
+                    component,
+                    rows: *rows,
+                    columns: *columns,
+                    usage: *usage,
+                }
+            }
+            _ => continue,
+        };
+        entries.push((type_id, reflected));
+    }
+    entries.sort_by_key(|(type_id, _)| *type_id);
+    entries
+        .into_iter()
+        .map(|(_, reflected)| reflected)
+        .collect()
+}
+
+pub struct Disassembly {
+    module: Module,
+    replacements: HashMap<u32, (u16, String)>,
+}
 
 impl Disassembly {
     pub fn parse(words: &[u32]) -> Result<Self> {
         if words.is_empty() {
             return Err(Error::Empty);
         }
-        Ok(Self(load_compatible_module(words)?))
+        let analysis = load_analysis_module(words)?;
+        let replacements = analysis
+            .edits
+            .raw_disassembly_entries()
+            .map(|(id, opcode, text)| (id, (opcode, text)))
+            .collect();
+        Ok(Self {
+            module: analysis.module,
+            replacements,
+        })
     }
 
     pub fn text(&self) -> String {
-        self.0.disassemble()
+        let text = self.module.disassemble();
+        if self.replacements.is_empty() {
+            return text;
+        }
+        let mut output = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            let expected: &[u16] = if trimmed.contains("OpTypeOpaque") {
+                &[5387]
+            } else if trimmed.contains("OpCooperativeMatrixLoadKHR") {
+                &[5450]
+            } else if trimmed.contains("OpUndef") {
+                &[5451, 5452, 5453]
+            } else if trimmed.contains("OpCooperativeVectorOuterProductAccumulateNV") {
+                &[5454]
+            } else {
+                &[]
+            };
+            let replacement = if expected.is_empty() {
+                None
+            } else {
+                trimmed
+                    .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(')
+                    .filter_map(|token| {
+                        token
+                            .strip_prefix('%')
+                            .and_then(|id| id.parse::<u32>().ok())
+                            .and_then(|id| self.replacements.get(&id))
+                    })
+                    .find(|(opcode, _)| expected.contains(opcode))
+                    .map(|(_, text)| text)
+            };
+            match replacement {
+                Some(raw) => {
+                    output.push_str(raw);
+                    if line.ends_with('\n') {
+                        output.push('\n');
+                    }
+                }
+                None => output.push_str(line),
+            }
+        }
+        output
     }
 }
 
@@ -994,7 +1197,8 @@ impl<'a> LayoutSolver<'a> {
             | TypeNode::SampledImage { .. }
             | TypeNode::AccelerationStructure
             | TypeNode::CooperativeMatrix { .. }
-            | TypeNode::CooperativeVector { .. } => None,
+            | TypeNode::CooperativeVector { .. }
+            | TypeNode::CooperativeVectorMatrix { .. } => None,
             TypeNode::Bool => Some(4),
             TypeNode::Vector { .. } | TypeNode::Void | TypeNode::Other => None,
         }
@@ -1031,6 +1235,7 @@ impl<'a> LayoutSolver<'a> {
             | TypeNode::AccelerationStructure
             | TypeNode::CooperativeMatrix { .. }
             | TypeNode::CooperativeVector { .. }
+            | TypeNode::CooperativeVectorMatrix { .. }
             | TypeNode::Vector { .. }
             | TypeNode::Void
             | TypeNode::Other => None,

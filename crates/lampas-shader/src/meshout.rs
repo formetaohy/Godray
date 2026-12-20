@@ -332,7 +332,7 @@ fn assign_mesh_layout(interface: &MeshInterface, spec_id: u32) -> Result<MeshOut
 pub fn instrument(words: &[u32], config: &InstrumentConfig) -> Result<Instrumented> {
     let interface = MeshInterface::analyze(words, &SpecOverride::of(&config.spec_value))?;
     let mut edit = EditModule::parse(words)?;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     if entry_functions(&edit, ExecutionModel::MeshEXT).is_empty()
@@ -455,7 +455,7 @@ struct Scan {
 }
 
 fn scan_module(edit: &EditModule, interface: &MeshInterface) -> Result<Scan> {
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let output_variables: HashMap<Word, ()> = interface
         .output
         .iter()
@@ -2120,7 +2120,7 @@ fn payload_variable_type(
 }
 
 fn rewrite_task_relay(edit: &mut EditModule) -> Result<()> {
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let sites = emit_sites(&edit.module);
     if sites.is_empty() {
         return Ok(());
@@ -2261,8 +2261,8 @@ fn rewrite_mesh_relay(
     if let Some(opcode) = analysis.edits.unpreserved_opcode() {
         return Err(Error::UnpreservedInstruction { opcode });
     }
+    let task_types = analysis.type_index();
     let task_module = analysis.module;
-    let task_types = TypeIndex::collect(&task_module);
     let sites = emit_sites(&task_module);
     if sites.len() > 1 {
         return Err(Error::MultipleEmits {

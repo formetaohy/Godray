@@ -317,7 +317,15 @@ pub unsafe extern "system" fn create_image(
         sparse,
         layouts: tracked_layouts(
             used.mip_levels,
-            used.array_layers,
+            if used.image_type == vk::ImageType::TYPE_3D
+                && used.flags.contains(vk::ImageCreateFlags::from_raw(
+                    lampas_model::vulkan::object::IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
+                ))
+            {
+                used.extent.depth.max(1)
+            } else {
+                used.array_layers
+            },
             aspects,
             used.initial_layout.as_raw() as u32,
             joint,
@@ -4343,6 +4351,7 @@ pub unsafe extern "system" fn create_query_pool(
             query_type: info.query_type.as_raw() as u32,
             count: info.query_count,
             statistics: info.pipeline_statistics.as_raw(),
+            flags: info.flags.as_raw(),
             video_profile,
             video_encode_feedback,
             video_encode_per_partition_feedback,

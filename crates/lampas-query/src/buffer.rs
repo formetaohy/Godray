@@ -768,6 +768,7 @@ mod tests {
             }],
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
+            types: Vec::new(),
             issue: None,
         }
     }

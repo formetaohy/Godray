@@ -458,6 +458,7 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
             stage,
             constant_buffers,
             bindings,
+            linalg_matrices: Vec::new(),
         }));
     };
     for value in arguments.iter() {
@@ -520,5 +521,6 @@ pub fn reflect(bytes: &[u8], function: &str, program: ProgramType) -> Result<Opt
         stage,
         constant_buffers,
         bindings,
+        linalg_matrices: Vec::new(),
     }))
 }

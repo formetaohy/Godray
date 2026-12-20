@@ -3,7 +3,7 @@ pub mod access;
 pub mod access_trace;
 pub mod bda;
 pub mod binding;
-mod cooperative;
+pub mod cooperative;
 pub mod counts;
 pub mod debug;
 pub mod direct3d;
@@ -25,6 +25,7 @@ mod printf;
 pub mod tcsout;
 pub mod tesout;
 
+mod raw;
 pub mod reflect;
 pub mod rewrite;
 pub mod spirv_counts;
@@ -45,4 +46,6 @@ pub use meshout::{
     InstrumentConfig, Instrumented, LeafKind, MeshOutput, OutputLeaf, OutputSlot, TaskOutput,
     instrument,
 };
-pub use reflect::{Disassembly, EntryPoint, PushConstantBlock, Reflection, ShaderStage};
+pub use reflect::{
+    Disassembly, EntryPoint, PushConstantBlock, ReflectedType, Reflection, ShaderStage,
+};

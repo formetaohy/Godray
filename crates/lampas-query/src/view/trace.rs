@@ -37,8 +37,11 @@ impl From<&ScalarValue> for ScalarValueView {
     fn from(value: &ScalarValue) -> Self {
         match value {
             ScalarValue::Bool(value) => Self::Bool(*value),
+            ScalarValue::Int16(value) => Self::Int(i64::from(*value)),
+            ScalarValue::Uint16(value) => Self::Uint(u64::from(*value)),
             ScalarValue::Int32(value) => Self::Int(i64::from(*value)),
             ScalarValue::Uint32(value) => Self::Uint(u64::from(*value)),
+            ScalarValue::Float16(value) => Self::Float(f64::from(*value)),
             ScalarValue::Float32(value) => Self::Float(f64::from(*value)),
             ScalarValue::Int64(value) => Self::Int(*value),
             ScalarValue::Uint64(value) => Self::Uint(*value),
@@ -263,8 +266,11 @@ pub fn validation_view(report: &lampas_replay::ValidationReport) -> ValidationVi
 fn scalar_text(value: &ScalarValue) -> String {
     match value {
         ScalarValue::Bool(value) => value.to_string(),
+        ScalarValue::Int16(value) => value.to_string(),
+        ScalarValue::Uint16(value) => value.to_string(),
         ScalarValue::Int32(value) => value.to_string(),
         ScalarValue::Uint32(value) => value.to_string(),
+        ScalarValue::Float16(value) => value.to_string(),
         ScalarValue::Float32(value) => value.to_string(),
         ScalarValue::Int64(value) => value.to_string(),
         ScalarValue::Uint64(value) => value.to_string(),

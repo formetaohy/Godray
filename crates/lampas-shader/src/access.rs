@@ -4,7 +4,9 @@ use rspirv::dr::Instruction;
 use rspirv::spirv::{Decoration, Op, StorageClass};
 
 use crate::cooperative;
-use crate::rewrite::{DecorationIndex, TypeIndex, TypeNode, id_ref, load_compatible_module};
+use crate::rewrite::{
+    DecorationIndex, PreservedEdits, TypeIndex, TypeNode, id_ref, load_analysis_module,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BindingClass {
@@ -159,8 +161,10 @@ impl AccessSet {
 }
 
 pub fn spirv(words: &[u32]) -> Option<AccessSet> {
-    let module = load_compatible_module(words).ok()?;
-    let types = TypeIndex::collect(&module);
+    let analysis = load_analysis_module(words).ok()?;
+    let module = analysis.module;
+    let edits = analysis.edits;
+    let types = TypeIndex::collect_preserved(&module, Some(&edits));
     let decorations = DecorationIndex::collect(&module);
     let mut variables: HashMap<u32, Binding> = HashMap::new();
     for variable in types
@@ -216,6 +220,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             changed |= propagate(
                 instruction,
                 None,
+                &edits,
                 &function_params,
                 &mut origins,
                 &mut returns,
@@ -232,6 +237,7 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
                     changed |= propagate(
                         instruction,
                         Some(function_id),
+                        &edits,
                         &function_params,
                         &mut origins,
                         &mut returns,
@@ -449,7 +455,6 @@ pub fn spirv(words: &[u32]) -> Option<AccessSet> {
             | Op::Function
             | Op::Label
             | Op::Variable
-            | Op::Undef
             | Op::Image
             | Op::ImageTexelPointer
             | Op::ColorAttachmentReadEXT
@@ -556,6 +561,7 @@ fn origins_of(origins: &HashMap<u32, BTreeSet<(u32, bool)>>, id: u32) -> Vec<(u3
 fn propagate(
     instruction: &Instruction,
     current_function: Option<u32>,
+    edits: &PreservedEdits,
     function_params: &HashMap<u32, Vec<u32>>,
     origins: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
     returns: &mut HashMap<u32, BTreeSet<(u32, bool)>>,
@@ -571,6 +577,18 @@ fn propagate(
         }
         return false;
     };
+    if opcode == Op::Undef
+        && let Some(raw) = edits.raw().instruction(result_id)
+    {
+        let incoming: Vec<(u32, bool)> = raw
+            .words
+            .iter()
+            .skip(3)
+            .flat_map(|id| origins_of(origins, *id))
+            .map(|(variable, _)| (variable, false))
+            .collect();
+        return add_origins(origins, result_id, incoming);
+    }
     match opcode {
         Op::AccessChain
         | Op::InBoundsAccessChain

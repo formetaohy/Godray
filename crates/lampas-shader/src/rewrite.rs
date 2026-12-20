@@ -5,6 +5,7 @@ use rspirv::dr::{Instruction, Loader, Module, ModuleHeader, Operand};
 use rspirv::spirv::{AddressingModel, Capability, Decoration, Op, StorageClass, Word};
 
 use crate::error::{Error, Result};
+use crate::raw::{self, RawIndex, RawType};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TypeNode {
@@ -61,6 +62,12 @@ pub enum TypeNode {
         component: u32,
         count: u32,
     },
+    CooperativeVectorMatrix {
+        component: u32,
+        rows: u32,
+        columns: u32,
+        usage: u32,
+    },
     Other,
 }
 
@@ -90,14 +97,33 @@ pub struct UntypedVariable {
 
 impl TypeIndex {
     pub fn collect(module: &Module) -> Self {
-        let long_vectors = module.capabilities.iter().any(|instruction| {
-            matches!(
-                instruction.operands.first(),
-                Some(Operand::Capability(
-                    Capability::LongVectorEXT | Capability::CooperativeVectorNV
-                ))
-            )
-        });
+        Self::collect_with(module, None)
+    }
+
+    pub fn collect_preserved(module: &Module, edits: Option<&PreservedEdits>) -> Self {
+        Self::collect_with(module, edits.map(PreservedEdits::raw))
+    }
+
+    fn collect_with(module: &Module, raw: Option<&RawIndex>) -> Self {
+        let long_vectors = raw.is_some_and(|raw| raw.long_vector)
+            || module.capabilities.iter().any(|instruction| {
+                matches!(
+                    instruction.operands.first(),
+                    Some(Operand::Capability(
+                        Capability::LongVectorEXT | Capability::CooperativeVectorNV
+                    ))
+                )
+            })
+            || module.extensions.iter().any(|instruction| {
+                matches!(
+                    instruction.operands.first(),
+                    Some(Operand::LiteralString(extension))
+                        if matches!(
+                            extension.as_str(),
+                            "SPV_EXT_long_vector" | "SPV_EXT_cooperative_vector"
+                        )
+                )
+            });
         let constants: HashMap<u32, u32> = module
             .types_global_values
             .iter()
@@ -181,7 +207,10 @@ impl TypeIndex {
                     else {
                         continue;
                     };
-                    if *count < 2 || (*count > 4 && !long_vectors) {
+                    if *count == 0
+                        || (*count == 1 && !long_vectors)
+                        || (*count > 4 && !long_vectors)
+                    {
                         continue;
                     }
                     TypeNode::Vector {
@@ -308,6 +337,32 @@ impl TypeIndex {
                 _ => continue,
             };
             index.nodes.insert(result_id, node);
+        }
+        if let Some(raw) = raw {
+            for (result_id, raw_type) in &raw.types {
+                let RawType::CooperativeVectorMatrix {
+                    component,
+                    rows,
+                    columns,
+                    usage,
+                } = raw_type;
+                if let (Some(component), Some(rows), Some(columns), Some(usage)) = (
+                    constants.get(component).copied(),
+                    constants.get(rows).copied(),
+                    constants.get(columns).copied(),
+                    constants.get(usage).copied(),
+                ) {
+                    index.nodes.insert(
+                        *result_id,
+                        TypeNode::CooperativeVectorMatrix {
+                            component,
+                            rows,
+                            columns,
+                            usage,
+                        },
+                    );
+                }
+            }
         }
         for instruction in &module.types_global_values {
             let Some(result_id) = instruction.result_id else {
@@ -790,6 +845,7 @@ pub struct PreservedEdits {
     decorations: Vec<Vec<u32>>,
     undef: HashMap<u32, Vec<u32>>,
     opaque_types: HashMap<u32, Vec<u32>>,
+    raw: RawIndex,
     pub complete: bool,
     pub altered_function: bool,
     pub altered_semantics: bool,
@@ -806,6 +862,7 @@ impl Default for PreservedEdits {
             decorations: Vec::new(),
             undef: HashMap::new(),
             opaque_types: HashMap::new(),
+            raw: RawIndex::default(),
             complete: true,
             altered_function: false,
             altered_semantics: false,
@@ -823,6 +880,11 @@ impl PreservedEdits {
             || !self.decorations.is_empty()
             || !self.undef.is_empty()
             || !self.opaque_types.is_empty()
+            || !self.raw.is_empty()
+    }
+
+    pub(crate) fn raw(&self) -> &RawIndex {
+        &self.raw
     }
 
     fn record(&mut self, opcode: u16) {
@@ -840,6 +902,16 @@ impl PreservedEdits {
         }
         Some(u32::from(self.unpreservable_opcode.unwrap_or(0)))
     }
+
+    pub fn raw_disassembly_entries(&self) -> impl Iterator<Item = (u32, u16, String)> + '_ {
+        self.raw
+            .instructions
+            .iter()
+            .filter_map(|(&id, instruction)| {
+                let text = crate::raw::text(instruction);
+                (!text.is_empty()).then_some((id, instruction.opcode, text))
+            })
+    }
 }
 
 pub struct SanitizedModule {
@@ -850,6 +922,12 @@ pub struct SanitizedModule {
 pub struct AnalysisModule {
     pub module: Module,
     pub edits: PreservedEdits,
+}
+
+impl AnalysisModule {
+    pub fn type_index(&self) -> TypeIndex {
+        TypeIndex::collect_with(&self.module, Some(self.edits.raw()))
+    }
 }
 
 fn dropped_annotation_value(opcode: u16, instruction: &[u32]) -> Option<u32> {
@@ -929,6 +1007,9 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
                 KnownRewrite::Drop => {
                     rewritten = true;
                     if opcode as u32 == rspirv::spirv::Op::Capability as u32 {
+                        if let Some(value) = instruction.get(1) {
+                            edits.raw.mark_capability(*value);
+                        }
                         edits.capabilities.push(instruction.to_vec());
                     } else if opcode as u32 == rspirv::spirv::Op::ExecutionMode as u32
                         || opcode as u32 == rspirv::spirv::Op::ExecutionModeId as u32
@@ -955,6 +1036,27 @@ fn sanitize_words(words: &[u32]) -> Option<SanitizedModule> {
                     if opcode as u32 != rspirv::spirv::Op::Source as u32 {
                         edits.fail(opcode);
                     }
+                }
+            }
+        } else if raw::is_managed(opcode) {
+            rewritten = true;
+            match raw::translate(opcode, instruction, &mut bound) {
+                Some(Ok(translation)) => {
+                    output.extend_from_slice(&translation.words);
+                    if let Some((result_id, node)) = translation.result {
+                        edits.raw.types.insert(result_id, node);
+                    }
+                    edits
+                        .raw
+                        .instructions
+                        .insert(translation.anchor, translation.instruction);
+                    output[3] = bound;
+                }
+                Some(Err(())) => {
+                    edits.fail(opcode);
+                }
+                None => {
+                    edits.fail(opcode);
                 }
             }
         } else {
@@ -1127,6 +1229,24 @@ fn restore_preserved(words: Vec<u32>, edits: &PreservedEdits) -> Vec<u32> {
             return words;
         }
         let instruction = &words[cursor..cursor + length];
+        let raw_instruction = if opcode == Op::TypeOpaque as u16 && length >= 2 {
+            edits.raw.instruction(instruction[1])
+        } else if matches!(
+            opcode,
+            op if op == Op::Undef as u16 || op == Op::CooperativeMatrixLoadKHR as u16
+        ) && length >= 3
+        {
+            edits.raw.instruction(instruction[2])
+        } else if opcode == Op::CooperativeVectorOuterProductAccumulateNV as u16 && length >= 5 {
+            edits.raw.instruction(instruction[4])
+        } else {
+            None
+        };
+        if let Some(raw) = raw_instruction {
+            instructions.push(raw.words.clone());
+            cursor += length;
+            continue;
+        }
         if opcode == Op::Undef as u16
             && length >= 3
             && let Some(raw) = edits.undef.get(&instruction[2])
@@ -1259,6 +1379,33 @@ impl EditModule {
             fun.assemble_into(&mut words);
         }
         restore_preserved(words, &self.preserved)
+    }
+
+    pub fn preserved(&self) -> &PreservedEdits {
+        &self.preserved
+    }
+
+    pub fn type_index(&self) -> TypeIndex {
+        TypeIndex::collect_with(&self.module, Some(self.preserved.raw()))
+    }
+
+    pub(crate) fn raw_text(&self, instruction: &Instruction) -> Option<String> {
+        let raw = self.preserved.raw();
+        let recorded = match instruction.class.opcode {
+            Op::Undef | Op::CooperativeMatrixLoadKHR => raw.instruction(instruction.result_id?)?,
+            Op::CooperativeVectorOuterProductAccumulateNV => {
+                let marker = instruction
+                    .operands
+                    .get(3)
+                    .and_then(|operand| match operand {
+                        Operand::IdRef(id) => Some(*id),
+                        _ => None,
+                    })?;
+                raw.instruction(marker)?
+            }
+            _ => return None,
+        };
+        Some(crate::raw::text(recorded))
     }
 
     pub fn fresh_id(&mut self) -> Word {

@@ -769,8 +769,8 @@ pub fn write_message_payload(
                     };
                     words.push(word);
                 }
-                ScalarKind::Int32 | ScalarKind::Uint32 => {
-                    let target = if argument.kind == ScalarKind::Int32 {
+                ScalarKind::Int16 | ScalarKind::Int32 | ScalarKind::Uint16 | ScalarKind::Uint32 => {
+                    let target = if matches!(argument.kind, ScalarKind::Int16 | ScalarKind::Int32) {
                         InterfaceScalarKind::SignedInt
                     } else {
                         InterfaceScalarKind::UnsignedInt
@@ -822,7 +822,7 @@ pub fn write_message_payload(
                     let high = code.cast(0, writer.types.i32, high);
                     words.extend([low, high]);
                 }
-                ScalarKind::Float32 => {
+                ScalarKind::Float16 | ScalarKind::Float32 => {
                     let float = match writer.module.types.get(llvm as usize) {
                         Some(Type::Float) => element,
                         Some(Type::Double) => code.cast(7, writer.types.f32, element),

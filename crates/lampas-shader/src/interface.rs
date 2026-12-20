@@ -543,8 +543,8 @@ impl MeshInterface {
         if let Some(opcode) = analysis.edits.unpreserved_opcode() {
             return Err(Error::UnpreservedInstruction { opcode });
         }
+        let types = analysis.type_index();
         let module = analysis.module;
-        let types = TypeIndex::collect(&module);
         for (target, value) in &analysis.edits.dropped_annotation_targets {
             if types.nodes.contains_key(target)
                 || types.variables.contains_key(target)

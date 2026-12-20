@@ -116,6 +116,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
                 size: 16,
             }),
         }],
+        types: Vec::new(),
         issue: None,
     };
     let broken = ShaderReflection {
@@ -125,6 +126,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
         bindings: Vec::new(),
         heap_bindings: Vec::new(),
         push_constants: Vec::new(),
+        types: Vec::new(),
         issue: Some("missing reflection chunk".to_owned()),
     };
     let text = reflection_text(&[shader, broken]);
@@ -278,6 +280,110 @@ fn reflection_filters_match_any_label_component() {
     assert!(matches_filter("pipeline:7:ps", "ps"));
     assert!(matches_filter("state:2:library:0", "2"));
     assert!(!matches_filter("pipeline:7:ps", "0"));
+}
+
+#[test]
+fn reflection_types_render_cooperative_and_linalg_metadata() {
+    use lampas_query::reflection::TypeReflection;
+    use lampas_query::view::ReflectionView;
+    let shader = ShaderReflection {
+        label: "shader:9".to_owned(),
+        stage: Some("compute".to_owned()),
+        entries: Vec::new(),
+        bindings: Vec::new(),
+        heap_bindings: Vec::new(),
+        push_constants: Vec::new(),
+        types: vec![
+            TypeReflection {
+                kind: "cooperativeMatrix".to_owned(),
+                component: "float32".to_owned(),
+                component_bits: 32,
+                packed: false,
+                components: None,
+                rows: Some(16),
+                columns: Some(16),
+                scope: Some("subgroup".to_owned()),
+                usage: Some("accumulator".to_owned()),
+                bytes: Some(1024),
+                dynamic: false,
+                id_count: false,
+            },
+            TypeReflection {
+                kind: "cooperativeVectorMatrix".to_owned(),
+                component: "int8_packed".to_owned(),
+                component_bits: 8,
+                packed: true,
+                components: None,
+                rows: Some(8),
+                columns: Some(8),
+                scope: None,
+                usage: Some("a".to_owned()),
+                bytes: Some(64),
+                dynamic: false,
+                id_count: false,
+            },
+            TypeReflection {
+                kind: "vector".to_owned(),
+                component: "float32".to_owned(),
+                component_bits: 32,
+                packed: false,
+                components: Some(8),
+                rows: None,
+                columns: None,
+                scope: None,
+                usage: None,
+                bytes: Some(32),
+                dynamic: false,
+                id_count: true,
+            },
+            TypeReflection {
+                kind: "linearAlgebraMatrix".to_owned(),
+                component: "packed_s8x32".to_owned(),
+                component_bits: 8,
+                packed: true,
+                components: None,
+                rows: Some(16),
+                columns: Some(16),
+                scope: Some("wave".to_owned()),
+                usage: Some("a".to_owned()),
+                bytes: Some(256),
+                dynamic: false,
+                id_count: false,
+            },
+        ],
+        issue: None,
+    };
+    let text = reflection_text(std::slice::from_ref(&shader));
+    let expected_matrix = "type shader:9 kind=cooperativeMatrix component=float32 componentBits=32 packed=0 rows=16 columns=16 scope=subgroup usage=accumulator bytes=1024\n";
+    assert!(text.contains(expected_matrix), "{text}");
+    assert!(
+        text.contains(
+            "type shader:9 kind=cooperativeVectorMatrix component=int8_packed componentBits=8 packed=1 rows=8 columns=8 usage=a bytes=64\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "type shader:9 kind=vector component=float32 componentBits=32 packed=0 components=8 idCount=1 bytes=32\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "type shader:9 kind=linearAlgebraMatrix component=packed_s8x32 componentBits=8 packed=1 rows=16 columns=16 scope=wave usage=a bytes=256\n"
+        ),
+        "{text}"
+    );
+    let view = ReflectionView::new(std::slice::from_ref(&shader));
+    let json = serde_json::to_value(&view).unwrap();
+    let ty = &json["shaders"][0]["types"][1];
+    assert_eq!(ty["kind"], "cooperativeVectorMatrix");
+    assert_eq!(ty["component"], "int8_packed");
+    assert_eq!(ty["component_bits"], 8);
+    assert_eq!(ty["packed"], true);
+    assert_eq!(ty["bytes"], 64);
+    assert!(ty.get("components").is_none());
+    assert!(ty.get("dynamic").is_none());
 }
 
 fn untyped_heap_shader_words() -> Vec<u32> {

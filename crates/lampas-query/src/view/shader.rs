@@ -137,6 +137,49 @@ impl From<&PushConstantReflection> for PushConstantReflectionView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TypeReflectionView {
+    pub kind: String,
+    pub component: String,
+    pub component_bits: u32,
+    pub packed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub components: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub id_count: bool,
+}
+
+impl From<&crate::reflection::TypeReflection> for TypeReflectionView {
+    fn from(ty: &crate::reflection::TypeReflection) -> Self {
+        Self {
+            kind: ty.kind.clone(),
+            component: ty.component.clone(),
+            component_bits: ty.component_bits,
+            packed: ty.packed,
+            components: ty.components,
+            rows: ty.rows,
+            columns: ty.columns,
+            scope: ty.scope.clone(),
+            usage: ty.usage.clone(),
+            bytes: ty.bytes,
+            dynamic: ty.dynamic,
+            id_count: ty.id_count,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ShaderReflectionView {
     pub label: String,
@@ -146,6 +189,8 @@ pub struct ShaderReflectionView {
     pub bindings: Vec<BindingReflectionView>,
     pub heap_bindings: Vec<HeapBindingReflectionView>,
     pub push_constants: Vec<PushConstantReflectionView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<TypeReflectionView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
 }
@@ -159,6 +204,7 @@ impl From<&ShaderReflection> for ShaderReflectionView {
             bindings: shader.bindings.iter().map(Into::into).collect(),
             heap_bindings: shader.heap_bindings.iter().map(Into::into).collect(),
             push_constants: shader.push_constants.iter().map(Into::into).collect(),
+            types: shader.types.iter().map(Into::into).collect(),
             issue: shader.issue.clone(),
         }
     }
@@ -435,6 +481,7 @@ mod tests {
                 }],
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types: Vec::new(),
                 issue: None,
             },
             ShaderReflection {
@@ -444,6 +491,7 @@ mod tests {
                 bindings: Vec::new(),
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types: Vec::new(),
                 issue: Some("broken".to_owned()),
             },
         ];

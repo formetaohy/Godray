@@ -2537,8 +2537,11 @@ fn trace_value(value: &lampas_shader::trace::ScalarValue) -> String {
     use lampas_shader::trace::ScalarValue;
     match value {
         ScalarValue::Bool(value) => value.to_string(),
+        ScalarValue::Int16(value) => value.to_string(),
+        ScalarValue::Uint16(value) => value.to_string(),
         ScalarValue::Int32(value) => value.to_string(),
         ScalarValue::Uint32(value) => value.to_string(),
+        ScalarValue::Float16(value) => value.to_string(),
         ScalarValue::Float32(value) => value.to_string(),
         ScalarValue::Int64(value) => value.to_string(),
         ScalarValue::Uint64(value) => value.to_string(),

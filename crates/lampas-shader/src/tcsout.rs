@@ -260,7 +260,7 @@ pub fn forward_instance(words: &[u32], input_location: u32) -> Result<ForwardedT
         });
     }
     let output_vertices = output_vertices_of(&edit, entries[0])?;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     let input_variable = acquire_forwarded_input(
@@ -357,7 +357,7 @@ pub fn instrument_control(
     }
     let declared = output_vertices_of(&edit, entries[0])?;
     let output_vertices = declared;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     let mut solver = ShapeSolver {

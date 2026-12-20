@@ -1261,6 +1261,7 @@ fn state_object_constants_report(
                     stage: export.stage,
                     constant_buffers: export.constant_buffers().to_vec(),
                     bindings: Vec::new(),
+                    linalg_matrices: Vec::new(),
                 };
                 emit_state_bindings(
                     capture,
@@ -1349,6 +1350,7 @@ fn state_object_constants_report(
                 stage: export.stage,
                 constant_buffers: export.constant_buffers().to_vec(),
                 bindings: Vec::new(),
+                linalg_matrices: Vec::new(),
             };
             emit_state_bindings(
                 capture,
@@ -1454,6 +1456,7 @@ fn state_object_constants_report(
                         .map(|entry| entry.constant_buffers().to_vec())
                         .unwrap_or_default(),
                     bindings: Vec::new(),
+                    linalg_matrices: Vec::new(),
                 };
                 let local_scope = [BindingScope {
                     signature: &desc,

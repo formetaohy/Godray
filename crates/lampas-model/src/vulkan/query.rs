@@ -137,6 +137,7 @@ pub struct QueryPool {
     pub query_type: u32,
     pub count: u32,
     pub statistics: u32,
+    pub flags: u32,
     pub video_profile: Option<VideoProfile>,
     pub video_encode_feedback: Option<u32>,
     pub video_encode_per_partition_feedback: Option<(u32, u32)>,
@@ -225,6 +226,7 @@ impl QueryPool {
         writer.u32(self.query_type);
         writer.u32(self.count);
         writer.u32(self.statistics);
+        writer.u32(self.flags);
         match &self.video_profile {
             Some(profile) => {
                 writer.bool(true);
@@ -261,6 +263,7 @@ impl QueryPool {
             query_type: reader.u32()?,
             count: reader.u32()?,
             statistics: reader.u32()?,
+            flags: reader.u32()?,
             video_profile: if reader.bool()? {
                 Some(VideoProfile::decode(reader)?)
             } else {

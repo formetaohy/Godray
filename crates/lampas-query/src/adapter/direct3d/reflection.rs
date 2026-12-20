@@ -5,7 +5,7 @@ use lampas_shader::dxbc::reflect::Reflection;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::debug::DebugSearch;
-use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection};
+use crate::reflection::{BindingReflection, EntryReflection, ShaderReflection, TypeReflection};
 
 fn reflect_bytecode(
     bytecode: &[u8],
@@ -72,6 +72,23 @@ fn bindings_from_reflection(reflection: &Reflection) -> Vec<BindingReflection> {
     bindings
 }
 
+fn linalg_type(matrix: lampas_shader::dxil::linalg::MatrixType) -> TypeReflection {
+    TypeReflection {
+        kind: "linearAlgebraMatrix".to_owned(),
+        component: matrix.component_name().to_owned(),
+        component_bits: matrix.component_bits().unwrap_or(0),
+        packed: matrix.packed_component(),
+        components: None,
+        rows: Some(matrix.rows),
+        columns: Some(matrix.columns),
+        scope: Some(matrix.scope_name().to_owned()),
+        usage: Some(matrix.usage_name().to_owned()),
+        bytes: matrix.byte_size(),
+        dynamic: false,
+        id_count: false,
+    }
+}
+
 fn convert(
     label: String,
     stage: ShaderStage,
@@ -81,6 +98,12 @@ fn convert(
     match result {
         Ok(Some(reflection)) => {
             let bindings = bindings_from_reflection(&reflection);
+            let types = reflection
+                .linalg_matrices
+                .iter()
+                .copied()
+                .map(linalg_type)
+                .collect();
             ShaderReflection {
                 label,
                 stage: Some(stage_name.to_owned()),
@@ -92,6 +115,7 @@ fn convert(
                 bindings,
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types,
                 issue: None,
             }
         }
@@ -102,6 +126,7 @@ fn convert(
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
+            types: Vec::new(),
             issue: Some("shader carries no reflection chunk or metadata".to_owned()),
         },
         Err(error) => ShaderReflection {
@@ -111,6 +136,7 @@ fn convert(
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
+            types: Vec::new(),
             issue: Some(error),
         },
     }
@@ -308,6 +334,7 @@ fn library_shader_reflection(
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
+            types: Vec::new(),
             issue: Some("DXIL library is empty".to_owned()),
         };
     }
@@ -347,6 +374,13 @@ fn library_shader_reflection(
                 })
                 .collect();
             let bindings = bindings_from_reflection(&library.reflection);
+            let types = library
+                .reflection
+                .linalg_matrices
+                .iter()
+                .copied()
+                .map(linalg_type)
+                .collect();
             ShaderReflection {
                 label,
                 stage: Some("library".to_owned()),
@@ -354,6 +388,7 @@ fn library_shader_reflection(
                 bindings,
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types,
                 issue: None,
             }
         }
@@ -364,6 +399,7 @@ fn library_shader_reflection(
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
+            types: Vec::new(),
             issue: Some("DXIL library carries no runtime data chunk".to_owned()),
         },
         Err(error) => ShaderReflection {
@@ -373,6 +409,7 @@ fn library_shader_reflection(
             bindings: Vec::new(),
             heap_bindings: Vec::new(),
             push_constants: Vec::new(),
+            types: Vec::new(),
             issue: Some(error),
         },
     }
@@ -411,10 +448,52 @@ pub fn reflection_text(
 
 #[cfg(test)]
 mod tests {
-    use super::reflect_bytecode;
+    use super::{convert, reflect_bytecode};
     use crate::adapter::debug::DebugSearch;
+    use lampas_shader::dxil::linalg::MatrixType;
     use lampas_shader::reflect::ShaderStage;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn dxil_linalg_reflection_exposes_matrices_with_packed_sizes() {
+        let reflection = lampas_shader::dxbc::reflect::Reflection {
+            stage: ShaderStage::Compute,
+            constant_buffers: Vec::new(),
+            bindings: Vec::new(),
+            linalg_matrices: vec![
+                MatrixType {
+                    component: 17,
+                    rows: 16,
+                    columns: 16,
+                    usage: 0,
+                    scope: 1,
+                },
+                MatrixType {
+                    component: 9,
+                    rows: 16,
+                    columns: 16,
+                    usage: 2,
+                    scope: 1,
+                },
+            ],
+        };
+        let shader = convert(
+            "pipeline:1:cs".to_owned(),
+            ShaderStage::Compute,
+            Ok(Some(reflection)),
+        );
+        assert_eq!(shader.types.len(), 2);
+        assert_eq!(shader.types[0].kind, "linearAlgebraMatrix");
+        assert_eq!(shader.types[0].component, "packed_s8x32");
+        assert_eq!(shader.types[0].component_bits, 8);
+        assert!(shader.types[0].packed);
+        assert_eq!(shader.types[0].bytes, Some(256));
+        assert_eq!(shader.types[1].component, "f32");
+        assert_eq!(shader.types[1].component_bits, 32);
+        assert!(!shader.types[1].packed);
+        assert_eq!(shader.types[1].usage.as_deref(), Some("accumulator"));
+        assert_eq!(shader.types[1].bytes, Some(1024));
+    }
 
     fn dxbc_without_rdef() -> Vec<u8> {
         let mut code = vec![0u8; 40];

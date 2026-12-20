@@ -5,7 +5,7 @@ use lampas_shader::{ArrayShape, Binding, Reflection};
 
 use crate::reflection::{
     BindingReflection, EntryReflection, HeapBindingReflection, PushConstantReflection,
-    ShaderReflection,
+    ShaderReflection, TypeReflection,
 };
 
 pub fn words_of_object(object: &ShaderObject) -> Option<Vec<u32>> {
@@ -82,6 +82,84 @@ fn array_name(shape: ArrayShape) -> String {
     }
 }
 
+fn scalar_bits(scalar: lampas_shader::ScalarType) -> u32 {
+    if scalar.kind == lampas_shader::ScalarKind::Bool {
+        32
+    } else {
+        scalar.width
+    }
+}
+
+fn scalar_name(scalar: lampas_shader::ScalarType) -> String {
+    if scalar.kind == lampas_shader::ScalarKind::Bool {
+        "bool".to_owned()
+    } else {
+        scalar.name().to_owned()
+    }
+}
+
+fn convert_type(ty: &lampas_shader::ReflectedType) -> TypeReflection {
+    match ty {
+        lampas_shader::ReflectedType::Vector {
+            component,
+            components,
+            id_count,
+        } => TypeReflection {
+            kind: "vector".to_owned(),
+            component: scalar_name(*component),
+            component_bits: scalar_bits(*component),
+            packed: false,
+            components: *components,
+            rows: None,
+            columns: None,
+            scope: None,
+            usage: None,
+            bytes: ty.byte_size(),
+            dynamic: components.is_none(),
+            id_count: *id_count,
+        },
+        lampas_shader::ReflectedType::CooperativeMatrix {
+            component,
+            scope,
+            rows,
+            columns,
+            usage,
+        } => TypeReflection {
+            kind: "cooperativeMatrix".to_owned(),
+            component: component.map_or_else(|| "unknown".to_owned(), scalar_name),
+            component_bits: component.map_or(0, scalar_bits),
+            packed: false,
+            components: None,
+            rows: Some(*rows),
+            columns: Some(*columns),
+            scope: Some(lampas_shader::cooperative::scope_name(*scope).to_owned()),
+            usage: Some(lampas_shader::cooperative::usage_name(*usage).to_owned()),
+            bytes: ty.byte_size(),
+            dynamic: false,
+            id_count: false,
+        },
+        lampas_shader::ReflectedType::CooperativeVectorMatrix {
+            component,
+            rows,
+            columns,
+            usage,
+        } => TypeReflection {
+            kind: "cooperativeVectorMatrix".to_owned(),
+            component: component.name.to_owned(),
+            component_bits: component.bits,
+            packed: component.packed,
+            components: None,
+            rows: Some(*rows),
+            columns: Some(*columns),
+            scope: None,
+            usage: Some(lampas_shader::cooperative::usage_name(*usage).to_owned()),
+            bytes: ty.byte_size(),
+            dynamic: false,
+            id_count: false,
+        },
+    }
+}
+
 pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> ShaderReflection {
     let entries: Vec<EntryReflection> = reflection
         .entry_points
@@ -139,6 +217,7 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
         bindings,
         heap_bindings,
         push_constants,
+        types: reflection.types.iter().map(convert_type).collect(),
         issue: None,
     }
 }
@@ -163,6 +242,7 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                             bindings: Vec::new(),
                             heap_bindings: Vec::new(),
                             push_constants: Vec::new(),
+                            types: Vec::new(),
                             issue: Some("shader object code is not SPIR-V".to_owned()),
                         });
                         continue;
@@ -180,9 +260,81 @@ pub fn reflection(capture: &Capture) -> Vec<ShaderReflection> {
                 bindings: Vec::new(),
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types: Vec::new(),
                 issue: Some(error.to_string()),
             }),
         }
     }
     shaders
+}
+
+#[cfg(test)]
+mod tests {
+    use super::convert_reflection;
+    use lampas_shader::cooperative::component_format;
+    use lampas_shader::reflect::{EntryPoint, ShaderStage};
+    use lampas_shader::{ReflectedType, Reflection, ScalarKind, ScalarType};
+
+    #[test]
+    fn cooperative_and_long_vector_types_convert_to_reflection_view() {
+        let scalar = ScalarType {
+            kind: ScalarKind::Float,
+            width: 32,
+        };
+        let reflection = Reflection {
+            entry_points: vec![EntryPoint {
+                name: "main".to_owned(),
+                stage: ShaderStage::Compute,
+                workgroup_size: [1, 1, 1],
+                interface: Vec::new(),
+            }],
+            bindings: Vec::new(),
+            heap_bindings: Vec::new(),
+            heap_complete: true,
+            push_constant_bytes: 0,
+            push_constant_blocks: Vec::new(),
+            types: vec![
+                ReflectedType::CooperativeMatrix {
+                    component: Some(scalar),
+                    scope: 3,
+                    rows: 16,
+                    columns: 16,
+                    usage: 2,
+                },
+                ReflectedType::CooperativeVectorMatrix {
+                    component: component_format(1000491000).expect("packed int8 format"),
+                    rows: 8,
+                    columns: 8,
+                    usage: 0,
+                },
+                ReflectedType::Vector {
+                    component: scalar,
+                    components: None,
+                    id_count: true,
+                },
+            ],
+        };
+        let shader = convert_reflection("shader:1".to_owned(), reflection);
+        assert_eq!(shader.types.len(), 3);
+        let matrix = &shader.types[0];
+        assert_eq!(matrix.kind, "cooperativeMatrix");
+        assert_eq!(matrix.component, "float");
+        assert_eq!(matrix.component_bits, 32);
+        assert_eq!(matrix.rows, Some(16));
+        assert_eq!(matrix.scope.as_deref(), Some("subgroup"));
+        assert_eq!(matrix.usage.as_deref(), Some("accumulator"));
+        assert_eq!(matrix.bytes, Some(1024));
+        let ext = &shader.types[1];
+        assert_eq!(ext.kind, "cooperativeVectorMatrix");
+        assert_eq!(ext.component, "int8_packed");
+        assert_eq!(ext.component_bits, 8);
+        assert!(ext.packed);
+        assert_eq!(ext.bytes, Some(64));
+        let vector = &shader.types[2];
+        assert_eq!(vector.kind, "vector");
+        assert!(vector.id_count);
+        assert!(vector.dynamic);
+        assert_eq!(vector.components, None);
+        assert_eq!(vector.bytes, None);
+    }
 }

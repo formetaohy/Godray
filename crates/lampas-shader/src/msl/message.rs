@@ -482,12 +482,39 @@ fn emit_payload(
                 )));
             }
             match argument.argument.kind {
+                ScalarKind::Float16 => {
+                    emit_word(
+                        out,
+                        pointer,
+                        word,
+                        &format!("metal::as_type<metal::uint>((float)({expression}))"),
+                    );
+                    word += 1;
+                }
                 ScalarKind::Float32 => {
                     emit_word(
                         out,
                         pointer,
                         word,
                         &format!("metal::as_type<metal::uint>((float)({expression}))"),
+                    );
+                    word += 1;
+                }
+                ScalarKind::Int16 => {
+                    emit_word(
+                        out,
+                        pointer,
+                        word,
+                        &format!("metal::as_type<metal::uint>((int)(short)({expression}))"),
+                    );
+                    word += 1;
+                }
+                ScalarKind::Uint16 => {
+                    emit_word(
+                        out,
+                        pointer,
+                        word,
+                        &format!("(metal::uint)(metal::ushort)({expression})"),
                     );
                     word += 1;
                 }

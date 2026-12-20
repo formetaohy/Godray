@@ -37,6 +37,41 @@ impl MatrixType {
         }
     }
 
+    pub const fn packed_component(self) -> bool {
+        matches!(self.component, 17 | 18)
+    }
+
+    pub const fn component_bits(self) -> Option<u32> {
+        Some(match self.component {
+            1 => 32,
+            2 | 3 | 8 | 11 | 12 | 23 => 16,
+            4 | 5 | 9 | 13 | 14 => 32,
+            6 | 7 | 10 | 15 | 16 => 64,
+            17..=22 => 8,
+            _ => return None,
+        })
+    }
+
+    pub const fn component_bytes(self) -> Option<u32> {
+        match self.component_bits() {
+            Some(bits) if bits % 8 == 0 => Some(bits / 8),
+            _ => None,
+        }
+    }
+
+    pub const fn byte_size(self) -> Option<u64> {
+        let Some(bits) = self.component_bits() else {
+            return None;
+        };
+        let Some(elements) = (self.rows as u64).checked_mul(self.columns as u64) else {
+            return None;
+        };
+        let Some(total_bits) = elements.checked_mul(bits as u64) else {
+            return None;
+        };
+        Some(total_bits.div_ceil(8))
+    }
+
     pub const fn usage_name(self) -> &'static str {
         match self.usage {
             0 => "a",

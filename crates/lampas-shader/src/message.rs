@@ -249,6 +249,14 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
     let (kind, component_type) = match types.node(type_id)? {
         TypeNode::Bool => (ScalarKind::Bool, type_id),
         TypeNode::Int {
+            width: 16,
+            signed: true,
+        } => (ScalarKind::Int16, type_id),
+        TypeNode::Int {
+            width: 16,
+            signed: false,
+        } => (ScalarKind::Uint16, type_id),
+        TypeNode::Int {
             width: 32,
             signed: true,
         } => (ScalarKind::Int32, type_id),
@@ -256,6 +264,7 @@ fn scalar_info(types: &TypeIndex, type_id: Word) -> Option<ScalarInfo> {
             width: 32,
             signed: false,
         } => (ScalarKind::Uint32, type_id),
+        TypeNode::Float { width: 16 } => (ScalarKind::Float16, type_id),
         TypeNode::Float { width: 32 } => (ScalarKind::Float32, type_id),
         TypeNode::Int {
             width: 64,
@@ -886,6 +895,47 @@ impl Emitter {
                             );
                             words.push(word);
                         }
+                        ScalarKind::Int16 => {
+                            let wide_type = self.edit.type_int(32, true);
+                            let wide = self.append(
+                                out,
+                                Op::SConvert,
+                                wide_type,
+                                vec![Operand::IdRef(scalar)],
+                            );
+                            let word = self.append(
+                                out,
+                                Op::Bitcast,
+                                self.uint,
+                                vec![Operand::IdRef(wide)],
+                            );
+                            words.push(word);
+                        }
+                        ScalarKind::Uint16 => {
+                            let word = self.append(
+                                out,
+                                Op::UConvert,
+                                self.uint,
+                                vec![Operand::IdRef(scalar)],
+                            );
+                            words.push(word);
+                        }
+                        ScalarKind::Float16 => {
+                            let float_type = self.edit.type_float(32);
+                            let float = self.append(
+                                out,
+                                Op::FConvert,
+                                float_type,
+                                vec![Operand::IdRef(scalar)],
+                            );
+                            let word = self.append(
+                                out,
+                                Op::Bitcast,
+                                self.uint,
+                                vec![Operand::IdRef(float)],
+                            );
+                            words.push(word);
+                        }
                         ScalarKind::Uint64 => {
                             words.extend(self.split_u64(out, scalar));
                         }
@@ -1140,7 +1190,7 @@ pub fn instrument(
         });
     }
     let mut edit = EditModule::parse(words)?;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let raw_sites = collect_sites(&edit.module, &types, stage, site_base)?;
     if raw_sites.is_empty() {
@@ -1280,8 +1330,14 @@ fn decode_invocation(stage: ShaderStage, words: [u32; 4]) -> Result<MessageInvoc
 fn decode_value(kind: ScalarKind, bytes: &[u8], offset: usize) -> Result<(ScalarValue, usize)> {
     Ok(match kind {
         ScalarKind::Bool => (ScalarValue::Bool(read_u32(bytes, offset) != 0), 1),
+        ScalarKind::Int16 => (ScalarValue::Int16(read_u32(bytes, offset) as i32 as i16), 1),
+        ScalarKind::Uint16 => (ScalarValue::Uint16(read_u32(bytes, offset) as u16), 1),
         ScalarKind::Int32 => (ScalarValue::Int32(read_u32(bytes, offset) as i32), 1),
         ScalarKind::Uint32 => (ScalarValue::Uint32(read_u32(bytes, offset)), 1),
+        ScalarKind::Float16 => (
+            ScalarValue::Float16(f32::from_bits(read_u32(bytes, offset))),
+            1,
+        ),
         ScalarKind::Float32 => (
             ScalarValue::Float32(f32::from_bits(read_u32(bytes, offset))),
             1,
@@ -1406,27 +1462,32 @@ fn type_mismatch(spec: &printf::Specifier, value: ScalarValue) -> Error {
 fn signed_value(value: ScalarValue) -> Option<i64> {
     Some(match value {
         ScalarValue::Bool(value) => i64::from(value),
+        ScalarValue::Int16(value) => i64::from(value),
+        ScalarValue::Uint16(value) => i64::from(value),
         ScalarValue::Int32(value) => i64::from(value),
         ScalarValue::Uint32(value) => i64::from(value as i32),
         ScalarValue::Int64(value) => value,
         ScalarValue::Uint64(value) => value as i64,
-        ScalarValue::Float32(_) | ScalarValue::Float64(_) => return None,
+        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => return None,
     })
 }
 
 fn unsigned_value(value: ScalarValue) -> Option<u64> {
     Some(match value {
         ScalarValue::Bool(value) => u64::from(value),
+        ScalarValue::Int16(value) => u64::from(value as u16),
+        ScalarValue::Uint16(value) => u64::from(value),
         ScalarValue::Int32(value) => u64::from(value as u32),
         ScalarValue::Uint32(value) => u64::from(value),
         ScalarValue::Int64(value) => value as u64,
         ScalarValue::Uint64(value) => value,
-        ScalarValue::Float32(_) | ScalarValue::Float64(_) => return None,
+        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => return None,
     })
 }
 
 fn float_value(value: ScalarValue) -> Option<f64> {
     match value {
+        ScalarValue::Float16(value) => Some(f64::from(value)),
         ScalarValue::Float32(value) => Some(f64::from(value)),
         ScalarValue::Float64(value) => Some(value),
         _ => None,

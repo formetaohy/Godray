@@ -79,8 +79,10 @@ fn vulkan_capture() -> VkCapture {
         memory_barriers: vec![MemoryBarrier {
             source_stage: stage::TRANSFER,
             source_access: bits::TRANSFER_WRITE,
+            source_access_3: 0,
             destination_stage: stage::VERTEX_SHADER,
             destination_access: bits::UNIFORM_READ,
+            destination_access_3: 0,
         }],
         buffer_barriers: vec![BufferBarrier {
             buffer: Some(id(21)),
@@ -88,8 +90,10 @@ fn vulkan_capture() -> VkCapture {
             size: 32,
             source_stage: stage::TRANSFER,
             source_access: bits::TRANSFER_WRITE,
+            source_access_3: 0,
             destination_stage: stage::VERTEX_SHADER,
             destination_access: bits::UNIFORM_READ,
+            destination_access_3: 0,
             source_queue_family: u32::MAX,
             destination_queue_family: u32::MAX,
         }],
@@ -114,6 +118,80 @@ fn vulkan_capture() -> VkCapture {
         fence: ObjectId::NONE,
     }));
     capture
+}
+
+#[test]
+fn vulkan_ownership_transfer_flag_expands_stages_to_all_commands() {
+    for (flag, expected) in [(0, "TRANSFER"), (0x20, "ALL_COMMANDS")] {
+        let mut capture = VkCapture::blank(GraphicsApi::Vulkan);
+        capture.queues.insert(
+            0,
+            QueueInfo {
+                id: 0,
+                device: 0,
+                family: 0,
+                index: 0,
+            },
+        );
+        capture.queues.insert(
+            1,
+            QueueInfo {
+                id: 1,
+                device: 0,
+                family: 1,
+                index: 0,
+            },
+        );
+        capture
+            .objects
+            .insert(id(21), Some(0), "constants".to_owned(), buffer_object());
+        capture.seed_commands(
+            1,
+            id(101),
+            vec![Command::Barrier {
+                dependency_flags: flag,
+                memory_barriers: Vec::new(),
+                buffer_barriers: vec![BufferBarrier {
+                    buffer: Some(id(21)),
+                    offset: 0,
+                    size: 128,
+                    source_stage: stage::TRANSFER,
+                    source_access: bits::TRANSFER_WRITE,
+                    source_access_3: 0,
+                    destination_stage: stage::TRANSFER,
+                    destination_access: bits::TRANSFER_WRITE,
+                    destination_access_3: 0,
+                    source_queue_family: 0,
+                    destination_queue_family: 1,
+                }],
+                image_barriers: Vec::new(),
+                tensor_barriers: Vec::new(),
+                sync2: true,
+            }],
+        );
+        capture.frame_ops.push(FrameOp::Submit(Submission {
+            sequence: 1,
+            queue: 0,
+            frame_index: 0,
+            descriptor_sequence: 0,
+            kind: SubmissionKind::Submit,
+            command_buffer_device_masks: Vec::new(),
+            command_buffers: vec![Recording {
+                buffer: id(101),
+                recording: 1,
+            }],
+            waits: Vec::<SemaphoreSignal>::new(),
+            signals: Vec::<SemaphoreSignal>::new(),
+            fence: ObjectId::NONE,
+        }));
+        let frame = VkFrame::build(&capture, 0).unwrap();
+        let report = lampas_query::adapter::vulkan::sync_report(&capture, &frame);
+        assert_eq!(report.operations.len(), 1);
+        let operation = &report.operations[0];
+        assert_eq!(operation.kind, "ownership");
+        assert_eq!(operation.source_stage.as_deref(), Some(expected));
+        assert_eq!(operation.destination_stage.as_deref(), Some(expected));
+    }
 }
 
 #[test]
@@ -403,8 +481,10 @@ fn vulkan_sync_diagnoses_layout_mismatches_and_filters_timeline() {
             range,
             source_stage: stage::TRANSFER,
             source_access: bits::TRANSFER_WRITE,
+            source_access_3: 0,
             destination_stage: stage::FRAGMENT_SHADER,
             destination_access: bits::SHADER_READ,
+            destination_access_3: 0,
             source_queue_family: u32::MAX,
             destination_queue_family: u32::MAX,
         }],
@@ -902,14 +982,14 @@ fn vulkan_event_split_barriers_diagnose_signaling_queues_and_closure() {
         vec![
             Command::SetEvent {
                 event: id(31),
-                dependency: dependency(stage::COMPUTE_SHADER),
+                dependency: Some(dependency(stage::COMPUTE_SHADER)),
                 sync2: true,
             },
             wait(vec![id(31)], stage::TRANSFER),
             wait(vec![id(32)], stage::TRANSFER),
             Command::SetEvent {
                 event: id(33),
-                dependency: dependency(stage::COMPUTE_SHADER),
+                dependency: Some(dependency(stage::COMPUTE_SHADER)),
                 sync2: true,
             },
             Command::ResetEvent {
@@ -919,7 +999,7 @@ fn vulkan_event_split_barriers_diagnose_signaling_queues_and_closure() {
             },
             Command::SetEvent {
                 event: id(36),
-                dependency: dependency(stage::COMPUTE_SHADER),
+                dependency: Some(dependency(stage::COMPUTE_SHADER)),
                 sync2: true,
             },
         ],
@@ -930,7 +1010,7 @@ fn vulkan_event_split_barriers_diagnose_signaling_queues_and_closure() {
         vec![
             Command::SetEvent {
                 event: id(34),
-                dependency: dependency(stage::COMPUTE_SHADER),
+                dependency: Some(dependency(stage::COMPUTE_SHADER)),
                 sync2: true,
             },
             wait(vec![id(36), id(35)], stage::TRANSFER),

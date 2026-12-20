@@ -1650,6 +1650,7 @@ fn tensors_and_cuda_extras_round_trip_through_command_encoding() {
     writer.u8(tag::SET_EVENT);
     put_object(&mut writer, ObjectId::from_raw(22));
     writer.bool(true);
+    writer.bool(true);
     put_dependency(&mut writer, &dependency).unwrap();
     let command = decode(writer.finish());
     let Command::SetEvent {
@@ -1662,7 +1663,13 @@ fn tensors_and_cuda_extras_round_trip_through_command_encoding() {
     };
     assert_eq!(*event, ObjectId::from_raw(22));
     assert!(*sync2);
-    assert_eq!(decoded.tensor_barriers, dependency.tensor_barriers);
+    assert_eq!(
+        decoded
+            .as_ref()
+            .expect("dependency present")
+            .tensor_barriers,
+        dependency.tensor_barriers
+    );
 
     let mut writer = Writer::new();
     writer.u8(tag::CUDA_LAUNCH_KERNEL);
@@ -2688,4 +2695,98 @@ fn begin_render_pass_decodes_device_group_mask_and_render_areas() {
         other => panic!("expected begin render pass, got {other:?}"),
     }
     assert!(command.to_string().contains("deviceMask=0x3"));
+}
+
+#[test]
+fn barriers_preserve_extended_access_flags_and_null_event_dependency() {
+    use lampas_model::vulkan::command::{
+        put_buffer_barrier, put_image_barrier, put_memory_barrier, put_object, tag,
+    };
+    use lampas_model::vulkan::{BufferBarrier, ImageBarrier, MemoryBarrier};
+
+    let memory = MemoryBarrier {
+        source_stage: 1,
+        source_access: 2,
+        source_access_3: 0x11,
+        destination_stage: 4,
+        destination_access: 5,
+        destination_access_3: 0x22,
+    };
+    let buffer = BufferBarrier {
+        buffer: Some(ObjectId::from_raw(3)),
+        offset: 4,
+        size: 8,
+        source_stage: 9,
+        source_access: 10,
+        source_access_3: 0x33,
+        destination_stage: 11,
+        destination_access: 12,
+        destination_access_3: 0x44,
+        source_queue_family: 1,
+        destination_queue_family: 2,
+    };
+    let image = ImageBarrier {
+        image: Some(ObjectId::from_raw(6)),
+        old_layout: 1,
+        new_layout: 2,
+        range: sample_range(),
+        source_stage: 13,
+        source_access: 14,
+        source_access_3: 0x55,
+        destination_stage: 15,
+        destination_access: 16,
+        destination_access_3: 0x66,
+        source_queue_family: 3,
+        destination_queue_family: 4,
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BARRIER);
+    writer.u32(0x20);
+    writer.u8(1);
+    writer.count(1).unwrap();
+    put_memory_barrier(&mut writer, &memory);
+    writer.count(1).unwrap();
+    put_buffer_barrier(&mut writer, &buffer);
+    writer.count(1).unwrap();
+    put_image_barrier(&mut writer, &image);
+    writer.count(0).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::Barrier {
+        dependency_flags,
+        memory_barriers,
+        buffer_barriers,
+        image_barriers,
+        ..
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert_eq!(*dependency_flags, 0x20);
+    assert_eq!(memory_barriers[0].source_access_3, 0x11);
+    assert_eq!(memory_barriers[0].destination_access_3, 0x22);
+    assert_eq!(buffer_barriers[0].source_access_3, 0x33);
+    assert_eq!(buffer_barriers[0].destination_access_3, 0x44);
+    assert_eq!(image_barriers[0].source_access_3, 0x55);
+    assert_eq!(image_barriers[0].destination_access_3, 0x66);
+
+    let mut writer = Writer::new();
+    writer.u8(tag::SET_EVENT);
+    put_object(&mut writer, ObjectId::from_raw(7));
+    writer.bool(true);
+    writer.bool(false);
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::SetEvent {
+        sync2, dependency, ..
+    } = &command
+    else {
+        panic!("unexpected command {command:?}");
+    };
+    assert!(*sync2);
+    assert!(dependency.is_none());
 }

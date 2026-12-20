@@ -968,7 +968,9 @@ pub fn render_pass(info: &vk::RenderPassCreateInfo<'_>) -> RenderPass {
                 source_stage: u64::from(dependency.src_stage_mask.as_raw()),
                 destination_stage: u64::from(dependency.dst_stage_mask.as_raw()),
                 source_access: u64::from(dependency.src_access_mask.as_raw()),
+                source_access_3: 0,
                 destination_access: u64::from(dependency.dst_access_mask.as_raw()),
+                destination_access_3: 0,
                 dependency_flags: dependency.dependency_flags.as_raw(),
                 view_offset: multiview
                     .map(|multiview| {
@@ -1047,6 +1049,25 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
                     )
                 };
                 let barrier = barrier.map(|pointer| unsafe { &*pointer });
+                #[repr(C)]
+                struct MemoryBarrierAccessFlags3 {
+                    s_type: i32,
+                    p_next: *const std::ffi::c_void,
+                    source_access_3: u64,
+                    destination_access_3: u64,
+                }
+                const STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3: i32 = 1_000_574_002;
+                let access3 = unsafe {
+                    crate::ffi::chain_find::<MemoryBarrierAccessFlags3>(
+                        dependency.p_next,
+                        STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3,
+                    )
+                }
+                .map(|pointer| unsafe {
+                    let flags = &*pointer;
+                    (flags.source_access_3, flags.destination_access_3)
+                })
+                .unwrap_or((0, 0));
                 SubpassDependency {
                     source_subpass: dependency.src_subpass,
                     destination_subpass: dependency.dst_subpass,
@@ -1062,10 +1083,12 @@ pub fn render_pass2(info: &vk::RenderPassCreateInfo2<'_>) -> RenderPass {
                         || u64::from(dependency.src_access_mask.as_raw()),
                         |barrier| barrier.src_access_mask.as_raw(),
                     ),
+                    source_access_3: access3.0,
                     destination_access: barrier.map_or_else(
                         || u64::from(dependency.dst_access_mask.as_raw()),
                         |barrier| barrier.dst_access_mask.as_raw(),
                     ),
+                    destination_access_3: access3.1,
                     dependency_flags: dependency.dependency_flags.as_raw(),
                     view_offset: dependency.view_offset,
                 }
@@ -4329,5 +4352,42 @@ mod tests {
         let shader = inline_shader(&stage).expect("inline shader module");
         assert_eq!(shader.code, code);
         assert!(inline_shader(&vk::PipelineShaderStageCreateInfo::default()).is_none());
+    }
+
+    #[test]
+    fn captures_render_pass_extended_access_flags() {
+        #[repr(C)]
+        struct MemoryBarrierAccessFlags3 {
+            s_type: i32,
+            p_next: *const std::ffi::c_void,
+            source_access_3: u64,
+            destination_access_3: u64,
+        }
+        let access = MemoryBarrierAccessFlags3 {
+            s_type: 1_000_574_002,
+            p_next: std::ptr::null(),
+            source_access_3: 0x11,
+            destination_access_3: 0x22,
+        };
+        let barrier = vk::MemoryBarrier2 {
+            p_next: (&access as *const MemoryBarrierAccessFlags3).cast(),
+            ..vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::from_raw(1 << 32))
+                .dst_stage_mask(vk::PipelineStageFlags2::from_raw(1 << 33))
+                .src_access_mask(vk::AccessFlags2::from_raw(1 << 40))
+                .dst_access_mask(vk::AccessFlags2::from_raw(1 << 41))
+        };
+        let dependency = vk::SubpassDependency2 {
+            p_next: (&barrier as *const vk::MemoryBarrier2<'_>).cast(),
+            ..Default::default()
+        };
+        let info =
+            vk::RenderPassCreateInfo2::default().dependencies(std::slice::from_ref(&dependency));
+        let pass = render_pass2(&info);
+        assert_eq!(pass.dependencies.len(), 1);
+        assert_eq!(pass.dependencies[0].source_stage, 1 << 32);
+        assert_eq!(pass.dependencies[0].source_access, 1 << 40);
+        assert_eq!(pass.dependencies[0].source_access_3, 0x11);
+        assert_eq!(pass.dependencies[0].destination_access_3, 0x22);
     }
 }

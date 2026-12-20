@@ -97,6 +97,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                     bindings,
                     heap_bindings: Vec::new(),
                     push_constants: Vec::new(),
+                    types: Vec::new(),
                     issue: None,
                 });
             }
@@ -107,6 +108,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                 bindings: Vec::new(),
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types: Vec::new(),
                 issue: Some("Direct3D 11 shader has no RDEF reflection chunk".to_owned()),
             }),
             Err(error) => shaders.push(ShaderReflection {
@@ -116,6 +118,7 @@ pub fn reflection(capture: &Capture, pdb_dirs: &[std::path::PathBuf]) -> Vec<Sha
                 bindings: Vec::new(),
                 heap_bindings: Vec::new(),
                 push_constants: Vec::new(),
+                types: Vec::new(),
                 issue: Some(error),
             }),
         }

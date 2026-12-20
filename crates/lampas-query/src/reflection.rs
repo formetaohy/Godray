@@ -43,6 +43,22 @@ pub struct PushConstantReflection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeReflection {
+    pub kind: String,
+    pub component: String,
+    pub component_bits: u32,
+    pub packed: bool,
+    pub components: Option<u32>,
+    pub rows: Option<u32>,
+    pub columns: Option<u32>,
+    pub scope: Option<String>,
+    pub usage: Option<String>,
+    pub bytes: Option<u64>,
+    pub dynamic: bool,
+    pub id_count: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderReflection {
     pub label: String,
     pub stage: Option<String>,
@@ -50,6 +66,7 @@ pub struct ShaderReflection {
     pub bindings: Vec<BindingReflection>,
     pub heap_bindings: Vec<HeapBindingReflection>,
     pub push_constants: Vec<PushConstantReflection>,
+    pub types: Vec<TypeReflection>,
     pub issue: Option<String>,
 }
 
@@ -168,6 +185,42 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                 let selector = format!("pushConstant={}", block.variable);
                 append_layout(&mut out, &shader.label, &selector, layout);
             }
+        }
+        for ty in &shader.types {
+            let _ = write!(
+                out,
+                "type {} kind={} component={} componentBits={} packed={}",
+                shader.label,
+                quote(&ty.kind),
+                quote(&ty.component),
+                ty.component_bits,
+                u8::from(ty.packed)
+            );
+            if let Some(components) = ty.components {
+                let _ = write!(out, " components={components}");
+            }
+            if ty.dynamic {
+                out.push_str(" dynamic=1");
+            }
+            if ty.id_count {
+                out.push_str(" idCount=1");
+            }
+            if let Some(rows) = ty.rows {
+                let _ = write!(out, " rows={rows}");
+            }
+            if let Some(columns) = ty.columns {
+                let _ = write!(out, " columns={columns}");
+            }
+            if let Some(scope) = &ty.scope {
+                let _ = write!(out, " scope={}", quote(scope));
+            }
+            if let Some(usage) = &ty.usage {
+                let _ = write!(out, " usage={}", quote(usage));
+            }
+            if let Some(bytes) = ty.bytes {
+                let _ = write!(out, " bytes={bytes}");
+            }
+            out.push('\n');
         }
     }
     out

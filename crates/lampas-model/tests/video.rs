@@ -763,6 +763,7 @@ fn query_pool_video_encode_feedback_round_trips() {
         query_type: 1_000_029_000,
         count: 4,
         statistics: 0,
+        flags: 0x1,
         video_profile: Some(all_profiles().remove(1)),
         video_encode_feedback: Some(0x1 | 0x2 | 0x8 | 0x200),
         video_encode_per_partition_feedback: Some((4, 0x1 | 0x2 | 0x4)),

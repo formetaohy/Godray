@@ -842,6 +842,7 @@ pub fn reflection_for_entry(_module: &Module, entry: &EntryPoint) -> Reflection 
         stage: entry.stage,
         constant_buffers,
         bindings,
+        linalg_matrices: Vec::new(),
     }
 }
 

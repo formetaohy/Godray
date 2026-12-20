@@ -23,7 +23,9 @@ use lampas_model::vulkan::{
     Object, SubresourceLayouts, SubresourceRange,
 };
 
-use crate::context::{Context, image_layout};
+use crate::context::{
+    BarrierAccessFlags3, Context, STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3, image_layout,
+};
 use crate::error::{Error, check};
 
 const ARENA_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
@@ -4294,7 +4296,7 @@ impl Scene {
             id,
             SubresourceLayouts::new(
                 image.mip_levels,
-                image.array_layers,
+                image.layout_layers(),
                 aspects,
                 image.initial_layout,
                 joint,
@@ -4591,6 +4593,7 @@ impl Scene {
             }
         };
         let info = vk::QueryPoolCreateInfo::default()
+            .flags(vk::QueryPoolCreateFlags::from_raw(pool.flags))
             .query_type(query_type)
             .query_count(pool.count)
             .pipeline_statistics(vk::QueryPipelineStatisticFlags::from_raw(pool.statistics));
@@ -5112,33 +5115,53 @@ impl Scene {
                     .dst_access_mask(vk::AccessFlags2::from_raw(dependency.destination_access))
             })
             .collect();
-        let dependencies: Vec<vk::SubpassDependency2<'_>> = render_pass
+        let mut dependency_access3: Vec<Box<BarrierAccessFlags3>> = Vec::new();
+        let mut dependencies: Vec<vk::SubpassDependency2<'_>> =
+            Vec::with_capacity(render_pass.dependencies.len());
+        for (dependency, wide) in render_pass
             .dependencies
             .iter()
             .zip(wide_barriers.iter_mut())
-            .map(|(dependency, wide)| {
-                let beyond = dependency.source_stage > u64::from(u32::MAX)
-                    || dependency.destination_stage > u64::from(u32::MAX)
-                    || dependency.source_access > u64::from(u32::MAX)
-                    || dependency.destination_access > u64::from(u32::MAX);
-                let entry = vk::SubpassDependency2::default()
-                    .src_subpass(dependency.source_subpass)
-                    .dst_subpass(dependency.destination_subpass)
-                    .src_stage_mask(vk::PipelineStageFlags::from_raw(
-                        dependency.source_stage as u32,
-                    ))
-                    .dst_stage_mask(vk::PipelineStageFlags::from_raw(
-                        dependency.destination_stage as u32,
-                    ))
-                    .src_access_mask(vk::AccessFlags::from_raw(dependency.source_access as u32))
-                    .dst_access_mask(vk::AccessFlags::from_raw(
-                        dependency.destination_access as u32,
-                    ))
-                    .dependency_flags(vk::DependencyFlags::from_raw(dependency.dependency_flags))
-                    .view_offset(dependency.view_offset);
-                if beyond { entry.push_next(wide) } else { entry }
-            })
-            .collect();
+        {
+            let beyond = dependency.source_stage > u64::from(u32::MAX)
+                || dependency.destination_stage > u64::from(u32::MAX)
+                || dependency.source_access > u64::from(u32::MAX)
+                || dependency.destination_access > u64::from(u32::MAX);
+            let has_access3 =
+                dependency.source_access_3 != 0 || dependency.destination_access_3 != 0;
+            let mut head: *const std::ffi::c_void = std::ptr::null();
+            if has_access3 {
+                let node = Box::new(BarrierAccessFlags3 {
+                    s_type: STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3,
+                    p_next: std::ptr::null(),
+                    source_access_3: dependency.source_access_3,
+                    destination_access_3: dependency.destination_access_3,
+                });
+                head = std::ptr::from_ref(node.as_ref()).cast();
+                dependency_access3.push(node);
+            }
+            if beyond {
+                wide.p_next = head;
+                head = std::ptr::from_ref(&*wide).cast();
+            }
+            let mut entry = vk::SubpassDependency2::default()
+                .src_subpass(dependency.source_subpass)
+                .dst_subpass(dependency.destination_subpass)
+                .src_stage_mask(vk::PipelineStageFlags::from_raw(
+                    dependency.source_stage as u32,
+                ))
+                .dst_stage_mask(vk::PipelineStageFlags::from_raw(
+                    dependency.destination_stage as u32,
+                ))
+                .src_access_mask(vk::AccessFlags::from_raw(dependency.source_access as u32))
+                .dst_access_mask(vk::AccessFlags::from_raw(
+                    dependency.destination_access as u32,
+                ))
+                .dependency_flags(vk::DependencyFlags::from_raw(dependency.dependency_flags))
+                .view_offset(dependency.view_offset);
+            entry.p_next = head;
+            dependencies.push(entry);
+        }
         let mut density_map = render_pass.density_map.map(|reference| {
             vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
                 .fragment_density_map_attachment(vk::AttachmentReference {
@@ -5174,6 +5197,7 @@ impl Scene {
         let handle = check("vkCreateRenderPass2", unsafe {
             context.device.create_render_pass2(&info, None)
         })?;
+        drop(dependency_access3);
         Ok(handle)
     }
 
@@ -5225,6 +5249,11 @@ impl Scene {
             if wide {
                 return Err(Error::UnsupportedCapture(
                     "the captured render pass orders subpasses with synchronization2 masks beyond 32 bits, which needs a Vulkan 1.2 device".to_owned(),
+                ));
+            }
+            if dependency.source_access_3 != 0 || dependency.destination_access_3 != 0 {
+                return Err(Error::UnsupportedCapture(
+                    "the captured render pass orders subpasses with extended access flags, which needs a Vulkan 1.2 device".to_owned(),
                 ));
             }
         }

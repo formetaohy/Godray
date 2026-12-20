@@ -453,6 +453,7 @@ fn metadata_reflection(module: &Module, metadata: &DxilMetadata) -> Reflection {
         stage: ShaderStage::Compute,
         constant_buffers,
         bindings,
+        linalg_matrices: metadata.linalg_matrices.clone(),
     }
 }
 
@@ -482,10 +483,12 @@ pub fn reflection(code: &[u8]) -> Result<Option<Reflection>> {
             stage,
             constant_buffers: Vec::new(),
             bindings: resource_bindings(&data),
+            linalg_matrices: Vec::new(),
         };
         if let Some((module, metadata)) = reflection_metadata(code)? {
             let metadata = metadata_reflection(&module, &metadata);
             reflection.constant_buffers = metadata.constant_buffers;
+            reflection.linalg_matrices = metadata.linalg_matrices;
             merge_metadata_layouts(&mut reflection.bindings, &metadata.bindings);
         }
         return Ok(Some(reflection));
@@ -522,9 +525,11 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
     let data = rdat::parse(chunk)?;
     let mut constant_buffers = Vec::new();
     let mut bindings = resource_bindings(&data);
+    let mut linalg_matrices = Vec::new();
     if let Some((module, metadata)) = reflection_metadata(code)? {
         let metadata = metadata_reflection(&module, &metadata);
         constant_buffers = metadata.constant_buffers;
+        linalg_matrices = metadata.linalg_matrices;
         merge_metadata_layouts(&mut bindings, &metadata.bindings);
     }
     Ok(Some(LibraryReflection {
@@ -532,6 +537,7 @@ pub fn library_reflection(code: &[u8], stage: ShaderStage) -> Result<Option<Libr
             stage,
             constant_buffers,
             bindings,
+            linalg_matrices,
         },
         resources: data.resources,
         functions: data.functions,

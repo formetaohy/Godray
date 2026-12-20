@@ -1005,6 +1005,33 @@ impl SyncPoint {
 
 const QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
 
+const DEPENDENCY_OWNERSHIP_TRANSFER_USE_ALL_STAGES: u32 = 0x20;
+
+fn ownership_masks(
+    source_stage: u64,
+    source_access: u64,
+    destination_stage: u64,
+    destination_access: u64,
+    transfer: bool,
+    dependency_flags: u32,
+) -> SyncMasks {
+    if transfer && dependency_flags & DEPENDENCY_OWNERSHIP_TRANSFER_USE_ALL_STAGES != 0 {
+        SyncMasks::of(
+            crate::access::stage::ALL_COMMANDS,
+            source_access,
+            crate::access::stage::ALL_COMMANDS,
+            destination_access,
+        )
+    } else {
+        SyncMasks::of(
+            source_stage,
+            source_access,
+            destination_stage,
+            destination_access,
+        )
+    }
+}
+
 fn ownership_transfer(source: u32, destination: u32) -> Option<OwnershipTransfer> {
     if source == QUEUE_FAMILY_IGNORED
         || destination == QUEUE_FAMILY_IGNORED
@@ -1502,7 +1529,7 @@ pub(crate) fn image_span(
     let Some(range) = range else {
         return ResourceSpan::Whole;
     };
-    match capture.image_levels(image) {
+    match capture.image_layout_levels(image) {
         Some((mip_levels, array_layers)) => {
             ResourceSpan::subresource(range.normalized(mip_levels, array_layers))
         }
@@ -5198,6 +5225,7 @@ impl<'a> Walker<'a> {
                 );
             }
             Command::Barrier {
+                dependency_flags,
                 buffer_barriers,
                 image_barriers,
                 memory_barriers,
@@ -5230,27 +5258,28 @@ impl<'a> Walker<'a> {
                     {
                         let span =
                             buffer_span(self.capture, buffer, barrier.offset, Some(barrier.size))?;
-                        let masks = SyncMasks::of(
+                        let transfer = ownership_transfer(
+                            barrier.source_queue_family,
+                            barrier.destination_queue_family,
+                        );
+                        let masks = ownership_masks(
                             barrier.source_stage,
                             barrier.source_access,
                             barrier.destination_stage,
                             barrier.destination_access,
+                            transfer.is_some(),
+                            *dependency_flags,
                         );
-                        syncs.push(
-                            match ownership_transfer(
-                                barrier.source_queue_family,
-                                barrier.destination_queue_family,
-                            ) {
-                                Some(transfer) => SyncPoint::transferring_masked(
-                                    buffer,
-                                    span,
-                                    transfer.source_family,
-                                    transfer.destination_family,
-                                    masks,
-                                ),
-                                None => SyncPoint::masked(buffer, span, masks),
-                            },
-                        );
+                        syncs.push(match transfer {
+                            Some(transfer) => SyncPoint::transferring_masked(
+                                buffer,
+                                span,
+                                transfer.source_family,
+                                transfer.destination_family,
+                                masks,
+                            ),
+                            None => SyncPoint::masked(buffer, span, masks),
+                        });
                     }
                 }
                 for barrier in image_barriers {
@@ -5258,15 +5287,17 @@ impl<'a> Walker<'a> {
                         && !image.is_none()
                     {
                         let span = image_span(self.capture, image, Some(barrier.range));
-                        let masks = SyncMasks::of(
+                        let transfer = ownership_transfer(
+                            barrier.source_queue_family,
+                            barrier.destination_queue_family,
+                        );
+                        let masks = ownership_masks(
                             barrier.source_stage,
                             barrier.source_access,
                             barrier.destination_stage,
                             barrier.destination_access,
-                        );
-                        let transfer = ownership_transfer(
-                            barrier.source_queue_family,
-                            barrier.destination_queue_family,
+                            transfer.is_some(),
+                            *dependency_flags,
                         );
                         syncs.push(match (transfer, barrier.old_layout != barrier.new_layout) {
                             (Some(transfer), _) => SyncPoint::transferring_masked(
@@ -5392,23 +5423,25 @@ impl<'a> Walker<'a> {
                 event, dependency, ..
             } => {
                 let label = format!("SetEvent({})", self.capture.object_label(*event));
-                let stage = dependency.source_stage
-                    | dependency
-                        .memory_barriers
-                        .iter()
-                        .fold(0u64, |stages, barrier| stages | barrier.source_stage)
-                    | dependency
-                        .buffer_barriers
-                        .iter()
-                        .fold(0u64, |stages, barrier| stages | barrier.source_stage)
-                    | dependency
-                        .image_barriers
-                        .iter()
-                        .fold(0u64, |stages, barrier| stages | barrier.source_stage)
-                    | dependency
-                        .tensor_barriers
-                        .iter()
-                        .fold(0u64, |stages, barrier| stages | barrier.source_stage);
+                let stage = dependency.as_ref().map_or(0, |dependency| {
+                    dependency.source_stage
+                        | dependency
+                            .memory_barriers
+                            .iter()
+                            .fold(0u64, |stages, barrier| stages | barrier.source_stage)
+                        | dependency
+                            .buffer_barriers
+                            .iter()
+                            .fold(0u64, |stages, barrier| stages | barrier.source_stage)
+                        | dependency
+                            .image_barriers
+                            .iter()
+                            .fold(0u64, |stages, barrier| stages | barrier.source_stage)
+                        | dependency
+                            .tensor_barriers
+                            .iter()
+                            .fold(0u64, |stages, barrier| stages | barrier.source_stage)
+                });
                 let index = self.push_leaf(EventKind::Event, label);
                 self.events[index].device_event = Some(DeviceEvent::Set {
                     event: *event,
@@ -5458,27 +5491,28 @@ impl<'a> Walker<'a> {
                                 barrier.offset,
                                 Some(barrier.size),
                             )?;
-                            let masks = SyncMasks::of(
+                            let transfer = ownership_transfer(
+                                barrier.source_queue_family,
+                                barrier.destination_queue_family,
+                            );
+                            let masks = ownership_masks(
                                 barrier.source_stage,
                                 barrier.source_access,
                                 barrier.destination_stage,
                                 barrier.destination_access,
+                                transfer.is_some(),
+                                dependency.dependency_flags,
                             );
-                            syncs.push(
-                                match ownership_transfer(
-                                    barrier.source_queue_family,
-                                    barrier.destination_queue_family,
-                                ) {
-                                    Some(transfer) => SyncPoint::transferring_masked(
-                                        buffer,
-                                        span,
-                                        transfer.source_family,
-                                        transfer.destination_family,
-                                        masks,
-                                    ),
-                                    None => SyncPoint::masked(buffer, span, masks),
-                                },
-                            );
+                            syncs.push(match transfer {
+                                Some(transfer) => SyncPoint::transferring_masked(
+                                    buffer,
+                                    span,
+                                    transfer.source_family,
+                                    transfer.destination_family,
+                                    masks,
+                                ),
+                                None => SyncPoint::masked(buffer, span, masks),
+                            });
                         }
                     }
                     for barrier in &dependency.image_barriers {
@@ -5486,15 +5520,17 @@ impl<'a> Walker<'a> {
                             && !image.is_none()
                         {
                             let span = image_span(self.capture, image, Some(barrier.range));
-                            let masks = SyncMasks::of(
+                            let transfer = ownership_transfer(
+                                barrier.source_queue_family,
+                                barrier.destination_queue_family,
+                            );
+                            let masks = ownership_masks(
                                 barrier.source_stage,
                                 barrier.source_access,
                                 barrier.destination_stage,
                                 barrier.destination_access,
-                            );
-                            let transfer = ownership_transfer(
-                                barrier.source_queue_family,
-                                barrier.destination_queue_family,
+                                transfer.is_some(),
+                                dependency.dependency_flags,
                             );
                             syncs.push(
                                 match (transfer, barrier.old_layout != barrier.new_layout) {
@@ -8116,7 +8152,7 @@ impl<'a> Walker<'a> {
 
 fn view_subresource(capture: &Capture, view: ObjectId) -> Option<SubresourceRange> {
     let image_view = capture.image_view(view)?;
-    let (mip_levels, array_layers) = capture.image_levels(image_view.image)?;
+    let (mip_levels, array_layers) = capture.image_layout_levels(image_view.image)?;
     let aspect = match capture
         .objects
         .get(image_view.image)

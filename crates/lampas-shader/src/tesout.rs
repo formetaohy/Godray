@@ -309,7 +309,7 @@ pub fn instrument_evaluation(
             stage: "tessellation evaluation",
         });
     }
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     let mut solver = ShapeSolver {

@@ -912,3 +912,13 @@ pub fn trace(message: &str) {
         eprintln!("w replay {message}");
     }
 }
+
+#[repr(C)]
+pub(crate) struct BarrierAccessFlags3 {
+    pub s_type: i32,
+    pub p_next: *const std::ffi::c_void,
+    pub source_access_3: u64,
+    pub destination_access_3: u64,
+}
+
+pub(crate) const STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3: i32 = 1_000_574_002;

@@ -8,12 +8,38 @@ use lampas_model::vulkan::{BufferBarrier, ImageBarrier, MemoryBarrier, TensorBar
 use crate::emit::{emit_command, handle_of, note_layout_transfer, note_query, reset_queries};
 use crate::state::{self, RecordingState, RecordingUpdate, tables};
 
+#[repr(C)]
+struct MemoryBarrierAccessFlags3 {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    source_access_3: u64,
+    destination_access_3: u64,
+}
+
+const STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3: i32 = 1_000_574_002;
+
+fn access_flags3(p_next: *const std::ffi::c_void) -> (u64, u64) {
+    let pointer = unsafe {
+        crate::ffi::chain_find::<MemoryBarrierAccessFlags3>(
+            p_next,
+            STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3,
+        )
+    };
+    pointer.map_or((0, 0), |pointer| unsafe {
+        let flags = &*pointer;
+        (flags.source_access_3, flags.destination_access_3)
+    })
+}
+
 fn memory_barrier_two(barrier: &vk::MemoryBarrier2<'_>) -> MemoryBarrier {
+    let (source_access_3, destination_access_3) = access_flags3(barrier.p_next);
     MemoryBarrier {
         source_stage: barrier.src_stage_mask.as_raw(),
         source_access: barrier.src_access_mask.as_raw(),
+        source_access_3,
         destination_stage: barrier.dst_stage_mask.as_raw(),
         destination_access: barrier.dst_access_mask.as_raw(),
+        destination_access_3,
     }
 }
 
@@ -25,8 +51,10 @@ fn memory_barrier_one(
     MemoryBarrier {
         source_stage,
         source_access: u64::from(barrier.src_access_mask.as_raw()),
+        source_access_3: 0,
         destination_stage,
         destination_access: u64::from(barrier.dst_access_mask.as_raw()),
+        destination_access_3: 0,
     }
 }
 
@@ -39,6 +67,7 @@ pub fn image_barrier_two(barrier: &vk::ImageMemoryBarrier2<'_>) -> ImageBarrier 
             handle_of(barrier.image),
         ))
     };
+    let (source_access_3, destination_access_3) = access_flags3(barrier.p_next);
     ImageBarrier {
         image,
         old_layout: barrier.old_layout.as_raw() as u32,
@@ -46,8 +75,10 @@ pub fn image_barrier_two(barrier: &vk::ImageMemoryBarrier2<'_>) -> ImageBarrier 
         range: crate::emit::subresource_range(&barrier.subresource_range),
         source_stage: barrier.src_stage_mask.as_raw(),
         source_access: barrier.src_access_mask.as_raw(),
+        source_access_3,
         destination_stage: barrier.dst_stage_mask.as_raw(),
         destination_access: barrier.dst_access_mask.as_raw(),
+        destination_access_3,
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
     }
@@ -73,14 +104,17 @@ fn image_barrier_one(
         range: crate::emit::subresource_range(&barrier.subresource_range),
         source_stage,
         source_access: u64::from(barrier.src_access_mask.as_raw()),
+        source_access_3: 0,
         destination_stage,
         destination_access: u64::from(barrier.dst_access_mask.as_raw()),
+        destination_access_3: 0,
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
     }
 }
 
 pub fn buffer_barrier_two(barrier: &vk::BufferMemoryBarrier2<'_>) -> BufferBarrier {
+    let (source_access_3, destination_access_3) = access_flags3(barrier.p_next);
     BufferBarrier {
         buffer: if barrier.buffer.is_null() {
             None
@@ -94,8 +128,10 @@ pub fn buffer_barrier_two(barrier: &vk::BufferMemoryBarrier2<'_>) -> BufferBarri
         size: barrier.size,
         source_stage: barrier.src_stage_mask.as_raw(),
         source_access: barrier.src_access_mask.as_raw(),
+        source_access_3,
         destination_stage: barrier.dst_stage_mask.as_raw(),
         destination_access: barrier.dst_access_mask.as_raw(),
+        destination_access_3,
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
     }
@@ -119,8 +155,10 @@ fn buffer_barrier_one(
         size: barrier.size,
         source_stage,
         source_access: u64::from(barrier.src_access_mask.as_raw()),
+        source_access_3: 0,
         destination_stage,
         destination_access: u64::from(barrier.dst_access_mask.as_raw()),
+        destination_access_3: 0,
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
     }
@@ -251,14 +289,17 @@ pub fn address_buffer_barrier(
         barrier.address_range.address,
         "a memory range barrier",
     )?;
+    let (source_access_3, destination_access_3) = access_flags3(barrier.p_next);
     Some(BufferBarrier {
         buffer: Some(slice.buffer),
         offset: slice.offset,
         size: barrier.address_range.size,
         source_stage: barrier.src_stage_mask.as_raw(),
         source_access: barrier.src_access_mask.as_raw(),
+        source_access_3,
         destination_stage: barrier.dst_stage_mask.as_raw(),
         destination_access: barrier.dst_access_mask.as_raw(),
+        destination_access_3,
         source_queue_family: barrier.src_queue_family_index,
         destination_queue_family: barrier.dst_queue_family_index,
     })
@@ -595,6 +636,7 @@ pub fn set_event(entry: &crate::state::RecordingEntry, event: vk::Event, stage: 
         writer.u8(tag::SET_EVENT);
         put_object(writer, event);
         writer.bool(false);
+        writer.bool(true);
         writer.u32(0);
         writer.u64(stage);
         writer.u64(0);
@@ -616,12 +658,21 @@ pub fn set_event(entry: &crate::state::RecordingEntry, event: vk::Event, stage: 
 pub fn set_event2(
     entry: &crate::state::RecordingEntry,
     event: vk::Event,
-    info: &vk::DependencyInfo<'_>,
+    info: Option<&vk::DependencyInfo<'_>>,
 ) {
     if !tables().capturing() {
         return;
     }
     let event = state::object_id_of(ObjectKind::Event, handle_of(event));
+    let Some(info) = info else {
+        emit_command(entry, |_state, writer| {
+            writer.u8(tag::SET_EVENT);
+            put_object(writer, event);
+            writer.bool(true);
+            writer.bool(false);
+        });
+        return;
+    };
     let address_barriers: Vec<BufferBarrier> = address_range_barriers(info)
         .iter()
         .filter_map(address_buffer_barrier)
@@ -633,6 +684,7 @@ pub fn set_event2(
         let images = image_two_slice(info);
         writer.u8(tag::SET_EVENT);
         put_object(writer, event);
+        writer.bool(true);
         writer.bool(true);
         writer.u32(info.dependency_flags.as_raw());
         writer.u64(0);

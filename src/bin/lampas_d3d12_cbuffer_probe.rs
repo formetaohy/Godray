@@ -1,6 +1,6 @@
 #![cfg(target_os = "windows")]
 
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWMINNOACTIVE, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{GUID, HRESULT, Interface, PCWSTR};
 
 static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -27,6 +27,117 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 const FRAMES: u32 = 2;
 const BUFFER_BYTES: u64 = 256;
+const D3D12_SDK_VERSION: u32 = 621;
+const CLSID_SDK_CONFIGURATION: GUID = GUID::from_u128(0x7cda_6aca_a03e_49c8_9458_0334_d20e_07ce);
+const IID_SDK_CONFIGURATION1: GUID = GUID::from_u128(0x8aaf_9303_ad25_48b9_9a57_d9c3_7e00_9d9f);
+const IID_DEVICE_FACTORY: GUID = GUID::from_u128(0x61f3_07d3_d34e_4e7c_8374_3ba4_de23_cccb);
+
+#[link(name = "d3d12")]
+unsafe extern "system" {
+    fn D3D12GetInterface(
+        rclsid: *const GUID,
+        riid: *const GUID,
+        output: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+unsafe fn object_slot(pointer: *mut c_void, slot: usize) -> usize {
+    let table = unsafe { *(pointer as *const *const usize) };
+    unsafe { *table.add(slot) }
+}
+
+unsafe fn release(pointer: *mut c_void) {
+    let function: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(object_slot(pointer, 2)) };
+    unsafe { function(pointer) };
+}
+
+fn create_runtime_device() -> Result<ID3D12Device, String> {
+    let value = std::env::var_os("LAMPAS_PROBE_D3D12_RUNTIME")
+        .or_else(|| std::env::var_os("LAMPAS_D3D12_RUNTIME"))
+        .ok_or_else(|| "D3D12 runtime 1.621 not configured".to_owned())?;
+    let path = PathBuf::from(value);
+    let mut directory = if path.is_file() {
+        path.parent().map(PathBuf::from).unwrap_or_default()
+    } else {
+        path
+    };
+    let mut directory_text = directory.to_string_lossy().into_owned();
+    if !directory_text.ends_with('\\') && !directory_text.ends_with('/') {
+        directory_text.push('\\');
+    }
+    if !directory.join("D3D12Core.dll").is_file() {
+        directory.push("D3D12Core.dll");
+        if !directory.is_file() {
+            return Err(format!(
+                "D3D12 runtime 1.621 not configured: {} is missing",
+                directory.display()
+            ));
+        }
+    }
+    let path = CString::new(directory_text)
+        .map_err(|_| "D3D12 runtime path contains a null byte".to_owned())?;
+    let mut config: *mut c_void = std::ptr::null_mut();
+    let result = unsafe {
+        D3D12GetInterface(
+            &CLSID_SDK_CONFIGURATION,
+            &IID_SDK_CONFIGURATION1,
+            &mut config,
+        )
+    };
+    if result.0 < 0 || config.is_null() {
+        return Err(format!(
+            "D3D12GetInterface for ID3D12SDKConfiguration1 failed: 0x{:08x}",
+            result.0
+        ));
+    }
+    let create_factory: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const c_char,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(object_slot(config, 4)) };
+    let mut factory: *mut c_void = std::ptr::null_mut();
+    let result = unsafe {
+        create_factory(
+            config,
+            D3D12_SDK_VERSION,
+            path.as_ptr(),
+            &IID_DEVICE_FACTORY,
+            &mut factory,
+        )
+    };
+    unsafe { release(config) };
+    if result.0 < 0 || factory.is_null() {
+        return Err(format!("CreateDeviceFactory failed: 0x{:08x}", result.0));
+    }
+    let create_device: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        i32,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(object_slot(factory, 9)) };
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let result = unsafe {
+        create_device(
+            factory,
+            std::ptr::null_mut(),
+            D3D_FEATURE_LEVEL_11_0.0,
+            &ID3D12Device::IID,
+            &mut raw,
+        )
+    };
+    unsafe { release(factory) };
+    if result.0 < 0 || raw.is_null() {
+        return Err(format!(
+            "ID3D12DeviceFactory::CreateDevice failed: 0x{:08x}",
+            result.0
+        ));
+    }
+    Ok(unsafe { ID3D12Device::from_raw(raw) })
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -192,6 +303,54 @@ fn upload_buffer(
 }
 
 fn create_root_signature(device: &ID3D12Device, mode: &str) -> Result<ID3D12RootSignature, String> {
+    if mode == "linalg" {
+        let parameters = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: parameters.len() as u32,
+            pParameters: parameters.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error_blob: Option<ID3DBlob> = None;
+        unsafe {
+            D3D12SerializeRootSignature(
+                &desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                Some(&mut error_blob),
+            )
+        }
+        .map_err(|error| format!("root signature serialize: {error}"))?;
+        let blob = blob.ok_or_else(|| "root signature blob missing".to_owned())?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        return unsafe { device.CreateRootSignature(0, bytes) }
+            .map_err(|error| format!("root signature: {error}"));
+    }
     if mode == "readonly" {
         let parameters = [
             D3D12_ROOT_PARAMETER {
@@ -322,6 +481,7 @@ fn load_shader(mode: &str) -> Result<Vec<u8>, String> {
         "fixed" => "cbuffer_fixed_cs68.dxil",
         "unbounded" => "cbuffer_unbounded_cs68.dxil",
         "readonly" => "readonly_uav_cs68.dxil",
+        "linalg" => "linalg_cs610.dxil",
         other => return Err(format!("unknown cbuffer array mode {other}")),
     };
     let path = directory.join(file);
@@ -342,12 +502,23 @@ fn run() -> Result<(), String> {
     let window = Window::create()?;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| format!("dxgi factory: {error}"))?;
-    let mut device_out: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device_out) }
-        .map_err(|error| format!("device: {error}"))?;
-    let device = device_out.ok_or_else(|| "D3D12CreateDevice returned no device".to_owned())?;
+    let device = if std::env::var_os("LAMPAS_PROBE_D3D12_RUNTIME").is_some()
+        || std::env::var_os("LAMPAS_D3D12_RUNTIME").is_some()
+    {
+        create_runtime_device()?
+    } else {
+        let mut device_out: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device_out) }
+            .map_err(|error| format!("device: {error}"))?;
+        device_out.ok_or_else(|| "D3D12CreateDevice returned no device".to_owned())?
+    };
+    let required_model = if mode == "linalg" {
+        D3D_SHADER_MODEL(0x6a)
+    } else {
+        D3D_SHADER_MODEL_6_8
+    };
     let mut shader_model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_8,
+        HighestShaderModel: required_model,
     };
     unsafe {
         device.CheckFeatureSupport(
@@ -357,9 +528,14 @@ fn run() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("shader model query: {error}"))?;
-    if shader_model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_8.0 {
+    if shader_model.HighestShaderModel.0 < required_model.0 {
+        let feature = if mode == "linalg" {
+            "linalg"
+        } else {
+            "cbuffer arrays"
+        };
         return Err(format!(
-            "cbuffer arrays unsupported: device shader model {:#x}",
+            "{feature} unsupported: device shader model {:#x}",
             shader_model.HighestShaderModel.0
         ));
     }
@@ -393,21 +569,22 @@ fn run() -> Result<(), String> {
     let pipeline = create_pipeline(&device, &root, &bytecode)?;
     let first = upload_buffer(&device, &constant_data(1.5, 10), "params-0")?;
     let second = upload_buffer(&device, &constant_data(2.5, 20), "params-1")?;
+    let linalg = mode == "linalg";
     let output = create_buffer(
         &device,
         D3D12_HEAP_TYPE_DEFAULT,
-        16,
+        if linalg { 16384 } else { 16 },
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COMMON,
         "probe-output",
     )?;
     let output_address = unsafe { output.GetGPUVirtualAddress() };
     let readonly = mode == "readonly";
-    let input = if readonly {
+    let input = if readonly || linalg {
         Some(create_buffer(
             &device,
             D3D12_HEAP_TYPE_DEFAULT,
-            16,
+            if linalg { 16384 } else { 16 },
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COMMON,
             "readonly-input",
@@ -476,7 +653,10 @@ fn run() -> Result<(), String> {
                 list.Reset(allocator, Some(&pipeline))
                     .map_err(|error| format!("list reset: {error}"))?;
                 list.SetComputeRootSignature(&root);
-                if readonly {
+                if linalg {
+                    list.SetComputeRootShaderResourceView(0, input_address);
+                    list.SetComputeRootUnorderedAccessView(1, output_address);
+                } else if readonly {
                     list.SetComputeRootUnorderedAccessView(0, input_address);
                     list.SetComputeRootUnorderedAccessView(1, output_address);
                 } else {

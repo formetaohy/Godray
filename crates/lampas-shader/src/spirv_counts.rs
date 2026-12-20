@@ -119,7 +119,9 @@ pub fn instrument(words: &[Word], spec_id: Option<u32>) -> Result<Instrumented> 
                 plan.instructions.push(PlanInstruction {
                     index: first_instruction + instruction_count,
                     block: block_index,
-                    text: instruction.disassemble(),
+                    text: edit
+                        .raw_text(instruction)
+                        .unwrap_or_else(|| instruction.disassemble()),
                     source: location.clone(),
                 });
                 instruction_count += 1;

@@ -5276,10 +5276,8 @@ pub unsafe extern "system" fn set_event2(
                 return;
             };
             unsafe { call(command_buffer, event, dependency_info) };
-            if dependency_info.is_null() {
-                return;
-            }
-            crate::emit::sync::set_event2(entry, event, unsafe { &*dependency_info });
+            let dependency = unsafe { dependency_info.as_ref() };
+            crate::emit::sync::set_event2(entry, event, dependency);
         },
         || {},
     );

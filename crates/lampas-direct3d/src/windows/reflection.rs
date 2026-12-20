@@ -212,6 +212,7 @@ fn convert_shader(
         stage,
         constant_buffers,
         bindings,
+        linalg_matrices: Vec::new(),
     })
 }
 

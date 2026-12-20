@@ -1997,6 +1997,7 @@ pub(super) fn recover(code: &[u8]) -> Result<Option<Reflection>> {
         stage,
         constant_buffers,
         bindings: scanned.bindings.into_values().collect(),
+        linalg_matrices: Vec::new(),
     }))
 }
 

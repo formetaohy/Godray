@@ -251,7 +251,7 @@ pub fn instrument_vertex(
             stage: "vertex or tessellation evaluation",
         });
     }
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     let mut solver = ShapeSolver {

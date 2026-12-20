@@ -703,6 +703,14 @@ impl Image {
         !self.view_formats.is_empty()
     }
 
+    pub fn layout_layers(&self) -> u32 {
+        if self.image_type == 2 && self.flags & IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT != 0 {
+            self.extent[2].max(1)
+        } else {
+            self.array_layers
+        }
+    }
+
     fn encode(&self, writer: &mut Writer) -> Result<()> {
         for value in self.extent {
             writer.u32(value);
@@ -2915,7 +2923,9 @@ pub struct SubpassDependency {
     pub source_stage: u64,
     pub destination_stage: u64,
     pub source_access: u64,
+    pub source_access_3: u64,
     pub destination_access: u64,
+    pub destination_access_3: u64,
     pub dependency_flags: u32,
     pub view_offset: i32,
 }
@@ -2990,7 +3000,9 @@ impl RenderPass {
             writer.u64(dependency.source_stage);
             writer.u64(dependency.destination_stage);
             writer.u64(dependency.source_access);
+            writer.u64(dependency.source_access_3);
             writer.u64(dependency.destination_access);
+            writer.u64(dependency.destination_access_3);
             writer.u32(dependency.dependency_flags);
             writer.i32(dependency.view_offset);
             Ok(())
@@ -3062,7 +3074,9 @@ impl RenderPass {
                     source_stage: reader.u64()?,
                     destination_stage: reader.u64()?,
                     source_access: reader.u64()?,
+                    source_access_3: reader.u64()?,
                     destination_access: reader.u64()?,
+                    destination_access_3: reader.u64()?,
                     dependency_flags: reader.u32()?,
                     view_offset: reader.i32()?,
                 })
@@ -4930,6 +4944,7 @@ pub const SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT: u32 = 
 pub const IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT: u32 = 0x0000_0001;
 pub const IMAGE_CREATE_MUTABLE_FORMAT_BIT: u32 = 0x0000_0008;
 pub const IMAGE_CREATE_PROTECTED_BIT: u32 = 0x0000_0800;
+pub const IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT: u32 = 0x0000_0020;
 pub const IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT: u32 = 0x0004_0000;
 
 pub fn swapchain_image_flags(flags: u32) -> u32 {

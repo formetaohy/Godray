@@ -420,6 +420,7 @@ fn compute_origins(
     descriptors: &HashMap<Word, DescriptorVar>,
     constants: &ConstantIndex,
     values: &HashMap<Word, Word>,
+    raw: &crate::raw::RawIndex,
 ) -> HashMap<Word, BTreeSet<Origin>> {
     let mut origins: HashMap<Word, BTreeSet<Origin>> = HashMap::new();
     for (&variable, descriptor) in descriptors {
@@ -463,7 +464,26 @@ fn compute_origins(
             for block in &function.blocks {
                 for instruction in &block.instructions {
                     let opcode = instruction.class.opcode;
-                    if !propagation_opcode(opcode) {
+                    let raw_instruction = (opcode == Op::Undef)
+                        .then(|| instruction.result_id.and_then(|id| raw.instruction(id)))
+                        .flatten();
+                    if !propagation_opcode(opcode) && raw_instruction.is_none() {
+                        continue;
+                    }
+                    if let Some(raw_instruction) = raw_instruction {
+                        let incoming: Vec<Origin> = raw_instruction
+                            .words
+                            .iter()
+                            .skip(3)
+                            .flat_map(|id| origins_of(&origins, *id))
+                            .map(|origin| Origin {
+                                pointer: false,
+                                ..origin
+                            })
+                            .collect();
+                        if let Some(result_id) = instruction.result_id {
+                            changed |= add_origins(&mut origins, result_id, incoming);
+                        }
                         continue;
                     }
                     let Some(result_id) = instruction.result_id else {
@@ -777,6 +797,17 @@ fn type_size(
         } => type_size(types, decorations, constants, *component, depth + 1)?
             .checked_mul(u64::from(*rows))?
             .checked_mul(u64::from(*columns))?,
+        TypeNode::CooperativeVectorMatrix {
+            component,
+            rows,
+            columns,
+            ..
+        } => {
+            let bits = u64::from(cooperative::component_format(*component)?.bits);
+            bits.checked_mul(u64::from(*rows))?
+                .checked_mul(u64::from(*columns))?
+                .div_ceil(8)
+        }
         _ => return None,
     })
 }
@@ -1375,12 +1406,19 @@ pub fn instrument(
         });
     }
     let mut edit = EditModule::parse(words)?;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     let values = collect_value_types(&edit.module);
     let descriptors = descriptor_variables(&types, &decorations);
-    let origins = compute_origins(&edit.module, &types, &descriptors, &constants, &values);
+    let origins = compute_origins(
+        &edit.module,
+        &types,
+        &descriptors,
+        &constants,
+        &values,
+        edit.preserved().raw(),
+    );
     let sites = collect_sites(
         &edit.module,
         &types,

@@ -708,6 +708,7 @@ pub fn image_create(value: u32) -> String {
             (131072, "2D_VIEW_COMPATIBLE_BIT_EXT"),
             (262144, "MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT"),
             (1048576, "VIDEO_PROFILE_INDEPENDENT_BIT_KHR"),
+            (0x400000, "ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR"),
         ],
         value,
     )

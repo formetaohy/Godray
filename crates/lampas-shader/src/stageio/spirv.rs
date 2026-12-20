@@ -215,6 +215,7 @@ fn scalar_label(kind: ScalarKind, width: u32) -> &'static str {
 
 pub fn spirv(words: &[u32], stage: ShaderStage, entry_point: Option<&str>) -> Result<StageIo> {
     let analysis = load_analysis_module(words)?;
+    let types = analysis.type_index();
     let module = analysis.module;
     let mut entries = Vec::new();
     for instruction in &module.entry_points {
@@ -254,7 +255,6 @@ pub fn spirv(words: &[u32], stage: ShaderStage, entry_point: Option<&str>) -> Re
             stage: stage_label(stage),
         });
     };
-    let types = TypeIndex::collect(&module);
     let decorations = DecorationIndex::collect(&module);
     let constants = ConstantIndex::collect(&module, &decorations);
     let mut solver = ShapeSolver {

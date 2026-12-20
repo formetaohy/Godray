@@ -20,8 +20,8 @@ use lampas_model::vulkan::{
 };
 
 use crate::context::{
-    BindHeapInfo, Context, DeviceAddressRange, HostAddressRangeConst, PushDataInfo, image_layout,
-    raw_clear,
+    BarrierAccessFlags3, BindHeapInfo, Context, DeviceAddressRange, HostAddressRangeConst,
+    PushDataInfo, STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3, image_layout, raw_clear,
 };
 use crate::descriptor;
 use crate::error::{Error, check};
@@ -2245,10 +2245,45 @@ struct Remaining {
     commands: usize,
 }
 
+fn access3_pending(source_access_3: u64, destination_access_3: u64) -> Option<(u64, u64)> {
+    (source_access_3 != 0 || destination_access_3 != 0)
+        .then_some((source_access_3, destination_access_3))
+}
+
+fn attach_access3<T>(
+    entries: &mut [T],
+    pending: &[Option<(u64, u64)>],
+    p_next: impl Fn(&mut T) -> &mut *const std::ffi::c_void,
+) -> Vec<BarrierAccessFlags3> {
+    let nodes: Vec<BarrierAccessFlags3> = pending
+        .iter()
+        .flatten()
+        .map(
+            |&(source_access_3, destination_access_3)| BarrierAccessFlags3 {
+                s_type: STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3,
+                p_next: std::ptr::null(),
+                source_access_3,
+                destination_access_3,
+            },
+        )
+        .collect();
+    let mut index = 0usize;
+    for (entry, pending) in entries.iter_mut().zip(pending) {
+        if pending.is_some() {
+            *p_next(entry) = std::ptr::from_ref(&nodes[index]).cast();
+            index += 1;
+        }
+    }
+    nodes
+}
+
 struct DependencyBarriers {
     memory: Vec<vk::MemoryBarrier2<'static>>,
     buffers: Vec<vk::BufferMemoryBarrier2<'static>>,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
+    memory_access3: Vec<BarrierAccessFlags3>,
+    buffer_access3: Vec<BarrierAccessFlags3>,
+    image_access3: Vec<BarrierAccessFlags3>,
     tensor_barriers: Vec<lampas_model::vulkan::tensor::TensorMemoryBarrierArm>,
     tensor_dependency: lampas_model::vulkan::tensor::TensorDependencyInfoArm,
 }
@@ -2274,6 +2309,14 @@ impl DependencyBarriers {
         if !self.tensor_barriers.is_empty() {
             return Err(Error::UnsupportedCapture(
                 "a legacy pipeline barrier or event wait carries tensor barriers, which only synchronization2 can express".to_owned(),
+            ));
+        }
+        if !self.memory_access3.is_empty()
+            || !self.buffer_access3.is_empty()
+            || !self.image_access3.is_empty()
+        {
+            return Err(Error::UnsupportedCapture(
+                "a legacy pipeline barrier carries extended access flags, which only synchronization2 can express".to_owned(),
             ));
         }
         let pairs = |stage: vk::PipelineStageFlags2| -> Result<vk::PipelineStageFlags, Error> {
@@ -6732,19 +6775,33 @@ impl Replayer {
             } => {
                 let handle = self.scene.event(*event)?;
                 if *sync2 {
-                    let mut unused = Vec::new();
-                    let barriers = self.dependency_barriers(
-                        &dependency.memory_barriers,
-                        &dependency.buffer_barriers,
-                        &dependency.image_barriers,
-                        &dependency.tensor_barriers,
-                        &mut unused,
-                    )?;
-                    let info = barriers.info(dependency.dependency_flags);
-                    unsafe {
-                        self.realm().device.cmd_set_event2(buffer, handle, &info);
+                    match dependency {
+                        Some(dependency) => {
+                            let mut unused = Vec::new();
+                            let barriers = self.dependency_barriers(
+                                &dependency.memory_barriers,
+                                &dependency.buffer_barriers,
+                                &dependency.image_barriers,
+                                &dependency.tensor_barriers,
+                                &mut unused,
+                            )?;
+                            let info = barriers.info(dependency.dependency_flags);
+                            unsafe {
+                                self.realm().device.cmd_set_event2(buffer, handle, &info);
+                            }
+                        }
+                        None => unsafe {
+                            (self.realm().device.fp_v1_3().cmd_set_event2)(
+                                buffer,
+                                handle,
+                                std::ptr::null(),
+                            );
+                        },
                     }
                 } else {
+                    let Some(dependency) = dependency else {
+                        return Err(Error::UnsupportedCommand("set event without a stage"));
+                    };
                     unsafe {
                         self.realm().device.cmd_set_event(
                             buffer,
@@ -6851,6 +6908,19 @@ impl Replayer {
                     {
                         return Err(Error::UnsupportedCapture(
                             "a legacy pipeline barrier or event wait carries tensor barriers, which only synchronization2 can express".to_owned(),
+                        ));
+                    }
+                    if dependencies.iter().any(|dependency| {
+                        dependency.memory_barriers.iter().any(|barrier| {
+                            barrier.source_access_3 != 0 || barrier.destination_access_3 != 0
+                        }) || dependency.buffer_barriers.iter().any(|barrier| {
+                            barrier.source_access_3 != 0 || barrier.destination_access_3 != 0
+                        }) || dependency.image_barriers.iter().any(|barrier| {
+                            barrier.source_access_3 != 0 || barrier.destination_access_3 != 0
+                        })
+                    }) {
+                        return Err(Error::UnsupportedCapture(
+                            "a legacy pipeline barrier or event wait carries extended access flags, which only synchronization2 can express".to_owned(),
                         ));
                     }
                     let memory: Vec<vk::MemoryBarrier> = dependency
@@ -9097,49 +9167,58 @@ impl Replayer {
         tensor_barriers: &[lampas_model::vulkan::TensorBarrier],
         updates: &mut Vec<(ObjectId, SubresourceRange, u32)>,
     ) -> Result<DependencyBarriers, Error> {
-        let memories: Vec<vk::MemoryBarrier2<'_>> = memory_barriers
-            .iter()
-            .map(|barrier| {
-                vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.source_stage))
-                    .src_access_mask(vk::AccessFlags2::from_raw(barrier.source_access))
-                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.destination_stage))
-                    .dst_access_mask(vk::AccessFlags2::from_raw(barrier.destination_access))
-            })
-            .collect();
-        let mut buffers: Vec<vk::BufferMemoryBarrier2<'_>> = Vec::new();
+        let mut memory_pending: Vec<Option<(u64, u64)>> = Vec::with_capacity(memory_barriers.len());
+        let mut memories: Vec<vk::MemoryBarrier2<'static>> = Vec::new();
+        for barrier in memory_barriers {
+            let entry = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.source_stage))
+                .src_access_mask(vk::AccessFlags2::from_raw(barrier.source_access))
+                .dst_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.destination_stage))
+                .dst_access_mask(vk::AccessFlags2::from_raw(barrier.destination_access));
+            memory_pending.push(access3_pending(
+                barrier.source_access_3,
+                barrier.destination_access_3,
+            ));
+            memories.push(entry);
+        }
+        let mut buffer_pending: Vec<Option<(u64, u64)>> = Vec::with_capacity(buffer_barriers.len());
+        let mut buffers: Vec<vk::BufferMemoryBarrier2<'static>> = Vec::new();
         for barrier in buffer_barriers {
             let Some(id) = barrier.buffer else {
                 continue;
             };
             let handle = self.scene.buffer(id)?;
             let concurrent = self.scene.sharing_is_concurrent(id);
-            buffers.push(
-                vk::BufferMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.source_stage))
-                    .src_access_mask(vk::AccessFlags2::from_raw(barrier.source_access))
-                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.destination_stage))
-                    .dst_access_mask(vk::AccessFlags2::from_raw(barrier.destination_access))
-                    .src_queue_family_index(if concurrent {
-                        vk::QUEUE_FAMILY_IGNORED
-                    } else {
-                        barrier.source_queue_family
-                    })
-                    .dst_queue_family_index(if concurrent {
-                        vk::QUEUE_FAMILY_IGNORED
-                    } else {
-                        barrier.destination_queue_family
-                    })
-                    .buffer(handle)
-                    .offset(barrier.offset)
-                    .size(if barrier.size == 0 {
-                        vk::WHOLE_SIZE
-                    } else {
-                        barrier.size
-                    }),
-            );
+            let entry = vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.source_stage))
+                .src_access_mask(vk::AccessFlags2::from_raw(barrier.source_access))
+                .dst_stage_mask(vk::PipelineStageFlags2::from_raw(barrier.destination_stage))
+                .dst_access_mask(vk::AccessFlags2::from_raw(barrier.destination_access))
+                .src_queue_family_index(if concurrent {
+                    vk::QUEUE_FAMILY_IGNORED
+                } else {
+                    barrier.source_queue_family
+                })
+                .dst_queue_family_index(if concurrent {
+                    vk::QUEUE_FAMILY_IGNORED
+                } else {
+                    barrier.destination_queue_family
+                })
+                .buffer(handle)
+                .offset(barrier.offset)
+                .size(if barrier.size == 0 {
+                    vk::WHOLE_SIZE
+                } else {
+                    barrier.size
+                });
+            buffer_pending.push(access3_pending(
+                barrier.source_access_3,
+                barrier.destination_access_3,
+            ));
+            buffers.push(entry);
         }
-        let mut images: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
+        let mut image_pending: Vec<Option<(u64, u64)>> = Vec::with_capacity(image_barriers.len());
+        let mut images: Vec<vk::ImageMemoryBarrier2<'static>> = Vec::new();
         for barrier in image_barriers {
             let Some(image) = barrier.image else {
                 continue;
@@ -9161,12 +9240,13 @@ impl Replayer {
                 .unwrap_or_default();
             let recorded_old = image_layout(barrier.old_layout);
             if runs.is_empty() {
-                images.push(self.image_barrier(
-                    barrier,
-                    &barrier.range,
-                    recorded_old,
-                    concurrent,
-                )?);
+                let entry =
+                    self.image_barrier(barrier, &barrier.range, recorded_old, concurrent)?;
+                image_pending.push(access3_pending(
+                    barrier.source_access_3,
+                    barrier.destination_access_3,
+                ));
+                images.push(entry);
                 updates.push((image, barrier.range, barrier.new_layout));
                 continue;
             }
@@ -9182,15 +9262,27 @@ impl Replayer {
                 None => lampas_model::vulkan::merge_depth_stencil(transitions),
             };
             for transition in transitions {
-                images.push(self.image_barrier(
+                let entry = self.image_barrier(
                     barrier,
                     &transition.range,
                     image_layout(transition.from),
                     concurrent,
-                )?);
+                )?;
+                image_pending.push(access3_pending(
+                    barrier.source_access_3,
+                    barrier.destination_access_3,
+                ));
+                images.push(entry);
                 updates.push((image, transition.range, barrier.new_layout));
             }
         }
+        let memory_access3 = attach_access3(&mut memories, &memory_pending, |barrier| {
+            &mut barrier.p_next
+        });
+        let buffer_access3 =
+            attach_access3(&mut buffers, &buffer_pending, |barrier| &mut barrier.p_next);
+        let image_access3 =
+            attach_access3(&mut images, &image_pending, |barrier| &mut barrier.p_next);
         let mut raw_tensors = Vec::with_capacity(tensor_barriers.len());
         for barrier in tensor_barriers {
             let Some(tensor) = barrier.tensor else {
@@ -9223,6 +9315,9 @@ impl Replayer {
             memory: memories,
             buffers,
             images,
+            memory_access3,
+            buffer_access3,
+            image_access3,
             tensor_barriers: raw_tensors,
             tensor_dependency,
         })
@@ -11730,10 +11825,12 @@ impl Replayer {
         if layers.is_empty() {
             return Err(Error::MissingContent(id));
         }
+        let layout_layers = image.layout_layers();
+        let slice_layers = (layout_layers != image.array_layers).then_some(layout_layers);
         let data = if image.samples > 1 || samples.stored_samples() > 1 || source_samples > 1 {
             self.read_live_image_samples(capture, frame, id, format, extent, &layers)?
         } else {
-            self.read_live_image_planes(capture, frame, id, format, extent, &layers)?
+            self.read_live_image_planes(capture, frame, id, format, extent, &layers, slice_layers)?
         };
         for (layer, data) in layers.iter_mut().zip(data) {
             layer.data = data;
@@ -11761,6 +11858,7 @@ impl Replayer {
         format: PixelFormat,
         extent: [u32; 3],
         layers: &[ContentLayer],
+        slice_layers: Option<u32>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let mut offsets = Vec::with_capacity(layers.len());
         let mut sizes = Vec::with_capacity(layers.len());
@@ -11802,13 +11900,14 @@ impl Replayer {
                 base_mip_level: layer.mip_level,
                 level_count: 1,
                 base_array_layer: layer.array_layer,
-                layer_count: 1,
+                layer_count: slice_layers.unwrap_or(1),
             };
-            transitions.extend(self.scene.transitions(
+            let found = self.scene.transitions(
                 image,
                 &scope,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw() as u32,
-            )?);
+            )?;
+            transitions.extend(found);
         }
         let mut merged: Vec<(SubresourceRange, vk::ImageLayout)> = Vec::new();
         for transition in lampas_model::vulkan::merge_depth_stencil(transitions) {

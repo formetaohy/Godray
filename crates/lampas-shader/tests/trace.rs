@@ -1112,3 +1112,77 @@ fn instrument_preserves_branches_and_remaps_phi_predecessors() {
             .any(|instruction| instruction.class.opcode == Op::Return)
     );
 }
+
+fn half16_module() -> Vec<u32> {
+    let mut words = HEADER.to_vec();
+    words.extend(inst(Op::Capability, &[Capability::Shader as u32]));
+    words.extend(inst(Op::Capability, &[Capability::Int16 as u32]));
+    words.extend(inst(Op::Capability, &[Capability::Float16 as u32]));
+    words.extend(inst(Op::MemoryModel, &[0, 1]));
+    let mut entry = vec![ExecutionModel::GLCompute as u32, 1];
+    entry.extend(pack_name("main"));
+    words.extend(inst(Op::EntryPoint, &entry));
+    words.extend(inst(
+        Op::ExecutionMode,
+        &[1, rspirv::spirv::ExecutionMode::LocalSize as u32, 1, 1, 1],
+    ));
+    words.extend(inst(Op::TypeVoid, &[2]));
+    words.extend(inst(Op::TypeFloat, &[3, 16]));
+    words.extend(inst(Op::TypeInt, &[4, 16, 1]));
+    words.extend(inst(Op::TypeInt, &[5, 16, 0]));
+    words.extend(inst(Op::Constant, &[3, 6, 0x3c00]));
+    words.extend(inst(Op::Constant, &[3, 7, 0x4000]));
+    words.extend(inst(Op::Constant, &[4, 8, 0xfffd]));
+    words.extend(inst(Op::Constant, &[4, 9, 5]));
+    words.extend(inst(Op::Constant, &[5, 10, 7]));
+    words.extend(inst(Op::Constant, &[5, 11, 2]));
+    words.extend(inst(Op::TypeFunction, &[12, 2]));
+    words.extend(inst(Op::Function, &[2, 1, 0, 12]));
+    words.extend(inst(Op::Label, &[30]));
+    words.extend(inst(Op::FAdd, &[3, 31, 6, 7]));
+    words.extend(inst(Op::IAdd, &[4, 32, 8, 9]));
+    words.extend(inst(Op::IAdd, &[5, 33, 10, 11]));
+    words.extend(inst(Op::Return, &[]));
+    words.extend(inst(Op::FunctionEnd, &[]));
+    words
+}
+
+#[test]
+fn trace_instruments_16_bit_scalar_values_and_decodes_them() {
+    let words = half16_module();
+    let traced = instrument(
+        &words,
+        &TraceConfig {
+            invocation: Invocation::Compute { x: 0, y: 0, z: 0 },
+            capacity: 8,
+            spec_id: None,
+        },
+    )
+    .expect("16-bit trace instruments");
+    assert_eq!(traced.points.len(), 3);
+    assert_eq!(traced.points[0].kind, ScalarKind::Float16);
+    assert_eq!(traced.points[1].kind, ScalarKind::Int16);
+    assert_eq!(traced.points[2].kind, ScalarKind::Uint16);
+    assert_eq!(traced.points[0].components, 1);
+    let module = load_module(&traced.spirv).expect("16-bit instrumented module loads");
+    let ops: Vec<Op> = module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.class.opcode)
+        .collect();
+    assert!(ops.contains(&Op::FConvert));
+    assert!(ops.contains(&Op::SConvert));
+    assert!(ops.contains(&Op::UConvert));
+
+    let capacity = 4u32;
+    let mut bytes = vec![0xFF; (capacity as usize + 1) * RECORD_BYTES as usize];
+    write_record(&mut bytes, 0, 0, &[1.5f32.to_bits()]);
+    write_record(&mut bytes, 1, 1, &[(-3_i32) as u32]);
+    write_record(&mut bytes, 2, 2, &[7]);
+    let (records, truncated) = decode_records(&traced.points, &bytes, capacity).unwrap();
+    assert!(!truncated);
+    assert_eq!(records[0].values, vec![ScalarValue::Float16(1.5)]);
+    assert_eq!(records[1].values, vec![ScalarValue::Int16(-3)]);
+    assert_eq!(records[2].values, vec![ScalarValue::Uint16(7)]);
+}

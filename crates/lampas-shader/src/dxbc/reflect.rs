@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::binding::BindingKind;
+use crate::dxil::linalg::MatrixType;
 use crate::error::{Error, Result};
 use crate::interface::{ScalarKind, ScalarType};
 use crate::layout::{LayoutMember, LayoutType};
@@ -33,6 +34,7 @@ pub struct Reflection {
     pub stage: ShaderStage,
     pub constant_buffers: Vec<ConstantBuffer>,
     pub bindings: Vec<ResourceBinding>,
+    pub linalg_matrices: Vec<MatrixType>,
 }
 
 struct Reader<'a> {
@@ -483,5 +485,6 @@ pub fn parse_rdef(chunk: &[u8]) -> Result<Reflection> {
         stage: stage(target)?,
         constant_buffers,
         bindings,
+        linalg_matrices: Vec::new(),
     })
 }

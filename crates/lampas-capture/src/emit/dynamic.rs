@@ -425,10 +425,10 @@ pub fn set_sample_mask(
         return;
     }
     let count = samples.as_raw().div_ceil(32) as usize;
-    let masks: &[vk::SampleMask] = if masks.is_null() {
-        &[]
+    let masks: Vec<vk::SampleMask> = if masks.is_null() {
+        vec![u32::MAX; count]
     } else {
-        unsafe { std::slice::from_raw_parts(masks, count) }
+        unsafe { std::slice::from_raw_parts(masks, count) }.to_vec()
     };
     let samples = samples.as_raw();
     emit_command(entry, |_state, writer| {
@@ -437,7 +437,7 @@ pub fn set_sample_mask(
         writer
             .count(masks.len())
             .expect("lampas mask count fits the capture format");
-        for mask in masks {
+        for mask in &masks {
             writer.u32(*mask);
         }
     });

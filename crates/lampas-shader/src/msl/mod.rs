@@ -392,7 +392,8 @@ impl ValueType {
             SourceScalar::Bool => ScalarKind::Bool,
             SourceScalar::SignedInt => ScalarKind::Int32,
             SourceScalar::UnsignedInt => ScalarKind::Uint32,
-            SourceScalar::Float | SourceScalar::Half => ScalarKind::Float32,
+            SourceScalar::Float => ScalarKind::Float32,
+            SourceScalar::Half => ScalarKind::Float16,
             SourceScalar::Long => ScalarKind::Int64,
             SourceScalar::Ulong => ScalarKind::Uint64,
         }
@@ -2458,5 +2459,6 @@ pub fn reflection(
         stage: found.qualifier.shader_stage(),
         constant_buffers,
         bindings,
+        linalg_matrices: Vec::new(),
     }))
 }

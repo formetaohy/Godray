@@ -591,8 +591,10 @@ impl AccelerationStructureBuild {
 pub struct MemoryBarrier {
     pub source_stage: u64,
     pub source_access: u64,
+    pub source_access_3: u64,
     pub destination_stage: u64,
     pub destination_access: u64,
+    pub destination_access_3: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -602,8 +604,10 @@ pub struct BufferBarrier {
     pub size: u64,
     pub source_stage: u64,
     pub source_access: u64,
+    pub source_access_3: u64,
     pub destination_stage: u64,
     pub destination_access: u64,
+    pub destination_access_3: u64,
     pub source_queue_family: u32,
     pub destination_queue_family: u32,
 }
@@ -616,8 +620,10 @@ pub struct ImageBarrier {
     pub range: SubresourceRange,
     pub source_stage: u64,
     pub source_access: u64,
+    pub source_access_3: u64,
     pub destination_stage: u64,
     pub destination_access: u64,
+    pub destination_access_3: u64,
     pub source_queue_family: u32,
     pub destination_queue_family: u32,
 }
@@ -1082,7 +1088,7 @@ pub enum Command {
     },
     SetEvent {
         event: ObjectId,
-        dependency: EventDependency,
+        dependency: Option<EventDependency>,
         sync2: bool,
     },
     ResetEvent {
@@ -1744,16 +1750,20 @@ fn get_pass_locations(reader: &mut Reader<'_>) -> Result<PassSampleLocations> {
 pub fn put_memory_barrier(writer: &mut Writer, barrier: &MemoryBarrier) {
     writer.u64(barrier.source_stage);
     writer.u64(barrier.source_access);
+    writer.u64(barrier.source_access_3);
     writer.u64(barrier.destination_stage);
     writer.u64(barrier.destination_access);
+    writer.u64(barrier.destination_access_3);
 }
 
 fn get_memory_barrier(reader: &mut Reader<'_>) -> Result<MemoryBarrier> {
     Ok(MemoryBarrier {
         source_stage: reader.u64()?,
         source_access: reader.u64()?,
+        source_access_3: reader.u64()?,
         destination_stage: reader.u64()?,
         destination_access: reader.u64()?,
+        destination_access_3: reader.u64()?,
     })
 }
 
@@ -1763,8 +1773,10 @@ pub fn put_buffer_barrier(writer: &mut Writer, barrier: &BufferBarrier) {
     writer.u64(barrier.size);
     writer.u64(barrier.source_stage);
     writer.u64(barrier.source_access);
+    writer.u64(barrier.source_access_3);
     writer.u64(barrier.destination_stage);
     writer.u64(barrier.destination_access);
+    writer.u64(barrier.destination_access_3);
     writer.u32(barrier.source_queue_family);
     writer.u32(barrier.destination_queue_family);
 }
@@ -1776,8 +1788,10 @@ fn get_buffer_barrier(reader: &mut Reader<'_>) -> Result<BufferBarrier> {
         size: reader.u64()?,
         source_stage: reader.u64()?,
         source_access: reader.u64()?,
+        source_access_3: reader.u64()?,
         destination_stage: reader.u64()?,
         destination_access: reader.u64()?,
+        destination_access_3: reader.u64()?,
         source_queue_family: reader.u32()?,
         destination_queue_family: reader.u32()?,
     })
@@ -1790,8 +1804,10 @@ pub fn put_image_barrier(writer: &mut Writer, barrier: &ImageBarrier) {
     put_range(writer, &barrier.range);
     writer.u64(barrier.source_stage);
     writer.u64(barrier.source_access);
+    writer.u64(barrier.source_access_3);
     writer.u64(barrier.destination_stage);
     writer.u64(barrier.destination_access);
+    writer.u64(barrier.destination_access_3);
     writer.u32(barrier.source_queue_family);
     writer.u32(barrier.destination_queue_family);
 }
@@ -1804,8 +1820,10 @@ fn get_image_barrier(reader: &mut Reader<'_>) -> Result<ImageBarrier> {
         range: get_range(reader)?,
         source_stage: reader.u64()?,
         source_access: reader.u64()?,
+        source_access_3: reader.u64()?,
         destination_stage: reader.u64()?,
         destination_access: reader.u64()?,
+        destination_access_3: reader.u64()?,
         source_queue_family: reader.u32()?,
         destination_queue_family: reader.u32()?,
     })
@@ -2949,7 +2967,9 @@ impl Command {
                     total.saturating_add(binding.deep_bytes())
                 })
             }
-            Self::SetEvent { dependency, .. } => dependency.deep_bytes(),
+            Self::SetEvent { dependency, .. } => {
+                dependency.as_ref().map_or(0, EventDependency::deep_bytes)
+            }
             Self::WaitEvents {
                 events,
                 dependencies,
@@ -3567,11 +3587,19 @@ impl Command {
                 stride: reader.u64()?,
                 flags: reader.u32()?,
             },
-            tag::SET_EVENT => Self::SetEvent {
-                event: get_object(reader)?,
-                sync2: reader.bool()?,
-                dependency: get_dependency(reader)?,
-            },
+            tag::SET_EVENT => {
+                let event = get_object(reader)?;
+                let sync2 = reader.bool()?;
+                let dependency = match reader.bool()? {
+                    true => Some(get_dependency(reader)?),
+                    false => None,
+                };
+                Self::SetEvent {
+                    event,
+                    dependency,
+                    sync2,
+                }
+            }
             tag::RESET_EVENT => Self::ResetEvent {
                 event: get_object(reader)?,
                 stage: reader.u64()?,

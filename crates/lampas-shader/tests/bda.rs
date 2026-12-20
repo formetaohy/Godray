@@ -86,7 +86,7 @@ fn bda_classify_accepts_new_spirv_metadata_and_fails_safe_on_unknown_code() {
             words.extend(inst(Op::Store, &[7, 6]));
         }
         if unknown_code {
-            words.extend(raw_inst(5451, &[3, 40, 0, 0, 0]));
+            words.extend(raw_inst(9000, &[3, 40, 0, 0, 0]));
         }
         words.extend(inst(Op::Return, &[]));
         words.extend(inst(Op::FunctionEnd, &[]));
@@ -100,7 +100,7 @@ fn bda_classify_accepts_new_spirv_metadata_and_fails_safe_on_unknown_code() {
         .iter()
         .position(|word| (*word & 0xffff) == Op::Function as u32)
         .unwrap();
-    global_unknown.splice(function_start..function_start, raw_inst(5451, &[3, 20, 0]));
+    global_unknown.splice(function_start..function_start, raw_inst(9000, &[3, 20, 0]));
     assert_eq!(classify(&global_unknown), BdaUse::Writes);
 }
 

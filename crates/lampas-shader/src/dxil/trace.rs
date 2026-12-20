@@ -387,6 +387,15 @@ fn classify_instruction(
 fn value_shape(ty: &IrType, signedness: Signedness) -> Option<(ScalarKind, u32)> {
     match ty {
         IrType::Bool => Some((ScalarKind::Bool, 1)),
+        IrType::Half => Some((ScalarKind::Float16, 1)),
+        IrType::Int(16) => Some((
+            if signedness == Signedness::Signed {
+                ScalarKind::Int16
+            } else {
+                ScalarKind::Uint16
+            },
+            1,
+        )),
         IrType::Int(32) => Some((
             if signedness == Signedness::Signed {
                 ScalarKind::Int32
@@ -584,6 +593,38 @@ impl Emitter<'_> {
                     words.push(name);
                 }
             }
+            (IrType::Int(16), ScalarKind::Int16) => {
+                if value.starts_with('%') {
+                    let name = format!("%tr.s{point}_{component}");
+                    lines.push(format!("  {name} = sext i16 {value} to i32"));
+                    words.push(name);
+                } else {
+                    let literal = value.parse::<i16>().ok()?;
+                    words.push(i32::from(literal).to_string());
+                }
+            }
+            (IrType::Int(16), ScalarKind::Uint16) => {
+                if value.starts_with('%') {
+                    let name = format!("%tr.z{point}_{component}");
+                    lines.push(format!("  {name} = zext i16 {value} to i32"));
+                    words.push(name);
+                } else {
+                    let literal = value.parse::<u16>().ok()?;
+                    words.push(i32::from(literal).to_string());
+                }
+            }
+            (IrType::Half, _) => {
+                if value.starts_with('%') {
+                    let float = format!("%tr.h{point}_{component}");
+                    let bits = format!("%tr.f{point}_{component}");
+                    lines.push(format!("  {float} = fpext half {value} to float"));
+                    lines.push(format!("  {bits} = bitcast float {float} to i32"));
+                    words.push(bits);
+                } else {
+                    let bits = half_literal(value)?.to_bits() as i32;
+                    words.push(bits.to_string());
+                }
+            }
             (IrType::Float, _) => {
                 if value.starts_with('%') {
                     let name = format!("%tr.f{point}_{component}");
@@ -640,6 +681,12 @@ fn boolean_literal(value: &str) -> Option<&'static str> {
         "false" => Some("0"),
         _ => None,
     }
+}
+
+fn half_literal(value: &str) -> Option<f32> {
+    let hex = value.strip_prefix("0xH")?;
+    let bits = u16::from_str_radix(hex, 16).ok()?;
+    Some(crate::printf::half_to_float(bits))
 }
 
 impl ModuleText {

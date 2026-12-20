@@ -1905,6 +1905,13 @@ impl Capture {
         }
     }
 
+    pub fn image_layout_levels(&self, id: ObjectId) -> Option<(u32, u32)> {
+        match self.objects.get(id).map(|entry| &entry.object) {
+            Some(Object::Image(image)) => Some((image.mip_levels, image.layout_layers())),
+            _ => None,
+        }
+    }
+
     pub fn image(&self, id: ObjectId) -> Option<&lampas_model::vulkan::Image> {
         match self.objects.get(id).map(|entry| &entry.object) {
             Some(Object::Image(image)) => Some(image),

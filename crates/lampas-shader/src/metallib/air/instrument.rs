@@ -242,8 +242,10 @@ fn expect_invocation(stage: TraceStage, invocation: Invocation) -> Result<()> {
 fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
     let (kind, components, element) = match module.types.get(ty as usize)? {
         Type::Integer(1) => (ScalarKind::Bool, 1, ty),
+        Type::Integer(16) => (ScalarKind::Int16, 1, ty),
         Type::Integer(32) => (ScalarKind::Int32, 1, ty),
         Type::Integer(64) => (ScalarKind::Int64, 1, ty),
+        Type::Half => (ScalarKind::Float16, 1, ty),
         Type::Float => (ScalarKind::Float32, 1, ty),
         Type::Double => (ScalarKind::Float64, 1, ty),
         Type::Vector {
@@ -253,8 +255,10 @@ fn traceable_type(module: &Module, ty: u32) -> Option<(ScalarKind, u32, u32)> {
         } if (2..=4).contains(count) => {
             let kind = match module.types.get(*element as usize)? {
                 Type::Integer(1) => ScalarKind::Bool,
+                Type::Integer(16) => ScalarKind::Int16,
                 Type::Integer(32) => ScalarKind::Int32,
                 Type::Integer(64) => ScalarKind::Int64,
+                Type::Half => ScalarKind::Float16,
                 Type::Float => ScalarKind::Float32,
                 Type::Double => ScalarKind::Float64,
                 _ => return None,
@@ -317,6 +321,7 @@ struct PointWriter<'a> {
     module: &'a Module,
     i32_ty: u32,
     i64_ty: u32,
+    f32_ty: u32,
     ptr1: u32,
     buffer_arg: u32,
     base: u32,
@@ -347,8 +352,24 @@ impl<'a> PointWriter<'a> {
                 self.write_word(code, *word, value)?;
                 *word += 1;
             }
+            ScalarKind::Int16 => {
+                let extended = code.cast(2, self.i32_ty, value);
+                self.write_word(code, *word, extended)?;
+                *word += 1;
+            }
+            ScalarKind::Uint16 => {
+                let extended = code.cast(1, self.i32_ty, value);
+                self.write_word(code, *word, extended)?;
+                *word += 1;
+            }
             ScalarKind::Float32 => {
                 let bits = code.cast(11, self.i32_ty, value);
+                self.write_word(code, *word, bits)?;
+                *word += 1;
+            }
+            ScalarKind::Float16 => {
+                let float = code.cast(8, self.f32_ty, value);
+                let bits = code.cast(11, self.i32_ty, float);
                 self.write_word(code, *word, bits)?;
                 *word += 1;
             }
@@ -774,6 +795,7 @@ pub fn instrument_trace(
             module: editor.module,
             i32_ty,
             i64_ty: types.i64,
+            f32_ty: types.float,
             ptr1,
             buffer_arg,
             base: 0,
@@ -792,6 +814,7 @@ pub fn instrument_trace(
             module: writer.module,
             i32_ty,
             i64_ty: writer.i64_ty,
+            f32_ty: writer.f32_ty,
             ptr1,
             buffer_arg,
             base,

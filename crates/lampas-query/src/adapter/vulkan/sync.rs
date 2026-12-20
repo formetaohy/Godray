@@ -43,7 +43,7 @@ fn covers_whole_image(capture: &Capture, resource: ObjectId, span: ResourceSpan)
                 return false;
             }
             if range.level_count < image.mip_levels.max(1)
-                || range.layer_count < image.array_layers.max(1)
+                || range.layer_count < image.layout_layers().max(1)
             {
                 return false;
             }

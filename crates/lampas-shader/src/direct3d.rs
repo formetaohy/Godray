@@ -261,6 +261,9 @@ fn merge(base: Option<Reflection>, debug: Reflection, stage: ShaderStage) -> Ref
     if base.bindings.is_empty() {
         base.bindings = debug.bindings;
     }
+    if base.linalg_matrices.is_empty() {
+        base.linalg_matrices = debug.linalg_matrices;
+    }
     for binding in &mut base.bindings {
         if binding.kind == crate::BindingKind::UniformBuffer
             && let Some(buffer) = base

@@ -434,7 +434,7 @@ pub fn forward_instance(words: &[u32], instance_base: u32) -> Result<Option<Forw
         return Ok(None);
     }
     let decorations = DecorationIndex::collect(&edit.module);
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let location = free_location(used_output_locations(&edit, &decorations))?;
     let uint = edit.type_int(32, false);
     let output_pointer = edit.type_pointer(StorageClass::Output, uint);
@@ -804,7 +804,7 @@ pub fn instrument_geometry(
         return Err(Error::NoStageEntry { stage: "geometry" });
     }
     let mode = geometry_modes(words)?;
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let decorations = DecorationIndex::collect(&edit.module);
     let constants = ConstantIndex::collect(&edit.module, &decorations);
     let mut solver = ShapeSolver {
@@ -915,7 +915,7 @@ pub fn instrument_geometry(
     prepare_physical_module(&mut edit);
     let resolved = resolve_instrument_spec_id(&edit, spec_id)?;
     let base_addr = emit_address_spec_constant(&mut edit, resolved);
-    let types = TypeIndex::collect(&edit.module);
+    let types = edit.type_index();
     let primitive_input = acquire_input(
         &mut edit,
         &types,
