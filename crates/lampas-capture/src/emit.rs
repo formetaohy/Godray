@@ -387,5 +387,29 @@ pub fn note_geometry_resources(
                 }
             }
         }
+        lampas_model::vulkan::BuildGeometry::Spheres {
+            vertex,
+            radius,
+            index,
+            ..
+        } => {
+            for slice in [Some(*vertex), Some(*radius), *index].into_iter().flatten() {
+                if !slice.buffer.is_none() {
+                    state.use_resource(slice.buffer);
+                }
+            }
+        }
+        lampas_model::vulkan::BuildGeometry::LinearSweptSpheres {
+            vertex,
+            radius,
+            index,
+            ..
+        } => {
+            for slice in [Some(*vertex), Some(*radius), *index].into_iter().flatten() {
+                if !slice.buffer.is_none() {
+                    state.use_resource(slice.buffer);
+                }
+            }
+        }
     }
 }

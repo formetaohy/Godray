@@ -168,12 +168,28 @@ impl Space {
                         let width = u64::from(dims[0]);
                         let height = u64::from(dims[1]);
                         for layer in base_layer..last_layer {
-                            let base = (slot * layers + layer) * pixels_per_layer + level_base;
+                            let layer_base =
+                                (slot * layers + layer) * pixels_per_layer + level_base;
                             if start_x == 0 && end_x == dims[0] {
-                                let start_row = u64::from(start_z) * height + u64::from(start_y);
-                                let end_row = u64::from(end_z) * height + u64::from(end_y);
-                                intervals.push((base + start_row * width, base + end_row * width));
+                                if start_y == 0 && end_y == dims[1] {
+                                    let start_row = u64::from(start_z) * height;
+                                    let end_row = u64::from(end_z) * height;
+                                    intervals.push((
+                                        layer_base + start_row * width,
+                                        layer_base + end_row * width,
+                                    ));
+                                } else {
+                                    for z in start_z..end_z {
+                                        let start_row = u64::from(z) * height + u64::from(start_y);
+                                        let end_row = u64::from(z) * height + u64::from(end_y);
+                                        intervals.push((
+                                            layer_base + start_row * width,
+                                            layer_base + end_row * width,
+                                        ));
+                                    }
+                                }
                             } else {
+                                let base = layer_base;
                                 for z in start_z..end_z {
                                     for y in start_y..end_y {
                                         let row = u64::from(z) * height + u64::from(y);
@@ -3028,5 +3044,49 @@ impl SubmissionOrder {
         }
         cache.insert((memory, from, to), reached);
         reached
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_model::vulkan::SubresourceRange;
+    use lampas_model::vulkan::layout::ASPECT_COLOR;
+
+    #[test]
+    fn image_region_intervals_cover_exact_layers_and_depth_slices() {
+        let space = Space::image([4, 4, 4], 1, 2, ASPECT_COLOR);
+        let layer_range = |layer: u32| SubresourceRange {
+            aspect: ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: layer,
+            layer_count: 1,
+        };
+        let region = |layer: u32, offset: [u32; 3], extent: [u32; 3]| ResourceSpan::ImageRegion {
+            range: layer_range(layer),
+            offset,
+            extent,
+        };
+        assert_eq!(
+            space.intervals(region(0, [0, 0, 0], [4, 4, 1])),
+            vec![(0, 16)]
+        );
+        assert_eq!(
+            space.intervals(region(1, [0, 0, 0], [4, 4, 1])),
+            vec![(64, 80)]
+        );
+        assert_eq!(
+            space.intervals(region(0, [0, 0, 0], [4, 4, 2])),
+            vec![(0, 32)]
+        );
+        assert_eq!(
+            space.intervals(region(0, [0, 1, 0], [4, 2, 2])),
+            vec![(4, 12), (20, 28)]
+        );
+        assert_eq!(
+            space.intervals(region(0, [1, 0, 1], [2, 4, 1])),
+            vec![(17, 19), (21, 23), (25, 27), (29, 31)]
+        );
     }
 }

@@ -787,8 +787,12 @@ pub fn pipeline_create_flags2(value: u64) -> String {
         (0x20, "FAIL_ON_PIPELINE_COMPILE_REQUIRED"),
         (0x40, "EARLY_RETURN_ON_FAILURE"),
         (0x1_0000_0000, "EXECUTION_GRAPH_BIT_AMDX"),
-        (0x2_0000_0000, "INSTRUMENT_SHADERS_BIT_ARM"),
+        (
+            0x2_0000_0000,
+            "RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV",
+        ),
         (0x4_0000_0000, "DISABLE_SHADER_VALIDATION_CACHE"),
+        (0x80_0000_0000, "INSTRUMENT_SHADERS_BIT_ARM"),
         (
             0x800_0000_0000,
             "RAY_TRACING_ALLOW_OPACITY_MICROMAPS_BIT_KHR",

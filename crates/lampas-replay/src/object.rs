@@ -564,6 +564,11 @@ pub struct Scene {
     pub micromap_data:
         std::cell::RefCell<Vec<Box<crate::address::AccelerationStructureGeometryMicromapDataKhr>>>,
     pub micromap_usage_counts: std::cell::RefCell<Vec<Box<[vk::MicromapUsageEXT]>>>,
+    pub geometry_spheres:
+        std::cell::RefCell<Vec<Box<crate::address::AccelerationStructureGeometrySpheresDataNv>>>,
+    pub geometry_lss: std::cell::RefCell<
+        Vec<Box<crate::address::AccelerationStructureGeometryLinearSweptSpheresDataNv>>,
+    >,
     pub ray_tracing_pipelines: HashMap<ObjectId, vk::Pipeline>,
     pub ray_tracing_handles: HashMap<ObjectId, RayTracingHandles>,
     pub image_view_handles: BTreeMap<ImageViewHandleKey, u64>,
@@ -817,6 +822,8 @@ impl Scene {
             micromap_khr_pnext: std::cell::RefCell::new(Vec::new()),
             micromap_data: std::cell::RefCell::new(Vec::new()),
             micromap_usage_counts: std::cell::RefCell::new(Vec::new()),
+            geometry_spheres: std::cell::RefCell::new(Vec::new()),
+            geometry_lss: std::cell::RefCell::new(Vec::new()),
             ray_tracing_pipelines: HashMap::new(),
             ray_tracing_handles: HashMap::new(),
             image_view_handles: BTreeMap::new(),
@@ -2470,7 +2477,9 @@ impl Scene {
                     );
                 }
                 lampas_model::vulkan::BuildGeometry::Instances { .. } => {}
-                lampas_model::vulkan::BuildGeometry::Micromap { .. } => {}
+                lampas_model::vulkan::BuildGeometry::Micromap { .. }
+                | lampas_model::vulkan::BuildGeometry::Spheres { .. }
+                | lampas_model::vulkan::BuildGeometry::LinearSweptSpheres { .. } => {}
             }
         }
         Ok(result)
@@ -2913,6 +2922,119 @@ impl Scene {
                     .flags(vk::GeometryFlagsKHR::from_raw(*flags))
                     .geometry_type(vk::GeometryTypeKHR::from_raw(
                         lampas_model::vulkan::acceleration::GEOMETRY_TYPE_MICROMAP_KHR as i32,
+                    ));
+                info.p_next = pointer.cast_const().cast();
+            }
+            BuildGeometry::Spheres {
+                flags,
+                vertex,
+                vertex_format,
+                vertex_stride,
+                radius,
+                radius_format,
+                radius_stride,
+                index,
+                index_type,
+                index_stride,
+            } => {
+                let vertex_address = if vertex.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(vertex)?
+                };
+                let radius_address = if radius.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(radius)?
+                };
+                let index_address = match index {
+                    Some(slice) if !slice.buffer.is_none() => self.slice_address(slice)?,
+                    _ => 0,
+                };
+                let data = crate::address::AccelerationStructureGeometrySpheresDataNv {
+                    s_type: lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_SPHERES_DATA_NV,
+                    p_next: std::ptr::null(),
+                    vertex_format: *vertex_format as i32,
+                    vertex_data: vertex_address,
+                    vertex_stride: *vertex_stride,
+                    radius_format: *radius_format as i32,
+                    radius_data: radius_address,
+                    radius_stride: *radius_stride,
+                    index_type: *index_type as i32,
+                    index_data: index_address,
+                    index_stride: *index_stride,
+                };
+                let mut storage = self.geometry_spheres.borrow_mut();
+                storage.push(Box::new(data));
+                let pointer = storage
+                    .last_mut()
+                    .expect("sphere geometry data was just pushed")
+                    .as_mut()
+                    as *mut crate::address::AccelerationStructureGeometrySpheresDataNv;
+                drop(storage);
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::from_raw(
+                        lampas_model::vulkan::acceleration::GEOMETRY_TYPE_SPHERES_NV as i32,
+                    ));
+                info.p_next = pointer.cast_const().cast();
+            }
+            BuildGeometry::LinearSweptSpheres {
+                flags,
+                vertex,
+                vertex_format,
+                vertex_stride,
+                radius,
+                radius_format,
+                radius_stride,
+                index,
+                index_type,
+                index_stride,
+                indexing_mode,
+                end_caps_mode,
+            } => {
+                let vertex_address = if vertex.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(vertex)?
+                };
+                let radius_address = if radius.buffer.is_none() {
+                    0
+                } else {
+                    self.slice_address(radius)?
+                };
+                let index_address = match index {
+                    Some(slice) if !slice.buffer.is_none() => self.slice_address(slice)?,
+                    _ => 0,
+                };
+                let data = crate::address::AccelerationStructureGeometryLinearSweptSpheresDataNv {
+                    s_type: lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_LINEAR_SWEPT_SPHERES_DATA_NV,
+                    p_next: std::ptr::null(),
+                    vertex_format: *vertex_format as i32,
+                    vertex_data: vertex_address,
+                    vertex_stride: *vertex_stride,
+                    radius_format: *radius_format as i32,
+                    radius_data: radius_address,
+                    radius_stride: *radius_stride,
+                    index_type: *index_type as i32,
+                    index_data: index_address,
+                    index_stride: *index_stride,
+                    indexing_mode: *indexing_mode as i32,
+                    end_caps_mode: *end_caps_mode as i32,
+                };
+                let mut storage = self.geometry_lss.borrow_mut();
+                storage.push(Box::new(data));
+                let pointer = storage
+                    .last_mut()
+                    .expect("linear swept sphere geometry data was just pushed")
+                    .as_mut()
+                    as *mut crate::address::AccelerationStructureGeometryLinearSweptSpheresDataNv;
+                drop(storage);
+                info = info
+                    .flags(vk::GeometryFlagsKHR::from_raw(*flags))
+                    .geometry_type(vk::GeometryTypeKHR::from_raw(
+                        lampas_model::vulkan::acceleration::GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV
+                            as i32,
                     ));
                 info.p_next = pointer.cast_const().cast();
             }

@@ -143,6 +143,64 @@ pub fn report(scene: &Scene, selection: Selection) -> String {
                         aabbs.keyframes.len(),
                     );
                 }
+                Geometry::Spheres(spheres) => {
+                    let (indices, index_format) = match spheres.index {
+                        Some(index) => (
+                            format!("{}@{}", index.slice.buffer.raw(), index.slice.offset),
+                            index.format.name().to_owned(),
+                        ),
+                        None => ("-".to_owned(), "-".to_owned()),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "geometry {index} spheres flags {} primitives {} vertices {}@{} format {} stride {} radius {}@{} radius-format {} radius-stride {} indices {indices} index-format {index_format} index-stride {} primitive-offset {} first-vertex {} indirect {} keyframes {}",
+                        spheres.flags,
+                        spheres.primitive_count,
+                        spheres.vertices.buffer.raw(),
+                        spheres.vertices.offset,
+                        spheres.vertex_format.bare_name(),
+                        spheres.vertices.stride,
+                        spheres.radius.buffer.raw(),
+                        spheres.radius.offset,
+                        spheres.radius_format.bare_name(),
+                        spheres.radius.stride,
+                        spheres.index_stride,
+                        spheres.primitive_offset,
+                        spheres.first_vertex,
+                        u8::from(spheres.indirect),
+                        spheres.keyframes.len(),
+                    );
+                }
+                Geometry::LinearSweptSpheres(spheres) => {
+                    let (indices, index_format) = match spheres.index {
+                        Some(index) => (
+                            format!("{}@{}", index.slice.buffer.raw(), index.slice.offset),
+                            index.format.name().to_owned(),
+                        ),
+                        None => ("-".to_owned(), "-".to_owned()),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "geometry {index} linear-swept-spheres flags {} primitives {} vertices {}@{} format {} stride {} radius {}@{} radius-format {} radius-stride {} indices {indices} index-format {index_format} index-stride {} indexing-mode {} end-caps {} primitive-offset {} first-vertex {} indirect {} keyframes {}",
+                        spheres.flags,
+                        spheres.primitive_count,
+                        spheres.vertices.buffer.raw(),
+                        spheres.vertices.offset,
+                        spheres.vertex_format.bare_name(),
+                        spheres.vertices.stride,
+                        spheres.radius.buffer.raw(),
+                        spheres.radius.offset,
+                        spheres.radius_format.bare_name(),
+                        spheres.radius.stride,
+                        spheres.index_stride,
+                        crate::acceleration::lss_indexing_mode_name(spheres.indexing_mode),
+                        crate::acceleration::lss_end_caps_mode_name(spheres.end_caps_mode),
+                        spheres.primitive_offset,
+                        spheres.first_vertex,
+                        u8::from(spheres.indirect),
+                        spheres.keyframes.len(),
+                    );
+                }
                 Geometry::Unsupported {
                     kind,
                     primitive_count,

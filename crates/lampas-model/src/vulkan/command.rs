@@ -458,6 +458,32 @@ pub enum BuildGeometry {
         triangle_array: BufferSlice,
         triangle_stride: u64,
     },
+    Spheres {
+        flags: u32,
+        vertex: BufferSlice,
+        vertex_format: u32,
+        vertex_stride: u64,
+        radius: BufferSlice,
+        radius_format: u32,
+        radius_stride: u64,
+        index: Option<BufferSlice>,
+        index_type: u32,
+        index_stride: u64,
+    },
+    LinearSweptSpheres {
+        flags: u32,
+        vertex: BufferSlice,
+        vertex_format: u32,
+        vertex_stride: u64,
+        radius: BufferSlice,
+        radius_format: u32,
+        radius_stride: u64,
+        index: Option<BufferSlice>,
+        index_type: u32,
+        index_stride: u64,
+        indexing_mode: u32,
+        end_caps_mode: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2236,6 +2262,58 @@ pub fn put_geometry(writer: &mut Writer, geometry: &BuildGeometry) -> Result<()>
             put_buffer_slice(writer, triangle_array);
             writer.u64(*triangle_stride);
         }
+        BuildGeometry::Spheres {
+            flags,
+            vertex,
+            vertex_format,
+            vertex_stride,
+            radius,
+            radius_format,
+            radius_stride,
+            index,
+            index_type,
+            index_stride,
+        } => {
+            writer.u8(4);
+            writer.u32(*flags);
+            put_buffer_slice(writer, vertex);
+            writer.u32(*vertex_format);
+            writer.u64(*vertex_stride);
+            put_buffer_slice(writer, radius);
+            writer.u32(*radius_format);
+            writer.u64(*radius_stride);
+            put_optional_slice(writer, index);
+            writer.u32(*index_type);
+            writer.u64(*index_stride);
+        }
+        BuildGeometry::LinearSweptSpheres {
+            flags,
+            vertex,
+            vertex_format,
+            vertex_stride,
+            radius,
+            radius_format,
+            radius_stride,
+            index,
+            index_type,
+            index_stride,
+            indexing_mode,
+            end_caps_mode,
+        } => {
+            writer.u8(5);
+            writer.u32(*flags);
+            put_buffer_slice(writer, vertex);
+            writer.u32(*vertex_format);
+            writer.u64(*vertex_stride);
+            put_buffer_slice(writer, radius);
+            writer.u32(*radius_format);
+            writer.u64(*radius_stride);
+            put_optional_slice(writer, index);
+            writer.u32(*index_type);
+            writer.u64(*index_stride);
+            writer.u32(*indexing_mode);
+            writer.u32(*end_caps_mode);
+        }
     }
     Ok(())
 }
@@ -2272,6 +2350,32 @@ pub(crate) fn get_geometry(reader: &mut Reader<'_>) -> Result<BuildGeometry> {
             data: get_buffer_slice(reader)?,
             triangle_array: get_buffer_slice(reader)?,
             triangle_stride: reader.u64()?,
+        },
+        4 => BuildGeometry::Spheres {
+            flags: reader.u32()?,
+            vertex: get_buffer_slice(reader)?,
+            vertex_format: reader.u32()?,
+            vertex_stride: reader.u64()?,
+            radius: get_buffer_slice(reader)?,
+            radius_format: reader.u32()?,
+            radius_stride: reader.u64()?,
+            index: get_optional_slice(reader)?,
+            index_type: reader.u32()?,
+            index_stride: reader.u64()?,
+        },
+        5 => BuildGeometry::LinearSweptSpheres {
+            flags: reader.u32()?,
+            vertex: get_buffer_slice(reader)?,
+            vertex_format: reader.u32()?,
+            vertex_stride: reader.u64()?,
+            radius: get_buffer_slice(reader)?,
+            radius_format: reader.u32()?,
+            radius_stride: reader.u64()?,
+            index: get_optional_slice(reader)?,
+            index_type: reader.u32()?,
+            index_stride: reader.u64()?,
+            indexing_mode: reader.u32()?,
+            end_caps_mode: reader.u32()?,
         },
         value => {
             return Err(Error::UnknownTag {

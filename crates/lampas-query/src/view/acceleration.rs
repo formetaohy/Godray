@@ -1,8 +1,8 @@
 use serde::Serialize;
 
 use crate::acceleration::{
-    Aabbs, BufferSlice, BufferStride, Geometry, IndexBuffer, Instance, InstanceMotion, OmmLinkage,
-    Scene, Structure, StructureKey, Triangles,
+    Aabbs, BufferSlice, BufferStride, Geometry, IndexBuffer, Instance, InstanceMotion,
+    LinearSweptSpheres, OmmLinkage, Scene, Spheres, Structure, StructureKey, Triangles,
 };
 use crate::adapter::acceleration::Selection;
 
@@ -121,6 +121,16 @@ pub struct AccelerationGeometryView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<Vec<AccelerationStrideView>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<AccelerationStrideView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_stride: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexing_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_caps_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded: Option<u64>,
 }
 
@@ -153,6 +163,11 @@ impl AccelerationGeometryView {
             keyframes: Some(triangles.keyframes.len()),
             omm: triangles.omm.as_ref().map(Into::into),
             bounds: None,
+            radius: None,
+            radius_format: None,
+            index_stride: None,
+            indexing_mode: None,
+            end_caps_mode: None,
             decoded: None,
         }
     }
@@ -175,6 +190,67 @@ impl AccelerationGeometryView {
             keyframes: Some(aabbs.keyframes.len()),
             omm: None,
             bounds: Some(aabbs.aabbs.iter().copied().map(Into::into).collect()),
+            radius: None,
+            radius_format: None,
+            index_stride: None,
+            indexing_mode: None,
+            end_caps_mode: None,
+            decoded: None,
+        }
+    }
+
+    fn spheres(index: usize, spheres: &Spheres) -> Self {
+        Self {
+            index,
+            kind: "spheres".to_owned(),
+            flags: spheres.flags,
+            primitives: u64::from(spheres.primitive_count),
+            vertices: Some(vec![spheres.vertices.into()]),
+            vertex_format: Some(spheres.vertex_format.bare_name().to_owned()),
+            stride: Some(spheres.vertices.stride),
+            indices: spheres.index.map(Into::into),
+            primitive_offset: Some(spheres.primitive_offset),
+            first_vertex: Some(spheres.first_vertex),
+            transform: None,
+            indirect: Some(spheres.indirect),
+            keyframes: Some(spheres.keyframes.len()),
+            omm: None,
+            bounds: None,
+            radius: Some(spheres.radius.into()),
+            radius_format: Some(spheres.radius_format.bare_name().to_owned()),
+            index_stride: Some(spheres.index_stride),
+            indexing_mode: None,
+            end_caps_mode: None,
+            decoded: None,
+        }
+    }
+
+    fn linear_swept_spheres(index: usize, spheres: &LinearSweptSpheres) -> Self {
+        Self {
+            index,
+            kind: "linear-swept-spheres".to_owned(),
+            flags: spheres.flags,
+            primitives: u64::from(spheres.primitive_count),
+            vertices: Some(vec![spheres.vertices.into()]),
+            vertex_format: Some(spheres.vertex_format.bare_name().to_owned()),
+            stride: Some(spheres.vertices.stride),
+            indices: spheres.index.map(Into::into),
+            primitive_offset: Some(spheres.primitive_offset),
+            first_vertex: Some(spheres.first_vertex),
+            transform: None,
+            indirect: Some(spheres.indirect),
+            keyframes: Some(spheres.keyframes.len()),
+            omm: None,
+            bounds: None,
+            radius: Some(spheres.radius.into()),
+            radius_format: Some(spheres.radius_format.bare_name().to_owned()),
+            index_stride: Some(spheres.index_stride),
+            indexing_mode: Some(crate::acceleration::lss_indexing_mode_name(
+                spheres.indexing_mode,
+            )),
+            end_caps_mode: Some(crate::acceleration::lss_end_caps_mode_name(
+                spheres.end_caps_mode,
+            )),
             decoded: None,
         }
     }
@@ -185,6 +261,8 @@ impl From<(usize, &Geometry)> for AccelerationGeometryView {
         match geometry {
             Geometry::Triangles(triangles) => Self::triangles(index, triangles),
             Geometry::Aabbs(aabbs) => Self::aabbs(index, aabbs),
+            Geometry::Spheres(spheres) => Self::spheres(index, spheres),
+            Geometry::LinearSweptSpheres(spheres) => Self::linear_swept_spheres(index, spheres),
             Geometry::Unsupported {
                 kind,
                 primitive_count,
@@ -204,6 +282,11 @@ impl From<(usize, &Geometry)> for AccelerationGeometryView {
                 keyframes: None,
                 omm: None,
                 bounds: None,
+                radius: None,
+                radius_format: None,
+                index_stride: None,
+                indexing_mode: None,
+                end_caps_mode: None,
                 decoded: Some(0),
             },
         }

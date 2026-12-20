@@ -2379,6 +2379,30 @@ pub(crate) fn collect_geometry_resources(
                 }
             }
         }
+        BuildGeometry::Spheres {
+            vertex,
+            radius,
+            index,
+            ..
+        } => {
+            for slice in [Some(*vertex), Some(*radius), *index].into_iter().flatten() {
+                if !slice.buffer.is_none() {
+                    used.push(slice.buffer);
+                }
+            }
+        }
+        BuildGeometry::LinearSweptSpheres {
+            vertex,
+            radius,
+            index,
+            ..
+        } => {
+            for slice in [Some(*vertex), Some(*radius), *index].into_iter().flatten() {
+                if !slice.buffer.is_none() {
+                    used.push(slice.buffer);
+                }
+            }
+        }
     }
 }
 

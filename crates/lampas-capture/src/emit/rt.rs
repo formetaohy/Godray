@@ -228,12 +228,122 @@ fn micromap_build_geometry(
     })
 }
 
+fn chain_single<T>(
+    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
+    expected: i32,
+    subject: &str,
+) -> Option<*const T> {
+    let mut found = 0usize;
+    unsafe {
+        crate::ffi::chain_each(geometry.p_next, |kind| {
+            if kind == expected {
+                found += 1;
+            } else {
+                state::blocker_now(format!(
+                    "an acceleration structure {subject} geometry carried pNext structure {kind}, which lampas does not model"
+                ));
+            }
+        });
+    }
+    if found == 0 {
+        state::blocker_now(format!(
+            "an acceleration structure {subject} geometry carried no matching geometry data structure, so the build cannot be replayed"
+        ));
+        return None;
+    }
+    if found > 1 {
+        state::blocker_now(format!(
+            "an acceleration structure {subject} geometry carried {found} geometry data structures, so the build cannot be replayed"
+        ));
+        return None;
+    }
+    unsafe { crate::ffi::chain_find::<T>(geometry.p_next, expected) }
+}
+
+fn spheres_build_geometry(
+    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
+) -> Option<BuildGeometry> {
+    let data_type = lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_SPHERES_DATA_NV;
+    let pointer = chain_single::<crate::address::AccelerationStructureGeometrySpheresDataNv>(
+        geometry, data_type, "spheres",
+    )?;
+    let data = unsafe { &*pointer };
+    Some(BuildGeometry::Spheres {
+        flags: geometry.flags.as_raw(),
+        vertex_format: data.vertex_format as u32,
+        vertex: buffer_slice(data.vertex_data, "acceleration structure sphere vertices").unwrap_or(
+            BufferSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+        ),
+        vertex_stride: data.vertex_stride,
+        radius_format: data.radius_format as u32,
+        radius: buffer_slice(data.radius_data, "acceleration structure sphere radii").unwrap_or(
+            BufferSlice {
+                buffer: ObjectId::NONE,
+                offset: 0,
+            },
+        ),
+        radius_stride: data.radius_stride,
+        index: buffer_slice(data.index_data, "acceleration structure sphere indices"),
+        index_type: data.index_type as u32,
+        index_stride: data.index_stride,
+    })
+}
+
+fn lss_build_geometry(
+    geometry: &vk::AccelerationStructureGeometryKHR<'_>,
+) -> Option<BuildGeometry> {
+    let data_type = lampas_model::vulkan::acceleration::STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_LINEAR_SWEPT_SPHERES_DATA_NV;
+    let pointer = chain_single::<
+        crate::address::AccelerationStructureGeometryLinearSweptSpheresDataNv,
+    >(geometry, data_type, "linear swept spheres")?;
+    let data = unsafe { &*pointer };
+    Some(BuildGeometry::LinearSweptSpheres {
+        flags: geometry.flags.as_raw(),
+        vertex_format: data.vertex_format as u32,
+        vertex: buffer_slice(
+            data.vertex_data,
+            "acceleration structure linear swept sphere vertices",
+        )
+        .unwrap_or(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        }),
+        vertex_stride: data.vertex_stride,
+        radius_format: data.radius_format as u32,
+        radius: buffer_slice(
+            data.radius_data,
+            "acceleration structure linear swept sphere radii",
+        )
+        .unwrap_or(BufferSlice {
+            buffer: ObjectId::NONE,
+            offset: 0,
+        }),
+        radius_stride: data.radius_stride,
+        index: buffer_slice(
+            data.index_data,
+            "acceleration structure linear swept sphere indices",
+        ),
+        index_type: data.index_type as u32,
+        index_stride: data.index_stride,
+        indexing_mode: data.indexing_mode as u32,
+        end_caps_mode: data.end_caps_mode as u32,
+    })
+}
+
 fn build_geometry(geometry: &vk::AccelerationStructureGeometryKHR<'_>) -> Option<BuildGeometry> {
     let flags = geometry.flags.as_raw();
-    if geometry.geometry_type.as_raw()
-        == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_MICROMAP_KHR as i32
-    {
+    let geometry_type = geometry.geometry_type.as_raw() as u32;
+    if geometry_type == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_MICROMAP_KHR {
         return micromap_build_geometry(geometry);
+    }
+    if geometry_type == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_SPHERES_NV {
+        return spheres_build_geometry(geometry);
+    }
+    if geometry_type == lampas_model::vulkan::acceleration::GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV {
+        return lss_build_geometry(geometry);
     }
     if !geometry.p_next.is_null() {
         state::blocker_now(

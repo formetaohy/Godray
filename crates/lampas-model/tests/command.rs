@@ -2085,6 +2085,132 @@ fn khr_opacity_micromap_geometries_round_trip() {
 }
 
 #[test]
+fn linear_swept_sphere_geometries_round_trip() {
+    let build = AccelerationStructureBuild {
+        destination: ObjectId::from_raw(61),
+        source: None,
+        ty: 1,
+        flags: 1,
+        mode: 0,
+        geometries: vec![
+            BuildGeometry::Spheres {
+                flags: 2,
+                vertex: BufferSlice {
+                    buffer: ObjectId::from_raw(62),
+                    offset: 12,
+                },
+                vertex_format: 106,
+                vertex_stride: 16,
+                radius: BufferSlice {
+                    buffer: ObjectId::from_raw(63),
+                    offset: 4,
+                },
+                radius_format: 100,
+                radius_stride: 8,
+                index: Some(BufferSlice {
+                    buffer: ObjectId::from_raw(64),
+                    offset: 2,
+                }),
+                index_type: 0,
+                index_stride: 4,
+            },
+            BuildGeometry::LinearSweptSpheres {
+                flags: 4,
+                vertex: BufferSlice {
+                    buffer: ObjectId::from_raw(65),
+                    offset: 0,
+                },
+                vertex_format: 106,
+                vertex_stride: 12,
+                radius: BufferSlice {
+                    buffer: ObjectId::from_raw(66),
+                    offset: 0,
+                },
+                radius_format: 100,
+                radius_stride: 4,
+                index: None,
+                index_type: 1_000_165_000,
+                index_stride: 0,
+                indexing_mode: 1,
+                end_caps_mode: 0,
+            },
+        ],
+        ranges: BuildRanges::Direct(vec![BuildRange::default(), BuildRange::default()]),
+        scratch: BufferSlice {
+            buffer: ObjectId::from_raw(67),
+            offset: 0,
+        },
+    };
+    let mut writer = Writer::new();
+    writer.u8(tag::BUILD_ACCELERATION_STRUCTURES);
+    writer.count(1).unwrap();
+    writer.u32(build.destination.raw());
+    writer.bool(false);
+    writer.u32(build.ty);
+    writer.u32(build.flags);
+    writer.u32(build.mode);
+    writer.count(build.geometries.len()).unwrap();
+    for geometry in &build.geometries {
+        lampas_model::vulkan::command::put_geometry(&mut writer, geometry).unwrap();
+    }
+    lampas_model::vulkan::command::put_buffer_slice(&mut writer, &build.scratch);
+    lampas_model::vulkan::command::put_build_ranges(&mut writer, &build.ranges).unwrap();
+    let bytes = writer.finish();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    let Command::BuildAccelerationStructures { builds } = command else {
+        panic!("unexpected command {command:?}");
+    };
+    let decoded = &builds[0].geometries;
+    let BuildGeometry::Spheres {
+        flags,
+        vertex,
+        vertex_format,
+        vertex_stride,
+        radius,
+        radius_format,
+        radius_stride,
+        index,
+        index_type,
+        index_stride,
+    } = &decoded[0]
+    else {
+        panic!("expected spheres geometry");
+    };
+    assert_eq!(*flags, 2);
+    assert_eq!(vertex.buffer, ObjectId::from_raw(62));
+    assert_eq!(*vertex_stride, 16);
+    assert_eq!(radius.buffer, ObjectId::from_raw(63));
+    assert_eq!(*radius_format, 100);
+    assert_eq!(*radius_stride, 8);
+    assert_eq!(index.unwrap().buffer, ObjectId::from_raw(64));
+    assert_eq!(*index_type, 0);
+    assert_eq!(*index_stride, 4);
+    assert_eq!(*vertex_format, 106);
+    let BuildGeometry::LinearSweptSpheres {
+        flags,
+        vertex,
+        radius,
+        index,
+        indexing_mode,
+        end_caps_mode,
+        index_stride,
+        ..
+    } = &decoded[1]
+    else {
+        panic!("expected linear swept spheres geometry");
+    };
+    assert_eq!(*flags, 4);
+    assert_eq!(vertex.buffer, ObjectId::from_raw(65));
+    assert_eq!(radius.buffer, ObjectId::from_raw(66));
+    assert!(index.is_none());
+    assert_eq!(*index_stride, 0);
+    assert_eq!(*indexing_mode, 1);
+    assert_eq!(*end_caps_mode, 0);
+}
+
+#[test]
 fn host_acceleration_events_round_trip() {
     use lampas_model::vulkan::HostSerializedStructure;
 

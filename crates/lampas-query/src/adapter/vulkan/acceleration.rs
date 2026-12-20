@@ -3,8 +3,9 @@ use std::path::Path;
 
 use crate::acceleration::{
     AabbGeometryInput, AddressRange, BufferSlice, BufferStride, Contents, GeometryInput,
-    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput, OmmLinkage, Scene,
-    StructureInput, StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
+    IndexBuffer, IndexFormat, Input, InstanceLayout, InstancesInput,
+    LinearSweptSpheresGeometryInput, OmmLinkage, Scene, SpheresGeometryInput, StructureInput,
+    StructureKey, StructureKind, TransformLayout, TriangleGeometryInput,
 };
 use lampas_core::ObjectId;
 use lampas_frame::{Capture, Frame};
@@ -287,6 +288,154 @@ fn structure_input(
                     primitive_offset: range.primitive_offset,
                     indirect: range.indirect,
                 }));
+            }
+            BuildGeometry::Spheres {
+                flags,
+                vertex,
+                vertex_format,
+                vertex_stride,
+                radius,
+                radius_format,
+                radius_stride,
+                index: index_buffer,
+                index_type,
+                index_stride,
+            } if kind == StructureKind::BottomLevel => {
+                let vertex_format =
+                    PixelFormat::from_vulkan_code(*vertex_format).ok_or_else(|| {
+                        acceleration_error(crate::acceleration::Error::UnknownVertexFormat {
+                            format: *vertex_format,
+                        })
+                    })?;
+                let radius_format =
+                    PixelFormat::from_vulkan_code(*radius_format).ok_or_else(|| {
+                        acceleration_error(crate::acceleration::Error::UnknownRadiusFormat {
+                            format: *radius_format,
+                        })
+                    })?;
+                let index = if *index_type == INDEX_TYPE_NONE {
+                    None
+                } else {
+                    let format = index_format(*index_type)?;
+                    let index_slice = index_buffer.ok_or_else(|| {
+                        acceleration_error(crate::acceleration::Error::MissingIndexBuffer {
+                            id: key.id,
+                            offset: key.offset,
+                            geometry: index,
+                        })
+                    })?;
+                    if index_slice.buffer.is_none() {
+                        return Err(acceleration_error(
+                            crate::acceleration::Error::MissingIndexBuffer {
+                                id: key.id,
+                                offset: key.offset,
+                                geometry: index,
+                            },
+                        ));
+                    }
+                    Some(IndexBuffer {
+                        slice: buffer_slice(index_slice),
+                        format,
+                    })
+                };
+                geometries.push(GeometryInput::Spheres(SpheresGeometryInput {
+                    flags: *flags,
+                    vertices: BufferStride {
+                        buffer: vertex.buffer,
+                        offset: vertex.offset,
+                        stride: *vertex_stride,
+                    },
+                    vertex_format,
+                    radius: BufferStride {
+                        buffer: radius.buffer,
+                        offset: radius.offset,
+                        stride: *radius_stride,
+                    },
+                    radius_format,
+                    index,
+                    index_stride: *index_stride,
+                    primitive_count: range.primitive_count,
+                    primitive_offset: range.primitive_offset,
+                    first_vertex: range.first_vertex,
+                    indirect: range.indirect,
+                }));
+            }
+            BuildGeometry::LinearSweptSpheres {
+                flags,
+                vertex,
+                vertex_format,
+                vertex_stride,
+                radius,
+                radius_format,
+                radius_stride,
+                index: index_buffer,
+                index_type,
+                index_stride,
+                indexing_mode,
+                end_caps_mode,
+            } if kind == StructureKind::BottomLevel => {
+                let vertex_format =
+                    PixelFormat::from_vulkan_code(*vertex_format).ok_or_else(|| {
+                        acceleration_error(crate::acceleration::Error::UnknownVertexFormat {
+                            format: *vertex_format,
+                        })
+                    })?;
+                let radius_format =
+                    PixelFormat::from_vulkan_code(*radius_format).ok_or_else(|| {
+                        acceleration_error(crate::acceleration::Error::UnknownRadiusFormat {
+                            format: *radius_format,
+                        })
+                    })?;
+                let index = if *index_type == INDEX_TYPE_NONE {
+                    None
+                } else {
+                    let format = index_format(*index_type)?;
+                    let index_slice = index_buffer.ok_or_else(|| {
+                        acceleration_error(crate::acceleration::Error::MissingIndexBuffer {
+                            id: key.id,
+                            offset: key.offset,
+                            geometry: index,
+                        })
+                    })?;
+                    if index_slice.buffer.is_none() {
+                        return Err(acceleration_error(
+                            crate::acceleration::Error::MissingIndexBuffer {
+                                id: key.id,
+                                offset: key.offset,
+                                geometry: index,
+                            },
+                        ));
+                    }
+                    Some(IndexBuffer {
+                        slice: buffer_slice(index_slice),
+                        format,
+                    })
+                };
+                geometries.push(GeometryInput::LinearSweptSpheres(
+                    LinearSweptSpheresGeometryInput {
+                        flags: *flags,
+                        vertices: BufferStride {
+                            buffer: vertex.buffer,
+                            offset: vertex.offset,
+                            stride: *vertex_stride,
+                        },
+                        vertex_format,
+                        radius: BufferStride {
+                            buffer: radius.buffer,
+                            offset: radius.offset,
+                            stride: *radius_stride,
+                        },
+                        radius_format,
+                        index,
+                        index_stride: *index_stride,
+                        indexing_mode: *indexing_mode,
+                        end_caps_mode: *end_caps_mode,
+                        primitive_count: range.primitive_count,
+                        primitive_offset: range.primitive_offset,
+                        first_vertex: range.first_vertex,
+                        indirect: range.indirect,
+                    },
+                ));
             }
             BuildGeometry::Instances {
                 instances: instance_slice,

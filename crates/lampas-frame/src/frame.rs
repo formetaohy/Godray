@@ -8452,6 +8452,26 @@ fn geometry_buffers(geometry: &BuildGeometry) -> Vec<BufferSlice> {
             .filter(|slice| !slice.buffer.is_none())
             .copied()
             .collect(),
+        BuildGeometry::Spheres {
+            vertex,
+            radius,
+            index,
+            ..
+        } => [Some(*vertex), Some(*radius), *index]
+            .into_iter()
+            .flatten()
+            .filter(|slice| !slice.buffer.is_none())
+            .collect(),
+        BuildGeometry::LinearSweptSpheres {
+            vertex,
+            radius,
+            index,
+            ..
+        } => [Some(*vertex), Some(*radius), *index]
+            .into_iter()
+            .flatten()
+            .filter(|slice| !slice.buffer.is_none())
+            .collect(),
     }
 }
 

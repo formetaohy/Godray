@@ -4,6 +4,28 @@ use lampas_core::ObjectId;
 use lampas_image::{Channel, ImageAspect, PixelFormat, Role};
 use thiserror::Error;
 
+pub fn lss_indexing_mode_name(value: u32) -> &'static str {
+    match value {
+        lampas_model::vulkan::acceleration::RAY_TRACING_LSS_INDEXING_MODE_LIST_NV => "LIST",
+        lampas_model::vulkan::acceleration::RAY_TRACING_LSS_INDEXING_MODE_SUCCESSIVE_NV => {
+            "SUCCESSIVE"
+        }
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn lss_end_caps_mode_name(value: u32) -> &'static str {
+    match value {
+        lampas_model::vulkan::acceleration::RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_NONE_NV => {
+            "NONE"
+        }
+        lampas_model::vulkan::acceleration::RAY_TRACING_LSS_PRIMITIVE_END_CAPS_MODE_CHAINED_NV => {
+            "CHAINED"
+        }
+        _ => "UNKNOWN",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StructureKey {
     pub id: ObjectId,
@@ -120,6 +142,38 @@ pub struct AabbGeometryInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpheresGeometryInput {
+    pub flags: u32,
+    pub vertices: BufferStride,
+    pub vertex_format: PixelFormat,
+    pub radius: BufferStride,
+    pub radius_format: PixelFormat,
+    pub index: Option<IndexBuffer>,
+    pub index_stride: u64,
+    pub primitive_count: u32,
+    pub primitive_offset: u32,
+    pub first_vertex: u32,
+    pub indirect: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearSweptSpheresGeometryInput {
+    pub flags: u32,
+    pub vertices: BufferStride,
+    pub vertex_format: PixelFormat,
+    pub radius: BufferStride,
+    pub radius_format: PixelFormat,
+    pub index: Option<IndexBuffer>,
+    pub index_stride: u64,
+    pub indexing_mode: u32,
+    pub end_caps_mode: u32,
+    pub primitive_count: u32,
+    pub primitive_offset: u32,
+    pub first_vertex: u32,
+    pub indirect: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeometryInput {
     Triangles(TriangleGeometryInput),
     OmmTriangles {
@@ -127,6 +181,8 @@ pub enum GeometryInput {
         omm: OmmLinkage,
     },
     Aabbs(AabbGeometryInput),
+    Spheres(SpheresGeometryInput),
+    LinearSweptSpheres(LinearSweptSpheresGeometryInput),
     Unsupported {
         kind: &'static str,
         primitive_count: u64,
@@ -263,9 +319,57 @@ impl Aabbs {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Sphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spheres {
+    pub flags: u32,
+    pub vertices: BufferStride,
+    pub vertex_format: PixelFormat,
+    pub radius: BufferStride,
+    pub radius_format: PixelFormat,
+    pub index: Option<IndexBuffer>,
+    pub index_stride: u64,
+    pub primitive_count: u32,
+    pub primitive_offset: u32,
+    pub first_vertex: u32,
+    pub indirect: bool,
+    pub keyframes: Vec<Vec<Sphere>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearSweptSphere {
+    pub vertices: [[f32; 3]; 2],
+    pub radii: [f32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearSweptSpheres {
+    pub flags: u32,
+    pub vertices: BufferStride,
+    pub vertex_format: PixelFormat,
+    pub radius: BufferStride,
+    pub radius_format: PixelFormat,
+    pub index: Option<IndexBuffer>,
+    pub index_stride: u64,
+    pub indexing_mode: u32,
+    pub end_caps_mode: u32,
+    pub primitive_count: u32,
+    pub primitive_offset: u32,
+    pub first_vertex: u32,
+    pub indirect: bool,
+    pub keyframes: Vec<Vec<LinearSweptSphere>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Geometry {
     Triangles(Triangles),
     Aabbs(Aabbs),
+    Spheres(Spheres),
+    LinearSweptSpheres(LinearSweptSpheres),
     Unsupported {
         kind: &'static str,
         primitive_count: u64,
@@ -277,6 +381,8 @@ impl Geometry {
         match self {
             Self::Triangles(triangles) => triangles.primitive_count as u64,
             Self::Aabbs(aabbs) => aabbs.primitive_count,
+            Self::Spheres(spheres) => spheres.primitive_count as u64,
+            Self::LinearSweptSpheres(spheres) => spheres.primitive_count as u64,
             Self::Unsupported {
                 primitive_count, ..
             } => *primitive_count,
@@ -286,14 +392,20 @@ impl Geometry {
     pub fn triangles(&self) -> &[Triangle] {
         match self {
             Self::Triangles(triangles) => triangles.triangles(),
-            Self::Aabbs(_) | Self::Unsupported { .. } => &[],
+            Self::Aabbs(_)
+            | Self::Spheres(_)
+            | Self::LinearSweptSpheres(_)
+            | Self::Unsupported { .. } => &[],
         }
     }
 
     pub fn triangle_keyframes(&self) -> &[Vec<Triangle>] {
         match self {
             Self::Triangles(triangles) => &triangles.keyframes,
-            Self::Aabbs(_) | Self::Unsupported { .. } => &[],
+            Self::Aabbs(_)
+            | Self::Spheres(_)
+            | Self::LinearSweptSpheres(_)
+            | Self::Unsupported { .. } => &[],
         }
     }
 }
@@ -373,6 +485,18 @@ pub enum Error {
     UnsupportedVertexFormat { format: &'static str },
     #[error("triangle geometry vertex format code 0x{format:x} cannot decode triangle positions")]
     UnknownVertexFormat { format: u32 },
+    #[error("radius format {format} cannot decode primitive radii")]
+    UnsupportedRadiusFormat { format: &'static str },
+    #[error("radius format code 0x{format:x} cannot decode primitive radii")]
+    UnknownRadiusFormat { format: u32 },
+    #[error("linear swept sphere indexing mode {mode} is not supported")]
+    UnsupportedIndexingMode { mode: u32 },
+    #[error("acceleration structure {id}@{offset} geometry {geometry} has no radius buffer")]
+    MissingRadiusBuffer {
+        id: ObjectId,
+        offset: u64,
+        geometry: usize,
+    },
     #[error("triangle geometry index format code 0x{format:x} is not supported")]
     UnsupportedIndexFormat { format: u32 },
     #[error(
@@ -496,6 +620,37 @@ fn decode_position(format: &PositionFormat, bytes: &[u8]) -> [f32; 3] {
         }
     }
     position
+}
+
+struct RadiusFormat {
+    channel: Channel,
+    bytes: u32,
+}
+
+fn radius_format(format: PixelFormat) -> Result<RadiusFormat, Error> {
+    let channels =
+        format
+            .aspect_channels(ImageAspect::Color)
+            .ok_or(Error::UnsupportedRadiusFormat {
+                format: format.bare_name(),
+            })?;
+    let channel = channels
+        .iter()
+        .copied()
+        .find(|channel| channel.role == Role::Red)
+        .ok_or(Error::UnsupportedRadiusFormat {
+            format: format.bare_name(),
+        })?;
+    let bytes = channels
+        .iter()
+        .map(|channel| (u32::from(channel.offset) + u32::from(channel.bits)).div_ceil(8))
+        .max()
+        .unwrap_or(0);
+    Ok(RadiusFormat { channel, bytes })
+}
+
+fn decode_radius(format: &RadiusFormat, bytes: &[u8]) -> f32 {
+    format.channel.value(bytes) as f32
 }
 
 fn float(data: &[u8], offset: usize) -> f32 {
@@ -639,6 +794,12 @@ impl<C: Contents> Decoder<'_, C> {
                 self.triangles(key, index, triangles, Some(omm.clone()))?,
             )),
             GeometryInput::Aabbs(input) => Ok(Geometry::Aabbs(self.aabbs(key, index, input)?)),
+            GeometryInput::Spheres(input) => {
+                Ok(Geometry::Spheres(self.spheres(key, index, input)?))
+            }
+            GeometryInput::LinearSweptSpheres(input) => Ok(Geometry::LinearSweptSpheres(
+                self.linear_swept_spheres(key, index, input)?,
+            )),
             GeometryInput::Unsupported {
                 kind,
                 primitive_count,
@@ -850,6 +1011,367 @@ impl<C: Contents> Decoder<'_, C> {
             aabbs: input.aabbs.clone(),
             primitive_count: input.primitive_count,
             primitive_offset: input.primitive_offset,
+            indirect: input.indirect,
+            keyframes,
+        })
+    }
+
+    fn index_values(
+        &self,
+        index: &IndexBuffer,
+        index_stride: u64,
+        count: u64,
+        primitive_offset: u32,
+    ) -> Result<Vec<u32>, Error> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let width = u64::from(index.format.bytes());
+        let stride = if index_stride == 0 {
+            width
+        } else {
+            index_stride
+        };
+        if stride < width {
+            return Err(Error::ShortStride {
+                stride,
+                size: width,
+            });
+        }
+        let base = index
+            .slice
+            .offset
+            .checked_add(u64::from(primitive_offset))
+            .ok_or(Error::OffsetOverflow)?;
+        let size = stride
+            .checked_mul(count - 1)
+            .and_then(|value| value.checked_add(width))
+            .ok_or(Error::OffsetOverflow)?;
+        let bytes = self.region(index.slice.buffer, base, size)?;
+        let width = width as usize;
+        let stride = stride as usize;
+        let mut values = Vec::with_capacity(count as usize);
+        for position in 0..count as usize {
+            let start = position * stride;
+            values.push(index.format.value(&bytes[start..start + width]));
+        }
+        Ok(values)
+    }
+
+    fn radius(&self, buffer: ObjectId, offset: u64, format: &RadiusFormat) -> Result<f32, Error> {
+        let bytes = self.region(buffer, offset, u64::from(format.bytes))?;
+        Ok(decode_radius(format, bytes))
+    }
+
+    fn spheres(
+        &self,
+        key: StructureKey,
+        index: usize,
+        input: &SpheresGeometryInput,
+    ) -> Result<Spheres, Error> {
+        let format = position_format(input.vertex_format)?;
+        let radius_format = radius_format(input.radius_format)?;
+        let mut keyframes = Vec::new();
+        if input.primitive_count > 0 {
+            if input.vertices.buffer.is_none() {
+                return Err(Error::MissingVertexBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
+                });
+            }
+            if input.radius.buffer.is_none() {
+                return Err(Error::MissingRadiusBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
+                });
+            }
+            if input.vertices.stride < u64::from(format.bytes) {
+                return Err(Error::ShortStride {
+                    stride: input.vertices.stride,
+                    size: u64::from(format.bytes),
+                });
+            }
+            if input.radius.stride < u64::from(radius_format.bytes) {
+                return Err(Error::ShortStride {
+                    stride: input.radius.stride,
+                    size: u64::from(radius_format.bytes),
+                });
+            }
+            let indices = match &input.index {
+                Some(index_buffer) => {
+                    if index_buffer.slice.buffer.is_none() {
+                        return Err(Error::MissingIndexBuffer {
+                            id: key.id,
+                            offset: key.offset,
+                            geometry: index,
+                        });
+                    }
+                    let values = self.index_values(
+                        index_buffer,
+                        input.index_stride,
+                        u64::from(input.primitive_count),
+                        input.primitive_offset,
+                    )?;
+                    Some(
+                        values
+                            .into_iter()
+                            .map(|value| {
+                                u64::from(value).checked_add(u64::from(input.first_vertex))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(Error::OffsetOverflow)?,
+                    )
+                }
+                None => None,
+            };
+            let mut frame = Vec::with_capacity(input.primitive_count as usize);
+            for primitive in 0..input.primitive_count {
+                let (vertex_element, radius_element) = match &indices {
+                    Some(values) => {
+                        let element = values[primitive as usize];
+                        (element, element)
+                    }
+                    None => {
+                        let element = u64::from(input.first_vertex)
+                            .checked_add(u64::from(primitive))
+                            .ok_or(Error::OffsetOverflow)?;
+                        (element, element)
+                    }
+                };
+                let vertex_offset = match &indices {
+                    Some(_) => input
+                        .vertices
+                        .offset
+                        .checked_add(
+                            vertex_element
+                                .checked_mul(input.vertices.stride)
+                                .ok_or(Error::OffsetOverflow)?,
+                        )
+                        .ok_or(Error::OffsetOverflow)?,
+                    None => input
+                        .vertices
+                        .offset
+                        .checked_add(u64::from(input.primitive_offset))
+                        .and_then(|offset| {
+                            vertex_element
+                                .checked_mul(input.vertices.stride)
+                                .and_then(|delta| offset.checked_add(delta))
+                        })
+                        .ok_or(Error::OffsetOverflow)?,
+                };
+                let radius_offset = match &indices {
+                    Some(_) => input
+                        .radius
+                        .offset
+                        .checked_add(
+                            radius_element
+                                .checked_mul(input.radius.stride)
+                                .ok_or(Error::OffsetOverflow)?,
+                        )
+                        .ok_or(Error::OffsetOverflow)?,
+                    None => input
+                        .radius
+                        .offset
+                        .checked_add(u64::from(input.primitive_offset))
+                        .and_then(|offset| {
+                            radius_element
+                                .checked_mul(input.radius.stride)
+                                .and_then(|delta| offset.checked_add(delta))
+                        })
+                        .ok_or(Error::OffsetOverflow)?,
+                };
+                let center = self.position(input.vertices.buffer, vertex_offset, &format)?;
+                let radius = self.radius(input.radius.buffer, radius_offset, &radius_format)?;
+                frame.push(Sphere { center, radius });
+            }
+            keyframes.push(frame);
+        }
+        Ok(Spheres {
+            flags: input.flags,
+            vertices: input.vertices,
+            vertex_format: input.vertex_format,
+            radius: input.radius,
+            radius_format: input.radius_format,
+            index: input.index,
+            index_stride: input.index_stride,
+            primitive_count: input.primitive_count,
+            primitive_offset: input.primitive_offset,
+            first_vertex: input.first_vertex,
+            indirect: input.indirect,
+            keyframes,
+        })
+    }
+
+    fn linear_swept_spheres(
+        &self,
+        key: StructureKey,
+        index: usize,
+        input: &LinearSweptSpheresGeometryInput,
+    ) -> Result<LinearSweptSpheres, Error> {
+        let format = position_format(input.vertex_format)?;
+        let radius_format = radius_format(input.radius_format)?;
+        let mut keyframes = Vec::new();
+        if input.primitive_count > 0 {
+            if input.vertices.buffer.is_none() {
+                return Err(Error::MissingVertexBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
+                });
+            }
+            if input.radius.buffer.is_none() {
+                return Err(Error::MissingRadiusBuffer {
+                    id: key.id,
+                    offset: key.offset,
+                    geometry: index,
+                });
+            }
+            if input.vertices.stride < u64::from(format.bytes) {
+                return Err(Error::ShortStride {
+                    stride: input.vertices.stride,
+                    size: u64::from(format.bytes),
+                });
+            }
+            if input.radius.stride < u64::from(radius_format.bytes) {
+                return Err(Error::ShortStride {
+                    stride: input.radius.stride,
+                    size: u64::from(radius_format.bytes),
+                });
+            }
+            let indexed = input.index.is_some();
+            let pairs = match &input.index {
+                Some(index_buffer) => {
+                    if index_buffer.slice.buffer.is_none() {
+                        return Err(Error::MissingIndexBuffer {
+                            id: key.id,
+                            offset: key.offset,
+                            geometry: index,
+                        });
+                    }
+                    match input.indexing_mode {
+                        lampas_model::vulkan::acceleration::RAY_TRACING_LSS_INDEXING_MODE_LIST_NV => {
+                            let count = u64::from(input.primitive_count)
+                                .checked_mul(2)
+                                .ok_or(Error::OffsetOverflow)?;
+                            let values = self.index_values(
+                                index_buffer,
+                                input.index_stride,
+                                count,
+                                input.primitive_offset,
+                            )?;
+                            let mut pairs = Vec::with_capacity(input.primitive_count as usize);
+                            for pair in values.as_chunks::<2>().0 {
+                                let start = u64::from(pair[0])
+                                    .checked_add(u64::from(input.first_vertex))
+                                    .ok_or(Error::OffsetOverflow)?;
+                                let end = u64::from(pair[1])
+                                    .checked_add(u64::from(input.first_vertex))
+                                    .ok_or(Error::OffsetOverflow)?;
+                                pairs.push((start, end));
+                            }
+                            pairs
+                        }
+                        lampas_model::vulkan::acceleration::RAY_TRACING_LSS_INDEXING_MODE_SUCCESSIVE_NV => {
+                            let values = self.index_values(
+                                index_buffer,
+                                input.index_stride,
+                                u64::from(input.primitive_count),
+                                input.primitive_offset,
+                            )?;
+                            let mut pairs = Vec::with_capacity(values.len());
+                            for value in values {
+                                let start = u64::from(value)
+                                    .checked_add(u64::from(input.first_vertex))
+                                    .ok_or(Error::OffsetOverflow)?;
+                                let end = start.checked_add(1).ok_or(Error::OffsetOverflow)?;
+                                pairs.push((start, end));
+                            }
+                            pairs
+                        }
+                        mode => return Err(Error::UnsupportedIndexingMode { mode }),
+                    }
+                }
+                None => {
+                    if input.indexing_mode
+                        == lampas_model::vulkan::acceleration::RAY_TRACING_LSS_INDEXING_MODE_SUCCESSIVE_NV
+                    {
+                        return Err(Error::MissingIndexBuffer {
+                            id: key.id,
+                            offset: key.offset,
+                            geometry: index,
+                        });
+                    }
+                    let mut pairs = Vec::with_capacity(input.primitive_count as usize);
+                    for primitive in 0..u64::from(input.primitive_count) {
+                        let start = u64::from(input.first_vertex)
+                            .checked_add(primitive.checked_mul(2).ok_or(Error::OffsetOverflow)?)
+                            .ok_or(Error::OffsetOverflow)?;
+                        let end = start.checked_add(1).ok_or(Error::OffsetOverflow)?;
+                        pairs.push((start, end));
+                    }
+                    pairs
+                }
+            };
+            let offset_for = |base: BufferStride, element: u64| -> Result<u64, Error> {
+                let base_offset = if indexed {
+                    base.offset
+                } else {
+                    base.offset
+                        .checked_add(u64::from(input.primitive_offset))
+                        .ok_or(Error::OffsetOverflow)?
+                };
+                base_offset
+                    .checked_add(
+                        element
+                            .checked_mul(base.stride)
+                            .ok_or(Error::OffsetOverflow)?,
+                    )
+                    .ok_or(Error::OffsetOverflow)
+            };
+            let mut frame = Vec::with_capacity(input.primitive_count as usize);
+            for (start, end) in pairs {
+                let start_vertex = self.position(
+                    input.vertices.buffer,
+                    offset_for(input.vertices, start)?,
+                    &format,
+                )?;
+                let end_vertex = self.position(
+                    input.vertices.buffer,
+                    offset_for(input.vertices, end)?,
+                    &format,
+                )?;
+                let start_radius = self.radius(
+                    input.radius.buffer,
+                    offset_for(input.radius, start)?,
+                    &radius_format,
+                )?;
+                let end_radius = self.radius(
+                    input.radius.buffer,
+                    offset_for(input.radius, end)?,
+                    &radius_format,
+                )?;
+                frame.push(LinearSweptSphere {
+                    vertices: [start_vertex, end_vertex],
+                    radii: [start_radius, end_radius],
+                });
+            }
+            keyframes.push(frame);
+        }
+        Ok(LinearSweptSpheres {
+            flags: input.flags,
+            vertices: input.vertices,
+            vertex_format: input.vertex_format,
+            radius: input.radius,
+            radius_format: input.radius_format,
+            index: input.index,
+            index_stride: input.index_stride,
+            indexing_mode: input.indexing_mode,
+            end_caps_mode: input.end_caps_mode,
+            primitive_count: input.primitive_count,
+            primitive_offset: input.primitive_offset,
+            first_vertex: input.first_vertex,
             indirect: input.indirect,
             keyframes,
         })
@@ -1268,4 +1790,167 @@ fn component_transform(data: &[u8]) -> [[f32; 4]; 3] {
             origin[2],
         ],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn u16s(values: &[u16]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn slice(raw: u32) -> BufferSlice {
+        BufferSlice {
+            buffer: ObjectId::from_raw(raw),
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn decodes_spheres_and_linear_swept_spheres_indexing_modes() {
+        let vector_format = PixelFormat::from_vulkan_code(106).unwrap();
+        let radius_format = PixelFormat::from_vulkan_code(100).unwrap();
+        let mut contents = BTreeMap::new();
+        contents.insert(
+            ObjectId::from_raw(1),
+            floats(&[0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        );
+        contents.insert(ObjectId::from_raw(2), floats(&[0.1, 0.2, 0.3]));
+        contents.insert(ObjectId::from_raw(3), u16s(&[1, 0]));
+        contents.insert(
+            ObjectId::from_raw(4),
+            floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]),
+        );
+        contents.insert(ObjectId::from_raw(5), floats(&[0.1, 0.2, 0.15, 0.25]));
+        contents.insert(ObjectId::from_raw(6), u16s(&[1, 0, 3, 2]));
+        contents.insert(ObjectId::from_raw(7), u16s(&[0, 2]));
+        let spheres = |index: Option<BufferSlice>, first_vertex: u32| {
+            GeometryInput::Spheres(SpheresGeometryInput {
+                flags: 0,
+                vertices: BufferStride {
+                    buffer: ObjectId::from_raw(1),
+                    offset: 0,
+                    stride: 12,
+                },
+                vertex_format: vector_format,
+                radius: BufferStride {
+                    buffer: ObjectId::from_raw(2),
+                    offset: 0,
+                    stride: 4,
+                },
+                radius_format,
+                index: index.map(|slice| IndexBuffer {
+                    slice,
+                    format: IndexFormat::U16,
+                }),
+                index_stride: 2,
+                primitive_count: 2,
+                primitive_offset: 0,
+                first_vertex,
+                indirect: false,
+            })
+        };
+        let lss = |index: BufferSlice, indexing_mode: u32| {
+            GeometryInput::LinearSweptSpheres(LinearSweptSpheresGeometryInput {
+                flags: 0,
+                vertices: BufferStride {
+                    buffer: ObjectId::from_raw(4),
+                    offset: 0,
+                    stride: 12,
+                },
+                vertex_format: vector_format,
+                radius: BufferStride {
+                    buffer: ObjectId::from_raw(5),
+                    offset: 0,
+                    stride: 4,
+                },
+                radius_format,
+                index: Some(IndexBuffer {
+                    slice: index,
+                    format: IndexFormat::U16,
+                }),
+                index_stride: 2,
+                indexing_mode,
+                end_caps_mode: 1,
+                primitive_count: 2,
+                primitive_offset: 0,
+                first_vertex: 0,
+                indirect: false,
+            })
+        };
+        let input = Input {
+            frame: 1,
+            structures: vec![StructureInput {
+                event: 1,
+                key: StructureKey {
+                    id: ObjectId::from_raw(20),
+                    offset: 0,
+                },
+                kind: StructureKind::BottomLevel,
+                flags: 0,
+                geometries: vec![
+                    spheres(Some(slice(3)), 1),
+                    spheres(None, 1),
+                    lss(slice(6), 0),
+                    lss(slice(7), 1),
+                ],
+                instances: None,
+                source: None,
+            }],
+            ..Input::default()
+        };
+        let scene = input.decode(&contents).unwrap();
+        let structure = &scene.structures[0];
+        let Geometry::Spheres(indexed) = &structure.geometries[0] else {
+            panic!("expected indexed spheres");
+        };
+        let Geometry::Spheres(unindexed) = &structure.geometries[1] else {
+            panic!("expected unindexed spheres");
+        };
+        let indexed_frame = &indexed.keyframes[0];
+        assert_eq!(indexed_frame.len(), 2);
+        assert_eq!(indexed_frame[0].center, [4.0, 5.0, 6.0]);
+        assert!((indexed_frame[0].radius - 0.3).abs() < 1e-6);
+        assert_eq!(indexed_frame[1].center, [1.0, 2.0, 3.0]);
+        assert!((indexed_frame[1].radius - 0.2).abs() < 1e-6);
+        let unindexed_frame = &unindexed.keyframes[0];
+        assert_eq!(unindexed_frame.len(), 2);
+        assert_eq!(unindexed_frame[0].center, [1.0, 2.0, 3.0]);
+        assert!((unindexed_frame[0].radius - 0.2).abs() < 1e-6);
+        assert_eq!(unindexed_frame[1].center, [4.0, 5.0, 6.0]);
+        assert!((unindexed_frame[1].radius - 0.3).abs() < 1e-6);
+        let Geometry::LinearSweptSpheres(list) = &structure.geometries[2] else {
+            panic!("expected list linear swept spheres");
+        };
+        let Geometry::LinearSweptSpheres(successive) = &structure.geometries[3] else {
+            panic!("expected successive linear swept spheres");
+        };
+        assert_eq!(list.indexing_mode, 0);
+        assert_eq!(successive.indexing_mode, 1);
+        let list_frame = &list.keyframes[0];
+        assert_eq!(list_frame[0].vertices, [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]);
+        assert!((list_frame[0].radii[0] - 0.2).abs() < 1e-6);
+        assert_eq!(list_frame[1].vertices, [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        let successive_frame = &successive.keyframes[0];
+        assert_eq!(
+            successive_frame[0].vertices,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+        );
+        assert_eq!(
+            successive_frame[1].vertices,
+            [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]
+        );
+        assert!((successive_frame[1].radii[1] - 0.25).abs() < 1e-6);
+    }
 }

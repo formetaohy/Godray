@@ -99,6 +99,38 @@ pub struct AccelerationStructureTrianglesOpacityMicromapKhr {
 }
 
 #[repr(C)]
+pub struct AccelerationStructureGeometrySpheresDataNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub vertex_format: i32,
+    pub vertex_data: vk::DeviceAddress,
+    pub vertex_stride: vk::DeviceSize,
+    pub radius_format: i32,
+    pub radius_data: vk::DeviceAddress,
+    pub radius_stride: vk::DeviceSize,
+    pub index_type: i32,
+    pub index_data: vk::DeviceAddress,
+    pub index_stride: vk::DeviceSize,
+}
+
+#[repr(C)]
+pub struct AccelerationStructureGeometryLinearSweptSpheresDataNv {
+    pub s_type: i32,
+    pub p_next: *const c_void,
+    pub vertex_format: i32,
+    pub vertex_data: vk::DeviceAddress,
+    pub vertex_stride: vk::DeviceSize,
+    pub radius_format: i32,
+    pub radius_data: vk::DeviceAddress,
+    pub radius_stride: vk::DeviceSize,
+    pub index_type: i32,
+    pub index_data: vk::DeviceAddress,
+    pub index_stride: vk::DeviceSize,
+    pub indexing_mode: i32,
+    pub end_caps_mode: i32,
+}
+
+#[repr(C)]
 pub struct DeviceMemoryCopy {
     pub s_type: i32,
     pub p_next: *const c_void,
