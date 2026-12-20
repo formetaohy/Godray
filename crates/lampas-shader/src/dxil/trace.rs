@@ -7,8 +7,8 @@ use crate::dxil::text::{
 };
 use crate::error::{Error, Result};
 use crate::trace::{
-    BARRIER_TAG, BarrierKind, Invocation, MAX_CAPACITY, ScalarKind, TraceMemory, TracePoint,
-    TraceScope, TraceStage,
+    BARRIER_TAG, BarrierKind, BarrierSignature, Invocation, MAX_CAPACITY, ScalarKind, SubgroupOp,
+    SubgroupOperation, TraceAccess, TraceMemory, TracePoint, TraceRole, TraceScope, TraceStage,
 };
 
 pub const RECORD_BYTES: u32 = 64;
@@ -174,6 +174,7 @@ fn instrument_module(
     let type_defs = parse_type_defs(&module.body);
     let mut emitter = Emitter {
         points: Vec::new(),
+        ssa: BTreeMap::new(),
         capacity,
         counter_address: (capacity + 1) * RECORD_BYTES,
         type_defs: &type_defs,
@@ -218,25 +219,119 @@ enum TypeDef {
     Unknown,
 }
 
-fn barrier_kind(code: &str) -> BarrierKind {
-    let Some(open) = code.find("@dx.op.barrier(") else {
-        return BarrierKind::Control;
-    };
-    let rest = &code[open + "@dx.op.barrier(".len()..];
-    let Some(close) = rest.find(')') else {
-        return BarrierKind::Control;
-    };
-    let mode = rest[..close]
-        .split(',')
-        .nth(1)
-        .and_then(|argument| argument.split_whitespace().last())
-        .and_then(|value| value.parse::<u32>().ok())
+fn dx_call_arguments(code: &str, callee: &str) -> Option<Vec<String>> {
+    let open = code.find(callee)?;
+    let rest = &code[open + callee.len()..];
+    let paren = rest.find('(')?;
+    let body = &rest[paren + 1..];
+    let close = body.find(')')?;
+    Some(split_top_level(&body[..close]))
+}
+
+fn dx_int_argument(arguments: &[String], index: usize) -> Option<u32> {
+    let (_, value) = parse_type(arguments.get(index)?.trim())?;
+    value.trim().parse::<u32>().ok()
+}
+
+fn dx_ssa_argument(arguments: &[String], index: usize, ssa: &BTreeMap<String, u32>) -> Option<u32> {
+    let (_, value) = parse_type(arguments.get(index)?.trim())?;
+    ssa.get(value.trim()).copied()
+}
+
+fn wave_operation(code: &str, ssa: &BTreeMap<String, u32>) -> Option<SubgroupOperation> {
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveActiveOp.") {
+        let source = dx_ssa_argument(&arguments, 1, ssa);
+        let op = match dx_int_argument(&arguments, 2)? {
+            0 => SubgroupOp::Add,
+            1 => SubgroupOp::Mul,
+            2 => SubgroupOp::Min,
+            3 => SubgroupOp::Max,
+            _ => SubgroupOp::Other,
+        };
+        return Some(SubgroupOperation {
+            op,
+            source,
+            lane: None,
+        });
+    }
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveActiveBit.") {
+        let source = dx_ssa_argument(&arguments, 1, ssa);
+        let op = match dx_int_argument(&arguments, 2)? {
+            0 => SubgroupOp::BitAnd,
+            1 => SubgroupOp::BitOr,
+            2 => SubgroupOp::BitXor,
+            _ => SubgroupOp::Other,
+        };
+        return Some(SubgroupOperation {
+            op,
+            source,
+            lane: None,
+        });
+    }
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveReadLaneAt.") {
+        return Some(SubgroupOperation {
+            op: SubgroupOp::Shuffle,
+            source: dx_ssa_argument(&arguments, 1, ssa),
+            lane: dx_int_argument(&arguments, 2),
+        });
+    }
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveReadLaneFirst.") {
+        return Some(SubgroupOperation {
+            op: SubgroupOp::Broadcast,
+            source: dx_ssa_argument(&arguments, 1, ssa),
+            lane: Some(0),
+        });
+    }
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveAllTrue") {
+        return Some(SubgroupOperation {
+            op: SubgroupOp::All,
+            source: dx_ssa_argument(&arguments, 1, ssa),
+            lane: None,
+        });
+    }
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveAnyTrue") {
+        return Some(SubgroupOperation {
+            op: SubgroupOp::Any,
+            source: dx_ssa_argument(&arguments, 1, ssa),
+            lane: None,
+        });
+    }
+    if let Some(arguments) = dx_call_arguments(code, "@dx.op.waveActiveBallot") {
+        return Some(SubgroupOperation {
+            op: SubgroupOp::Ballot,
+            source: dx_ssa_argument(&arguments, 1, ssa),
+            lane: None,
+        });
+    }
+    None
+}
+
+fn barrier_kind(code: &str) -> (BarrierKind, BarrierSignature) {
+    let mode = code
+        .find("@dx.op.barrier(")
+        .and_then(|open| {
+            let rest = &code[open + "@dx.op.barrier(".len()..];
+            let close = rest.find(')')?;
+            rest[..close]
+                .split(',')
+                .nth(1)
+                .and_then(|argument| argument.split_whitespace().last())
+                .and_then(|value| value.parse::<u32>().ok())
+        })
         .unwrap_or(1);
-    if mode & 1 != 0 {
+    let kind = if mode & 1 != 0 {
         BarrierKind::Control
     } else {
         BarrierKind::Memory
-    }
+    };
+    (
+        kind,
+        BarrierSignature {
+            execution_scope: None,
+            memory_scope: None,
+            semantics: mode,
+        },
+    )
 }
 
 fn append_trace_block(body: &mut Vec<String>, code: Vec<String>, index: &mut u32) -> String {
@@ -450,6 +545,18 @@ fn classify_instruction(
             let (vector, _) = parse_type(rest)?;
             Some((vector, Signedness::Default))
         }
+        "atomicrmw" => {
+            let (_, after) = skip_flags(rest).split_once(' ')?;
+            let after = after.trim_start();
+            let (ty, _) = parse_type(after)?;
+            let ty = if matches!(ty, IrType::Pointer) {
+                let (_, value) = after.split_once(',')?;
+                parse_type(value.trim_start())?.0
+            } else {
+                ty
+            };
+            Some((ty, Signedness::Default))
+        }
         _ => None,
     }
 }
@@ -498,6 +605,7 @@ fn value_shape(ty: &IrType, signedness: Signedness) -> Option<(ScalarKind, u32)>
 
 pub(crate) struct Emitter<'a> {
     points: Vec<TracePoint>,
+    ssa: BTreeMap<String, u32>,
     capacity: u32,
     counter_address: u32,
     type_defs: &'a BTreeMap<String, TypeDef>,
@@ -533,6 +641,26 @@ impl Emitter<'_> {
         let (ty, signedness) = classify_instruction(opcode, rest, self.type_defs)?;
         let (kind, components) = value_shape(&ty, signedness)?;
         let point = u32::try_from(self.points.len()).ok()?;
+        let shared = code.contains("addrspace(3)");
+        let (memory, access) = if opcode == "atomicrmw" && shared && self.workgroup {
+            (TraceMemory::Workgroup, TraceAccess::Atomic)
+        } else if opcode == "load" && shared && self.workgroup {
+            (TraceMemory::Workgroup, TraceAccess::Read)
+        } else if opcode == "atomicrmw" {
+            (TraceMemory::Register, TraceAccess::Atomic)
+        } else {
+            (TraceMemory::Register, TraceAccess::Value)
+        };
+        let role = if code.contains("@dx.op.waveGetLaneIndex") {
+            TraceRole::SubgroupLane
+        } else {
+            TraceRole::Value
+        };
+        let subgroup = if code.contains("@dx.op.wave") {
+            wave_operation(code, &self.ssa)
+        } else {
+            None
+        };
         let mut lines = Vec::new();
         let mut words = Vec::new();
         self.convert_value(&mut lines, &mut words, point, result, &ty, kind, components)?;
@@ -542,9 +670,13 @@ impl Emitter<'_> {
             instruction: code.to_owned(),
             kind,
             components,
-            memory: TraceMemory::Register,
+            memory,
+            access,
+            role,
+            subgroup,
             source: self.debug.location(line),
         });
+        self.ssa.insert(result.to_owned(), point);
         Some(lines)
     }
 
@@ -575,6 +707,9 @@ impl Emitter<'_> {
             kind,
             components,
             memory: TraceMemory::Output,
+            access: TraceAccess::Write,
+            role: TraceRole::Value,
+            subgroup: None,
             source: self.debug.location(line),
         });
         Some(lines)
@@ -614,6 +749,9 @@ impl Emitter<'_> {
             kind,
             components,
             memory: TraceMemory::Workgroup,
+            access: TraceAccess::Write,
+            role: TraceRole::Value,
+            subgroup: None,
             source: self.debug.location(line),
         });
         Some(lines)
@@ -632,7 +770,7 @@ impl Emitter<'_> {
         if !code.contains("@dx.op.barrier(") {
             return None;
         }
-        let kind = barrier_kind(&code);
+        let (kind, signature) = barrier_kind(&code);
         let site = self.barrier_sites;
         self.barrier_sites += 1;
         let mut lines = vec![
@@ -665,6 +803,23 @@ impl Emitter<'_> {
                 "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 %tr.bkw{site}, i32 undef, i32 {}, i32 undef, i32 undef, i32 undef, i8 1)",
                 kind.wire() as i32
             ));
+            let execution = signature
+                .execution_scope
+                .map_or(0, |scope| scope.wrapping_add(1));
+            let memory = signature
+                .memory_scope
+                .map_or(0, |scope| scope.wrapping_add(1));
+            for (index, value) in [execution, memory, signature.semantics]
+                .into_iter()
+                .enumerate()
+            {
+                let name = format!("%tr.bs{site}_{index}");
+                let offset = 12 + index * 4;
+                lines.push(format!("  {name} = add i32 %tr.bbase{site}, {offset}"));
+                lines.push(format!(
+                    "  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %tr.h, i32 {name}, i32 undef, i32 {value}, i32 undef, i32 undef, i32 undef, i8 1)"
+                ));
+            }
         }
         Some(lines)
     }
@@ -1889,11 +2044,17 @@ attributes #3 = { noduplicate nounwind }
                 TraceMemory::Register,
                 TraceMemory::Register,
                 TraceMemory::Workgroup,
-                TraceMemory::Register,
+                TraceMemory::Workgroup,
                 TraceMemory::Register,
             ]
         );
+        assert_eq!(result.points[2].access, TraceAccess::Write);
+        assert_eq!(result.points[3].access, TraceAccess::Read);
         assert!(result.points[2].instruction.starts_with("store i32"));
+        assert!(result.points[3].instruction.contains("= load i32"));
+        let subgroup = result.points[4].subgroup.expect("subgroup operation");
+        assert_eq!(subgroup.op, SubgroupOp::Add);
+        assert_eq!(subgroup.source, Some(3));
         assert!(
             result
                 .ir

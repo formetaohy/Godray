@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::direct3d;
 use crate::direct3d11;
 use crate::metal;
@@ -152,7 +154,7 @@ pub struct ProfileSample {
     pub counters: Vec<CounterValue>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PipelineCounter {
     InputAssemblyVertices,
     InputAssemblyPrimitives,
@@ -203,15 +205,44 @@ pub const PIPELINE_STATISTICS: [PipelineCounter; 11] = [
     PipelineCounter::ComputeShaderInvocations,
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CounterId {
+    Pipeline(PipelineCounter),
+    Named(String),
+}
+
+impl CounterId {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Pipeline(counter) => counter.name(),
+            Self::Named(name) => name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CounterValue {
-    pub counter: PipelineCounter,
+    pub counter: CounterId,
     pub value: u64,
 }
 
 impl CounterValue {
     pub const fn new(counter: PipelineCounter, value: u64) -> Self {
-        Self { counter, value }
+        Self {
+            counter: CounterId::Pipeline(counter),
+            value,
+        }
+    }
+
+    pub fn named(name: impl Into<String>, value: u64) -> Self {
+        Self {
+            counter: CounterId::Named(name.into()),
+            value,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.counter.name()
     }
 }
 
@@ -241,6 +272,22 @@ pub fn metal_statistics(values: &[u64; 8], kind: ProfileKind) -> Vec<CounterValu
     }
 }
 
+pub fn metal_stage_utilization(values: &[u64; 6]) -> Vec<CounterValue> {
+    const NAMES: [&str; 6] = [
+        "stage total cycles",
+        "stage vertex cycles",
+        "stage tessellation cycles",
+        "stage post-tessellation vertex cycles",
+        "stage fragment cycles",
+        "stage render target cycles",
+    ];
+    NAMES
+        .iter()
+        .zip(values.iter())
+        .map(|(name, value)| CounterValue::named(*name, *value))
+        .collect()
+}
+
 pub fn pipeline_statistics(values: &[u64; 11], kind: ProfileKind) -> Vec<CounterValue> {
     match kind {
         ProfileKind::Draw => PIPELINE_STATISTICS[..10]
@@ -261,10 +308,12 @@ pub struct GpuProfile {
     pub spans: Vec<ProfileSpan>,
     pub total_nanos: f64,
     pub measured: usize,
+    pub diagnostics: Vec<String>,
 }
 
 impl GpuProfile {
-    pub fn new(spans: Vec<ProfileSpan>) -> Self {
+    pub fn new(mut spans: Vec<ProfileSpan>) -> Self {
+        aggregate_pass_counters(&mut spans);
         let mut total_nanos = 0.0;
         let mut measured = 0usize;
         for span in &spans {
@@ -279,7 +328,53 @@ impl GpuProfile {
             spans,
             total_nanos,
             measured,
+            diagnostics: Vec::new(),
         }
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: impl IntoIterator<Item = String>) -> Self {
+        self.diagnostics.extend(diagnostics);
+        self
+    }
+}
+
+fn aggregate_pass_counters(spans: &mut [ProfileSpan]) {
+    let pass_events: BTreeMap<u32, usize> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| span.kind == ProfileKind::Pass)
+        .map(|(index, span)| (span.event, index))
+        .collect();
+    if pass_events.is_empty() {
+        return;
+    }
+    let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, span) in spans.iter().enumerate() {
+        if let Some(pass) = span.pass
+            && let Some(&parent) = pass_events.get(&pass)
+        {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    let mut passes: Vec<usize> = pass_events.values().copied().collect();
+    passes.sort_by_key(|&index| std::cmp::Reverse(spans[index].depth));
+    for index in passes {
+        let mut merged = spans[index].counters.clone();
+        if let Some(entries) = children.get(&index) {
+            for &child in entries {
+                for counter in &spans[child].counters {
+                    if let Some(existing) = merged
+                        .iter_mut()
+                        .find(|candidate| candidate.counter == counter.counter)
+                    {
+                        existing.value = existing.value.saturating_add(counter.value);
+                    } else {
+                        merged.push(counter.clone());
+                    }
+                }
+            }
+        }
+        spans[index].counters = merged;
     }
 }
 
@@ -451,7 +546,10 @@ mod tests {
         let draw = pipeline_statistics(&values, ProfileKind::Draw);
         assert_eq!(draw.len(), 10);
         for (index, counter) in draw.iter().enumerate() {
-            assert_eq!(counter.counter, PIPELINE_STATISTICS[index]);
+            assert_eq!(
+                counter.counter,
+                CounterId::Pipeline(PIPELINE_STATISTICS[index])
+            );
             assert_eq!(counter.value, values[index]);
         }
         assert_eq!(
@@ -471,5 +569,59 @@ mod tests {
                 8
             )]
         );
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn pass_spans_aggregate_pipeline_and_named_child_counters() {
+        let profile = GpuProfile::new(vec![
+            ProfileSpan {
+                event: 1,
+                kind: ProfileKind::Pass,
+                depth: 0,
+                pass: None,
+                label: "pass".to_owned(),
+                nanos: Some(100.0),
+                counters: Vec::new(),
+            },
+            ProfileSpan {
+                event: 2,
+                kind: ProfileKind::Draw,
+                depth: 1,
+                pass: Some(1),
+                label: "draw".to_owned(),
+                nanos: Some(60.0),
+                counters: vec![
+                    CounterValue::new(PipelineCounter::FragmentShaderInvocations, 128),
+                    CounterValue::named("stage fragment cycles", 40),
+                ],
+            },
+            ProfileSpan {
+                event: 3,
+                kind: ProfileKind::Dispatch,
+                depth: 1,
+                pass: Some(1),
+                label: "dispatch".to_owned(),
+                nanos: Some(20.0),
+                counters: vec![
+                    CounterValue::new(PipelineCounter::ComputeShaderInvocations, 4),
+                    CounterValue::named("stage fragment cycles", 2),
+                ],
+            },
+        ]);
+        assert_eq!(
+            profile.spans[0].counters,
+            vec![
+                CounterValue::new(PipelineCounter::FragmentShaderInvocations, 128),
+                CounterValue::named("stage fragment cycles", 42),
+                CounterValue::new(PipelineCounter::ComputeShaderInvocations, 4),
+            ]
+        );
+        assert_eq!(profile.spans[1].counters.len(), 2);
+        assert_eq!(metal_stage_utilization(&[1, 2, 3, 4, 5, 6]).len(), 6);
     }
 }

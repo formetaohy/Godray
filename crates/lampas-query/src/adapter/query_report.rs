@@ -41,12 +41,17 @@ pub(crate) fn replay_profile_text(
 }
 
 pub fn gpu_profile_text(profile: &GpuProfile) -> String {
-    let mut out = format!(
-        "gpu total={} measured={} spans={}\n",
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "gpu total={} measured={} spans={}",
         duration(profile.total_nanos as u64),
         profile.measured,
         profile.spans.len()
     );
+    for diagnostic in &profile.diagnostics {
+        let _ = writeln!(out, "diagnostic {diagnostic}");
+    }
     if profile.spans.is_empty() {
         return out;
     }
@@ -84,7 +89,7 @@ pub fn gpu_profile_text(profile: &GpuProfile) -> String {
                     &span
                         .counters
                         .iter()
-                        .map(|counter| format!("{}={}", counter.counter.name(), counter.value))
+                        .map(|counter| format!("{}={}", counter.name(), counter.value))
                         .collect::<Vec<_>>()
                         .join(","),
                 )

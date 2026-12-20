@@ -34,6 +34,7 @@ pub struct HeapBindingReflection {
     pub size: Option<u32>,
     pub index: Option<u32>,
     pub dynamic: bool,
+    pub layout: Option<LayoutType>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +196,13 @@ pub fn reflection_text(shaders: &[ShaderReflection]) -> String {
                 let _ = write!(out, " size={size}");
             }
             out.push('\n');
+            if let Some(layout) = &binding.layout {
+                let selector = match binding.index {
+                    Some(index) => format!("heap={}:{index}", binding.heap),
+                    None => format!("heap={}:{}", binding.heap, quote(&binding.name)),
+                };
+                append_layout(&mut out, &shader.label, &selector, layout);
+            }
         }
         for block in &shader.push_constants {
             let _ = writeln!(

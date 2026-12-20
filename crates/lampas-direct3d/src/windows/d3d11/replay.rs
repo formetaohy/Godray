@@ -6195,6 +6195,16 @@ pub fn profile(
     let samples = finish_scene_profile(&context, profile)?;
     let commands_nanos = phase_started.elapsed().as_nanos() as u64;
     let validation = scene.validation();
+    let mut diagnostics = Vec::new();
+    if counters
+        && !samples
+            .as_ref()
+            .is_some_and(|samples| samples.iter().any(|sample| !sample.counters.is_empty()))
+    {
+        diagnostics.push(
+            "profile --counters found no counters for this frame; the device or queue family may not support the requested counters".to_owned(),
+        );
+    }
     Ok(Profile {
         frame,
         phases: vec![
@@ -6217,6 +6227,7 @@ pub fn profile(
         total_nanos: started.elapsed().as_nanos() as u64,
         validation,
         samples,
+        diagnostics,
     })
 }
 

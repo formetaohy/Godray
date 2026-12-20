@@ -4,7 +4,7 @@ use lampas_core::ObjectId;
 use rspirv::binary::Disassemble;
 use rspirv::dr::{Block, Instruction, Operand};
 use rspirv::spirv::{
-    BuiltIn, Decoration, ExecutionModel, MemoryAccess, MemorySemantics, Op, Scope,
+    BuiltIn, Decoration, ExecutionModel, GroupOperation, MemoryAccess, MemorySemantics, Op, Scope,
     SelectionControl, StorageClass, Word,
 };
 
@@ -327,6 +327,83 @@ impl From<Invocation> for TraceScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TraceAccess {
+    #[default]
+    Value,
+    Read,
+    Write,
+    Atomic,
+}
+
+impl TraceAccess {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Value => "value",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Atomic => "atomic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TraceRole {
+    #[default]
+    Value,
+    SubgroupLane,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SubgroupOp {
+    Add,
+    Mul,
+    Min,
+    Max,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LogicalAnd,
+    LogicalOr,
+    LogicalXor,
+    Broadcast,
+    Shuffle,
+    All,
+    Any,
+    Ballot,
+    Other,
+}
+
+impl SubgroupOp {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Mul => "mul",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::BitAnd => "bitand",
+            Self::BitOr => "bitor",
+            Self::BitXor => "bitxor",
+            Self::LogicalAnd => "logicaland",
+            Self::LogicalOr => "logicalor",
+            Self::LogicalXor => "logicalxor",
+            Self::Broadcast => "broadcast",
+            Self::Shuffle => "shuffle",
+            Self::All => "all",
+            Self::Any => "any",
+            Self::Ballot => "ballot",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubgroupOperation {
+    pub op: SubgroupOp,
+    pub source: Option<u32>,
+    pub lane: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TracePoint {
     pub result_id: u32,
@@ -334,6 +411,9 @@ pub struct TracePoint {
     pub kind: ScalarKind,
     pub components: u32,
     pub memory: TraceMemory,
+    pub access: TraceAccess,
+    pub role: TraceRole,
+    pub subgroup: Option<SubgroupOperation>,
     pub source: Option<crate::debug::SourceLocation>,
 }
 
@@ -358,6 +438,7 @@ pub struct Instrumented {
     pub capacity: u32,
 }
 
+#[derive(Clone)]
 pub struct Trace {
     pub pipeline: ObjectId,
     pub shader: ObjectId,
@@ -415,6 +496,13 @@ impl BarrierKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BarrierSignature {
+    pub execution_scope: Option<u32>,
+    pub memory_scope: Option<u32>,
+    pub semantics: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TraceEvent {
     Point {
@@ -423,6 +511,7 @@ pub enum TraceEvent {
     },
     Barrier {
         kind: BarrierKind,
+        signature: BarrierSignature,
     },
 }
 
@@ -459,7 +548,25 @@ impl TraceRecord {
     pub const fn barrier(invocation: Option<u32>, kind: BarrierKind) -> Self {
         Self {
             invocation,
-            event: TraceEvent::Barrier { kind },
+            event: TraceEvent::Barrier {
+                kind,
+                signature: BarrierSignature {
+                    execution_scope: None,
+                    memory_scope: None,
+                    semantics: 0,
+                },
+            },
+        }
+    }
+
+    pub const fn barrier_with(
+        invocation: Option<u32>,
+        kind: BarrierKind,
+        signature: BarrierSignature,
+    ) -> Self {
+        Self {
+            invocation,
+            event: TraceEvent::Barrier { kind, signature },
         }
     }
 }
@@ -473,10 +580,29 @@ pub struct SimulationPhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubgroupSimulation {
+    pub id: u32,
+    pub invocations: Vec<u32>,
+    pub lanes: Vec<(u32, u32)>,
+    pub operations: usize,
+    pub verified: usize,
+    pub consistent: bool,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Simulation {
     pub invocations: Vec<u32>,
     pub phases: Vec<SimulationPhase>,
     pub consistent: bool,
+    pub diagnostics: Vec<String>,
+    pub subgroups: Vec<SubgroupSimulation>,
+}
+
+#[derive(Clone, Debug)]
+struct SimulationRecord {
+    invocation: u32,
+    event: TraceEvent,
 }
 
 impl Trace {
@@ -491,9 +617,11 @@ impl Trace {
         invocations.dedup();
         let mut segments: BTreeMap<u32, Vec<Vec<usize>>> = BTreeMap::new();
         let mut barriers: BTreeMap<u32, Vec<Option<usize>>> = BTreeMap::new();
+        let mut sequences: BTreeMap<u32, Vec<(BarrierKind, BarrierSignature)>> = BTreeMap::new();
         for &invocation in &invocations {
             segments.insert(invocation, vec![Vec::new()]);
             barriers.insert(invocation, vec![None]);
+            sequences.insert(invocation, Vec::new());
         }
         for (index, record) in self.records.iter().enumerate() {
             let Some(invocation) = record.invocation else {
@@ -505,11 +633,14 @@ impl Trace {
             let Some(invocation_barriers) = barriers.get_mut(&invocation) else {
                 continue;
             };
-            if let TraceEvent::Barrier { .. } = record.event {
+            if let TraceEvent::Barrier { kind, signature } = record.event {
                 let phase = invocation_segments.len() - 1;
                 invocation_barriers[phase] = Some(index);
                 invocation_segments.push(Vec::new());
                 invocation_barriers.push(None);
+                if let Some(sequence) = sequences.get_mut(&invocation) {
+                    sequence.push((kind, signature));
+                }
             } else {
                 invocation_segments
                     .last_mut()
@@ -517,12 +648,42 @@ impl Trace {
                     .push(index);
             }
         }
-        let barrier_counts: Vec<usize> = barriers
-            .values()
-            .map(|list| list.iter().filter(|entry| entry.is_some()).count())
-            .collect();
-        let consistent = barrier_counts.windows(2).all(|pair| pair[0] == pair[1]);
-        let max_barriers = barrier_counts.into_iter().max().unwrap_or(0);
+        let mut diagnostics = Vec::new();
+        let mut consistent = true;
+        let baseline = invocations
+            .first()
+            .and_then(|invocation| sequences.get(invocation))
+            .cloned()
+            .unwrap_or_default();
+        for &invocation in invocations.iter().skip(1) {
+            let Some(sequence) = sequences.get(&invocation) else {
+                continue;
+            };
+            if sequence.len() != baseline.len() {
+                consistent = false;
+                diagnostics.push(format!(
+                    "invocation {invocation} recorded {} barrier(s) while invocation {} recorded {}",
+                    sequence.len(),
+                    invocations[0],
+                    baseline.len()
+                ));
+                continue;
+            }
+            for (index, (actual, expected)) in sequence.iter().zip(baseline.iter()).enumerate() {
+                if actual != expected {
+                    consistent = false;
+                    diagnostics.push(format!(
+                        "invocation {invocation} barrier {index} is {} {} but invocation {} uses {} {}",
+                        actual.0.name(),
+                        barrier_signature_name(actual.1),
+                        invocations[0],
+                        expected.0.name(),
+                        barrier_signature_name(expected.1)
+                    ));
+                }
+            }
+        }
+        let max_barriers = sequences.values().map(Vec::len).max().unwrap_or(0);
         let trailing = segments.values().any(|list| {
             list.last().is_some_and(|last| !last.is_empty()) && list.len() > max_barriers
         });
@@ -553,11 +714,432 @@ impl Trace {
                 barriers,
             });
         }
+        let subgroups = self.simulate_subgroups(&invocations);
+        for subgroup in &subgroups {
+            if !subgroup.consistent {
+                consistent = false;
+                diagnostics.extend(subgroup.diagnostics.iter().cloned());
+            }
+        }
         Some(Simulation {
             invocations,
             phases,
             consistent,
+            diagnostics,
+            subgroups,
         })
+    }
+
+    fn simulate_subgroups(&self, invocations: &[u32]) -> Vec<SubgroupSimulation> {
+        let Some(lane_point) = self
+            .points
+            .iter()
+            .position(|point| point.role == TraceRole::SubgroupLane)
+        else {
+            return Vec::new();
+        };
+        let lane_point = lane_point as u32;
+        let mut lanes: BTreeMap<u32, u32> = BTreeMap::new();
+        for record in &self.records {
+            let Some(invocation) = record.invocation else {
+                continue;
+            };
+            if let TraceEvent::Point { point, values } = &record.event
+                && *point == lane_point
+                && let Some(lane) = values.first().and_then(scalar_u32)
+            {
+                lanes.insert(invocation, lane);
+            }
+        }
+        if lanes.is_empty() {
+            return Vec::new();
+        }
+        let mut groups: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        for &invocation in invocations {
+            let Some(&lane) = lanes.get(&invocation) else {
+                continue;
+            };
+            let key = invocation.saturating_sub(lane);
+            groups.entry(key).or_default().push((invocation, lane));
+        }
+        let records: Vec<SimulationRecord> = self
+            .records
+            .iter()
+            .filter_map(|record| {
+                Some(SimulationRecord {
+                    invocation: record.invocation?,
+                    event: record.event.clone(),
+                })
+            })
+            .collect();
+        let mut result = Vec::new();
+        for (id, mut members) in groups {
+            members.sort_by_key(|(_, lane)| *lane);
+            let group_invocations: Vec<u32> = members.iter().map(|(inv, _)| *inv).collect();
+            let mut diagnostics = Vec::new();
+            let mut operations = 0usize;
+            let mut verified = 0usize;
+            for (point_index, point) in self.points.iter().enumerate() {
+                let Some(operation) = point.subgroup else {
+                    continue;
+                };
+                operations += 1;
+                if point.components != 1 {
+                    continue;
+                }
+                let point_index = point_index as u32;
+                let mut values: BTreeMap<u32, Vec<ScalarValue>> = BTreeMap::new();
+                for record in &records {
+                    if !group_invocations.contains(&record.invocation) {
+                        continue;
+                    }
+                    if let TraceEvent::Point {
+                        point,
+                        values: recorded,
+                    } = &record.event
+                        && *point == point_index
+                        && let Some(value) = recorded.first().copied()
+                    {
+                        values.entry(record.invocation).or_default().push(value);
+                    }
+                }
+                if values.len() != group_invocations.len() {
+                    diagnostics.push(format!(
+                        "subgroup {id} point {point_index} ({}): recorded by {} of {} lanes",
+                        operation.op.name(),
+                        values.len(),
+                        group_invocations.len()
+                    ));
+                    continue;
+                }
+                let count = values.values().next().map_or(0, Vec::len);
+                if values.values().any(|entries| entries.len() != count) {
+                    diagnostics.push(format!(
+                        "subgroup {id} point {point_index} ({}) executed a different number of times across lanes",
+                        operation.op.name()
+                    ));
+                    continue;
+                }
+                if count == 0 {
+                    continue;
+                }
+                let mut source_values: Option<BTreeMap<u32, Vec<ScalarValue>>> = None;
+                if let Some(source) = operation.source {
+                    let source_point = source;
+                    let mut map: BTreeMap<u32, Vec<ScalarValue>> = BTreeMap::new();
+                    for record in &records {
+                        if !group_invocations.contains(&record.invocation) {
+                            continue;
+                        }
+                        if let TraceEvent::Point {
+                            point,
+                            values: recorded,
+                        } = &record.event
+                            && *point == source_point
+                            && recorded.len() == 1
+                            && let Some(value) = recorded.first().copied()
+                        {
+                            map.entry(record.invocation).or_default().push(value);
+                        }
+                    }
+                    if map.len() == group_invocations.len()
+                        && map.values().all(|entries| entries.len() == count)
+                    {
+                        source_values = Some(map);
+                    }
+                }
+                let mut verified_operations = 0usize;
+                for occurrence in 0..count {
+                    let actual: Vec<ScalarValue> = members
+                        .iter()
+                        .map(|(invocation, _)| values[invocation][occurrence])
+                        .collect();
+                    let (expected, dataflow) = match &source_values {
+                        Some(source) => {
+                            let inputs: Vec<ScalarValue> = members
+                                .iter()
+                                .map(|(invocation, _)| source[invocation][occurrence])
+                                .collect();
+                            (subgroup_expected(operation, &inputs, &members), true)
+                        }
+                        None => {
+                            if matches!(
+                                operation.op,
+                                SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::Other
+                            ) {
+                                (None, false)
+                            } else {
+                                (Some(actual[0]), false)
+                            }
+                        }
+                    };
+                    let Some(expected) = expected else {
+                        continue;
+                    };
+                    let mut matched = true;
+                    for ((invocation, _), value) in members.iter().zip(actual.iter()) {
+                        if !scalar_equal(*value, expected) {
+                            matched = false;
+                            diagnostics.push(format!(
+                                "subgroup {id} point {point_index} ({}) occurrence {occurrence} invocation {invocation} recorded {} but data flow yields {}",
+                                operation.op.name(),
+                                scalar_text(*value),
+                                scalar_text(expected)
+                            ));
+                        }
+                    }
+                    if dataflow && matched {
+                        verified_operations += 1;
+                    }
+                }
+                if verified_operations != 0 {
+                    verified += 1;
+                }
+            }
+            let consistent = diagnostics.is_empty();
+            result.push(SubgroupSimulation {
+                id,
+                invocations: group_invocations,
+                lanes: members,
+                operations,
+                verified,
+                consistent,
+                diagnostics,
+            });
+        }
+        result
+    }
+}
+
+fn barrier_signature_name(signature: BarrierSignature) -> String {
+    format!(
+        "execution={:?} memory={:?} semantics={:#x}",
+        signature.execution_scope, signature.memory_scope, signature.semantics
+    )
+}
+
+fn scalar_u32(value: &ScalarValue) -> Option<u32> {
+    Some(match value {
+        ScalarValue::Bool(value) => u32::from(*value),
+        ScalarValue::Int16(value) => u32::try_from(*value).ok()?,
+        ScalarValue::Uint16(value) => u32::from(*value),
+        ScalarValue::Int32(value) => u32::try_from(*value).ok()?,
+        ScalarValue::Uint32(value) => *value,
+        ScalarValue::Int64(value) => u32::try_from(*value).ok()?,
+        ScalarValue::Uint64(value) => u32::try_from(*value).ok()?,
+        ScalarValue::Float16(value) | ScalarValue::Float32(value) => {
+            if *value >= 0.0 {
+                *value as u32
+            } else {
+                return None;
+            }
+        }
+        ScalarValue::Float64(value) => {
+            if *value >= 0.0 {
+                *value as u32
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+fn scalar_text(value: ScalarValue) -> String {
+    match value {
+        ScalarValue::Bool(value) => value.to_string(),
+        ScalarValue::Int16(value) => value.to_string(),
+        ScalarValue::Uint16(value) => value.to_string(),
+        ScalarValue::Int32(value) => value.to_string(),
+        ScalarValue::Uint32(value) => value.to_string(),
+        ScalarValue::Int64(value) => value.to_string(),
+        ScalarValue::Uint64(value) => value.to_string(),
+        ScalarValue::Float16(value) | ScalarValue::Float32(value) => value.to_string(),
+        ScalarValue::Float64(value) => value.to_string(),
+    }
+}
+
+fn scalar_equal(left: ScalarValue, right: ScalarValue) -> bool {
+    match (left, right) {
+        (
+            ScalarValue::Float16(a) | ScalarValue::Float32(a),
+            ScalarValue::Float16(b) | ScalarValue::Float32(b),
+        ) => (a - b).abs() <= 1e-5,
+        (ScalarValue::Float64(a), ScalarValue::Float64(b)) => (a - b).abs() <= 1e-9,
+        (ScalarValue::Float32(a), ScalarValue::Float64(b))
+        | (ScalarValue::Float16(a), ScalarValue::Float64(b)) => (f64::from(a) - b).abs() <= 1e-9,
+        (ScalarValue::Float64(a), ScalarValue::Float32(b))
+        | (ScalarValue::Float64(a), ScalarValue::Float16(b)) => (a - f64::from(b)).abs() <= 1e-9,
+        _ => left == right,
+    }
+}
+
+fn scalar_truthy(value: ScalarValue) -> bool {
+    match value {
+        ScalarValue::Bool(value) => value,
+        ScalarValue::Int16(value) => value != 0,
+        ScalarValue::Uint16(value) => value != 0,
+        ScalarValue::Int32(value) => value != 0,
+        ScalarValue::Uint32(value) => value != 0,
+        ScalarValue::Int64(value) => value != 0,
+        ScalarValue::Uint64(value) => value != 0,
+        ScalarValue::Float16(value) | ScalarValue::Float32(value) => value != 0.0,
+        ScalarValue::Float64(value) => value != 0.0,
+    }
+}
+
+fn scalar_float(value: ScalarValue) -> Option<f64> {
+    Some(match value {
+        ScalarValue::Float16(value) | ScalarValue::Float32(value) => f64::from(value),
+        ScalarValue::Float64(value) => value,
+        _ => return None,
+    })
+}
+
+fn scalar_bits(value: ScalarValue) -> Option<u128> {
+    Some(match value {
+        ScalarValue::Bool(value) => u128::from(value),
+        ScalarValue::Int16(value) => u128::from(value as i64 as u16),
+        ScalarValue::Uint16(value) => u128::from(value),
+        ScalarValue::Int32(value) => u128::from(value as i64 as u32),
+        ScalarValue::Uint32(value) => u128::from(value),
+        ScalarValue::Int64(value) => u128::from(value as u64),
+        ScalarValue::Uint64(value) => u128::from(value),
+        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => {
+            return None;
+        }
+    })
+}
+
+fn scalar_from_float(kind: ScalarKind, value: f64) -> ScalarValue {
+    match kind {
+        ScalarKind::Float16 | ScalarKind::Float32 => ScalarValue::Float32(value as f32),
+        ScalarKind::Float64 => ScalarValue::Float64(value),
+        _ => ScalarValue::Float32(value as f32),
+    }
+}
+
+fn scalar_from_bits(kind: ScalarKind, bits: u128) -> ScalarValue {
+    match kind {
+        ScalarKind::Bool => ScalarValue::Bool(bits != 0),
+        ScalarKind::Int16 => ScalarValue::Int16(bits as u16 as i16),
+        ScalarKind::Uint16 => ScalarValue::Uint16(bits as u16),
+        ScalarKind::Int32 => ScalarValue::Int32(bits as u32 as i32),
+        ScalarKind::Uint32 => ScalarValue::Uint32(bits as u32),
+        ScalarKind::Int64 => ScalarValue::Int64(bits as u64 as i64),
+        ScalarKind::Uint64 => ScalarValue::Uint64(bits as u64),
+        ScalarKind::Float16 | ScalarKind::Float32 => {
+            ScalarValue::Float32(f32::from_bits(bits as u32))
+        }
+        ScalarKind::Float64 => ScalarValue::Float64(f64::from_bits(bits as u64)),
+    }
+}
+
+fn subgroup_expected(
+    operation: SubgroupOperation,
+    inputs: &[ScalarValue],
+    members: &[(u32, u32)],
+) -> Option<ScalarValue> {
+    let first = *inputs.first()?;
+    let float = scalar_float(first).is_some();
+    match operation.op {
+        SubgroupOp::Add | SubgroupOp::Mul | SubgroupOp::Min | SubgroupOp::Max => {
+            if float {
+                let values = inputs
+                    .iter()
+                    .map(|value| scalar_float(*value))
+                    .collect::<Option<Vec<f64>>>()?;
+                let value = match operation.op {
+                    SubgroupOp::Add => values.iter().copied().sum::<f64>(),
+                    SubgroupOp::Mul => values.iter().copied().product::<f64>(),
+                    SubgroupOp::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
+                    SubgroupOp::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    _ => unreachable!(),
+                };
+                return Some(scalar_from_float(first_kind(first), value));
+            }
+            let signed = matches!(
+                first,
+                ScalarValue::Int16(_) | ScalarValue::Int32(_) | ScalarValue::Int64(_)
+            );
+            if signed {
+                let values = inputs
+                    .iter()
+                    .map(|value| match value {
+                        ScalarValue::Int16(v) => Some(i128::from(*v)),
+                        ScalarValue::Int32(v) => Some(i128::from(*v)),
+                        ScalarValue::Int64(v) => Some(i128::from(*v)),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<i128>>>()?;
+                let value = match operation.op {
+                    SubgroupOp::Add => values.iter().sum::<i128>(),
+                    SubgroupOp::Mul => values.iter().product::<i128>(),
+                    SubgroupOp::Min => values.iter().copied().min()?,
+                    SubgroupOp::Max => values.iter().copied().max()?,
+                    _ => unreachable!(),
+                };
+                Some(scalar_from_bits(first_kind(first), value as u128))
+            } else {
+                let values = inputs
+                    .iter()
+                    .map(|value| scalar_bits(*value))
+                    .collect::<Option<Vec<u128>>>()?;
+                let value = match operation.op {
+                    SubgroupOp::Add => values.iter().sum::<u128>(),
+                    SubgroupOp::Mul => values.iter().product::<u128>(),
+                    SubgroupOp::Min => values.iter().copied().min()?,
+                    SubgroupOp::Max => values.iter().copied().max()?,
+                    _ => unreachable!(),
+                };
+                Some(scalar_from_bits(first_kind(first), value))
+            }
+        }
+        SubgroupOp::BitAnd | SubgroupOp::BitOr | SubgroupOp::BitXor => {
+            let values = inputs
+                .iter()
+                .map(|value| scalar_bits(*value))
+                .collect::<Option<Vec<u128>>>()?;
+            let value = match operation.op {
+                SubgroupOp::BitAnd => values.iter().copied().fold(!0u128, |a, b| a & b),
+                SubgroupOp::BitOr => values.iter().copied().fold(0u128, |a, b| a | b),
+                SubgroupOp::BitXor => values.iter().copied().fold(0u128, |a, b| a ^ b),
+                _ => unreachable!(),
+            };
+            Some(scalar_from_bits(first_kind(first), value))
+        }
+        SubgroupOp::LogicalAnd | SubgroupOp::All => Some(ScalarValue::Bool(
+            inputs.iter().all(|value| scalar_truthy(*value)),
+        )),
+        SubgroupOp::LogicalOr | SubgroupOp::Any => Some(ScalarValue::Bool(
+            inputs.iter().any(|value| scalar_truthy(*value)),
+        )),
+        SubgroupOp::LogicalXor => Some(ScalarValue::Bool(
+            inputs.iter().filter(|value| scalar_truthy(**value)).count() % 2 == 1,
+        )),
+        SubgroupOp::Ballot => None,
+        SubgroupOp::Broadcast | SubgroupOp::Shuffle => {
+            let lane = operation.lane?;
+            let index = members
+                .iter()
+                .position(|(_, member_lane)| *member_lane == lane)?;
+            inputs.get(index).copied()
+        }
+        SubgroupOp::Other => None,
+    }
+}
+
+fn first_kind(value: ScalarValue) -> ScalarKind {
+    match value {
+        ScalarValue::Bool(_) => ScalarKind::Bool,
+        ScalarValue::Int16(_) => ScalarKind::Int16,
+        ScalarValue::Uint16(_) => ScalarKind::Uint16,
+        ScalarValue::Int32(_) => ScalarKind::Int32,
+        ScalarValue::Uint32(_) => ScalarKind::Uint32,
+        ScalarValue::Int64(_) => ScalarKind::Int64,
+        ScalarValue::Uint64(_) => ScalarKind::Uint64,
+        ScalarValue::Float16(_) => ScalarKind::Float16,
+        ScalarValue::Float32(_) => ScalarKind::Float32,
+        ScalarValue::Float64(_) => ScalarKind::Float64,
     }
 }
 
@@ -641,12 +1223,14 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
     let base = emit_address_spec_constant(&mut edit, spec_id);
     let value_types = collect_value_types(&edit.module);
     let pointer_bases = collect_pointer_bases(&edit.module);
+    let constants = collect_constants(&edit.module);
     let files = crate::debug::spirv_files(&edit.module);
 
     let workgroup = matches!(config.scope, TraceScope::Workgroup { .. });
-    let mut points = Vec::new();
+    let mut points: Vec<TracePoint> = Vec::new();
     let mut pending = Vec::new();
     let mut barriers = Vec::new();
+    let mut subgroup_sources: Vec<(usize, Word)> = Vec::new();
     for (function_index, function) in edit.module.functions.iter().enumerate() {
         let mut current = None;
         for (block_index, block) in function.blocks.iter().enumerate() {
@@ -673,6 +1257,40 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                             kind: info.kind,
                             components: info.components,
                             memory,
+                            access: TraceAccess::Write,
+                            role: TraceRole::Value,
+                            subgroup: None,
+                            source: current.clone(),
+                        });
+                        pending.push((
+                            (function_index, block_index, instruction_index),
+                            info,
+                            value,
+                            point,
+                        ));
+                    }
+                    continue;
+                }
+                if instruction.class.opcode == Op::AtomicStore {
+                    if let Some((pointer, value)) = atomic_store_operands(instruction)
+                        && let Some(memory) = pointer_memory(&types, &pointer_bases, pointer)
+                        && memory == TraceMemory::Workgroup
+                        && let Some(value_type) = value_types.get(&value)
+                        && let Some(info) = scalar_info(&types, *value_type)
+                        && info.words() <= MAX_PAYLOAD_WORDS
+                    {
+                        let point = points.len() as u32;
+                        points.push(TracePoint {
+                            result_id: value,
+                            instruction: edit
+                                .raw_text(instruction)
+                                .unwrap_or_else(|| instruction.disassemble()),
+                            kind: info.kind,
+                            components: info.components,
+                            memory,
+                            access: TraceAccess::Atomic,
+                            role: TraceRole::Value,
+                            subgroup: None,
                             source: current.clone(),
                         });
                         pending.push((
@@ -691,7 +1309,12 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 };
                 if let Some(kind) = marker {
                     if workgroup {
-                        barriers.push(((function_index, block_index, instruction_index), kind));
+                        let signature = barrier_signature(instruction, kind, &constants);
+                        barriers.push((
+                            (function_index, block_index, instruction_index),
+                            kind,
+                            signature,
+                        ));
                     }
                     continue;
                 }
@@ -706,7 +1329,39 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 if info.words() > MAX_PAYLOAD_WORDS {
                     continue;
                 }
+                let opcode = instruction.class.opcode;
+                let atomic = is_atomic_opcode(opcode);
+                let pointer = instruction.operands.first().and_then(operand_word);
+                let pointer_mem =
+                    pointer.and_then(|pointer| pointer_memory(&types, &pointer_bases, pointer));
+                let (memory, access) = if atomic {
+                    let memory = if workgroup || pointer_mem != Some(TraceMemory::Workgroup) {
+                        pointer_mem.unwrap_or(TraceMemory::Register)
+                    } else {
+                        TraceMemory::Register
+                    };
+                    (memory, TraceAccess::Atomic)
+                } else if workgroup
+                    && opcode == Op::Load
+                    && pointer_mem == Some(TraceMemory::Workgroup)
+                {
+                    (TraceMemory::Workgroup, TraceAccess::Read)
+                } else {
+                    (TraceMemory::Register, TraceAccess::Value)
+                };
+                let role = if opcode == Op::Load
+                    && pointer
+                        .and_then(|pointer| pointer_variable(&types, &pointer_bases, pointer))
+                        .and_then(|variable| decorations.built_in(variable))
+                        == Some(BuiltIn::SubgroupLocalInvocationId)
+                {
+                    TraceRole::SubgroupLane
+                } else {
+                    TraceRole::Value
+                };
+                let subgroup = subgroup_metadata(opcode, instruction, &constants);
                 let point = points.len() as u32;
+                let source_id = subgroup.as_ref().and_then(|(_, source)| *source);
                 points.push(TracePoint {
                     result_id,
                     instruction: edit
@@ -714,10 +1369,16 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                         .unwrap_or_else(|| instruction.disassemble()),
                     kind: info.kind,
                     components: info.components,
-                    memory: TraceMemory::Register,
+                    memory,
+                    access,
+                    role,
+                    subgroup: subgroup.map(|(operation, _)| operation),
                     source: current.clone(),
                 });
-                let target = if instruction.class.opcode == Op::Phi {
+                if let Some(source_id) = source_id {
+                    subgroup_sources.push((point as usize, source_id));
+                }
+                let target = if opcode == Op::Phi {
                     (
                         function_index,
                         block_index,
@@ -728,6 +1389,13 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
                 };
                 pending.push((target, info, result_id, point));
             }
+        }
+    }
+    for (point_index, source_id) in subgroup_sources {
+        if let Some(source_index) = points.iter().position(|point| point.result_id == source_id)
+            && let Some(operation) = points[point_index].subgroup.as_mut()
+        {
+            operation.source = Some(source_index as u32);
         }
     }
 
@@ -757,9 +1425,9 @@ pub fn instrument(words: &[u32], config: &TraceConfig) -> Result<Instrumented> {
         emitter.emit(&mut instructions, info, result_id, point)?;
         emissions.entry(target).or_default().extend(instructions);
     }
-    for (target, kind) in barriers {
+    for (target, kind, signature) in barriers {
         let mut instructions = Vec::new();
-        emitter.emit_marker(&mut instructions, kind);
+        emitter.emit_marker(&mut instructions, kind, signature);
         emissions.entry(target).or_default().extend(instructions);
     }
     gate_recordings(&mut edit, active, emissions);
@@ -825,6 +1493,180 @@ fn collect_pointer_bases(module: &rspirv::dr::Module) -> HashMap<Word, Word> {
         }
     }
     bases
+}
+
+fn collect_constants(module: &rspirv::dr::Module) -> HashMap<Word, u32> {
+    let mut constants = HashMap::new();
+    for instruction in &module.types_global_values {
+        if !matches!(instruction.class.opcode, Op::Constant | Op::SpecConstant) {
+            continue;
+        }
+        let (Some(result_id), Some(value)) = (
+            instruction.result_id,
+            instruction.operands.first().and_then(operand_word),
+        ) else {
+            continue;
+        };
+        constants.insert(result_id, value);
+    }
+    constants
+}
+
+fn operand_word(operand: &Operand) -> Option<u32> {
+    match operand {
+        Operand::IdRef(word)
+        | Operand::IdScope(word)
+        | Operand::IdMemorySemantics(word)
+        | Operand::LiteralBit32(word) => Some(*word),
+        _ => None,
+    }
+}
+
+fn constant_word(constants: &HashMap<Word, u32>, operand: &Operand) -> Option<u32> {
+    match operand {
+        Operand::IdRef(id) | Operand::IdScope(id) | Operand::IdMemorySemantics(id) => {
+            constants.get(id).copied()
+        }
+        Operand::LiteralBit32(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn barrier_signature(
+    instruction: &Instruction,
+    kind: BarrierKind,
+    constants: &HashMap<Word, u32>,
+) -> BarrierSignature {
+    let words: Vec<Option<u32>> = instruction
+        .operands
+        .iter()
+        .map(|operand| constant_word(constants, operand))
+        .collect();
+    match kind {
+        BarrierKind::Control => BarrierSignature {
+            execution_scope: words.first().copied().flatten(),
+            memory_scope: words.get(1).copied().flatten(),
+            semantics: words.get(2).copied().flatten().unwrap_or(0),
+        },
+        BarrierKind::Memory => BarrierSignature {
+            execution_scope: None,
+            memory_scope: words.first().copied().flatten(),
+            semantics: words.get(1).copied().flatten().unwrap_or(0),
+        },
+    }
+}
+
+fn atomic_store_operands(instruction: &Instruction) -> Option<(Word, Word)> {
+    let [Operand::IdRef(pointer), .., Operand::IdRef(value)] = instruction.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((*pointer, *value))
+}
+
+fn is_atomic_opcode(opcode: Op) -> bool {
+    matches!(
+        opcode,
+        Op::AtomicLoad
+            | Op::AtomicExchange
+            | Op::AtomicCompareExchange
+            | Op::AtomicCompareExchangeWeak
+            | Op::AtomicIIncrement
+            | Op::AtomicIDecrement
+            | Op::AtomicIAdd
+            | Op::AtomicISub
+            | Op::AtomicSMin
+            | Op::AtomicUMin
+            | Op::AtomicSMax
+            | Op::AtomicUMax
+            | Op::AtomicAnd
+            | Op::AtomicOr
+            | Op::AtomicXor
+            | Op::AtomicFAddEXT
+            | Op::AtomicFMinEXT
+            | Op::AtomicFMaxEXT
+    )
+}
+
+fn subgroup_opcode(opcode: Op) -> Option<SubgroupOp> {
+    Some(match opcode {
+        Op::GroupNonUniformIAdd | Op::GroupNonUniformFAdd => SubgroupOp::Add,
+        Op::GroupNonUniformIMul | Op::GroupNonUniformFMul => SubgroupOp::Mul,
+        Op::GroupNonUniformSMin | Op::GroupNonUniformUMin | Op::GroupNonUniformFMin => {
+            SubgroupOp::Min
+        }
+        Op::GroupNonUniformSMax | Op::GroupNonUniformUMax | Op::GroupNonUniformFMax => {
+            SubgroupOp::Max
+        }
+        Op::GroupNonUniformBitwiseAnd => SubgroupOp::BitAnd,
+        Op::GroupNonUniformBitwiseOr => SubgroupOp::BitOr,
+        Op::GroupNonUniformBitwiseXor => SubgroupOp::BitXor,
+        Op::GroupNonUniformLogicalAnd => SubgroupOp::LogicalAnd,
+        Op::GroupNonUniformLogicalOr => SubgroupOp::LogicalOr,
+        Op::GroupNonUniformLogicalXor => SubgroupOp::LogicalXor,
+        Op::GroupNonUniformBroadcast | Op::GroupNonUniformBroadcastFirst => SubgroupOp::Broadcast,
+        Op::GroupNonUniformShuffle => SubgroupOp::Shuffle,
+        Op::GroupNonUniformAll => SubgroupOp::All,
+        Op::GroupNonUniformAny => SubgroupOp::Any,
+        Op::GroupNonUniformBallot => SubgroupOp::Ballot,
+        _ => return None,
+    })
+}
+
+fn id_operand(operand: &Operand) -> Option<Word> {
+    match operand {
+        Operand::IdRef(word) | Operand::IdScope(word) => Some(*word),
+        _ => None,
+    }
+}
+
+fn subgroup_metadata(
+    opcode: Op,
+    instruction: &Instruction,
+    constants: &HashMap<Word, u32>,
+) -> Option<(SubgroupOperation, Option<Word>)> {
+    let mut op = subgroup_opcode(opcode)?;
+    let group_position = instruction
+        .operands
+        .iter()
+        .position(|operand| matches!(operand, Operand::GroupOperation(_)));
+    if let Some(position) = group_position
+        && let Some(Operand::GroupOperation(operation)) = instruction.operands.get(position)
+        && *operation != GroupOperation::Reduce
+    {
+        op = SubgroupOp::Other;
+    }
+    let value_index = group_position.map_or(1, |position| position + 1);
+    let source = instruction.operands.get(value_index).and_then(id_operand);
+    let lane = if opcode == Op::GroupNonUniformBroadcastFirst {
+        Some(0)
+    } else if matches!(op, SubgroupOp::Broadcast | SubgroupOp::Shuffle) {
+        instruction
+            .operands
+            .get(value_index + 1)
+            .and_then(|operand| constant_word(constants, operand))
+    } else {
+        None
+    };
+    Some((
+        SubgroupOperation {
+            op,
+            source: None,
+            lane,
+        },
+        source,
+    ))
+}
+
+fn pointer_variable(types: &TypeIndex, bases: &HashMap<Word, Word>, pointer: Word) -> Option<Word> {
+    let mut current = pointer;
+    for _ in 0..32 {
+        if types.variables.contains_key(&current) {
+            return Some(current);
+        }
+        current = *bases.get(&current)?;
+    }
+    None
 }
 
 fn pointer_memory(
@@ -1072,13 +1914,30 @@ impl<'a> TraceEmitter<'a> {
         Ok(())
     }
 
-    fn emit_marker(&mut self, out: &mut Vec<Instruction>, kind: BarrierKind) {
+    fn emit_marker(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        kind: BarrierKind,
+        signature: BarrierSignature,
+    ) {
         let (count, address) = self.begin_record(out);
         let tag_id = self.edit.constant_u32(BARRIER_TAG);
         self.store_word(out, address, 0, tag_id);
         self.write_invocation(out, address);
         let kind_id = self.edit.constant_u32(kind.wire());
         self.store_word(out, address, PAYLOAD_WORD, kind_id);
+        let execution = signature
+            .execution_scope
+            .map_or(0, |scope| scope.wrapping_add(1));
+        let memory = signature
+            .memory_scope
+            .map_or(0, |scope| scope.wrapping_add(1));
+        let execution_id = self.edit.constant_u32(execution);
+        self.store_word(out, address, PAYLOAD_WORD + 1, execution_id);
+        let memory_id = self.edit.constant_u32(memory);
+        self.store_word(out, address, PAYLOAD_WORD + 2, memory_id);
+        let semantics_id = self.edit.constant_u32(signature.semantics);
+        self.store_word(out, address, PAYLOAD_WORD + 3, semantics_id);
         self.finish_record(out, count);
     }
 
@@ -1907,7 +2766,30 @@ pub fn decode_records(
             let wire = read_u32(bytes, base + PAYLOAD_WORD as usize * 4);
             let kind =
                 BarrierKind::from_wire(wire).ok_or(Error::TraceMarker { slot, kind: wire })?;
-            records.push(TraceRecord::barrier(invocation, kind));
+            let scope = |word: u32| -> Option<u32> {
+                let value = read_u32(bytes, base + (PAYLOAD_WORD + word) as usize * 4);
+                match value {
+                    SENTINEL | 0 => None,
+                    encoded => Some(encoded - 1),
+                }
+            };
+            let execution_scope = scope(1);
+            let memory_scope = scope(2);
+            let semantics_word = read_u32(bytes, base + (PAYLOAD_WORD + 3) as usize * 4);
+            let semantics = if semantics_word == SENTINEL {
+                0
+            } else {
+                semantics_word
+            };
+            records.push(TraceRecord::barrier_with(
+                invocation,
+                kind,
+                BarrierSignature {
+                    execution_scope,
+                    memory_scope,
+                    semantics,
+                },
+            ));
             continue;
         }
         let point = points.get(tag as usize).ok_or(Error::TraceRecord {

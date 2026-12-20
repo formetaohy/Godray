@@ -95,7 +95,7 @@ impl From<&BindingReflection> for BindingReflectionView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HeapBindingReflectionView {
     pub heap: String,
     pub kind: String,
@@ -106,6 +106,8 @@ pub struct HeapBindingReflectionView {
     pub index: Option<u32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dynamic: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<LayoutEntryView>,
 }
 
 impl From<&HeapBindingReflection> for HeapBindingReflectionView {
@@ -117,6 +119,11 @@ impl From<&HeapBindingReflection> for HeapBindingReflectionView {
             size: binding.size,
             index: binding.index,
             dynamic: binding.dynamic,
+            layout: binding
+                .layout
+                .as_ref()
+                .map(LayoutEntryView::list)
+                .unwrap_or_default(),
         }
     }
 }

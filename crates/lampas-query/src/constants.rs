@@ -8,6 +8,36 @@ use serde::{Serialize, Serializer};
 use crate::adapter::format::quote;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstantWindow {
+    pub requested: u64,
+    pub effective: u64,
+    pub short: bool,
+}
+
+pub fn constant_window(
+    layout: &LayoutType,
+    offset: u64,
+    limit: u64,
+    requested: Option<u64>,
+) -> ConstantWindow {
+    let available = limit.saturating_sub(offset);
+    let base = u64::from(layout.size());
+    let runtime = layout.has_runtime_array();
+    let requested = match (runtime, requested) {
+        (true, None) => available,
+        (_, Some(requested)) => requested,
+        (false, None) => base,
+    };
+    let effective = requested.min(available);
+    let short = effective < requested || (runtime && available < base);
+    ConstantWindow {
+        requested,
+        effective,
+        short,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstantKind {
     ConstantBuffer,
     PushConstant,
@@ -220,4 +250,112 @@ pub fn constants_text(constants: &Constants) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lampas_shader::{LayoutMember, LayoutOrigin, ScalarKind, ScalarType};
+
+    fn uint() -> LayoutType {
+        LayoutType::Scalar(ScalarType {
+            kind: ScalarKind::UnsignedInt,
+            width: 32,
+        })
+    }
+
+    fn runtime_layout() -> LayoutType {
+        LayoutType::Struct {
+            name: "cbuffer".to_owned(),
+            members: vec![
+                LayoutMember {
+                    name: "count".to_owned(),
+                    offset: 0,
+                    ty: uint(),
+                    origin: LayoutOrigin::Inferred,
+                },
+                LayoutMember {
+                    name: "items".to_owned(),
+                    offset: 16,
+                    ty: LayoutType::Array {
+                        element: Box::new(uint()),
+                        length: None,
+                        stride: 16,
+                    },
+                    origin: LayoutOrigin::Inferred,
+                },
+            ],
+            size: 32,
+        }
+    }
+
+    #[test]
+    fn runtime_array_window_clamps_to_available_bytes_and_requested_limit() {
+        let layout = runtime_layout();
+        assert_eq!(
+            constant_window(&layout, 0, 208, None),
+            ConstantWindow {
+                requested: 208,
+                effective: 208,
+                short: false,
+            }
+        );
+        assert_eq!(
+            constant_window(&layout, 16, 208, Some(48)),
+            ConstantWindow {
+                requested: 48,
+                effective: 48,
+                short: false,
+            }
+        );
+        assert_eq!(
+            constant_window(&layout, 0, 208, Some(256)),
+            ConstantWindow {
+                requested: 256,
+                effective: 208,
+                short: true,
+            }
+        );
+        assert_eq!(
+            constant_window(&layout, 0, 16, None),
+            ConstantWindow {
+                requested: 16,
+                effective: 16,
+                short: true,
+            }
+        );
+    }
+
+    #[test]
+    fn fixed_layout_window_reports_short_buffers_and_requests() {
+        let layout = LayoutType::Struct {
+            name: "fixed".to_owned(),
+            members: Vec::new(),
+            size: 32,
+        };
+        assert_eq!(
+            constant_window(&layout, 8, 64, None),
+            ConstantWindow {
+                requested: 32,
+                effective: 32,
+                short: false,
+            }
+        );
+        assert_eq!(
+            constant_window(&layout, 8, 64, Some(64)),
+            ConstantWindow {
+                requested: 64,
+                effective: 56,
+                short: true,
+            }
+        );
+        assert_eq!(
+            constant_window(&layout, 0, 16, None),
+            ConstantWindow {
+                requested: 32,
+                effective: 16,
+                short: true,
+            }
+        );
+    }
 }

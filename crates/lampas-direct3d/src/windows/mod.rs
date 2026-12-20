@@ -244,6 +244,7 @@ pub struct Profile {
     pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
     pub samples: Option<Vec<lampas_model::profile::ProfileSample>>,
+    pub diagnostics: Vec<String>,
 }
 
 #[cfg(not(windows))]

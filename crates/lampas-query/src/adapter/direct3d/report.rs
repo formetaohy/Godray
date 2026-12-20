@@ -2976,25 +2976,42 @@ fn d3d12_add_heap_bindings(
             .map_or_else(|| "dynamic".to_owned(), |index| index.to_string());
         let mut targets: Vec<(Option<u32>, md::DescriptorRef, Option<&md::Descriptor>)> =
             Vec::new();
-        let descriptor = if binding.heap == lampas_shader::HeapKind::Resource
-            && let Some((heap, index)) = bound.zip(binding.index)
-        {
+        let descriptor = bound.zip(binding.index).map(|(heap, index)| {
             let reference = md::DescriptorRef { heap, index };
-            Some((reference, state.descriptor(reference)))
-        } else {
-            None
-        };
+            (reference, state.descriptor(reference))
+        });
         if let Some((reference, descriptor)) = descriptor {
-            targets.push((binding.index, reference, descriptor));
-        } else if binding.heap == lampas_shader::HeapKind::Resource
-            && binding.index.is_none()
+            let matches = descriptor.is_none_or(|descriptor| {
+                matches!(
+                    (binding.heap, descriptor),
+                    (lampas_shader::HeapKind::Resource, descriptor)
+                        if !matches!(descriptor, md::Descriptor::Sampler(_))
+                ) || matches!(
+                    (binding.heap, descriptor),
+                    (lampas_shader::HeapKind::Sampler, md::Descriptor::Sampler(_))
+                )
+            });
+            if matches {
+                targets.push((binding.index, reference, descriptor));
+            }
+        } else if binding.index.is_none()
             && let Some(heap) = bound
         {
             let heap_raw = heap.raw();
             let mut entries: Vec<(u32, md::DescriptorRef, Option<&md::Descriptor>)> = state
                 .descriptors
                 .iter()
-                .filter(|(reference, _)| reference.heap.raw() == heap_raw)
+                .filter(|(reference, descriptor)| {
+                    reference.heap.raw() == heap_raw
+                        && match binding.heap {
+                            lampas_shader::HeapKind::Resource => {
+                                !matches!(descriptor, md::Descriptor::Sampler(_))
+                            }
+                            lampas_shader::HeapKind::Sampler => {
+                                matches!(descriptor, md::Descriptor::Sampler(_))
+                            }
+                        }
+                })
                 .map(|(reference, descriptor)| (reference.index, *reference, Some(descriptor)))
                 .collect();
             entries.sort_by_key(|(index, _, _)| *index);
@@ -3004,7 +3021,7 @@ fn d3d12_add_heap_bindings(
                     .map(|(index, reference, descriptor)| (Some(index), reference, descriptor)),
             );
         }
-        let use_targets = binding.heap == lampas_shader::HeapKind::Resource && !targets.is_empty();
+        let use_targets = !targets.is_empty();
         if !use_targets {
             report.bindings.push(BindingReport {
                 stage,
@@ -3022,6 +3039,18 @@ fn d3d12_add_heap_bindings(
         }
         for (index, reference, descriptor) in targets {
             let index_text = index.map_or_else(|| "dynamic".to_owned(), |value| value.to_string());
+            let mut detail = format!(
+                "heap={} index={index_text} descriptor={}:{}",
+                binding.heap.name(),
+                crate::adapter::format::reference(reference.heap),
+                reference.index
+            );
+            if let Some(md::Descriptor::Sampler(desc)) = descriptor {
+                detail.push_str(&format!(
+                    " filter={:#x} address={}/{}/{}",
+                    desc.filter, desc.address_u, desc.address_v, desc.address_w
+                ));
+            }
             let mut entry = BindingReport {
                 stage,
                 kind,
@@ -3031,12 +3060,7 @@ fn d3d12_add_heap_bindings(
                 resource: None,
                 offset: 0,
                 size: binding.size.map(u64::from),
-                detail: Some(format!(
-                    "heap={} index={index_text} descriptor={}:{}",
-                    binding.heap.name(),
-                    crate::adapter::format::reference(reference.heap),
-                    reference.index
-                )),
+                detail: Some(detail),
                 access: role,
             };
             if let Some(descriptor) = descriptor {
@@ -5263,10 +5287,16 @@ pub fn shader_instrumentation_view(
 }
 
 pub fn profile_view(capture: &Capture, frame: u32, profile: &Profile) -> crate::view::ProfileView {
-    let gpu = profile
-        .samples
-        .as_ref()
-        .map(|samples| crate::view::GpuProfileView::new(&profile_gpu(capture, frame, samples)));
+    let gpu = match &profile.samples {
+        Some(samples) => Some(crate::view::GpuProfileView::new(
+            &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
+        )),
+        None if !profile.diagnostics.is_empty() => Some(crate::view::GpuProfileView::new(
+            &lampas_model::profile::GpuProfile::default()
+                .with_diagnostics(profile.diagnostics.clone()),
+        )),
+        None => None,
+    };
     crate::view::ProfileView::new(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
@@ -5286,10 +5316,16 @@ pub fn profile_view(capture: &Capture, frame: u32, profile: &Profile) -> crate::
 }
 
 pub fn profile_text(capture: &Capture, frame: u32, profile: &Profile) -> String {
-    let gpu = profile
-        .samples
-        .as_ref()
-        .map(|samples| profile_gpu(capture, frame, samples));
+    let gpu = match &profile.samples {
+        Some(samples) => {
+            Some(profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()))
+        }
+        None if !profile.diagnostics.is_empty() => Some(
+            lampas_model::profile::GpuProfile::default()
+                .with_diagnostics(profile.diagnostics.clone()),
+        ),
+        None => None,
+    };
     crate::adapter::query_report::replay_profile_text(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),

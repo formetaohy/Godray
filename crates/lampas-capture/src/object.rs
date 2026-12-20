@@ -4284,6 +4284,158 @@ pub unsafe extern "system" fn destroy_command_pool(
     state::destroy_command_pool_shared(handle_of(command_pool));
 }
 
+#[repr(C)]
+struct QueryPoolPerformanceCreateInfoKhr {
+    s_type: i32,
+    p_next: *const std::ffi::c_void,
+    queue_family_index: u32,
+    counter_index_count: u32,
+    p_counter_indices: *const u32,
+}
+
+const STRUCTURE_TYPE_QUERY_POOL_PERFORMANCE_CREATE_INFO_KHR: i32 = 1_000_116_002;
+
+fn fetch_performance_counters(
+    device: vk::Device,
+    queue_family_index: u32,
+    indices: &[u32],
+) -> (Vec<lampas_model::vulkan::PerformanceCounter>, Option<u32>) {
+    let mut passes = None;
+    let physical = state::physical_device_of_shared(device);
+    let next = physical
+        .and_then(state::instance_for_physical_device)
+        .and_then(state::instance_next);
+    if let (Some(physical), Some(next)) = (physical, next) {
+        let mut out = Vec::with_capacity(indices.len());
+        let mut enumerated = Vec::new();
+        let mut enumerate_failed = false;
+        if let Some(call) =
+            next.enumerate_physical_device_queue_family_performance_query_counters_khr
+        {
+            let mut count = 0u32;
+            let result = unsafe {
+                call(
+                    physical,
+                    queue_family_index,
+                    &mut count,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == vk::Result::SUCCESS && count != 0 {
+                let mut counters = vec![vk::PerformanceCounterKHR::default(); count as usize];
+                let mut descriptions =
+                    vec![vk::PerformanceCounterDescriptionKHR::default(); count as usize];
+                let result = unsafe {
+                    call(
+                        physical,
+                        queue_family_index,
+                        &mut count,
+                        counters.as_mut_ptr(),
+                        descriptions.as_mut_ptr(),
+                    )
+                };
+                if result == vk::Result::SUCCESS {
+                    counters.truncate(count as usize);
+                    descriptions.truncate(count as usize);
+                    enumerated.extend(counters.into_iter().zip(descriptions).enumerate().map(
+                        |(index, (counter, description))| {
+                            lampas_model::vulkan::PerformanceCounter {
+                                index: index as u32,
+                                name: description
+                                    .name_as_c_str()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|_| format!("performance counter {index}")),
+                                category: description
+                                    .category_as_c_str()
+                                    .map(|category| category.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                description: description
+                                    .description_as_c_str()
+                                    .map(|text| text.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                unit: counter.unit.as_raw() as u32,
+                                scope: counter.scope.as_raw() as u32,
+                                storage: counter.storage.as_raw() as u32,
+                            }
+                        },
+                    ));
+                } else {
+                    enumerate_failed = true;
+                }
+            } else {
+                enumerate_failed = result != vk::Result::SUCCESS;
+            }
+        } else {
+            enumerate_failed = true;
+        }
+        if enumerate_failed && !indices.is_empty() {
+            state::warning_now(format!(
+                "performance counters of queue family {queue_family_index} could not be enumerated, so the query pool falls back to index names and 64-bit storage"
+            ));
+        }
+        for &index in indices {
+            if let Some(counter) = enumerated.iter().find(|counter| counter.index == index) {
+                out.push(counter.clone());
+            } else {
+                if !enumerate_failed {
+                    state::warning_now(format!(
+                        "performance counter index {index} of queue family {queue_family_index} was not reported by the driver"
+                    ));
+                }
+                out.push(lampas_model::vulkan::PerformanceCounter {
+                    index,
+                    name: format!("performance counter {index}"),
+                    category: String::new(),
+                    description: String::new(),
+                    unit: 0,
+                    scope: 0,
+                    storage: lampas_model::vulkan::query::PERFORMANCE_COUNTER_STORAGE_UINT64,
+                });
+            }
+        }
+        if let Some(call) = next.get_physical_device_queue_family_performance_query_passes_khr {
+            let info = vk::QueryPoolPerformanceCreateInfoKHR::default()
+                .queue_family_index(queue_family_index)
+                .counter_indices(indices);
+            let mut value = 0u32;
+            unsafe { call(physical, &info, &mut value) };
+            if value != 0 {
+                passes = Some(value);
+            } else if !indices.is_empty() {
+                state::warning_now(format!(
+                    "performance query passes of queue family {queue_family_index} were reported as zero"
+                ));
+            }
+        } else if !indices.is_empty() {
+            state::warning_now(format!(
+                "performance query passes of queue family {queue_family_index} could not be determined because the extension entry point is unavailable"
+            ));
+        }
+        return (out, passes);
+    }
+    if !indices.is_empty() {
+        state::warning_now(format!(
+            "performance counters of queue family {queue_family_index} could not be queried from the device, so the query pool falls back to index names and 64-bit storage"
+        ));
+    }
+    (
+        indices
+            .iter()
+            .map(|&index| lampas_model::vulkan::PerformanceCounter {
+                index,
+                name: format!("performance counter {index}"),
+                category: String::new(),
+                description: String::new(),
+                unit: 0,
+                scope: 0,
+                storage: lampas_model::vulkan::query::PERFORMANCE_COUNTER_STORAGE_UINT64,
+            })
+            .collect(),
+        passes,
+    )
+}
+
 pub unsafe extern "system" fn create_query_pool(
     device: vk::Device,
     create_info: *const vk::QueryPoolCreateInfo<'_>,
@@ -4326,22 +4478,51 @@ pub unsafe extern "system" fn create_query_pool(
         }
         _ => QueryKind::Other,
     };
-    let (video_profile, video_encode_feedback, video_encode_per_partition_feedback) =
-        if kind == QueryKind::VideoEncodeFeedback {
-            let Some(captured) =
-                (unsafe { crate::video::capture_video_encode_feedback_query_pool(info) })
-            else {
-                return result;
-            };
-            (
-                Some(captured.profile),
-                Some(captured.encode_feedback_flags),
-                captured.per_partition_feedback,
-            )
-        } else {
-            crate::translate::unmodeled_chain("vkCreateQueryPool", info.p_next, &[]);
-            (None, None, None)
+    let mut performance_counters = Vec::new();
+    let mut performance_queue_family = None;
+    let mut performance_passes = None;
+    let (video_profile, video_encode_feedback, video_encode_per_partition_feedback) = if kind
+        == QueryKind::VideoEncodeFeedback
+    {
+        let Some(captured) =
+            (unsafe { crate::video::capture_video_encode_feedback_query_pool(info) })
+        else {
+            return result;
         };
+        (
+            Some(captured.profile),
+            Some(captured.encode_feedback_flags),
+            captured.per_partition_feedback,
+        )
+    } else if kind == QueryKind::Performance {
+        let performance = unsafe {
+            crate::ffi::chain_find::<QueryPoolPerformanceCreateInfoKhr>(
+                info.p_next.cast(),
+                STRUCTURE_TYPE_QUERY_POOL_PERFORMANCE_CREATE_INFO_KHR,
+            )
+        };
+        if let Some(performance) = performance {
+            let performance = unsafe { &*performance };
+            if performance.counter_index_count != 0 && !performance.p_counter_indices.is_null() {
+                let indices = unsafe {
+                    std::slice::from_raw_parts(
+                        performance.p_counter_indices,
+                        performance.counter_index_count as usize,
+                    )
+                }
+                .to_vec();
+                let (counters, passes) =
+                    fetch_performance_counters(device, performance.queue_family_index, &indices);
+                performance_counters = counters;
+                performance_queue_family = Some(performance.queue_family_index);
+                performance_passes = passes;
+            }
+        }
+        (None, None, None)
+    } else {
+        crate::translate::unmodeled_chain("vkCreateQueryPool", info.p_next, &[]);
+        (None, None, None)
+    };
     state::register_object_shared(
         device,
         ObjectKind::QueryPool,
@@ -4355,6 +4536,9 @@ pub unsafe extern "system" fn create_query_pool(
             video_profile,
             video_encode_feedback,
             video_encode_per_partition_feedback,
+            performance_counters,
+            performance_queue_family,
+            performance_passes,
         }),
         ResourceEntry::Pool {
             device: device.as_raw() as usize,

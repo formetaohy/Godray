@@ -1,7 +1,7 @@
 use lampas_core::ObjectId;
 use lampas_core::binary::{Reader, Writer};
 
-use crate::codec::{get_vec, put_vec};
+use crate::codec::{get_bytes, get_vec, put_bytes, put_vec};
 use crate::error::Result;
 use crate::vulkan::video::VideoProfile;
 
@@ -131,6 +131,74 @@ pub fn statistics_names(statistics: u32) -> Vec<&'static str> {
         .collect()
 }
 
+pub const PERFORMANCE_COUNTER_STORAGE_INT32: u32 = 0;
+pub const PERFORMANCE_COUNTER_STORAGE_INT64: u32 = 1;
+pub const PERFORMANCE_COUNTER_STORAGE_UINT32: u32 = 2;
+pub const PERFORMANCE_COUNTER_STORAGE_UINT64: u32 = 3;
+pub const PERFORMANCE_COUNTER_STORAGE_FLOAT32: u32 = 4;
+pub const PERFORMANCE_COUNTER_STORAGE_FLOAT64: u32 = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerformanceCounter {
+    pub index: u32,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub unit: u32,
+    pub scope: u32,
+    pub storage: u32,
+}
+
+impl PerformanceCounter {
+    pub fn value(&self, raw: u64) -> u64 {
+        match self.storage {
+            PERFORMANCE_COUNTER_STORAGE_INT32 => (raw as u32 as i32).max(0) as u64,
+            PERFORMANCE_COUNTER_STORAGE_INT64 => (raw as i64).max(0) as u64,
+            PERFORMANCE_COUNTER_STORAGE_UINT32 => u64::from(raw as u32),
+            PERFORMANCE_COUNTER_STORAGE_FLOAT32 => {
+                let value = f64::from(f32::from_bits(raw as u32));
+                if value.is_finite() {
+                    value.max(0.0).round() as u64
+                } else {
+                    0
+                }
+            }
+            PERFORMANCE_COUNTER_STORAGE_FLOAT64 => {
+                let value = f64::from_bits(raw);
+                if value.is_finite() {
+                    value.max(0.0).round() as u64
+                } else {
+                    0
+                }
+            }
+            _ => raw,
+        }
+    }
+
+    fn encode(&self, writer: &mut Writer) -> Result<()> {
+        writer.u32(self.index);
+        put_bytes(writer, self.name.as_bytes())?;
+        put_bytes(writer, self.category.as_bytes())?;
+        put_bytes(writer, self.description.as_bytes())?;
+        writer.u32(self.unit);
+        writer.u32(self.scope);
+        writer.u32(self.storage);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            index: reader.u32()?,
+            name: String::from_utf8_lossy(&get_bytes(reader)?).into_owned(),
+            category: String::from_utf8_lossy(&get_bytes(reader)?).into_owned(),
+            description: String::from_utf8_lossy(&get_bytes(reader)?).into_owned(),
+            unit: reader.u32()?,
+            scope: reader.u32()?,
+            storage: reader.u32()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QueryPool {
     pub kind: QueryKind,
@@ -141,6 +209,9 @@ pub struct QueryPool {
     pub video_profile: Option<VideoProfile>,
     pub video_encode_feedback: Option<u32>,
     pub video_encode_per_partition_feedback: Option<(u32, u32)>,
+    pub performance_counters: Vec<PerformanceCounter>,
+    pub performance_queue_family: Option<u32>,
+    pub performance_passes: Option<u32>,
 }
 
 impl QueryPool {
@@ -149,11 +220,14 @@ impl QueryPool {
             QueryKind::VideoEncodeFeedback => self
                 .video_encode_feedback
                 .map_or(0, |flags| flags.count_ones()),
+            QueryKind::Performance => u32::try_from(self.performance_counters.len())
+                .ok()
+                .filter(|count| *count != 0)
+                .unwrap_or(1),
             QueryKind::Occlusion
             | QueryKind::PipelineStatistics
             | QueryKind::Timestamp
             | QueryKind::TransformFeedback
-            | QueryKind::Performance
             | QueryKind::AccelerationStructureProperties
             | QueryKind::Other => self.kind.counters(self.statistics),
         }
@@ -171,6 +245,15 @@ impl QueryPool {
     }
 
     pub fn result_layout(&self, wide: bool, availability: bool) -> QueryResultLayout {
+        if self.kind == QueryKind::Performance {
+            let counters = self.counters();
+            return QueryResultLayout {
+                width: 8,
+                primary: counters,
+                counters,
+                availability: false,
+            };
+        }
         QueryResultLayout {
             width: if wide { 8 } else { 4 },
             primary: self.counters(),
@@ -200,20 +283,44 @@ impl QueryPool {
         (flags & (1 << 9) != 0).then(|| (flags & ((1 << 9) - 1)).count_ones())
     }
 
-    pub fn counter_names(&self) -> Vec<&'static str> {
+    pub fn counter_names(&self) -> Vec<String> {
         match self.kind {
-            QueryKind::Occlusion => vec!["samples"],
-            QueryKind::Timestamp => vec!["ticks"],
-            QueryKind::TransformFeedback => vec!["primitives written", "primitives generated"],
-            QueryKind::Performance | QueryKind::Other => vec!["value"],
-            QueryKind::AccelerationStructureProperties => vec!["bytes"],
-            QueryKind::PipelineStatistics => statistics_names(self.statistics),
+            QueryKind::Occlusion => vec!["samples".to_owned()],
+            QueryKind::Timestamp => vec!["ticks".to_owned()],
+            QueryKind::TransformFeedback => vec![
+                "primitives written".to_owned(),
+                "primitives generated".to_owned(),
+            ],
+            QueryKind::Performance => {
+                if self.performance_counters.is_empty() {
+                    vec!["value".to_owned()]
+                } else {
+                    let mut names: Vec<String> = self
+                        .performance_counters
+                        .iter()
+                        .map(|counter| counter.name.clone())
+                        .collect();
+                    let mut seen = std::collections::BTreeSet::new();
+                    for (index, name) in names.iter_mut().enumerate() {
+                        if !seen.insert(name.clone()) {
+                            *name = format!("{name} #{}", index + 1);
+                        }
+                    }
+                    names
+                }
+            }
+            QueryKind::Other => vec!["value".to_owned()],
+            QueryKind::AccelerationStructureProperties => vec!["bytes".to_owned()],
+            QueryKind::PipelineStatistics => statistics_names(self.statistics)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             QueryKind::VideoEncodeFeedback => {
                 let flags = self.video_encode_feedback.unwrap_or(0);
                 let mut names = Vec::new();
                 for (bit, name) in VIDEO_ENCODE_FEEDBACK_NAMES.into_iter().enumerate() {
                     if flags & (1 << bit) != 0 {
-                        names.push(name);
+                        names.push(name.to_owned());
                     }
                 }
                 names
@@ -249,6 +356,23 @@ impl QueryPool {
             }
             None => writer.bool(false),
         }
+        put_vec(writer, &self.performance_counters, |writer, counter| {
+            counter.encode(writer)
+        })?;
+        match self.performance_queue_family {
+            Some(family) => {
+                writer.bool(true);
+                writer.u32(family);
+            }
+            None => writer.bool(false),
+        }
+        match self.performance_passes {
+            Some(passes) => {
+                writer.bool(true);
+                writer.u32(passes);
+            }
+            None => writer.bool(false),
+        }
         Ok(())
     }
 
@@ -276,6 +400,17 @@ impl QueryPool {
             },
             video_encode_per_partition_feedback: if reader.bool()? {
                 Some((reader.u32()?, reader.u32()?))
+            } else {
+                None
+            },
+            performance_counters: get_vec(reader, PerformanceCounter::decode)?,
+            performance_queue_family: if reader.bool()? {
+                Some(reader.u32()?)
+            } else {
+                None
+            },
+            performance_passes: if reader.bool()? {
+                Some(reader.u32()?)
             } else {
                 None
             },
@@ -799,5 +934,96 @@ impl FenceObject {
         Ok(Self {
             signaled: reader.bool()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod performance_query_tests {
+    use super::*;
+
+    fn counter(storage: u32) -> PerformanceCounter {
+        PerformanceCounter {
+            index: 0,
+            name: "counter".to_owned(),
+            category: "category".to_owned(),
+            description: "description".to_owned(),
+            unit: 0,
+            scope: 0,
+            storage,
+        }
+    }
+
+    #[test]
+    fn performance_counter_values_follow_storage_types() {
+        assert_eq!(
+            counter(PERFORMANCE_COUNTER_STORAGE_INT32).value(u64::from(u32::MAX)),
+            0
+        );
+        assert_eq!(counter(PERFORMANCE_COUNTER_STORAGE_INT32).value(7), 7);
+        assert_eq!(
+            counter(PERFORMANCE_COUNTER_STORAGE_INT64).value(u64::MAX),
+            0
+        );
+        assert_eq!(counter(PERFORMANCE_COUNTER_STORAGE_INT64).value(9), 9);
+        assert_eq!(
+            counter(PERFORMANCE_COUNTER_STORAGE_UINT32).value(0x1_0000_0007),
+            7
+        );
+        assert_eq!(
+            counter(PERFORMANCE_COUNTER_STORAGE_UINT64).value(0x1_0000_0007),
+            0x1_0000_0007
+        );
+        let float = |value: f32| {
+            counter(PERFORMANCE_COUNTER_STORAGE_FLOAT32).value(u64::from(value.to_bits()))
+        };
+        assert_eq!(float(12.5), 13);
+        assert_eq!(float(f32::NAN), 0);
+        let double =
+            |value: f64| counter(PERFORMANCE_COUNTER_STORAGE_FLOAT64).value(value.to_bits());
+        assert_eq!(double(2.25), 2);
+        assert_eq!(double(f64::INFINITY), 0);
+    }
+
+    #[test]
+    fn performance_query_pool_round_trips_metadata_and_layout() {
+        let pool = QueryPool {
+            kind: QueryKind::Performance,
+            query_type: 2,
+            count: 4,
+            statistics: 0,
+            flags: 0,
+            video_profile: None,
+            video_encode_feedback: None,
+            video_encode_per_partition_feedback: None,
+            performance_counters: vec![
+                PerformanceCounter {
+                    index: 3,
+                    name: "cycles".to_owned(),
+                    ..counter(PERFORMANCE_COUNTER_STORAGE_UINT64)
+                },
+                PerformanceCounter {
+                    index: 9,
+                    name: "stall".to_owned(),
+                    ..counter(PERFORMANCE_COUNTER_STORAGE_FLOAT64)
+                },
+            ],
+            performance_queue_family: Some(1),
+            performance_passes: Some(2),
+        };
+        assert_eq!(pool.counters(), 2);
+        assert_eq!(pool.counter_names(), vec!["cycles", "stall"]);
+        let layout = pool.result_layout(false, true);
+        assert_eq!(layout.width, 8);
+        assert_eq!(layout.primary, 2);
+        assert_eq!(layout.counters, 2);
+        assert!(!layout.availability);
+        assert_eq!(layout.slot(), 16);
+        let mut writer = Writer::new();
+        pool.encode(&mut writer).unwrap();
+        let bytes = writer.finish();
+        let decoded = QueryPool::decode(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(decoded.performance_counters, pool.performance_counters);
+        assert_eq!(decoded.performance_queue_family, Some(1));
+        assert_eq!(decoded.performance_passes, Some(2));
     }
 }

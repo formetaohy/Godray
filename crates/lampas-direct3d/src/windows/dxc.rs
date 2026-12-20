@@ -269,10 +269,64 @@ fn result_output(result: &ComPtr) -> Result<Vec<u8>, String> {
     blob_bytes(&ComPtr(output))
 }
 
+const IR_CACHE_LIMIT: usize = 64;
+
+type IrCache = std::sync::Mutex<std::collections::VecDeque<(u64, Vec<u8>, String)>>;
+
+fn ir_key(bytecode: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytecode.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn ir_cache() -> &'static IrCache {
+    static CACHE: OnceLock<IrCache> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn cached_ir(key: u64, bytecode: &[u8]) -> Option<String> {
+    let cache = ir_cache().lock().ok()?;
+    cache
+        .iter()
+        .position(|(entry_key, entry_bytes, _)| {
+            *entry_key == key && entry_bytes.as_slice() == bytecode
+        })
+        .map(|position| cache[position].2.clone())
+}
+
+fn store_cached_ir(key: u64, bytecode: &[u8], ir: &str) {
+    let Ok(mut cache) = ir_cache().lock() else {
+        return;
+    };
+    if let Some(position) = cache.iter().position(|(entry_key, entry_bytes, _)| {
+        *entry_key == key && entry_bytes.as_slice() == bytecode
+    }) {
+        if let Some(entry) = cache.remove(position) {
+            cache.push_back(entry);
+        }
+        return;
+    }
+    if cache.len() >= IR_CACHE_LIMIT {
+        cache.pop_front();
+    }
+    cache.push_back((key, bytecode.to_vec(), ir.to_owned()));
+}
+
 pub fn disassemble_ir(bytecode: &[u8]) -> Result<String, String> {
     if bytecode.is_empty() {
         return Err("Direct3D 12 shader bytecode is empty".to_owned());
     }
+    let key = ir_key(bytecode);
+    if let Some(ir) = cached_ir(key, bytecode) {
+        return Ok(ir);
+    }
+    let ir = disassemble_ir_uncached(bytecode)?;
+    store_cached_ir(key, bytecode, &ir);
+    Ok(ir)
+}
+
+fn disassemble_ir_uncached(bytecode: &[u8]) -> Result<String, String> {
     let compiler = create_instance(CLSID_DXC_COMPILER, IID_DXC_COMPILER3)?;
     let disassemble = unsafe {
         slot::<

@@ -190,12 +190,68 @@ fn binding_label(shader: &ShaderReflection, binding: &BindingReflection) -> Stri
     )
 }
 
+enum LayoutCandidate<'a> {
+    Binding(&'a BindingReflection),
+    Heap(&'a crate::reflection::HeapBindingReflection),
+}
+
+impl<'a> LayoutCandidate<'a> {
+    fn layout(&self) -> Option<&'a LayoutType> {
+        match self {
+            Self::Binding(binding) => binding.layout.as_ref(),
+            Self::Heap(binding) => binding.layout.as_ref(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Binding(binding) => &binding.name,
+            Self::Heap(binding) => &binding.name,
+        }
+    }
+
+    fn matches(&self, filter: &str) -> bool {
+        if self.name() == filter {
+            return true;
+        }
+        match self {
+            Self::Binding(binding) => binding_matches(binding, filter),
+            Self::Heap(binding) => {
+                let filter = filter.strip_prefix("heap=").unwrap_or(filter);
+                filter == binding.heap
+                    || binding.index.is_some_and(|index| {
+                        filter.parse::<u32>() == Ok(index)
+                            || filter.split_once(':').is_some_and(|(heap, slot)| {
+                                heap == binding.heap && slot.parse::<u32>() == Ok(index)
+                            })
+                    })
+            }
+        }
+    }
+
+    fn label(&self, shader: &ShaderReflection) -> String {
+        match self {
+            Self::Binding(binding) => binding_label(shader, binding),
+            Self::Heap(binding) => format!(
+                "{} heap={} index={} name={} kind={}",
+                shader.label,
+                binding.heap,
+                binding
+                    .index
+                    .map_or_else(|| "dynamic".to_owned(), |index| index.to_string()),
+                quote(&binding.name),
+                quote(&binding.kind)
+            ),
+        }
+    }
+}
+
 pub fn resolve_reflection_layout(
     shaders: &[ShaderReflection],
     shader_filter: Option<&str>,
     binding_filter: Option<&str>,
 ) -> Result<ReflectedLayout, Error> {
-    let bindings: Vec<(&ShaderReflection, &BindingReflection)> = shaders
+    let bindings: Vec<(&ShaderReflection, LayoutCandidate<'_>)> = shaders
         .iter()
         .filter(|shader| {
             shader_filter
@@ -206,17 +262,24 @@ pub fn resolve_reflection_layout(
                 .bindings
                 .iter()
                 .filter(|binding| binding.kind.contains("buffer"))
-                .map(move |binding| (shader, binding))
+                .map(move |binding| (shader, LayoutCandidate::Binding(binding)))
+                .chain(
+                    shader
+                        .heap_bindings
+                        .iter()
+                        .filter(|binding| binding.kind.contains("buffer"))
+                        .map(move |binding| (shader, LayoutCandidate::Heap(binding))),
+                )
         })
         .collect();
-    let selected: Vec<(&ShaderReflection, &BindingReflection)> = match binding_filter {
+    let selected: Vec<(&ShaderReflection, LayoutCandidate<'_>)> = match binding_filter {
         Some(filter) => bindings
             .into_iter()
-            .filter(|(_, binding)| binding_matches(binding, filter))
+            .filter(|(_, binding)| binding.matches(filter))
             .collect(),
         None => bindings
             .into_iter()
-            .filter(|(_, binding)| binding.layout.is_some())
+            .filter(|(_, binding)| binding.layout().is_some())
             .collect(),
     };
     if selected.is_empty() {
@@ -235,35 +298,47 @@ pub fn resolve_reflection_layout(
         let choices: Vec<String> = selected
             .iter()
             .take(8)
-            .map(|(shader, binding)| binding_label(shader, binding))
+            .map(|(shader, binding)| binding.label(shader))
             .collect();
         return Err(Error::Layout(format!(
             "shader layout selection is ambiguous; select --binding from {}",
             choices.join("; ")
         )));
     }
-    let (shader, binding) = selected[0];
-    let Some(layout) = binding.layout.as_ref() else {
+    let (shader, binding) = &selected[0];
+    let Some(layout) = binding.layout() else {
         return Err(Error::Layout(format!(
             "{} has no reflection layout; pass --format and optional --stride",
-            binding_label(shader, binding)
+            binding.label(shader)
         )));
     };
     let stride = layout.size();
     if stride == 0 && !layout.has_runtime_array() {
         return Err(Error::Layout(format!(
             "{} has an empty reflection layout",
-            binding_label(shader, binding)
+            binding.label(shader)
         )));
     }
-    let description = format!(
-        "shader={} binding={}:{} name={} type={}",
-        shader.label,
-        binding.set,
-        binding.binding,
-        quote(&binding.name),
-        quote(&layout.type_name())
-    );
+    let description = match binding {
+        LayoutCandidate::Binding(binding) => format!(
+            "shader={} binding={}:{} name={} type={}",
+            shader.label,
+            binding.set,
+            binding.binding,
+            quote(&binding.name),
+            quote(&layout.type_name())
+        ),
+        LayoutCandidate::Heap(binding) => format!(
+            "shader={} heap={} index={} name={} type={}",
+            shader.label,
+            binding.heap,
+            binding
+                .index
+                .map_or_else(|| "dynamic".to_owned(), |index| index.to_string()),
+            quote(&binding.name),
+            quote(&layout.type_name())
+        ),
+    };
     Ok(ReflectedLayout {
         layout: layout.clone(),
         stride,

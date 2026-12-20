@@ -1070,19 +1070,9 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
         .into_iter()
         .map(|sample| (sample.event, sample))
         .collect();
-    let mut pass_of: Vec<Option<u32>> = vec![None; model.events.len()];
-    let mut stack: Vec<(u32, u32)> = Vec::new();
-    for (index, event) in model.events.iter().enumerate() {
-        while stack.last().is_some_and(|(depth, _)| *depth >= event.depth) {
-            stack.pop();
-        }
-        pass_of[index] = stack.last().map(|(_, id)| *id);
-        if event.kind == lampas_frame::EventKind::Pass {
-            stack.push((event.depth, event.id.raw()));
-        }
-    }
+    let mut diagnostics = data.diagnostics;
     let mut spans = Vec::new();
-    for (index, event) in model.events.iter().enumerate() {
+    for event in model.events.iter() {
         if event.command_end == 0 {
             continue;
         }
@@ -1094,17 +1084,81 @@ fn profile_report(model: &lampas_frame::Frame, data: crate::profile::ProfileData
         let counters = sample
             .map(|sample| sample.counters.clone())
             .unwrap_or_default();
+        let pass = event.pass.map(|(pass, _)| model.events[pass].id.raw());
         spans.push(ProfileSpan {
             event: event.id.raw(),
             kind,
             depth: event.depth,
-            pass: pass_of[index],
+            pass,
             label: event.label.clone(),
             nanos,
             counters,
         });
     }
-    Profile::new(spans)
+    let counters_requested = data.captured.is_some();
+    if let Some(captured) = data.captured {
+        attach_captured_counters(&mut spans, &captured, &mut diagnostics);
+    }
+    let mut profile = Profile::new(spans);
+    if counters_requested && profile.spans.iter().all(|span| span.counters.is_empty()) {
+        diagnostics.push(
+            "profile --counters found no counters for this frame; the device or queue family may not support the requested counters".to_owned(),
+        );
+    }
+    profile.diagnostics.extend(diagnostics);
+    profile
+}
+
+fn attach_captured_counters(
+    spans: &mut [ProfileSpan],
+    captured: &lampas_frame::counters::CapturedCounters,
+    diagnostics: &mut Vec<String>,
+) {
+    let index_by_event: BTreeMap<u32, usize> = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| (span.event, index))
+        .collect();
+    for sample in &captured.samples {
+        let events: Vec<usize> = sample
+            .begin_event
+            .map(|begin| {
+                let end = sample.end_event.unwrap_or(begin);
+                spans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, span)| {
+                        span.kind != lampas_model::profile::ProfileKind::Pass
+                            && span.event >= begin
+                            && span.event <= end
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target = match events.as_slice() {
+            [only] => Some(*only),
+            _ => sample
+                .pass
+                .and_then(|pass| index_by_event.get(&pass).copied())
+                .or_else(|| events.first().copied()),
+        };
+        match target {
+            Some(index) => lampas_frame::counters::merge_span_counters(
+                &mut spans[index].counters,
+                &sample.counters,
+            ),
+            None => diagnostics.push(format!(
+                "captured counters from {} do not overlap any profiled pass or event",
+                sample.label
+            )),
+        }
+    }
+    for diagnostic in &captured.diagnostics {
+        if !diagnostics.contains(diagnostic) {
+            diagnostics.push(diagnostic.clone());
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -10373,8 +10427,12 @@ impl Replayer {
         }
         if profiling {
             profile_samples.sort_by_key(|sample| sample.event);
+            let captured =
+                profile_counters.then(|| lampas_frame::counters::captured_counters(capture, model));
             self.profile_data = Some(crate::profile::ProfileData {
                 samples: profile_samples,
+                captured,
+                diagnostics: Vec::new(),
             });
         }
         for item in recorded.into_iter().flatten() {
@@ -10936,16 +10994,11 @@ impl Replayer {
             return;
         }
         let result = vk::QueryResultFlags::from_raw(flags);
-        let element = match result.contains(vk::QueryResultFlags::TYPE_64) {
-            true => 8,
-            false => 4,
-        };
-        let counters = u64::from(query_pool.result_counters().max(1));
         let availability = result.contains(vk::QueryResultFlags::WITH_AVAILABILITY)
             || result.contains(vk::QueryResultFlags::WITH_STATUS_KHR);
-        let packed = counters
-            .saturating_add(u64::from(availability))
-            .saturating_mul(element);
+        let packed = query_pool
+            .result_layout(result.contains(vk::QueryResultFlags::TYPE_64), availability)
+            .slot();
         let stride = match stride {
             0 => packed,
             value => value,

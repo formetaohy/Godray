@@ -265,6 +265,20 @@ pub type FnGetPhysicalDeviceImageFormatProperties = unsafe extern "system" fn(
     *mut vk::ImageFormatProperties,
 ) -> vk::Result;
 
+pub type FnEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKhr =
+    unsafe extern "system" fn(
+        vk::PhysicalDevice,
+        u32,
+        *mut u32,
+        *mut vk::PerformanceCounterKHR<'_>,
+        *mut vk::PerformanceCounterDescriptionKHR<'_>,
+    ) -> vk::Result;
+pub type FnGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKhr = unsafe extern "system" fn(
+    vk::PhysicalDevice,
+    *const vk::QueryPoolPerformanceCreateInfoKHR<'_>,
+    *mut u32,
+);
+
 #[derive(Clone, Copy)]
 pub struct InstanceNext {
     pub instance: vk::Instance,
@@ -288,6 +302,10 @@ pub struct InstanceNext {
     pub get_physical_device_internal_handle_nv: Option<FnGetPhysicalDeviceInternalHandleNv>,
     pub enumerate_physical_device_shader_instrumentation_metrics_arm:
         Option<FnEnumeratePhysicalDeviceShaderInstrumentationMetricsArm>,
+    pub enumerate_physical_device_queue_family_performance_query_counters_khr:
+        Option<FnEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKhr>,
+    pub get_physical_device_queue_family_performance_query_passes_khr:
+        Option<FnGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKhr>,
     pub get_physical_device_surface_capabilities: Option<FnGetPhysicalDeviceSurfaceCapabilities>,
     pub get_physical_device_calibrateable_time_domains:
         Option<FnGetPhysicalDeviceCalibrateableTimeDomains>,
@@ -389,6 +407,18 @@ impl InstanceNext {
                         get_instance_proc_addr,
                         instance,
                         c"vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM",
+                    ),
+                enumerate_physical_device_queue_family_performance_query_counters_khr:
+                    instance_function_optional(
+                        get_instance_proc_addr,
+                        instance,
+                        c"vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR",
+                    ),
+                get_physical_device_queue_family_performance_query_passes_khr:
+                    instance_function_optional(
+                        get_instance_proc_addr,
+                        instance,
+                        c"vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR",
                     ),
                 get_physical_device_surface_capabilities: load_alias!(
                     c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"

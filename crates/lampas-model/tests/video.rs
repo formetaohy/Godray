@@ -767,15 +767,18 @@ fn query_pool_video_encode_feedback_round_trips() {
         video_profile: Some(all_profiles().remove(1)),
         video_encode_feedback: Some(0x1 | 0x2 | 0x8 | 0x200),
         video_encode_per_partition_feedback: Some((4, 0x1 | 0x2 | 0x4)),
+        performance_counters: Vec::new(),
+        performance_queue_family: None,
+        performance_passes: None,
     };
     assert_eq!(pool.counters(), 4);
     assert_eq!(
         pool.counter_names(),
         vec![
-            "bitstream buffer offset",
-            "bitstream bytes written",
-            "average quantization",
-            "picture partition count",
+            "bitstream buffer offset".to_owned(),
+            "bitstream bytes written".to_owned(),
+            "average quantization".to_owned(),
+            "picture partition count".to_owned(),
         ]
     );
     assert_eq!(pool.partition_capacity(), 12);

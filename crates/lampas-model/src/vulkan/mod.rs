@@ -125,8 +125,9 @@ pub use present_timing::{
 };
 pub use push_bank::PushConstantBankProperties;
 pub use query::{
-    EventObject, FenceObject, QueryCalibration, QueryClock, QueryKind, QueryOrigin, QueryPool,
-    QueryRange, QueryResult, QueryResultLayout, TimeDomain, statistics_names,
+    EventObject, FenceObject, PerformanceCounter, QueryCalibration, QueryClock, QueryKind,
+    QueryOrigin, QueryPool, QueryRange, QueryResult, QueryResultLayout, TimeDomain,
+    statistics_names,
 };
 pub use ray_tracing_invocation_reorder::RayTracingInvocationReorderProperties;
 pub use shader_tile_image::ShaderTileImageProperties;

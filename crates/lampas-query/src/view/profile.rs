@@ -31,6 +31,8 @@ pub struct GpuProfileView {
     pub total_nanos: f64,
     pub measured: usize,
     pub spans: Vec<ProfileSpanView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
 }
 
 impl GpuProfileView {
@@ -52,7 +54,7 @@ impl GpuProfileView {
                 counters: span
                     .counters
                     .iter()
-                    .map(|counter| (counter.counter.name().to_owned(), counter.value))
+                    .map(|counter| (counter.name().to_owned(), counter.value))
                     .collect(),
             })
             .collect();
@@ -60,6 +62,7 @@ impl GpuProfileView {
             total_nanos: profile.total_nanos,
             measured: profile.measured,
             spans,
+            diagnostics: profile.diagnostics.clone(),
         }
     }
 }
@@ -194,7 +197,11 @@ mod tests {
             json["gpu"]["spans"][1]["counters"]["fragment shader invocations"],
             128
         );
-        assert!(json["gpu"]["spans"][0].get("counters").is_none());
+        assert_eq!(
+            json["gpu"]["spans"][0]["counters"]["fragment shader invocations"],
+            128
+        );
+        assert!(json["gpu"]["spans"][2].get("counters").is_none());
         assert!(json["gpu"]["spans"][2]["nanos"].is_null());
         let gpu_only = ProfileView::gpu_only(7, &gpu);
         let json = serde_json::to_value(&gpu_only).unwrap();

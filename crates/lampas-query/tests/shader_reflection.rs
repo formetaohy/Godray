@@ -100,6 +100,7 @@ fn reflection_text_formats_entries_bindings_layouts_and_issues() {
             size: Some(16),
             index: Some(2),
             dynamic: false,
+            layout: None,
         }],
         push_constants: vec![PushConstantReflection {
             variable: 9,

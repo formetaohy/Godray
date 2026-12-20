@@ -9,7 +9,7 @@ use lampas_shader::ShaderStage;
 
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
-use crate::constants::{ConstantBinding, ConstantKind, Constants};
+use crate::constants::{ConstantBinding, ConstantKind, Constants, constant_window};
 
 #[derive(Clone, Copy)]
 struct BoundConstantBuffer {
@@ -322,18 +322,13 @@ pub fn constants_report_with_dynamic(
                 continue;
             };
             let offset = u64::from(bound.first_constant) * 16;
-            let requested = bound
-                .num_constants
-                .map(|count| u64::from(count) * 16)
-                .unwrap_or_else(|| u64::from(layout.size()));
+            let requested = bound.num_constants.map(|count| u64::from(count) * 16);
             let limit = buffer_width(capture, bound.buffer).unwrap_or(0);
-            let effective = if offset >= limit {
-                0
-            } else {
-                offset.saturating_add(requested).min(limit) - offset
-            };
+            let window = constant_window(&layout, offset, limit, requested);
+            let requested = window.requested;
+            let effective = window.effective;
             needed.insert(bound.buffer);
-            let issue = (effective < requested).then(|| {
+            let issue = window.short.then(|| {
                 format!(
                     "buffer {} holds {limit} bytes, shorter than the requested constant range at offset {offset}",
                     bound.buffer.raw()

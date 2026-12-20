@@ -77,6 +77,7 @@ pub struct Profile {
     pub total_nanos: u64,
     pub validation: Option<ValidationReport>,
     pub samples: Option<Vec<ProfileSample>>,
+    pub diagnostics: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -11988,6 +11989,16 @@ pub fn profile(
         Some(info) => Some(collect_validation(info)?),
         None => None,
     };
+    let mut diagnostics = Vec::new();
+    if counters
+        && !samples
+            .as_ref()
+            .is_some_and(|samples| samples.iter().any(|sample| !sample.counters.is_empty()))
+    {
+        diagnostics.push(
+            "profile --counters found no counters for this frame; the device or queue family may not support the requested counters".to_owned(),
+        );
+    }
     Ok(Profile {
         frame,
         phases: vec![
@@ -12014,6 +12025,7 @@ pub fn profile(
         total_nanos,
         validation,
         samples,
+        diagnostics,
     })
 }
 

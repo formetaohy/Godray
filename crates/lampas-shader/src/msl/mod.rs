@@ -1239,6 +1239,9 @@ impl<'a> Instrumenter<'a> {
             kind: variable_type.kind(),
             components: variable_type.components,
             memory: TraceMemory::Register,
+            access: crate::trace::TraceAccess::Value,
+            role: crate::trace::TraceRole::Value,
+            subgroup: None,
             source: Some(self.line_index.locate(location)),
         });
         self.pending.push(PendingPoint {

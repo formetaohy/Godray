@@ -3046,10 +3046,16 @@ pub fn profile_view(
     frame: u32,
     profile: &lampas_direct3d::windows::Profile,
 ) -> crate::view::ProfileView {
-    let gpu = profile
-        .samples
-        .as_ref()
-        .map(|samples| crate::view::GpuProfileView::new(&profile_gpu(capture, frame, samples)));
+    let gpu = match &profile.samples {
+        Some(samples) => Some(crate::view::GpuProfileView::new(
+            &profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()),
+        )),
+        None if !profile.diagnostics.is_empty() => Some(crate::view::GpuProfileView::new(
+            &lampas_model::profile::GpuProfile::default()
+                .with_diagnostics(profile.diagnostics.clone()),
+        )),
+        None => None,
+    };
     crate::view::ProfileView::new(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),
@@ -3073,10 +3079,16 @@ pub fn profile_text(
     frame: u32,
     profile: &lampas_direct3d::windows::Profile,
 ) -> String {
-    let gpu = profile
-        .samples
-        .as_ref()
-        .map(|samples| profile_gpu(capture, frame, samples));
+    let gpu = match &profile.samples {
+        Some(samples) => {
+            Some(profile_gpu(capture, frame, samples).with_diagnostics(profile.diagnostics.clone()))
+        }
+        None if !profile.diagnostics.is_empty() => Some(
+            lampas_model::profile::GpuProfile::default()
+                .with_diagnostics(profile.diagnostics.clone()),
+        ),
+        None => None,
+    };
     crate::adapter::query_report::replay_profile_text(
         profile.frame,
         profile.phases.iter().map(|phase| (phase.name, phase.nanos)),

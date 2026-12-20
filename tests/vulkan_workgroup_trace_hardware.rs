@@ -215,13 +215,14 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
 
     let records = parsed["records"].as_array().unwrap();
     let mut shared_stores = 0usize;
+    let mut shared_reads = 0usize;
     let mut barriers = 0usize;
     let mut subgroup_values = std::collections::BTreeSet::new();
     let mut saw_invocation: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     for record in records {
         let invocation = record["invocation"].as_u64().expect("record invocation");
         saw_invocation.insert(invocation);
-        if record["memory"] == "workgroup" {
+        if record["memory"] == "workgroup" && record["access"] == "write" {
             shared_stores += 1;
             let values = record["values"].as_array().unwrap();
             assert_eq!(values.len(), 1, "{record}");
@@ -230,6 +231,11 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
                 invocation + 1,
                 "shared store value must belong to its invocation: {record}"
             );
+        }
+        if record["memory"] == "workgroup" && record["access"] == "read" {
+            shared_reads += 1;
+            let values = record["values"].as_array().unwrap();
+            assert_eq!(values.len(), 1, "{record}");
         }
         if record["barrier"] == "control" {
             barriers += 1;
@@ -248,7 +254,17 @@ fn vulkan_workgroup_trace_reports_shared_memory_subgroups_and_barriers_hardware(
         shared_stores, 32,
         "each invocation writes shared memory once"
     );
+    assert_eq!(shared_reads, 32, "each invocation reads shared memory once");
     assert_eq!(barriers, 64, "each invocation executes two barriers");
+    let subgroups = simulation["subgroups"]
+        .as_array()
+        .expect("simulation subgroups");
+    assert_eq!(subgroups.len(), 1, "{trace_json}");
+    assert_eq!(subgroups[0]["consistent"], true, "{trace_json}");
+    assert!(
+        subgroups[0]["verified"].as_u64().unwrap() > 0,
+        "{trace_json}"
+    );
     assert_eq!(
         subgroup_values.len(),
         1,

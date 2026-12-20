@@ -513,6 +513,9 @@ pub fn instrument_trace(
                 kind,
                 components,
                 memory: TraceMemory::Register,
+                access: crate::trace::TraceAccess::Value,
+                role: crate::trace::TraceRole::Value,
+                subgroup: None,
                 source: snapshot.instruction_sources.get(index).cloned().flatten(),
             },
         ));

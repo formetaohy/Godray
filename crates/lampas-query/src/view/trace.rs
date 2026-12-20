@@ -139,12 +139,29 @@ impl From<Invocation> for InvocationView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BarrierSignatureView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_scope: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<u32>,
+    pub semantics: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TracePointView {
     pub result_id: u32,
     pub instruction: String,
     pub kind: String,
     pub components: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subgroup: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceLocationView>,
 }
@@ -164,7 +181,11 @@ pub struct ShaderTraceRecordView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub barrier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub barrier_signature: Option<BarrierSignatureView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceLocationView>,
 }
@@ -178,10 +199,26 @@ pub struct TraceSimulationPhaseView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TraceSimulationSubgroupView {
+    pub id: u32,
+    pub invocations: Vec<u32>,
+    pub lanes: Vec<(u32, u32)>,
+    pub operations: usize,
+    pub verified: usize,
+    pub consistent: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TraceSimulationView {
     pub invocations: Vec<u32>,
     pub consistent: bool,
     pub phases: Vec<TraceSimulationPhaseView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subgroups: Vec<TraceSimulationSubgroupView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -225,12 +262,15 @@ fn trace_record_view(
                 values,
                 description: Some(description),
                 barrier: None,
+                barrier_signature: None,
                 memory: (descriptor.memory != TraceMemory::Register)
                     .then(|| descriptor.memory.name().to_owned()),
+                access: (descriptor.access != lampas_shader::trace::TraceAccess::Value)
+                    .then(|| descriptor.access.name().to_owned()),
                 source: descriptor.source.as_ref().map(Into::into),
             }
         }
-        TraceEvent::Barrier { kind } => ShaderTraceRecordView {
+        TraceEvent::Barrier { kind, signature } => ShaderTraceRecordView {
             index: index + 1,
             invocation: record.invocation,
             point: None,
@@ -238,7 +278,14 @@ fn trace_record_view(
             values: Vec::new(),
             description: None,
             barrier: Some(kind.name().to_owned()),
+            barrier_signature: (signature != &lampas_shader::trace::BarrierSignature::default())
+                .then_some(BarrierSignatureView {
+                    execution_scope: signature.execution_scope,
+                    memory_scope: signature.memory_scope,
+                    semantics: signature.semantics,
+                }),
             memory: None,
+            access: None,
             source: None,
         },
     }
@@ -267,6 +314,20 @@ impl ShaderTraceView {
                 instruction: point.instruction.clone(),
                 kind: point.kind.name().to_owned(),
                 components: point.components,
+                memory: (point.memory != lampas_shader::trace::TraceMemory::Register)
+                    .then(|| point.memory.name().to_owned()),
+                access: (point.access != lampas_shader::trace::TraceAccess::Value)
+                    .then(|| point.access.name().to_owned()),
+                role: (point.role != lampas_shader::trace::TraceRole::Value).then(|| {
+                    match point.role {
+                        lampas_shader::trace::TraceRole::Value => "value",
+                        lampas_shader::trace::TraceRole::SubgroupLane => "subgroup-lane",
+                    }
+                    .to_owned()
+                }),
+                subgroup: point
+                    .subgroup
+                    .map(|operation| operation.op.name().to_owned()),
                 source: point.source.as_ref().map(Into::into),
             })
             .collect();
@@ -287,6 +348,20 @@ impl ShaderTraceView {
                     invocations: phase.invocations,
                     records: phase.records,
                     barriers: phase.barriers,
+                })
+                .collect(),
+            diagnostics: simulation.diagnostics,
+            subgroups: simulation
+                .subgroups
+                .into_iter()
+                .map(|subgroup| TraceSimulationSubgroupView {
+                    id: subgroup.id,
+                    invocations: subgroup.invocations,
+                    lanes: subgroup.lanes,
+                    operations: subgroup.operations,
+                    verified: subgroup.verified,
+                    consistent: subgroup.consistent,
+                    diagnostics: subgroup.diagnostics,
                 })
                 .collect(),
         });
@@ -320,17 +395,37 @@ impl ShaderTraceView {
         if filters.is_empty() {
             return self;
         }
-        self.records.retain(|record| {
-            record.source.as_ref().is_some_and(|source| {
-                filters
-                    .iter()
-                    .any(|filter| filter.matches_parts(source.file.as_deref(), source.line))
-            })
-        });
-        for (index, record) in self.records.iter_mut().enumerate() {
+        let mut mapping: Vec<Option<usize>> = Vec::with_capacity(self.records.len());
+        let mut kept = Vec::with_capacity(self.records.len());
+        for record in self.records.drain(..) {
+            let keep = match &record.barrier {
+                Some(_) => true,
+                None => record.source.as_ref().is_some_and(|source| {
+                    filters
+                        .iter()
+                        .any(|filter| filter.matches_parts(source.file.as_deref(), source.line))
+                }),
+            };
+            if keep {
+                mapping.push(Some(kept.len()));
+                kept.push(record);
+            } else {
+                mapping.push(None);
+            }
+        }
+        for (index, record) in kept.iter_mut().enumerate() {
             record.index = index + 1;
         }
-        self.simulation = None;
+        self.records = kept;
+        if let Some(simulation) = self.simulation.as_mut() {
+            for phase in &mut simulation.phases {
+                phase.records = phase
+                    .records
+                    .iter()
+                    .filter_map(|index| mapping.get(*index).copied().flatten())
+                    .collect();
+            }
+        }
         self
     }
 }

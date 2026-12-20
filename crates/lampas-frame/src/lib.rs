@@ -1,6 +1,7 @@
 pub mod access;
 pub mod bda;
 pub mod capture;
+pub mod counters;
 pub mod dgc;
 pub mod diff;
 pub mod digest;

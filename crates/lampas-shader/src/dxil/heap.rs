@@ -1,7 +1,9 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::binding::BindingKind;
 use crate::heap::HeapKind;
+use crate::interface::{ScalarKind, ScalarType};
+use crate::layout::{LayoutMember, LayoutOrigin, LayoutType};
 
 use super::access::{
     call_parts, constant_arg, definition, handle_variables, mentions_op, strip_comment,
@@ -11,13 +13,71 @@ const RESOURCE_KIND_MASK: u32 = 0xff;
 const RESOURCE_KIND_UAV: u32 = 0x1000;
 const RESOURCE_KIND_SAMPLER_COMPARISON: u32 = 0x8000;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapBindingInfo {
     pub heap: HeapKind,
     pub index: Option<u32>,
     pub kind: BindingKind,
     pub name: String,
     pub size: Option<u32>,
+    pub layout: Option<LayoutType>,
+}
+
+fn raw_layout(name: &str, size: u32) -> Option<LayoutType> {
+    if size == 0 {
+        return None;
+    }
+    let scalar = ScalarType {
+        kind: ScalarKind::UnsignedInt,
+        width: 32,
+    };
+    let mut members = Vec::new();
+    let mut offset = 0u32;
+    let mut index = 0u32;
+    if size <= 16 && size.is_multiple_of(4) {
+        let words = size / 4;
+        let ty = if words == 1 {
+            LayoutType::Scalar(scalar)
+        } else {
+            LayoutType::Vector {
+                scalar,
+                count: words,
+            }
+        };
+        return Some(ty);
+    }
+    while offset < size {
+        let bytes = (size - offset).min(16);
+        let words = bytes / 4;
+        let ty = if bytes.is_multiple_of(4) && (1..=4).contains(&words) {
+            if words == 1 {
+                LayoutType::Scalar(scalar)
+            } else {
+                LayoutType::Vector {
+                    scalar,
+                    count: words,
+                }
+            }
+        } else {
+            LayoutType::Opaque {
+                name: format!("reg{index}"),
+                size: bytes,
+            }
+        };
+        members.push(LayoutMember {
+            name: format!("reg{index}"),
+            offset,
+            ty,
+            origin: LayoutOrigin::Inferred,
+        });
+        offset += bytes;
+        index += 1;
+    }
+    Some(LayoutType::Struct {
+        name: name.to_owned(),
+        members,
+        size,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -236,20 +296,48 @@ pub fn bindings(ir: &str) -> Vec<HeapBindingInfo> {
             break;
         }
     }
-    let mut bindings = BTreeSet::new();
-    for entry in entries.into_values() {
-        let (Some((heap, index)), Some(kind)) = (entry.origin, entry.kind) else {
-            continue;
-        };
-        bindings.insert(HeapBindingInfo {
-            heap,
-            index,
-            kind,
-            name: "-".to_owned(),
-            size: entry.size,
-        });
-    }
-    bindings.into_iter().collect()
+    let mut bindings: Vec<HeapBindingInfo> = entries
+        .into_values()
+        .filter_map(|entry| {
+            let (Some((heap, index)), Some(kind)) = (entry.origin, entry.kind) else {
+                return None;
+            };
+            let layout = match kind {
+                BindingKind::UniformBuffer => {
+                    entry.size.and_then(|size| raw_layout("cbuffer", size))
+                }
+                BindingKind::StorageBuffer { .. } => {
+                    entry.size.and_then(|stride| raw_layout("element", stride))
+                }
+                _ => None,
+            };
+            let name = match (heap, index) {
+                (HeapKind::Resource, Some(index)) => format!("ResourceDescriptorHeap[{index}]"),
+                (HeapKind::Resource, None) => "ResourceDescriptorHeap[]".to_owned(),
+                (HeapKind::Sampler, Some(index)) => format!("SamplerDescriptorHeap[{index}]"),
+                (HeapKind::Sampler, None) => "SamplerDescriptorHeap[]".to_owned(),
+            };
+            Some(HeapBindingInfo {
+                heap,
+                index,
+                kind,
+                name,
+                size: entry.size,
+                layout,
+            })
+        })
+        .collect();
+    bindings.sort_by(|left, right| {
+        (left.heap, left.index, left.kind, &left.name, left.size).cmp(&(
+            right.heap,
+            right.index,
+            right.kind,
+            &right.name,
+            right.size,
+        ))
+    });
+    bindings.dedup();
+    bindings
 }
 
 #[cfg(test)]
@@ -283,5 +371,50 @@ mod tests {
         assert_eq!(bindings[2].heap, HeapKind::Sampler);
         assert_eq!(bindings[2].index, None);
         assert_eq!(bindings[2].kind, BindingKind::Sampler { comparison: false });
+        assert_eq!(bindings[0].name, "ResourceDescriptorHeap[2]");
+        assert!(bindings[0].layout.is_none());
+        assert_eq!(bindings[1].name, "ResourceDescriptorHeap[7]");
+        assert_eq!(
+            bindings[1].layout,
+            Some(LayoutType::Vector {
+                scalar: ScalarType {
+                    kind: ScalarKind::UnsignedInt,
+                    width: 32,
+                },
+                count: 4,
+            })
+        );
+        assert_eq!(bindings[2].name, "SamplerDescriptorHeap[]");
+        assert!(bindings[2].layout.is_none());
+    }
+
+    #[test]
+    fn infers_incremental_layout_for_heap_constant_buffers() {
+        let ir = r#"
+  %1 = call %dx.types.Handle @dx.op.createHandleFromHeap(i32 218, i32 3, i1 false, i1 false)  ; CreateHandleFromHeap(index,samplerHeap,nonUniformIndex)
+  %2 = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %1, %dx.types.ResourceProperties { i32 13, i32 48 })  ; AnnotateHandle(res,props)
+"#;
+        let bindings = bindings(ir);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].kind, BindingKind::UniformBuffer);
+        assert_eq!(bindings[0].name, "ResourceDescriptorHeap[3]");
+        let Some(LayoutType::Struct {
+            name,
+            size,
+            members,
+        }) = &bindings[0].layout
+        else {
+            panic!("expected inferred cbuffer layout: {:?}", bindings[0].layout);
+        };
+        assert_eq!(name, "cbuffer");
+        assert_eq!(*size, 48);
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0].offset, 0);
+        assert_eq!(members[2].offset, 32);
+        assert!(
+            members
+                .iter()
+                .all(|member| member.origin == LayoutOrigin::Inferred)
+        );
     }
 }

@@ -179,6 +179,7 @@ fn heap_bindings(bytecode: &[u8]) -> Vec<HeapBindingReflection> {
             size: binding.size,
             index: binding.index,
             dynamic: binding.index.is_none(),
+            layout: binding.layout,
         })
         .collect()
 }

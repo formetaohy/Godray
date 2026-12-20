@@ -485,6 +485,9 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             kind: ScalarKind::Uint32,
             components: 1,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         },
         TracePoint {
@@ -493,6 +496,9 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             kind: ScalarKind::Float32,
             components: 3,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         },
         TracePoint {
@@ -501,6 +507,9 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             kind: ScalarKind::Bool,
             components: 1,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         },
         TracePoint {
@@ -509,6 +518,9 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             kind: ScalarKind::Int32,
             components: 1,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         },
         TracePoint {
@@ -517,6 +529,9 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             kind: ScalarKind::Float64,
             components: 1,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         },
         TracePoint {
@@ -525,6 +540,9 @@ fn decode_records_reads_typed_values_and_detects_truncation() {
             kind: ScalarKind::Int64,
             components: 1,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         },
     ];
@@ -1260,10 +1278,24 @@ fn workgroup_scope_instruments_workgroup_guard_barrier_and_shared_stores() {
     assert_eq!(
         memories,
         vec![
-            TraceMemory::Register,
-            TraceMemory::Register,
             TraceMemory::Workgroup,
             TraceMemory::Register,
+            TraceMemory::Workgroup,
+            TraceMemory::Workgroup,
+        ]
+    );
+    let accesses: Vec<lampas_shader::trace::TraceAccess> = instrumented
+        .points
+        .iter()
+        .map(|point| point.access)
+        .collect();
+    assert_eq!(
+        accesses,
+        vec![
+            lampas_shader::trace::TraceAccess::Read,
+            lampas_shader::trace::TraceAccess::Value,
+            lampas_shader::trace::TraceAccess::Write,
+            lampas_shader::trace::TraceAccess::Read,
         ]
     );
     assert_eq!(instrumented.points[2].kind, ScalarKind::Uint32);
@@ -1302,6 +1334,9 @@ fn decode_records_reads_invocations_and_barrier_markers() {
         kind: ScalarKind::Uint32,
         components: 1,
         memory: TraceMemory::Register,
+        access: lampas_shader::trace::TraceAccess::Value,
+        role: lampas_shader::trace::TraceRole::Value,
+        subgroup: None,
         source: None,
     }];
     let capacity = 4u32;
@@ -1331,7 +1366,8 @@ fn decode_records_reads_invocations_and_barrier_markers() {
     assert_eq!(
         records[1].event,
         lampas_shader::trace::TraceEvent::Barrier {
-            kind: lampas_shader::trace::BarrierKind::Memory
+            kind: lampas_shader::trace::BarrierKind::Memory,
+            signature: Default::default(),
         }
     );
     assert_eq!(records[1].invocation, Some(2));
@@ -1357,6 +1393,9 @@ fn workgroup_simulation_orders_phases_by_invocation_and_barriers() {
             kind: ScalarKind::Uint32,
             components: 1,
             memory: TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         }],
         records: vec![
@@ -1415,4 +1454,123 @@ fn workgroup_simulation_orders_phases_by_invocation_and_barriers() {
         truncated: false,
     };
     assert!(single.simulate().is_none());
+}
+
+#[test]
+fn workgroup_simulation_verifies_subgroup_data_flow_and_reports_mismatch() {
+    use lampas_core::ObjectId;
+    use lampas_shader::trace::{
+        SubgroupOp, SubgroupOperation, Trace, TraceAccess, TracePoint, TraceRecord, TraceRole,
+    };
+    let point = |instruction: &str,
+                 memory: TraceMemory,
+                 access: TraceAccess,
+                 role: TraceRole,
+                 subgroup: Option<SubgroupOperation>| TracePoint {
+        result_id: 1,
+        instruction: instruction.to_owned(),
+        kind: ScalarKind::Uint32,
+        components: 1,
+        memory,
+        access,
+        role,
+        subgroup,
+        source: None,
+    };
+    let trace = Trace {
+        pipeline: ObjectId::from_raw(1),
+        shader: ObjectId::from_raw(2),
+        shader_object: false,
+        stage: TraceStage::Compute,
+        group: None,
+        scope: TraceScope::Workgroup {
+            workgroup: [0, 0, 0],
+        },
+        points: vec![
+            point(
+                "%1 = OpLoad %shared",
+                TraceMemory::Workgroup,
+                TraceAccess::Read,
+                TraceRole::Value,
+                None,
+            ),
+            point(
+                "%2 = OpLoad %lane",
+                TraceMemory::Register,
+                TraceAccess::Value,
+                TraceRole::SubgroupLane,
+                None,
+            ),
+            point(
+                "%3 = OpGroupNonUniformIAdd %uint",
+                TraceMemory::Register,
+                TraceAccess::Value,
+                TraceRole::Value,
+                Some(SubgroupOperation {
+                    op: SubgroupOp::Add,
+                    source: Some(0),
+                    lane: None,
+                }),
+            ),
+        ],
+        records: vec![
+            TraceRecord::point(Some(0), 0, vec![ScalarValue::Uint32(1)]),
+            TraceRecord::point(Some(0), 1, vec![ScalarValue::Uint32(0)]),
+            TraceRecord::point(Some(0), 2, vec![ScalarValue::Uint32(3)]),
+            TraceRecord::point(Some(1), 0, vec![ScalarValue::Uint32(2)]),
+            TraceRecord::point(Some(1), 1, vec![ScalarValue::Uint32(1)]),
+            TraceRecord::point(Some(1), 2, vec![ScalarValue::Uint32(3)]),
+        ],
+        capacity: 16,
+        truncated: false,
+    };
+    let simulation = trace.simulate().expect("workgroup simulation");
+    assert!(simulation.consistent);
+    assert_eq!(simulation.subgroups.len(), 1);
+    let subgroup = &simulation.subgroups[0];
+    assert_eq!(subgroup.lanes, vec![(0, 0), (1, 1)]);
+    assert_eq!(subgroup.operations, 1);
+    assert_eq!(subgroup.verified, 1);
+    assert!(subgroup.consistent);
+
+    let mut mismatched = trace.clone();
+    mismatched.records[5] = TraceRecord::point(Some(1), 2, vec![ScalarValue::Uint32(99)]);
+    let simulation = mismatched.simulate().expect("workgroup simulation");
+    assert!(!simulation.consistent);
+    let subgroup = &simulation.subgroups[0];
+    assert_eq!(subgroup.verified, 0);
+    assert!(!subgroup.consistent);
+    assert!(
+        subgroup
+            .diagnostics
+            .iter()
+            .any(|message| message.contains("data flow yields 3")),
+        "{:?}",
+        subgroup.diagnostics
+    );
+
+    let mut barriers = trace.clone();
+    barriers.records.push(TraceRecord::barrier(
+        Some(0),
+        lampas_shader::trace::BarrierKind::Control,
+    ));
+    barriers.records.push(TraceRecord::barrier_with(
+        Some(1),
+        lampas_shader::trace::BarrierKind::Control,
+        lampas_shader::trace::BarrierSignature {
+            execution_scope: Some(2),
+            memory_scope: Some(2),
+            semantics: 0x1,
+        },
+    ));
+    let simulation = barriers.simulate().expect("workgroup simulation");
+    assert!(!simulation.consistent);
+    assert!(
+        simulation
+            .diagnostics
+            .iter()
+            .any(|message| message.contains("barrier 0")),
+        "{:?}",
+        simulation.diagnostics
+    );
 }

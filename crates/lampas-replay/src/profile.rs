@@ -94,6 +94,8 @@ pub struct Sample {
 #[derive(Clone, Debug, Default)]
 pub struct ProfileData {
     pub samples: Vec<Sample>,
+    pub captured: Option<lampas_frame::counters::CapturedCounters>,
+    pub diagnostics: Vec<String>,
 }
 
 fn allocate(
@@ -326,6 +328,10 @@ impl Profiler {
         for pool in self.pools.into_iter().chain(self.statistic_pools) {
             unsafe { device.destroy_query_pool(pool.query, None) };
         }
-        Ok(ProfileData { samples })
+        Ok(ProfileData {
+            samples,
+            captured: None,
+            diagnostics: Vec::new(),
+        })
     }
 }

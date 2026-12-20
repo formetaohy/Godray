@@ -7,7 +7,7 @@ use lampas_model::metal as md;
 use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::Error;
-use crate::constants::{ConstantBinding, ConstantKind, Constants};
+use crate::constants::{ConstantBinding, ConstantKind, Constants, constant_window};
 
 #[derive(Clone, Default)]
 struct MetalConstantState {
@@ -415,15 +415,10 @@ pub fn constants_report_with_dynamic(
             let layout = buffer.layout.clone();
             let index = buffer.register;
             if let Some((Some(resource), offset)) = buffers.get(&index).copied() {
-                let requested = u64::from(layout.size());
                 let limit = buffer_length(capture, resource).unwrap_or(0);
-                let effective = if offset >= limit {
-                    0
-                } else {
-                    offset.saturating_add(requested).min(limit) - offset
-                };
-                if effective > 0 {
-                    resolved.push((bindings.len(), resource, offset, effective));
+                let window = constant_window(&layout, offset, limit, None);
+                if window.effective > 0 {
+                    resolved.push((bindings.len(), resource, offset, window.effective));
                 }
                 bindings.push(ConstantBinding {
                     stage: stage.name().to_owned(),
@@ -435,10 +430,10 @@ pub fn constants_report_with_dynamic(
                     name: buffer.name.clone(),
                     resource: Some(resource),
                     offset,
-                    size: requested,
+                    size: window.requested,
                     layout: Some(layout),
                     bytes: None,
-                    issue: (effective < requested).then(|| {
+                    issue: window.short.then(|| {
                         format!(
                             "buffer {} holds {limit} bytes, shorter than the constant buffer",
                             resource.raw()
@@ -447,15 +442,16 @@ pub fn constants_report_with_dynamic(
                     access: None,
                 });
             } else if let Some(data) = bytes.get(&index) {
-                let requested = layout.size() as usize;
+                let window = constant_window(&layout, 0, data.len() as u64, None);
                 let mut raw = data.clone();
-                let issue = (raw.len() < requested).then(|| {
+                raw.truncate(usize::try_from(window.effective).unwrap_or(usize::MAX));
+                let issue = window.short.then(|| {
                     format!(
-                        "inline constant bytes hold {} bytes, smaller than the {requested} byte layout",
-                        raw.len()
+                        "inline constant bytes hold {} bytes, smaller than the {} byte layout",
+                        data.len(),
+                        layout.size()
                     )
                 });
-                raw.truncate(requested);
                 bindings.push(ConstantBinding {
                     stage: stage.name().to_owned(),
                     kind: ConstantKind::Inline,
@@ -466,7 +462,7 @@ pub fn constants_report_with_dynamic(
                     name: buffer.name.clone(),
                     resource: None,
                     offset: 0,
-                    size: u64::from(layout.size()),
+                    size: window.requested,
                     layout: Some(layout),
                     bytes: Some(raw),
                     issue,

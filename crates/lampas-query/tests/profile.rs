@@ -125,6 +125,7 @@ fn direct3d_profile_text_renders_pass_nesting_and_share() {
         submissions: 1,
         total_nanos: 7_000,
         validation: None,
+        diagnostics: Vec::new(),
         samples: Some(vec![
             ProfileSample {
                 event: 1,
@@ -260,6 +261,7 @@ fn direct3d11_profile_text_renders_action_spans() {
         submissions: 1,
         total_nanos: 4_000,
         validation: None,
+        diagnostics: Vec::new(),
         samples: Some(vec![
             ProfileSample {
                 event: 1,

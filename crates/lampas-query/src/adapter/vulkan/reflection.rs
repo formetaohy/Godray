@@ -196,6 +196,7 @@ pub(crate) fn convert_reflection(label: String, reflection: Reflection) -> Shade
             size: binding.layout.as_ref().map(|layout| layout.size()),
             index: None,
             dynamic: false,
+            layout: binding.layout.clone(),
         })
         .collect();
     let push_constants = reflection

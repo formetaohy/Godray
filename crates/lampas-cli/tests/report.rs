@@ -579,6 +579,9 @@ fn shader_trace_reports_typed_invocation_records() {
                 kind: lampas_shader::trace::ScalarKind::Float32,
                 components: 1,
                 memory: lampas_shader::trace::TraceMemory::Register,
+                access: lampas_shader::trace::TraceAccess::Value,
+                role: lampas_shader::trace::TraceRole::Value,
+                subgroup: None,
                 source: None,
             },
             lampas_shader::trace::TracePoint {
@@ -587,6 +590,9 @@ fn shader_trace_reports_typed_invocation_records() {
                 kind: lampas_shader::trace::ScalarKind::Uint32,
                 components: 2,
                 memory: lampas_shader::trace::TraceMemory::Register,
+                access: lampas_shader::trace::TraceAccess::Value,
+                role: lampas_shader::trace::TraceRole::Value,
+                subgroup: None,
                 source: None,
             },
         ],
@@ -722,6 +728,9 @@ fn shader_trace_source_filter_keeps_matching_records() {
         kind: lampas_shader::trace::ScalarKind::Float32,
         components: 1,
         memory: lampas_shader::trace::TraceMemory::Register,
+        access: lampas_shader::trace::TraceAccess::Value,
+        role: lampas_shader::trace::TraceRole::Value,
+        subgroup: None,
         source: Some(lampas_shader::debug::SourceLocation::new(
             Some(file.to_owned()),
             line,
@@ -801,6 +810,9 @@ fn shader_trace_and_messages_report_source_locations() {
             kind: lampas_shader::trace::ScalarKind::Float32,
             components: 1,
             memory: lampas_shader::trace::TraceMemory::Register,
+            access: lampas_shader::trace::TraceAccess::Value,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: Some(source.clone()),
         }],
         records: vec![lampas_shader::trace::TraceRecord::point(
@@ -897,13 +909,17 @@ fn shader_trace_reports_workgroup_simulation_barriers_and_shared_memory() {
     let point = |result_id: u32,
                  instruction: &str,
                  kind: lampas_shader::trace::ScalarKind,
-                 memory: lampas_shader::trace::TraceMemory| {
+                 memory: lampas_shader::trace::TraceMemory,
+                 access: lampas_shader::trace::TraceAccess| {
         lampas_shader::trace::TracePoint {
             result_id,
             instruction: instruction.to_owned(),
             kind,
             components: 1,
             memory,
+            access,
+            role: lampas_shader::trace::TraceRole::Value,
+            subgroup: None,
             source: None,
         }
     };
@@ -922,12 +938,14 @@ fn shader_trace_reports_workgroup_simulation_barriers_and_shared_memory() {
                 "OpStore %shared %1",
                 lampas_shader::trace::ScalarKind::Uint32,
                 lampas_shader::trace::TraceMemory::Workgroup,
+                lampas_shader::trace::TraceAccess::Write,
             ),
             point(
                 2,
                 "%2 = OpGroupNonUniformIAdd %uint",
                 lampas_shader::trace::ScalarKind::Uint32,
                 lampas_shader::trace::TraceMemory::Register,
+                lampas_shader::trace::TraceAccess::Value,
             ),
         ],
         records: vec![
@@ -969,8 +987,14 @@ fn shader_trace_reports_workgroup_simulation_barriers_and_shared_memory() {
         lines[0],
         "trace pipeline 16 shader 15 stage compute scope workgroup=1,0,0 invocations 2 phases 2 consistent 1 records 6 capacity 64 truncated 0"
     );
-    assert_eq!(lines[1], "1 inv0 OpStore %shared %1 => 1");
-    assert_eq!(lines[2], "2 inv1 OpStore %shared %1 => 2");
+    assert_eq!(
+        lines[1],
+        "1 inv0 OpStore %shared %1 => 1 memory=workgroup access=write"
+    );
+    assert_eq!(
+        lines[2],
+        "2 inv1 OpStore %shared %1 => 2 memory=workgroup access=write"
+    );
     assert_eq!(lines[3], "3 inv0 barrier control");
     assert_eq!(lines[4], "4 inv1 barrier control");
     assert_eq!(lines[5], "5 inv0 %2 = OpGroupNonUniformIAdd %uint => 3");
@@ -1003,8 +1027,27 @@ fn shader_trace_reports_workgroup_simulation_barriers_and_shared_memory() {
         &trace,
         &[lampas_shader::debug::SourceFilter::parse("none.hlsl:1").unwrap()],
     );
-    assert!(filtered.contains("records 0 capacity 64"), "{filtered}");
+    assert!(filtered.contains("records 2 capacity 64"), "{filtered}");
+    assert!(filtered.contains("barrier control"), "{filtered}");
+    assert!(!filtered.contains("OpStore"), "{filtered}");
     let view = view
         .with_source_filter(&[lampas_shader::debug::SourceFilter::parse("none.hlsl:1").unwrap()]);
-    assert!(view.simulation.is_none());
+    assert_eq!(view.records.len(), 2);
+    assert!(view.records.iter().all(|record| record.barrier.is_some()));
+    let simulation = view
+        .simulation
+        .as_ref()
+        .expect("barriers keep the simulation");
+    assert!(simulation.consistent);
+    assert_eq!(simulation.phases.len(), 2);
+    assert!(
+        simulation
+            .phases
+            .iter()
+            .all(|phase| phase.records.is_empty())
+    );
+    assert_eq!(
+        serde_json::to_value(&view).unwrap()["simulation"]["phases"][0]["barriers"],
+        serde_json::json!([0, 1])
+    );
 }

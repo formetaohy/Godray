@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
-use crate::trace::{Invocation, MAX_CAPACITY, PAYLOAD_WORD, ScalarKind, TraceMemory, TracePoint};
+use crate::trace::{
+    Invocation, MAX_CAPACITY, PAYLOAD_WORD, ScalarKind, TraceAccess, TraceMemory, TracePoint,
+    TraceRole,
+};
 
 use super::checksum::dxbc_checksum;
 use super::mnemonics::mnemonic;
@@ -1290,6 +1293,9 @@ pub fn instrument_reserved_with_lines(
             } else {
                 TraceMemory::Register
             },
+            access: TraceAccess::Value,
+            role: TraceRole::Value,
+            subgroup: None,
             source: lines.and_then(|table| {
                 u32::try_from(instruction.start)
                     .ok()

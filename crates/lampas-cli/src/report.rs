@@ -2487,7 +2487,7 @@ pub fn shader_trace_filtered(
                     .get(*point as usize)
                     .and_then(|point| point.source.as_ref())
                     .is_some_and(|source| filters.iter().any(|filter| filter.matches(source))),
-                TraceEvent::Barrier { .. } => false,
+                TraceEvent::Barrier { .. } => true,
             }
         })
         .collect();
@@ -2552,6 +2552,27 @@ pub fn shader_trace_filtered(
             flag(trace.truncated),
         )
     };
+    if let Some(simulation) = &simulation {
+        for subgroup in &simulation.subgroups {
+            let lanes = subgroup
+                .lanes
+                .iter()
+                .map(|(invocation, lane)| format!("{invocation}:{lane}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                "simulation subgroup {} lanes {} operations {} verified {} consistent {}\n",
+                subgroup.id,
+                lanes,
+                subgroup.operations,
+                subgroup.verified,
+                flag(subgroup.consistent)
+            ));
+        }
+        for diagnostic in &simulation.diagnostics {
+            out.push_str(&format!("simulation diagnostic {diagnostic}\n"));
+        }
+    }
     let multi = workgroup.is_some();
     for (ordinal, record) in records.iter().enumerate() {
         let prefix = if multi {
@@ -2568,13 +2589,28 @@ pub fn shader_trace_filtered(
                     .as_ref()
                     .map(|location| format!("{} ", location.text()))
                     .unwrap_or_default();
+                let mut attributes = String::new();
+                if point.memory != lampas_shader::trace::TraceMemory::Register {
+                    attributes.push_str(&format!(" memory={}", point.memory.name()));
+                }
+                if point.access != lampas_shader::trace::TraceAccess::Value {
+                    attributes.push_str(&format!(" access={}", point.access.name()));
+                }
                 out.push_str(&format!(
-                    "{prefix} {location}{} => {values}\n",
+                    "{prefix} {location}{} => {values}{attributes}\n",
                     point.instruction
                 ));
             }
-            TraceEvent::Barrier { kind } => {
-                out.push_str(&format!("{prefix} barrier {}\n", kind.name()));
+            TraceEvent::Barrier { kind, signature } => {
+                let details = if *signature == lampas_shader::trace::BarrierSignature::default() {
+                    String::new()
+                } else {
+                    format!(
+                        " execution={:?} memory={:?} semantics={:#x}",
+                        signature.execution_scope, signature.memory_scope, signature.semantics
+                    )
+                };
+                out.push_str(&format!("{prefix} barrier {}{details}\n", kind.name()));
             }
         }
     }

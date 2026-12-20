@@ -317,7 +317,12 @@ fn statistics(capture: &Capture, result: &QueryResult, query: u32) -> Option<Vec
     };
     let mut values = Vec::new();
     for (counter, name) in pool.counter_names().into_iter().enumerate() {
-        values.push((name.to_owned(), result.value(query, counter as u32)?));
+        let raw = result.value(query, counter as u32)?;
+        let value = pool
+            .performance_counters
+            .get(counter)
+            .map_or(raw, |counter| counter.value(raw));
+        values.push((name, value));
     }
     let partition_names = pool.per_partition_counter_names();
     let primary = pool.counters() as usize;

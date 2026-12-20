@@ -14,7 +14,7 @@ use lampas_shader::reflect::ShaderStage;
 
 use crate::adapter::Error;
 use crate::adapter::debug::DebugSearch;
-use crate::constants::{ConstantBinding, ConstantKind, Constants};
+use crate::constants::{ConstantBinding, ConstantKind, Constants, constant_window};
 
 use super::scope::{
     BindingScope, RootArgumentValue, gpu_address_buffer, gpu_handle_reference,
@@ -151,31 +151,6 @@ struct BoundBuffer {
     effective: u64,
 }
 
-struct ConstantWindow {
-    requested: u64,
-    effective: u64,
-    short: bool,
-}
-
-fn constant_window(layout: &LayoutType, offset: u64, limit: u64) -> ConstantWindow {
-    let required = u64::from(layout.size());
-    let available = limit.saturating_sub(offset);
-    if layout.has_runtime_array() {
-        ConstantWindow {
-            requested: available,
-            effective: available,
-            short: available < required,
-        }
-    } else {
-        let effective = required.min(available);
-        ConstantWindow {
-            requested: required,
-            effective,
-            short: effective < required,
-        }
-    }
-}
-
 fn lookup_descriptor(
     descriptors: &BTreeMap<md::DescriptorRef, md::Descriptor>,
     base: md::DescriptorRef,
@@ -286,7 +261,7 @@ fn emit_descriptor_table_cbuffer(
                 let limit = buffer_size(capture, resource)
                     .unwrap_or(0)
                     .min(descriptor_offset.saturating_add(u64::from(descriptor_size)));
-                let window = constant_window(layout, descriptor_offset, limit);
+                let window = constant_window(layout, descriptor_offset, limit, None);
                 needed.insert(resource);
                 let binding_index = bindings.len();
                 bindings.push(ConstantBinding {
@@ -376,6 +351,7 @@ fn emit_heap_cbuffer_bindings(
         {
             continue;
         }
+        let layout = heap_binding.layout.clone();
         let targets: Vec<(u32, md::Descriptor)> = match (bound, heap_binding.index) {
             (Some(heap), Some(index)) => state
                 .descriptor(md::DescriptorRef { heap, index })
@@ -410,8 +386,12 @@ fn emit_heap_cbuffer_bindings(
                 ),
                 resource: None,
                 offset: 0,
-                size: heap_binding.size.map(u64::from).unwrap_or(0),
-                layout: None,
+                size: heap_binding
+                    .size
+                    .map(u64::from)
+                    .or_else(|| layout.as_ref().map(|layout| u64::from(layout.size())))
+                    .unwrap_or(0),
+                layout,
                 bytes: None,
                 issue: Some(
                     "resource descriptor heap is not bound or holds no constant buffer view"
@@ -430,12 +410,43 @@ fn emit_heap_cbuffer_bindings(
             else {
                 continue;
             };
-            let requested = u64::from(size);
-            let limit = buffer_size(capture, resource).unwrap_or(0);
-            let effective = if offset >= limit {
-                0
+            let limit = if size == 0 {
+                buffer_size(capture, resource).unwrap_or(0)
             } else {
-                offset.saturating_add(requested).min(limit) - offset
+                buffer_size(capture, resource)
+                    .unwrap_or(0)
+                    .min(offset.saturating_add(u64::from(size)))
+            };
+            let (requested, effective, issue) = match layout.as_ref() {
+                Some(layout) => {
+                    let window = constant_window(layout, offset, limit, None);
+                    (
+                        window.requested,
+                        window.effective,
+                        window.short.then(|| {
+                            format!(
+                                "buffer {} holds {} bytes, shorter than the constant buffer",
+                                resource.raw(),
+                                buffer_size(capture, resource).unwrap_or(0)
+                            )
+                        }),
+                    )
+                }
+                None => {
+                    let requested = u64::from(size);
+                    let effective = requested.min(limit.saturating_sub(offset));
+                    (
+                        requested,
+                        effective,
+                        (effective < requested).then(|| {
+                            format!(
+                                "buffer {} holds {} bytes, shorter than the constant buffer view",
+                                resource.raw(),
+                                buffer_size(capture, resource).unwrap_or(0)
+                            )
+                        }),
+                    )
+                }
             };
             needed.insert(resource);
             let access_role = access
@@ -460,14 +471,9 @@ fn emit_heap_cbuffer_bindings(
                 resource: Some(resource),
                 offset,
                 size: requested,
-                layout: None,
+                layout: layout.clone(),
                 bytes: None,
-                issue: (effective < requested).then(|| {
-                    format!(
-                        "buffer {} holds {limit} bytes, shorter than the constant buffer view",
-                        resource.raw()
-                    )
-                }),
+                issue,
                 access: access_role,
             });
         }
@@ -771,7 +777,7 @@ pub fn constants_report_with_dynamic(
                             break;
                         };
                         let limit = buffer_size(capture, resource).unwrap_or(0);
-                        let window = constant_window(&layout, offset, limit);
+                        let window = constant_window(&layout, offset, limit, None);
                         needed.insert(resource);
                         resolved.push(BoundBuffer {
                             binding_index: bindings.len(),
@@ -1153,7 +1159,7 @@ fn emit_state_bindings(
                             break;
                         };
                         let limit = buffer_size(capture, resource).unwrap_or(0);
-                        let window = constant_window(&layout, offset, limit);
+                        let window = constant_window(&layout, offset, limit, None);
                         needed.insert(resource);
                         resolved.push(BoundBuffer {
                             binding_index: bindings.len(),
