@@ -49,7 +49,8 @@ pub use pass_graph::{
     pass_graph_dot, pass_graph_text, unused_targets, unused_text,
 };
 pub use state_diff::{
-    StateDiffReport, StateDiffSide, StateDifference, state_diff, state_diff_text,
+    StateDiffCategory, StateDiffCounts, StateDiffReport, StateDifference, state_diff,
+    state_diff_text,
 };
 pub use statistics::{BufferStatistics, Statistics, StatisticsData, buffer_statistics};
 pub use sync::{SyncDiagnostic, SyncFilter, SyncOperation, SyncReport};

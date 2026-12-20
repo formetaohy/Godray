@@ -2863,4 +2863,87 @@ mod tests {
         assert_eq!(value["resources"], serde_json::json!([4]));
         assert!(value["pipeline"].is_null());
     }
+
+    #[test]
+    fn state_diff_compares_vulkan_draw_reports() {
+        use lampas_core::EventId;
+        use lampas_frame::EventKind;
+
+        let capture = Capture::blank(GraphicsApi::Vulkan);
+        let make_event = |id: u32, label: &str, image: u32| lampas_frame::Event {
+            id: EventId::from_raw(id),
+            parent: None,
+            depth: 0,
+            kind: EventKind::Draw,
+            label: label.to_owned(),
+            queue: 0,
+            submission: 1,
+            command: None,
+            pipeline: None,
+            bind_point: 0,
+            targets: vec![ObjectId::from_raw(image)],
+            depth_target: None,
+            attachments: Vec::new(),
+            render_area: [0; 4],
+            view_mask: 0,
+            layer_count: 1,
+            edges: Vec::new(),
+            syncs: Vec::new(),
+            flows: Vec::new(),
+            state: None,
+            query: None,
+            draw: None,
+            pass: None,
+            render_pass: None,
+            device_event: None,
+            optical_flow_regions: None,
+            command_end: 0,
+            close_command_end: 0,
+            in_secondary: false,
+        };
+        let frame = lampas_frame::Frame {
+            frame: 3,
+            events: vec![
+                make_event(1, "draw first", 4),
+                make_event(2, "draw second", 5),
+            ],
+            roots: Vec::new(),
+            draws: vec![0, 1],
+            queues: Vec::new(),
+            warnings: Vec::new(),
+            unordered: Vec::new(),
+            address_patches: Vec::new(),
+        };
+        let left = super::draw_report(&capture, &frame, 1).expect("left draw report");
+        let right = super::draw_report(&capture, &frame, 2).expect("right draw report");
+        let report = crate::state_diff(&left, &right);
+        assert!(!report.identical);
+        assert!(report.differences.iter().any(|difference| {
+            difference.category == crate::StateDiffCategory::State
+                && difference.field == "command"
+                && difference.left == "draw first"
+                && difference.right == "draw second"
+        }));
+        assert!(report.differences.iter().any(|difference| {
+            difference.category == crate::StateDiffCategory::Attachment
+                && difference.field == "render_targets[0].resource"
+                && difference.left == "4"
+                && difference.right == "5"
+        }));
+        assert!(report.differences.iter().any(|difference| {
+            difference.category == crate::StateDiffCategory::Binding
+                && difference.field == "resources[0]"
+                && difference.left == "4"
+                && difference.right == "5"
+        }));
+        let text = crate::state_diff_text(&report);
+        assert!(
+            text.starts_with(
+                "state-diff identical=0 left-frame=3 left-event=1 right-frame=3 right-event=2"
+            ),
+            "{text}"
+        );
+        let identical = crate::state_diff(&left, &left);
+        assert!(identical.identical);
+    }
 }

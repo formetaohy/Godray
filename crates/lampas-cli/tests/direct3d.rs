@@ -4027,6 +4027,68 @@ fn direct3d_draw_reports_graphics_state_root_parameters_and_descriptor_timeline(
     let parsed: serde_json::Value = serde_json::from_str(&timing.text).unwrap();
     assert_eq!(parsed["frame"], 1);
     assert_eq!(parsed["timestamp_frequency"], 0);
+
+    let state_diff = run_command(format!("state-diff {quoted_capture} 9 11"));
+    assert_eq!(state_diff.code, 0, "{}", state_diff.text);
+    assert!(
+        state_diff.text.starts_with(
+            "state-diff identical=0 left-frame=1 left-event=9 right-frame=1 right-event=11"
+        ),
+        "{}",
+        state_diff.text
+    );
+    assert!(
+        state_diff
+            .text
+            .contains("difference category=binding field=bindings[0].resource left=1 right=2"),
+        "{}",
+        state_diff.text
+    );
+    assert!(
+        state_diff
+            .text
+            .contains("difference category=binding field=bindings[0].offset left=64 right=32"),
+        "{}",
+        state_diff.text
+    );
+    let state_diff_json = run_command(format!("state-diff {quoted_capture} 9 11 --json"));
+    assert_eq!(state_diff_json.code, 0, "{}", state_diff_json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&state_diff_json.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["left_frame"], 1);
+    assert_eq!(parsed["right_frame"], 1);
+    assert!(parsed["counts"]["binding"].as_u64().unwrap() >= 2);
+    assert_eq!(parsed["counts"]["state"], 0);
+    assert!(
+        parsed["differences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|difference| {
+                difference["category"] == "binding" && difference["field"] == "bindings[0].resource"
+            })
+    );
+    let same = run_command(format!(
+        "state-diff {quoted_capture} 9 9 --fail-on-difference --right-capture {quoted_capture}"
+    ));
+    assert_eq!(same.code, 0, "{}", same.text);
+    assert!(
+        same.text.starts_with("state-diff identical=1"),
+        "{}",
+        same.text
+    );
+    let differed = run_command(format!(
+        "state-diff {quoted_capture} 9 11 --fail-on-difference"
+    ));
+    assert_eq!(differed.code, 3, "{}", differed.text);
+    assert!(
+        differed.text.contains("the events differ"),
+        "{}",
+        differed.text
+    );
+    let missing = run_command(format!("state-diff {quoted_capture} 9 99"));
+    assert_eq!(missing.code, 1, "{}", missing.text);
+    assert!(missing.text.contains("has no event 99"), "{}", missing.text);
 }
 
 #[test]

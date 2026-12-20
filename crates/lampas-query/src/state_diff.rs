@@ -109,7 +109,7 @@ impl Differ {
         left: &str,
         right: &str,
     ) {
-        self.compare(category, field, quote(left), quote(right));
+        self.compare(category, field, left, right);
     }
 }
 
@@ -118,7 +118,7 @@ fn toggle(value: bool) -> &'static str {
 }
 
 fn optional_toggle(value: Option<bool>) -> String {
-    value.map_or_else(|| "none".to_owned(), toggle)
+    value.map_or_else(|| "none".to_owned(), |flag| toggle(flag).to_owned())
 }
 
 fn optional_u32(value: Option<u32>) -> String {
@@ -175,7 +175,8 @@ fn compare_text_list(
             ),
         }
     }
-}fn rasterizer_summary(value: Option<&crate::frame::RasterizerStateReport>) -> String {
+}
+fn rasterizer_summary(value: Option<&crate::frame::RasterizerStateReport>) -> String {
     let Some(value) = value else {
         return "none".to_owned();
     };
@@ -210,8 +211,18 @@ fn compare_rasterizer(
         );
         return;
     };
-    differ.text(StateDiffCategory::State, "rasterizer.fill", &left.fill, &right.fill);
-    differ.text(StateDiffCategory::State, "rasterizer.cull", &left.cull, &right.cull);
+    differ.text(
+        StateDiffCategory::State,
+        "rasterizer.fill",
+        &left.fill,
+        &right.fill,
+    );
+    differ.text(
+        StateDiffCategory::State,
+        "rasterizer.cull",
+        &left.cull,
+        &right.cull,
+    );
     differ.compare(
         StateDiffCategory::State,
         "rasterizer.front_ccw",
@@ -297,8 +308,12 @@ fn blend_summary(value: Option<&crate::frame::BlendStateReport>) -> String {
     format!(
         "alpha_to_coverage={} independent={} sample_mask={} targets={}",
         toggle(value.alpha_to_coverage),
-        value.independent.map_or_else(|| "none".to_owned(), toggle),
-        value.sample_mask.map_or_else(|| "none".to_owned(), |mask| hex(u64::from(mask))),
+        value
+            .independent
+            .map_or_else(|| "none".to_owned(), |flag| toggle(flag).to_owned()),
+        value
+            .sample_mask
+            .map_or_else(|| "none".to_owned(), |mask| hex(u64::from(mask))),
         value.targets.len()
     )
 }
@@ -401,8 +416,11 @@ fn compare_blend(
     differ.compare(
         StateDiffCategory::State,
         "blend.independent",
-        left.independent.map_or_else(|| "none".to_owned(), toggle),
-        right.independent.map_or_else(|| "none".to_owned(), toggle),
+        left.independent
+            .map_or_else(|| "none".to_owned(), |flag| toggle(flag).to_owned()),
+        right
+            .independent
+            .map_or_else(|| "none".to_owned(), |flag| toggle(flag).to_owned()),
     );
     differ.compare(
         StateDiffCategory::State,
@@ -425,7 +443,8 @@ fn compare_blend(
             ),
         }
     }
-}fn depth_stencil_summary(value: Option<&crate::frame::DepthStencilStateReport>) -> String {
+}
+fn depth_stencil_summary(value: Option<&crate::frame::DepthStencilStateReport>) -> String {
     let Some(value) = value else {
         return "none".to_owned();
     };
@@ -771,7 +790,8 @@ fn compare_index_buffer(
         left.format.to_string(),
         right.format.to_string(),
     );
-}fn binding_summary(value: &BindingReport) -> String {
+}
+fn binding_summary(value: &BindingReport) -> String {
     format!(
         "stage={} kind={} set={} binding={} name={} resource={} offset={} size={} detail={} access={}",
         value.stage,
@@ -1059,7 +1079,11 @@ pub fn state_diff(left: &DrawReport, right: &DrawReport) -> StateDiffReport {
         blend_factor_text(left.blend_factor),
         blend_factor_text(right.blend_factor),
     );
-    compare_rasterizer(&mut differ, left.rasterizer.as_ref(), right.rasterizer.as_ref());
+    compare_rasterizer(
+        &mut differ,
+        left.rasterizer.as_ref(),
+        right.rasterizer.as_ref(),
+    );
     compare_blend(&mut differ, left.blend.as_ref(), right.blend.as_ref());
     compare_depth_stencil(
         &mut differ,
@@ -1354,7 +1378,11 @@ mod tests {
             ("topology", "4", "none"),
             ("stencil_ref", "1", "2"),
             ("facts[1]", "<absent>", "extra fact"),
-            ("extra[0]", "vertexInput 0 binding=0", "vertexInput 0 binding=1"),
+            (
+                "extra[0]",
+                "vertexInput 0 binding=0",
+                "vertexInput 0 binding=1",
+            ),
         ] {
             assert!(has(StateDiffCategory::State, field, left, right), "{field}");
         }
@@ -1365,9 +1393,17 @@ mod tests {
             ("bindings[0].access", "read", "read-write"),
             ("resources[1]", "4", "6"),
         ] {
-            assert!(has(StateDiffCategory::Binding, field, left, right), "{field}");
+            assert!(
+                has(StateDiffCategory::Binding, field, left, right),
+                "{field}"
+            );
         }
-        assert!(has(StateDiffCategory::Binding, "bindings[1]", "<absent>", &binding_summary(&right.bindings[0])));
+        assert!(has(
+            StateDiffCategory::Binding,
+            "bindings[1]",
+            "<absent>",
+            &binding_summary(&right.bindings[0])
+        ));
         assert!(has(
             StateDiffCategory::Attachment,
             "render_targets[0].label",
@@ -1403,9 +1439,9 @@ mod tests {
         assert!(text.starts_with(
             "state-diff identical=0 left-frame=1 left-event=2 right-frame=1 right-event=2"
         ));
-        assert!(text.contains(
-            "difference category=state field=rasterizer.cull left=BACK right=FRONT"
-        ));
+        assert!(
+            text.contains("difference category=state field=rasterizer.cull left=BACK right=FRONT")
+        );
         assert!(text.contains(
             "difference category=binding field=bindings[0].access left=read right=read-write"
         ));
@@ -1415,19 +1451,17 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["identical"], false);
         assert_eq!(json["total"], report.total);
-        assert_eq!(json["counts"]["root_parameter"], report.counts.root_parameter);
+        assert_eq!(
+            json["counts"]["root_parameter"],
+            report.counts.root_parameter
+        );
         assert_eq!(json["differences"][0]["category"], "state");
     }
 
     #[test]
     fn absent_optional_structures_compare_against_present_summaries() {
         let left = DrawReport::new(1, 2, "dispatch".to_owned());
-        let mut right = base();
-        right.rasterizer = None;
-        right.blend = None;
-        right.depth_stencil = None;
-        right.index_buffer = None;
-        right.depth = None;
+        let right = base();
         let report = state_diff(&left, &right);
         let field = |name: &str| {
             report

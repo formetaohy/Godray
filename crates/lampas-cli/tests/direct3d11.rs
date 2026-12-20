@@ -3081,3 +3081,109 @@ fn direct3d11_texel_decodes_slices_arrays_and_multisample_points() {
         missing_sample.text
     );
 }
+
+#[test]
+fn direct3d11_state_diff_reports_state_differences_and_exit_codes() {
+    let dir = TempDir::new("state-diff");
+    let capture = dir.path().join("capture.lcap");
+    let viewport = |width| lampas_model::direct3d::Viewport {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width,
+        height: 4.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let records = vec![
+        md::Record::CaptureEnvironment(lampas_core::CaptureEnvironment::current()),
+        md::Record::FrameBegin(1),
+        md::Record::Commands {
+            frame: 1,
+            commands: vec![
+                md::Command::SetViewports(vec![viewport(4.0)]),
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+                md::Command::SetViewports(vec![viewport(8.0)]),
+                md::Command::SetBlendState {
+                    state: None,
+                    factor: [0.5, 0.25, 0.125, 1.0],
+                    sample_mask: 0xff,
+                },
+                md::Command::Draw {
+                    vertex_count: 3,
+                    start_vertex: 0,
+                },
+            ],
+        },
+        md::Record::FrameEnd(1),
+    ];
+    d3d11::write(&capture, &records).unwrap();
+    let quoted_capture = quoted(&capture);
+
+    let identical = run_command(format!("state-diff {quoted_capture} 2 2"));
+    assert_eq!(identical.code, 0, "{}", identical.text);
+    assert!(
+        identical.text.starts_with("state-diff identical=1"),
+        "{}",
+        identical.text
+    );
+
+    let different = run_command(format!("state-diff {quoted_capture} 2 5"));
+    assert_eq!(different.code, 0, "{}", different.text);
+    assert!(
+        different.text.starts_with(
+            "state-diff identical=0 left-frame=1 left-event=2 right-frame=1 right-event=5"
+        ),
+        "{}",
+        different.text
+    );
+    assert!(
+        different
+            .text
+            .contains("difference category=state field=viewport_rects[0].width left=4 right=8"),
+        "{}",
+        different.text
+    );
+    assert!(
+        different.text.contains(
+            "difference category=state field=blend_factor left=none right=(0.5,0.25,0.12,1)"
+        ),
+        "{}",
+        different.text
+    );
+
+    let json = run_command(format!("state-diff {quoted_capture} 2 5 --json"));
+    assert_eq!(json.code, 0, "{}", json.text);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(parsed["identical"], false);
+    assert_eq!(parsed["left_event"], 2);
+    assert_eq!(parsed["right_event"], 5);
+    assert!(parsed["counts"]["state"].as_u64().unwrap() >= 2);
+
+    let failed = run_command(format!(
+        "state-diff {quoted_capture} 2 5 --fail-on-difference"
+    ));
+    assert_eq!(failed.code, 3, "{}", failed.text);
+    assert!(failed.text.contains("the events differ"), "{}", failed.text);
+    assert!(
+        failed.text.contains("state-diff identical=0"),
+        "{}",
+        failed.text
+    );
+
+    let cross = run_command(format!(
+        "state-diff {quoted_capture} 5 5 --right-capture {quoted_capture}"
+    ));
+    assert_eq!(cross.code, 0, "{}", cross.text);
+    assert!(
+        cross.text.starts_with("state-diff identical=1"),
+        "{}",
+        cross.text
+    );
+
+    let missing = run_command(format!("state-diff {quoted_capture} 2 99"));
+    assert_eq!(missing.code, 1, "{}", missing.text);
+    assert!(missing.text.contains("has no event 99"), "{}", missing.text);
+}

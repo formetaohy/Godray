@@ -196,6 +196,8 @@ pub enum Error {
     QueryMismatch { count: usize },
     #[error("the captures differ")]
     CapturesDiffer,
+    #[error("the events differ")]
+    EventsDiffer,
     #[error("cannot diff captures from different APIs: left {left}, right {right}")]
     DiffApi {
         left: &'static str,
@@ -286,6 +288,7 @@ impl Error {
             | Self::ReplayUnreadable { .. }
             | Self::QueryMismatch { .. }
             | Self::CapturesDiffer
+            | Self::EventsDiffer
             | Self::AuditFailed { .. } => 3,
             Self::Remote { code, .. } => *code,
             _ => 1,
@@ -958,6 +961,28 @@ enum Command {
         capture: PathBuf,
         #[arg(help = "Event id from the events listing")]
         event: u32,
+        #[arg(long, help = "Emit machine readable json")]
+        json: bool,
+    },
+    #[command(about = "Compare the state of two events within or across captures")]
+    StateDiff {
+        #[command(flatten)]
+        frame: FrameArg,
+        capture: PathBuf,
+        #[arg(help = "Event id from the left capture")]
+        left: u32,
+        #[arg(help = "Event id from the right capture")]
+        right: u32,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Capture containing the right event; defaults to the left capture"
+        )]
+        right_capture: Option<PathBuf>,
+        #[arg(long, help = "Frame of the right event; defaults to the left frame")]
+        right_frame: Option<u32>,
+        #[arg(long, help = "Exit with code 3 when the events differ")]
+        fail_on_difference: bool,
         #[arg(long, help = "Emit machine readable json")]
         json: bool,
     },
@@ -1931,6 +1956,7 @@ impl Command {
             | Self::Passes { frame, .. }
             | Self::Unused { frame, .. }
             | Self::Draw { frame, .. }
+            | Self::StateDiff { frame, .. }
             | Self::Audit { frame, .. }
             | Self::Stack { frame, .. }
             | Self::Resources { frame, .. }
@@ -2801,6 +2827,7 @@ pub(crate) fn execute(command: Command, session: &mut session::Session) -> Resul
             out
         }
         Command::Draw { .. }
+        | Command::StateDiff { .. }
         | Command::Buffer(_)
         | Command::Usage { .. }
         | Command::Flow { .. }

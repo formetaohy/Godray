@@ -1425,7 +1425,8 @@ pub(crate) fn dispatch(
         | Command::Memory { .. }
         | Command::Unused { .. }
         | Command::Audit { .. }
-        | Command::Texel { .. } => Ok(None),
+        | Command::Texel { .. }
+        | Command::StateDiff { .. } => Ok(None),
     }
 }
 

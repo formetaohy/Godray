@@ -1705,6 +1705,45 @@ pub(crate) fn dispatch(
             let view = draw_view(capture, frame, *event, session)?;
             Ok(Some(json(&view)?))
         }
+        Command::StateDiff {
+            capture,
+            left,
+            right,
+            right_capture,
+            right_frame,
+            fail_on_difference,
+            json: emit_json,
+            ..
+        } => {
+            let left_report = draw_view(capture, frame, *left, session)?;
+            let right_path = right_capture.as_deref().unwrap_or(capture);
+            if right_path != capture {
+                let left_api = lampas_format::RawFile::open(capture)?.api;
+                let right_api = lampas_format::RawFile::open(right_path)?.api;
+                if left_api != right_api {
+                    return Err(Error::DiffApi {
+                        left: left_api.name(),
+                        right: right_api.name(),
+                    });
+                }
+            }
+            let right_report = draw_view(
+                right_path,
+                right_frame.or(Some(left_report.frame)),
+                *right,
+                session,
+            )?;
+            let report = lampas_query::state_diff(&left_report, &right_report);
+            let text = if *emit_json {
+                json(&report)?
+            } else {
+                lampas_query::state_diff_text(&report)
+            };
+            if *fail_on_difference && !report.identical {
+                return Err(Error::EventsDiffer.with_output(text));
+            }
+            Ok(Some(text))
+        }
         Command::Timing {
             capture,
             json: emit_json,
